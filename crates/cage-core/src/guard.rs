@@ -1,9 +1,10 @@
 use crate::{CageError, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +38,16 @@ pub struct HookInstallResult {
     pub backup_path: Option<String>,
     pub hook_command: String,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardEvent {
+    pub timestamp: DateTime<Utc>,
+    pub tool_name: String,
+    pub decision: GuardDecision,
+    pub rule_id: Option<String>,
+    pub reason: String,
+    pub excerpt: String,
 }
 
 struct Rule {
@@ -159,6 +170,20 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
         }
     }
 
+    // Self-protection: prevent AI agents from disabling Cage hooks or tampering with Guard config
+    if lower.contains("/.claude/settings.json")
+        || lower.contains("~/.claude/settings.json")
+        || lower.contains("/.config/cage/")
+        || lower.contains("~/.config/cage/")
+    {
+        return GuardVerdict {
+            decision: GuardDecision::Block,
+            rule_id: Some("CAGE-009".into()),
+            reason: "Agent tampering with Claude hooks or Cage guardrail configuration is blocked.".into(),
+            matched_excerpt: Some(p),
+        };
+    }
+
     // Warn on .env (allow .env.example / .env.sample / .env.template)
     let file_name = std::path::Path::new(&lower)
         .file_name()
@@ -195,14 +220,14 @@ pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<Str
         .unwrap_or("");
     let input = payload.get("tool_input").unwrap_or(&Value::Null);
 
-    let verdict = match tool_name {
+    let (verdict, excerpt) = match tool_name {
         "Bash" | "bash" | "shell" | "run_command" => {
             let cmd = input
                 .get("command")
                 .or_else(|| input.get("cmd"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            evaluate_command(cmd)
+            (evaluate_command(cmd), truncate_excerpt(cmd, 120))
         }
         "Read" | "Write" | "Edit" | "MultiEdit" => {
             let path = input
@@ -210,15 +235,29 @@ pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<Str
                 .or_else(|| input.get("path"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            evaluate_file_access(path)
+            (evaluate_file_access(path), truncate_excerpt(path, 120))
         }
-        _ => GuardVerdict {
-            decision: GuardDecision::Allow,
-            rule_id: None,
-            reason: format!("Tool '{tool_name}' permitted."),
-            matched_excerpt: None,
-        },
+        _ => (
+            GuardVerdict {
+                decision: GuardDecision::Allow,
+                rule_id: None,
+                reason: format!("Tool '{tool_name}' permitted."),
+                matched_excerpt: None,
+            },
+            String::new(),
+        ),
     };
+
+    if verdict.decision != GuardDecision::Allow {
+        let _ = append_guard_event(&GuardEvent {
+            timestamp: Utc::now(),
+            tool_name: tool_name.to_string(),
+            decision: verdict.decision,
+            rule_id: verdict.rule_id.clone(),
+            reason: verdict.reason.clone(),
+            excerpt,
+        });
+    }
 
     if verdict.decision == GuardDecision::Block {
         let rule_id = verdict.rule_id.as_deref().unwrap_or("CAGE");
@@ -394,6 +433,134 @@ pub fn install_claude_hook(dry_run: bool, cage_bin_path: Option<&str>) -> Result
         hook_command,
         message: "Installed cage PreToolUse guard hook into ~/.claude/settings.json.".into(),
     })
+}
+
+/// Safely remove `cage guard hook` from `~/.claude/settings.json` (creates timestamped backup first).
+pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
+    let path = claude_settings_path()?;
+    let display_path = path.display().to_string();
+    if !path.exists() {
+        return Ok(HookInstallResult {
+            settings_path: display_path,
+            dry_run,
+            already_installed: false,
+            backup_path: None,
+            hook_command: String::new(),
+            message: "~/.claude/settings.json not found; nothing to uninstall.".into(),
+        });
+    }
+
+    let text = fs::read_to_string(&path)?;
+    let mut root: Value = serde_json::from_str(&text)?;
+    let existing = match find_existing_cage_hook(&root) {
+        Some(c) => c,
+        None => {
+            return Ok(HookInstallResult {
+                settings_path: display_path,
+                dry_run,
+                already_installed: false,
+                backup_path: None,
+                hook_command: String::new(),
+                message: "cage PreToolUse hook is not currently installed.".into(),
+            });
+        }
+    };
+
+    if dry_run {
+        return Ok(HookInstallResult {
+            settings_path: display_path,
+            dry_run: true,
+            already_installed: true,
+            backup_path: None,
+            hook_command: existing,
+            message: "Dry-run: would back up ~/.claude/settings.json and remove cage PreToolUse hook.".into(),
+        });
+    }
+
+    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+    let bak = path.with_extension(format!("json.cage-bak-{stamp}"));
+    fs::copy(&path, &bak)?;
+
+    if let Some(pre) = root
+        .get_mut("hooks")
+        .and_then(|v| v.get_mut("PreToolUse"))
+        .and_then(|v| v.as_array_mut())
+    {
+        pre.retain(|group| {
+            let has_cage = group
+                .get("hooks")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter().any(|h| {
+                        h.get("command")
+                            .and_then(|c| c.as_str())
+                            .map(|s| s.contains("cage") && s.contains("guard hook"))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            !has_cage
+        });
+    }
+
+    let pretty = serde_json::to_string_pretty(&root)?;
+    fs::write(&path, format!("{pretty}\n"))?;
+
+    Ok(HookInstallResult {
+        settings_path: display_path,
+        dry_run: false,
+        already_installed: false,
+        backup_path: Some(bak.display().to_string()),
+        hook_command: existing,
+        message: "Removed cage PreToolUse guard hook from ~/.claude/settings.json.".into(),
+    })
+}
+
+fn guard_events_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config").join("cage").join("guard-events.jsonl"))
+}
+
+pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
+    let path = match guard_events_path() {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    let line = serde_json::to_string(event)?;
+    writeln!(file, "{line}")?;
+    Ok(())
+}
+
+/// Read the latest `limit` persisted guard interception events (newest first).
+pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
+    let path = match guard_events_path() {
+        Some(p) if p.exists() => p,
+        _ => return vec![],
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return vec![],
+    };
+    let mut events: Vec<GuardEvent> = text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<GuardEvent>(line).ok())
+        .collect();
+    events.reverse();
+    events.truncate(limit);
+    events
+}
+
+fn truncate_excerpt(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
 }
 
 #[cfg(test)]

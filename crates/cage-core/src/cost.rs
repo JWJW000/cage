@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -95,16 +95,31 @@ pub fn analyze_costs(days: Option<u32>) -> CostReport {
     analyze_costs_from_paths(claude_root.as_deref(), codex_root.as_deref(), days)
 }
 
+/// Parse local AI logs ONCE and slice into (today, last 7 days, last 30 days) reports.
+pub fn analyze_cost_windows() -> (CostReport, CostReport, CostReport) {
+    let home = dirs::home_dir();
+    let claude_root = home.as_ref().map(|h| h.join(".claude").join("projects"));
+    let codex_root = home.as_ref().map(|h| h.join(".codex").join("sessions"));
+    let (events, files_scanned) = load_all_events(claude_root.as_deref(), codex_root.as_deref());
+    let today = aggregate_events(&events, files_scanned, Some(1));
+    let d7 = aggregate_events(&events, files_scanned, Some(7));
+    let d30 = aggregate_events(&events, files_scanned, Some(30));
+    (today, d7, d30)
+}
+
 pub fn analyze_costs_from_paths(
     claude_dir: Option<&Path>,
     codex_dir: Option<&Path>,
     days: Option<u32>,
 ) -> CostReport {
-    let cutoff: Option<NaiveDate> = days.map(|d| {
-        let now = Utc::now().date_naive();
-        now - Duration::days(d.saturating_sub(1) as i64)
-    });
+    let (events, files_scanned) = load_all_events(claude_dir, codex_dir);
+    aggregate_events(&events, files_scanned, days)
+}
 
+fn load_all_events(
+    claude_dir: Option<&Path>,
+    codex_dir: Option<&Path>,
+) -> (Vec<UsageEvent>, usize) {
     let mut events = Vec::new();
     let mut files_scanned = 0usize;
 
@@ -131,6 +146,15 @@ pub fn analyze_costs_from_paths(
             }
         }
     }
+
+    (events, files_scanned)
+}
+
+fn aggregate_events(events: &[UsageEvent], files_scanned: usize, days: Option<u32>) -> CostReport {
+    let cutoff: Option<NaiveDate> = days.map(|d| {
+        let now = Local::now().date_naive();
+        now - Duration::days(d.saturating_sub(1) as i64)
+    });
 
     let mut total = TokenBucket::default();
     let mut by_model_map: HashMap<(String, String), (bool, TokenBucket)> = HashMap::new();
@@ -172,12 +196,12 @@ pub fn analyze_costs_from_paths(
         total.add(&bucket);
 
         let m_entry = by_model_map
-            .entry((ev.source, ev.model))
+            .entry((ev.source.clone(), ev.model.clone()))
             .or_insert_with(|| (rates.estimated, TokenBucket::default()));
         m_entry.1.add(&bucket);
 
         by_project_map
-            .entry(ev.project)
+            .entry(ev.project.clone())
             .or_default()
             .add(&bucket);
 
@@ -456,20 +480,21 @@ fn lookup_model_rates(model: &str) -> ModelRates {
     let m = model.to_ascii_lowercase();
 
     // Anthropic Claude family (2025-2026 official rates, USD per 1M tokens)
+    // Match explicit major version ("opus-5" / "opus 5") so "opus-4-5" / "sonnet-4-5" don't false-match "5".
     if m.contains("claude") && m.contains("opus") {
-        if m.contains("5") {
+        if m.contains("opus-5") || m.contains("opus 5") || m.contains("opus5") {
             return ModelRates { input: 4.0, cache_write: 5.0, cache_read: 0.20, output: 20.0, estimated: false };
         }
         return ModelRates { input: 15.0, cache_write: 18.75, cache_read: 1.50, output: 75.0, estimated: false };
     }
     if m.contains("claude") && m.contains("sonnet") {
-        if m.contains("5") {
+        if m.contains("sonnet-5") || m.contains("sonnet 5") || m.contains("sonnet5") {
             return ModelRates { input: 2.0, cache_write: 2.50, cache_read: 0.10, output: 10.0, estimated: false };
         }
         return ModelRates { input: 3.0, cache_write: 3.75, cache_read: 0.30, output: 15.0, estimated: false };
     }
     if m.contains("claude") && m.contains("haiku") {
-        if m.contains("5") {
+        if m.contains("haiku-5") || m.contains("haiku 5") || m.contains("haiku5") {
             return ModelRates { input: 0.10, cache_write: 0.125, cache_read: 0.01, output: 0.50, estimated: false };
         }
         return ModelRates { input: 0.80, cache_write: 1.00, cache_read: 0.08, output: 4.0, estimated: false };
@@ -526,7 +551,7 @@ fn lookup_model_rates(model: &str) -> ModelRates {
 fn parse_timestamp_date(ts: Option<&str>) -> Option<NaiveDate> {
     let s = ts?;
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.date_naive());
+        return Some(dt.with_timezone(&Local).date_naive());
     }
     if s.len() >= 10 {
         return NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok();
@@ -537,8 +562,8 @@ fn parse_timestamp_date(ts: Option<&str>) -> Option<NaiveDate> {
 fn file_mtime_date(path: &Path) -> NaiveDate {
     path.metadata()
         .and_then(|m| m.modified())
-        .map(|st| DateTime::<Utc>::from(st).date_naive())
-        .unwrap_or_else(|_| Utc::now().date_naive())
+        .map(|st| DateTime::<Local>::from(st).date_naive())
+        .unwrap_or_else(|_| Local::now().date_naive())
 }
 
 fn short_project_name(cwd: &str) -> String {

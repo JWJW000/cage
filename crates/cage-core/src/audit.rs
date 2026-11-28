@@ -1,9 +1,11 @@
+use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -43,8 +45,19 @@ pub struct LiveAiProcess {
     pub name: String,
     pub kind: String,
     pub memory_bytes: u64,
+    pub is_orphan: bool,
     pub outbound_endpoints: Vec<String>,
     pub telemetry_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerContainer {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub ports: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +65,7 @@ pub struct DockerSummary {
     pub available: bool,
     pub running_containers: usize,
     pub stopped_containers: usize,
+    pub containers: Vec<DockerContainer>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,14 +81,24 @@ pub struct AuditReport {
 /// Run a comprehensive, read-only local runtime and security audit.
 /// Never reads or prints raw secret values — only metadata, key names, and permission bits.
 pub fn run_audit(cwd: Option<&Path>) -> AuditReport {
+    let cwds: Vec<PathBuf> = cwd.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
+    run_audit_multi(&cwds)
+}
+
+/// Audit sensitive dotfiles, multiple workspace directories (e.g. active dev port repos),
+/// MCP configs, live AI processes/telemetry, and local Docker containers.
+pub fn run_audit_multi(cwds: &[PathBuf]) -> AuditReport {
     let mut findings = Vec::new();
 
     if let Some(home) = dirs::home_dir() {
         audit_sensitive_dotfiles(&home, &mut findings);
     }
 
-    if let Some(dir) = cwd {
-        audit_workspace_env(dir, &mut findings);
+    let mut checked_roots: HashSet<PathBuf> = HashSet::new();
+    for dir in cwds {
+        if dir != Path::new("/") && checked_roots.insert(dir.clone()) {
+            audit_workspace_env(dir, &mut findings);
+        }
     }
 
     let mcp_servers = discover_and_audit_mcp(&mut findings);
@@ -102,6 +126,123 @@ pub fn run_audit(cwd: Option<&Path>) -> AuditReport {
         ai_processes,
         docker,
     }
+}
+
+/// Safely apply `chmod 600` to a whitelisted sensitive credential file.
+pub fn fix_file_permissions(target: &str) -> Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("Home directory unavailable".into()))?;
+    let expanded = if let Some(rest) = target.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(target)
+    };
+
+    let allowed_exact = [
+        home.join(".claude.json"),
+        home.join(".aws").join("credentials"),
+        home.join(".npmrc"),
+        home.join(".pypirc"),
+        home.join(".netrc"),
+    ];
+    let is_ssh_privkey = expanded.parent() == Some(&home.join(".ssh"))
+        && expanded
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|n| n.starts_with("id_") && !n.ends_with(".pub"))
+            .unwrap_or(false);
+
+    if !allowed_exact.contains(&expanded) && !is_ssh_privkey {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing chmod on non-whitelisted path: {}",
+            expanded.display()
+        )));
+    }
+    if !expanded.exists() {
+        return Err(CageError::NotFound(format!("File does not exist: {}", expanded.display())));
+    }
+
+    let perms = fs::Permissions::from_mode(0o600);
+    fs::set_permissions(&expanded, perms)?;
+    Ok(format!("Set permissions to 0600 on {}", display_home_path(&expanded, &home)))
+}
+
+/// Safely append `.env` and `.env.*` to `.gitignore` inside a Git repository.
+pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
+    let p = PathBuf::from(env_or_repo_path);
+    let repo_dir = if p.is_file() {
+        p.parent()
+            .ok_or_else(|| CageError::NotFound("Invalid repo path".into()))?
+            .to_path_buf()
+    } else {
+        p
+    };
+
+    if !repo_dir.join(".git").exists() {
+        return Err(CageError::SafetyBlocked(format!(
+            "Target directory is not a Git repository: {}",
+            repo_dir.display()
+        )));
+    }
+
+    let gitignore = repo_dir.join(".gitignore");
+    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    let has_env = existing
+        .lines()
+        .any(|l| matches!(l.trim(), ".env" | ".env*" | "*.env" | "/.env"));
+    if has_env {
+        return Ok(format!(".env is already ignored in {}", gitignore.display()));
+    }
+
+    let mut file = OpenOptions::new().create(true).append(true).open(&gitignore)?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        writeln!(file)?;
+    }
+    writeln!(file, "\n# Added by cage security audit\n.env\n.env.*\n!.env.example")?;
+    Ok(format!("Added .env rules to {}", gitignore.display()))
+}
+
+/// Start, stop, or restart a local Docker container safely.
+pub fn docker_container_action(id: &str, action: &str) -> Result<String> {
+    let clean_id = id.trim();
+    if clean_id.is_empty()
+        || clean_id.len() > 64
+        || !clean_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+    {
+        return Err(CageError::SafetyBlocked("Invalid container ID".into()));
+    }
+    if !matches!(action, "start" | "stop" | "restart") {
+        return Err(CageError::SafetyBlocked(format!("Unsupported Docker action: {action}")));
+    }
+
+    let output = Command::new("docker")
+        .args([action, clean_id])
+        .output()
+        .map_err(|e| CageError::Command(format!("Failed to invoke docker: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CageError::Command(format!("docker {action} failed: {}", stderr.trim())));
+    }
+    Ok(format!("Docker container {clean_id}: {action} succeeded."))
+}
+
+/// Prune stopped Docker containers safely (`docker container prune -f`).
+pub fn docker_prune_stopped() -> Result<String> {
+    let output = Command::new("docker")
+        .args(["container", "prune", "-f"])
+        .output()
+        .map_err(|e| CageError::Command(format!("Failed to invoke docker: {e}")))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CageError::Command(format!("docker prune failed: {}", stderr.trim())));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let summary = stdout
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("Stopped containers pruned.");
+    Ok(summary.to_string())
 }
 
 fn compute_security_score(findings: &[AuditFinding]) -> u8 {
@@ -209,10 +350,17 @@ fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo
         None => return servers,
     };
 
-    // 1. JSON-based MCP configs (Claude Code, Cursor, Gemini/Antigravity)
+    // 1. JSON-based MCP configs (Claude Code, Claude Desktop, Cursor, Gemini/Antigravity)
     let json_sources = [
         ("Claude Code", home.join(".claude.json")),
         ("Claude Settings", home.join(".claude").join("settings.json")),
+        (
+            "Claude Desktop",
+            home.join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        ),
         ("Cursor", home.join(".cursor").join("mcp.json")),
         ("Gemini", home.join(".gemini").join("settings.json")),
         (
@@ -501,11 +649,18 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
                 });
             }
 
+            let is_orphan = proc_info
+                .parent()
+                .map(|pp| pp.as_u32() == 1)
+                .unwrap_or(false)
+                && kind == "MCP Server";
+
             ai_procs.push(LiveAiProcess {
                 pid: pid_u32,
                 name,
                 kind,
                 memory_bytes: proc_info.memory(),
+                is_orphan,
                 outbound_endpoints: endpoints,
                 telemetry_flags,
             });
@@ -613,7 +768,12 @@ pub(crate) fn detect_telemetry_host(endpoint: &str) -> Option<&'static str> {
 
 fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
     let out = match Command::new("docker")
-        .args(["ps", "-a", "--format", "{{.State}}"])
+        .args([
+            "ps",
+            "-a",
+            "--format",
+            "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}",
+        ])
         .output()
     {
         Ok(o) if o.status.success() => o,
@@ -622,6 +782,7 @@ fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
                 available: false,
                 running_containers: 0,
                 stopped_containers: 0,
+                containers: vec![],
             }
         }
     };
@@ -629,13 +790,33 @@ fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let mut running = 0usize;
     let mut stopped = 0usize;
+    let mut containers = Vec::new();
     for line in stdout.lines() {
-        let s = line.trim();
-        if s == "running" {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let id = cols.first().copied().unwrap_or("").trim().to_string();
+        let name = cols.get(1).copied().unwrap_or("").trim().to_string();
+        let image = cols.get(2).copied().unwrap_or("").trim().to_string();
+        let state = cols.get(3).copied().unwrap_or("").trim().to_string();
+        let status = cols.get(4).copied().unwrap_or("").trim().to_string();
+        let ports = cols.get(5).copied().unwrap_or("").trim().to_string();
+
+        if state == "running" {
             running += 1;
-        } else if !s.is_empty() {
+        } else {
             stopped += 1;
         }
+        containers.push(DockerContainer {
+            id,
+            name,
+            image,
+            state,
+            status,
+            ports,
+        });
     }
 
     if stopped >= 5 {
@@ -654,6 +835,7 @@ fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
         available: true,
         running_containers: running,
         stopped_containers: stopped,
+        containers,
     }
 }
 

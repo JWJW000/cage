@@ -99,19 +99,41 @@ export interface McpActionResult {
   message: string;
 }
 
+export interface McpSyncResult {
+  from: string;
+  to: string;
+  dry_run: boolean;
+  added: string[];
+  skipped_existing: string[];
+  target_path: string;
+  backup_path: string | null;
+  message: string;
+}
+
 export interface LiveAiProcess {
   pid: number;
   name: string;
   kind: string;
   memory_bytes: number;
+  is_orphan: boolean;
   outbound_endpoints: string[];
   telemetry_flags: string[];
+}
+
+export interface DockerContainer {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
 }
 
 export interface DockerSummary {
   available: boolean;
   running_containers: number;
   stopped_containers: number;
+  containers: DockerContainer[];
 }
 
 export interface AuditReport {
@@ -123,15 +145,26 @@ export interface AuditReport {
   docker: DockerSummary;
 }
 
+export interface GuardEvent {
+  timestamp: string;
+  tool_name: string;
+  decision: "allow" | "warn" | "block";
+  rule_id: string | null;
+  reason: string;
+  excerpt: string;
+}
+
 export interface StatusSnapshot {
   generated_at: string;
   ports: PortEntry[];
   dev_port_count: number;
   total_dev_memory_bytes: number;
+  today_cost_usd: number;
   cost_7d: CostReport;
   cost_30d: CostReport;
   audit: AuditReport;
   guard_installed: boolean;
+  guard_events: GuardEvent[];
 }
 
 export interface GuardVerdict {

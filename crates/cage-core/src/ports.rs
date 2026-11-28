@@ -1,7 +1,7 @@
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::thread;
 use std::time::Duration;
@@ -409,7 +409,6 @@ pub(crate) fn classify_process(proc_name: &str, cmd: &str, port: u16) -> (String
 
     // Heuristic: common dev port ranges are likely developer workloads unless clearly system.
     let dev_port_hint = matches!(port, 3000..=3999 | 4000..=4999 | 5000..=5999 | 8000..=8999 | 9000..=9999);
-    let _ = PathBuf::new();
     ("Other".to_string(), dev_port_hint)
 }
 

@@ -61,6 +61,16 @@ fn default_sources() -> Vec<SourceSpec> {
             is_toml: false,
         },
         SourceSpec {
+            id: "claude-desktop",
+            label: "Claude Desktop",
+            path: home
+                .join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+            is_toml: false,
+        },
+        SourceSpec {
             id: "codex",
             label: "Codex CLI",
             path: home.join(".codex").join("config.toml"),
@@ -70,6 +80,12 @@ fn default_sources() -> Vec<SourceSpec> {
             id: "cursor",
             label: "Cursor",
             path: home.join(".cursor").join("mcp.json"),
+            is_toml: false,
+        },
+        SourceSpec {
+            id: "gemini",
+            label: "Gemini CLI",
+            path: home.join(".gemini").join("settings.json"),
             is_toml: false,
         },
         SourceSpec {
@@ -676,6 +692,17 @@ fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
         .and_then(|v| v.as_str())
     {
         tbl.insert("url".into(), toml::Value::String(url.to_string()));
+    }
+    if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
+        let mut env_tbl = toml::map::Map::new();
+        for (k, v) in env_obj {
+            if let Some(s) = v.as_str() {
+                env_tbl.insert(k.clone(), toml::Value::String(s.to_string()));
+            }
+        }
+        if !env_tbl.is_empty() {
+            tbl.insert("env".into(), toml::Value::Table(env_tbl));
+        }
     }
     if tbl.is_empty() {
         None

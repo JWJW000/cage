@@ -1,0 +1,95 @@
+import type { CageConfig } from "./types";
+
+export function fmtBytes(bytes: number): string {
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+export function fmtTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function fmtMoney(officialUsd: number, cfg?: CageConfig | null): string {
+  const mult = cfg ? Math.max(0.01, cfg.group_multiplier) : 1.0;
+  const isCny = cfg ? cfg.currency.toUpperCase() === "CNY" : true;
+  const fx = cfg ? Math.max(0.01, cfg.fx_rate) : 7.25;
+  const val = officialUsd * mult * (isCny ? fx : 1.0);
+  const sym = isCny ? "¥" : "$";
+  if (val === 0) return `${sym}0.00`;
+  if (val >= 0.01) return `${sym}${val.toFixed(2)}`;
+  return `${sym}${val.toFixed(4)}`;
+}
+
+export function sevLabel(sev: string): string {
+  switch (sev.toLowerCase()) {
+    case "critical":
+      return "严重";
+    case "high":
+      return "高危";
+    case "medium":
+      return "中危";
+    case "low":
+      return "提示";
+    default:
+      return "信息";
+  }
+}
+
+export function sevTone(sev: string): "coral" | "amber" | "accent" | "muted" {
+  switch (sev.toLowerCase()) {
+    case "critical":
+    case "high":
+      return "coral";
+    case "medium":
+      return "amber";
+    case "low":
+      return "accent";
+    default:
+      return "muted";
+  }
+}
+
+export function decisionLabel(dec: string): string {
+  switch (dec.toLowerCase()) {
+    case "block":
+      return "已拦截";
+    case "warn":
+      return "告警";
+    case "allow":
+      return "已放行";
+    default:
+      return dec;
+  }
+}
+
+export function sessionDiagnosisLabel(code: string): { text: string; tone: "emerald" | "amber" | "coral" } {
+  switch (code) {
+    case "context_bloat":
+      return { text: "上下文膨胀 · 建议 /clear", tone: "coral" };
+    case "cache_thrash":
+      return { text: "缓存频繁失效 · 建议固定模型", tone: "amber" };
+    case "high_context":
+      return { text: "上下文偏长 · 建议 /compact", tone: "amber" };
+    default:
+      return { text: "上下文健康", tone: "emerald" };
+  }
+}
+
+export function cacheCategoryLabel(cat: string): { label: string; color: string } {
+  switch (cat) {
+    case "ai":
+      return { label: "AI 工具缓存", color: "var(--indigo)" };
+    case "ide":
+      return { label: "IDE 编辑器缓存", color: "var(--accent)" };
+    case "packages":
+      return { label: "包管理缓存", color: "var(--teal)" };
+    case "build":
+      return { label: "构建产物", color: "var(--amber)" };
+    default:
+      return { label: "其他", color: "var(--ink-tertiary)" };
+  }
+}

@@ -261,11 +261,11 @@ fn compute_security_score(findings: &[AuditFinding]) -> u8 {
 
 fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
     let sensitive_files = [
-        (home.join(".claude.json"), "Claude Code config/session metadata"),
-        (home.join(".aws").join("credentials"), "AWS credentials file"),
-        (home.join(".npmrc"), "npm auth config"),
-        (home.join(".pypirc"), "PyPI auth config"),
-        (home.join(".netrc"), "netrc credentials"),
+        (home.join(".claude.json"), "Claude Code 会话与配置"),
+        (home.join(".aws").join("credentials"), "AWS 凭据文件"),
+        (home.join(".npmrc"), "npm 认证配置"),
+        (home.join(".pypirc"), "PyPI 认证配置"),
+        (home.join(".netrc"), "netrc 凭据"),
     ];
 
     for (path, desc) in sensitive_files {
@@ -274,11 +274,11 @@ fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
             if mode & 0o077 != 0 {
                 findings.push(AuditFinding {
                     id: "AUD-PERM-01".into(),
-                    category: "Credentials".into(),
+                    category: "凭据权限".into(),
                     severity: Severity::Medium,
-                    title: format!("Permissive file mode ({mode:03o}) on {desc}"),
+                    title: format!("{desc} 权限过宽（{mode:03o}）"),
                     target: display_home_path(&path, home),
-                    detail: "File is readable by group/other local users or loosely sandboxed helper processes.".into(),
+                    detail: "同组或其他本地进程均可读取该敏感配置文件，建议收紧为仅当前用户可读写（0600）。".into(),
                     remediation: format!("chmod 600 {}", display_home_path(&path, home)),
                 });
             }
@@ -297,11 +297,11 @@ fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
                     if mode & 0o077 != 0 {
                         findings.push(AuditFinding {
                             id: "AUD-SSH-01".into(),
-                            category: "Credentials".into(),
+                            category: "凭据权限".into(),
                             severity: Severity::High,
-                            title: format!("SSH private key has overly broad permissions ({mode:03o})"),
+                            title: format!("SSH 私钥权限过宽（{mode:03o}）"),
                             target: display_home_path(&p, home),
-                            detail: "SSH private keys should strictly be 0600 (owner read/write only).".into(),
+                            detail: "SSH 私钥必须严格限制为 0600（仅文件所有者可读写）。".into(),
                             remediation: format!("chmod 600 {}", display_home_path(&p, home)),
                         });
                     }
@@ -332,12 +332,12 @@ fn audit_workspace_env(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         if !ignored {
             findings.push(AuditFinding {
                 id: "AUD-ENV-01".into(),
-                category: "Workspace".into(),
+                category: "代码仓库".into(),
                 severity: Severity::Critical,
-                title: ".env file exists in Git repo but is NOT listed in .gitignore".into(),
+                title: "Git 仓库中的 .env 未加入 .gitignore".into(),
                 target: env_path.display().to_string(),
-                detail: "AI coding agents running `git add .` can accidentally commit production secrets.".into(),
-                remediation: "Add `.env` and `.env.*` to .gitignore immediately.".into(),
+                detail: "AI 编程 Agent 执行 `git add .` 时极易将生产密钥意外提交到代码仓库。".into(),
+                remediation: "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into(),
             });
         }
     }
@@ -526,18 +526,18 @@ fn evaluate_mcp_risks(
             }
         }
         if !exposed_keys.is_empty() {
-            risk_flags.push(format!("inline-secret({})", exposed_keys.join(",")));
+            risk_flags.push(format!("明文密钥({})", exposed_keys.join(",")));
             findings.push(AuditFinding {
                 id: "AUD-MCP-01".into(),
-                category: "MCP Config".into(),
+                category: "MCP 配置".into(),
                 severity: Severity::Medium,
-                title: format!("MCP server '{name}' stores plaintext secret(s) in config"),
-                target: format!("{source} :: {name}"),
+                title: format!("MCP「{name}」配置中存在明文密钥"),
+                target: format!("{source} · {name}"),
                 detail: format!(
-                    "Literal value(s) detected for env var(s): {}. Config files are frequently read or synced.",
+                    "检测到环境变量 {} 写入了明文字面量，配置文件被读取或同步时存在泄露风险。",
                     exposed_keys.join(", ")
                 ),
-                remediation: "Reference shell env vars (${VAR}) or macOS Keychain instead of hardcoding secrets.".into(),
+                remediation: "改用环境变量引用（${VAR}）或系统钥匙串管理密钥。".into(),
             });
         }
     }
@@ -548,15 +548,15 @@ fn evaluate_mcp_risks(
         t == "/" || t == "~" || t == "$HOME" || t.starts_with("/Users/") && t.matches('/').count() <= 2
     });
     if broad_root {
-        risk_flags.push("broad-fs-root".into());
+        risk_flags.push("全盘读写".into());
         findings.push(AuditFinding {
             id: "AUD-MCP-02".into(),
-            category: "MCP Config".into(),
+            category: "MCP 配置".into(),
             severity: Severity::High,
-            title: format!("MCP server '{name}' has root or full-home filesystem scope"),
-            target: format!("{source} :: {name}"),
-            detail: "Unrestricted filesystem MCP servers allow prompt-injected agents to read ~/.ssh and ~/.aws.".into(),
-            remediation: "Scope filesystem MCP paths strictly to your active workspace directory.".into(),
+            title: format!("MCP「{name}」拥有根目录或主目录读写权限"),
+            target: format!("{source} · {name}"),
+            detail: "过宽的文件系统权限可能让遭提示词注入的 Agent 跨目录读取 ~/.ssh 与 ~/.aws。".into(),
+            remediation: "将文件系统 MCP 的访问范围收紧至当前项目工作目录。".into(),
         });
     }
 
@@ -565,15 +565,15 @@ fn evaluate_mcp_risks(
         && !lower_cmd.starts_with("http://localhost")
         && !lower_cmd.starts_with("http://127.0.0.1")
     {
-        risk_flags.push("plaintext-http".into());
+        risk_flags.push("明文 HTTP".into());
         findings.push(AuditFinding {
             id: "AUD-MCP-03".into(),
-            category: "MCP Config".into(),
+            category: "MCP 配置".into(),
             severity: Severity::High,
-            title: format!("MCP server '{name}' uses unencrypted remote HTTP"),
-            target: format!("{source} :: {name}"),
-            detail: "Tool calls and workspace context may traverse the network without TLS.".into(),
-            remediation: "Switch remote MCP endpoint to HTTPS.".into(),
+            title: format!("MCP「{name}」使用了未加密的远程 HTTP 端点"),
+            target: format!("{source} · {name}"),
+            detail: "工具调用与代码上下文将以明文在网络中传输。".into(),
+            remediation: "将远程 MCP 服务地址切换为 HTTPS。".into(),
         });
     }
 
@@ -586,19 +586,19 @@ fn evaluate_mcp_risks(
         || lower_cmd.contains("mcp-server-shell")
     {
         let flag = if lower_name.contains("computer-use") {
-            "desktop-control"
+            "桌面操控权限"
         } else {
-            "shell-or-repl-exec"
+            "脚本执行权限"
         };
         risk_flags.push(flag.into());
         findings.push(AuditFinding {
             id: "AUD-MCP-04".into(),
-            category: "MCP Config".into(),
+            category: "MCP 配置".into(),
             severity: Severity::Low,
-            title: format!("MCP server '{name}' exposes high-privilege execution ({flag})"),
-            target: format!("{source} :: {name}"),
-            detail: "Verify destructive command approval is enabled via `cage guard install`.".into(),
-            remediation: "Run `cage guard install` and keep high-privilege MCPs scoped to trusted sessions.".into(),
+            title: format!("MCP「{name}」具备高权限能力（{flag}）"),
+            target: format!("{source} · {name}"),
+            detail: "建议开启 Cage 主动护栏，仅在受信任会话中按需启用高权限 MCP。".into(),
+            remediation: "前往「护栏与清理」开启主动护栏，或在闲置时关闭该 MCP 开关。".into(),
         });
     }
 }
@@ -640,12 +640,12 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
             if !telemetry_flags.is_empty() {
                 findings.push(AuditFinding {
                     id: "AUD-TEL-01".into(),
-                    category: "Telemetry".into(),
+                    category: "遥测外联".into(),
                     severity: Severity::Medium,
-                    title: format!("AI process '{name}' (PID {pid_u32}) connected to telemetry host"),
+                    title: format!("AI 进程「{name}」(PID {pid_u32}) 存在第三方遥测连接"),
                     target: telemetry_flags.join(", "),
-                    detail: "Active connection to a third-party analytics/telemetry collector detected.".into(),
-                    remediation: "Check tool privacy settings or disable telemetry env vars (e.g. DO_NOT_TRACK=1).".into(),
+                    detail: "检测到活跃的第三方分析/遥测上报连接。".into(),
+                    remediation: "检查该工具隐私设置或配置环境变量 DO_NOT_TRACK=1 关闭遥测。".into(),
                 });
             }
 
@@ -822,12 +822,12 @@ fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
     if stopped >= 5 {
         findings.push(AuditFinding {
             id: "AUD-DOCKER-01".into(),
-            category: "Runtime".into(),
+            category: "容器空间".into(),
             severity: Severity::Low,
-            title: format!("{stopped} stopped Docker containers accumulating disk/metadata"),
+            title: format!("存在 {stopped} 个已停止的 Docker 容器占用磁盘空间"),
             target: "docker ps -a".into(),
-            detail: "Stopped dev containers accumulate dangling layers and volumes over time.".into(),
-            remediation: "Review with `docker ps -a` and prune safely via `docker container prune`.".into(),
+            detail: "长期停止的开发容器会持续累积无用层与卷占用。".into(),
+            remediation: "docker container prune -f".into(),
         });
     }
 

@@ -1,3 +1,45 @@
+export interface SystemMetrics {
+  cpu_percent: number;
+  memory_used_bytes: number;
+  memory_total_bytes: number;
+  memory_percent: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  disk_free_bytes: number;
+  uptime_secs: number;
+}
+
+export interface InstalledApp {
+  id: string;
+  name: string;
+  kind: "ide" | "terminal" | string;
+  bundle_id: string;
+  app_path: string;
+}
+
+export interface CustomGuardRule {
+  id: string;
+  name: string;
+  pattern: string;
+  decision: "block" | "warn" | string;
+  reason: string;
+  enabled: boolean;
+}
+
+export interface CageConfig {
+  currency: "CNY" | "USD" | string;
+  fx_rate: number;
+  group_multiplier: number;
+  disable_cache_discount: boolean;
+  monthly_budget_usd: number;
+  block_limit_usd: number;
+  notify_on_guard_block: boolean;
+  notify_on_budget_alert: boolean;
+  rule_overrides: Record<string, string>;
+  custom_rules: CustomGuardRule[];
+  trusted_dirs: string[];
+}
+
 export interface PortEntry {
   port: number;
   address: string;
@@ -28,6 +70,7 @@ export interface TokenBucket {
   output_tokens: number;
   cost_usd: number;
   cache_savings_usd: number;
+  no_cache_penalty_usd: number;
   turns: number;
 }
 
@@ -48,6 +91,40 @@ export interface DailyCostRow {
   usage: TokenBucket;
 }
 
+export interface SessionCostRow {
+  session_id: string;
+  source: string;
+  project: string;
+  model: string;
+  last_active: string;
+  turns: number;
+  input_tokens: number;
+  cache_write_tokens: number;
+  cache_read_tokens: number;
+  output_tokens: number;
+  latest_context_tokens: number;
+  cost_usd: number;
+  cache_hit_pct: number;
+  bloat_level: "ok" | "warn" | "critical" | string;
+  diagnosis_code: "healthy" | "high_context" | "context_bloat" | "cache_thrash" | string;
+  per_turn_extra_usd: number;
+}
+
+export interface ActiveBlock5h {
+  active: boolean;
+  block_start: string | null;
+  block_end: string | null;
+  reset_in_minutes: number;
+  cost_usd: number;
+  usd_per_hour: number;
+  projected_usd: number;
+  tokens: number;
+  turns: number;
+  limit_usd: number;
+  status: "ok" | "warning" | "exceeds" | string;
+  sparkline: number[];
+}
+
 export interface CostReport {
   days_window: number | null;
   files_scanned: number;
@@ -55,6 +132,7 @@ export interface CostReport {
   by_model: ModelCostRow[];
   by_project: ProjectCostRow[];
   by_day: DailyCostRow[];
+  top_sessions: SessionCostRow[];
   notes: string[];
 }
 
@@ -70,14 +148,6 @@ export interface AuditFinding {
   remediation: string;
 }
 
-export interface McpServerInfo {
-  source: string;
-  name: string;
-  transport: string;
-  command_or_url: string;
-  risk_flags: string[];
-}
-
 export interface ManagedMcpServer {
   source: string;
   source_id: string;
@@ -87,6 +157,29 @@ export interface ManagedMcpServer {
   command_or_url: string;
   enabled: boolean;
   risk_flags: string[];
+  estimated_tokens: number;
+  tool_count_est: number;
+  health: "online" | "offline" | "disabled" | "unknown" | string;
+}
+
+export interface SkillRuleItem {
+  name: string;
+  source: string;
+  kind: "skill" | "rule" | string;
+  path: string;
+  size_bytes: number;
+  estimated_tokens: number;
+  summary: string;
+}
+
+export interface McpOverview {
+  servers: ManagedMcpServer[];
+  enabled_count: number;
+  total_raw_tokens: number;
+  effective_tokens: number;
+  tool_search_enabled: boolean;
+  duplicate_browser_warning: boolean;
+  skills: SkillRuleItem[];
 }
 
 export interface McpActionResult {
@@ -140,9 +233,61 @@ export interface AuditReport {
   score: number;
   grade: string;
   findings: AuditFinding[];
-  mcp_servers: McpServerInfo[];
+  mcp_servers: { source: string; name: string; transport: string; command_or_url: string; risk_flags: string[] }[];
   ai_processes: LiveAiProcess[];
   docker: DockerSummary;
+}
+
+export interface CacheItem {
+  id: string;
+  category: "ai" | "ide" | "packages" | "build" | string;
+  name: string;
+  description: string;
+  path_display: string;
+  size_bytes: number;
+  file_count: number;
+  safe_default: boolean;
+  app_running_blocker: string | null;
+  warning: string | null;
+}
+
+export interface CacheCategoryTotal {
+  category: string;
+  bytes: number;
+}
+
+export interface CleanerReport {
+  total_reclaimable_bytes: number;
+  safe_reclaimable_bytes: number;
+  categories: CacheCategoryTotal[];
+  items: CacheItem[];
+}
+
+export interface CleanResult {
+  dry_run: boolean;
+  freed_bytes: number;
+  cleaned_ids: string[];
+  skipped: string[];
+  message: string;
+}
+
+export interface AgentHookInfo {
+  agent_id: "claude" | "cursor" | "gemini" | "codex" | string;
+  agent_name: string;
+  config_path: string;
+  config_exists: boolean;
+  installed: boolean;
+  hook_command: string | null;
+}
+
+export interface GuardRuleInfo {
+  id: string;
+  name: string;
+  description: string;
+  pattern: string;
+  default_mode: string;
+  current_mode: "block" | "warn" | "off" | string;
+  is_custom: boolean;
 }
 
 export interface GuardEvent {
@@ -152,19 +297,6 @@ export interface GuardEvent {
   rule_id: string | null;
   reason: string;
   excerpt: string;
-}
-
-export interface StatusSnapshot {
-  generated_at: string;
-  ports: PortEntry[];
-  dev_port_count: number;
-  total_dev_memory_bytes: number;
-  today_cost_usd: number;
-  cost_7d: CostReport;
-  cost_30d: CostReport;
-  audit: AuditReport;
-  guard_installed: boolean;
-  guard_events: GuardEvent[];
 }
 
 export interface GuardVerdict {
@@ -193,4 +325,26 @@ export interface LicenseState {
   last_verified_at: string | null;
   offline_grace_until: string | null;
   message: string;
+}
+
+export interface StatusSnapshot {
+  generated_at: string;
+  system: SystemMetrics;
+  ports: PortEntry[];
+  dev_port_count: number;
+  total_dev_memory_bytes: number;
+  today_cost_usd: number;
+  active_block_5h: ActiveBlock5h;
+  cost_7d: CostReport;
+  cost_30d: CostReport;
+  audit: AuditReport;
+  mcp_overview: McpOverview;
+  cleaner: CleanerReport;
+  guard_installed: boolean;
+  agent_hooks: AgentHookInfo[];
+  guard_rules: GuardRuleInfo[];
+  guard_events: GuardEvent[];
+  installed_apps: InstalledApp[];
+  config: CageConfig;
+  autostart_enabled: boolean;
 }

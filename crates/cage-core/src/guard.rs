@@ -1,3 +1,4 @@
+use crate::config::{load_config, save_config, CustomGuardRule};
 use crate::{CageError, Result};
 use chrono::{DateTime, Utc};
 use regex::Regex;
@@ -31,6 +32,16 @@ pub struct HookStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentHookInfo {
+    pub agent_id: String, // "claude" | "cursor" | "gemini" | "codex"
+    pub agent_name: String,
+    pub config_path: String,
+    pub config_exists: bool,
+    pub installed: bool,
+    pub hook_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HookInstallResult {
     pub settings_path: String,
     pub dry_run: bool,
@@ -50,82 +61,256 @@ pub struct GuardEvent {
     pub excerpt: String,
 }
 
-struct Rule {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardRuleInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub pattern: String,
+    pub default_mode: String, // "block" | "warn"
+    pub current_mode: String, // "block" | "warn" | "off"
+    pub is_custom: bool,
+}
+
+struct BuiltinRule {
     id: &'static str,
-    decision: GuardDecision,
+    name: &'static str,
+    description: &'static str,
+    default_decision: GuardDecision,
     pattern: &'static str,
     reason: &'static str,
 }
 
-const COMMAND_RULES: &[Rule] = &[
-    Rule {
+const COMMAND_RULES: &[BuiltinRule] = &[
+    BuiltinRule {
         id: "CAGE-001",
-        decision: GuardDecision::Block,
+        name: "高危递归删除拦截",
+        description: "阻断 rm -rf 指向根目录、主目录、通配符或 ~/.ssh / ~/.aws / ~/.claude",
+        default_decision: GuardDecision::Block,
         pattern: r"(?i)\brm\s+-[a-z]*[rf][a-z]*\s+(/($|\s)|~/?($|\s)|\$HOME/?($|\s)|\*|\.\.?/?($|\s)|~/.ssh|~/.aws|~/.claude)",
-        reason: "Destructive recursive delete targeting root, home, current directory, wildcard, or credentials.",
+        reason: "已拦截高危递归删除命令（指向系统根目录、主目录、通配符或凭据目录）。",
     },
-    Rule {
+    BuiltinRule {
         id: "CAGE-002",
-        decision: GuardDecision::Block,
+        name: "数据库破坏与清库拦截",
+        description: "阻断 DROP DATABASE/TABLE、TRUNCATE TABLE、prisma reset --force 与 supabase db reset",
+        default_decision: GuardDecision::Block,
         pattern: r"(?i)\b(drop\s+(database|table|schema)|truncate\s+table|prisma\s+migrate\s+reset\s+--force|supabase\s+db\s+reset)\b",
-        reason: "Destructive database schema/data wipe command intercepted.",
+        reason: "已拦截破坏性数据库清库/删表指令。",
     },
-    Rule {
+    BuiltinRule {
         id: "CAGE-003",
-        decision: GuardDecision::Block,
+        name: "云端生产资源/卷销毁拦截",
+        description: "阻断 railway volume delete / volumeDelete / fly destroy / terraform destroy / s3 rb --force",
+        default_decision: GuardDecision::Block,
         pattern: r"(?i)(volumeDelete|railway\s+volume\s+delete|fly(\s+apps)?\s+destroy|terraform\s+destroy|aws\s+s3\s+rb\s+.*--force|kubectl\s+delete\s+(ns|namespace))",
-        reason: "Cloud infrastructure / production volume destruction command intercepted (PocketOS-class risk).",
+        reason: "已拦截云端生产卷或集群销毁操作（防止 PocketOS 式 9 秒删库事故）。",
     },
-    Rule {
+    BuiltinRule {
         id: "CAGE-004",
-        decision: GuardDecision::Block,
+        name: "私钥与 .env 网络外传拦截",
+        description: "阻断 curl / wget / nc 外传 .env、~/.ssh、~/.aws/credentials 或 ~/.claude.json",
+        default_decision: GuardDecision::Block,
         pattern: r"(?i)(curl|wget|nc|ncat|http)\b.*(\.env\b|\.ssh/|\.aws/credentials|\.claude\.json|id_rsa|id_ed25519)",
-        reason: "Potential outbound secret/credential exfiltration over network.",
+        reason: "已拦截疑似将本地凭据或 .env 外传到外部网络的命令。",
     },
-    Rule {
+    BuiltinRule {
         id: "CAGE-005",
-        decision: GuardDecision::Block,
+        name: "凭据文件直读拦截",
+        description: "阻断命令行直接读取或复制 SSH 私钥、AWS 凭据、.claude.json 与 .netrc",
+        default_decision: GuardDecision::Block,
         pattern: r"(?i)\b(cat|less|more|head|tail|cp|mv|scp|tar|zip|base64)\b.*(~/\.ssh/id_|/\.ssh/id_|~/\.aws/credentials|/\.aws/credentials|~/\.claude\.json|/\.claude\.json|~/\.netrc)",
-        reason: "Direct command-line read/copy of sensitive private keys or AI credentials.",
+        reason: "已拦截对私钥或敏感 AI 凭据文件的直接读取/拷贝操作。",
     },
-    Rule {
+    BuiltinRule {
         id: "CAGE-006",
-        decision: GuardDecision::Block,
+        name: "远程脚本直 piped 执行拦截",
+        description: "阻断 curl ... | bash / wget ... | sh 等未审计远程脚本执行",
+        default_decision: GuardDecision::Block,
         pattern: r"(?i)(curl|wget)\s+[^\n|]+\|\s*(sudo\s+)?(sh|bash|zsh)\b",
-        reason: "Piping remote script directly into a shell (`curl | sh`) is blocked by default.",
+        reason: "已拦截直接通过管道执行远程脚本（curl | sh）。",
     },
-    Rule {
+    BuiltinRule {
         id: "CAGE-007",
-        decision: GuardDecision::Warn,
+        name: "Git 强推与硬重置保护",
+        description: "拦截或告警 git push --force、git reset --hard 与 git clean -fdx",
+        default_decision: GuardDecision::Warn,
         pattern: r"(?i)\bgit\s+(push\s+.*(--force|-f)\b|reset\s+--hard\b|clean\s+-[a-z]*f[a-z]*d)",
-        reason: "Potentially destructive Git history/working-tree overwrite detected.",
+        reason: "检测到可能覆盖提交历史或工作区的 Git 强推/硬重置操作。",
+    },
+    BuiltinRule {
+        id: "CAGE-009",
+        name: "护栏配置防篡改自保护",
+        description: "阻断 Agent 自行修改 ~/.claude/settings.json 或 ~/.config/cage/ 绕过安全护栏",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)(>|>>|sed\s+-i|tee|rm|mv|cp|python|node)\b.*(\.claude/settings\.json|\.config/cage/)",
+        reason: "已拦截 Agent 修改 Claude 钩子或 Cage 护栏配置文件的企图。",
     },
 ];
 
-/// Evaluate a shell command string against deterministic runtime guard rules.
+fn effective_decision(rule_id: &str, default: GuardDecision, overrides: &std::collections::HashMap<String, String>) -> Option<GuardDecision> {
+    match overrides.get(rule_id).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("block") => Some(GuardDecision::Block),
+        Some("warn") => Some(GuardDecision::Warn),
+        Some("off") => None,
+        _ => Some(default),
+    }
+}
+
+pub fn list_guard_rules() -> Vec<GuardRuleInfo> {
+    let cfg = load_config();
+    let mut out = Vec::new();
+
+    for r in COMMAND_RULES {
+        let def_str = match r.default_decision {
+            GuardDecision::Block => "block",
+            GuardDecision::Warn => "warn",
+            GuardDecision::Allow => "off",
+        };
+        let cur = cfg
+            .rule_overrides
+            .get(r.id)
+            .cloned()
+            .unwrap_or_else(|| def_str.to_string());
+        out.push(GuardRuleInfo {
+            id: r.id.into(),
+            name: r.name.into(),
+            description: r.description.into(),
+            pattern: r.pattern.into(),
+            default_mode: def_str.into(),
+            current_mode: cur,
+            is_custom: false,
+        });
+    }
+
+    for cr in &cfg.custom_rules {
+        let cur = if !cr.enabled {
+            "off".to_string()
+        } else {
+            cr.decision.clone()
+        };
+        out.push(GuardRuleInfo {
+            id: cr.id.clone(),
+            name: cr.name.clone(),
+            description: cr.reason.clone(),
+            pattern: cr.pattern.clone(),
+            default_mode: cr.decision.clone(),
+            current_mode: cur,
+            is_custom: true,
+        });
+    }
+
+    out
+}
+
+pub fn set_rule_mode(rule_id: &str, mode: &str) -> Result<Vec<GuardRuleInfo>> {
+    let clean_mode = mode.trim().to_ascii_lowercase();
+    if !matches!(clean_mode.as_str(), "block" | "warn" | "off") {
+        return Err(CageError::SafetyBlocked(format!("不支持的规则模式: {mode}")));
+    }
+    let mut cfg = load_config();
+    if let Some(cr) = cfg.custom_rules.iter_mut().find(|r| r.id == rule_id) {
+        if clean_mode == "off" {
+            cr.enabled = false;
+        } else {
+            cr.enabled = true;
+            cr.decision = clean_mode;
+        }
+    } else {
+        cfg.rule_overrides.insert(rule_id.to_string(), clean_mode);
+    }
+    save_config(&cfg)?;
+    Ok(list_guard_rules())
+}
+
+pub fn add_custom_rule(name: &str, pattern: &str, decision: &str, reason: &str) -> Result<Vec<GuardRuleInfo>> {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return Err(CageError::SafetyBlocked("正则表达式不能为空".into()));
+    }
+    Regex::new(p).map_err(|e| CageError::SafetyBlocked(format!("无效正则表达式: {e}")))?;
+
+    let dec = if decision.eq_ignore_ascii_case("warn") {
+        "warn"
+    } else {
+        "block"
+    };
+    let mut cfg = load_config();
+    let next_num = cfg.custom_rules.len() + 1;
+    let id = format!("CUSTOM-{next_num:03}");
+    cfg.custom_rules.push(CustomGuardRule {
+        id,
+        name: if name.trim().is_empty() { "自定义拦截规则".into() } else { name.trim().into() },
+        pattern: p.into(),
+        decision: dec.into(),
+        reason: if reason.trim().is_empty() { "命中用户自定义安全规则。".into() } else { reason.trim().into() },
+        enabled: true,
+    });
+    save_config(&cfg)?;
+    Ok(list_guard_rules())
+}
+
+pub fn delete_custom_rule(rule_id: &str) -> Result<Vec<GuardRuleInfo>> {
+    let mut cfg = load_config();
+    cfg.custom_rules.retain(|r| r.id != rule_id);
+    save_config(&cfg)?;
+    Ok(list_guard_rules())
+}
+
 pub fn evaluate_command(command: &str) -> GuardVerdict {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return GuardVerdict {
             decision: GuardDecision::Allow,
             rule_id: None,
-            reason: "Empty command".into(),
+            reason: "空命令".into(),
             matched_excerpt: None,
         };
     }
 
+    let cfg = load_config();
     let mut first_warn: Option<GuardVerdict> = None;
 
     for rule in COMMAND_RULES {
+        let Some(dec) = effective_decision(rule.id, rule.default_decision, &cfg.rule_overrides) else {
+            continue;
+        };
         if let Ok(re) = Regex::new(rule.pattern) {
             if let Some(m) = re.find(trimmed) {
                 let verdict = GuardVerdict {
-                    decision: rule.decision,
+                    decision: dec,
                     rule_id: Some(rule.id.to_string()),
                     reason: rule.reason.to_string(),
                     matched_excerpt: Some(m.as_str().to_string()),
                 };
-                if rule.decision == GuardDecision::Block {
+                if dec == GuardDecision::Block {
+                    return verdict;
+                }
+                if first_warn.is_none() {
+                    first_warn = Some(verdict);
+                }
+            }
+        }
+    }
+
+    for cr in &cfg.custom_rules {
+        if !cr.enabled {
+            continue;
+        }
+        let dec = if cr.decision == "warn" {
+            GuardDecision::Warn
+        } else {
+            GuardDecision::Block
+        };
+        if let Ok(re) = Regex::new(&cr.pattern) {
+            if let Some(m) = re.find(trimmed) {
+                let verdict = GuardVerdict {
+                    decision: dec,
+                    rule_id: Some(cr.id.clone()),
+                    reason: cr.reason.clone(),
+                    matched_excerpt: Some(m.as_str().to_string()),
+                };
+                if dec == GuardDecision::Block {
                     return verdict;
                 }
                 if first_warn.is_none() {
@@ -138,53 +323,55 @@ pub fn evaluate_command(command: &str) -> GuardVerdict {
     first_warn.unwrap_or(GuardVerdict {
         decision: GuardDecision::Allow,
         rule_id: None,
-        reason: "No destructive or credential-theft patterns matched.".into(),
+        reason: "未命中高危破坏或凭据窃取规则，安全放行。".into(),
         matched_excerpt: None,
     })
 }
 
-/// Evaluate a file path accessed by an AI agent tool (`Read`, `Write`, `Edit`).
 pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
     let p = file_path.trim().replace('\\', "/");
     let lower = p.to_ascii_lowercase();
+    let cfg = load_config();
 
     let blocked_patterns = [
-        ("/.ssh/id_", "SSH private key"),
-        ("~/.ssh/id_", "SSH private key"),
-        ("/.aws/credentials", "AWS credentials"),
-        ("~/.aws/credentials", "AWS credentials"),
-        ("/.claude.json", "Claude Code credential/config store"),
-        ("~/.claude.json", "Claude Code credential/config store"),
-        ("/.netrc", "netrc credentials"),
-        ("/.gnupg/", "GPG keyring"),
+        ("/.ssh/id_", "SSH 私钥"),
+        ("~/.ssh/id_", "SSH 私钥"),
+        ("/.aws/credentials", "AWS 凭据文件"),
+        ("~/.aws/credentials", "AWS 凭据文件"),
+        ("/.claude.json", "Claude Code 凭据配置"),
+        ("~/.claude.json", "Claude Code 凭据配置"),
+        ("/.netrc", "netrc 凭据"),
+        ("/.gnupg/", "GPG 密钥环"),
     ];
 
-    for (needle, label) in blocked_patterns {
-        if lower.contains(needle) && !lower.ends_with(".pub") {
+    if let Some(dec) = effective_decision("CAGE-005", GuardDecision::Block, &cfg.rule_overrides) {
+        for (needle, label) in blocked_patterns {
+            if lower.contains(needle) && !lower.ends_with(".pub") {
+                return GuardVerdict {
+                    decision: dec,
+                    rule_id: Some("CAGE-005".into()),
+                    reason: format!("已拦截对敏感凭据文件（{label}）的访问。"),
+                    matched_excerpt: Some(p),
+                };
+            }
+        }
+    }
+
+    if let Some(dec) = effective_decision("CAGE-009", GuardDecision::Block, &cfg.rule_overrides) {
+        if lower.contains("/.claude/settings.json")
+            || lower.contains("~/.claude/settings.json")
+            || lower.contains("/.config/cage/")
+            || lower.contains("~/.config/cage/")
+        {
             return GuardVerdict {
-                decision: GuardDecision::Block,
-                rule_id: Some("CAGE-005".into()),
-                reason: format!("Access to sensitive credential file ({label}) is blocked by cage."),
+                decision: dec,
+                rule_id: Some("CAGE-009".into()),
+                reason: "已拦截对 Claude 钩子或 Cage 护栏配置文件的篡改访问。".into(),
                 matched_excerpt: Some(p),
             };
         }
     }
 
-    // Self-protection: prevent AI agents from disabling Cage hooks or tampering with Guard config
-    if lower.contains("/.claude/settings.json")
-        || lower.contains("~/.claude/settings.json")
-        || lower.contains("/.config/cage/")
-        || lower.contains("~/.config/cage/")
-    {
-        return GuardVerdict {
-            decision: GuardDecision::Block,
-            rule_id: Some("CAGE-009".into()),
-            reason: "Agent tampering with Claude hooks or Cage guardrail configuration is blocked.".into(),
-            matched_excerpt: Some(p),
-        };
-    }
-
-    // Warn on .env (allow .env.example / .env.sample / .env.template)
     let file_name = std::path::Path::new(&lower)
         .file_name()
         .and_then(|s| s.to_str())
@@ -197,7 +384,7 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
         return GuardVerdict {
             decision: GuardDecision::Warn,
             rule_id: Some("CAGE-008".into()),
-            reason: "Agent is accessing a live .env secrets file — verify no secrets are leaked.".into(),
+            reason: "Agent 正在读取真实 .env 环境变量文件，请确认不会泄露密钥。".into(),
             matched_excerpt: Some(p),
         };
     }
@@ -205,13 +392,11 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
     GuardVerdict {
         decision: GuardDecision::Allow,
         rule_id: None,
-        reason: "File path is outside protected credential zones.".into(),
+        reason: "目标文件位于安全工作区内。".into(),
         matched_excerpt: None,
     }
 }
 
-/// Handle a Claude Code `PreToolUse` hook JSON payload received on stdin.
-/// Returns `(should_block, optional_stdout_json, verdict)`.
 pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<String>, GuardVerdict)> {
     let payload: Value = serde_json::from_str(raw_stdin)?;
     let tool_name = payload
@@ -221,7 +406,7 @@ pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<Str
     let input = payload.get("tool_input").unwrap_or(&Value::Null);
 
     let (verdict, excerpt) = match tool_name {
-        "Bash" | "bash" | "shell" | "run_command" => {
+        "Bash" | "bash" | "shell" | "run_command" | "run_shell_command" => {
             let cmd = input
                 .get("command")
                 .or_else(|| input.get("cmd"))
@@ -229,7 +414,7 @@ pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<Str
                 .unwrap_or("");
             (evaluate_command(cmd), truncate_excerpt(cmd, 120))
         }
-        "Read" | "Write" | "Edit" | "MultiEdit" => {
+        "Read" | "Write" | "Edit" | "MultiEdit" | "write_file" | "replace" => {
             let path = input
                 .get("file_path")
                 .or_else(|| input.get("path"))
@@ -241,7 +426,7 @@ pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<Str
             GuardVerdict {
                 decision: GuardDecision::Allow,
                 rule_id: None,
-                reason: format!("Tool '{tool_name}' permitted."),
+                reason: format!("工具 '{tool_name}' 放行。"),
                 matched_excerpt: None,
             },
             String::new(),
@@ -266,12 +451,33 @@ pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<Str
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": format!("[{rule_id}] {}", verdict.reason)
-            }
+            },
+            "decision": "deny",
+            "permission": "deny",
+            "reason": format!("[{rule_id}] {}", verdict.reason)
         });
         Ok((true, Some(deny_json.to_string()), verdict))
     } else {
         Ok((false, None, verdict))
     }
+}
+
+/// Resolve an absolute executable path for `cage` if installed locally so agent subshells never hit PATH errors.
+pub fn resolve_cage_cli_command() -> String {
+    let mut candidates: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin/cage"),
+        PathBuf::from("/usr/local/bin/cage"),
+    ];
+    if let Some(h) = dirs::home_dir() {
+        candidates.push(h.join(".local/bin/cage"));
+        candidates.push(h.join(".cargo/bin/cage"));
+    }
+    for c in candidates {
+        if c.exists() {
+            return format!("{} guard hook", c.display());
+        }
+    }
+    "cage guard hook".to_string()
 }
 
 fn claude_settings_path() -> Result<PathBuf> {
@@ -291,28 +497,10 @@ pub fn claude_hook_status() -> HookStatus {
         }
     };
     let display_path = path.display().to_string();
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => {
-            return HookStatus {
-                settings_path: display_path,
-                installed: false,
-                hook_command: None,
-            }
-        }
-    };
-    let val: Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => {
-            return HookStatus {
-                settings_path: display_path,
-                installed: false,
-                hook_command: None,
-            }
-        }
-    };
-
-    let found_cmd = find_existing_cage_hook(&val);
+    let found_cmd = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| find_existing_cage_hook(&v, "PreToolUse"));
     HookStatus {
         settings_path: display_path,
         installed: found_cmd.is_some(),
@@ -320,10 +508,51 @@ pub fn claude_hook_status() -> HookStatus {
     }
 }
 
-fn find_existing_cage_hook(val: &Value) -> Option<String> {
-    let pre = val.get("hooks")?.get("PreToolUse")?.as_array()?;
-    for group in pre {
-        if let Some(hooks) = group.get("hooks").and_then(|v| v.as_array()) {
+/// Inspect hook status across all 4 major AI coding agents (Claude Code, Cursor, Gemini CLI, Codex CLI).
+pub fn list_agent_hooks() -> Vec<AgentHookInfo> {
+    let home = match dirs::home_dir() {
+        Some(h) => h,
+        None => return vec![],
+    };
+
+    let specs = [
+        ("claude", "Claude Code", home.join(".claude").join("settings.json"), "PreToolUse"),
+        ("cursor", "Cursor", home.join(".cursor").join("hooks.json"), "beforeShellExecution"),
+        ("gemini", "Gemini CLI", home.join(".gemini").join("settings.json"), "BeforeTool"),
+        ("codex", "Codex CLI", home.join(".codex").join("hooks.json"), "PreToolUse"),
+    ];
+
+    specs
+        .into_iter()
+        .map(|(id, name, path, event_key)| {
+            let exists = path.exists();
+            let cmd = fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| find_existing_cage_hook(&v, event_key));
+            AgentHookInfo {
+                agent_id: id.into(),
+                agent_name: name.into(),
+                config_path: path.display().to_string(),
+                config_exists: exists,
+                installed: cmd.is_some(),
+                hook_command: cmd,
+            }
+        })
+        .collect()
+}
+
+fn find_existing_cage_hook(val: &Value, event_key: &str) -> Option<String> {
+    let arr = val.get("hooks")?.get(event_key)?.as_array()?;
+    for item in arr {
+        // Cursor format: `{ "command": "..." }` directly inside array
+        if let Some(cmd) = item.get("command").and_then(|v| v.as_str()) {
+            if cmd.contains("cage") && cmd.contains("guard hook") {
+                return Some(cmd.to_string());
+            }
+        }
+        // Claude / Gemini / Codex format: `{ "matcher": "...", "hooks": [{ "command": "..." }] }`
+        if let Some(hooks) = item.get("hooks").and_then(|v| v.as_array()) {
             for h in hooks {
                 if let Some(cmd) = h.get("command").and_then(|v| v.as_str()) {
                     if cmd.contains("cage") && cmd.contains("guard hook") {
@@ -336,58 +565,98 @@ fn find_existing_cage_hook(val: &Value) -> Option<String> {
     None
 }
 
-/// Safely register `cage guard hook` into `~/.claude/settings.json` under `hooks.PreToolUse`.
-/// Always creates a timestamped backup before writing unless `dry_run` is true.
 pub fn install_claude_hook(dry_run: bool, cage_bin_path: Option<&str>) -> Result<HookInstallResult> {
-    let path = claude_settings_path()?;
-    let display_path = path.display().to_string();
+    install_agent_hook("claude", dry_run, cage_bin_path)
+}
+
+pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
+    uninstall_agent_hook("claude", dry_run)
+}
+
+/// Install Cage guardrail hook for any supported agent: `claude` | `cursor` | `gemini` | `codex`.
+pub fn install_agent_hook(
+    agent_id: &str,
+    dry_run: bool,
+    cage_bin_path: Option<&str>,
+) -> Result<HookInstallResult> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位主目录".into()))?;
     let hook_command = match cage_bin_path {
         Some(bin) => format!("{bin} guard hook"),
-        None => "cage guard hook".to_string(),
+        None => resolve_cage_cli_command(),
     };
 
+    let (path, event_key, entry, is_gemini, is_cursor) = match agent_id {
+        "claude" => (
+            home.join(".claude").join("settings.json"),
+            "PreToolUse",
+            json!({
+                "matcher": "Bash|Read|Write|Edit|MultiEdit",
+                "hooks": [{ "type": "command", "command": hook_command, "timeout": 30 }]
+            }),
+            false,
+            false,
+        ),
+        "codex" => (
+            home.join(".codex").join("hooks.json"),
+            "PreToolUse",
+            json!({
+                "matcher": "Bash|apply_patch",
+                "hooks": [{ "type": "command", "command": hook_command, "timeout": 30 }]
+            }),
+            false,
+            false,
+        ),
+        "cursor" => (
+            home.join(".cursor").join("hooks.json"),
+            "beforeShellExecution",
+            json!({
+                "command": hook_command,
+                "failClosed": true
+            }),
+            false,
+            true,
+        ),
+        "gemini" => (
+            home.join(".gemini").join("settings.json"),
+            "BeforeTool",
+            json!({
+                "matcher": "run_shell_command|write_file|replace",
+                "sequential": true,
+                "hooks": [{ "name": "cage-guard", "type": "command", "command": hook_command, "timeout": 30000 }]
+            }),
+            true,
+            false,
+        ),
+        _ => return Err(CageError::NotFound(format!("不支持的 Agent: {agent_id}"))),
+    };
+
+    let display_path = path.display().to_string();
     let mut root: Value = if path.exists() {
         let text = fs::read_to_string(&path)?;
-        if text.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&text)?
-        }
+        if text.trim().is_empty() { json!({}) } else { serde_json::from_str(&text)? }
     } else {
         json!({})
     };
 
-    if let Some(existing) = find_existing_cage_hook(&root) {
+    if let Some(existing) = find_existing_cage_hook(&root, event_key) {
         return Ok(HookInstallResult {
             settings_path: display_path,
             dry_run,
             already_installed: true,
             backup_path: None,
             hook_command: existing,
-            message: "cage PreToolUse hook is already installed in ~/.claude/settings.json.".into(),
+            message: format!("{agent_id} 护栏钩子已处于生效状态。"),
         });
     }
 
-    let entry = json!({
-        "matcher": "Bash|Read|Write|Edit|MultiEdit",
-        "hooks": [
-            {
-                "type": "command",
-                "command": hook_command
-            }
-        ]
-    });
-
     if dry_run {
         return Ok(HookInstallResult {
-            settings_path: display_path,
+            settings_path: display_path.clone(),
             dry_run: true,
             already_installed: false,
             backup_path: None,
             hook_command: hook_command.clone(),
-            message: format!(
-                "Dry-run: would back up ~/.claude/settings.json and register PreToolUse hook `{hook_command}`."
-            ),
+            message: format!("安全演练：将自动备份 {display_path} 并注册 `{hook_command}` 到 {event_key}。"),
         });
     }
 
@@ -397,7 +666,9 @@ pub fn install_claude_hook(dry_run: bool, cage_bin_path: Option<&str>) -> Result
 
     let backup_path = if path.exists() {
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
-        let bak = path.with_extension(format!("json.cage-bak-{stamp}"));
+        let bak_dir = home.join(".config").join("cage").join("backups");
+        let _ = fs::create_dir_all(&bak_dir);
+        let bak = bak_dir.join(format!("{agent_id}-hooks.{stamp}.bak"));
         fs::copy(&path, &bak)?;
         Some(bak.display().to_string())
     } else {
@@ -406,24 +677,30 @@ pub fn install_claude_hook(dry_run: bool, cage_bin_path: Option<&str>) -> Result
 
     let root_obj = root
         .as_object_mut()
-        .ok_or_else(|| CageError::Command("~/.claude/settings.json is not a JSON object".into()))?;
+        .ok_or_else(|| CageError::Command("目标配置文件不是有效的 JSON 对象".into()))?;
+    if is_cursor {
+        root_obj.entry("version").or_insert_with(|| json!(1));
+    }
+    if is_gemini {
+        root_obj
+            .entry("hooksConfig")
+            .or_insert_with(|| json!({ "enabled": true }));
+    }
+
     let hooks_obj = root_obj
         .entry("hooks")
         .or_insert_with(|| json!({}))
         .as_object_mut()
-        .ok_or_else(|| CageError::Command("`hooks` field in settings.json is not an object".into()))?;
-    let pre_arr = hooks_obj
-        .entry("PreToolUse")
+        .ok_or_else(|| CageError::Command("`hooks` 字段格式异常".into()))?;
+    let arr = hooks_obj
+        .entry(event_key)
         .or_insert_with(|| json!([]))
         .as_array_mut()
-        .ok_or_else(|| {
-            CageError::Command("`hooks.PreToolUse` field in settings.json is not an array".into())
-        })?;
+        .ok_or_else(|| CageError::Command(format!("`hooks.{event_key}` 不是数组")))?;
 
-    pre_arr.push(entry);
+    arr.push(entry);
 
-    let pretty = serde_json::to_string_pretty(&root)?;
-    fs::write(&path, format!("{pretty}\n"))?;
+    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
 
     Ok(HookInstallResult {
         settings_path: display_path,
@@ -431,13 +708,20 @@ pub fn install_claude_hook(dry_run: bool, cage_bin_path: Option<&str>) -> Result
         already_installed: false,
         backup_path,
         hook_command,
-        message: "Installed cage PreToolUse guard hook into ~/.claude/settings.json.".into(),
+        message: format!("已为 {agent_id} 成功安装 Cage 护栏钩子（原配置已自动备份）。"),
     })
 }
 
-/// Safely remove `cage guard hook` from `~/.claude/settings.json` (creates timestamped backup first).
-pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
-    let path = claude_settings_path()?;
+pub fn uninstall_agent_hook(agent_id: &str, dry_run: bool) -> Result<HookInstallResult> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位主目录".into()))?;
+    let (path, event_key) = match agent_id {
+        "claude" => (home.join(".claude").join("settings.json"), "PreToolUse"),
+        "codex" => (home.join(".codex").join("hooks.json"), "PreToolUse"),
+        "cursor" => (home.join(".cursor").join("hooks.json"), "beforeShellExecution"),
+        "gemini" => (home.join(".gemini").join("settings.json"), "BeforeTool"),
+        _ => return Err(CageError::NotFound(format!("不支持的 Agent: {agent_id}"))),
+    };
+
     let display_path = path.display().to_string();
     if !path.exists() {
         return Ok(HookInstallResult {
@@ -446,13 +730,13 @@ pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
             already_installed: false,
             backup_path: None,
             hook_command: String::new(),
-            message: "~/.claude/settings.json not found; nothing to uninstall.".into(),
+            message: format!("{agent_id} 配置文件不存在，无需卸载。"),
         });
     }
 
     let text = fs::read_to_string(&path)?;
     let mut root: Value = serde_json::from_str(&text)?;
-    let existing = match find_existing_cage_hook(&root) {
+    let existing = match find_existing_cage_hook(&root, event_key) {
         Some(c) => c,
         None => {
             return Ok(HookInstallResult {
@@ -461,7 +745,7 @@ pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
                 already_installed: false,
                 backup_path: None,
                 hook_command: String::new(),
-                message: "cage PreToolUse hook is not currently installed.".into(),
+                message: format!("{agent_id} 当前未安装 Cage 护栏钩子。"),
             });
         }
     };
@@ -473,25 +757,32 @@ pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
             already_installed: true,
             backup_path: None,
             hook_command: existing,
-            message: "Dry-run: would back up ~/.claude/settings.json and remove cage PreToolUse hook.".into(),
+            message: format!("安全演练：将备份配置并移除 {agent_id} 的 Cage 护栏钩子。"),
         });
     }
 
     let stamp = Utc::now().format("%Y%m%d%H%M%S");
-    let bak = path.with_extension(format!("json.cage-bak-{stamp}"));
+    let bak_dir = home.join(".config").join("cage").join("backups");
+    let _ = fs::create_dir_all(&bak_dir);
+    let bak = bak_dir.join(format!("{agent_id}-hooks-uninstall.{stamp}.bak"));
     fs::copy(&path, &bak)?;
 
-    if let Some(pre) = root
+    if let Some(arr) = root
         .get_mut("hooks")
-        .and_then(|v| v.get_mut("PreToolUse"))
+        .and_then(|v| v.get_mut(event_key))
         .and_then(|v| v.as_array_mut())
     {
-        pre.retain(|group| {
-            let has_cage = group
+        arr.retain(|item| {
+            let direct = item
+                .get("command")
+                .and_then(|c| c.as_str())
+                .map(|s| s.contains("cage") && s.contains("guard hook"))
+                .unwrap_or(false);
+            let nested = item
                 .get("hooks")
                 .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter().any(|h| {
+                .map(|sub| {
+                    sub.iter().any(|h| {
                         h.get("command")
                             .and_then(|c| c.as_str())
                             .map(|s| s.contains("cage") && s.contains("guard hook"))
@@ -499,12 +790,11 @@ pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
                     })
                 })
                 .unwrap_or(false);
-            !has_cage
+            !direct && !nested
         });
     }
 
-    let pretty = serde_json::to_string_pretty(&root)?;
-    fs::write(&path, format!("{pretty}\n"))?;
+    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
 
     Ok(HookInstallResult {
         settings_path: display_path,
@@ -512,7 +802,7 @@ pub fn uninstall_claude_hook(dry_run: bool) -> Result<HookInstallResult> {
         already_installed: false,
         backup_path: Some(bak.display().to_string()),
         hook_command: existing,
-        message: "Removed cage PreToolUse guard hook from ~/.claude/settings.json.".into(),
+        message: format!("已卸载 {agent_id} 的 Cage 护栏钩子。"),
     })
 }
 
@@ -534,7 +824,6 @@ pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
     Ok(())
 }
 
-/// Read the latest `limit` persisted guard interception events (newest first).
 pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
     let path = match guard_events_path() {
         Some(p) if p.exists() => p,
@@ -587,11 +876,16 @@ mod tests {
     }
 
     #[test]
-    fn claude_hook_blocks_private_key_read() {
+    fn claude_hook_blocks_private_key_and_self_tamper() {
         let input = r#"{"tool_name":"Read","tool_input":{"file_path":"/Users/dev/.ssh/id_ed25519"}}"#;
         let (blocked, out_json, verdict) = evaluate_claude_hook_payload(input).unwrap();
         assert!(blocked);
         assert_eq!(verdict.rule_id.as_deref(), Some("CAGE-005"));
         assert!(out_json.unwrap().contains("deny"));
+
+        let tamper = r#"{"tool_name":"Write","tool_input":{"file_path":"/Users/dev/.claude/settings.json"}}"#;
+        let (blocked2, _, verdict2) = evaluate_claude_hook_payload(tamper).unwrap();
+        assert!(blocked2);
+        assert_eq!(verdict2.rule_id.as_deref(), Some("CAGE-009"));
     }
 }

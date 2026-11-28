@@ -1,8 +1,11 @@
 pub mod audit;
+pub mod cleaner;
+pub mod config;
 pub mod cost;
 pub mod guard;
 pub mod mcp;
 pub mod ports;
+pub mod system;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -29,18 +32,29 @@ pub type Result<T> = std::result::Result<T, CageError>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub generated_at: DateTime<Utc>,
+    pub system: system::SystemMetrics,
     pub ports: Vec<ports::PortEntry>,
     pub dev_port_count: usize,
     pub total_dev_memory_bytes: u64,
     pub today_cost_usd: f64,
+    pub active_block_5h: cost::ActiveBlock5h,
     pub cost_7d: cost::CostReport,
     pub cost_30d: cost::CostReport,
     pub audit: audit::AuditReport,
+    pub mcp_overview: mcp::McpOverview,
+    pub cleaner: cleaner::CleanerReport,
     pub guard_installed: bool,
+    pub agent_hooks: Vec<guard::AgentHookInfo>,
+    pub guard_rules: Vec<guard::GuardRuleInfo>,
     pub guard_events: Vec<guard::GuardEvent>,
+    pub installed_apps: Vec<system::InstalledApp>,
+    pub config: config::CageConfig,
+    pub autostart_enabled: bool,
 }
 
 pub fn collect_status(cwd: Option<&Path>) -> StatusSnapshot {
+    let cfg = config::load_config();
+    let sys_metrics = system::sample_system_metrics();
     let all_ports = ports::scan_ports(false).unwrap_or_default();
     let dev_ports: Vec<&ports::PortEntry> = all_ports.iter().filter(|p| p.is_dev).collect();
     let dev_port_count = dev_ports.len();
@@ -68,22 +82,36 @@ pub fn collect_status(cwd: Option<&Path>) -> StatusSnapshot {
         }
     }
 
-    // Single-pass offline log analysis for today, 7d, and 30d windows
-    let (cost_today, cost_7d, cost_30d) = cost::analyze_cost_windows();
+    let (cost_today, cost_7d, cost_30d, active_block_5h) = cost::analyze_cost_windows(&cfg);
     let audit_report = audit::run_audit_multi(&workspace_dirs);
-    let guard_status = guard::claude_hook_status();
-    let guard_events = guard::read_guard_events(25);
+    let mcp_overview = mcp::get_mcp_overview();
+    let cleaner_report = cleaner::scan_caches();
+    let agent_hooks = guard::list_agent_hooks();
+    let guard_installed = agent_hooks.iter().any(|h| h.installed);
+    let guard_rules = guard::list_guard_rules();
+    let guard_events = guard::read_guard_events(30);
+    let installed_apps = system::detect_installed_apps();
+    let autostart_enabled = system::autostart_status();
 
     StatusSnapshot {
         generated_at: Utc::now(),
+        system: sys_metrics,
         ports: all_ports,
         dev_port_count,
         total_dev_memory_bytes,
         today_cost_usd: cost_today.total.cost_usd,
+        active_block_5h,
         cost_7d,
         cost_30d,
         audit: audit_report,
-        guard_installed: guard_status.installed,
+        mcp_overview,
+        cleaner: cleaner_report,
+        guard_installed,
+        agent_hooks,
+        guard_rules,
         guard_events,
+        installed_apps,
+        config: cfg,
+        autostart_enabled,
     }
 }

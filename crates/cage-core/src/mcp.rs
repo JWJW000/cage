@@ -3,7 +3,10 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManagedMcpServer {
@@ -15,6 +18,31 @@ pub struct ManagedMcpServer {
     pub command_or_url: String,
     pub enabled: bool,
     pub risk_flags: Vec<String>,
+    pub estimated_tokens: u32,
+    pub tool_count_est: u32,
+    pub health: String, // "online" | "offline" | "disabled" | "unknown"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillRuleItem {
+    pub name: String,
+    pub source: String,
+    pub kind: String, // "skill" | "rule"
+    pub path: String,
+    pub size_bytes: u64,
+    pub estimated_tokens: u32,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpOverview {
+    pub servers: Vec<ManagedMcpServer>,
+    pub enabled_count: usize,
+    pub total_raw_tokens: u32,
+    pub effective_tokens: u32,
+    pub tool_search_enabled: bool,
+    pub duplicate_browser_warning: bool,
+    pub skills: Vec<SkillRuleItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +203,12 @@ fn json_entry_to_managed(
     };
 
     let risk_flags = quick_risk_flags(name, &command_or_url, &args, cfg.get("env").and_then(|v| v.as_object()));
+    let (tool_count_est, estimated_tokens) = estimate_mcp_token_tax(name, &command_or_url, &args);
+    let health = if !enabled {
+        "disabled".to_string()
+    } else {
+        probe_mcp_health(&transport, &command_or_url, cmd)
+    };
 
     ManagedMcpServer {
         source: spec.label.to_string(),
@@ -185,6 +219,9 @@ fn json_entry_to_managed(
         command_or_url,
         enabled,
         risk_flags,
+        estimated_tokens,
+        tool_count_est,
+        health,
     }
 }
 
@@ -222,6 +259,12 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
                 ("stdio".to_string(), format!("{cmd} {}", args.join(" ")))
             };
             let risk_flags = quick_risk_flags(name, &command_or_url, &args, None);
+            let (tool_count_est, estimated_tokens) = estimate_mcp_token_tax(name, &command_or_url, &args);
+            let health = if !enabled {
+                "disabled".to_string()
+            } else {
+                probe_mcp_health(&transport, &command_or_url, cmd)
+            };
             out.push(ManagedMcpServer {
                 source: spec.label.to_string(),
                 source_id: spec.id.to_string(),
@@ -231,6 +274,9 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
                 command_or_url,
                 enabled,
                 risk_flags,
+                estimated_tokens,
+                tool_count_est,
+                health,
             });
         }
     }
@@ -257,19 +303,19 @@ fn quick_risk_flags(
             }
         }
         if !secrets.is_empty() {
-            flags.push(format!("inline-secret({})", secrets.join(",")));
+            flags.push(format!("明文密钥({})", secrets.join(",")));
         }
     }
     if args.iter().any(|a| matches!(a.trim(), "/" | "~" | "$HOME")) {
-        flags.push("broad-fs-root".into());
+        flags.push("全盘读写".into());
     }
     if lc.starts_with("http://") && !lc.starts_with("http://127.0.0.1") && !lc.starts_with("http://localhost") {
-        flags.push("plaintext-http".into());
+        flags.push("明文 HTTP".into());
     }
     if ln.contains("computer-use") {
-        flags.push("desktop-control".into());
+        flags.push("桌面操控".into());
     } else if ln.contains("shell") || ln.contains("terminal") || ln.contains("bash") || ln.contains("repl") {
-        flags.push("shell-or-repl-exec".into());
+        flags.push("脚本执行".into());
     }
     flags
 }
@@ -717,9 +763,328 @@ fn create_backup(path: &Path) -> Result<String> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".into());
+    if let Some(home) = dirs::home_dir() {
+        let bak_dir = home.join(".config").join("cage").join("backups");
+        if fs::create_dir_all(&bak_dir).is_ok() {
+            let bak = bak_dir.join(format!("{fname}.{stamp}.bak"));
+            fs::copy(path, &bak)?;
+            return Ok(bak.display().to_string());
+        }
+    }
     let bak = path.with_file_name(format!("{fname}.cage-bak-{stamp}"));
     fs::copy(path, &bak)?;
     Ok(bak.display().to_string())
+}
+
+/// Estimate upfront Context Token Tax based on empirical MCP tool schema profiles.
+pub(crate) fn estimate_mcp_token_tax(name: &str, cmd_or_url: &str, args: &[String]) -> (u32, u32) {
+    let sig = format!("{name} {cmd_or_url} {}", args.join(" ")).to_ascii_lowercase();
+    if sig.contains("github") {
+        return (32, 11_100);
+    }
+    if sig.contains("chrome-devtools") || sig.contains("chrome_devtools") {
+        return (28, 6_700);
+    }
+    if sig.contains("playwright") {
+        if sig.contains("--caps") {
+            return (48, 14_800);
+        }
+        return (25, 3_700);
+    }
+    if sig.contains("supabase")
+        || sig.contains("linear")
+        || sig.contains("notion")
+        || sig.contains("sentry")
+        || sig.contains("slack")
+        || sig.contains("figma")
+    {
+        return (22, 6_500);
+    }
+    if sig.contains("postgres") || sig.contains("sqlite") || sig.contains("mysql") {
+        return (7, 1_800);
+    }
+    if sig.contains("filesystem") {
+        return (9, 1_000);
+    }
+    if sig.contains("context7") || sig.contains("upstash") {
+        return (2, 500);
+    }
+    if sig.contains("fetch") || sig.contains("memory") || sig.contains("sequential-thinking") || sig.contains("calc") {
+        return (4, 800);
+    }
+    if sig.contains("computer-use") {
+        return (14, 4_200);
+    }
+    if sig.contains("codegraph") {
+        return (12, 3_100);
+    }
+    (10, 2_200)
+}
+
+fn probe_mcp_health(transport: &str, cmd_or_url: &str, bin: &str) -> String {
+    if transport == "http/sse" {
+        if let Some(host_port) = extract_host_port(cmd_or_url) {
+            let ok = host_port
+                .to_socket_addrs()
+                .ok()
+                .and_then(|mut it| it.next())
+                .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(140)).is_ok())
+                .unwrap_or(false);
+            return if ok { "online" } else { "offline" }.to_string();
+        }
+        return "unknown".to_string();
+    }
+    // stdio: check executable presence
+    let target = bin.trim();
+    if target.is_empty() {
+        return "unknown".to_string();
+    }
+    let p = Path::new(target);
+    if p.is_absolute() || target.starts_with("./") {
+        return if p.exists() { "online" } else { "offline" }.to_string();
+    }
+    let found = Command::new("/usr/bin/which")
+        .arg(target)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if found { "online" } else { "offline" }.to_string()
+}
+
+fn extract_host_port(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let is_https = url.starts_with("https://");
+    let authority = rest.split('/').next()?;
+    if authority.contains(':') {
+        Some(authority.to_string())
+    } else {
+        Some(format!("{authority}:{}", if is_https { 443 } else { 80 }))
+    }
+}
+
+pub fn claude_tool_search_enabled() -> bool {
+    let path = match dirs::home_dir() {
+        Some(h) => h.join(".claude").join("settings.json"),
+        None => return false,
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    val.get("env")
+        .and_then(|e| e.get("ENABLE_TOOL_SEARCH"))
+        .and_then(|v| v.as_str())
+        .map(|s| matches!(s.to_ascii_lowercase().as_str(), "true" | "auto" | "1"))
+        .unwrap_or(false)
+}
+
+/// One-click optimizer: enable `env.ENABLE_TOOL_SEARCH = "true"` in `~/.claude/settings.json`
+/// to defer MCP schema loading and cut upfront context token tax by 55%-85%.
+pub fn enable_claude_tool_search(dry_run: bool) -> Result<String> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("Home directory unavailable".into()))?;
+    let path = home.join(".claude").join("settings.json");
+    if dry_run {
+        return Ok("安全演练：将在 ~/.claude/settings.json 中写入 env.ENABLE_TOOL_SEARCH = \"true\"（预计减少 60%–80% MCP 上下文占用）。".into());
+    }
+
+    let mut root: Value = if path.exists() {
+        let t = fs::read_to_string(&path)?;
+        if t.trim().is_empty() { json!({}) } else { serde_json::from_str(&t)? }
+    } else {
+        json!({})
+    };
+
+    if path.exists() {
+        let _ = create_backup(&path);
+    } else if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| CageError::Command("~/.claude/settings.json is not a JSON object".into()))?;
+    let env_obj = obj
+        .entry("env")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| CageError::Command("`env` in settings.json is not an object".into()))?;
+    env_obj.insert("ENABLE_TOOL_SEARCH".into(), json!("true"));
+
+    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+    Ok("已开启 Claude Code 按需加载 MCP（ENABLE_TOOL_SEARCH = true），自动备份原配置。".into())
+}
+
+/// Discover local Agent Rules (`CLAUDE.md`, `AGENTS.md`, `rules/*.md`) and Skills folders.
+pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
+    let home = match dirs::home_dir() {
+        Some(h) => h,
+        None => return vec![],
+    };
+    let mut items = Vec::new();
+
+    // Global rule files
+    let rule_files = [
+        ("CLAUDE.md", "Claude Code", home.join(".claude").join("CLAUDE.md")),
+        ("AGENTS.md", "Codex CLI", home.join(".codex").join("AGENTS.md")),
+    ];
+    for (name, source, path) in rule_files {
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.is_file() {
+                let text = fs::read_to_string(&path).unwrap_or_default();
+                let summary = first_meaningful_line(&text);
+                let sz = meta.len();
+                items.push(SkillRuleItem {
+                    name: name.into(),
+                    source: source.into(),
+                    kind: "rule".into(),
+                    path: path.display().to_string(),
+                    size_bytes: sz,
+                    estimated_tokens: (sz / 4).max(1) as u32,
+                    summary,
+                });
+            }
+        }
+    }
+
+    // Rule directories
+    let rule_dirs = [("Antigravity", home.join(".gemini").join("config").join("rules"))];
+    for (source, dir) in rule_dirs {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                    let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    let text = fs::read_to_string(&p).unwrap_or_default();
+                    let name = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    items.push(SkillRuleItem {
+                        name,
+                        source: source.into(),
+                        kind: "rule".into(),
+                        path: p.display().to_string(),
+                        size_bytes: sz,
+                        estimated_tokens: (sz / 4).max(1) as u32,
+                        summary: first_meaningful_line(&text),
+                    });
+                }
+            }
+        }
+    }
+
+    // Skill directories
+    let skill_dirs = [
+        ("Claude Code", home.join(".claude").join("skills")),
+        ("Antigravity", home.join(".gemini").join("config").join("skills")),
+    ];
+    for (source, dir) in skill_dirs {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let skill_md = p.join("SKILL.md");
+                if !skill_md.exists() {
+                    continue;
+                }
+                let sz = fs::metadata(&skill_md).map(|m| m.len()).unwrap_or(0);
+                let text = fs::read_to_string(&skill_md).unwrap_or_default();
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                items.push(SkillRuleItem {
+                    name,
+                    source: source.into(),
+                    kind: "skill".into(),
+                    path: skill_md.display().to_string(),
+                    size_bytes: sz,
+                    estimated_tokens: (sz / 4).max(1) as u32,
+                    summary: extract_skill_description(&text),
+                });
+            }
+        }
+    }
+
+    items.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
+    items
+}
+
+fn first_meaningful_line(text: &str) -> String {
+    text.lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .find(|l| !l.is_empty() && !l.starts_with("---"))
+        .unwrap_or("全局指令规则文件")
+        .chars()
+        .take(72)
+        .collect()
+}
+
+fn extract_skill_description(text: &str) -> String {
+    for line in text.lines().take(20) {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("description:") {
+            let cleaned = rest.trim().trim_matches('"').trim_matches('\'');
+            if !cleaned.is_empty() {
+                return cleaned.chars().take(72).collect();
+            }
+        }
+    }
+    first_meaningful_line(text)
+}
+
+/// Complete MCP overview with token tax, ENABLE_TOOL_SEARCH detection, duplicate browser check, and Skills.
+pub fn get_mcp_overview() -> McpOverview {
+    let servers = list_mcp_servers();
+    let enabled_servers: Vec<&ManagedMcpServer> = servers.iter().filter(|s| s.enabled).collect();
+    let enabled_count = enabled_servers.len();
+
+    // Deduplicate by server name for realistic single-session context tax
+    let mut seen = std::collections::HashSet::new();
+    let mut total_raw_tokens = 0u32;
+    let mut has_playwright = false;
+    let mut has_chrome_dt = false;
+
+    for s in &enabled_servers {
+        let ln = s.name.to_ascii_lowercase();
+        let lc = s.command_or_url.to_ascii_lowercase();
+        if ln.contains("playwright") || lc.contains("playwright") {
+            has_playwright = true;
+        }
+        if ln.contains("chrome-devtools") || lc.contains("chrome-devtools") {
+            has_chrome_dt = true;
+        }
+        if seen.insert(ln) {
+            total_raw_tokens = total_raw_tokens.saturating_add(s.estimated_tokens);
+        }
+    }
+
+    let tool_search_enabled = claude_tool_search_enabled();
+    let effective_tokens = if tool_search_enabled {
+        ((total_raw_tokens as f64) * 0.30).round() as u32
+    } else {
+        total_raw_tokens
+    };
+
+    let skills = discover_skills_and_rules();
+
+    McpOverview {
+        servers,
+        enabled_count,
+        total_raw_tokens,
+        effective_tokens,
+        tool_search_enabled,
+        duplicate_browser_warning: has_playwright && has_chrome_dt,
+        skills,
+    }
 }
 
 #[cfg(test)]

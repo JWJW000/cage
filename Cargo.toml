@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cage-core",
+    "crates/cage-cli",
+]
+exclude = [
+    "apps/desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["cage contributors"]
+description = "Runtime guardian and dev process control plane for the vibe-coding era"
+repository = "https://github.com/JWJW000/cage"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+walkdir = "2"
+sysinfo = "0.33"
+regex = "1"
+thiserror = "2"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+colored = "3"
+ratatui = "0.29"
+crossterm = "0.28"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

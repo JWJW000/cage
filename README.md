@@ -44,8 +44,8 @@ cd apps/desktop
 pnpm install
 pnpm run build
 
-# Build native macOS desktop binary (directly embeds crates/cage-core)
-cd src-tauri && cargo build --release
+# Build native macOS desktop app bundle (embeds dist/ via custom-protocol)
+pnpm tauri build --bundles app
 ```
 
 ---

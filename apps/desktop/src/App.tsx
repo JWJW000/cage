@@ -324,6 +324,15 @@ export default function App() {
             </div>
           )}
 
+          {inTauri && !status && (
+            <div className="card" style={{ padding: 28, textAlign: "center" }}>
+              <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 6 }}>
+                Scanning local runtime, dev ports & AI logs...
+              </div>
+              <div className="muted">100% offline · zero telemetry</div>
+            </div>
+          )}
+
           {view === "overview" && status && (
             <>
               <section className="kpi-grid">

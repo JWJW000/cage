@@ -12,6 +12,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# Required for production builds so Tauri embeds ../dist instead of connecting to devUrl
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 cage-core = { path = "../../../crates/cage-core" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }

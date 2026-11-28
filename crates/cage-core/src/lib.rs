@@ -1,9 +1,11 @@
+pub mod agents;
 pub mod audit;
 pub mod cleaner;
 pub mod config;
 pub mod cost;
 pub mod guard;
 pub mod mcp;
+pub mod memory;
 pub mod ports;
 pub mod system;
 
@@ -47,6 +49,8 @@ pub struct StatusSnapshot {
     pub agent_hooks: Vec<guard::AgentHookInfo>,
     pub guard_rules: Vec<guard::GuardRuleInfo>,
     pub guard_events: Vec<guard::GuardEvent>,
+    pub detected_agents: Vec<agents::DetectedAgent>,
+    pub memory_overview: memory::MemoryOverview,
     pub installed_apps: Vec<system::InstalledApp>,
     pub config: config::CageConfig,
     pub autostart_enabled: bool,
@@ -90,6 +94,8 @@ pub fn collect_status(cwd: Option<&Path>) -> StatusSnapshot {
     let guard_installed = agent_hooks.iter().any(|h| h.installed);
     let guard_rules = guard::list_guard_rules();
     let guard_events = guard::read_guard_events(30);
+    let detected_agents = agents::discover_local_agents();
+    let memory_overview = memory::get_memory_overview(&workspace_dirs);
     let installed_apps = system::detect_installed_apps();
     let autostart_enabled = system::autostart_status();
 
@@ -110,6 +116,8 @@ pub fn collect_status(cwd: Option<&Path>) -> StatusSnapshot {
         agent_hooks,
         guard_rules,
         guard_events,
+        detected_agents,
+        memory_overview,
         installed_apps,
         config: cfg,
         autostart_enabled,

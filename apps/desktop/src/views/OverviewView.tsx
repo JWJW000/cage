@@ -8,7 +8,7 @@ import { fmtBytes, fmtMoney, sevLabel, sevTone } from "../utils";
 
 interface Props {
   status: StatusSnapshot;
-  onNavigate: (view: "runtime" | "billing" | "mcp" | "guard" | "settings") => void;
+  onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings") => void;
   onAutoFix: (id: string, target: string) => void;
 }
 
@@ -92,6 +92,21 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
                   </span>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span
+                    className={`dot ${
+                      status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts > 0
+                        ? "coral"
+                        : "emerald"
+                    }`}
+                  />
+                  <span className="secondary">
+                    已纳管 {status.detected_agents.length} 个本机 Agent · {status.memory_overview.total_projects} 个项目记忆
+                    {status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts > 0
+                      ? `（${status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts} 处幻觉/冲突）`
+                      : "（无漂移）"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <span className="dot accent" />
                   <span className="secondary">
                     CPU {status.system.cpu_percent.toFixed(0)}% · 内存{" "}
@@ -101,7 +116,7 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
                 </div>
               </div>
 
-              <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+              <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
                 {fixableFinding ? (
                   <button
                     className="btn primary"
@@ -118,8 +133,8 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
                     查看护栏与空间清理
                   </button>
                 )}
-                <button className="btn ghost" onClick={() => onNavigate("mcp")}>
-                  管理 {status.mcp_overview.enabled_count} 个已启用 MCP
+                <button className="btn ghost" onClick={() => onNavigate("memory")}>
+                  查看项目记忆图谱
                 </button>
               </div>
             </div>

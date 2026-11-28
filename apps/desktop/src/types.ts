@@ -26,6 +26,15 @@ export interface CustomGuardRule {
   enabled: boolean;
 }
 
+export interface LlmConfig {
+  enabled: boolean;
+  provider: "openai_compatible" | "anthropic" | string;
+  base_url: string;
+  model: string;
+  api_key: string;
+  use_proxy: boolean;
+}
+
 export interface CageConfig {
   currency: "CNY" | "USD" | string;
   fx_rate: number;
@@ -38,6 +47,8 @@ export interface CageConfig {
   rule_overrides: Record<string, string>;
   custom_rules: CustomGuardRule[];
   trusted_dirs: string[];
+  memory_watch_roots: string[];
+  llm: LlmConfig;
 }
 
 export interface PortEntry {
@@ -327,6 +338,159 @@ export interface LicenseState {
   message: string;
 }
 
+export interface DetectedAgent {
+  id: string;
+  name: string;
+  category: "cli" | "ide" | "desktop" | "orchestrator" | "extension" | string;
+  installed: boolean;
+  running: boolean;
+  app_or_bin_path: string | null;
+  config_dir: string | null;
+  mcp_config_path: string | null;
+  mcp_count: number;
+  skills_count: number;
+  rules_count: number;
+  memory_sources_count: number;
+  hook_supported: boolean;
+  hook_installed: boolean;
+  summary: string;
+}
+
+export interface SourceBucketCount {
+  kind: string;
+  label: string;
+  count: number;
+}
+
+export interface ProjectMemorySummary {
+  id: string;
+  name: string;
+  path: string;
+  is_git: boolean;
+  is_global: boolean;
+  last_code_commit: string | null;
+  total_sources: number;
+  total_facts: number;
+  verified_count: number;
+  stale_count: number;
+  hallucinated_count: number;
+  conflict_count: number;
+  pinned_count: number;
+  trust_score: number;
+  llm_distilled_at: string | null;
+  source_buckets: SourceBucketCount[];
+}
+
+export interface MemoryOverview {
+  projects: ProjectMemorySummary[];
+  total_projects: number;
+  total_sources: number;
+  total_hallucinations: number;
+  total_conflicts: number;
+}
+
+export interface ProjectTruthAnchor {
+  package_manager: string | null;
+  tech_stack: string[];
+  declared_deps_count: number;
+  real_files_count: number;
+  top_dirs: string[];
+  recent_hot_dirs: string[];
+  git_branch: string | null;
+  last_commit_at: string | null;
+}
+
+export interface MemorySourceItem {
+  id: string;
+  kind: string;
+  agent_label: string;
+  title: string;
+  path: string;
+  size_bytes: number;
+  updated_at: string | null;
+  line_count: number;
+  fact_count: number;
+  drift_count: number;
+  stale: boolean;
+}
+
+export interface PathCheck {
+  path: string;
+  exists: boolean;
+}
+
+export interface MemoryFact {
+  id: string;
+  category: "constraint" | "architecture" | "decision" | "gotcha" | "command" | string;
+  title: string;
+  detail: string;
+  source_id: string;
+  source_kind: string;
+  source_label: string;
+  source_path: string;
+  line_number: number | null;
+  updated_at: string | null;
+  status: "verified" | "stale" | "hallucinated" | "conflict" | "unverified" | string;
+  evidence: string;
+  referenced_paths: PathCheck[];
+  pinned: boolean;
+  dismissed: boolean;
+  origin: "deterministic" | "llm" | string;
+  fix_prompt: string | null;
+}
+
+export interface MemoryConflict {
+  id: string;
+  topic: string;
+  left_fact_id: string;
+  left_label: string;
+  left_claim: string;
+  right_fact_id: string;
+  right_label: string;
+  right_claim: string;
+  explanation: string;
+}
+
+export interface MemoryTimelineEvent {
+  timestamp: string;
+  kind: string;
+  title: string;
+  actor: string;
+  files: string[];
+  commit_hash: string | null;
+}
+
+export interface GraphNode {
+  id: string;
+  kind: "project" | "source" | "fact" | string;
+  label: string;
+  status: string;
+  category: string;
+  ref_id: string | null;
+}
+
+export interface GraphEdge {
+  from: string;
+  to: string;
+  kind: "contains" | "extracts" | "conflict" | string;
+}
+
+export interface MemoryGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+}
+
+export interface ProjectMemoryDetail {
+  summary: ProjectMemorySummary;
+  truth_anchor: ProjectTruthAnchor;
+  sources: MemorySourceItem[];
+  facts: MemoryFact[];
+  conflicts: MemoryConflict[];
+  timeline: MemoryTimelineEvent[];
+  graph: MemoryGraph;
+  llm_summary: string | null;
+}
+
 export interface StatusSnapshot {
   generated_at: string;
   system: SystemMetrics;
@@ -344,6 +508,8 @@ export interface StatusSnapshot {
   agent_hooks: AgentHookInfo[];
   guard_rules: GuardRuleInfo[];
   guard_events: GuardEvent[];
+  detected_agents: DetectedAgent[];
+  memory_overview: MemoryOverview;
   installed_apps: InstalledApp[];
   config: CageConfig;
   autostart_enabled: boolean;

@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { ArrowRight, FileCode2, Sparkles, Zap } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ArrowRight, FileCode2, FolderOpen, Sparkles, Zap } from "lucide-react";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
 import { MacPopUpButton } from "../components/ui/MacPopUpButton";
 import { MacToggle } from "../components/ui/MacToggle";
@@ -10,11 +10,24 @@ import { fmtBytes, fmtTokens } from "../utils";
 const SYNC_OPTIONS = [
   { value: "claude", label: "Claude Code" },
   { value: "codex", label: "Codex CLI" },
+  { value: "antigravity", label: "Antigravity" },
+  { value: "opencode", label: "OpenCode" },
+  { value: "pi", label: "Pi / Oh-My-Pi" },
+  { value: "copilot", label: "GitHub Copilot" },
   { value: "cursor", label: "Cursor" },
   { value: "gemini", label: "Gemini CLI" },
   { value: "claude-desktop", label: "Claude Desktop" },
-  { value: "antigravity", label: "Antigravity" },
+  { value: "windsurf", label: "Windsurf" },
+  { value: "trae", label: "Trae" },
 ];
+
+const AGENT_CAT_LABELS: Record<string, string> = {
+  cli: "终端 CLI",
+  ide: "AI IDE",
+  desktop: "桌面端",
+  orchestrator: "编排中枢",
+  extension: "扩展插件",
+};
 
 const SEG_COLORS = [
   "var(--accent)",
@@ -39,12 +52,20 @@ export function McpSkillsView({
   onOptimizeToolSearch,
   onOpenPath,
 }: Props) {
-  const [subTab, setSubTab] = useState<"mcp" | "skills">("mcp");
+  const [subTab, setSubTab] = useState<"agents" | "mcp" | "skills">("agents");
+  const [agentFilter, setAgentFilter] = useState<string>("all");
   const [syncFrom, setSyncFrom] = useState("claude");
-  const [syncTo, setSyncTo] = useState("cursor");
+  const [syncTo, setSyncTo] = useState("antigravity");
   const [hoverMcp, setHoverMcp] = useState<string | null>(null);
 
   const hub = status.mcp_overview;
+  const agents = status.detected_agents;
+  const runningAgentCount = agents.filter((a) => a.running).length;
+  const visibleAgents = useMemo(() => {
+    if (agentFilter === "all") return agents;
+    if (agentFilter === "running") return agents.filter((a) => a.running);
+    return agents.filter((a) => a.category === agentFilter);
+  }, [agents, agentFilter]);
   const ctxPct = Math.min(100, (hub.effective_tokens / 200_000) * 100);
 
   // Unique enabled servers for segmented context bar
@@ -68,19 +89,103 @@ export function McpSkillsView({
 
   return (
     <>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
         <SegmentedControl
           value={subTab}
           onChange={setSubTab}
           options={[
+            { value: "agents", label: `本机 Agent (${agents.length})` },
             { value: "mcp", label: `MCP 服务 (${hub.servers.length})` },
             { value: "skills", label: `规则与技能 (${hub.skills.length})` },
           ]}
         />
         <span className="muted" style={{ fontSize: 12 }}>
-          关闭低频 MCP 可立即降低每轮对话的 Context Token 消耗
+          {subTab === "agents"
+            ? `已自动发现本机全部 ${agents.length} 个 AI Agent（${runningAgentCount} 个运行中）`
+            : "关闭低频 MCP 可立即降低每轮对话的 Context Token 消耗"}
         </span>
       </div>
+
+      {subTab === "agents" && (
+        <>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {[
+              ["all", `全部 (${agents.length})`],
+              ["running", `运行中 (${runningAgentCount})`],
+              ["ide", "AI IDE"],
+              ["cli", "终端 CLI"],
+              ["desktop", "桌面端"],
+              ["orchestrator", "编排中枢"],
+            ].map(([val, label]) => (
+              <button
+                key={val}
+                className={`btn sm ${agentFilter === val ? "primary" : "ghost"}`}
+                onClick={() => setAgentFilter(val)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="skills-grid">
+            {visibleAgents.map((ag) => (
+              <div
+                key={ag.id}
+                className="skill-card"
+                onClick={() => {
+                  const target = ag.config_dir ?? ag.app_or_bin_path;
+                  if (target) onOpenPath(target);
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+                    <span className={`dot ${ag.running ? "emerald pulse" : "hollow"}`} />
+                    <strong className="truncate">{ag.name}</strong>
+                  </span>
+                  <span className={`tag ${ag.running ? "emerald" : "muted"}`}>
+                    {ag.running ? "运行中" : AGENT_CAT_LABELS[ag.category] ?? ag.category}
+                  </span>
+                </div>
+
+                <div className="secondary" style={{ fontSize: 12, lineHeight: 1.45 }}>
+                  {ag.summary}
+                </div>
+
+                <div style={{ display: "flex", gap: 5, flexWrap: "wrap", marginTop: 2 }}>
+                  {ag.mcp_count > 0 && <span className="tag accent">MCP {ag.mcp_count}</span>}
+                  {ag.skills_count > 0 && <span className="tag indigo">技能 {ag.skills_count}</span>}
+                  {ag.rules_count > 0 && <span className="tag muted">规则 {ag.rules_count}</span>}
+                  {ag.memory_sources_count > 0 && (
+                    <span className="tag muted">记忆源 {ag.memory_sources_count}</span>
+                  )}
+                  {ag.hook_supported && (
+                    <span className={`tag ${ag.hook_installed ? "emerald" : "amber"}`}>
+                      {ag.hook_installed ? "护栏已布防" : "支持护栏"}
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  className="muted mono"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    fontSize: 11,
+                    marginTop: "auto",
+                    paddingTop: 6,
+                    borderTop: "1px solid var(--hairline)",
+                  }}
+                >
+                  <span className="truncate">{ag.config_dir ?? ag.app_or_bin_path ?? "已安装"}</span>
+                  {(ag.config_dir || ag.app_or_bin_path) && <FolderOpen size={11} style={{ flexShrink: 0 }} />}
+                </div>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
 
       {subTab === "mcp" && (
         <>

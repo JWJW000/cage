@@ -1,5 +1,6 @@
 mod license;
 
+use cage_core::agents::{discover_local_agents, DetectedAgent};
 use cage_core::audit::{
     docker_container_action, docker_prune_stopped, fix_file_permissions, fix_gitignore_env,
     run_audit_multi, AuditReport,
@@ -16,6 +17,10 @@ use cage_core::guard::{
 use cage_core::mcp::{
     enable_claude_tool_search, get_mcp_overview, list_mcp_servers, sync_mcp_servers,
     toggle_mcp_server, ManagedMcpServer, McpActionResult, McpOverview, McpSyncResult,
+};
+use cage_core::memory::{
+    distill_project_memory_with_llm, get_memory_overview, inspect_project_memory,
+    toggle_dismiss_memory_fact, toggle_pin_memory_fact, MemoryOverview, ProjectMemoryDetail,
 };
 use cage_core::ports::{kill_port, scan_ports, KillResult, PortEntry};
 use cage_core::system::{
@@ -259,7 +264,13 @@ fn open_local_url(port: u16) -> Result<String, String> {
 
 #[tauri::command]
 fn open_folder(path: String) -> Result<String, String> {
-    let pb = PathBuf::from(&path);
+    let pb = if let Some(rest) = path.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(&path))
+    } else {
+        PathBuf::from(&path)
+    };
     if !pb.exists() {
         return Err(format!("路径不存在: {path}"));
     }
@@ -322,6 +333,63 @@ fn test_notification() -> Result<String, String> {
     )
     .map_err(|e| e.to_string())?;
     Ok("已发送测试系统通知".into())
+}
+
+#[tauri::command]
+fn get_local_agents() -> Vec<DetectedAgent> {
+    discover_local_agents()
+}
+
+#[tauri::command]
+fn get_memory_hub() -> MemoryOverview {
+    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+    if let Ok(ports) = scan_ports(true) {
+        for p in ports {
+            if let Some(c) = p.cwd {
+                let pb = PathBuf::from(c);
+                if pb.exists() {
+                    dirs_to_check.push(pb);
+                }
+            }
+        }
+    }
+    get_memory_overview(&dirs_to_check)
+}
+
+#[tauri::command]
+async fn get_project_memory(project_path: String) -> Result<ProjectMemoryDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_project_memory(&project_path))
+        .await
+        .map_err(|e| format!("内存扫描线程异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pin_memory_fact(fact_id: String, pinned: bool) -> Result<String, String> {
+    toggle_pin_memory_fact(&fact_id, pinned).map_err(|e| e.to_string())?;
+    Ok(if pinned {
+        "已锁定为人工确认真相".into()
+    } else {
+        "已取消锁定".into()
+    })
+}
+
+#[tauri::command]
+fn dismiss_memory_fact(fact_id: String, dismissed: bool) -> Result<String, String> {
+    toggle_dismiss_memory_fact(&fact_id, dismissed).map_err(|e| e.to_string())?;
+    Ok(if dismissed {
+        "已忽略此条记忆告警".into()
+    } else {
+        "已恢复此条记忆".into()
+    })
+}
+
+#[tauri::command]
+async fn distill_project_memory(project_path: String) -> Result<ProjectMemoryDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || distill_project_memory_with_llm(&project_path))
+        .await
+        .map_err(|e| format!("AI 提炼任务异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -488,6 +556,12 @@ pub fn run() {
             get_autostart,
             update_autostart,
             test_notification,
+            get_local_agents,
+            get_memory_hub,
+            get_project_memory,
+            pin_memory_fact,
+            dismiss_memory_fact,
+            distill_project_memory,
             get_license,
             activate_license_key,
             clear_license_key

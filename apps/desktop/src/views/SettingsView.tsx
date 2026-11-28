@@ -181,7 +181,125 @@ export function SettingsView({
         </div>
       </div>
 
-      {/* Group 3: Notifications */}
+      {/* Group 3: Project Memory & Optional LLM */}
+      <div>
+        <div className="group-caption">项目记忆 · AI 深度提炼模型（可选 LLM）</div>
+        <div className="inset-group">
+          <div className="list-row">
+            <div>
+              <div style={{ fontWeight: 500 }}>快速预设</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                默认完全离线零 Token 验真；配置 LLM 后可一键做语义冲突审计与长文档提炼
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+              {[
+                { label: "Ollama", provider: "openai_compatible", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:14b" },
+                { label: "DeepSeek", provider: "openai_compatible", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+                { label: "智谱 GLM", provider: "openai_compatible", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.5-air" },
+                { label: "Anthropic", provider: "anthropic", base_url: "https://api.anthropic.com", model: "claude-sonnet-4-5" },
+              ].map((p) => (
+                <button
+                  key={p.label}
+                  className={`btn sm ${config.llm.base_url === p.base_url ? "primary" : "ghost"}`}
+                  onClick={() =>
+                    onSaveConfig({
+                      ...config,
+                      llm: {
+                        ...config.llm,
+                        enabled: true,
+                        provider: p.provider,
+                        base_url: p.base_url,
+                        model: p.model,
+                      },
+                    })
+                  }
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="list-row">
+            <div style={{ fontWeight: 500 }}>接口地址 (Base URL)</div>
+            <input
+              className="mac-input mono"
+              style={{ width: 290 }}
+              value={config.llm.base_url}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  llm: { ...config.llm, base_url: e.target.value, enabled: true },
+                })
+              }
+            />
+          </div>
+
+          <div className="list-row">
+            <div style={{ fontWeight: 500 }}>模型名称</div>
+            <input
+              className="mac-input mono"
+              style={{ width: 220 }}
+              value={config.llm.model}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  llm: { ...config.llm, model: e.target.value, enabled: true },
+                })
+              }
+            />
+          </div>
+
+          <div className="list-row">
+            <div>
+              <div style={{ fontWeight: 500 }}>API Key（本地 0600 存储）</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                本地 Ollama 可留空；远程接口通过标准输入传递，绝不暴露于进程列表
+              </div>
+            </div>
+            <input
+              className="mac-input mono"
+              type="password"
+              style={{ width: 220 }}
+              placeholder="sk-..."
+              value={config.llm.api_key}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  llm: { ...config.llm, api_key: e.target.value, enabled: true },
+                })
+              }
+            />
+          </div>
+
+          <div className="list-row">
+            <div>
+              <div style={{ fontWeight: 500 }}>额外项目记忆扫描目录</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                已默认扫描 ~/workPlace、~/workSpace、~/Projects 与 Antigravity 项目，逗号分隔追加
+              </div>
+            </div>
+            <input
+              className="mac-input mono"
+              style={{ width: 240 }}
+              placeholder="~/my-repos, ~/lab"
+              value={config.memory_watch_roots.join(", ")}
+              onChange={(e) =>
+                onSaveConfig({
+                  ...config,
+                  memory_watch_roots: e.target.value
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                })
+              }
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Group 4: Notifications */}
       <div>
         <div className="group-caption">桌面通知与告警</div>
         <div className="inset-group">

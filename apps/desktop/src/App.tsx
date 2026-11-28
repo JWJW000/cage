@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
   Blocks,
+  Brain,
   Cpu,
   Moon,
   RefreshCw,
@@ -14,7 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
-import { DEMO_LICENSE, DEMO_SNAPSHOT } from "./demoData";
+import { DEMO_LICENSE, DEMO_MEMORY_DETAIL, DEMO_SNAPSHOT } from "./demoData";
 import type {
   CageConfig,
   CleanResult,
@@ -27,17 +28,19 @@ import type {
   ManagedMcpServer,
   McpActionResult,
   McpSyncResult,
+  ProjectMemoryDetail,
   StatusSnapshot,
 } from "./types";
 import { fmtBytes, fmtMoney } from "./utils";
 import { BillingView } from "./views/BillingView";
 import { GuardCleanerView } from "./views/GuardCleanerView";
 import { McpSkillsView } from "./views/McpSkillsView";
+import { MemoryView } from "./views/MemoryView";
 import { OverviewView } from "./views/OverviewView";
 import { RuntimeView } from "./views/RuntimeView";
 import { SettingsView, type ThemeMode } from "./views/SettingsView";
 
-type ViewId = "overview" | "runtime" | "billing" | "mcp" | "guard" | "settings";
+type ViewId = "overview" | "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings";
 
 interface ToastMsg {
   text: string;
@@ -46,9 +49,10 @@ interface ToastMsg {
 
 const VIEW_TITLES: Record<ViewId, string> = {
   overview: "总览",
+  memory: "项目记忆",
   runtime: "运行时",
   billing: "AI 账单",
-  mcp: "MCP 与技能",
+  mcp: "Agent 与 MCP",
   guard: "护栏与清理",
   settings: "设置与授权",
 };
@@ -93,6 +97,16 @@ export default function App() {
   const [allCostReport, setAllCostReport] = useState<CostReport | null>(null);
   const [guardVerdict, setGuardVerdict] = useState<GuardVerdict | null>(null);
 
+  // Project Memory state
+  const [selectedProjectPath, setSelectedProjectPath] = useState<string>(() =>
+    IS_DEMO ? DEMO_SNAPSHOT.memory_overview.projects[0]?.path ?? "" : ""
+  );
+  const [memoryDetail, setMemoryDetail] = useState<ProjectMemoryDetail | null>(() =>
+    IS_DEMO ? DEMO_MEMORY_DETAIL : null
+  );
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [distilling, setDistilling] = useState(false);
+
   const [refreshing, setRefreshing] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -121,6 +135,27 @@ export default function App() {
     return () => mq.removeEventListener("change", listener);
   }, [theme]);
 
+  const loadProjectMemory = useCallback(
+    async (projectPath: string) => {
+      if (!projectPath) return;
+      if (IS_DEMO) {
+        setMemoryDetail(DEMO_MEMORY_DETAIL);
+        return;
+      }
+      if (!IS_TAURI) return;
+      setMemoryLoading(true);
+      try {
+        const d = await invoke<ProjectMemoryDetail>("get_project_memory", { projectPath });
+        setMemoryDetail(d);
+      } catch (e) {
+        showToast(`读取项目记忆失败：${String(e)}`, "err");
+      } finally {
+        setMemoryLoading(false);
+      }
+    },
+    [showToast]
+  );
+
   const refresh = useCallback(
     async (silent = false) => {
       if (IS_DEMO) {
@@ -136,6 +171,9 @@ export default function App() {
         ]);
         setStatus(snap);
         setLicense(lic);
+        if (!selectedProjectPath && snap.memory_overview.projects.length > 0) {
+          setSelectedProjectPath(snap.memory_overview.projects[0].path);
+        }
         if (costWindow === "all") {
           const allCost = await invoke<CostReport>("get_cost", { days: null });
           setAllCostReport(allCost);
@@ -146,16 +184,23 @@ export default function App() {
         if (!silent) setRefreshing(false);
       }
     },
-    [costWindow, showToast]
+    [costWindow, selectedProjectPath, showToast]
   );
 
-  // Initial load + 15s background polling
+  // Initial load + 20s background polling
   useEffect(() => {
     if (IS_DEMO) return;
     refresh(false);
-    const id = window.setInterval(() => refresh(true), 15_000);
+    const id = window.setInterval(() => refresh(true), 20_000);
     return () => window.clearInterval(id);
   }, [refresh]);
+
+  // Load selected project memory whenever switching to MemoryView or picking a project
+  useEffect(() => {
+    if (view === "memory" && selectedProjectPath) {
+      loadProjectMemory(selectedProjectPath);
+    }
+  }, [view, selectedProjectPath, loadProjectMemory]);
 
   // Global macOS keyboard shortcuts
   useEffect(() => {
@@ -173,14 +218,17 @@ export default function App() {
         setView("overview");
       } else if (key === "2") {
         e.preventDefault();
-        setView("runtime");
+        setView("memory");
       } else if (key === "3") {
         e.preventDefault();
-        setView("billing");
+        setView("runtime");
       } else if (key === "4") {
         e.preventDefault();
-        setView("mcp");
+        setView("billing");
       } else if (key === "5") {
+        e.preventDefault();
+        setView("mcp");
+      } else if (key === "6") {
         e.preventDefault();
         setView("guard");
       } else if (key === ",") {
@@ -192,7 +240,6 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [refresh]);
 
-  // Reset topbar scroll hairline on view switch
   useEffect(() => {
     setScrolled(false);
   }, [view]);
@@ -209,7 +256,6 @@ export default function App() {
     [showToast]
   );
 
-  // Active CostReport for BillingView
   const activeCost = useMemo<CostReport | null>(() => {
     if (!status) return null;
     if (costWindow === "7") return status.cost_7d;
@@ -243,13 +289,84 @@ export default function App() {
       try {
         const saved = await invoke<CageConfig>("update_config", { config: next });
         setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
-        showToast("配置已保存并同步至菜单栏");
+        showToast("配置已保存");
       } catch (e) {
         showToast(`保存配置失败：${String(e)}`, "err");
       }
     },
     [showToast]
   );
+
+  // Project Memory actions
+  const handlePinFact = useCallback(
+    async (factId: string, pinned: boolean) => {
+      setMemoryDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              facts: prev.facts.map((f) => (f.id === factId ? { ...f, pinned } : f)),
+            }
+          : prev
+      );
+      if (IS_DEMO) {
+        showToast(pinned ? "已锁定为人工确认真相" : "已取消锁定");
+        return;
+      }
+      try {
+        const msg = await invoke<string>("pin_memory_fact", { factId, pinned });
+        showToast(msg);
+        if (selectedProjectPath) await loadProjectMemory(selectedProjectPath);
+      } catch (e) {
+        showToast(`操作失败：${String(e)}`, "err");
+      }
+    },
+    [loadProjectMemory, selectedProjectPath, showToast]
+  );
+
+  const handleDismissFact = useCallback(
+    async (factId: string, dismissed: boolean) => {
+      setMemoryDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              facts: prev.facts.map((f) => (f.id === factId ? { ...f, dismissed } : f)),
+            }
+          : prev
+      );
+      if (IS_DEMO) {
+        showToast("已忽略此条记忆告警");
+        return;
+      }
+      try {
+        const msg = await invoke<string>("dismiss_memory_fact", { factId, dismissed });
+        showToast(msg);
+        if (selectedProjectPath) await loadProjectMemory(selectedProjectPath);
+      } catch (e) {
+        showToast(`操作失败：${String(e)}`, "err");
+      }
+    },
+    [loadProjectMemory, selectedProjectPath, showToast]
+  );
+
+  const handleDistillWithLlm = useCallback(async () => {
+    if (!selectedProjectPath) return;
+    if (IS_DEMO) {
+      showToast("演示模式：已展示 AI 深度提炼后的关键记忆", "info");
+      return;
+    }
+    setDistilling(true);
+    try {
+      const updated = await invoke<ProjectMemoryDetail>("distill_project_memory", {
+        projectPath: selectedProjectPath,
+      });
+      setMemoryDetail(updated);
+      showToast("AI 深度提炼与语义验真已完成，结果已缓存到本地");
+    } catch (e) {
+      showToast(`AI 提炼失败：${String(e)}`, "err");
+    } finally {
+      setDistilling(false);
+    }
+  }, [selectedProjectPath, showToast]);
 
   const handleToggleAutostart = useCallback(
     async (enabled: boolean) => {
@@ -301,11 +418,7 @@ export default function App() {
         return;
       }
       try {
-        const res = await invoke<KillResult>("release_port", {
-          port,
-          dryRun,
-          force,
-        });
+        const res = await invoke<KillResult>("release_port", { port, dryRun, force });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
@@ -422,10 +535,13 @@ export default function App() {
               ? { ...s, enabled: !s.enabled, health: !s.enabled ? "online" : "disabled" }
               : s
           );
-          const enabledCount = servers.filter((s) => s.enabled).length;
           return {
             ...prev,
-            mcp_overview: { ...prev.mcp_overview, servers, enabled_count: enabledCount },
+            mcp_overview: {
+              ...prev.mcp_overview,
+              servers,
+              enabled_count: servers.filter((s) => s.enabled).length,
+            },
           };
         });
         showToast(`${srv.enabled ? "已停用" : "已启用"} MCP 服务 ${srv.name}`);
@@ -458,11 +574,7 @@ export default function App() {
         return;
       }
       try {
-        const res = await invoke<McpSyncResult>("sync_mcp", {
-          fromId,
-          toId,
-          dryRun,
-        });
+        const res = await invoke<McpSyncResult>("sync_mcp", { fromId, toId, dryRun });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
@@ -482,7 +594,7 @@ export default function App() {
                 mcp_overview: {
                   ...prev.mcp_overview,
                   tool_search_enabled: true,
-                  effective_tokens: Math.round(prev.mcp_overview.total_raw_tokens * 0.12),
+                  effective_tokens: Math.round(prev.mcp_overview.total_raw_tokens * 0.15),
                 },
               }
             : prev
@@ -505,15 +617,11 @@ export default function App() {
   const handleCheckCommand = useCallback(
     async (command: string) => {
       if (IS_DEMO) {
-        const danger = /(rm\s+-rf|curl.*\|\s*(sh|bash)|git\s+push.*--force|chmod\s+777)/i.test(
-          command
-        );
+        const danger = /(rm\s+-rf|curl.*\|\s*(sh|bash)|git\s+push.*--force|chmod\s+777)/i.test(command);
         setGuardVerdict({
           decision: danger ? "block" : "allow",
           rule_id: danger ? "CAGE-001" : null,
-          reason: danger
-            ? "命中高危破坏性命令护栏，已强制阻止执行。"
-            : "未命中高危拦截规则，可安全放行。",
+          reason: danger ? "命中高危破坏性命令护栏，已强制阻止执行。" : "未命中高危拦截规则，可安全放行。",
           matched_excerpt: danger ? command : null,
         });
         return;
@@ -546,10 +654,7 @@ export default function App() {
         return;
       }
       try {
-        const res = await invoke<HookInstallResult>("install_hook_for_agent", {
-          agentId,
-          dryRun,
-        });
+        const res = await invoke<HookInstallResult>("install_hook_for_agent", { agentId, dryRun });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
@@ -576,10 +681,7 @@ export default function App() {
         return;
       }
       try {
-        const res = await invoke<HookInstallResult>("uninstall_hook_for_agent", {
-          agentId,
-          dryRun,
-        });
+        const res = await invoke<HookInstallResult>("uninstall_hook_for_agent", { agentId, dryRun });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
@@ -606,10 +708,7 @@ export default function App() {
         return;
       }
       try {
-        const rules = await invoke<GuardRuleInfo[]>("update_guard_rule_mode", {
-          ruleId,
-          mode,
-        });
+        const rules = await invoke<GuardRuleInfo[]>("update_guard_rule_mode", { ruleId, mode });
         setStatus((prev) => (prev ? { ...prev, guard_rules: rules } : prev));
         showToast(`已更新规则 ${ruleId} 为「${mode === "block" ? "拦截" : mode === "warn" ? "告警" : "关闭"}」`);
       } catch (e) {
@@ -662,9 +761,7 @@ export default function App() {
     async (ids: string[], dryRun: boolean) => {
       if (IS_DEMO) {
         showToast(
-          dryRun
-            ? `预览完成：选中 ${ids.length} 项缓存，均在安全白名单内`
-            : `已完成清理，释放本地缓存空间`
+          dryRun ? `预览完成：选中 ${ids.length} 项缓存，均在安全白名单内` : `已完成清理，释放本地缓存空间`
         );
         return;
       }
@@ -706,7 +803,6 @@ export default function App() {
     [refresh, showToast]
   );
 
-  // License actions
   const handleActivateLicense = useCallback(
     async (key: string) => {
       if (IS_DEMO) {
@@ -735,14 +831,14 @@ export default function App() {
     }
   }, [showToast]);
 
-  // Command Palette actions
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const items: PaletteAction[] = [
       { id: "nav-overview", label: "前往总览", meta: "⌘1", run: () => setView("overview") },
-      { id: "nav-runtime", label: "前往运行时（端口 / Docker / AI 进程）", meta: "⌘2", run: () => setView("runtime") },
-      { id: "nav-billing", label: "前往 AI 账单与 5h 速率分析", meta: "⌘3", run: () => setView("billing") },
-      { id: "nav-mcp", label: "前往 MCP 上下文账本与技能中心", meta: "⌘4", run: () => setView("mcp") },
-      { id: "nav-guard", label: "前往主动护栏与空间清理", meta: "⌘5", run: () => setView("guard") },
+      { id: "nav-memory", label: "前往项目记忆可视化与防幻觉验真", meta: "⌘2", run: () => setView("memory") },
+      { id: "nav-runtime", label: "前往运行时（端口 / Docker / AI 进程）", meta: "⌘3", run: () => setView("runtime") },
+      { id: "nav-billing", label: "前往 AI 账单与 5h 速率分析", meta: "⌘4", run: () => setView("billing") },
+      { id: "nav-mcp", label: "前往本机全量 Agent 与 MCP 中心", meta: "⌘5", run: () => setView("mcp") },
+      { id: "nav-guard", label: "前往主动护栏与空间清理", meta: "⌘6", run: () => setView("guard") },
       { id: "nav-settings", label: "前往设置与授权", meta: "⌘,", run: () => setView("settings") },
       {
         id: "toggle-theme",
@@ -750,18 +846,25 @@ export default function App() {
         meta: "外观",
         run: () => setTheme(effectiveTheme === "dark" ? "light" : "dark"),
       },
-      {
-        id: "refresh-now",
-        label: "立即刷新全部本地状态",
-        meta: "⌘R",
-        run: () => refresh(false),
-      },
+      { id: "refresh-now", label: "立即刷新全部本地状态", meta: "⌘R", run: () => refresh(false) },
     ];
 
     if (status) {
+      status.memory_overview.projects.slice(0, 5).forEach((p) => {
+        items.push({
+          id: `mem-proj-${p.id}`,
+          label: `检查「${p.name}」项目记忆与幻觉漂移`,
+          meta: `${p.trust_score}分`,
+          run: () => {
+            setSelectedProjectPath(p.path);
+            setView("memory");
+          },
+        });
+      });
+
       status.ports
         .filter((p) => p.is_dev)
-        .slice(0, 6)
+        .slice(0, 5)
         .forEach((p) => {
           items.push({
             id: `open-port-${p.port}`,
@@ -770,15 +873,6 @@ export default function App() {
             run: () => handleOpenUrl(p.port),
           });
         });
-
-      if (!status.mcp_overview.tool_search_enabled) {
-        items.push({
-          id: "opt-tool-search",
-          label: "一键开启 Claude Code MCP 按需加载（省约 85% 上下文）",
-          meta: "MCP 优化",
-          run: () => handleOptimizeToolSearch(false),
-        });
-      }
 
       if (status.cleaner.safe_reclaimable_bytes > 0) {
         items.push({
@@ -791,20 +885,21 @@ export default function App() {
     }
 
     return items;
-  }, [effectiveTheme, handleOpenUrl, handleOptimizeToolSearch, refresh, status]);
+  }, [effectiveTheme, handleOpenUrl, refresh, status]);
 
   const hasGuardAlert = Boolean(
     status &&
       (!status.guard_installed ||
         status.audit.findings.some((f) => f.severity === "critical" || f.severity === "high"))
   );
+  const memoryDriftCount = status
+    ? status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts
+    : 0;
 
-  // RuntimeView & BillingView manage their own split scroll + pinned InspectorDrawer
-  const isSplitPaneView = view === "runtime" || view === "billing";
+  const isSplitPaneView = view === "memory" || view === "runtime" || view === "billing";
 
   return (
     <div className="app-shell">
-      {/* macOS Translucent Sidebar */}
       <aside className="sidebar">
         <div className="traffic-drag-zone" data-tauri-drag-region />
 
@@ -818,7 +913,7 @@ export default function App() {
           {license?.active ? (
             <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
           ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v0.2</span>
+            <span className="muted mono" style={{ fontSize: 10.5 }}>v0.3</span>
           )}
         </div>
 
@@ -832,6 +927,23 @@ export default function App() {
               <span>总览</span>
             </span>
             {status && <span className="nav-badge">{status.audit.score}分</span>}
+          </button>
+
+          <button
+            className={`nav-item ${view === "memory" ? "active" : ""}`}
+            onClick={() => setView("memory")}
+          >
+            <span className="nav-item-left">
+              <Brain size={14} />
+              <span>项目记忆</span>
+            </span>
+            {memoryDriftCount > 0 ? (
+              <span className="nav-badge" style={{ color: "var(--coral)" }}>
+                ⚠{memoryDriftCount}
+              </span>
+            ) : (
+              status && <span className="nav-badge">{status.memory_overview.total_projects}</span>
+            )}
           </button>
 
           <button
@@ -866,11 +978,9 @@ export default function App() {
           >
             <span className="nav-item-left">
               <Blocks size={14} />
-              <span>MCP 与技能</span>
+              <span>Agent 与 MCP</span>
             </span>
-            {status && (
-              <span className="nav-badge">{status.mcp_overview.enabled_count}</span>
-            )}
+            {status && <span className="nav-badge">{status.detected_agents.length}</span>}
           </button>
 
           <button
@@ -920,12 +1030,8 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Main Content Area */}
       <main className="main-area">
-        <header
-          className={`topbar ${scrolled ? "scrolled" : ""}`}
-          data-tauri-drag-region
-        >
+        <header className={`topbar ${scrolled ? "scrolled" : ""}`} data-tauri-drag-region>
           <h1 className="topbar-title" data-tauri-drag-region>
             {VIEW_TITLES[view]}
           </h1>
@@ -975,6 +1081,24 @@ export default function App() {
                     status={status}
                     onNavigate={setView}
                     onAutoFix={handleAutoFix}
+                  />
+                )}
+
+                {view === "memory" && (
+                  <MemoryView
+                    status={status}
+                    selectedProjectPath={selectedProjectPath}
+                    detail={memoryDetail}
+                    loading={memoryLoading}
+                    distilling={distilling}
+                    onSelectProject={setSelectedProjectPath}
+                    onReloadProject={() => loadProjectMemory(selectedProjectPath)}
+                    onDistillWithLlm={handleDistillWithLlm}
+                    onPinFact={handlePinFact}
+                    onDismissFact={handleDismissFact}
+                    onSaveConfig={handleSaveConfig}
+                    onOpenPath={handleOpenFolder}
+                    onCopy={handleCopy}
                   />
                 )}
 
@@ -1050,16 +1174,14 @@ export default function App() {
         </div>
       </main>
 
-      {/* Command Palette (⌘K) */}
       <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         actions={paletteActions}
-        placeholder="搜索页面、端口、护栏或一键优化..."
+        placeholder="搜索页面、项目记忆、端口或一键优化..."
         emptyText="未找到匹配命令"
       />
 
-      {/* Floating Frosted Toast */}
       {toast && (
         <div className="floating-toast">
           <span

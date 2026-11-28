@@ -81,6 +81,10 @@ fn default_sources() -> Vec<SourceSpec> {
         Some(h) => h,
         None => return vec![],
     };
+    let agy_config = home.join(".gemini").join("config").join("mcp_config.json");
+    let agy_legacy = home.join(".gemini").join("antigravity").join("mcp_config.json");
+    let agy_path = if agy_config.exists() { agy_config } else { agy_legacy };
+
     vec![
         SourceSpec {
             id: "claude",
@@ -105,6 +109,30 @@ fn default_sources() -> Vec<SourceSpec> {
             is_toml: true,
         },
         SourceSpec {
+            id: "antigravity",
+            label: "Antigravity",
+            path: agy_path,
+            is_toml: false,
+        },
+        SourceSpec {
+            id: "opencode",
+            label: "OpenCode",
+            path: home.join(".config").join("opencode").join("opencode.json"),
+            is_toml: false,
+        },
+        SourceSpec {
+            id: "pi",
+            label: "Pi / Oh-My-Pi",
+            path: home.join(".pi").join("agent").join("mcp.json"),
+            is_toml: false,
+        },
+        SourceSpec {
+            id: "copilot",
+            label: "GitHub Copilot",
+            path: home.join(".copilot").join("mcp-config.json"),
+            is_toml: false,
+        },
+        SourceSpec {
             id: "cursor",
             label: "Cursor",
             path: home.join(".cursor").join("mcp.json"),
@@ -117,9 +145,15 @@ fn default_sources() -> Vec<SourceSpec> {
             is_toml: false,
         },
         SourceSpec {
-            id: "antigravity",
-            label: "Antigravity",
-            path: home.join(".gemini").join("antigravity").join("mcp_config.json"),
+            id: "windsurf",
+            label: "Windsurf",
+            path: home.join(".codeium").join("windsurf").join("mcp_config.json"),
+            is_toml: false,
+        },
+        SourceSpec {
+            id: "trae",
+            label: "Trae",
+            path: home.join(".trae").join("mcp.json"),
             is_toml: false,
         },
     ]
@@ -164,10 +198,16 @@ fn collect_json_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
         Err(_) => return,
     };
 
-    for (key, enabled) in [("mcpServers", true), ("_cage_disabled_mcpServers", false)] {
+    let active_key = if spec.id == "opencode" { "mcp" } else { "mcpServers" };
+    for (key, enabled) in [(active_key, true), ("_cage_disabled_mcpServers", false)] {
         if let Some(map) = val.get(key).and_then(|v| v.as_object()) {
             for (name, cfg) in map {
-                out.push(json_entry_to_managed(spec, name, cfg, enabled));
+                let entry_enabled = if enabled {
+                    cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                } else {
+                    false
+                };
+                out.push(json_entry_to_managed(spec, name, cfg, entry_enabled));
             }
         }
     }
@@ -183,16 +223,37 @@ fn json_entry_to_managed(
         .get("url")
         .or_else(|| cfg.get("serverUrl"))
         .and_then(|v| v.as_str());
-    let cmd = cfg.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let args: Vec<String> = cfg
-        .get("args")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
+    let (cmd_owned, args): (String, Vec<String>) =
+        if let Some(arr) = cfg.get("command").and_then(|v| v.as_array()) {
+            let parts: Vec<String> = arr
+                .iter()
                 .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect();
+            let first = parts.first().cloned().unwrap_or_default();
+            let rest = if parts.len() > 1 {
+                parts[1..].to_vec()
+            } else {
+                vec![]
+            };
+            (first, rest)
+        } else {
+            let c = cfg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let a: Vec<String> = cfg
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (c, a)
+        };
+    let cmd = cmd_owned.as_str();
 
     let (transport, command_or_url) = if let Some(u) = url {
         ("http/sse".to_string(), u.to_string())
@@ -928,10 +989,13 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
     };
     let mut items = Vec::new();
 
-    // Global rule files
+    // Global rule files across all detected agents
     let rule_files = [
         ("CLAUDE.md", "Claude Code", home.join(".claude").join("CLAUDE.md")),
         ("AGENTS.md", "Codex CLI", home.join(".codex").join("AGENTS.md")),
+        ("AGENTS.md", "ZCode", home.join(".zcode").join("AGENTS.md")),
+        ("prompt-inject.md", "DeepSeek Harness", home.join(".dsh").join("prompt-inject.md")),
+        ("GEMINI.md", "Gemini CLI", home.join(".gemini").join("GEMINI.md")),
     ];
     for (name, source, path) in rule_files {
         if let Ok(meta) = fs::metadata(&path) {
@@ -953,12 +1017,17 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
     }
 
     // Rule directories
-    let rule_dirs = [("Antigravity", home.join(".gemini").join("config").join("rules"))];
+    let rule_dirs = [
+        ("Antigravity", home.join(".gemini").join("config").join("rules")),
+        ("Cursor", home.join(".cursor").join("rules")),
+        ("Trae", home.join(".trae").join("rules")),
+    ];
     for (source, dir) in rule_dirs {
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(ext, "md" | "mdc") {
                     let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
                     let text = fs::read_to_string(&p).unwrap_or_default();
                     let name = p
@@ -979,10 +1048,15 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
         }
     }
 
-    // Skill directories
+    // Skill directories across all detected local agents
     let skill_dirs = [
         ("Claude Code", home.join(".claude").join("skills")),
         ("Antigravity", home.join(".gemini").join("config").join("skills")),
+        ("Codex CLI", home.join(".codex").join("skills")),
+        ("通用技能池 (~/.agents)", home.join(".agents").join("skills")),
+        ("Pi / Oh-My-Pi", home.join(".pi").join("agent").join("skills")),
+        ("DeepSeek Harness", home.join(".dsh").join("skills")),
+        ("WorkBuddy AI", home.join(".workbuddy-ai").join("connectors").join("skills")),
     ];
     for (source, dir) in skill_dirs {
         if let Ok(entries) = fs::read_dir(&dir) {

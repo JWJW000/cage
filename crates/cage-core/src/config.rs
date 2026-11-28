@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomGuardRule {
     pub id: String,
@@ -12,6 +15,36 @@ pub struct CustomGuardRule {
     pub decision: String, // "block" | "warn"
     pub reason: String,
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmConfig {
+    /// Whether optional LLM-assisted memory distillation is enabled
+    pub enabled: bool,
+    /// Provider wire format: "openai_compatible" | "anthropic"
+    pub provider: String,
+    /// Base URL, e.g. "http://127.0.0.1:11434/v1" or "https://api.deepseek.com/v1"
+    pub base_url: String,
+    /// Model identifier, e.g. "deepseek-chat", "qwen2.5:14b", "claude-sonnet-4-5"
+    pub model: String,
+    /// Optional API key (stored locally with 0600 permissions; empty allowed for Ollama)
+    pub api_key: String,
+    /// Direct-first by default (`false`); enable proxy only if direct connection is blocked
+    pub use_proxy: bool,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "openai_compatible".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            model: "deepseek-chat".into(),
+            api_key: String::new(),
+            use_proxy: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +72,10 @@ pub struct CageConfig {
     pub custom_rules: Vec<CustomGuardRule>,
     /// Trusted workspace directories exempt from warning prompts
     pub trusted_dirs: Vec<String>,
+    /// Extra workspace root folders to scan for Project Memory
+    pub memory_watch_roots: Vec<String>,
+    /// Optional LLM configuration for deep memory distillation & semantic drift detection
+    pub llm: LlmConfig,
 }
 
 impl Default for CageConfig {
@@ -55,6 +92,8 @@ impl Default for CageConfig {
             rule_overrides: HashMap::new(),
             custom_rules: Vec::new(),
             trusted_dirs: Vec::new(),
+            memory_watch_roots: Vec::new(),
+            llm: LlmConfig::default(),
         }
     }
 }
@@ -86,6 +125,10 @@ pub fn save_config(cfg: &CageConfig) -> Result<()> {
     let body = serde_json::to_string_pretty(cfg)?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, format!("{body}\n"))?;
+    #[cfg(unix)]
+    {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     fs::rename(&tmp, &path)?;
     Ok(())
 }

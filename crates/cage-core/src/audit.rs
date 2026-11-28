@@ -683,17 +683,50 @@ fn classify_ai_process(name: &str, cmd: &str) -> Option<String> {
     {
         return None;
     }
+    if n.contains("antigravity") || c.contains("antigravity.app") {
+        return Some("Antigravity".into());
+    }
     if n.contains("claude") || c.contains("@anthropic-ai/claude-code") || c.contains("/claude ") {
         return Some("Claude Code / Desktop".into());
     }
     if n.contains("codex") || c.contains("/codex") {
         return Some("Codex CLI".into());
     }
+    if n.contains("zcode") || c.contains("zcode.app") {
+        return Some("ZCode".into());
+    }
+    if n.contains("opencode") || c.contains("opencode") {
+        return Some("OpenCode".into());
+    }
+    if n.contains("alma") || c.contains("alma.app") {
+        return Some("Alma".into());
+    }
+    if c.contains("deepseek harness") || n == "dsh" {
+        return Some("DeepSeek Harness".into());
+    }
+    if c.contains("t3 code") || n.contains("t3code") {
+        return Some("T3 Code".into());
+    }
+    if n.contains("workbuddy") || c.contains("workbuddy") {
+        return Some("WorkBuddy AI".into());
+    }
+    if n.contains("openmausbot") || c.contains("openmausbot") {
+        return Some("OpenMausBot".into());
+    }
+    if c.contains("orca.app") {
+        return Some("Orca".into());
+    }
+    if n.contains("magpie") || c.contains("magpie.app") {
+        return Some("Magpie".into());
+    }
     if n.contains("cursor") {
         return Some("Cursor IDE".into());
     }
     if n.contains("windsurf") {
         return Some("Windsurf IDE".into());
+    }
+    if n.contains("trae") || c.contains("trae.app") {
+        return Some("Trae IDE".into());
     }
     if n.contains("ollama") {
         return Some("Ollama Local LLM".into());

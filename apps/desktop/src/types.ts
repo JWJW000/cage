@@ -600,3 +600,33 @@ export interface StatusSnapshot {
   config: CageConfig;
   autostart_enabled: boolean;
 }
+
+export interface AppUpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_name: string;
+  release_notes: string;
+  published_at: string | null;
+  html_url: string;
+  asset_name: string | null;
+  asset_api_url: string | null;
+  asset_browser_url: string | null;
+  asset_size_bytes: number;
+  sha256_asset_api_url: string | null;
+  dmg_asset_api_url: string | null;
+  can_auto_replace: boolean;
+  install_target_path: string | null;
+  checked_at: string;
+}
+
+export interface AppUpdateInstallResult {
+  dry_run: boolean;
+  installed_version: string;
+  replaced_in_place: boolean;
+  target_path: string;
+  backup_path: string | null;
+  sha256_verified: boolean;
+  should_relaunch: boolean;
+  message: string;
+}

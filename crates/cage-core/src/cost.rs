@@ -6,7 +6,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use walkdir::WalkDir;
+
+#[derive(Clone)]
+struct CachedJsonlFile {
+    mtime: Option<SystemTime>,
+    len: u64,
+    events: Vec<UsageEvent>,
+}
+
+static JSONL_EVENT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
 
 const BLOCK_DURATION_MS: i64 = 5 * 60 * 60 * 1000;
 
@@ -165,14 +176,48 @@ pub fn analyze_costs_from_paths(
 fn load_all_events(claude_dir: Option<&Path>, codex_dir: Option<&Path>) -> (Vec<UsageEvent>, usize) {
     let mut events = Vec::new();
     let mut files_scanned = 0usize;
+    let cache = JSONL_EVENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    let mut process_file = |p: &Path, is_claude: bool| {
+        files_scanned += 1;
+        let meta = std::fs::metadata(p).ok();
+        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(p) {
+                if entry.len == len && entry.mtime == mtime {
+                    events.extend(entry.events.iter().cloned());
+                    return;
+                }
+            }
+        }
+
+        let mut parsed = Vec::new();
+        if is_claude {
+            parse_claude_jsonl(p, &mut parsed);
+        } else {
+            parse_codex_jsonl(p, &mut parsed);
+        }
+        events.extend(parsed.iter().cloned());
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(
+                p.to_path_buf(),
+                CachedJsonlFile {
+                    mtime,
+                    len,
+                    events: parsed,
+                },
+            );
+        }
+    };
 
     if let Some(dir) = claude_dir {
         if dir.exists() {
             for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    files_scanned += 1;
-                    parse_claude_jsonl(p, &mut events);
+                    process_file(p, true);
                 }
             }
         }
@@ -183,8 +228,7 @@ fn load_all_events(claude_dir: Option<&Path>, codex_dir: Option<&Path>) -> (Vec<
             for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    files_scanned += 1;
-                    parse_codex_jsonl(p, &mut events);
+                    process_file(p, false);
                 }
             }
         }

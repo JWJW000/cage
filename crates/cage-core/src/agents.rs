@@ -493,14 +493,22 @@ const AGENT_SPECS: &[AgentSpec] = &[
 
 /// Discover all installed AI agents, desktop clients, CLIs, and orchestrators on this Mac.
 pub fn discover_local_agents() -> Vec<DetectedAgent> {
+    let mcp_servers = mcp::list_mcp_servers();
+    let hooks = guard::list_agent_hooks();
+    discover_local_agents_with(&mcp_servers, &hooks)
+}
+
+/// Fast variant reusing already-collected MCP servers & hook states to avoid duplicate disk/network probes.
+pub fn discover_local_agents_with(
+    mcp_servers: &[mcp::ManagedMcpServer],
+    hooks: &[guard::AgentHookInfo],
+) -> Vec<DetectedAgent> {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => return vec![],
     };
 
     let running_cmds = collect_running_process_strings();
-    let mcp_servers = mcp::list_mcp_servers();
-    let hooks = guard::list_agent_hooks();
 
     let mut agents = Vec::new();
 
@@ -1217,6 +1225,10 @@ fn execute_agent_uninstall_in(
             failed.join("；")
         )));
     };
+
+    if !removed.is_empty() {
+        crate::system::invalidate_apps_cache();
+    }
 
     Ok(AgentUninstallResult {
         agent_id: plan.agent_id.clone(),

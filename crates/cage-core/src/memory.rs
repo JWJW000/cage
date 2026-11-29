@@ -274,6 +274,7 @@ pub fn toggle_pin_memory_fact(fact_id: &str, pinned: bool) -> Result<()> {
     } else {
         st.pinned_ids.remove(fact_id);
     }
+    invalidate_memory_cache();
     save_user_state(&st)
 }
 
@@ -284,6 +285,7 @@ pub fn toggle_dismiss_memory_fact(fact_id: &str, dismissed: bool) -> Result<()> 
     } else {
         st.dismissed_ids.remove(fact_id);
     }
+    invalidate_memory_cache();
     save_user_state(&st)
 }
 
@@ -353,6 +355,7 @@ pub fn remove_memory_line(
     fs::write(&tmp, next_content)?;
     fs::rename(&tmp, &path)?;
 
+    invalidate_memory_cache();
     Ok(MemoryLineEditResult {
         path: source_path.into(),
         line_number,
@@ -361,6 +364,37 @@ pub fn remove_memory_line(
         backup_path: Some(bak.display().to_string()),
         message: format!("已删除第 {line_number} 行幻觉条目，原文档已备份至 {}", bak.display()),
     })
+}
+
+static MEMORY_OVERVIEW_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, MemoryOverview)>>,
+> = std::sync::OnceLock::new();
+
+pub fn invalidate_memory_cache() {
+    if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *g = None;
+    }
+}
+
+/// Cached project memory overview with TTL so background 20s refreshes stay instant.
+pub fn get_memory_overview_cached(
+    extra_dirs: &[PathBuf],
+    max_age: std::time::Duration,
+) -> MemoryOverview {
+    if let Ok(g) = MEMORY_OVERVIEW_CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        if let Some((ts, ref ov)) = *g {
+            if ts.elapsed() < max_age {
+                return ov.clone();
+            }
+        }
+    }
+    get_memory_overview(extra_dirs)
 }
 
 fn stable_hash(input: &str) -> String {
@@ -372,22 +406,50 @@ fn stable_hash(input: &str) -> String {
     format!("{h:016x}")
 }
 
-/// Fast overview across all discovered projects on this Mac (plus Global Agent Memory).
+/// Fast parallel overview across all discovered projects on this Mac (plus Global Agent Memory).
 pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
     let projects_paths = discover_project_roots(extra_dirs);
     let mut summaries = Vec::new();
 
-    let global_detail = inspect_global_memory();
-    if global_detail.summary.total_sources > 0 {
-        summaries.push(global_detail.summary);
-    }
+    let (global_summary, repo_summaries) = std::thread::scope(|s| {
+        let h_global = s.spawn(|| {
+            let detail = inspect_global_memory();
+            if detail.summary.total_sources > 0 {
+                Some(detail.summary)
+            } else {
+                None
+            }
+        });
 
-    for root in projects_paths {
-        let detail = inspect_project_memory_internal(&root, false);
-        if detail.summary.total_sources > 0 {
-            summaries.push(detail.summary);
+        let chunk_size = projects_paths.len().div_ceil(6).max(1);
+        let mut handles = Vec::new();
+        for chunk in projects_paths.chunks(chunk_size) {
+            handles.push(s.spawn(move || {
+                let mut part = Vec::new();
+                for root in chunk {
+                    let detail = inspect_project_memory_internal(root, false);
+                    if detail.summary.total_sources > 0 {
+                        part.push(detail.summary);
+                    }
+                }
+                part
+            }));
         }
+
+        let g = h_global.join().ok().flatten();
+        let mut all = Vec::new();
+        for h in handles {
+            if let Ok(part) = h.join() {
+                all.extend(part);
+            }
+        }
+        (g, all)
+    });
+
+    if let Some(g) = global_summary {
+        summaries.push(g);
     }
+    summaries.extend(repo_summaries);
 
     summaries.sort_by(|a, b| {
         a.is_global
@@ -402,13 +464,20 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
     let total_hallucinations = summaries.iter().map(|p| p.hallucinated_count).sum();
     let total_conflicts = summaries.iter().map(|p| p.conflict_count).sum();
 
-    MemoryOverview {
+    let overview = MemoryOverview {
         projects: summaries,
         total_projects,
         total_sources,
         total_hallucinations,
         total_conflicts,
+    };
+    if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *g = Some((std::time::Instant::now(), overview.clone()));
     }
+    overview
 }
 
 /// Full visual inspection of a single project's memories, truth verification, conflicts, timeline & graph.
@@ -2743,6 +2812,7 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         fs::write(&cp, format!("{}\n", serde_json::to_string_pretty(&cache)?))?;
     }
 
+    invalidate_memory_cache();
     inspect_project_memory(project_path)
 }
 

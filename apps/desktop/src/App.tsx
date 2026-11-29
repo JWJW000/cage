@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
+  ArrowUpCircle,
   Blocks,
   Brain,
   Cpu,
@@ -20,12 +21,16 @@ import {
   DEMO_LICENSE,
   DEMO_MEMORY_DETAIL,
   DEMO_SNAPSHOT,
+  DEMO_UPDATE_INFO,
 } from "./demoData";
 import type {
   AgentUninstallPlan,
   AgentUninstallResult,
+  AppUpdateInfo,
+  AppUpdateInstallResult,
   CageConfig,
   CleanResult,
+  CleanerReport,
   CostReport,
   DetectedAgent,
   GuardRuleInfo,
@@ -124,8 +129,26 @@ export default function App() {
   const [scrolled, setScrolled] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<ToastMsg | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(() =>
+    IS_DEMO ? DEMO_UPDATE_INFO : null
+  );
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+
   const toastTimer = useRef<number | null>(null);
+  const configSaveTimer = useRef<number | null>(null);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
+  const refreshInFlightRef = useRef(false);
+  const selectedProjectPathRef = useRef(selectedProjectPath);
+  const costWindowRef = useRef(costWindow);
+
+  useEffect(() => {
+    selectedProjectPathRef.current = selectedProjectPath;
+  }, [selectedProjectPath]);
+
+  useEffect(() => {
+    costWindowRef.current = costWindow;
+  }, [costWindow]);
 
   const showToast = useCallback((text: string, tone: ToastMsg["tone"] = "ok") => {
     setToast({ text, tone });
@@ -171,43 +194,145 @@ export default function App() {
   );
 
   const refresh = useCallback(
-    async (silent = false) => {
+    async (silent = false, forceRefresh = !silent) => {
       if (IS_DEMO) {
         if (!silent) showToast("演示数据已刷新", "info");
         return;
       }
       if (!IS_TAURI) return;
+      if (refreshInFlightRef.current) return;
+      refreshInFlightRef.current = true;
       if (!silent) setRefreshing(true);
       try {
         const [snap, lic] = await Promise.all([
-          invoke<StatusSnapshot>("get_status"),
+          invoke<StatusSnapshot>("get_status", { forceRefresh }),
           invoke<LicenseState>("get_license"),
         ]);
         setStatus(snap);
         setLicense(lic);
-        if (!selectedProjectPath && snap.memory_overview.projects.length > 0) {
+        if (!selectedProjectPathRef.current && snap.memory_overview.projects.length > 0) {
           setSelectedProjectPath(snap.memory_overview.projects[0].path);
         }
-        if (costWindow === "all") {
+        if (costWindowRef.current === "all") {
           const allCost = await invoke<CostReport>("get_cost", { days: null });
           setAllCostReport(allCost);
         }
       } catch (e) {
         if (!silent) showToast(`刷新失败：${String(e)}`, "err");
       } finally {
+        refreshInFlightRef.current = false;
         if (!silent) setRefreshing(false);
       }
     },
-    [costWindow, selectedProjectPath, showToast]
+    [showToast]
   );
 
-  // Initial load + 20s background polling
+  // Initial load + visibility-aware 20s background polling (pauses when hidden to tray)
   useEffect(() => {
     if (IS_DEMO) return;
-    refresh(false);
-    const id = window.setInterval(() => refresh(true), 20_000);
-    return () => window.clearInterval(id);
+    refresh(false, false);
+    const id = window.setInterval(() => {
+      if (!document.hidden) {
+        refresh(true, false);
+      }
+    }, 20_000);
+    const onVisible = () => {
+      if (!document.hidden) {
+        refresh(true, false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [refresh]);
+
+  const handleCheckUpdate = useCallback(
+    async (silent = false) => {
+      if (IS_DEMO) {
+        setUpdateInfo(DEMO_UPDATE_INFO);
+        if (!silent) {
+          showToast(`发现新版本 v${DEMO_UPDATE_INFO.latest_version}（演示）`, "info");
+        }
+        return;
+      }
+      if (!IS_TAURI) return;
+      if (!silent) setCheckingUpdate(true);
+      try {
+        const info = await invoke<AppUpdateInfo>("check_app_update");
+        setUpdateInfo(info);
+        if (!silent) {
+          showToast(
+            info.has_update
+              ? `发现新版本 v${info.latest_version}，可在「设置与授权 → 软件更新」一键升级`
+              : `当前已是最新版本 (v${info.current_version})`,
+            info.has_update ? "info" : "ok"
+          );
+        }
+      } catch (e) {
+        if (!silent) showToast(`检查更新失败：${String(e)}`, "err");
+      } finally {
+        if (!silent) setCheckingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleInstallUpdate = useCallback(
+    async (dryRun: boolean) => {
+      if (IS_DEMO) {
+        showToast(
+          dryRun
+            ? "演练预览：将下载 Cage-v0.3.1-macos-arm64.app.tar.gz、校验 SHA256 并备份旧版后原地更新"
+            : "演示模式：已通过 SHA256 校验并完成应用内更新",
+          dryRun ? "info" : "ok"
+        );
+        if (!dryRun) {
+          setUpdateInfo((prev) =>
+            prev ? { ...prev, current_version: prev.latest_version, has_update: false } : prev
+          );
+        }
+        return;
+      }
+      if (!IS_TAURI) return;
+      setInstallingUpdate(true);
+      try {
+        const res = await invoke<AppUpdateInstallResult>("install_app_update", { dryRun });
+        showToast(res.message, dryRun ? "info" : "ok");
+      } catch (e) {
+        showToast(`更新失败：${String(e)}`, "err");
+      } finally {
+        setInstallingUpdate(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpenExternalUrl = useCallback(
+    async (url: string) => {
+      if (IS_DEMO) {
+        showToast(`将在浏览器打开 ${url}`, "info");
+        return;
+      }
+      try {
+        const msg = await invoke<string>("open_external_url", { url });
+        showToast(msg, "info");
+      } catch (e) {
+        showToast(String(e), "err");
+      }
+    },
+    [showToast]
+  );
+
+  // Silent non-blocking update check 4 seconds after launch
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    const t = window.setTimeout(() => {
+      handleCheckUpdate(true);
+    }, 4000);
+    return () => window.clearTimeout(t);
+  }, [handleCheckUpdate]);
 
   // Load selected project memory whenever switching to MemoryView or picking a project
   useEffect(() => {
@@ -292,24 +417,47 @@ export default function App() {
     [showToast]
   );
 
-  // Config updates
+  // Config updates: instant local UI update + 350ms debounced IPC write (prevents keystroke thrashing)
   const handleSaveConfig = useCallback(
-    async (next: CageConfig) => {
+    (next: CageConfig) => {
       setStatus((prev) => (prev ? { ...prev, config: next } : prev));
+      if (configSaveTimer.current) window.clearTimeout(configSaveTimer.current);
       if (IS_DEMO) {
-        showToast("已更新偏好配置");
+        configSaveTimer.current = window.setTimeout(() => {
+          showToast("已更新偏好配置");
+        }, 350);
         return;
       }
-      try {
-        const saved = await invoke<CageConfig>("update_config", { config: next });
-        setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
-        showToast("配置已保存");
-      } catch (e) {
-        showToast(`保存配置失败：${String(e)}`, "err");
-      }
+      configSaveTimer.current = window.setTimeout(async () => {
+        try {
+          const saved = await invoke<CageConfig>("update_config", { config: next });
+          setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+          showToast("配置已保存");
+        } catch (e) {
+          showToast(`保存配置失败：${String(e)}`, "err");
+        }
+      }, 350);
     },
     [showToast]
   );
+
+  const handleRescanCaches = useCallback(async () => {
+    if (IS_DEMO) {
+      showToast("演示模式：已重新扫描本地缓存", "info");
+      return;
+    }
+    if (!IS_TAURI) return;
+    setRefreshing(true);
+    try {
+      const report = await invoke<CleanerReport>("scan_dev_caches");
+      setStatus((prev) => (prev ? { ...prev, cleaner: report } : prev));
+      showToast(`缓存扫描完成：发现 ${report.items.length} 项（${fmtBytes(report.total_reclaimable_bytes)}）`);
+    } catch (e) {
+      showToast(`扫描缓存失败：${String(e)}`, "err");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [showToast]);
 
   // Project Memory actions
   const handlePinFact = useCallback(
@@ -1047,6 +1195,17 @@ export default function App() {
         run: () => setTheme(effectiveTheme === "dark" ? "light" : "dark"),
       },
       { id: "refresh-now", label: "立即刷新全部本地状态", meta: "⌘R", run: () => refresh(false) },
+      {
+        id: "check-update",
+        label: updateInfo?.has_update
+          ? `更新 Cage 至 v${updateInfo.latest_version}`
+          : "检查 Cage 应用更新",
+        meta: "更新",
+        run: () => {
+          setView("settings");
+          handleCheckUpdate(false);
+        },
+      },
     ];
 
     if (status) {
@@ -1088,7 +1247,7 @@ export default function App() {
     }
 
     return items;
-  }, [effectiveTheme, handleOpenUrl, refresh, status]);
+  }, [effectiveTheme, handleCheckUpdate, handleOpenUrl, refresh, status, updateInfo]);
 
   const hasGuardAlert = Boolean(
     status &&
@@ -1117,7 +1276,7 @@ export default function App() {
           {license?.active ? (
             <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
           ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v0.3</span>
+            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.3.1"}</span>
           )}
         </div>
 
@@ -1216,6 +1375,25 @@ export default function App() {
         </nav>
 
         <div className="sidebar-bottom">
+          {updateInfo?.has_update && (
+            <button
+              className="btn sm"
+              style={{
+                width: "100%",
+                justifyContent: "space-between",
+                borderColor: "var(--accent-border)",
+                background: "var(--accent-soft)",
+                color: "var(--accent)",
+              }}
+              onClick={() => setView("settings")}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <ArrowUpCircle size={12} />
+                <span>发现新版 v{updateInfo.latest_version}</span>
+              </span>
+              <span style={{ fontSize: 10.5 }}>更新</span>
+            </button>
+          )}
           <button className="cmd-trigger" onClick={() => setPaletteOpen(true)}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <Search size={12} />
@@ -1370,7 +1548,7 @@ export default function App() {
                     onAddCustomRule={handleAddCustomRule}
                     onDeleteCustomRule={handleDeleteCustomRule}
                     onCleanCaches={handleCleanCaches}
-                    onRescanCaches={() => refresh(false)}
+                    onRescanCaches={handleRescanCaches}
                     onAutoFix={handleAutoFix}
                     onOpenPath={handleOpenFolder}
                     onCopy={handleCopy}
@@ -1386,6 +1564,12 @@ export default function App() {
                     autostart={status.autostart_enabled}
                     onToggleAutostart={handleToggleAutostart}
                     onTestNotify={handleTestNotify}
+                    updateInfo={updateInfo}
+                    checkingUpdate={checkingUpdate}
+                    installingUpdate={installingUpdate}
+                    onCheckUpdate={() => handleCheckUpdate(false)}
+                    onInstallUpdate={handleInstallUpdate}
+                    onOpenExternalUrl={handleOpenExternalUrl}
                     license={license}
                     onActivateLicense={handleActivateLicense}
                     onDeactivateLicense={handleDeactivateLicense}

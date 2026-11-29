@@ -1,8 +1,9 @@
 import { useState } from "react";
-import { Bell } from "lucide-react";
+import { ArrowUpCircle, Bell, Download, ExternalLink, RefreshCw, ShieldCheck } from "lucide-react";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import type { CageConfig, LicenseState } from "../types";
+import type { AppUpdateInfo, CageConfig, LicenseState } from "../types";
+import { fmtBytes } from "../utils";
 
 export type ThemeMode = "system" | "dark" | "light";
 
@@ -14,6 +15,12 @@ interface Props {
   autostart: boolean;
   onToggleAutostart: (next: boolean) => void;
   onTestNotify: () => void;
+  updateInfo: AppUpdateInfo | null;
+  checkingUpdate: boolean;
+  installingUpdate: boolean;
+  onCheckUpdate: () => void;
+  onInstallUpdate: (dryRun: boolean) => void;
+  onOpenExternalUrl: (url: string) => void;
   license: LicenseState | null;
   onActivateLicense: (key: string) => void;
   onDeactivateLicense: () => void;
@@ -27,6 +34,12 @@ export function SettingsView({
   autostart,
   onToggleAutostart,
   onTestNotify,
+  updateInfo,
+  checkingUpdate,
+  installingUpdate,
+  onCheckUpdate,
+  onInstallUpdate,
+  onOpenExternalUrl,
   license,
   onActivateLicense,
   onDeactivateLicense,
@@ -329,7 +342,111 @@ export function SettingsView({
         </div>
       </div>
 
-      {/* Group 4: Restrained License Management */}
+      {/* Group 5: In-App Software Update */}
+      <div>
+        <div className="group-caption">软件更新（GitHub Releases · SHA256 校验）</div>
+        <div className="inset-group">
+          <div className="list-row">
+            <div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontWeight: 500 }}>当前版本</span>
+                <span className="mono" style={{ fontWeight: 600 }}>
+                  v{updateInfo?.current_version ?? "0.3.1"}
+                </span>
+                {updateInfo ? (
+                  updateInfo.has_update ? (
+                    <span className="tag accent">
+                      <ArrowUpCircle size={11} /> 发现新版 v{updateInfo.latest_version}
+                    </span>
+                  ) : (
+                    <span className="tag emerald">已是最新</span>
+                  )
+                ) : (
+                  <span className="tag muted">未检查</span>
+                )}
+              </div>
+              <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                {updateInfo
+                  ? updateInfo.has_update
+                    ? `${updateInfo.release_name} · ${updateInfo.asset_size_bytes > 0 ? fmtBytes(updateInfo.asset_size_bytes) : "可下载"} · 支持 SHA256 校验与旧版自动备份`
+                    : `上次检查：${new Date(updateInfo.checked_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · 直连 GitHub Releases 检查`
+                  : "点击右侧立即检查 GitHub Releases 最新版本（默认直连，支持私有仓库 gh 鉴权）"}
+              </div>
+            </div>
+            <button
+              className="btn sm"
+              disabled={checkingUpdate || installingUpdate}
+              onClick={onCheckUpdate}
+            >
+              <RefreshCw size={12} className={checkingUpdate ? "spin" : ""} />
+              <span>{checkingUpdate ? "检查中..." : "检查更新"}</span>
+            </button>
+          </div>
+
+          {updateInfo?.has_update && (
+            <div
+              className="list-row"
+              style={{ flexDirection: "column", alignItems: "stretch", gap: 10, padding: "12px 14px" }}
+            >
+              {updateInfo.release_notes && (
+                <div
+                  className="kv-code"
+                  style={{
+                    fontFamily: "var(--font-sans)",
+                    fontSize: 12,
+                    lineHeight: 1.55,
+                    maxHeight: 168,
+                    overflowY: "auto",
+                  }}
+                >
+                  {updateInfo.release_notes}
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                <span className="muted" style={{ fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <ShieldCheck size={12} style={{ color: "var(--emerald)" }} />
+                  {updateInfo.can_auto_replace
+                    ? "将校验 SHA256、备份旧版至 ~/.config/cage/backups/app/ 后原地升级并重启"
+                    : "当前为开发或只读运行模式，下载校验后将在访达打开新版安装包"}
+                </span>
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => onOpenExternalUrl(updateInfo.html_url)}
+                  >
+                    <ExternalLink size={12} /> 发布页
+                  </button>
+                  <button
+                    className="btn sm"
+                    disabled={installingUpdate}
+                    onClick={() => onInstallUpdate(true)}
+                  >
+                    演练预览
+                  </button>
+                  <button
+                    className="btn primary sm"
+                    disabled={installingUpdate}
+                    onClick={() => onInstallUpdate(false)}
+                  >
+                    <Download size={12} className={installingUpdate ? "spin" : ""} />
+                    <span>
+                      {installingUpdate
+                        ? "下载校验并安装中..."
+                        : updateInfo.can_auto_replace
+                        ? `立即更新至 v${updateInfo.latest_version}`
+                        : `下载新版 v${updateInfo.latest_version}`}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Group 6: Restrained License Management */}
       <div>
         <div className="group-caption">软件授权</div>
         <div className="inset-group">

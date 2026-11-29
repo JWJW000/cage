@@ -1,5 +1,6 @@
 import type {
   AgentUninstallPlan,
+  AppUpdateInfo,
   DetectedAgent,
   LicenseState,
   ProjectMemoryDetail,
@@ -10,6 +11,26 @@ import type {
  * Clean realistic fixture used ONLY when opening Vite preview in a browser with `?demo=1`
  * for automated visual QA. Never used inside the compiled Tauri desktop runtime.
  */
+export const DEMO_UPDATE_INFO: AppUpdateInfo = {
+  current_version: "0.3.0",
+  latest_version: "0.3.1",
+  has_update: true,
+  release_name: "Cage v0.3.1",
+  release_notes:
+    "### 本次更新\n- 启动与轮询性能提升 5x–10x（全异步 Tauri 命令、并行扫描、增量账单缓存、轻量菜单栏心跳）\n- 支持应用内一键检查更新、SHA256 校验、旧版自动备份与无感重启升级\n- 优化设置页防抖保存与长列表滚动帧率",
+  published_at: "2026-11-29T12:20:00Z",
+  html_url: "https://github.com/JWJW000/cage/releases/tag/v0.3.1",
+  asset_name: "Cage-v0.3.1-macos-arm64.app.tar.gz",
+  asset_api_url: "https://api.github.com/repos/JWJW000/cage/releases/assets/1",
+  asset_browser_url:
+    "https://github.com/JWJW000/cage/releases/download/v0.3.1/Cage-v0.3.1-macos-arm64.app.tar.gz",
+  asset_size_bytes: 2_684_002,
+  sha256_asset_api_url: "https://api.github.com/repos/JWJW000/cage/releases/assets/2",
+  dmg_asset_api_url: "https://api.github.com/repos/JWJW000/cage/releases/assets/3",
+  can_auto_replace: true,
+  install_target_path: "/Applications/Cage.app",
+  checked_at: "2026-11-29T12:22:00Z",
+};
 export const DEMO_LICENSE: LicenseState = {
   plan: "free",
   active: false,

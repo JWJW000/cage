@@ -356,17 +356,18 @@ html, body, #root {
   justify-content: space-between;
   gap: 12px;
   flex-shrink: 0;
-  background: var(--bg-topbar-glass);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  background: var(--bg-canvas);
   border-bottom: 1px solid transparent;
-  transition: border-color 140ms ease;
+  transition: border-color 140ms ease, background 140ms ease;
   user-select: none;
   -webkit-user-select: none;
   z-index: 10;
 }
 
 .topbar.scrolled {
+  background: var(--bg-topbar-glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
   border-bottom-color: var(--hairline);
 }
 
@@ -531,6 +532,7 @@ html, body, #root {
   justify-content: space-between;
   gap: 12px;
   position: relative;
+  contain: layout style;
   transition: background 120ms var(--ease-micro);
 }
 
@@ -1125,6 +1127,7 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  contain: layout style;
   cursor: pointer;
   transition: border-color 120ms ease, background 120ms ease;
 }

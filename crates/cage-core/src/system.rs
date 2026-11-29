@@ -3,9 +3,58 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use sysinfo::{Disks, System};
+
+type TtlCache<T> = OnceLock<Mutex<Option<(Instant, T)>>>;
+
+static PERSISTENT_SYS: OnceLock<Mutex<(System, bool)>> = OnceLock::new();
+static APPS_CACHE: TtlCache<Vec<InstalledApp>> = OnceLock::new();
+static AUTOSTART_CACHE: TtlCache<bool> = OnceLock::new();
+
+pub fn invalidate_apps_cache() {
+    if let Ok(mut g) = APPS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
+    }
+}
+
+pub fn invalidate_autostart_cache() {
+    if let Ok(mut g) = AUTOSTART_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
+    }
+}
+
+pub fn detect_installed_apps_cached() -> Vec<InstalledApp> {
+    if let Ok(g) = APPS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        if let Some((ts, ref apps)) = *g {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return apps.clone();
+            }
+        }
+    }
+    let apps = detect_installed_apps();
+    if let Ok(mut g) = APPS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some((Instant::now(), apps.clone()));
+    }
+    apps
+}
+
+pub fn autostart_status_cached() -> bool {
+    if let Ok(g) = AUTOSTART_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        if let Some((ts, val)) = *g {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return val;
+            }
+        }
+    }
+    let val = autostart_status();
+    if let Ok(mut g) = AUTOSTART_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some((Instant::now(), val));
+    }
+    val
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemMetrics {
@@ -29,16 +78,22 @@ pub struct InstalledApp {
 }
 
 /// Sample live CPU%, memory pressure, and root disk space.
+/// Reuses a persistent `sysinfo::System` so warm calls return immediately (0ms sleep) with accurate CPU delta.
 pub fn sample_system_metrics() -> SystemMetrics {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    sys.refresh_cpu_usage();
-    thread::sleep(Duration::from_millis(120));
-    sys.refresh_cpu_usage();
-
-    let cpu_percent = sys.global_cpu_usage();
-    let memory_total_bytes = sys.total_memory();
-    let memory_used_bytes = sys.used_memory();
+    let lock = PERSISTENT_SYS.get_or_init(|| Mutex::new((System::new(), false)));
+    let (cpu_percent, memory_total_bytes, memory_used_bytes) = if let Ok(mut guard) = lock.lock() {
+        let (ref mut sys, ref mut warmed) = *guard;
+        sys.refresh_memory();
+        sys.refresh_cpu_usage();
+        if !*warmed {
+            thread::sleep(Duration::from_millis(60));
+            sys.refresh_cpu_usage();
+            *warmed = true;
+        }
+        (sys.global_cpu_usage(), sys.total_memory(), sys.used_memory())
+    } else {
+        (0.0, 0, 0)
+    };
     let memory_percent = if memory_total_bytes > 0 {
         (memory_used_bytes as f64 / memory_total_bytes as f64 * 100.0) as f32
     } else {
@@ -220,6 +275,7 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
         if plist.exists() {
             fs::remove_file(&plist)?;
         }
+        invalidate_autostart_cache();
         return Ok("已关闭登录自启动".into());
     }
 
@@ -275,6 +331,7 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
         .args(["enable", &domain_target])
         .output();
 
+    invalidate_autostart_cache();
     Ok("已开启登录自启动（下次登录自动驻留菜单栏）".into())
 }
 

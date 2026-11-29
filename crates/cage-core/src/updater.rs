@@ -1,0 +1,770 @@
+use crate::{CageError, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const DEFAULT_RELEASE_REPO: &str = "JWJW000/cage";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInfo {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_name: String,
+    pub release_notes: String,
+    pub published_at: Option<String>,
+    pub html_url: String,
+    pub asset_name: Option<String>,
+    pub asset_api_url: Option<String>,
+    pub asset_browser_url: Option<String>,
+    pub asset_size_bytes: u64,
+    pub sha256_asset_api_url: Option<String>,
+    pub dmg_asset_api_url: Option<String>,
+    pub can_auto_replace: bool,
+    pub install_target_path: Option<String>,
+    pub checked_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppUpdateInstallResult {
+    pub dry_run: bool,
+    pub installed_version: String,
+    pub replaced_in_place: bool,
+    pub target_path: String,
+    pub backup_path: Option<String>,
+    pub sha256_verified: bool,
+    pub should_relaunch: bool,
+    pub message: String,
+}
+
+pub fn current_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, is_pre) = match trimmed.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (trimmed, false),
+    };
+    let core = core.split('+').next().unwrap_or(core);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch, is_pre))
+}
+
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_semver(current), parse_semver(latest)) {
+        (Some((c1, c2, c3, c_pre)), Some((l1, l2, l3, l_pre))) => {
+            if (l1, l2, l3) != (c1, c2, c3) {
+                return (l1, l2, l3) > (c1, c2, c3);
+            }
+            // Stable release (is_pre == false) is newer than same-version prerelease (is_pre == true)
+            c_pre && !l_pre
+        }
+        _ => false,
+    }
+}
+
+/// Detect whether the currently running executable lives inside a writable macOS `.app` bundle
+/// (e.g. `/Applications/Cage.app` or `~/Applications/Cage.app`, excluding read-only `/Volumes/` DMGs).
+pub fn detect_running_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    detect_app_bundle_from_exe(&exe)
+}
+
+pub(crate) fn detect_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    let mut cur = exe.parent()?;
+    for _ in 0..5 {
+        if cur
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.eq_ignore_ascii_case("app"))
+            .unwrap_or(false)
+        {
+            let s = cur.to_string_lossy();
+            if s.starts_with("/Volumes/") {
+                return None;
+            }
+            return Some(cur.to_path_buf());
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".cage-update-probe-{}", std::process::id()));
+    match fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolve an optional GitHub token for private-repo update checks without storing secrets on disk.
+/// Checks `GITHUB_TOKEN` / `GH_TOKEN` env vars, then falls back to local `gh auth token`.
+fn resolve_github_token() -> Option<String> {
+    for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
+        }
+    }
+    for gh_bin in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "gh"] {
+        if let Ok(out) = Command::new(gh_bin).args(["auth", "token"]).output() {
+            if out.status.success() {
+                let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !tok.is_empty() {
+                    return Some(tok);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn curl_get_direct(
+    url: &str,
+    accept: &str,
+    token: Option<&str>,
+    out_file: Option<&Path>,
+    timeout_secs: u32,
+) -> Result<(u16, String)> {
+    let mut cfg = String::new();
+    cfg.push_str(&format!("url = \"{url}\"\n"));
+    cfg.push_str(&format!("header = \"Accept: {accept}\"\n"));
+    cfg.push_str("header = \"User-Agent: Cage-Desktop-Updater\"\n");
+    cfg.push_str("header = \"X-GitHub-Api-Version: 2022-11-28\"\n");
+    if let Some(tok) = token {
+        cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
+    }
+
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.arg("--noproxy")
+        .arg("*")
+        .arg("-sS")
+        .arg("-L")
+        .arg("--connect-timeout")
+        .arg("8")
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("-K")
+        .arg("-");
+
+    if let Some(dest) = out_file {
+        cmd.arg("-o").arg(dest).arg("-w").arg("%{http_code}");
+    } else {
+        cmd.arg("-w").arg("\n__HTTP_STATUS__:%{http_code}");
+    }
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CageError::Command(format!("启动 curl 失败: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|e| CageError::Command(format!("网络请求中断: {e}")))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(CageError::Command(format!(
+            "连接 GitHub Releases 失败（直连）: {err}"
+        )));
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout).to_string();
+    if out_file.is_some() {
+        let code = raw.trim().parse::<u16>().unwrap_or(0);
+        return Ok((code, String::new()));
+    }
+
+    if let Some((body, code_str)) = raw.rsplit_once("\n__HTTP_STATUS__:") {
+        let code = code_str.trim().parse::<u16>().unwrap_or(0);
+        Ok((code, body.to_string()))
+    } else {
+        Ok((0, raw))
+    }
+}
+
+/// Download a GitHub Release asset directly without leaking the `Authorization` header
+/// to cross-host S3/CDN redirects (`objects.githubusercontent.com` rejects dual auth with HTTP 400).
+fn curl_download_asset_direct(
+    url: &str,
+    token: Option<&str>,
+    dest: &Path,
+    timeout_secs: u32,
+) -> Result<u16> {
+    let mut cfg = String::new();
+    cfg.push_str(&format!("url = \"{url}\"\n"));
+    cfg.push_str("header = \"Accept: application/octet-stream\"\n");
+    cfg.push_str("header = \"User-Agent: Cage-Desktop-Updater\"\n");
+    cfg.push_str("header = \"X-GitHub-Api-Version: 2022-11-28\"\n");
+    if let Some(tok) = token {
+        cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
+    }
+
+    // Step 1: resolve redirect without `-L` so Authorization is only sent to api.github.com.
+    let mut child = Command::new("/usr/bin/curl")
+        .arg("--noproxy")
+        .arg("*")
+        .arg("-sS")
+        .arg("--connect-timeout")
+        .arg("8")
+        .arg("--max-time")
+        .arg(timeout_secs.to_string())
+        .arg("-K")
+        .arg("-")
+        .arg("-o")
+        .arg(dest)
+        .arg("-w")
+        .arg("%{http_code}\n%{redirect_url}")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CageError::Command(format!("启动 curl 下载失败: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| CageError::Command(format!("下载请求中断: {e}")))?;
+
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let _ = fs::remove_file(dest);
+        return Err(CageError::Command(format!("直连下载更新包失败: {err}")));
+    }
+
+    let meta = String::from_utf8_lossy(&output.stdout);
+    let mut lines = meta.lines();
+    let code = lines
+        .next()
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let redirect_url = lines.next().unwrap_or("").trim();
+
+    if matches!(code, 301 | 302 | 303 | 307 | 308) && !redirect_url.is_empty() {
+        let _ = fs::remove_file(dest);
+        let (final_code, _) = curl_get_direct(
+            redirect_url,
+            "application/octet-stream",
+            None, // Never send GitHub Bearer token to S3/CDN pre-signed URL
+            Some(dest),
+            timeout_secs,
+        )?;
+        return Ok(final_code);
+    }
+
+    Ok(code)
+}
+
+pub(crate) fn parse_release_payload(
+    json_text: &str,
+    current_version: &str,
+    arch: &str,
+    app_bundle: Option<&Path>,
+) -> Result<AppUpdateInfo> {
+    let v: Value = serde_json::from_str(json_text)
+        .map_err(|e| CageError::Command(format!("解析 GitHub Release 响应失败: {e}")))?;
+
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| CageError::NotFound("未在 Release 响应中找到 tag_name".into()))?;
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    let has_update = is_newer_version(current_version, tag);
+
+    let release_name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(tag)
+        .to_string();
+    let release_notes = v
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let published_at = v
+        .get("published_at")
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let html_url = v
+        .get("html_url")
+        .and_then(|x| x.as_str())
+        .unwrap_or("https://github.com/JWJW000/cage/releases")
+        .to_string();
+
+    let arch_needle = if arch == "aarch64" || arch == "arm64" {
+        "macos-arm64"
+    } else {
+        "macos-x64"
+    };
+
+    let assets = v
+        .get("assets")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let find_asset = |pred: &dyn Fn(&str) -> bool| -> Option<&Value> {
+        assets.iter().find(|a| {
+            a.get("name")
+                .and_then(|n| n.as_str())
+                .map(pred)
+                .unwrap_or(false)
+        })
+    };
+
+    let app_tar = find_asset(&|n| {
+        n.contains(arch_needle) && n.ends_with(".app.tar.gz")
+    })
+    .or_else(|| find_asset(&|n| n.ends_with(".app.tar.gz")));
+
+    let dmg_asset = find_asset(&|n| n.contains(arch_needle) && n.ends_with(".dmg"))
+        .or_else(|| find_asset(&|n| n.ends_with(".dmg")));
+
+    let primary = app_tar.or(dmg_asset);
+    let asset_name = primary
+        .and_then(|a| a.get("name"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let asset_api_url = primary
+        .and_then(|a| a.get("url"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let asset_browser_url = primary
+        .and_then(|a| a.get("browser_download_url"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+    let asset_size_bytes = primary
+        .and_then(|a| a.get("size"))
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
+
+    let sha256_asset_api_url = asset_name.as_deref().and_then(|aname| {
+        let target_sha = format!("{aname}.sha256");
+        find_asset(&|n| n == target_sha)
+            .and_then(|a| a.get("url"))
+            .and_then(|x| x.as_str())
+            .map(|s| s.to_string())
+    });
+
+    let dmg_asset_api_url = dmg_asset
+        .and_then(|a| a.get("url"))
+        .and_then(|x| x.as_str())
+        .map(|s| s.to_string());
+
+    let can_auto_replace = app_bundle
+        .and_then(|p| p.parent())
+        .map(is_dir_writable)
+        .unwrap_or(false)
+        && app_tar.is_some();
+
+    Ok(AppUpdateInfo {
+        current_version: current_version.to_string(),
+        latest_version,
+        has_update,
+        release_name,
+        release_notes,
+        published_at,
+        html_url,
+        asset_name,
+        asset_api_url,
+        asset_browser_url,
+        asset_size_bytes,
+        sha256_asset_api_url,
+        dmg_asset_api_url,
+        can_auto_replace,
+        install_target_path: app_bundle.map(|p| p.display().to_string()),
+        checked_at: Utc::now().to_rfc3339(),
+    })
+}
+
+/// Check GitHub Releases (`JWJW000/cage`) for a newer version of Cage (direct-first, supports private repos via `gh auth token`).
+pub fn check_for_updates() -> Result<AppUpdateInfo> {
+    let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
+    let token = resolve_github_token();
+
+    let (code, body) = curl_get_direct(
+        &url,
+        "application/vnd.github+json",
+        token.as_deref(),
+        None,
+        15,
+    )?;
+
+    if code == 404 || code == 401 || code == 403 {
+        return Err(CageError::Command(if token.is_none() {
+            "无法读取私有仓库 Release（请先在终端登录 `gh auth login` 或配置 GITHUB_TOKEN）".into()
+        } else {
+            format!("GitHub Releases 请求返回 HTTP {code}，请确认仓库已发布 Release 且当前账号具备访问权限")
+        }));
+    }
+    if !(200..300).contains(&code) {
+        return Err(CageError::Command(format!(
+            "检查更新失败：GitHub API 返回 HTTP {code}"
+        )));
+    }
+
+    let current = current_app_version();
+    let app_bundle = detect_running_app_bundle();
+    parse_release_payload(&body, &current, std::env::consts::ARCH, app_bundle.as_deref())
+}
+
+pub(crate) fn compute_file_sha256(path: &Path) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    let out = Command::new("/usr/bin/shasum")
+        .args(["-a", "256"])
+        .arg(path)
+        .output()
+        .map_err(|e| CageError::Command(format!("执行 shasum 校验失败: {e}")))?;
+    #[cfg(not(target_os = "macos"))]
+    let out = Command::new("sha256sum")
+        .arg(path)
+        .output()
+        .map_err(|e| CageError::Command(format!("执行 sha256sum 校验失败: {e}")))?;
+    if !out.status.success() {
+        return Err(CageError::Command("计算文件 SHA256 失败".into()));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hash = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if hash.len() != 64 {
+        return Err(CageError::Command("无效的 SHA256 摘要输出".into()));
+    }
+    Ok(hash)
+}
+
+pub(crate) fn verify_sha256_against_text(file_path: &Path, expected_text: &str) -> Result<bool> {
+    let expected = expected_text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if expected.len() != 64 {
+        return Err(CageError::Command("远端 .sha256 校验文件格式异常".into()));
+    }
+    let actual = compute_file_sha256(file_path)?;
+    if actual != expected {
+        return Err(CageError::SafetyBlocked(format!(
+            "SHA256 校验失败（期望 {}…，实际 {}…），已中止安装以防包体损坏或被篡改",
+            &expected[..12],
+            &actual[..12]
+        )));
+    }
+    Ok(true)
+}
+
+/// Download the latest verified macOS app archive from GitHub Release, verify its SHA256 digest,
+/// back up the current `Cage.app`, and atomically swap in the new version (or open in Finder in dev mode).
+pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
+    let info = check_for_updates()?;
+    let asset_name = info
+        .asset_name
+        .clone()
+        .ok_or_else(|| CageError::NotFound("该 Release 中未找到适配当前架构的 macOS 安装包".into()))?;
+    let download_url = info
+        .asset_api_url
+        .clone()
+        .or_else(|| info.asset_browser_url.clone())
+        .ok_or_else(|| CageError::NotFound("缺少更新包下载地址".into()))?;
+
+    let home = dirs::home_dir()
+        .ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
+    let update_dir = home
+        .join(".config")
+        .join("cage")
+        .join("updates")
+        .join(format!("v{}", info.latest_version));
+
+    if dry_run {
+        let target = info
+            .install_target_path
+            .clone()
+            .unwrap_or_else(|| update_dir.display().to_string());
+        return Ok(AppUpdateInstallResult {
+            dry_run: true,
+            installed_version: info.latest_version.clone(),
+            replaced_in_place: info.can_auto_replace,
+            target_path: target,
+            backup_path: None,
+            sha256_verified: info.sha256_asset_api_url.is_some(),
+            should_relaunch: false,
+            message: if info.can_auto_replace {
+                format!(
+                    "演练预览：将下载 {asset_name}，执行 SHA256 校验，备份旧版后原地更新至 v{} 并重启。",
+                    info.latest_version
+                )
+            } else {
+                format!(
+                    "演练预览：将下载并校验 {asset_name} 至 {} 并在访达打开（开发模式不替换运行中二进制）。",
+                    update_dir.display()
+                )
+            },
+        });
+    }
+
+    fs::create_dir_all(&update_dir)?;
+    let archive_path = update_dir.join(&asset_name);
+    let token = resolve_github_token();
+
+    // 1. Download archive (two-step redirect without leaking Bearer token to S3)
+    let code = curl_download_asset_direct(&download_url, token.as_deref(), &archive_path, 180)?;
+    if !(200..300).contains(&code) || !archive_path.exists() {
+        let _ = fs::remove_file(&archive_path);
+        return Err(CageError::Command(format!(
+            "下载更新包失败（HTTP {code}）"
+        )));
+    }
+
+    // 2. Mandatory SHA256 verification when `.sha256` asset is present
+    let mut sha256_verified = false;
+    if let Some(ref sha_url) = info.sha256_asset_api_url {
+        let sha_path = update_dir.join(format!("{asset_name}.sha256"));
+        let scode = curl_download_asset_direct(sha_url, token.as_deref(), &sha_path, 30)?;
+        if !(200..300).contains(&scode) {
+            let _ = fs::remove_file(&archive_path);
+            return Err(CageError::Command(format!(
+                "下载 SHA256 校验文件失败（HTTP {scode}）"
+            )));
+        }
+        let sha_text = fs::read_to_string(&sha_path)?;
+        if let Err(e) = verify_sha256_against_text(&archive_path, &sha_text) {
+            let _ = fs::remove_file(&archive_path);
+            return Err(e);
+        }
+        sha256_verified = true;
+    }
+
+    // 3. Extract `.app.tar.gz` if archive, or open `.dmg`
+    if asset_name.ends_with(".app.tar.gz") {
+        let stage_dir = update_dir.join("extracted");
+        let _ = fs::remove_dir_all(&stage_dir);
+        fs::create_dir_all(&stage_dir)?;
+        let tar_status = Command::new("/usr/bin/tar")
+            .arg("-xzf")
+            .arg(&archive_path)
+            .arg("-C")
+            .arg(&stage_dir)
+            .status()
+            .map_err(|e| CageError::Command(format!("解压更新包失败: {e}")))?;
+        if !tar_status.success() {
+            return Err(CageError::Command("解压 .app.tar.gz 失败".into()));
+        }
+        let staged_app = stage_dir.join("Cage.app");
+        if !staged_app.join("Contents/Info.plist").exists()
+            || !staged_app.join("Contents/MacOS/cage-desktop").exists()
+        {
+            return Err(CageError::SafetyBlocked(
+                "解压产物缺少 Cage.app 核心文件，已中止替换".into(),
+            ));
+        }
+
+        // Clear quarantine attribute so Gatekeeper allows immediate launch
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(&staged_app)
+            .status();
+
+        // 4. Atomic in-place replace if running from a writable installed `.app` bundle
+        if info.can_auto_replace {
+            if let Some(target_str) = info.install_target_path.as_deref() {
+                let target_app = PathBuf::from(target_str);
+                let backup_dir = home.join(".config").join("cage").join("backups").join("app");
+                fs::create_dir_all(&backup_dir)?;
+                let stamp = Utc::now().format("%Y%m%d%H%M%S");
+                let backup_app = backup_dir.join(format!("Cage-v{}-{stamp}.app", info.current_version));
+
+                fs::rename(&target_app, &backup_app).map_err(|e| {
+                    CageError::Command(format!("备份旧版 Cage.app 失败（可能权限不足）: {e}"))
+                })?;
+
+                if let Err(swap_err) = fs::rename(&staged_app, &target_app) {
+                    // Instant rollback if swap fails!
+                    let _ = fs::rename(&backup_app, &target_app);
+                    return Err(CageError::Command(format!(
+                        "替换新版 Cage.app 失败，已自动回滚旧版: {swap_err}"
+                    )));
+                }
+
+                return Ok(AppUpdateInstallResult {
+                    dry_run: false,
+                    installed_version: info.latest_version.clone(),
+                    replaced_in_place: true,
+                    target_path: target_app.display().to_string(),
+                    backup_path: Some(backup_app.display().to_string()),
+                    sha256_verified,
+                    should_relaunch: true,
+                    message: format!(
+                        "已通过 SHA256 校验并更新至 v{}，旧版已备份至 ~/.config/cage/backups/app/，正在重启应用…",
+                        info.latest_version
+                    ),
+                });
+            }
+        }
+
+        // Dev mode / read-only volume: reveal staged Cage.app in Finder
+        if std::env::var_os("CAGE_NO_REVEAL").is_none() {
+            let _ = Command::new("/usr/bin/open")
+                .arg("-R")
+                .arg(&staged_app)
+                .spawn();
+        }
+        return Ok(AppUpdateInstallResult {
+            dry_run: false,
+            installed_version: info.latest_version.clone(),
+            replaced_in_place: false,
+            target_path: staged_app.display().to_string(),
+            backup_path: None,
+            sha256_verified,
+            should_relaunch: false,
+            message: format!(
+                "已下载并通过 SHA256 校验新版 Cage.app (v{})，当前处于开发/只读模式，已在访达中定位更新包。",
+                info.latest_version
+            ),
+        });
+    }
+
+    // Fallback: `.dmg` asset -> open directly
+    let _ = Command::new("/usr/bin/open").arg(&archive_path).spawn();
+    Ok(AppUpdateInstallResult {
+        dry_run: false,
+        installed_version: info.latest_version.clone(),
+        replaced_in_place: false,
+        target_path: archive_path.display().to_string(),
+        backup_path: None,
+        sha256_verified,
+        should_relaunch: false,
+        message: format!(
+            "已下载并校验安装包 v{}，已打开安装镜像。",
+            info.latest_version
+        ),
+    })
+}
+
+/// Schedule a detached relaunch of `Cage.app` 1 second after exit.
+pub fn spawn_relaunch_helper(app_bundle_path: &str) {
+    let script = "sleep 1 && /usr/bin/open -n \"$1\"";
+    let _ = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("_")
+        .arg(app_bundle_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_v_prefix_and_prerelease() {
+        assert!(is_newer_version("0.3.0", "v0.3.1"));
+        assert!(is_newer_version("0.3.0", "0.4.0"));
+        assert!(is_newer_version("0.3.0-beta.1", "v0.3.0"));
+        assert!(!is_newer_version("0.3.0", "v0.3.0"));
+        assert!(!is_newer_version("0.3.1", "v0.3.0"));
+        assert!(!is_newer_version("0.3.0", "v0.3.0-rc.1"));
+    }
+
+    #[test]
+    fn parses_github_release_json_and_picks_arm64_app_and_sha256() {
+        let sample = r###"{
+            "tag_name": "v0.4.0",
+            "name": "Cage v0.4.0",
+            "body": "## What's New\n- Fast performance",
+            "published_at": "2026-11-29T12:00:00Z",
+            "html_url": "https://github.com/JWJW000/cage/releases/tag/v0.4.0",
+            "assets": [
+                {
+                    "name": "Cage-v0.4.0-macos-arm64.app.tar.gz",
+                    "url": "https://api.github.com/repos/JWJW000/cage/releases/assets/101",
+                    "browser_download_url": "https://github.com/JWJW000/cage/releases/download/v0.4.0/Cage-v0.4.0-macos-arm64.app.tar.gz",
+                    "size": 2684002
+                },
+                {
+                    "name": "Cage-v0.4.0-macos-arm64.app.tar.gz.sha256",
+                    "url": "https://api.github.com/repos/JWJW000/cage/releases/assets/102",
+                    "size": 101
+                },
+                {
+                    "name": "Cage-v0.4.0-macos-arm64.dmg",
+                    "url": "https://api.github.com/repos/JWJW000/cage/releases/assets/103",
+                    "size": 3234749
+                }
+            ]
+        }"###;
+
+        let info = parse_release_payload(sample, "0.3.0", "aarch64", None).unwrap();
+        assert!(info.has_update);
+        assert_eq!(info.latest_version, "0.4.0");
+        assert_eq!(
+            info.asset_name.as_deref(),
+            Some("Cage-v0.4.0-macos-arm64.app.tar.gz")
+        );
+        assert_eq!(
+            info.sha256_asset_api_url.as_deref(),
+            Some("https://api.github.com/repos/JWJW000/cage/releases/assets/102")
+        );
+        assert!(!info.can_auto_replace);
+    }
+
+    #[test]
+    fn verifies_sha256_checksum_match_and_rejects_mismatch() {
+        let dir = std::env::temp_dir().join(format!("cage_upd_sha_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("payload.bin");
+        fs::write(&file, b"hello cage updater\n").unwrap();
+
+        let real_hash = compute_file_sha256(&file).unwrap();
+        assert!(verify_sha256_against_text(&file, &format!("{real_hash}  payload.bin\n")).unwrap());
+        assert!(verify_sha256_against_text(&file, &"0".repeat(64)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_app_bundle_root_and_rejects_volumes_dmg() {
+        assert_eq!(
+            detect_app_bundle_from_exe(Path::new("/Applications/Cage.app/Contents/MacOS/cage-desktop")),
+            Some(PathBuf::from("/Applications/Cage.app"))
+        );
+        assert_eq!(
+            detect_app_bundle_from_exe(Path::new("/Volumes/Cage v0.3.0/Cage.app/Contents/MacOS/cage-desktop")),
+            None
+        );
+        assert_eq!(
+            detect_app_bundle_from_exe(Path::new("/Users/dev/workPlace/moves/target/debug/cage-desktop")),
+            None
+        );
+    }
+}

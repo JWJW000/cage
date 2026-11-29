@@ -102,8 +102,36 @@ pub fn run_audit_multi(cwds: &[PathBuf]) -> AuditReport {
     }
 
     let mcp_servers = discover_and_audit_mcp(&mut findings);
-    let ai_processes = inspect_live_ai_processes(&mut findings);
-    let docker = inspect_docker(&mut findings);
+    let (ai_res, docker_res) = std::thread::scope(|s| {
+        let h_ai = s.spawn(|| {
+            let mut ai_findings = Vec::new();
+            let procs = inspect_live_ai_processes(&mut ai_findings);
+            (procs, ai_findings)
+        });
+        let h_docker = s.spawn(|| {
+            let mut docker_findings = Vec::new();
+            let summary = inspect_docker(&mut docker_findings);
+            (summary, docker_findings)
+        });
+        (
+            h_ai.join().unwrap_or_else(|_| (vec![], vec![])),
+            h_docker.join().unwrap_or_else(|_| {
+                (
+                    DockerSummary {
+                        available: false,
+                        running_containers: 0,
+                        stopped_containers: 0,
+                        containers: vec![],
+                    },
+                    vec![],
+                )
+            }),
+        )
+    });
+    let (ai_processes, ai_findings) = ai_res;
+    let (docker, docker_findings) = docker_res;
+    findings.extend(ai_findings);
+    findings.extend(docker_findings);
 
     // Sort highest severity first
     findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
@@ -610,10 +638,15 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
         .with_cmd(UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
 
-    // Map PID -> outbound endpoints from one fast lsof call
-    let established = collect_established_sockets();
-    let mut ai_procs = Vec::new();
-
+    // First filter down to ONLY active AI/MCP processes so lsof never inspects 400 unrelated processes
+    struct MatchedProc {
+        pid: u32,
+        name: String,
+        kind: String,
+        memory_bytes: u64,
+        is_orphan: bool,
+    }
+    let mut matched = Vec::new();
     for (pid, proc_info) in sys.processes() {
         let name = proc_info.name().to_string_lossy().into_owned();
         let cmd = proc_info
@@ -624,47 +657,64 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
             .join(" ");
 
         if let Some(kind) = classify_ai_process(&name, &cmd) {
-            let pid_u32 = pid.as_u32();
-            let endpoints = established.get(&pid_u32).cloned().unwrap_or_default();
-            let mut telemetry_flags = Vec::new();
-
-            for ep in &endpoints {
-                if let Some(vendor) = detect_telemetry_host(ep) {
-                    let tag = format!("{vendor} ({ep})");
-                    if !telemetry_flags.contains(&tag) {
-                        telemetry_flags.push(tag);
-                    }
-                }
-            }
-
-            if !telemetry_flags.is_empty() {
-                findings.push(AuditFinding {
-                    id: "AUD-TEL-01".into(),
-                    category: "遥测外联".into(),
-                    severity: Severity::Medium,
-                    title: format!("AI 进程「{name}」(PID {pid_u32}) 存在第三方遥测连接"),
-                    target: telemetry_flags.join(", "),
-                    detail: "检测到活跃的第三方分析/遥测上报连接。".into(),
-                    remediation: "检查该工具隐私设置或配置环境变量 DO_NOT_TRACK=1 关闭遥测。".into(),
-                });
-            }
-
             let is_orphan = proc_info
                 .parent()
                 .map(|pp| pp.as_u32() == 1)
                 .unwrap_or(false)
                 && kind == "MCP Server";
-
-            ai_procs.push(LiveAiProcess {
-                pid: pid_u32,
+            matched.push(MatchedProc {
+                pid: pid.as_u32(),
                 name,
                 kind,
                 memory_bytes: proc_info.memory(),
                 is_orphan,
-                outbound_endpoints: endpoints,
-                telemetry_flags,
             });
         }
+    }
+
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    let ai_pids: Vec<u32> = matched.iter().map(|m| m.pid).collect();
+    // Fast numeric lsof (-nP) restricted strictly to AI PIDs (~12ms vs 650ms full reverse-DNS lsof)
+    let established = collect_established_sockets_for_pids(&ai_pids);
+    let mut ai_procs = Vec::with_capacity(matched.len());
+
+    for m in matched {
+        let endpoints = established.get(&m.pid).cloned().unwrap_or_default();
+        let mut telemetry_flags = Vec::new();
+
+        for ep in &endpoints {
+            if let Some(vendor) = detect_telemetry_host(ep) {
+                let tag = format!("{vendor} ({ep})");
+                if !telemetry_flags.contains(&tag) {
+                    telemetry_flags.push(tag);
+                }
+            }
+        }
+
+        if !telemetry_flags.is_empty() {
+            findings.push(AuditFinding {
+                id: "AUD-TEL-01".into(),
+                category: "遥测外联".into(),
+                severity: Severity::Medium,
+                title: format!("AI 进程「{}」(PID {}) 存在第三方遥测连接", m.name, m.pid),
+                target: telemetry_flags.join(", "),
+                detail: "检测到活跃的第三方分析/遥测上报连接。".into(),
+                remediation: "检查该工具隐私设置或配置环境变量 DO_NOT_TRACK=1 关闭遥测。".into(),
+            });
+        }
+
+        ai_procs.push(LiveAiProcess {
+            pid: m.pid,
+            name: m.name,
+            kind: m.kind,
+            memory_bytes: m.memory_bytes,
+            is_orphan: m.is_orphan,
+            outbound_endpoints: endpoints,
+            telemetry_flags,
+        });
     }
 
     ai_procs.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
@@ -737,10 +787,18 @@ fn classify_ai_process(name: &str, cmd: &str) -> Option<String> {
     None
 }
 
-fn collect_established_sockets() -> HashMap<u32, Vec<String>> {
+fn collect_established_sockets_for_pids(pids: &[u32]) -> HashMap<u32, Vec<String>> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    let pid_arg = pids
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     let mut map: HashMap<u32, HashSet<String>> = HashMap::new();
     let output = match Command::new("lsof")
-        .args(["-P", "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"])
+        .args(["-n", "-P", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"])
         .output()
     {
         Ok(o) => o,

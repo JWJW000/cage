@@ -15,6 +15,7 @@ use cage_core::mcp::{
 };
 use cage_core::memory::{get_memory_overview, inspect_project_memory};
 use cage_core::ports::{kill_port, scan_ports};
+use cage_core::updater::{check_for_updates, install_latest_update};
 use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
@@ -106,6 +107,18 @@ enum Commands {
     Memory {
         /// Optional project directory path (defaults to overview of all discovered projects)
         path: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Check for Cage updates on GitHub Releases or download/install the latest verified release
+    Update {
+        /// Download, SHA256-verify, and install/stage the latest release
+        #[arg(long)]
+        install: bool,
+        /// Preview update plan without downloading or modifying files
+        #[arg(long)]
+        dry_run: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -596,6 +609,54 @@ fn main() {
                 }
             }
         },
+        Commands::Update {
+            install,
+            dry_run,
+            json,
+        } => {
+            if install || dry_run {
+                match install_latest_update(dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!("{}", res.message);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                match check_for_updates() {
+                    Ok(info) => {
+                        if json {
+                            print_json(&info);
+                        } else if info.has_update {
+                            println!(
+                                "Update available: v{} -> v{} ({})\nAsset: {} ({} bytes)\nURL: {}",
+                                info.current_version,
+                                info.latest_version,
+                                info.release_name,
+                                info.asset_name.as_deref().unwrap_or("-"),
+                                info.asset_size_bytes,
+                                info.html_url
+                            );
+                        } else {
+                            println!(
+                                "Cage v{} is up to date (latest: v{}).",
+                                info.current_version, info.latest_version
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+        }
         Commands::Tui => {
             if let Err(err) = tui::run_tui(cwd) {
                 eprintln!("TUI error: {err}");

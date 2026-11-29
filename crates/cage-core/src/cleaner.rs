@@ -4,8 +4,30 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use walkdir::WalkDir;
+
+static CLEANER_CACHE: OnceLock<Mutex<Option<(Instant, CleanerReport)>>> = OnceLock::new();
+
+pub fn invalidate_cleaner_cache() {
+    if let Ok(mut guard) = CLEANER_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = None;
+    }
+}
+
+/// Return cached cache scan if fresher than `max_age`, otherwise run a parallel fresh scan.
+pub fn scan_caches_cached(max_age: Duration) -> CleanerReport {
+    if let Ok(guard) = CLEANER_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        if let Some((ts, ref report)) = *guard {
+            if ts.elapsed() < max_age {
+                return report.clone();
+            }
+        }
+    }
+    scan_caches()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheItem {
@@ -266,51 +288,68 @@ pub fn scan_caches() -> CleanerReport {
     };
 
     let running = running_process_names();
-    let mut items = Vec::new();
-    let mut cat_totals: std::collections::BTreeMap<&'static str, u64> =
+
+    // Scan all cache specs in parallel across threads so large directories (pnpm, cargo, Homebrew)
+    // don't serialize wall-clock time.
+    let raw_items: Vec<Option<CacheItem>> = std::thread::scope(|s| {
+        let handles: Vec<_> = CACHE_SPECS
+            .iter()
+            .map(|spec| {
+                let home_ref = &home;
+                let running_ref = &running;
+                s.spawn(move || {
+                    let mut total_bytes = 0u64;
+                    let mut total_files = 0usize;
+                    let mut existing_paths = Vec::new();
+
+                    for rel in spec.rel_paths {
+                        let full = home_ref.join(rel);
+                        if full.exists() {
+                            existing_paths.push(format!("~/{rel}"));
+                            let (b, f) = dir_size(&full);
+                            total_bytes = total_bytes.saturating_add(b);
+                            total_files += f;
+                        }
+                    }
+
+                    if total_bytes == 0 && total_files == 0 {
+                        return None;
+                    }
+
+                    let blocker = spec.conflict_process.and_then(|proc_name| {
+                        if running_ref.contains(&proc_name.to_ascii_lowercase()) {
+                            Some(proc_name.to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    Some(CacheItem {
+                        id: spec.id.into(),
+                        category: spec.category.into(),
+                        name: spec.name.into(),
+                        description: spec.description.into(),
+                        path_display: existing_paths.join(" · "),
+                        size_bytes: total_bytes,
+                        file_count: total_files,
+                        safe_default: spec.safe_default && blocker.is_none(),
+                        app_running_blocker: blocker,
+                        warning: spec.warning.map(|s| s.to_string()),
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    let mut items: Vec<CacheItem> = raw_items.into_iter().flatten().collect();
+    let mut cat_totals: std::collections::BTreeMap<String, u64> =
         std::collections::BTreeMap::new();
-
-    for spec in CACHE_SPECS {
-        let mut total_bytes = 0u64;
-        let mut total_files = 0usize;
-        let mut existing_paths = Vec::new();
-
-        for rel in spec.rel_paths {
-            let full = home.join(rel);
-            if full.exists() {
-                existing_paths.push(format!("~/{rel}"));
-                let (b, f) = dir_size(&full);
-                total_bytes = total_bytes.saturating_add(b);
-                total_files += f;
-            }
-        }
-
-        if total_bytes == 0 && total_files == 0 {
-            continue;
-        }
-
-        let blocker = spec.conflict_process.and_then(|proc_name| {
-            if running.contains(&proc_name.to_ascii_lowercase()) {
-                Some(proc_name.to_string())
-            } else {
-                None
-            }
-        });
-
-        *cat_totals.entry(spec.category).or_insert(0) += total_bytes;
-
-        items.push(CacheItem {
-            id: spec.id.into(),
-            category: spec.category.into(),
-            name: spec.name.into(),
-            description: spec.description.into(),
-            path_display: existing_paths.join(" · "),
-            size_bytes: total_bytes,
-            file_count: total_files,
-            safe_default: spec.safe_default && blocker.is_none(),
-            app_running_blocker: blocker,
-            warning: spec.warning.map(|s| s.to_string()),
-        });
+    for it in &items {
+        *cat_totals.entry(it.category.clone()).or_insert(0) += it.size_bytes;
     }
 
     items.sort_by_key(|i| std::cmp::Reverse(i.size_bytes));
@@ -325,17 +364,21 @@ pub fn scan_caches() -> CleanerReport {
     let categories = cat_totals
         .into_iter()
         .map(|(cat, bytes)| CacheCategoryTotal {
-            category: cat.into(),
+            category: cat,
             bytes,
         })
         .collect();
 
-    CleanerReport {
+    let report = CleanerReport {
         total_reclaimable_bytes,
         safe_reclaimable_bytes,
         categories,
         items,
+    };
+    if let Ok(mut guard) = CLEANER_CACHE.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some((Instant::now(), report.clone()));
     }
+    report
 }
 
 /// Safely clean selected cache IDs (supports Dry-Run preview and strict $HOME + symlink + blocklist checks).
@@ -418,6 +461,10 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
             freed_bytes as f64 / (1024.0 * 1024.0)
         )
     };
+
+    if !dry_run {
+        invalidate_cleaner_cache();
+    }
 
     Ok(CleanResult {
         dry_run,

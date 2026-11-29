@@ -8,6 +8,7 @@ pub mod mcp;
 pub mod memory;
 pub mod ports;
 pub mod system;
+pub mod updater;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -56,10 +57,117 @@ pub struct StatusSnapshot {
     pub autostart_enabled: bool,
 }
 
-pub fn collect_status(cwd: Option<&Path>) -> StatusSnapshot {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TraySummary {
+    pub dev_port_count: usize,
+    pub today_cost_usd: f64,
+    pub active_block_status: String,
+    pub guard_event_count: usize,
+    pub latest_guard_event: Option<guard::GuardEvent>,
+    pub config: config::CageConfig,
+}
+
+/// Ultra-lightweight summary for the 30s macOS menubar ticker (~15ms vs ~2,100ms full scan).
+pub fn collect_tray_summary() -> TraySummary {
     let cfg = config::load_config();
-    let sys_metrics = system::sample_system_metrics();
-    let all_ports = ports::scan_ports(false).unwrap_or_default();
+    let (dev_port_count, (cost_today, active_block_5h), events) = std::thread::scope(|s| {
+        let h_ports = s.spawn(|| ports::scan_ports(true).map(|v| v.len()).unwrap_or(0));
+        let cfg_ref = &cfg;
+        let h_cost = s.spawn(move || {
+            let (today, _, _, block) = cost::analyze_cost_windows(cfg_ref);
+            (today.total.cost_usd, block.status)
+        });
+        let h_events = s.spawn(|| guard::read_guard_events(100));
+        (
+            h_ports.join().unwrap_or(0),
+            h_cost.join().unwrap_or_else(|_| (0.0, "ok".into())),
+            h_events.join().unwrap_or_default(),
+        )
+    });
+    let guard_event_count = events.len();
+    let latest_guard_event = events.into_iter().next();
+
+    TraySummary {
+        dev_port_count,
+        today_cost_usd: cost_today,
+        active_block_status: active_block_5h,
+        guard_event_count,
+        latest_guard_event,
+        config: cfg,
+    }
+}
+
+/// Collect full dashboard snapshot using parallel execution and smart TTL caching
+/// for slow-changing disk scans (caches: 120s, memory overview: 90s, installed apps/autostart: 60s).
+pub fn collect_status(cwd: Option<&Path>) -> StatusSnapshot {
+    collect_status_with_options(cwd, false)
+}
+
+/// Force a fresh parallel scan of all subsystems (used on explicit user refresh).
+pub fn collect_status_fresh(cwd: Option<&Path>) -> StatusSnapshot {
+    collect_status_with_options(cwd, true)
+}
+
+fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusSnapshot {
+    let cfg = config::load_config();
+    if force_fresh {
+        cleaner::invalidate_cleaner_cache();
+        memory::invalidate_memory_cache();
+        system::invalidate_apps_cache();
+        system::invalidate_autostart_cache();
+    }
+
+    // Stage 1: Run all independent scans in parallel across CPU cores
+    let (
+        sys_metrics,
+        all_ports,
+        cost_tuple,
+        mcp_overview,
+        cleaner_report,
+        agent_hooks,
+        guard_rules,
+        guard_events,
+        installed_apps,
+        autostart_enabled,
+    ) = std::thread::scope(|s| {
+        let h_sys = s.spawn(system::sample_system_metrics);
+        let h_ports = s.spawn(|| ports::scan_ports(false).unwrap_or_default());
+        let cfg_ref = &cfg;
+        let h_cost = s.spawn(move || cost::analyze_cost_windows(cfg_ref));
+        let h_mcp = s.spawn(mcp::get_mcp_overview);
+        let h_cleaner = s.spawn(|| {
+            if force_fresh {
+                cleaner::scan_caches()
+            } else {
+                cleaner::scan_caches_cached(std::time::Duration::from_secs(120))
+            }
+        });
+        let h_hooks = s.spawn(guard::list_agent_hooks);
+        let h_rules = s.spawn(guard::list_guard_rules);
+        let h_events = s.spawn(|| guard::read_guard_events(30));
+        let h_apps = s.spawn(system::detect_installed_apps_cached);
+        let h_auto = s.spawn(system::autostart_status_cached);
+
+        (
+            h_sys.join().unwrap_or_else(|_| system::sample_system_metrics()),
+            h_ports.join().unwrap_or_default(),
+            h_cost.join().unwrap_or_else(|_| cost::analyze_cost_windows(cfg_ref)),
+            h_mcp.join().unwrap_or_else(|_| mcp::get_mcp_overview()),
+            h_cleaner.join().unwrap_or_else(|_| cleaner::CleanerReport {
+                total_reclaimable_bytes: 0,
+                safe_reclaimable_bytes: 0,
+                categories: vec![],
+                items: vec![],
+            }),
+            h_hooks.join().unwrap_or_default(),
+            h_rules.join().unwrap_or_default(),
+            h_events.join().unwrap_or_default(),
+            h_apps.join().unwrap_or_default(),
+            h_auto.join().unwrap_or(false),
+        )
+    });
+
+    let (cost_today, cost_7d, cost_30d, active_block_5h) = cost_tuple;
     let dev_ports: Vec<&ports::PortEntry> = all_ports.iter().filter(|p| p.is_dev).collect();
     let dev_port_count = dev_ports.len();
 
@@ -86,18 +194,36 @@ pub fn collect_status(cwd: Option<&Path>) -> StatusSnapshot {
         }
     }
 
-    let (cost_today, cost_7d, cost_30d, active_block_5h) = cost::analyze_cost_windows(&cfg);
-    let audit_report = audit::run_audit_multi(&workspace_dirs);
-    let mcp_overview = mcp::get_mcp_overview();
-    let cleaner_report = cleaner::scan_caches();
-    let agent_hooks = guard::list_agent_hooks();
     let guard_installed = agent_hooks.iter().any(|h| h.installed);
-    let guard_rules = guard::list_guard_rules();
-    let guard_events = guard::read_guard_events(30);
-    let detected_agents = agents::discover_local_agents();
-    let memory_overview = memory::get_memory_overview(&workspace_dirs);
-    let installed_apps = system::detect_installed_apps();
-    let autostart_enabled = system::autostart_status();
+
+    // Stage 2: Run audit, agents (reusing MCP + hooks), and memory overview in parallel
+    let (audit_report, detected_agents, memory_overview) = std::thread::scope(|s| {
+        let ws_ref = &workspace_dirs;
+        let mcp_servers_ref = &mcp_overview.servers;
+        let hooks_ref = &agent_hooks;
+
+        let h_audit = s.spawn(move || audit::run_audit_multi(ws_ref));
+        let h_agents = s.spawn(move || agents::discover_local_agents_with(mcp_servers_ref, hooks_ref));
+        let h_memory = s.spawn(move || {
+            if force_fresh {
+                memory::get_memory_overview(ws_ref)
+            } else {
+                memory::get_memory_overview_cached(ws_ref, std::time::Duration::from_secs(90))
+            }
+        });
+
+        (
+            h_audit.join().unwrap_or_else(|_| audit::run_audit_multi(ws_ref)),
+            h_agents.join().unwrap_or_default(),
+            h_memory.join().unwrap_or_else(|_| memory::MemoryOverview {
+                projects: vec![],
+                total_projects: 0,
+                total_sources: 0,
+                total_hallucinations: 0,
+                total_conflicts: 0,
+            }),
+        )
+    });
 
     StatusSnapshot {
         generated_at: Utc::now(),

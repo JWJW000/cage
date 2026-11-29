@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { memo, useId, useState } from "react";
 import type { DailyCostRow } from "../../types";
 
 interface Props {
@@ -26,7 +26,7 @@ function catmullRomPath(pts: { x: number; y: number }[]): string {
   return d;
 }
 
-export function SmoothAreaChart({
+export const SmoothAreaChart = memo(function SmoothAreaChart({
   rows,
   formatMoney,
   emptyText = "当前窗口暂无本地 AI 消耗记录",
@@ -231,4 +231,4 @@ export function SmoothAreaChart({
       </div>
     </div>
   );
-}
+});

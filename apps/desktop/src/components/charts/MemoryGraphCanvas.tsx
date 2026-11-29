@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { GraphNode, MemoryGraph } from "../../types";
 
 interface Props {
@@ -35,7 +35,7 @@ function statusBg(status: string): string {
   }
 }
 
-export function MemoryGraphCanvas({ graph, selectedId, onSelectNode }: Props) {
+export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({ graph, selectedId, onSelectNode }: Props) {
   const [hoverId, setHoverId] = useState<string | null>(null);
 
   const rootNode = graph.nodes.find((n) => n.kind === "project");
@@ -243,4 +243,4 @@ export function MemoryGraphCanvas({ graph, selectedId, onSelectNode }: Props) {
       </svg>
     </div>
   );
-}
+});

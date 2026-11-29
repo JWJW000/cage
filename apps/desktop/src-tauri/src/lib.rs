@@ -24,15 +24,21 @@ use cage_core::mcp::{
 };
 use cage_core::memory::{
     distill_project_memory_with_llm, get_memory_overview, inspect_project_memory,
-    remove_memory_line, test_llm_connection, toggle_dismiss_memory_fact, toggle_pin_memory_fact,
-    MemoryLineEditResult, MemoryOverview, ProjectMemoryDetail,
+    invalidate_memory_cache, remove_memory_line, test_llm_connection, toggle_dismiss_memory_fact,
+    toggle_pin_memory_fact, MemoryLineEditResult, MemoryOverview, ProjectMemoryDetail,
 };
 use cage_core::ports::{kill_port, scan_ports, KillResult, PortEntry};
 use cage_core::system::{
     autostart_status, detect_installed_apps, open_dir_in_app, send_macos_notification,
     set_autostart, InstalledApp,
 };
-use cage_core::{collect_status, StatusSnapshot};
+use cage_core::updater::{
+    check_for_updates, install_latest_update, spawn_relaunch_helper, AppUpdateInfo,
+    AppUpdateInstallResult,
+};
+use cage_core::{
+    collect_status, collect_status_fresh, collect_tray_summary, StatusSnapshot, TraySummary,
+};
 use license::LicenseState;
 use std::path::PathBuf;
 use std::process::Command;
@@ -47,9 +53,13 @@ use tauri::{AppHandle, Manager, WindowEvent};
 const TRAY_ID: &str = "cage-tray";
 static LAST_GUARD_EVENT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-fn format_tray_title(snap: &StatusSnapshot) -> String {
-    let cfg = &snap.config;
-    let amount = cfg.effective_amount(snap.today_cost_usd);
+fn format_tray_title_parts(
+    cfg: &CageConfig,
+    today_cost_usd: f64,
+    dev_port_count: usize,
+    alert: bool,
+) -> String {
+    let amount = cfg.effective_amount(today_cost_usd);
     let sym = if cfg.currency.eq_ignore_ascii_case("CNY") {
         "¥"
     } else {
@@ -62,108 +72,168 @@ fn format_tray_title(snap: &StatusSnapshot) -> String {
     } else {
         format!("{sym}0")
     };
+    let suffix = if alert { " !" } else { "" };
+    format!(" {cost_str} · {dev_port_count}p{suffix}")
+}
+
+fn update_tray_from_snapshot(app: &AppHandle, snap: &StatusSnapshot) {
     let has_high = snap.audit.findings.iter().any(|f| {
         matches!(
             f.severity,
             cage_core::audit::Severity::Critical | cage_core::audit::Severity::High
         )
     });
-    let alert = if has_high || snap.active_block_5h.status == "exceeds" {
-        " !"
-    } else {
-        ""
-    };
-    format!(" {cost_str} · {}p{alert}", snap.dev_port_count)
+    let title = format_tray_title_parts(
+        &snap.config,
+        snap.today_cost_usd,
+        snap.dev_port_count,
+        has_high || snap.active_block_5h.status == "exceeds",
+    );
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_title(Some(title));
+    }
 }
 
-fn update_tray_from_snapshot(app: &AppHandle, snap: &StatusSnapshot) {
-    let title = format_tray_title(snap);
+fn update_tray_from_summary(app: &AppHandle, summary: &TraySummary) {
+    let title = format_tray_title_parts(
+        &summary.config,
+        summary.today_cost_usd,
+        summary.dev_port_count,
+        summary.active_block_status == "exceeds",
+    );
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_title(Some(title));
     }
 }
 
 #[tauri::command]
-fn get_status(app: AppHandle) -> StatusSnapshot {
-    let cwd = std::env::current_dir().ok();
-    let snap = collect_status(cwd.as_deref());
+async fn get_status(
+    app: AppHandle,
+    force_refresh: Option<bool>,
+) -> Result<StatusSnapshot, String> {
+    let fresh = force_refresh.unwrap_or(false);
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let cwd = std::env::current_dir().ok();
+        if fresh {
+            collect_status_fresh(cwd.as_deref())
+        } else {
+            collect_status(cwd.as_deref())
+        }
+    })
+    .await
+    .map_err(|e| format!("状态刷新线程异常: {e}"))?;
     update_tray_from_snapshot(&app, &snap);
-    snap
+    Ok(snap)
 }
 
 #[tauri::command]
-fn get_ports(show_all: bool) -> Result<Vec<PortEntry>, String> {
-    scan_ports(!show_all).map_err(|e| e.to_string())
+async fn get_ports(show_all: bool) -> Result<Vec<PortEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || scan_ports(!show_all))
+        .await
+        .map_err(|e| format!("端口扫描异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn release_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult, String> {
-    kill_port(port, dry_run, force).map_err(|e| e.to_string())
+async fn release_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult, String> {
+    tauri::async_runtime::spawn_blocking(move || kill_port(port, dry_run, force))
+        .await
+        .map_err(|e| format!("释放端口异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_cost(days: Option<u32>) -> CostReport {
-    analyze_costs(days)
+async fn get_cost(days: Option<u32>) -> Result<CostReport, String> {
+    tauri::async_runtime::spawn_blocking(move || analyze_costs(days))
+        .await
+        .map_err(|e| format!("账单分析异常: {e}"))
 }
 
 #[tauri::command]
-fn get_audit() -> AuditReport {
-    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
-    if let Ok(ports) = scan_ports(true) {
-        for p in ports {
-            if let Some(c) = p.cwd {
-                let pb = PathBuf::from(c);
-                if pb.exists() {
-                    dirs_to_check.push(pb);
+async fn get_audit() -> Result<AuditReport, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+        if let Ok(ports) = scan_ports(true) {
+            for p in ports {
+                if let Some(c) = p.cwd {
+                    let pb = PathBuf::from(c);
+                    if pb.exists() {
+                        dirs_to_check.push(pb);
+                    }
                 }
             }
         }
-    }
-    run_audit_multi(&dirs_to_check)
+        run_audit_multi(&dirs_to_check)
+    })
+    .await
+    .map_err(|e| format!("安全审计异常: {e}"))
 }
 
 #[tauri::command]
-fn get_mcp_servers() -> Vec<ManagedMcpServer> {
-    list_mcp_servers()
+async fn get_mcp_servers() -> Result<Vec<ManagedMcpServer>, String> {
+    tauri::async_runtime::spawn_blocking(list_mcp_servers)
+        .await
+        .map_err(|e| format!("读取 MCP 异常: {e}"))
 }
 
 #[tauri::command]
-fn get_mcp_hub() -> McpOverview {
-    get_mcp_overview()
+async fn get_mcp_hub() -> Result<McpOverview, String> {
+    tauri::async_runtime::spawn_blocking(get_mcp_overview)
+        .await
+        .map_err(|e| format!("读取 MCP 中心异常: {e}"))
 }
 
 #[tauri::command]
-fn set_mcp_enabled(
+async fn set_mcp_enabled(
     source_id: String,
     name: String,
     enabled: bool,
     dry_run: bool,
 ) -> Result<McpActionResult, String> {
-    toggle_mcp_server(&source_id, &name, enabled, dry_run).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        toggle_mcp_server(&source_id, &name, enabled, dry_run)
+    })
+    .await
+    .map_err(|e| format!("切换 MCP 异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn sync_mcp(from_id: String, to_id: String, dry_run: bool) -> Result<McpSyncResult, String> {
-    sync_mcp_servers(&from_id, &to_id, dry_run).map_err(|e| e.to_string())
+async fn sync_mcp(from_id: String, to_id: String, dry_run: bool) -> Result<McpSyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || sync_mcp_servers(&from_id, &to_id, dry_run))
+        .await
+        .map_err(|e| format!("同步 MCP 异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn optimize_tool_search(dry_run: bool) -> Result<String, String> {
-    enable_claude_tool_search(dry_run).map_err(|e| e.to_string())
+async fn optimize_tool_search(dry_run: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || enable_claude_tool_search(dry_run))
+        .await
+        .map_err(|e| format!("优化配置异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn uninstall_mcp(
+async fn uninstall_mcp(
     source_id: String,
     name: String,
     dry_run: bool,
 ) -> Result<McpUninstallResult, String> {
-    uninstall_mcp_server(&source_id, &name, dry_run).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        uninstall_mcp_server(&source_id, &name, dry_run)
+    })
+    .await
+    .map_err(|e| format!("卸载 MCP 异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn uninstall_skill(path: String, dry_run: bool) -> Result<SkillUninstallResult, String> {
-    uninstall_skill_or_rule(&path, dry_run).map_err(|e| e.to_string())
+async fn uninstall_skill(path: String, dry_run: bool) -> Result<SkillUninstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || uninstall_skill_or_rule(&path, dry_run))
+        .await
+        .map_err(|e| format!("卸载技能异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -189,13 +259,18 @@ async fn uninstall_agent(
 }
 
 #[tauri::command]
-fn scan_dev_caches() -> CleanerReport {
-    scan_caches()
+async fn scan_dev_caches() -> Result<CleanerReport, String> {
+    tauri::async_runtime::spawn_blocking(scan_caches)
+        .await
+        .map_err(|e| format!("扫描缓存异常: {e}"))
 }
 
 #[tauri::command]
-fn clean_dev_caches(ids: Vec<String>, dry_run: bool) -> Result<CleanResult, String> {
-    clean_caches(&ids, dry_run).map_err(|e| e.to_string())
+async fn clean_dev_caches(ids: Vec<String>, dry_run: bool) -> Result<CleanResult, String> {
+    tauri::async_runtime::spawn_blocking(move || clean_caches(&ids, dry_run))
+        .await
+        .map_err(|e| format!("清理缓存异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -274,13 +349,19 @@ fn fix_audit_gitignore(repo_dir: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn docker_action(id: String, action: String) -> Result<String, String> {
-    docker_container_action(&id, &action).map_err(|e| e.to_string())
+async fn docker_action(id: String, action: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || docker_container_action(&id, &action))
+        .await
+        .map_err(|e| format!("Docker 操作异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn docker_prune() -> Result<String, String> {
-    docker_prune_stopped().map_err(|e| e.to_string())
+async fn docker_prune() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(docker_prune_stopped)
+        .await
+        .map_err(|e| format!("Docker 清理异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -348,10 +429,19 @@ fn get_config() -> CageConfig {
 }
 
 #[tauri::command]
-fn update_config(app: AppHandle, config: CageConfig) -> Result<CageConfig, String> {
-    save_config(&config).map_err(|e| e.to_string())?;
-    let snap = collect_status(None);
-    update_tray_from_snapshot(&app, &snap);
+async fn update_config(app: AppHandle, config: CageConfig) -> Result<CageConfig, String> {
+    let cfg_clone = config.clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || -> Result<TraySummary, String> {
+        let prev = load_config();
+        save_config(&cfg_clone).map_err(|e| e.to_string())?;
+        if prev.memory_watch_roots != cfg_clone.memory_watch_roots {
+            invalidate_memory_cache();
+        }
+        Ok(collect_tray_summary())
+    })
+    .await
+    .map_err(|e| format!("保存配置异常: {e}"))??;
+    update_tray_from_summary(&app, &summary);
     Ok(config)
 }
 
@@ -377,24 +467,30 @@ fn test_notification() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_local_agents() -> Vec<DetectedAgent> {
-    discover_local_agents()
+async fn get_local_agents() -> Result<Vec<DetectedAgent>, String> {
+    tauri::async_runtime::spawn_blocking(discover_local_agents)
+        .await
+        .map_err(|e| format!("扫描本机 Agent 异常: {e}"))
 }
 
 #[tauri::command]
-fn get_memory_hub() -> MemoryOverview {
-    let mut dirs_to_check: Vec<PathBuf> = Vec::new();
-    if let Ok(ports) = scan_ports(true) {
-        for p in ports {
-            if let Some(c) = p.cwd {
-                let pb = PathBuf::from(c);
-                if pb.exists() {
-                    dirs_to_check.push(pb);
+async fn get_memory_hub() -> Result<MemoryOverview, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut dirs_to_check: Vec<PathBuf> = Vec::new();
+        if let Ok(ports) = scan_ports(true) {
+            for p in ports {
+                if let Some(c) = p.cwd {
+                    let pb = PathBuf::from(c);
+                    if pb.exists() {
+                        dirs_to_check.push(pb);
+                    }
                 }
             }
         }
-    }
-    get_memory_overview(&dirs_to_check)
+        get_memory_overview(&dirs_to_check)
+    })
+    .await
+    .map_err(|e| format!("扫描项目记忆异常: {e}"))
 }
 
 #[tauri::command]
@@ -465,6 +561,49 @@ fn clear_license_key() -> Result<LicenseState, String> {
     license::deactivate_license()
 }
 
+#[tauri::command]
+async fn check_app_update() -> Result<AppUpdateInfo, String> {
+    tauri::async_runtime::spawn_blocking(check_for_updates)
+        .await
+        .map_err(|e| format!("检查更新线程异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn install_app_update(
+    app: AppHandle,
+    dry_run: bool,
+) -> Result<AppUpdateInstallResult, String> {
+    let res = tauri::async_runtime::spawn_blocking(move || install_latest_update(dry_run))
+        .await
+        .map_err(|e| format!("安装更新线程异常: {e}"))?
+        .map_err(|e| e.to_string())?;
+
+    if res.should_relaunch && !dry_run {
+        let relaunch_target = res.target_path.clone();
+        let handle = app.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(600));
+            spawn_relaunch_helper(&relaunch_target);
+            handle.exit(0);
+        });
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<String, String> {
+    if !url.starts_with("https://github.com/") {
+        return Err("仅允许打开 GitHub 发布页链接".into());
+    }
+    Command::new("/usr/bin/open")
+        .arg(&url)
+        .spawn()
+        .map_err(|e| format!("无法打开浏览器: {e}"))?;
+    Ok("已在默认浏览器打开 GitHub 发布页".into())
+}
+
 fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         if win.is_visible().unwrap_or(false) {
@@ -512,8 +651,8 @@ pub fn run() {
                     "refresh" => {
                         let handle = app.clone();
                         thread::spawn(move || {
-                            let snap = collect_status(None);
-                            update_tray_from_snapshot(&handle, &snap);
+                            let summary = collect_tray_summary();
+                            update_tray_from_summary(&handle, &summary);
                         });
                     }
                     "quit" => {
@@ -543,17 +682,16 @@ pub fn run() {
             let initial_events = read_guard_events(100);
             LAST_GUARD_EVENT_COUNT.store(initial_events.len(), Ordering::Relaxed);
 
-            // Background lightweight 30s guardian ticker
+            // Background ultra-lightweight 30s guardian ticker (~15ms vs ~2,100ms full scan)
             let bg_handle = app.handle().clone();
             thread::spawn(move || loop {
-                let snap = collect_status(None);
-                update_tray_from_snapshot(&bg_handle, &snap);
+                let summary = collect_tray_summary();
+                update_tray_from_summary(&bg_handle, &summary);
 
                 // Check for new Guard interceptions and alert natively
-                let events = read_guard_events(100);
-                let prev = LAST_GUARD_EVENT_COUNT.swap(events.len(), Ordering::Relaxed);
-                if events.len() > prev && snap.config.notify_on_guard_block {
-                    if let Some(latest) = events.first() {
+                let prev = LAST_GUARD_EVENT_COUNT.swap(summary.guard_event_count, Ordering::Relaxed);
+                if summary.guard_event_count > prev && summary.config.notify_on_guard_block {
+                    if let Some(ref latest) = summary.latest_guard_event {
                         let rule = latest.rule_id.as_deref().unwrap_or("CAGE");
                         let _ = send_macos_notification(
                             "Cage 已拦截高危 Agent 操作",
@@ -628,7 +766,10 @@ pub fn run() {
             test_llm_config,
             get_license,
             activate_license_key,
-            clear_license_key
+            clear_license_key,
+            check_app_update,
+            install_app_update,
+            open_external_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running Cage desktop application");

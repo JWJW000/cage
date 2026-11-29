@@ -1179,6 +1179,27 @@ pub(crate) fn estimate_mcp_token_tax(name: &str, cmd_or_url: &str, args: &[Strin
     (10, 2_200)
 }
 
+fn find_executable_in_path(target: &str) -> bool {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(target).is_file() {
+                return true;
+            }
+        }
+    }
+    let mut extras: Vec<PathBuf> = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ];
+    if let Some(home) = dirs::home_dir() {
+        extras.push(home.join(".local/bin"));
+        extras.push(home.join(".bun/bin"));
+        extras.push(home.join(".cargo/bin"));
+    }
+    extras.into_iter().any(|d| d.join(target).is_file())
+}
+
 fn probe_mcp_health(transport: &str, cmd_or_url: &str, bin: &str) -> String {
     if transport == "http/sse" {
         if let Some(host_port) = extract_host_port(cmd_or_url) {
@@ -1186,13 +1207,13 @@ fn probe_mcp_health(transport: &str, cmd_or_url: &str, bin: &str) -> String {
                 .to_socket_addrs()
                 .ok()
                 .and_then(|mut it| it.next())
-                .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(140)).is_ok())
+                .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok())
                 .unwrap_or(false);
             return if ok { "online" } else { "offline" }.to_string();
         }
         return "unknown".to_string();
     }
-    // stdio: check executable presence
+    // stdio: fast in-process PATH lookup (zero `/usr/bin/which` subprocess forks)
     let target = bin.trim();
     if target.is_empty() {
         return "unknown".to_string();
@@ -1201,12 +1222,11 @@ fn probe_mcp_health(transport: &str, cmd_or_url: &str, bin: &str) -> String {
     if p.is_absolute() || target.starts_with("./") {
         return if p.exists() { "online" } else { "offline" }.to_string();
     }
-    let found = Command::new("/usr/bin/which")
-        .arg(target)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if found { "online" } else { "offline" }.to_string()
+    if find_executable_in_path(target) {
+        "online".to_string()
+    } else {
+        "offline".to_string()
+    }
 }
 
 fn extract_host_port(url: &str) -> Option<String> {

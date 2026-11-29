@@ -9,13 +9,18 @@ use cage_core::audit::{
     run_audit_multi, AuditReport,
 };
 use cage_core::cleaner::{clean_caches, scan_caches, CleanResult, CleanerReport};
-use cage_core::config::{load_config, save_config, CageConfig};
+use cage_core::config::{load_config, save_config, CageConfig, LlmProviderConfig};
 use cage_core::cost::{analyze_costs, CostReport};
 use cage_core::guard::{
     add_custom_rule, claude_hook_status, delete_custom_rule, evaluate_command, install_agent_hook,
     install_claude_hook, list_agent_hooks, list_guard_rules, read_guard_events, set_rule_mode,
     uninstall_agent_hook, uninstall_claude_hook, AgentHookInfo, GuardEvent, GuardRuleInfo,
     GuardVerdict, HookInstallResult, HookStatus,
+};
+use cage_core::llm::{
+    builtin_presets, discover_local_sources, fetch_provider_models, import_local_sources,
+    test_provider_model, LlmFetchModelsResult, LlmPresetDef, LlmTestResult, LocalImportPick,
+    LocalImportResult, LocalImportSource,
 };
 use cage_core::mcp::{
     enable_claude_tool_search, get_mcp_overview, list_mcp_servers, sync_mcp_servers,
@@ -27,6 +32,13 @@ use cage_core::memory::{
     invalidate_memory_cache, remove_memory_line, test_llm_connection, toggle_dismiss_memory_fact,
     toggle_pin_memory_fact, MemoryLineEditResult, MemoryOverview, ProjectMemoryDetail,
 };
+use cage_core::memory_fix::{
+    analyze_memory_fact_with_llm, batch_apply_memory_fixes, draft_memory_rewrite_with_llm,
+    find_cross_file_occurrences, promote_memory_to_doc, replace_memory_line,
+    resolve_memory_conflict, undo_memory_edit, BatchFixItem, CrossFileSyncCandidate,
+    CrossFileSyncItem, MemoryFactAnalysis, MemoryMutationResult, MemoryRewriteDraft,
+};
+use cage_core::memory_qa::{query_project_memory as core_query_project_memory, MemoryQueryAnswer};
 use cage_core::ports::{kill_port, scan_ports, KillResult, PortEntry};
 use cage_core::system::{
     autostart_status, detect_installed_apps, open_dir_in_app, send_macos_notification,
@@ -539,11 +551,208 @@ fn remove_memory_fact_line(
 }
 
 #[tauri::command]
+async fn replace_memory_fact_line(
+    project_path: String,
+    source_path: String,
+    line_number: usize,
+    new_line: String,
+    sync_items: Vec<CrossFileSyncItem>,
+    dry_run: bool,
+) -> Result<MemoryMutationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        replace_memory_line(
+            &project_path,
+            &source_path,
+            line_number,
+            &new_line,
+            &sync_items,
+            dry_run,
+        )
+    })
+    .await
+    .map_err(|e| format!("改写记忆线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn find_memory_cross_file_sync(
+    project_path: String,
+    exclude_path: String,
+    old_token: String,
+    new_token: String,
+) -> Result<Vec<CrossFileSyncCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        find_cross_file_occurrences(&project_path, &exclude_path, &old_token, &new_token)
+    })
+    .await
+    .map_err(|e| format!("扫描跨文件引用异常: {e}"))
+}
+
+#[tauri::command]
+async fn resolve_memory_conflict_cmd(
+    project_path: String,
+    winner_fact_id: String,
+    loser_fact_id: String,
+    custom_replacement: Option<String>,
+    dry_run: bool,
+) -> Result<MemoryMutationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        resolve_memory_conflict(
+            &project_path,
+            &winner_fact_id,
+            &loser_fact_id,
+            custom_replacement.as_deref(),
+            dry_run,
+        )
+    })
+    .await
+    .map_err(|e| format!("裁决冲突线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn batch_fix_memory_facts(
+    project_path: String,
+    items: Vec<BatchFixItem>,
+    dry_run: bool,
+) -> Result<MemoryMutationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        batch_apply_memory_fixes(&project_path, &items, dry_run)
+    })
+    .await
+    .map_err(|e| format!("批量修复线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn analyze_memory_fact(
+    project_path: String,
+    fact_id: String,
+) -> Result<MemoryFactAnalysis, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        analyze_memory_fact_with_llm(&project_path, &fact_id)
+    })
+    .await
+    .map_err(|e| format!("AI 解析记忆线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn draft_memory_rewrite(
+    project_path: String,
+    fact_id: String,
+    user_instruction: Option<String>,
+    current_draft: Option<String>,
+    previous_analysis: Option<String>,
+) -> Result<MemoryRewriteDraft, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        draft_memory_rewrite_with_llm(
+            &project_path,
+            &fact_id,
+            user_instruction.as_deref(),
+            current_draft.as_deref(),
+            previous_analysis.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("AI 改写线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn promote_memory_fact_to_doc(
+    project_path: String,
+    target_rel_path: String,
+    content_line: String,
+    dismiss_fact_id: Option<String>,
+    dry_run: bool,
+) -> Result<MemoryMutationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        promote_memory_to_doc(
+            &project_path,
+            &target_rel_path,
+            &content_line,
+            dismiss_fact_id.as_deref(),
+            dry_run,
+        )
+    })
+    .await
+    .map_err(|e| format!("沉淀记忆线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn undo_memory_mutation(undo_id: String) -> Result<MemoryMutationResult, String> {
+    tauri::async_runtime::spawn_blocking(move || undo_memory_edit(&undo_id))
+        .await
+        .map_err(|e| format!("撤销记忆修改线程异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn query_project_memory(
+    project_path: String,
+    query: String,
+    use_ai: bool,
+) -> Result<MemoryQueryAnswer, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_query_project_memory(&project_path, &query, use_ai)
+    })
+    .await
+    .map_err(|e| format!("记忆检索线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn test_llm_config() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(test_llm_connection)
         .await
         .map_err(|e| format!("LLM 测试线程异常: {e}"))?
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_llm_presets() -> Vec<LlmPresetDef> {
+    builtin_presets()
+}
+
+#[tauri::command]
+async fn discover_local_llm_sources() -> Result<Vec<LocalImportSource>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config();
+        discover_local_sources(&cfg)
+    })
+    .await
+    .map_err(|e| format!("扫描本机模型源异常: {e}"))
+}
+
+#[tauri::command]
+async fn import_local_llm_sources(
+    picks: Vec<LocalImportPick>,
+) -> Result<LocalImportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || import_local_sources(&picks))
+        .await
+        .map_err(|e| format!("导入本机模型源异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn fetch_llm_models(provider: LlmProviderConfig) -> Result<LlmFetchModelsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || fetch_provider_models(&provider))
+        .await
+        .map_err(|e| format!("拉取模型列表异常: {e}"))
+}
+
+#[tauri::command]
+async fn test_llm_provider(
+    provider: LlmProviderConfig,
+    model_id: Option<String>,
+) -> Result<LlmTestResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        test_provider_model(&provider, model_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("连通测试异常: {e}"))
 }
 
 #[tauri::command]
@@ -594,14 +803,14 @@ async fn install_app_update(
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<String, String> {
-    if !url.starts_with("https://github.com/") {
-        return Err("仅允许打开 GitHub 发布页链接".into());
+    if !url.starts_with("https://") || url.contains('\n') || url.contains('\r') {
+        return Err("仅允许打开安全的 HTTPS 外部链接".into());
     }
     Command::new("/usr/bin/open")
         .arg(&url)
         .spawn()
         .map_err(|e| format!("无法打开浏览器: {e}"))?;
-    Ok("已在默认浏览器打开 GitHub 发布页".into())
+    Ok("已在默认浏览器打开链接".into())
 }
 
 fn toggle_main_window(app: &AppHandle) {
@@ -763,7 +972,21 @@ pub fn run() {
             dismiss_memory_fact,
             distill_project_memory,
             remove_memory_fact_line,
+            replace_memory_fact_line,
+            find_memory_cross_file_sync,
+            resolve_memory_conflict_cmd,
+            batch_fix_memory_facts,
+            analyze_memory_fact,
+            draft_memory_rewrite,
+            promote_memory_fact_to_doc,
+            undo_memory_mutation,
+            query_project_memory,
             test_llm_config,
+            get_llm_presets,
+            discover_local_llm_sources,
+            import_local_llm_sources,
+            fetch_llm_models,
+            test_llm_provider,
             get_license,
             activate_license_key,
             clear_license_key,

@@ -35,6 +35,124 @@ export interface LlmConfig {
   use_proxy: boolean;
 }
 
+export interface LlmHeader {
+  key: string;
+  value: string;
+}
+
+export interface LlmModelItem {
+  id: string;
+  display_name: string;
+  enabled: boolean;
+  tags: string[];
+  context_k: number | null;
+  last_latency_ms: number | null;
+}
+
+export interface LlmProviderConfig {
+  id: string;
+  name: string;
+  preset: string;
+  protocol: "openai_chat" | "openai_responses" | "anthropic" | "gemini" | string;
+  base_url: string;
+  endpoint_override: string;
+  api_key: string;
+  enabled: boolean;
+  use_proxy: boolean;
+  timeout_secs: number;
+  custom_headers: LlmHeader[];
+  models: LlmModelItem[];
+  source_tag: string;
+  website: string;
+}
+
+export interface LlmModelRef {
+  provider_id: string;
+  model_id: string;
+}
+
+export interface LlmHubConfig {
+  providers: LlmProviderConfig[];
+  default_model: LlmModelRef | null;
+  audit_model: LlmModelRef | null;
+  fallback_model: LlmModelRef | null;
+  failover_policy: "errors_429_5xx" | "any_error" | "off" | string;
+  temperature: number;
+  max_tokens: number;
+  reasoning_effort: "off" | "low" | "medium" | "high" | string;
+}
+
+export interface LlmPresetDef {
+  id: string;
+  name: string;
+  group: "domestic" | "global" | "local" | "relay" | string;
+  protocol: string;
+  base_url: string;
+  default_models: string[];
+  key_optional: boolean;
+  recommended_proxy: boolean;
+  website: string;
+  note: string;
+  env_var: string | null;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  http_status: number;
+  latency_ms: number;
+  resolved_url: string;
+  model_id: string;
+  reply_preview: string;
+  diagnostic_hint: string;
+  error: string | null;
+}
+
+export interface LlmFetchModelsResult {
+  ok: boolean;
+  endpoint: string;
+  latency_ms: number;
+  models: LlmModelItem[];
+  message: string;
+}
+
+export interface LocalImportCandidate {
+  ref_id: string;
+  from: string;
+  name: string;
+  preset: string;
+  protocol: string;
+  base_url: string;
+  key_hint: string;
+  has_key: boolean;
+  models: string[];
+  status: "new" | "same" | "conflict" | string;
+  existing_name: string | null;
+  off_reason: string | null;
+  skip_reason: string | null;
+}
+
+export interface LocalImportSource {
+  id: string;
+  name: string;
+  path: string;
+  found: boolean;
+  error: string | null;
+  items: LocalImportCandidate[];
+}
+
+export interface LocalImportPick {
+  source_id: string;
+  ref_id: string;
+  mode: "add" | "replace";
+}
+
+export interface LocalImportResult {
+  imported_count: number;
+  skipped_count: number;
+  added_names: string[];
+  config: CageConfig;
+}
+
 export interface CageConfig {
   currency: "CNY" | "USD" | string;
   fx_rate: number;
@@ -49,6 +167,7 @@ export interface CageConfig {
   trusted_dirs: string[];
   memory_watch_roots: string[];
   llm: LlmConfig;
+  llm_hub: LlmHubConfig;
 }
 
 export interface PortEntry {
@@ -500,7 +619,95 @@ export interface MemoryLineEditResult {
   dry_run: boolean;
   removed_line: string;
   backup_path: string | null;
+  undo_id?: string | null;
   message: string;
+}
+
+export interface MemorySuggestedFix {
+  kind: "path_rename" | "path_fuzzy" | "command_pm" | "script_fuzzy" | string;
+  confidence: "high" | "medium" | string;
+  label: string;
+  old_token: string;
+  new_token: string;
+  original_line: string;
+  replacement_line: string;
+  alternatives: string[];
+}
+
+export interface MemoryLineDiff {
+  path: string;
+  label: string;
+  line_number: number;
+  old_line: string;
+  new_line: string;
+}
+
+export interface CrossFileSyncCandidate {
+  path: string;
+  label: string;
+  line_number: number;
+  old_line: string;
+  new_line: string;
+}
+
+export interface CrossFileSyncItem {
+  path: string;
+  line_number: number;
+  new_line: string;
+}
+
+export interface BatchFixItem {
+  source_path: string;
+  line_number: number;
+  new_line: string;
+}
+
+export interface MemoryUndoFileRecord {
+  target_path: string;
+  backup_path: string;
+  existed_before: boolean;
+}
+
+export interface MemoryUndoEntry {
+  id: string;
+  project_path: string;
+  timestamp: string;
+  action_kind: "replace" | "delete" | "conflict" | "batch" | "promote" | string;
+  summary: string;
+  files: MemoryUndoFileRecord[];
+  undone: boolean;
+}
+
+export interface MemoryMutationResult {
+  ok: boolean;
+  dry_run: boolean;
+  undo_id: string | null;
+  changed_files: string[];
+  diffs: MemoryLineDiff[];
+  message: string;
+}
+
+export interface MemoryFactAnalysis {
+  fact_id: string;
+  original_line: string;
+  detected_lang: "en" | "zh" | "mixed" | string;
+  zh_translation: string;
+  verdict: "accurate" | "outdated" | "incorrect" | "ambiguous" | string;
+  analysis: string;
+  recommended_action: "keep" | "rewrite" | "delete" | "promote" | string;
+  recommended_direction: string;
+  model_used: string;
+  latency_ms: number;
+}
+
+export interface MemoryRewriteDraft {
+  fact_id: string;
+  original_line: string;
+  suggested_line: string;
+  zh_preview?: string | null;
+  reason: string;
+  model_used: string;
+  latency_ms: number;
 }
 
 export interface MemoryFact {
@@ -523,6 +730,8 @@ export interface MemoryFact {
   origin: "deterministic" | "llm" | string;
   fix_prompt: string | null;
   importance?: number;
+  editable?: boolean;
+  suggested_fix?: MemorySuggestedFix | null;
 }
 
 export interface MemoryConflict {
@@ -548,22 +757,65 @@ export interface MemoryTimelineEvent {
 
 export interface GraphNode {
   id: string;
-  kind: "project" | "source" | "fact" | string;
+  kind: "project" | "group" | "source" | "fact" | "code" | string;
   label: string;
   status: string;
   category: string;
   ref_id: string | null;
+  subtitle?: string | null;
+  count?: number;
+  fixable?: boolean;
+  pinned?: boolean;
 }
 
 export interface GraphEdge {
   from: string;
   to: string;
-  kind: "contains" | "extracts" | "conflict" | string;
+  kind: "contains" | "extracts" | "references" | "broken_ref" | "conflict" | "rename_hint" | string;
+  label?: string | null;
 }
 
 export interface MemoryGraph {
   nodes: GraphNode[];
   edges: GraphEdge[];
+}
+
+export interface MemoryTopicDigest {
+  id: string;
+  title: string;
+  source_label: string;
+  source_path: string;
+  line_start: number;
+  line_end: number;
+  snippet: string;
+  sample_query: string;
+  char_count: number;
+}
+
+export interface MemoryEvidenceHit {
+  id: string;
+  source_label: string;
+  source_path: string;
+  agent_label: string;
+  heading: string;
+  line_start: number;
+  line_end: number;
+  snippet: string;
+  matched_terms: string[];
+  score: number;
+  editable: boolean;
+}
+
+export interface MemoryQueryAnswer {
+  query: string;
+  mode: "search" | "ai" | string;
+  answer_md: string | null;
+  key_points: string[];
+  hits: MemoryEvidenceHit[];
+  total_docs_scanned: number;
+  total_chunks_scanned: number;
+  model_used: string | null;
+  latency_ms: number;
 }
 
 export interface ProjectMemoryDetail {
@@ -575,6 +827,9 @@ export interface ProjectMemoryDetail {
   timeline: MemoryTimelineEvent[];
   graph: MemoryGraph;
   llm_summary: string | null;
+  undo_history?: MemoryUndoEntry[];
+  auto_fixable_count?: number;
+  topics?: MemoryTopicDigest[];
 }
 
 export interface StatusSnapshot {

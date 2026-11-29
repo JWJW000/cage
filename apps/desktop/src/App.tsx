@@ -8,6 +8,7 @@ import {
   Cpu,
   Moon,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -19,6 +20,8 @@ import { CommandPalette, type PaletteAction } from "./components/CommandPalette"
 import {
   buildDemoAgentUninstallPlan,
   DEMO_LICENSE,
+  DEMO_LLM_PRESETS,
+  DEMO_LOCAL_IMPORT_SOURCES,
   DEMO_MEMORY_DETAIL,
   DEMO_SNAPSHOT,
   DEMO_UPDATE_INFO,
@@ -28,21 +31,35 @@ import type {
   AgentUninstallResult,
   AppUpdateInfo,
   AppUpdateInstallResult,
+  BatchFixItem,
   CageConfig,
   CleanResult,
   CleanerReport,
   CostReport,
+  CrossFileSyncCandidate,
+  CrossFileSyncItem,
   DetectedAgent,
   GuardRuleInfo,
   GuardVerdict,
   HookInstallResult,
   KillResult,
   LicenseState,
+  LlmFetchModelsResult,
+  LlmPresetDef,
+  LlmProviderConfig,
+  LlmTestResult,
+  LocalImportPick,
+  LocalImportResult,
+  LocalImportSource,
   ManagedMcpServer,
   McpActionResult,
   McpSyncResult,
   McpUninstallResult,
+  MemoryFactAnalysis,
   MemoryLineEditResult,
+  MemoryMutationResult,
+  MemoryQueryAnswer,
+  MemoryRewriteDraft,
   ProjectMemoryDetail,
   SkillRuleItem,
   SkillUninstallResult,
@@ -55,13 +72,14 @@ import { McpSkillsView } from "./views/McpSkillsView";
 import { MemoryView } from "./views/MemoryView";
 import { OverviewView } from "./views/OverviewView";
 import { RuntimeView } from "./views/RuntimeView";
-import { SettingsView, type ThemeMode } from "./views/SettingsView";
+import { SettingsView, type SettingsTab, type ThemeMode } from "./views/SettingsView";
 
 type ViewId = "overview" | "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings";
 
 interface ToastMsg {
   text: string;
   tone: "ok" | "err" | "info";
+  undoId?: string;
 }
 
 const VIEW_TITLES: Record<ViewId, string> = {
@@ -114,6 +132,10 @@ export default function App() {
   const [allCostReport, setAllCostReport] = useState<CostReport | null>(null);
   const [guardVerdict, setGuardVerdict] = useState<GuardVerdict | null>(null);
   const [guardTab, setGuardTab] = useState<GuardTab>("guard");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [llmPresets, setLlmPresets] = useState<LlmPresetDef[]>(() =>
+    IS_DEMO ? DEMO_LLM_PRESETS : []
+  );
 
   // Project Memory state
   const [selectedProjectPath, setSelectedProjectPath] = useState<string>(() =>
@@ -141,6 +163,7 @@ export default function App() {
   const refreshInFlightRef = useRef(false);
   const selectedProjectPathRef = useRef(selectedProjectPath);
   const costWindowRef = useRef(costWindow);
+  const demoUndoSnapshotsRef = useRef<Record<string, ProjectMemoryDetail>>({});
 
   useEffect(() => {
     selectedProjectPathRef.current = selectedProjectPath;
@@ -150,11 +173,14 @@ export default function App() {
     costWindowRef.current = costWindow;
   }, [costWindow]);
 
-  const showToast = useCallback((text: string, tone: ToastMsg["tone"] = "ok") => {
-    setToast({ text, tone });
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 4200);
-  }, []);
+  const showToast = useCallback(
+    (text: string, tone: ToastMsg["tone"] = "ok", undoId?: string) => {
+      setToast({ text, tone, undoId });
+      if (toastTimer.current) window.clearTimeout(toastTimer.current);
+      toastTimer.current = window.setTimeout(() => setToast(null), undoId ? 8500 : 4200);
+    },
+    []
+  );
 
   // Theme application + OS media listener
   useEffect(() => {
@@ -227,6 +253,14 @@ export default function App() {
     [showToast]
   );
 
+  // Load built-in LLM presets once in Tauri runtime
+  useEffect(() => {
+    if (!IS_TAURI) return;
+    invoke<LlmPresetDef[]>("get_llm_presets")
+      .then((list) => setLlmPresets(list))
+      .catch(() => {});
+  }, []);
+
   // Initial load + visibility-aware 20s background polling (pauses when hidden to tray)
   useEffect(() => {
     if (IS_DEMO) return;
@@ -284,7 +318,7 @@ export default function App() {
       if (IS_DEMO) {
         showToast(
           dryRun
-            ? "演练预览：将下载 Cage-v0.3.1-macos-arm64.app.tar.gz、校验 SHA256 并备份旧版后原地更新"
+            ? "演练预览：将下载 Cage-v0.4.0-macos-arm64.app.tar.gz、校验 SHA256 并备份旧版后原地更新"
             : "演示模式：已通过 SHA256 校验并完成应用内更新",
           dryRun ? "info" : "ok"
         );
@@ -530,27 +564,67 @@ export default function App() {
     }
   }, [selectedProjectPath, showToast]);
 
-  const handleTestLlm = useCallback(async () => {
-    if (IS_DEMO) {
-      showToast("演示模式：LLM 接口连通性测试通过（142ms）");
-      return;
-    }
-    try {
-      const msg = await invoke<string>("test_llm_config");
-      showToast(msg);
-    } catch (e) {
-      showToast(`连通性测试失败：${String(e)}`, "err");
-    }
-  }, [showToast]);
+  const recomputeDemoDetail = useCallback((d: ProjectMemoryDetail): ProjectMemoryDetail => {
+    const active = d.facts.filter((f) => !f.dismissed);
+    const verified = active.filter((f) => f.status === "verified").length;
+    const stale = active.filter((f) => f.status === "stale").length;
+    const hall = active.filter((f) => f.status === "hallucinated").length;
+    const conf = d.conflicts.length;
+    const pinned = active.filter((f) => f.pinned).length;
+    const penalty = hall * 12 + conf * 10 + Math.min(24, stale * 3);
+    const trust = Math.max(15, Math.min(100, 100 - penalty));
+    const autoFixable = active.filter(
+      (f) => f.editable && f.suggested_fix?.confidence === "high"
+    ).length;
+    return {
+      ...d,
+      auto_fixable_count: autoFixable,
+      summary: {
+        ...d.summary,
+        total_facts: active.length,
+        verified_count: verified,
+        stale_count: stale,
+        hallucinated_count: hall,
+        conflict_count: conf,
+        pinned_count: pinned,
+        trust_score: trust,
+      },
+    };
+  }, []);
 
   const handleRemoveMemoryLine = useCallback(
     async (sourcePath: string, lineNumber: number, dryRun: boolean) => {
       if (IS_DEMO) {
-        showToast(
-          dryRun
-            ? `演练预览：将备份原文档并删除第 ${lineNumber} 行幻觉描述`
-            : `已安全删除第 ${lineNumber} 行并自动备份原文档`
-        );
+        if (dryRun) {
+          showToast(`预览：将删除第 ${lineNumber} 行`, "info");
+          return;
+        }
+        if (memoryDetail) {
+          const uid = `undo-demo-${Date.now().toString(36)}`;
+          demoUndoSnapshotsRef.current[uid] = memoryDetail;
+          const shortName = sourcePath.split("/").pop() ?? sourcePath;
+          const nextFacts = memoryDetail.facts.filter(
+            (f) => !(f.source_path === sourcePath && f.line_number === lineNumber)
+          );
+          const next = recomputeDemoDetail({
+            ...memoryDetail,
+            facts: nextFacts,
+            undo_history: [
+              {
+                id: uid,
+                project_path: memoryDetail.summary.path,
+                timestamp: new Date().toISOString(),
+                action_kind: "delete",
+                summary: `删除 ${shortName} 第 ${lineNumber} 行`,
+                files: [{ target_path: sourcePath, backup_path: "", existed_before: true }],
+                undone: false,
+              },
+              ...(memoryDetail.undo_history ?? []),
+            ],
+          });
+          setMemoryDetail(next);
+          showToast(`已删除第 ${lineNumber} 行`, "ok", uid);
+        }
         return;
       }
       try {
@@ -559,7 +633,7 @@ export default function App() {
           lineNumber,
           dryRun,
         });
-        showToast(res.message);
+        showToast(res.message, dryRun ? "info" : "ok", dryRun ? undefined : (res.undo_id ?? undefined));
         if (!dryRun && selectedProjectPath) {
           await loadProjectMemory(selectedProjectPath);
           await refresh(true);
@@ -568,7 +642,686 @@ export default function App() {
         showToast(`删除行失败：${String(e)}`, "err");
       }
     },
-    [loadProjectMemory, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleFindCrossFileSync = useCallback(
+    async (
+      excludePath: string,
+      oldToken: string,
+      newToken: string
+    ): Promise<CrossFileSyncCandidate[]> => {
+      if (!selectedProjectPath || !oldToken || oldToken === newToken) return [];
+      if (IS_DEMO) {
+        if (oldToken.includes("legacy_dispatcher.py")) {
+          return [
+            {
+              path: "/Users/dev/workPlace/crawlab/CLAUDE.md",
+              label: "CLAUDE.md",
+              line_number: 29,
+              old_line: `- 调度入口参考 \`${oldToken}\` 与状态机约定。`,
+              new_line: `- 调度入口参考 \`${newToken}\` 与状态机约定。`,
+            },
+          ];
+        }
+        if (oldToken.includes("npm run")) {
+          return [
+            {
+              path: "/Users/dev/workPlace/crawlab/CLAUDE.md",
+              label: "CLAUDE.md",
+              line_number: 64,
+              old_line: `- 前端验收执行 \`${oldToken}\`。`,
+              new_line: `- 前端验收执行 \`${newToken}\`。`,
+            },
+          ];
+        }
+        return [];
+      }
+      if (!IS_TAURI) return [];
+      try {
+        return await invoke<CrossFileSyncCandidate[]>("find_memory_cross_file_sync", {
+          projectPath: selectedProjectPath,
+          excludePath,
+          oldToken,
+          newToken,
+        });
+      } catch {
+        return [];
+      }
+    },
+    [selectedProjectPath]
+  );
+
+  const handleReplaceMemoryLine = useCallback(
+    async (
+      sourcePath: string,
+      lineNumber: number,
+      newLine: string,
+      syncItems: CrossFileSyncItem[]
+    ): Promise<boolean> => {
+      if (!selectedProjectPath) return false;
+      if (IS_DEMO) {
+        if (!memoryDetail) return false;
+        const uid = `undo-demo-${Date.now().toString(36)}`;
+        demoUndoSnapshotsRef.current[uid] = memoryDetail;
+        const cleaned = newLine.replace(/^[-*>]\s*/, "").trim();
+        const shortName = sourcePath.split("/").pop() ?? sourcePath;
+        const nextFacts = memoryDetail.facts.map((f) => {
+          if (f.source_path === sourcePath && f.line_number === lineNumber) {
+            return {
+              ...f,
+              title: cleaned.slice(0, 48),
+              detail: cleaned,
+              status: "verified",
+              evidence: "已按当前仓库事实修正并核验通过",
+              suggested_fix: null,
+              fix_prompt: null,
+              referenced_paths: f.referenced_paths.map((pc) => ({ ...pc, exists: true })),
+              context_lines: f.context_lines?.map((cl) =>
+                cl.is_match ? { ...cl, text: newLine } : cl
+              ),
+            };
+          }
+          return f;
+        });
+        const touchedFiles = [sourcePath, ...syncItems.map((s) => s.path)];
+        const summary =
+          syncItems.length > 0
+            ? `改写 ${shortName} 并同步 ${syncItems.length} 处引用`
+            : `改写 ${shortName} 第 ${lineNumber} 行`;
+        const next = recomputeDemoDetail({
+          ...memoryDetail,
+          facts: nextFacts,
+          undo_history: [
+            {
+              id: uid,
+              project_path: memoryDetail.summary.path,
+              timestamp: new Date().toISOString(),
+              action_kind: "replace",
+              summary,
+              files: touchedFiles.map((p) => ({
+                target_path: p,
+                backup_path: "",
+                existed_before: true,
+              })),
+              undone: false,
+            },
+            ...(memoryDetail.undo_history ?? []),
+          ],
+        });
+        setMemoryDetail(next);
+        showToast(
+          syncItems.length > 0
+            ? `已更新 ${1 + syncItems.length} 处记忆`
+            : `已更新 ${shortName} 第 ${lineNumber} 行`,
+          "ok",
+          uid
+        );
+        return true;
+      }
+      try {
+        const res = await invoke<MemoryMutationResult>("replace_memory_fact_line", {
+          projectPath: selectedProjectPath,
+          sourcePath,
+          lineNumber,
+          newLine,
+          syncItems,
+          dryRun: false,
+        });
+        showToast(res.message, "ok", res.undo_id ?? undefined);
+        await loadProjectMemory(selectedProjectPath);
+        await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`更新失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleResolveMemoryConflict = useCallback(
+    async (
+      winnerFactId: string,
+      loserFactId: string,
+      customReplacement: string | null,
+      dryRun: boolean
+    ): Promise<MemoryMutationResult | null> => {
+      if (!selectedProjectPath) return null;
+      if (IS_DEMO) {
+        if (!memoryDetail) return null;
+        const winner = memoryDetail.facts.find((f) => f.id === winnerFactId);
+        const loser = memoryDetail.facts.find((f) => f.id === loserFactId);
+        if (!winner || !loser || !loser.line_number) {
+          showToast("无法定位待修正文档行", "err");
+          return null;
+        }
+        const oldLine =
+          loser.suggested_fix?.original_line ??
+          loser.context_lines?.find((c) => c.is_match)?.text ??
+          `- ${loser.detail}`;
+        const nextLine =
+          customReplacement?.trim() ||
+          (winner.detail.toLowerCase().includes("pnpm") && oldLine.includes("npm")
+            ? oldLine.replace(/npm/g, "pnpm")
+            : `- ${winner.detail}`);
+        const diff = {
+          path: loser.source_path,
+          label: loser.source_label,
+          line_number: loser.line_number,
+          old_line: oldLine,
+          new_line: nextLine,
+        };
+        if (dryRun) {
+          return {
+            ok: true,
+            dry_run: true,
+            undo_id: null,
+            changed_files: [loser.source_path],
+            diffs: [diff],
+            message: `预览：将更新 ${loser.source_label}`,
+          };
+        }
+        const uid = `undo-demo-${Date.now().toString(36)}`;
+        demoUndoSnapshotsRef.current[uid] = memoryDetail;
+        const cleaned = nextLine.replace(/^[-*>]\s*/, "").trim();
+        const nextFacts = memoryDetail.facts.map((f) => {
+          if (f.id === winnerFactId) {
+            return { ...f, pinned: true, status: "verified", evidence: "已裁决为项目真相并锁定" };
+          }
+          if (f.id === loserFactId) {
+            return {
+              ...f,
+              title: cleaned.slice(0, 48),
+              detail: cleaned,
+              status: "verified",
+              evidence: `已按 ${winner.source_label} 裁决结果同步更新`,
+              suggested_fix: null,
+              fix_prompt: null,
+              context_lines: f.context_lines?.map((cl) =>
+                cl.is_match ? { ...cl, text: nextLine } : cl
+              ),
+            };
+          }
+          return f;
+        });
+        const nextConflicts = memoryDetail.conflicts.filter(
+          (c) =>
+            !(
+              (c.left_fact_id === winnerFactId && c.right_fact_id === loserFactId) ||
+              (c.right_fact_id === winnerFactId && c.left_fact_id === loserFactId)
+            )
+        );
+        const next = recomputeDemoDetail({
+          ...memoryDetail,
+          facts: nextFacts,
+          conflicts: nextConflicts,
+          undo_history: [
+            {
+              id: uid,
+              project_path: memoryDetail.summary.path,
+              timestamp: new Date().toISOString(),
+              action_kind: "conflict",
+              summary: `以 ${winner.source_label} 为准更新 ${loser.source_label}`,
+              files: [
+                { target_path: loser.source_path, backup_path: "", existed_before: true },
+              ],
+              undone: false,
+            },
+            ...(memoryDetail.undo_history ?? []),
+          ],
+        });
+        setMemoryDetail(next);
+        showToast(`已裁决冲突并更新 ${loser.source_label}`, "ok", uid);
+        return {
+          ok: true,
+          dry_run: false,
+          undo_id: uid,
+          changed_files: [loser.source_path],
+          diffs: [diff],
+          message: `已更新 ${loser.source_label}`,
+        };
+      }
+      try {
+        const res = await invoke<MemoryMutationResult>("resolve_memory_conflict_cmd", {
+          projectPath: selectedProjectPath,
+          winnerFactId,
+          loserFactId,
+          customReplacement,
+          dryRun,
+        });
+        if (!dryRun) {
+          showToast(res.message, "ok", res.undo_id ?? undefined);
+          await loadProjectMemory(selectedProjectPath);
+          await refresh(true);
+        }
+        return res;
+      } catch (e) {
+        showToast(`冲突裁决失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleBatchFixMemory = useCallback(
+    async (items: BatchFixItem[]): Promise<boolean> => {
+      if (!selectedProjectPath || items.length === 0) return false;
+      if (IS_DEMO) {
+        if (!memoryDetail) return false;
+        const uid = `undo-demo-${Date.now().toString(36)}`;
+        demoUndoSnapshotsRef.current[uid] = memoryDetail;
+        const map = new Map(items.map((it) => [`${it.source_path}:${it.line_number}`, it.new_line]));
+        const nextFacts = memoryDetail.facts.map((f) => {
+          const key = `${f.source_path}:${f.line_number ?? 0}`;
+          const rep = map.get(key);
+          if (!rep) return f;
+          const cleaned = rep.replace(/^[-*>]\s*/, "").trim();
+          return {
+            ...f,
+            title: cleaned.slice(0, 48),
+            detail: cleaned,
+            status: "verified",
+            evidence: "已通过批量修复更新并核验通过",
+            suggested_fix: null,
+            fix_prompt: null,
+            referenced_paths: f.referenced_paths.map((pc) => ({ ...pc, exists: true })),
+            context_lines: f.context_lines?.map((cl) =>
+              cl.is_match ? { ...cl, text: rep } : cl
+            ),
+          };
+        });
+        const next = recomputeDemoDetail({
+          ...memoryDetail,
+          facts: nextFacts,
+          undo_history: [
+            {
+              id: uid,
+              project_path: memoryDetail.summary.path,
+              timestamp: new Date().toISOString(),
+              action_kind: "batch",
+              summary: `批量修复 ${items.length} 处记忆漂移`,
+              files: Array.from(new Set(items.map((i) => i.source_path))).map((p) => ({
+                target_path: p,
+                backup_path: "",
+                existed_before: true,
+              })),
+              undone: false,
+            },
+            ...(memoryDetail.undo_history ?? []),
+          ],
+        });
+        setMemoryDetail(next);
+        showToast(`已批量修复 ${items.length} 处记忆`, "ok", uid);
+        return true;
+      }
+      try {
+        const res = await invoke<MemoryMutationResult>("batch_fix_memory_facts", {
+          projectPath: selectedProjectPath,
+          items,
+          dryRun: false,
+        });
+        showToast(res.message, "ok", res.undo_id ?? undefined);
+        await loadProjectMemory(selectedProjectPath);
+        await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`批量修复失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleAnalyzeMemoryFact = useCallback(
+    async (factId: string): Promise<MemoryFactAnalysis | null> => {
+      if (!selectedProjectPath) return null;
+      if (IS_DEMO) {
+        const f = memoryDetail?.facts.find((x) => x.id === factId);
+        const orig =
+          f?.suggested_fix?.original_line ??
+          f?.context_lines?.find((c) => c.is_match)?.text ??
+          `- ${f?.detail ?? ""}`;
+        const isEn = !/[\u4e00-\u9fff]/.test(orig) && /[a-zA-Z]{6,}/.test(orig);
+        if (factId === "fact-en-1") {
+          return {
+            fact_id: factId,
+            original_line: orig,
+            detected_lang: "en",
+            zh_translation:
+              "对应的 Web 端逻辑必须使用 TS/JS 编写在 `frontend/web/legacy_src/` 目录下，并与 Go gRPC Schema 保持一致。",
+            verdict: "outdated",
+            analysis:
+              "这条英文规范包含两层要求：前端使用 TS/JS 编写、与 Go gRPC 协议对齐。经核验，仓库中已不存在 `frontend/web/legacy_src/`，实际前端代码位于 `frontend/` 目录。",
+            recommended_action: "rewrite",
+            recommended_direction:
+              "保留 TS/JS 与 Go gRPC 同步约束，将路径修正为当前真实的 `frontend/src/`（或按实际目录调整）。",
+            model_used: "DeepSeek / deepseek-reasoner",
+            latency_ms: 528,
+          };
+        }
+        return {
+          fact_id: factId,
+          original_line: orig,
+          detected_lang: isEn ? "en" : "zh",
+          zh_translation: isEn
+            ? `中文释义：${f?.detail ?? orig}`
+            : f?.detail ?? orig,
+          verdict:
+            f?.status === "hallucinated"
+              ? "incorrect"
+              : f?.status === "stale" || f?.status === "conflict"
+              ? "outdated"
+              : "accurate",
+          analysis:
+            f?.evidence ??
+            "已结合当前仓库文件索引、技术栈与包管理器锚点完成交叉核验。",
+          recommended_action:
+            f?.status === "verified" ? "keep" : f?.editable ? "rewrite" : "promote",
+          recommended_direction:
+            f?.suggested_fix
+              ? `建议将 \`${f.suggested_fix.old_token}\` 更新为 \`${f.suggested_fix.new_token}\`，并保留原句其他约束。`
+              : "可输入具体修改意见让 AI 精准调整表述或路径。",
+          model_used: "DeepSeek / deepseek-reasoner",
+          latency_ms: 462,
+        };
+      }
+      try {
+        return await invoke<MemoryFactAnalysis>("analyze_memory_fact", {
+          projectPath: selectedProjectPath,
+          factId,
+        });
+      } catch (e) {
+        showToast(`AI 解析失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [memoryDetail, selectedProjectPath, showToast]
+  );
+
+  const handleDraftMemoryRewrite = useCallback(
+    async (
+      factId: string,
+      userInstruction?: string | null,
+      currentDraft?: string | null,
+      previousAnalysis?: string | null
+    ): Promise<MemoryRewriteDraft | null> => {
+      if (!selectedProjectPath) return null;
+      if (IS_DEMO) {
+        const f = memoryDetail?.facts.find((x) => x.id === factId);
+        const orig =
+          f?.suggested_fix?.original_line ??
+          f?.context_lines?.find((c) => c.is_match)?.text ??
+          `- ${f?.detail ?? ""}`;
+        const base = currentDraft?.trim() || orig;
+        const instr = userInstruction?.trim() || "";
+        const wantZh = /中文|翻译成中|改为中/.test(instr);
+        const pathMatch = instr.match(/([A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+)/);
+
+        let suggested = base;
+        let zhPreview: string | null = null;
+        let reason = "已结合仓库事实完成改写";
+
+        if (factId === "fact-en-1") {
+          const targetPath = pathMatch ? pathMatch[1] : "frontend/src/";
+          const strictTs = /typescript|仅.*ts|只用.*ts/i.test(instr);
+          if (wantZh) {
+            suggested = `- 对应的 Web 端逻辑必须使用 ${strictTs ? "TypeScript" : "TS/JS"} 编写在 \`${targetPath}\` 下，并与 Go gRPC Schema 保持一致。`;
+            zhPreview = suggested.replace(/^-\s*/, "");
+            reason = `已按意见改为中文并将路径更新为 ${targetPath}`;
+          } else {
+            suggested = `- The matching Web-side logic must be written in ${strictTs ? "TypeScript" : "TS/JS"} under \`${targetPath}\` and stay aligned with Go gRPC schemas.`;
+            zhPreview = `对应的 Web 端逻辑必须使用 ${strictTs ? "TypeScript" : "TS/JS"} 编写在 \`${targetPath}\` 目录下，并与 Go gRPC Schema 保持一致。`;
+            reason = instr
+              ? `已按你的意见保留英文并更新路径为 ${targetPath}${strictTs ? "（限定 TypeScript）" : ""}`
+              : `已将失效路径更新为 ${targetPath} 并保留英文原文结构`;
+          }
+        } else if (f?.suggested_fix && !instr) {
+          suggested = f.suggested_fix.replacement_line;
+          zhPreview = suggested.replace(/^[-*]\s*/, "");
+          reason = "已对照仓库真实文件索引与锁文件改写";
+        } else {
+          suggested = pathMatch
+            ? base.replace(/`[^`]+\/[^`]+`/, `\`${pathMatch[1]}\``)
+            : instr
+            ? `${base.replace(/[。.]$/, "")}（${instr.slice(0, 32)}）。`
+            : `${base.replace(/[。.]$/, "")}，并与当前仓库结构保持一致。`;
+          zhPreview = suggested.replace(/^[-*]\s*/, "");
+          reason = instr ? `已按意见「${instr.slice(0, 24)}」改写` : "已结合仓库事实改写";
+        }
+
+        return {
+          fact_id: factId,
+          original_line: orig,
+          suggested_line: suggested,
+          zh_preview: zhPreview,
+          reason,
+          model_used: "DeepSeek / deepseek-chat",
+          latency_ms: 386,
+        };
+      }
+      try {
+        return await invoke<MemoryRewriteDraft>("draft_memory_rewrite", {
+          projectPath: selectedProjectPath,
+          factId,
+          userInstruction: userInstruction ?? null,
+          currentDraft: currentDraft ?? null,
+          previousAnalysis: previousAnalysis ?? null,
+        });
+      } catch (e) {
+        showToast(`AI 改写失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [memoryDetail, selectedProjectPath, showToast]
+  );
+
+  const handlePromoteMemoryToDoc = useCallback(
+    async (
+      targetRelPath: string,
+      contentLine: string,
+      dismissFactId: string | null
+    ): Promise<boolean> => {
+      if (!selectedProjectPath) return false;
+      if (IS_DEMO) {
+        if (!memoryDetail) return false;
+        const uid = `undo-demo-${Date.now().toString(36)}`;
+        demoUndoSnapshotsRef.current[uid] = memoryDetail;
+        const clean = contentLine.replace(/^[-*]\s*/, "").trim();
+        const targetPath = `${memoryDetail.summary.path}/${targetRelPath}`;
+        const promotedFact = {
+          id: `fact-promoted-${Date.now().toString(36)}`,
+          category: "decision",
+          title: clean.slice(0, 48),
+          detail: clean,
+          source_id: "src-agents",
+          source_kind: "instruction",
+          source_label: targetRelPath,
+          source_path: targetPath,
+          line_number: 98,
+          updated_at: new Date().toISOString(),
+          status: "verified",
+          evidence: `已沉淀至 ${targetRelPath}`,
+          referenced_paths: [],
+          context_lines: [
+            { line_number: 97, text: "## 项目关键记忆", is_match: false },
+            { line_number: 98, text: `- ${clean}`, is_match: true },
+          ],
+          pinned: false,
+          dismissed: false,
+          origin: "deterministic",
+          fix_prompt: null,
+          editable: true,
+          suggested_fix: null,
+        };
+        const nextFacts = [
+          promotedFact,
+          ...memoryDetail.facts.map((f) =>
+            dismissFactId && f.id === dismissFactId ? { ...f, dismissed: true } : f
+          ),
+        ];
+        const next = recomputeDemoDetail({
+          ...memoryDetail,
+          facts: nextFacts,
+          undo_history: [
+            {
+              id: uid,
+              project_path: memoryDetail.summary.path,
+              timestamp: new Date().toISOString(),
+              action_kind: "promote",
+              summary: `沉淀关键记忆至 ${targetRelPath}`,
+              files: [{ target_path: targetPath, backup_path: "", existed_before: true }],
+              undone: false,
+            },
+            ...(memoryDetail.undo_history ?? []),
+          ],
+        });
+        setMemoryDetail(next);
+        showToast(`已写入 ${targetRelPath}`, "ok", uid);
+        return true;
+      }
+      try {
+        const res = await invoke<MemoryMutationResult>("promote_memory_fact_to_doc", {
+          projectPath: selectedProjectPath,
+          targetRelPath,
+          contentLine,
+          dismissFactId,
+          dryRun: false,
+        });
+        showToast(res.message, "ok", res.undo_id ?? undefined);
+        await loadProjectMemory(selectedProjectPath);
+        await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`写入文档失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleUndoMemoryMutation = useCallback(
+    async (undoId: string): Promise<boolean> => {
+      if (IS_DEMO) {
+        const snap = demoUndoSnapshotsRef.current[undoId];
+        if (snap) {
+          const hist = (memoryDetail?.undo_history ?? snap.undo_history ?? []).map((h) =>
+            h.id === undoId ? { ...h, undone: true } : h
+          );
+          setMemoryDetail({ ...snap, undo_history: hist });
+          showToast("已撤销上次修改并恢复原文档");
+          return true;
+        }
+        if (memoryDetail) {
+          setMemoryDetail({
+            ...memoryDetail,
+            undo_history: (memoryDetail.undo_history ?? []).map((h) =>
+              h.id === undoId ? { ...h, undone: true } : h
+            ),
+          });
+          showToast("已撤销记录并恢复原文档");
+          return true;
+        }
+        return false;
+      }
+      try {
+        const res = await invoke<MemoryMutationResult>("undo_memory_mutation", { undoId });
+        showToast(res.message);
+        if (selectedProjectPath) {
+          await loadProjectMemory(selectedProjectPath);
+          await refresh(true);
+        }
+        return true;
+      } catch (e) {
+        showToast(`撤销失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [loadProjectMemory, memoryDetail, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleQueryProjectMemory = useCallback(
+    async (query: string, useAi: boolean): Promise<MemoryQueryAnswer | null> => {
+      if (!selectedProjectPath || !query.trim()) return null;
+      if (IS_DEMO) {
+        const demoHits = [
+          {
+            id: "hit-demo-1",
+            source_label: "PROJECT_MEMORY.md",
+            source_path: "/Users/dev/workPlace/crawlab/PROJECT_MEMORY.md",
+            agent_label: "项目核心记忆",
+            heading: "6.3 交付对账口径（2026-11-09 定稿）",
+            line_start: 270,
+            line_end: 273,
+            snippet:
+              "### 6.3 交付对账口径（2026-11-09 定稿，报表以此为准）\n- 有效需求清单 = 主清单 `source_candidates.csv` 868,956 − 客户已有 115,110 = **753,849**（即 75w）。\n- 已交付（命中有效清单的落盘 PDF）= 377,563（50.1%）；当前真值 404,208 / 753,849。\n- 客户已有清单：微信文件 `客户已有的doi.csv`。",
+            matched_terms: ["客户需求清单", "有效需求", "75w"],
+            score: 412,
+            editable: true,
+          },
+          {
+            id: "hit-demo-2",
+            source_label: "PROJECT_MEMORY.md",
+            source_path: "/Users/dev/workPlace/crawlab/PROJECT_MEMORY.md",
+            agent_label: "项目核心记忆",
+            heading: "2.2 NAS 直传与交付盘体系",
+            line_start: 385,
+            line_end: 391,
+            snippet:
+              "- **scripts/nas_tos_upload.py**：`customer12w` → 桶 `paper-sa-wisdata` 前缀 `SA追新/`\n- **scripts/build_flat_delivery.py** → `/volume2/data2/flat_delivery/{SA追新_12w, SA补量_75w, B_Journal_145w增量}`\n- USB 交付盘：`sdf` = 75w 盘（`75w_part_01..23`），`sde` = 12w 盘。",
+            matched_terms: ["sa补量", "sa追新", "customer12w"],
+            score: 368,
+            editable: true,
+          },
+          {
+            id: "hit-demo-3",
+            source_label: "docs/客户需求清单PDF物理存储与交付归档规范_20261106.md",
+            source_path:
+              "/Users/dev/workPlace/crawlab/docs/客户需求清单PDF物理存储与交付归档规范_20261106.md",
+            agent_label: "项目文档",
+            heading: "一、 客户需求清单物理资产总表概况",
+            line_start: 4,
+            line_end: 21,
+            snippet:
+              "1. `Wisdata供应商采购清单_117526篇_20261105.csv`（117,526 篇）\n2. `SA额外寻源清单_2026年7至9月_11202篇_20261105.csv`（11,202 篇）\n合计汇总：128,728 篇（对应 SA 追新 12w / `customer12w`）。",
+            matched_terms: ["客户需求清单", "sa"],
+            score: 342,
+            editable: true,
+          },
+        ];
+        return {
+          query,
+          mode: useAi ? "ai" : "search",
+          answer_md: useAi
+            ? "1. **SA 补量（75w 批次）对应客户需求清单**：\n   - 有效需求清单 = 主清单 `source_candidates.csv`（868,956 篇） − 客户已有清单 `客户已有的doi.csv`（115,110 篇） = **753,849 篇**（清洗后文件为 `effective_75w_candidates.csv`） [PROJECT_MEMORY.md · L264, L271]。\n   - 交付平铺目录：`/volume2/data2/flat_delivery/SA补量_75w`，对应 USB 交付盘 `sdf`（23 分片）及验收单 `验收_40.4w_SA补量.xlsx` [PROJECT_MEMORY.md · L389-390]。\n\n2. **SA 追新（12w / `customer12w` 批次）对应客户需求清单**：\n   - 由两份采购清单合计 128,728 篇构成：`Wisdata供应商采购清单_117526篇_20261105.csv`（117,526 篇） + `SA额外寻源清单_2026年7至9月_11202篇_20261105.csv`（11,202 篇） [客户需求清单PDF物理存储与交付归档规范 · L5-20]。\n   - 直传路径：`customer12w` → 桶 `paper-sa-wisdata` 前缀 `SA追新/`，平铺目录 `/volume2/data2/flat_delivery/SA追新_12w`，USB 盘 `sde` [PROJECT_MEMORY.md · L387-390]。"
+            : null,
+          key_points: useAi
+            ? [
+                "SA 补量（75w）有效清单 = source_candidates.csv (868,956) − 客户已有的doi.csv (115,110) = 753,849 篇",
+                "SA 补量交付落点：flat_delivery/SA补量_75w、USB 盘 sdf、验收单 验收_40.4w_SA补量.xlsx",
+                "SA 追新（12w）= Wisdata 117,526 篇 + SA 额外寻源 11,202 篇（共 128,728 篇）",
+                "SA 追新交付落点：TOS 桶 paper-sa-wisdata/SA追新/、USB 盘 sde、验收单 验收_10.5w_SA追新.xlsx",
+              ]
+            : [],
+          hits: demoHits,
+          total_docs_scanned: 44,
+          total_chunks_scanned: 1054,
+          model_used: useAi ? "DeepSeek / deepseek-reasoner" : null,
+          latency_ms: useAi ? 1180 : 42,
+        };
+      }
+      try {
+        return await invoke<MemoryQueryAnswer>("query_project_memory", {
+          projectPath: selectedProjectPath,
+          query,
+          useAi,
+        });
+      } catch (e) {
+        showToast(`记忆检索失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [selectedProjectPath, showToast]
   );
 
   const handleToggleAutostart = useCallback(
@@ -1151,6 +1904,154 @@ export default function App() {
     [refresh, showToast]
   );
 
+  const handleDiscoverLocalLlm = useCallback(async (): Promise<LocalImportSource[]> => {
+    if (IS_DEMO) {
+      return DEMO_LOCAL_IMPORT_SOURCES;
+    }
+    if (!IS_TAURI) return [];
+    try {
+      return await invoke<LocalImportSource[]>("discover_local_llm_sources");
+    } catch (e) {
+      showToast(`扫描本机模型源失败：${String(e)}`, "err");
+      return [];
+    }
+  }, [showToast]);
+
+  const handleImportLocalLlm = useCallback(
+    async (picks: LocalImportPick[]): Promise<LocalImportResult | null> => {
+      if (IS_DEMO) {
+        if (!status) return null;
+        const added: LlmProviderConfig[] = [];
+        for (const pk of picks) {
+          const src = DEMO_LOCAL_IMPORT_SOURCES.find((s) => s.id === pk.source_id);
+          const it = src?.items.find((x) => x.ref_id === pk.ref_id);
+          if (!it) continue;
+          added.push({
+            id: `${pk.source_id}-${it.ref_id}`,
+            name: it.name,
+            preset: it.preset,
+            protocol: it.protocol,
+            base_url: it.base_url,
+            endpoint_override: "",
+            api_key: "sk-demo-imported",
+            enabled: true,
+            use_proxy: false,
+            timeout_secs: 60,
+            custom_headers: [],
+            models: it.models.map((id) => ({
+              id,
+              display_name: id,
+              enabled: true,
+              tags: [],
+              context_k: 128,
+              last_latency_ms: null,
+            })),
+            source_tag: `import:${pk.source_id}`,
+            website: "",
+          });
+        }
+        const nextCfg: CageConfig = {
+          ...status.config,
+          llm_hub: {
+            ...status.config.llm_hub,
+            providers: [...status.config.llm_hub.providers, ...added],
+          },
+        };
+        setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+        showToast(`已安全导入 ${added.length} 个本机模型服务商（演示）`);
+        return {
+          imported_count: added.length,
+          skipped_count: 0,
+          added_names: added.map((a) => a.name),
+          config: nextCfg,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = await invoke<LocalImportResult>("import_local_llm_sources", { picks });
+        setStatus((prev) => (prev ? { ...prev, config: res.config } : prev));
+        showToast(
+          res.imported_count > 0
+            ? `已安全导入 ${res.imported_count} 个服务商：${res.added_names.join("、")}`
+            : "所选服务商均已存在，未重复导入",
+          res.imported_count > 0 ? "ok" : "info"
+        );
+        return res;
+      } catch (e) {
+        showToast(`导入失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast, status]
+  );
+
+  const handleFetchLlmModels = useCallback(
+    async (provider: LlmProviderConfig): Promise<LlmFetchModelsResult | null> => {
+      if (IS_DEMO) {
+        const demoModels = [
+          { id: "deepseek-chat", display_name: "deepseek-chat", enabled: true, tags: ["fast"], context_k: 128, last_latency_ms: 310 },
+          { id: "deepseek-reasoner", display_name: "deepseek-reasoner", enabled: true, tags: ["reasoning"], context_k: 128, last_latency_ms: 820 },
+          { id: "deepseek-coder", display_name: "deepseek-coder", enabled: true, tags: ["fast"], context_k: 128, last_latency_ms: null },
+        ];
+        showToast(`已同步 ${demoModels.length} 个模型（演示 · 142 ms）`);
+        return {
+          ok: true,
+          endpoint: `${provider.base_url.replace(/\/+$/, "")}/models`,
+          latency_ms: 142,
+          models: demoModels,
+          message: "已同步 3 个模型",
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = await invoke<LlmFetchModelsResult>("fetch_llm_models", { provider });
+        showToast(res.message, res.ok ? "ok" : "err");
+        return res;
+      } catch (e) {
+        showToast(`拉取模型列表失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleTestLlmProvider = useCallback(
+    async (provider: LlmProviderConfig, modelId?: string): Promise<LlmTestResult | null> => {
+      if (IS_DEMO) {
+        const mid = modelId || provider.models[0]?.id || "deepseek-chat";
+        showToast(`${provider.name} / ${mid} 连通正常（298 ms）`);
+        return {
+          ok: true,
+          http_status: 200,
+          latency_ms: 298,
+          resolved_url: `${provider.base_url}/chat/completions`,
+          model_id: mid,
+          reply_preview: "OK",
+          diagnostic_hint: "HTTP 200 · 298 ms · 连通正常",
+          error: null,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = await invoke<LlmTestResult>("test_llm_provider", {
+          provider,
+          modelId: modelId ?? null,
+        });
+        showToast(
+          res.ok
+            ? `${provider.name} / ${res.model_id} 连通正常（${res.latency_ms} ms）`
+            : `测试失败：${res.diagnostic_hint || res.error || "未知错误"}`,
+          res.ok ? "ok" : "err"
+        );
+        return res;
+      } catch (e) {
+        showToast(`测试失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
   const handleActivateLicense = useCallback(
     async (key: string) => {
       if (IS_DEMO) {
@@ -1183,11 +2084,20 @@ export default function App() {
     const items: PaletteAction[] = [
       { id: "nav-overview", label: "前往总览", meta: "⌘1", run: () => setView("overview") },
       { id: "nav-memory", label: "前往项目记忆可视化与防幻觉验真", meta: "⌘2", run: () => setView("memory") },
-      { id: "nav-runtime", label: "前往运行时（端口 / Docker / AI 进程）", meta: "⌘3", run: () => setView("runtime") },
+      { id: "nav-runtime", label: "前往运行时", meta: "⌘3", run: () => setView("runtime") },
       { id: "nav-billing", label: "前往 AI 账单与 5h 速率分析", meta: "⌘4", run: () => setView("billing") },
       { id: "nav-mcp", label: "前往本机全量 Agent 与 MCP 中心", meta: "⌘5", run: () => setView("mcp") },
       { id: "nav-guard", label: "前往主动护栏与空间清理", meta: "⌘6", run: () => setView("guard") },
       { id: "nav-settings", label: "前往设置与授权", meta: "⌘,", run: () => setView("settings") },
+      {
+        id: "nav-llm-hub",
+        label: "管理 LLM 模型服务与本机一键导入",
+        meta: "LLM",
+        run: () => {
+          setSettingsTab("llm");
+          setView("settings");
+        },
+      },
       {
         id: "toggle-theme",
         label: effectiveTheme === "dark" ? "切换至浅色陶瓷主题" : "切换至深色石墨主题",
@@ -1236,7 +2146,7 @@ export default function App() {
       if (status.cleaner.safe_reclaimable_bytes > 0) {
         items.push({
           id: "goto-cleaner",
-          label: `前往清理本地 AI 与开发缓存（可安全释放 ${fmtBytes(status.cleaner.safe_reclaimable_bytes)}）`,
+          label: `清理本地缓存 · 可释放 ${fmtBytes(status.cleaner.safe_reclaimable_bytes)}`,
           meta: "空间清理",
           run: () => {
             setGuardTab("cleaner");
@@ -1276,7 +2186,7 @@ export default function App() {
           {license?.active ? (
             <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
           ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.3.1"}</span>
+            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.4.0"}</span>
           )}
         </div>
 
@@ -1482,8 +2392,20 @@ export default function App() {
                     onSelectProject={setSelectedProjectPath}
                     onReloadProject={() => loadProjectMemory(selectedProjectPath)}
                     onDistillWithLlm={handleDistillWithLlm}
-                    onTestLlm={handleTestLlm}
+                    onOpenLlmSettings={() => {
+                      setSettingsTab("llm");
+                      setView("settings");
+                    }}
                     onRemoveLine={handleRemoveMemoryLine}
+                    onReplaceLine={handleReplaceMemoryLine}
+                    onFindCrossFileSync={handleFindCrossFileSync}
+                    onResolveConflict={handleResolveMemoryConflict}
+                    onBatchFix={handleBatchFixMemory}
+                    onAnalyzeFact={handleAnalyzeMemoryFact}
+                    onDraftRewrite={handleDraftMemoryRewrite}
+                    onPromoteToDoc={handlePromoteMemoryToDoc}
+                    onUndoMutation={handleUndoMemoryMutation}
+                    onQueryMemory={handleQueryProjectMemory}
                     onPinFact={handlePinFact}
                     onDismissFact={handleDismissFact}
                     onSaveConfig={handleSaveConfig}
@@ -1557,10 +2479,21 @@ export default function App() {
 
                 {view === "settings" && (
                   <SettingsView
+                    activeTab={settingsTab}
+                    onTabChange={(t) => {
+                      setSettingsTab(t);
+                      setScrolled(false);
+                      scrollContentRef.current?.scrollTo({ top: 0 });
+                    }}
                     theme={theme}
                     onThemeChange={setTheme}
                     config={status.config}
+                    llmPresets={llmPresets}
                     onSaveConfig={handleSaveConfig}
+                    onDiscoverLocalLlm={handleDiscoverLocalLlm}
+                    onImportLocalLlm={handleImportLocalLlm}
+                    onFetchLlmModels={handleFetchLlmModels}
+                    onTestLlmProvider={handleTestLlmProvider}
                     autostart={status.autostart_enabled}
                     onToggleAutostart={handleToggleAutostart}
                     onTestNotify={handleTestNotify}
@@ -1597,6 +2530,19 @@ export default function App() {
             }`}
           />
           <span style={{ flex: 1 }}>{toast.text}</span>
+          {toast.undoId && (
+            <button
+              className="btn sm"
+              style={{ flexShrink: 0 }}
+              onClick={() => {
+                const uid = toast.undoId!;
+                setToast(null);
+                handleUndoMemoryMutation(uid);
+              }}
+            >
+              <RotateCcw size={11} /> 撤销
+            </button>
+          )}
           <button className="icon-btn" onClick={() => setToast(null)}>
             <X size={12} />
           </button>

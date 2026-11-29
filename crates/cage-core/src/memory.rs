@@ -1,14 +1,18 @@
 use crate::config::load_config;
+use crate::memory_fix::{
+    backup_base_dir, compute_suggested_fix, is_writable_memory_doc, load_undo_history_for_project,
+    record_undo_entry_in, sample_git_renames, MemorySuggestedFix, MemoryUndoEntry,
+    MemoryUndoFileRecord,
+};
 use crate::{CageError, Result};
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +116,10 @@ pub struct MemoryFact {
     pub origin: String,
     pub fix_prompt: Option<String>,
     pub importance: u8,
+    #[serde(default)]
+    pub editable: bool,
+    #[serde(default)]
+    pub suggested_fix: Option<MemorySuggestedFix>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,20 +149,30 @@ pub struct MemoryTimelineEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphNode {
     pub id: String,
-    /// "project" | "source" | "fact"
+    /// "project" | "group" | "source" | "fact" | "code"
     pub kind: String,
     pub label: String,
     pub status: String,
     pub category: String,
     pub ref_id: Option<String>,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub count: usize,
+    #[serde(default)]
+    pub fixable: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphEdge {
     pub from: String,
     pub to: String,
-    /// "contains" | "extracts" | "conflict"
+    /// "contains" | "extracts" | "references" | "broken_ref" | "conflict" | "rename_hint"
     pub kind: String,
+    #[serde(default)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +191,12 @@ pub struct ProjectMemoryDetail {
     pub timeline: Vec<MemoryTimelineEvent>,
     pub graph: MemoryGraph,
     pub llm_summary: Option<String>,
+    #[serde(default)]
+    pub undo_history: Vec<MemoryUndoEntry>,
+    #[serde(default)]
+    pub auto_fixable_count: usize,
+    #[serde(default)]
+    pub topics: Vec<crate::memory_qa::MemoryTopicDigest>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +206,8 @@ pub struct MemoryLineEditResult {
     pub dry_run: bool,
     pub removed_line: String,
     pub backup_path: Option<String>,
+    #[serde(default)]
+    pub undo_id: Option<String>,
     pub message: String,
 }
 
@@ -211,19 +237,20 @@ struct RepoTruth {
     scripts: HashSet<String>,
     last_commit_dt: Option<DateTime<Utc>>,
     hot_dirs: HashSet<String>,
+    renamed_paths: HashMap<String, String>,
 }
 
-struct RawSourceDoc {
-    id: String,
-    kind: String,
-    agent_label: String,
-    title: String,
-    path: String,
-    content: String,
-    size_bytes: u64,
-    updated_at: Option<DateTime<Utc>>,
-    is_readme_like: bool,
-    is_historical_archive: bool,
+pub(crate) struct RawSourceDoc {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) agent_label: String,
+    pub(crate) title: String,
+    pub(crate) path: String,
+    pub(crate) content: String,
+    pub(crate) size_bytes: u64,
+    pub(crate) updated_at: Option<DateTime<Utc>>,
+    pub(crate) is_readme_like: bool,
+    pub(crate) is_historical_archive: bool,
 }
 
 const GLOBAL_PROJECT_PATH: &str = "__cage_global_memory__";
@@ -295,6 +322,16 @@ pub fn remove_memory_line(
     line_number: usize,
     dry_run: bool,
 ) -> Result<MemoryLineEditResult> {
+    let bak_dir = backup_base_dir()?;
+    remove_memory_line_in(&bak_dir, source_path, line_number, dry_run)
+}
+
+fn remove_memory_line_in(
+    bak_dir: &Path,
+    source_path: &str,
+    line_number: usize,
+    dry_run: bool,
+) -> Result<MemoryLineEditResult> {
     let path = PathBuf::from(source_path);
     if !path.is_file() {
         return Err(CageError::NotFound(format!("文件不存在: {source_path}")));
@@ -304,11 +341,12 @@ pub fn remove_memory_line(
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let fname = path
+    let orig_fname = path
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .unwrap_or("doc.md")
+        .to_string();
+    let fname = orig_fname.to_ascii_lowercase();
     let is_doc_file = matches!(ext.as_str(), "md" | "mdc" | "txt")
         || matches!(fname.as_str(), ".cursorrules" | ".windsurfrules" | ".clinerules");
     if !is_doc_file {
@@ -334,16 +372,16 @@ pub fn remove_memory_line(
             dry_run: true,
             removed_line: target_line.clone(),
             backup_path: None,
-            message: format!("演练预览：将自动备份原文件并删除第 {line_number} 行「{}」", truncate_chars(target_line.trim(), 52)),
+            undo_id: None,
+            message: format!("预览：将备份原文件并删除第 {line_number} 行「{}」", truncate_chars(target_line.trim(), 52)),
         });
     }
 
-    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位主目录".into()))?;
-    let bak_dir = home.join(".config").join("cage").join("backups").join("memory");
-    fs::create_dir_all(&bak_dir)?;
+    fs::create_dir_all(bak_dir)?;
     let stamp = Utc::now().format("%Y%m%d%H%M%S");
-    let safe_name = fname.replace(['/', '\\', ' '], "_");
-    let bak = bak_dir.join(format!("{safe_name}.{stamp}.bak"));
+    let nanos = Utc::now().timestamp_subsec_nanos() % 100_000;
+    let safe_name = orig_fname.replace(['/', '\\', ' '], "_");
+    let bak = bak_dir.join(format!("{safe_name}.{stamp}.{nanos}.bak"));
     fs::copy(&path, &bak)?;
 
     lines.remove(line_number - 1);
@@ -355,6 +393,24 @@ pub fn remove_memory_line(
     fs::write(&tmp, next_content)?;
     fs::rename(&tmp, &path)?;
 
+    let proj_root = path
+        .parent()
+        .map(find_git_root_or_self)
+        .map(|p| fs::canonicalize(&p).unwrap_or(p).display().to_string())
+        .unwrap_or_else(|| GLOBAL_PROJECT_PATH.into());
+    let undo_id = record_undo_entry_in(
+        bak_dir,
+        &proj_root,
+        "delete",
+        format!("删除 {orig_fname} 第 {line_number} 行"),
+        vec![MemoryUndoFileRecord {
+            target_path: path.display().to_string(),
+            backup_path: bak.display().to_string(),
+            existed_before: true,
+        }],
+    )
+    .ok();
+
     invalidate_memory_cache();
     Ok(MemoryLineEditResult {
         path: source_path.into(),
@@ -362,7 +418,8 @@ pub fn remove_memory_line(
         dry_run: false,
         removed_line: target_line,
         backup_path: Some(bak.display().to_string()),
-        message: format!("已删除第 {line_number} 行幻觉条目，原文档已备份至 {}", bak.display()),
+        undo_id,
+        message: format!("已删除第 {line_number} 行"),
     })
 }
 
@@ -581,6 +638,10 @@ fn has_memory_marker(dir: &Path) -> bool {
         "GEMINI.md",
         "LESSONS.md",
         "MEMORY.md",
+        "PROJECT_MEMORY.md",
+        "KNOWLEDGE.md",
+        "RUNBOOK.md",
+        "DELIVERY.md",
         "SOUL.md",
         ".cursorrules",
         "docs",
@@ -611,10 +672,33 @@ fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     }
 }
 
-fn inspect_global_memory() -> ProjectMemoryDetail {
+pub(crate) fn collect_all_raw_docs_for_project(project_path: &str) -> Result<Vec<RawSourceDoc>> {
+    if project_path == GLOBAL_PROJECT_PATH {
+        return Ok(collect_global_raw_docs());
+    }
+    let root = PathBuf::from(project_path);
+    if !root.is_dir() {
+        return Err(CageError::NotFound(format!("项目目录不存在: {project_path}")));
+    }
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string());
+    let path_str = root.display().to_string();
+    let mut raw_docs = collect_repo_memory_docs(&root);
+    let mut dummy_timeline = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        collect_claude_project_memory(&home, &root, &mut raw_docs, &mut dummy_timeline, true);
+        collect_codex_memories_and_threads(&home, &name, &path_str, &mut raw_docs, &mut dummy_timeline);
+        collect_antigravity_memories(&home, &path_str, &mut raw_docs, &mut dummy_timeline);
+    }
+    Ok(raw_docs)
+}
+
+fn collect_global_raw_docs() -> Vec<RawSourceDoc> {
     let home = match dirs::home_dir() {
         Some(h) => h,
-        None => return empty_project_detail(GLOBAL_PROJECT_PATH, "全局跨项目记忆", true),
+        None => return vec![],
     };
     let mut raw_docs = Vec::new();
     let global_files: Vec<(&str, &str, PathBuf, bool)> = vec![
@@ -625,26 +709,32 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
         ("DeepSeek Harness", "prompt-inject.md", home.join(".dsh").join("prompt-inject.md"), true),
     ];
     for (agent, title, path, is_archive) in global_files {
-        if let Some(doc) = read_markdown_doc(&path, if is_archive { "agent_memory" } else { "instruction" }, agent, title, is_archive, is_archive) {
+        if let Some(doc) = read_markdown_doc(
+            &path,
+            if is_archive { "agent_memory" } else { "instruction" },
+            agent,
+            title,
+            is_archive,
+            is_archive,
+        ) {
             raw_docs.push(doc);
         }
     }
-
-    // Antigravity global rules
     let agy_rules = home.join(".gemini").join("config").join("rules");
     if let Ok(rd) = fs::read_dir(&agy_rules) {
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|s| s.to_str()) == Some("md") {
-                let title = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let title = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 if let Some(doc) = read_markdown_doc(&p, "instruction", "Antigravity 规则", &title, false, false) {
                     raw_docs.push(doc);
                 }
             }
         }
     }
-
-    // Orca bots MEMORY.md / SOUL.md / AGENTS.md
     let orca_bots = home.join(".orca").join("bots");
     if orca_bots.is_dir() {
         for entry in WalkDir::new(&orca_bots).max_depth(3).into_iter().flatten() {
@@ -663,20 +753,29 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
             }
         }
     }
-
-    // Pi daily memory
     let pi_daily = home.join(".pi").join("agent").join("memory").join("daily");
     if let Ok(rd) = fs::read_dir(&pi_daily) {
         for e in rd.flatten().take(8) {
             let p = e.path();
             if p.is_file() {
-                let title = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let title = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 if let Some(doc) = read_markdown_doc(&p, "agent_memory", "Pi 每日记忆", &title, false, false) {
                     raw_docs.push(doc);
                 }
             }
         }
     }
+    raw_docs
+}
+
+fn inspect_global_memory() -> ProjectMemoryDetail {
+    if dirs::home_dir().is_none() {
+        return empty_project_detail(GLOBAL_PROJECT_PATH, "全局跨项目记忆", true);
+    }
+    let raw_docs = collect_global_raw_docs();
 
     let truth = RepoTruth {
         root: None,
@@ -698,6 +797,7 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
         scripts: HashSet::new(),
         last_commit_dt: None,
         hot_dirs: HashSet::new(),
+        renamed_paths: HashMap::new(),
     };
 
     assemble_project_detail(
@@ -956,6 +1056,11 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     } else {
         (None, None, HashSet::new())
     };
+    let renamed_paths = if is_git {
+        sample_git_renames(root)
+    } else {
+        HashMap::new()
+    };
 
     let mut recent_hot_dirs: Vec<String> = hot_dirs.iter().cloned().collect();
     recent_hot_dirs.sort();
@@ -981,6 +1086,7 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
         scripts,
         last_commit_dt,
         hot_dirs,
+        renamed_paths,
     }
 }
 
@@ -1031,12 +1137,17 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
 
     // 1. Instruction & agent-memory files (root & depth <= 2 subdirs)
     let inst_names = [
+        ("PROJECT_MEMORY.md", "项目核心记忆"),
+        ("MEMORY.md", "项目显式记忆"),
         ("CLAUDE.md", "Claude Code"),
         ("CLAUDE.local.md", "Claude Code"),
         ("AGENTS.md", "多 Agent 指令"),
         ("GEMINI.md", "Gemini / Antigravity"),
         ("LESSONS.md", "历史踩坑教训"),
-        ("MEMORY.md", "项目显式记忆"),
+        ("KNOWLEDGE.md", "项目知识库"),
+        ("RUNBOOK.md", "运维手册"),
+        ("DELIVERY.md", "交付台账"),
+        ("HANDOFF.md", "交接记录"),
         ("SOUL.md", "Agent 灵魂约定"),
         ("CONTEXT.md", "项目上下文"),
         ("CONVENTIONS.md", "编码约定"),
@@ -1133,7 +1244,7 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
             }
         }
         md_files.sort_by_key(|a| std::cmp::Reverse(a.1));
-        for (p, _) in md_files.into_iter().take(24) {
+        for (p, _) in md_files.into_iter().take(48) {
             if seen_paths.insert(p.clone()) {
                 let rel = p
                     .strip_prefix(root)
@@ -1543,6 +1654,8 @@ fn collect_git_memory_timeline(root: &Path, timeline: &mut Vec<MemoryTimelineEve
             "10",
             "--format=%H|%cI|%an|%s",
             "--",
+            "PROJECT_MEMORY.md",
+            "MEMORY.md",
             "CLAUDE.md",
             "AGENTS.md",
             "GEMINI.md",
@@ -1585,8 +1698,8 @@ fn read_markdown_doc(
         return None;
     }
     let raw = fs::read_to_string(path).ok()?;
-    let content: String = if raw.len() > 120_000 {
-        raw.chars().take(40_000).collect()
+    let content: String = if raw.len() > 260_000 {
+        raw.chars().take(100_000).collect()
     } else {
         raw
     };
@@ -1759,7 +1872,7 @@ fn assemble_project_detail(
         })
         .collect();
 
-    let graph = build_memory_graph(project_name, &sources, &facts, &conflicts);
+    let graph = build_memory_graph(project_name, &truth.anchor, &sources, &facts, &conflicts);
 
     let summary = ProjectMemorySummary {
         id: project_id,
@@ -1780,6 +1893,20 @@ fn assemble_project_detail(
         source_buckets,
     };
 
+    let auto_fixable_count = facts
+        .iter()
+        .filter(|f| {
+            !f.dismissed
+                && f.editable
+                && f.suggested_fix
+                    .as_ref()
+                    .map(|sf| sf.confidence == "high")
+                    .unwrap_or(false)
+        })
+        .count();
+    let undo_history = load_undo_history_for_project(project_path);
+    let topics = crate::memory_qa::extract_project_topics(&raw_docs);
+
     ProjectMemoryDetail {
         summary,
         truth_anchor: truth.anchor,
@@ -1789,6 +1916,9 @@ fn assemble_project_detail(
         timeline,
         graph,
         llm_summary,
+        undo_history,
+        auto_fixable_count,
+        topics,
     }
 }
 
@@ -1831,6 +1961,9 @@ fn empty_project_detail(path: &str, name: &str, is_global: bool) -> ProjectMemor
             edges: vec![],
         },
         llm_summary: None,
+        undo_history: vec![],
+        auto_fixable_count: 0,
+        topics: vec![],
     }
 }
 
@@ -2020,6 +2153,21 @@ fn extract_facts_from_doc(
             })
             .collect();
 
+        let editable = is_writable_memory_doc(Path::new(&doc.path));
+        let suggested_fix = if editable && (status == "hallucinated" || status == "stale") {
+            compute_suggested_fix(
+                all_lines[idx],
+                &ref_paths,
+                &truth.rel_paths,
+                &truth.renamed_paths,
+                &truth.package_managers,
+                &truth.scripts,
+                script_re,
+            )
+        } else {
+            None
+        };
+
         out.push(MemoryFact {
             id,
             category,
@@ -2040,6 +2188,8 @@ fn extract_facts_from_doc(
             origin: "deterministic".into(),
             fix_prompt,
             importance,
+            editable,
+            suggested_fix,
         });
     }
 
@@ -2443,89 +2593,371 @@ fn detect_cross_doc_conflicts(
 
 fn build_memory_graph(
     project_name: &str,
+    truth_anchor: &ProjectTruthAnchor,
     sources: &[MemorySourceItem],
     facts: &[MemoryFact],
     conflicts: &[MemoryConflict],
 ) -> MemoryGraph {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
+    let mut edge_dedup: HashSet<(String, String, String)> = HashSet::new();
+
+    let mut push_edge = |from: String, to: String, kind: &str, label: Option<String>| {
+        let key = (from.clone(), to.clone(), kind.to_string());
+        if edge_dedup.insert(key) {
+            edges.push(GraphEdge {
+                from,
+                to,
+                kind: kind.to_string(),
+                label,
+            });
+        }
+    };
+
+    let active_facts: Vec<&MemoryFact> = facts.iter().filter(|f| !f.dismissed).collect();
+    let total_issues = active_facts
+        .iter()
+        .filter(|f| matches!(f.status.as_str(), "hallucinated" | "conflict"))
+        .count();
 
     nodes.push(GraphNode {
         id: "root".into(),
         kind: "project".into(),
         label: project_name.into(),
-        status: "verified".into(),
+        status: if total_issues > 0 { "hallucinated" } else { "verified" }.into(),
         category: "project".into(),
         ref_id: None,
+        subtitle: Some(
+            if truth_anchor.tech_stack.is_empty() {
+                format!("{} 份记忆源", sources.len())
+            } else {
+                truth_anchor.tech_stack.join(" · ")
+            },
+        ),
+        count: active_facts.len(),
+        fixable: false,
+        pinned: false,
     });
+
+    // Count active facts per source so every source with active facts is included
+    let mut active_by_source: HashMap<&str, Vec<&MemoryFact>> = HashMap::new();
+    for f in &active_facts {
+        active_by_source.entry(f.source_id.as_str()).or_default().push(f);
+    }
 
     let mut sorted_sources: Vec<&MemorySourceItem> = sources.iter().collect();
     sorted_sources.sort_by(|a, b| {
         b.drift_count
             .cmp(&a.drift_count)
             .then((b.kind == "instruction").cmp(&(a.kind == "instruction")))
-            .then(b.fact_count.cmp(&a.fact_count))
+            .then(
+                active_by_source
+                    .get(b.id.as_str())
+                    .map(|v| v.len())
+                    .unwrap_or(0)
+                    .cmp(&active_by_source.get(a.id.as_str()).map(|v| v.len()).unwrap_or(0)),
+            )
+            .then(a.title.cmp(&b.title))
     });
-    let chosen_sources: Vec<&MemorySourceItem> = sorted_sources.into_iter().take(6).collect();
-    let chosen_src_ids: HashSet<&str> = chosen_sources.iter().map(|s| s.id.as_str()).collect();
 
+    let mut chosen_sources: Vec<&MemorySourceItem> = Vec::new();
+    let mut chosen_src_ids: HashSet<String> = HashSet::new();
+    for s in sorted_sources {
+        let has_active = active_by_source.contains_key(s.id.as_str());
+        if has_active || chosen_sources.len() < 16 {
+            chosen_src_ids.insert(s.id.clone());
+            chosen_sources.push(s);
+        }
+    }
+
+    // Layer 1: Source Ecosystem Groups (`group:<kind>`)
+    let group_labels: HashMap<&str, &str> = HashMap::from([
+        ("instruction", "核心指令"),
+        ("doc", "项目文档"),
+        ("claude_memory", "Claude 记忆"),
+        ("codex_memory", "Codex 会话"),
+        ("antigravity", "Antigravity"),
+        ("agent_memory", "其他 Agent"),
+    ]);
+    let mut group_counts: HashMap<String, (usize, usize)> = HashMap::new();
     for s in &chosen_sources {
+        let ent = group_counts.entry(s.kind.clone()).or_insert((0, 0));
+        ent.0 += 1;
+        ent.1 += s.drift_count;
+    }
+    let group_order = [
+        "instruction",
+        "doc",
+        "claude_memory",
+        "codex_memory",
+        "antigravity",
+        "agent_memory",
+    ];
+    for kind in group_order {
+        if let Some(&(cnt, drift)) = group_counts.get(kind) {
+            let gid = format!("group:{kind}");
+            let label = group_labels.get(kind).copied().unwrap_or(kind);
+            nodes.push(GraphNode {
+                id: gid.clone(),
+                kind: "group".into(),
+                label: label.into(),
+                status: if drift > 0 { "hallucinated" } else { "verified" }.into(),
+                category: kind.into(),
+                ref_id: Some(kind.into()),
+                subtitle: Some(if drift > 0 {
+                    format!("{cnt} 份 · 异常 {drift}")
+                } else {
+                    format!("{cnt} 份")
+                }),
+                count: cnt,
+                fixable: false,
+                pinned: false,
+            });
+            push_edge("root".into(), gid, "contains", None);
+        }
+    }
+
+    // Layer 2: ALL relevant Memory Sources
+    for s in &chosen_sources {
+        let fact_cnt = active_by_source.get(s.id.as_str()).map(|v| v.len()).unwrap_or(0);
+        let has_conflict = active_by_source
+            .get(s.id.as_str())
+            .map(|v| v.iter().any(|f| f.status == "conflict"))
+            .unwrap_or(false);
         let st = if s.drift_count > 0 {
-            "hallucinated"
+            if has_conflict
+                && !active_by_source
+                    .get(s.id.as_str())
+                    .map(|v| v.iter().any(|f| f.status == "hallucinated"))
+                    .unwrap_or(false)
+            {
+                "conflict"
+            } else {
+                "hallucinated"
+            }
         } else if s.stale {
             "stale"
         } else {
             "verified"
         };
+        let sub = if s.drift_count > 0 {
+            format!("{} · {} 条 · 异常 {}", s.agent_label, fact_cnt, s.drift_count)
+        } else if s.stale {
+            format!("{} · {} 条 · 长期未更新", s.agent_label, fact_cnt)
+        } else {
+            format!("{} · {} 条", s.agent_label, fact_cnt)
+        };
         nodes.push(GraphNode {
             id: s.id.clone(),
             kind: "source".into(),
-            label: truncate_chars(&s.title, 26),
+            label: truncate_chars(&s.title, 48),
             status: st.into(),
             category: s.kind.clone(),
             ref_id: Some(s.id.clone()),
+            subtitle: Some(sub),
+            count: fact_cnt,
+            fixable: false,
+            pinned: false,
         });
-        edges.push(GraphEdge {
-            from: "root".into(),
-            to: s.id.clone(),
-            kind: "contains".into(),
-        });
+        let parent_group = format!("group:{}", s.kind);
+        if group_counts.contains_key(&s.kind) {
+            push_edge(parent_group, s.id.clone(), "contains", None);
+        } else {
+            push_edge("root".into(), s.id.clone(), "contains", None);
+        }
     }
 
-    let mut per_src: HashMap<&str, usize> = HashMap::new();
-    let mut added_fact_ids = HashSet::new();
-    for f in facts.iter().filter(|f| !f.dismissed) {
-        if !chosen_src_ids.contains(f.source_id.as_str()) {
+    // Layer 3: ALL Active Memory Facts + Layer 4: Code Anchors (Real Files, Ghost Paths, Rename Targets, Modules/Toolchain)
+    let mut added_fact_ids: HashSet<String> = HashSet::new();
+    let mut code_nodes_map: HashMap<String, GraphNode> = HashMap::new();
+    let mut code_order: Vec<String> = Vec::new();
+
+    let mut ensure_code_node = |code_id: String,
+                                label: String,
+                                status: &str,
+                                category: &str,
+                                ref_path: String| {
+        if let Some(existing) = code_nodes_map.get_mut(&code_id) {
+            existing.count += 1;
+            if status == "hallucinated" {
+                existing.status = "hallucinated".into();
+            }
+        } else {
+            code_order.push(code_id.clone());
+            code_nodes_map.insert(
+                code_id.clone(),
+                GraphNode {
+                    id: code_id,
+                    kind: "code".into(),
+                    label,
+                    status: status.into(),
+                    category: category.into(),
+                    ref_id: Some(ref_path),
+                    subtitle: None,
+                    count: 1,
+                    fixable: false,
+                    pinned: false,
+                },
+            );
+        }
+    };
+
+    for f in &active_facts {
+        if !chosen_src_ids.contains(&f.source_id) {
             continue;
         }
-        let cnt = per_src.entry(f.source_id.as_str()).or_insert(0);
-        if *cnt >= 2 || added_fact_ids.len() >= 12 {
-            continue;
-        }
-        *cnt += 1;
         added_fact_ids.insert(f.id.clone());
+        let line_hint = f
+            .line_number
+            .map(|n| format!("{} · 第 {n} 行", f.source_label))
+            .unwrap_or_else(|| f.source_label.clone());
         nodes.push(GraphNode {
             id: f.id.clone(),
             kind: "fact".into(),
-            label: truncate_chars(&f.title, 24),
+            label: truncate_chars(&f.title, 54),
             status: f.status.clone(),
             category: f.category.clone(),
             ref_id: Some(f.id.clone()),
+            subtitle: Some(truncate_chars(&line_hint, 44)),
+            count: f.referenced_paths.len(),
+            fixable: f.suggested_fix.is_some(),
+            pinned: f.pinned,
         });
-        edges.push(GraphEdge {
-            from: f.source_id.clone(),
-            to: f.id.clone(),
-            kind: "extracts".into(),
-        });
+        push_edge(f.source_id.clone(), f.id.clone(), "extracts", None);
+
+        // Code anchors from explicit referenced paths
+        let mut linked_any_code = false;
+        for pc in &f.referenced_paths {
+            let norm = pc.path.trim_start_matches("./").trim_end_matches('/');
+            if norm.is_empty() {
+                continue;
+            }
+            linked_any_code = true;
+            let cid = format!("code:{norm}");
+            let st = if pc.exists { "verified" } else { "hallucinated" };
+            let cat = if norm.contains('.') { "file" } else { "dir" };
+            ensure_code_node(cid.clone(), norm.to_string(), st, cat, norm.to_string());
+            push_edge(
+                f.id.clone(),
+                cid.clone(),
+                if pc.exists { "references" } else { "broken_ref" },
+                None,
+            );
+
+            // If this ghost path has a deterministic rename/fuzzy suggestion, connect ghost -> real target!
+            if !pc.exists {
+                if let Some(ref sf) = f.suggested_fix {
+                    if matches!(sf.kind.as_str(), "path_rename" | "path_fuzzy") {
+                        let old_norm = sf.old_token.trim_start_matches("./").trim_end_matches('/');
+                        let new_norm = sf.new_token.trim_start_matches("./").trim_end_matches('/');
+                        if old_norm == norm && !new_norm.is_empty() {
+                            let target_cid = format!("code:{new_norm}");
+                            ensure_code_node(
+                                target_cid.clone(),
+                                new_norm.to_string(),
+                                "verified",
+                                "rename_target",
+                                new_norm.to_string(),
+                            );
+                            push_edge(
+                                cid,
+                                target_cid,
+                                "rename_hint",
+                                Some(sf.label.clone()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Toolchain anchor when package manager drift or command fact mentions pm
+        if let Some(ref pm) = truth_anchor.package_manager {
+            let text_lc = format!("{} {}", f.title, f.detail).to_ascii_lowercase();
+            let mentions_pm = ["pnpm", "npm ", "yarn ", "bun ", "cargo "]
+                .iter()
+                .any(|k| text_lc.contains(k));
+            if mentions_pm {
+                let cid = format!("code:toolchain:{pm}");
+                let is_drift = f
+                    .suggested_fix
+                    .as_ref()
+                    .map(|sf| sf.kind == "command_pm")
+                    .unwrap_or(false)
+                    || (f.status == "hallucinated" && f.evidence.contains(pm));
+                ensure_code_node(
+                    cid.clone(),
+                    format!("包管理器 · {pm}"),
+                    "verified",
+                    "toolchain",
+                    pm.clone(),
+                );
+                push_edge(
+                    f.id.clone(),
+                    cid,
+                    if is_drift { "broken_ref" } else { "references" },
+                    None,
+                );
+                linked_any_code = true;
+            }
+        }
+
+        // Top-level directory module anchor when a fact mentions a real repo directory
+        if !linked_any_code {
+            let combined = format!("{} {}", f.title, f.detail);
+            for dir in &truth_anchor.top_dirs {
+                if dir.len() >= 3
+                    && (combined.contains(&format!("{dir}/")) || combined.contains(&format!("`{dir}`")))
+                {
+                    let cid = format!("code:dir:{dir}");
+                    ensure_code_node(
+                        cid.clone(),
+                        format!("{dir}/"),
+                        "verified",
+                        "dir",
+                        dir.clone(),
+                    );
+                    push_edge(f.id.clone(), cid, "references", None);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Finalize code anchor subtitles & append in deterministic order (ghost paths first, then highest ref count)
+    code_order.sort_by(|a, b| {
+        let na = &code_nodes_map[a];
+        let nb = &code_nodes_map[b];
+        (nb.status == "hallucinated")
+            .cmp(&(na.status == "hallucinated"))
+            .then((nb.category == "rename_target").cmp(&(na.category == "rename_target")))
+            .then(nb.count.cmp(&na.count))
+            .then(na.label.cmp(&nb.label))
+    });
+    for cid in code_order {
+        if let Some(mut cn) = code_nodes_map.remove(&cid) {
+            let state_txt = if cn.status == "hallucinated" {
+                "不存在"
+            } else if cn.category == "rename_target" {
+                "建议迁移目标"
+            } else if cn.category == "toolchain" {
+                "仓库锁文件锚点"
+            } else {
+                "真实存在"
+            };
+            cn.subtitle = Some(format!("{state_txt} · {} 处关联", cn.count));
+            nodes.push(cn);
+        }
     }
 
     for c in conflicts {
         if added_fact_ids.contains(&c.left_fact_id) && added_fact_ids.contains(&c.right_fact_id) {
-            edges.push(GraphEdge {
-                from: c.left_fact_id.clone(),
-                to: c.right_fact_id.clone(),
-                kind: "conflict".into(),
-            });
+            push_edge(
+                c.left_fact_id.clone(),
+                c.right_fact_id.clone(),
+                "conflict",
+                Some(c.topic.clone()),
+            );
         }
     }
 
@@ -2632,42 +3064,20 @@ fn truncate_chars(s: &str, max: usize) -> String {
 
 /// Quick ping to verify configured LLM endpoint, credentials, and model connectivity.
 pub fn test_llm_connection() -> Result<String> {
-    let cfg = load_config();
-    let llm = &cfg.llm;
-    if llm.base_url.trim().is_empty() || llm.model.trim().is_empty() {
-        return Err(CageError::Command("请先填写接口地址与模型名称。".into()));
-    }
-    let is_local = llm.base_url.contains("127.0.0.1") || llm.base_url.contains("localhost");
-    if !is_local && llm.api_key.trim().is_empty() {
-        return Err(CageError::Command("远程 LLM 接口需要填写 API Key。".into()));
-    }
-    let start = std::time::Instant::now();
-    let reply = call_llm_via_curl(llm, "回复 OK 两字即可。", "ping")?;
-    let ms = start.elapsed().as_millis();
+    let reply = crate::llm::chat_complete_for_role("default", "回复 OK 两字即可。", "ping")?;
+    let fb = if reply.used_fallback { " · 降级备选" } else { "" };
     Ok(format!(
-        "模型 {} 连通成功（{}ms · 返回：{}）",
-        llm.model,
-        ms,
-        truncate_chars(reply.trim(), 24)
+        "{} / {} 连通成功（{}ms{} · 返回：{}）",
+        reply.provider_name,
+        reply.model_id,
+        reply.latency_ms,
+        fb,
+        truncate_chars(reply.content.trim(), 24)
     ))
 }
 
 /// Optional LLM Deep Distillation & Semantic Hallucination Audit.
 pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemoryDetail> {
-    let cfg = load_config();
-    let llm = &cfg.llm;
-    if llm.base_url.trim().is_empty() || llm.model.trim().is_empty() {
-        return Err(CageError::Command(
-            "请先在「设置与授权」或本页「LLM 设置」中填写接口地址与模型名称。".into(),
-        ));
-    }
-    let is_local = llm.base_url.contains("127.0.0.1") || llm.base_url.contains("localhost");
-    if !is_local && llm.api_key.trim().is_empty() {
-        return Err(CageError::Command(
-            "远程 LLM 接口需要配置 API Key（本地 Ollama 无需 Key）。".into(),
-        ));
-    }
-
     let detail = inspect_project_memory(project_path)?;
     if detail.sources.is_empty() {
         return Err(CageError::NotFound("当前项目未发现可供提炼的记忆或文档文件。".into()));
@@ -2719,8 +3129,8 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         doc_snippets
     );
 
-    let raw_content = call_llm_via_curl(llm, system_prompt, &user_prompt)?;
-    let parsed = parse_llm_json_response(&raw_content)?;
+    let completion = crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt)?;
+    let parsed = parse_llm_json_response(&completion.content)?;
 
     let summary_text = parsed
         .get("summary")
@@ -2793,14 +3203,21 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                 origin: "llm".into(),
                 fix_prompt,
                 importance: 95,
+                editable: false,
+                suggested_fix: None,
             });
         }
     }
 
+    let model_label = if completion.used_fallback {
+        format!("{} / {} (fallback)", completion.provider_name, completion.model_id)
+    } else {
+        format!("{} / {}", completion.provider_name, completion.model_id)
+    };
     let cache = CachedLlmDistill {
         project_id: detail.summary.id.clone(),
         distilled_at: Utc::now().to_rfc3339(),
-        model: llm.model.clone(),
+        model: model_label,
         summary: summary_text,
         facts: llm_facts,
     };
@@ -2814,132 +3231,6 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
 
     invalidate_memory_cache();
     inspect_project_memory(project_path)
-}
-
-fn call_llm_via_curl(llm: &crate::config::LlmConfig, system: &str, user: &str) -> Result<String> {
-    let base = llm.base_url.trim().trim_end_matches('/');
-    let is_anthropic = llm.provider.eq_ignore_ascii_case("anthropic");
-
-    let (endpoint, body) = if is_anthropic {
-        let ep = if base.ends_with("/messages") {
-            base.to_string()
-        } else if base.ends_with("/v1") {
-            format!("{base}/messages")
-        } else {
-            format!("{base}/v1/messages")
-        };
-        let payload = json!({
-            "model": llm.model,
-            "max_tokens": 2048,
-            "system": system,
-            "messages": [{ "role": "user", "content": user }]
-        });
-        (ep, payload)
-    } else {
-        let ep = if base.ends_with("/chat/completions") {
-            base.to_string()
-        } else {
-            format!("{base}/chat/completions")
-        };
-        let payload = json!({
-            "model": llm.model,
-            "temperature": 0.2,
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user }
-            ]
-        });
-        (ep, payload)
-    };
-
-    let tmp_payload = std::env::temp_dir().join(format!(
-        "cage_llm_{}.json",
-        stable_hash(&format!("{}:{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0)))
-    ));
-    fs::write(&tmp_payload, serde_json::to_vec(&body)?)?;
-
-    let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args([
-        "-sS",
-        "--max-time",
-        "60",
-        "-X",
-        "POST",
-        "-H",
-        "Content-Type: application/json",
-        "--data-binary",
-        &format!("@{}", tmp_payload.display()),
-        "-K",
-        "-",
-        &endpoint,
-    ]);
-    if !llm.use_proxy {
-        cmd.args(["--noproxy", "*"]);
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| CageError::Command(format!("调用 curl 失败: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut cfg_lines = String::new();
-        if is_anthropic {
-            cfg_lines.push_str("header = \"anthropic-version: 2023-06-01\"\n");
-            if !llm.api_key.trim().is_empty() {
-                cfg_lines.push_str(&format!("header = \"x-api-key: {}\"\n", llm.api_key.trim()));
-            }
-        } else if !llm.api_key.trim().is_empty() {
-            cfg_lines.push_str(&format!(
-                "header = \"Authorization: Bearer {}\"\n",
-                llm.api_key.trim()
-            ));
-        }
-        let _ = stdin.write_all(cfg_lines.as_bytes());
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| CageError::Command(format!("等待 LLM 响应失败: {e}")))?;
-    let _ = fs::remove_file(&tmp_payload);
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(CageError::Command(format!("LLM 请求失败: {}", err.trim())));
-    }
-
-    let resp_text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let val: Value = serde_json::from_str(&resp_text)
-        .map_err(|e| CageError::Command(format!("LLM 响应非合法 JSON: {e}")))?;
-
-    if let Some(err_obj) = val.get("error") {
-        let msg = err_obj
-            .get("message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("未知 API 错误");
-        return Err(CageError::Command(format!("LLM 接口返回错误: {msg}")));
-    }
-
-    let content = if is_anthropic {
-        val.get("content")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|x| x.get("text"))
-            .and_then(|v| v.as_str())
-    } else {
-        val.get("choices")
-            .and_then(|v| v.as_array())
-            .and_then(|a| a.first())
-            .and_then(|x| x.get("message"))
-            .and_then(|m| m.get("content"))
-            .and_then(|v| v.as_str())
-    };
-
-    content
-        .map(|s| s.to_string())
-        .ok_or_else(|| CageError::Command("LLM 返回中未包含文本内容".into()))
 }
 
 fn parse_llm_json_response(raw: &str) -> Result<Value> {
@@ -3000,6 +3291,13 @@ mod tests {
         assert!(detail.facts.iter().any(|f| f.status == "hallucinated" && f.evidence.contains("pnpm")));
         assert_eq!(detail.summary.hallucinated_count, 2);
 
+        // Rich 4-layer graph includes groups, sources, all facts, and real + ghost code anchors
+        assert!(detail.graph.nodes.iter().any(|n| n.kind == "group" && n.category == "instruction"));
+        assert!(detail.graph.nodes.iter().any(|n| n.kind == "code" && n.label == "src/real_file.rs" && n.status == "verified"));
+        assert!(detail.graph.nodes.iter().any(|n| n.kind == "code" && n.label == "src/deleted_ghost.tsx" && n.status == "hallucinated"));
+        assert!(detail.graph.edges.iter().any(|e| e.kind == "broken_ref"));
+        assert!(detail.graph.edges.iter().any(|e| e.kind == "references"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3029,18 +3327,20 @@ mod tests {
     #[test]
     fn removes_hallucinated_line_safely_with_dry_run_and_backup() {
         let dir = std::env::temp_dir().join(format!("cage_mem_rm_{}", std::process::id()));
+        let bak_dir = dir.join("_bak");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let md = dir.join("AGENTS.md");
         fs::write(&md, "# Rules\n- Keep this line\n- Delete hallucination\n").unwrap();
 
-        let dry = remove_memory_line(&md.display().to_string(), 3, true).unwrap();
+        let dry = remove_memory_line_in(&bak_dir, &md.display().to_string(), 3, true).unwrap();
         assert!(dry.dry_run);
         assert!(fs::read_to_string(&md).unwrap().contains("Delete hallucination"));
 
-        let real = remove_memory_line(&md.display().to_string(), 3, false).unwrap();
+        let real = remove_memory_line_in(&bak_dir, &md.display().to_string(), 3, false).unwrap();
         assert!(!real.dry_run);
         assert!(real.backup_path.is_some());
+        assert!(real.undo_id.is_some());
         let after = fs::read_to_string(&md).unwrap();
         assert!(!after.contains("Delete hallucination"));
         assert!(after.contains("Keep this line"));
@@ -3048,7 +3348,7 @@ mod tests {
         // Safety block on source code file
         let rs = dir.join("main.rs");
         fs::write(&rs, "fn main() {}\n").unwrap();
-        assert!(remove_memory_line(&rs.display().to_string(), 1, false).is_err());
+        assert!(remove_memory_line_in(&bak_dir, &rs.display().to_string(), 1, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

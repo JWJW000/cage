@@ -4,16 +4,23 @@ mod tui;
 use cage_core::agents::{discover_local_agents, uninstall_agent};
 use cage_core::audit::run_audit;
 use cage_core::collect_status;
+use cage_core::config::load_config;
 use cage_core::cost::analyze_costs;
 use cage_core::guard::{
     claude_hook_status, evaluate_claude_hook_payload, evaluate_command, install_claude_hook,
     GuardDecision,
+};
+use cage_core::llm::{
+    discover_local_sources, import_local_sources, mask_api_key, test_provider_model,
+    LocalImportPick,
 };
 use cage_core::mcp::{
     discover_skills_and_rules, list_mcp_servers, sync_mcp_servers, toggle_mcp_server,
     uninstall_mcp_server, uninstall_skill_or_rule,
 };
 use cage_core::memory::{get_memory_overview, inspect_project_memory};
+use cage_core::memory_fix::{batch_apply_memory_fixes, undo_memory_edit, BatchFixItem};
+use cage_core::memory_qa::query_project_memory;
 use cage_core::ports::{kill_port, scan_ports};
 use cage_core::updater::{check_for_updates, install_latest_update};
 use clap::{Parser, Subcommand};
@@ -103,13 +110,33 @@ enum Commands {
         #[command(subcommand)]
         action: SkillCommands,
     },
-    /// Inspect project memories, verify against real repo files, and detect AI hallucinations/drift
+    /// Inspect project memories, verify against real repo files, ask questions, and fix/undo memory drift
     Memory {
         /// Optional project directory path (defaults to overview of all discovered projects)
         path: Option<String>,
+        /// Ask a business or technical question across all project memories
+        #[arg(long)]
+        ask: Option<String>,
+        /// Synthesize answer with configured LLM (used with --ask)
+        #[arg(long)]
+        ai: bool,
+        /// Apply all high-confidence deterministic fixes in the target project
+        #[arg(long)]
+        fix: bool,
+        /// Preview fixes without writing files (used with --fix)
+        #[arg(long)]
+        dry_run: bool,
+        /// Undo a previous memory correction by its undo ID
+        #[arg(long)]
+        undo: Option<String>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
+    },
+    /// Manage LLM providers, discover/import from local AI apps (Magpie/Alma/CC Switch/Claude/Codex/OpenCode), and test connectivity
+    Llm {
+        #[command(subcommand)]
+        action: LlmCommands,
     },
     /// Check for Cage updates on GitHub Releases or download/install the latest verified release
     Update {
@@ -230,6 +257,39 @@ enum SkillCommands {
         /// Preview without modifying files
         #[arg(long)]
         dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum LlmCommands {
+    /// List configured LLM providers and active model routing
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discover LLM providers configured in local apps (Magpie, Alma, CC Switch, Claude Code, Codex, OpenCode, Ollama/LM Studio, Env)
+    Discover {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import discovered local LLM providers safely into ~/.config/cage/config.json (0600)
+    Import {
+        /// Optional source filter (e.g. magpie, alma, cc-switch, claude-code, codex, opencode, local-engines, env)
+        #[arg(long)]
+        source: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Test connectivity and latency of a configured LLM provider
+    Test {
+        /// Optional provider ID (defaults to active default provider)
+        provider_id: Option<String>,
+        /// Optional specific model ID to test
+        #[arg(long)]
+        model: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -570,42 +630,339 @@ fn main() {
                 }
             },
         },
-        Commands::Memory { path, json } => match path {
-            Some(p) => match inspect_project_memory(&p) {
-                Ok(detail) => {
+        Commands::Memory {
+            path,
+            ask,
+            ai,
+            fix,
+            dry_run,
+            undo,
+            json,
+        } => {
+            if let Some(q) = ask {
+                let target = path.unwrap_or_else(|| {
+                    cwd.as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| ".".into())
+                });
+                match query_project_memory(&target, &q, ai) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!(
+                                "mode={} | docs={} | chunks={} | hits={} | {}ms",
+                                res.mode,
+                                res.total_docs_scanned,
+                                res.total_chunks_scanned,
+                                res.hits.len(),
+                                res.latency_ms
+                            );
+                            if let Some(ref ans) = res.answer_md {
+                                println!("\n{ans}\n");
+                            }
+                            for (i, h) in res.hits.iter().enumerate() {
+                                println!(
+                                    "[{}] {} · {} (L{}-L{}, score={}) matched={:?}",
+                                    i + 1,
+                                    h.source_label,
+                                    h.heading,
+                                    h.line_start,
+                                    h.line_end,
+                                    h.score,
+                                    h.matched_terms
+                                );
+                                for l in h.snippet.lines().take(5) {
+                                    println!("    {l}");
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            if let Some(uid) = undo {
+                match undo_memory_edit(&uid) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!("{}", res.message);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            if fix {
+                let target = path.unwrap_or_else(|| {
+                    cwd.as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| ".".into())
+                });
+                match inspect_project_memory(&target) {
+                    Ok(detail) => {
+                        let items: Vec<BatchFixItem> = detail
+                            .facts
+                            .iter()
+                            .filter_map(|f| {
+                                if f.dismissed || !f.editable {
+                                    return None;
+                                }
+                                let ln = f.line_number?;
+                                let sf = f.suggested_fix.as_ref()?;
+                                if sf.confidence != "high" {
+                                    return None;
+                                }
+                                Some(BatchFixItem {
+                                    source_path: f.source_path.clone(),
+                                    line_number: ln,
+                                    new_line: sf.replacement_line.clone(),
+                                })
+                            })
+                            .collect();
+                        if items.is_empty() {
+                            if json {
+                                println!("{{\"ok\":true,\"changed_files\":[],\"diffs\":[],\"message\":\"没有可自动修复的高置信度漂移项\"}}");
+                            } else {
+                                println!("没有可自动修复的高置信度漂移项。");
+                            }
+                            return;
+                        }
+                        match batch_apply_memory_fixes(&detail.summary.path, &items, dry_run) {
+                            Ok(res) => {
+                                if json {
+                                    print_json(&res);
+                                } else {
+                                    println!("{}", res.message);
+                                    for d in &res.diffs {
+                                        println!("  {}:{}", d.label, d.line_number);
+                                        println!("    - {}", d.old_line);
+                                        println!("    + {}", d.new_line);
+                                    }
+                                    if let Some(uid) = res.undo_id {
+                                        println!("  undo: cage memory --undo {uid}");
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            match path {
+                Some(p) => match inspect_project_memory(&p) {
+                    Ok(detail) => {
+                        if json {
+                            print_json(&detail);
+                        } else {
+                            println!(
+                                "{} | score={} | sources={} | facts={} | hallucinations={} | conflicts={} | auto_fixable={}",
+                                detail.summary.name,
+                                detail.summary.trust_score,
+                                detail.summary.total_sources,
+                                detail.summary.total_facts,
+                                detail.summary.hallucinated_count,
+                                detail.summary.conflict_count,
+                                detail.auto_fixable_count
+                            );
+                            for f in detail.facts.iter().take(15) {
+                                let fix_hint = f
+                                    .suggested_fix
+                                    .as_ref()
+                                    .map(|sf| format!(" [fix: {} -> {}]", sf.old_token, sf.new_token))
+                                    .unwrap_or_default();
+                                println!(
+                                    "  [{}][{}] {} ({}){}",
+                                    f.status, f.category, f.title, f.source_label, fix_hint
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                },
+                None => {
+                    let ov = get_memory_overview(&[]);
                     if json {
-                        print_json(&detail);
+                        print_json(&ov);
                     } else {
-                        println!(
-                            "{} | score={} | sources={} | facts={} | hallucinations={} | conflicts={}",
-                            detail.summary.name,
-                            detail.summary.trust_score,
-                            detail.summary.total_sources,
-                            detail.summary.total_facts,
-                            detail.summary.hallucinated_count,
-                            detail.summary.conflict_count
-                        );
-                        for f in detail.facts.iter().take(15) {
-                            println!("  [{}][{}] {} ({})", f.status, f.category, f.title, f.source_label);
+                        for p in &ov.projects {
+                            println!(
+                                "{:28} score={:3} src={:2} facts={:2} hall={:2} conf={:2}",
+                                p.name,
+                                p.trust_score,
+                                p.total_sources,
+                                p.total_facts,
+                                p.hallucinated_count,
+                                p.conflict_count
+                            );
                         }
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
-            },
-            None => {
-                let ov = get_memory_overview(&[]);
+            }
+        }
+        Commands::Llm { action } => match action {
+            LlmCommands::List { json } => {
+                let cfg = load_config();
                 if json {
-                    print_json(&ov);
+                    // Never print raw API keys to stdout
+                    let mut masked = cfg.llm_hub.clone();
+                    for p in &mut masked.providers {
+                        p.api_key = mask_api_key(&p.api_key);
+                    }
+                    print_json(&masked);
+                } else if cfg.llm_hub.providers.is_empty() {
+                    println!("No LLM providers configured. Run `cage llm discover` to import from local apps.");
                 } else {
-                    for p in &ov.projects {
+                    for p in &cfg.llm_hub.providers {
+                        let enabled_models = p.models.iter().filter(|m| m.enabled).count();
                         println!(
-                            "{:28} score={:3} src={:2} facts={:2} hall={:2} conf={:2}",
-                            p.name, p.trust_score, p.total_sources, p.total_facts, p.hallucinated_count, p.conflict_count
+                            "{} {:20} {:16} {:36} key={} ({} models)",
+                            if p.enabled { "●" } else { "○" },
+                            p.id,
+                            p.protocol,
+                            p.base_url,
+                            mask_api_key(&p.api_key),
+                            enabled_models
                         );
                     }
+                    if let Some(ref d) = cfg.llm_hub.default_model {
+                        println!("Default: {} / {}", d.provider_id, d.model_id);
+                    }
+                }
+            }
+            LlmCommands::Discover { json } => {
+                let cfg = load_config();
+                let sources = discover_local_sources(&cfg);
+                if json {
+                    print_json(&sources);
+                } else {
+                    for s in &sources {
+                        if !s.found {
+                            continue;
+                        }
+                        println!("== {} ({}) ==", s.name, s.path);
+                        if let Some(ref err) = s.error {
+                            println!("  [error] {err}");
+                        }
+                        for it in &s.items {
+                            let tag = if let Some(ref sk) = it.skip_reason {
+                                format!("skip: {sk}")
+                            } else {
+                                it.status.clone()
+                            };
+                            println!(
+                                "  [{}] {:24} {:16} {} ({}, {} models)",
+                                tag,
+                                it.name,
+                                it.protocol,
+                                it.base_url,
+                                it.key_hint,
+                                it.models.len()
+                            );
+                        }
+                    }
+                }
+            }
+            LlmCommands::Import { source, json } => {
+                let cfg = load_config();
+                let sources = discover_local_sources(&cfg);
+                let mut picks = Vec::new();
+                for s in &sources {
+                    if let Some(ref filter) = source {
+                        if s.id != *filter {
+                            continue;
+                        }
+                    }
+                    for it in &s.items {
+                        if it.skip_reason.is_none()
+                            && it.off_reason.is_none()
+                            && it.status == "new"
+                        {
+                            picks.push(LocalImportPick {
+                                source_id: s.id.clone(),
+                                ref_id: it.ref_id.clone(),
+                                mode: "add".into(),
+                            });
+                        }
+                    }
+                }
+                match import_local_sources(&picks) {
+                    Ok(mut res) => {
+                        for p in &mut res.config.llm_hub.providers {
+                            p.api_key = mask_api_key(&p.api_key);
+                        }
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!(
+                                "Imported {} provider(s) (skipped {}): {}",
+                                res.imported_count,
+                                res.skipped_count,
+                                res.added_names.join(", ")
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            LlmCommands::Test {
+                provider_id,
+                model,
+                json,
+            } => {
+                let cfg = load_config();
+                let target_id = provider_id.or_else(|| {
+                    cfg.llm_hub
+                        .default_model
+                        .as_ref()
+                        .map(|m| m.provider_id.clone())
+                });
+                let Some(prov) = target_id
+                    .as_deref()
+                    .and_then(|id| cfg.llm_hub.providers.iter().find(|p| p.id == id))
+                    .or_else(|| cfg.llm_hub.providers.iter().find(|p| p.enabled))
+                else {
+                    eprintln!("Error: no matching LLM provider found.");
+                    process::exit(1);
+                };
+                let res = test_provider_model(prov, model.as_deref());
+                if json {
+                    print_json(&res);
+                } else if res.ok {
+                    println!(
+                        "OK: {} / {} ({} ms) -> {}",
+                        prov.name, res.model_id, res.latency_ms, res.reply_preview
+                    );
+                } else {
+                    eprintln!(
+                        "FAILED: {} ({}) — {}",
+                        res.error.as_deref().unwrap_or("unknown"),
+                        res.resolved_url,
+                        res.diagnostic_hint
+                    );
+                    process::exit(1);
                 }
             }
         },

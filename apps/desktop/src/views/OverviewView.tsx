@@ -77,8 +77,8 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
                   />
                   <span className="secondary">
                     {status.guard_installed
-                      ? `主动护栏已布防 · 历史拦截 ${status.guard_events.length} 次`
-                      : "主动护栏尚未开启（零内核扩展）"}
+                      ? `主动护栏已开启 · 拦截 ${status.guard_events.length} 次`
+                      : "主动护栏未开启"}
                   </span>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -100,10 +100,10 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
                     }`}
                   />
                   <span className="secondary">
-                    已纳管 {status.detected_agents.length} 个本机 Agent · {status.memory_overview.total_projects} 个项目记忆
+                    {status.detected_agents.length} 个 Agent · {status.memory_overview.total_projects} 个项目记忆
                     {status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts > 0
-                      ? `（${status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts} 处幻觉/冲突）`
-                      : "（无漂移）"}
+                      ? ` · ${status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts} 处漂移`
+                      : " · 无漂移"}
                   </span>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -331,7 +331,7 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
           <span style={{ fontWeight: 600, whiteSpace: "nowrap" }}>运行时脉冲</span>
           <span className="secondary" style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}>
             <span className="dot emerald" />
-            端口 <strong className="mono">{status.dev_port_count}</strong>（{fmtBytes(status.total_dev_memory_bytes)}）
+            端口 <strong className="mono">{status.dev_port_count}</strong> · {fmtBytes(status.total_dev_memory_bytes)}
           </span>
           <span className="secondary" style={{ display: "inline-flex", alignItems: "center", gap: 5, whiteSpace: "nowrap" }}>
             内存 <InlineMeter ratio={memRatio} width={40} />{" "}
@@ -344,11 +344,11 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
               : "未运行"}
           </span>
           <span className="secondary" style={{ whiteSpace: "nowrap" }}>
-            MCP <strong className="mono">{status.mcp_overview.enabled_count}</strong>（约{" "}
+            MCP <strong className="mono">{status.mcp_overview.enabled_count}</strong> ·{" "}
             <span className="mono">
               {(status.mcp_overview.effective_tokens / 1000).toFixed(1)}K
             </span>{" "}
-            tok）
+            tok
           </span>
         </div>
         <ArrowRight size={14} className="muted" style={{ flexShrink: 0 }} />

@@ -113,7 +113,7 @@ export function RuntimeView({
         {(tab === "all" || tab === "ports") && (
           <div>
             <div className="group-caption">
-              开发端口（{visiblePorts.length} 个监听 · 共占 {fmtBytes(status.total_dev_memory_bytes)}）
+              开发端口 · {visiblePorts.length} · {fmtBytes(status.total_dev_memory_bytes)}
             </div>
             <div className="inset-group">
               {visiblePorts.length === 0 ? (
@@ -227,7 +227,7 @@ export function RuntimeView({
           <div>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
               <span className="group-caption" style={{ paddingBottom: 0 }}>
-                Docker 容器（{status.audit.docker.running_containers} 运行 · {status.audit.docker.stopped_containers} 已停止）
+                Docker 容器 · {status.audit.docker.running_containers} 运行 / {status.audit.docker.stopped_containers} 停止
               </span>
               {status.audit.docker.available && status.audit.docker.stopped_containers > 0 && (
                 <button className="btn danger sm" onClick={onDockerPrune}>
@@ -302,7 +302,7 @@ export function RuntimeView({
         {(tab === "all" || tab === "ai") && (
           <div>
             <div className="group-caption">
-              AI 与 MCP 后台进程（{status.audit.ai_processes.length} 个活跃）
+              AI 后台进程 · {status.audit.ai_processes.length}
             </div>
             <div className="inset-group">
               {status.audit.ai_processes.length === 0 ? (
@@ -473,7 +473,7 @@ export function RuntimeView({
                 </div>
               </div>
               <div className="kv-block">
-                <span className="kv-label">活跃外部网络连接（{selected.data.outbound_endpoints.length}）</span>
+                <span className="kv-label">外部连接 · {selected.data.outbound_endpoints.length}</span>
                 {selected.data.outbound_endpoints.length === 0 ? (
                   <div className="muted" style={{ fontSize: 12 }}>当前无外部 TCP 连接</div>
                 ) : (

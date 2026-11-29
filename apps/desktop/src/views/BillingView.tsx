@@ -125,7 +125,7 @@ export function BillingView({
               >
                 等效汇率{" "}
                 <strong className="mono">¥{effFx.toFixed(2)} / $1</strong>
-                <span className="muted">（约官方 {discountFold.toFixed(1)} 折）</span>
+                <span className="muted"> · {discountFold.toFixed(1)} 折</span>
                 {cfg.disable_cache_discount && activeCost.total.no_cache_penalty_usd > 0 && (
                   <div style={{ color: "var(--coral)", marginTop: 4 }}>
                     无缓存折扣惩罚：多花 {fmtMoney(activeCost.total.no_cache_penalty_usd, cfg)}
@@ -221,8 +221,7 @@ export function BillingView({
           {/* High-Burn Session Inspector */}
           <div className="card" style={{ minWidth: 0 }}>
             <div className="section-head">
-              <span className="section-label">高耗能单会话排查（防上下文膨胀）</span>
-              <span className="muted" style={{ fontSize: 11.5 }}>点击查看诊断</span>
+              <span className="section-label">高耗能会话</span>
             </div>
 
             {activeCost.top_sessions.length === 0 ? (
@@ -304,7 +303,7 @@ export function BillingView({
             <div className="kv-code">
               输入: {fmtTokens(selectedSession.input_tokens)}
               {"\n"}缓存写: {fmtTokens(selectedSession.cache_write_tokens)}
-              {"\n"}缓存读: {fmtTokens(selectedSession.cache_read_tokens)}（命中率 {selectedSession.cache_hit_pct}%）
+              {"\n"}缓存读: {fmtTokens(selectedSession.cache_read_tokens)} · 命中 {selectedSession.cache_hit_pct}%
               {"\n"}输出: {fmtTokens(selectedSession.output_tokens)}
             </div>
           </div>

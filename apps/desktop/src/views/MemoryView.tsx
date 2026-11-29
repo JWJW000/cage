@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -6,36 +6,56 @@ import {
   Copy,
   EyeOff,
   FileCode2,
+  FilePlus2,
   FolderOpen,
   GitCommitHorizontal,
+  History,
+  Pencil,
   Pin,
   RefreshCw,
+  RotateCcw,
+  Search,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Wand2,
   X,
-  Zap,
 } from "lucide-react";
 import { MemoryGraphCanvas } from "../components/charts/MemoryGraphCanvas";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
 import { MacPopUpButton } from "../components/ui/MacPopUpButton";
-import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
+  BatchFixItem,
   CageConfig,
-  GraphNode,
-  LlmConfig,
+  CrossFileSyncCandidate,
+  CrossFileSyncItem,
   MemoryFact,
+  MemoryFactAnalysis,
+  MemoryLineDiff,
+  MemoryMutationResult,
+  MemoryQueryAnswer,
+  MemoryRewriteDraft,
   ProjectMemoryDetail,
   StatusSnapshot,
 } from "../types";
 import { fmtBytes } from "../utils";
 
-type SubTab = "board" | "drift" | "graph" | "sources";
+type SubTab = "qa" | "board" | "drift" | "graph" | "sources";
 type StatusFilter = "all" | "drift" | "stale" | "pinned" | "llm";
 type CatFilter = "all" | "constraint" | "architecture" | "decision" | "gotcha" | "command";
+
+interface ConflictPreviewState {
+  conflictId: string;
+  winnerFactId: string;
+  loserFactId: string;
+  winnerLabel: string;
+  loserLabel: string;
+  diff: MemoryLineDiff;
+  customLine: string;
+}
 
 interface Props {
   status: StatusSnapshot;
@@ -46,8 +66,40 @@ interface Props {
   onSelectProject: (path: string) => void;
   onReloadProject: () => void;
   onDistillWithLlm: () => void;
-  onTestLlm: () => void;
+  onOpenLlmSettings: () => void;
   onRemoveLine: (sourcePath: string, lineNumber: number, dryRun: boolean) => void;
+  onReplaceLine: (
+    sourcePath: string,
+    lineNumber: number,
+    newLine: string,
+    syncItems: CrossFileSyncItem[]
+  ) => Promise<boolean>;
+  onFindCrossFileSync: (
+    excludePath: string,
+    oldToken: string,
+    newToken: string
+  ) => Promise<CrossFileSyncCandidate[]>;
+  onResolveConflict: (
+    winnerFactId: string,
+    loserFactId: string,
+    customReplacement: string | null,
+    dryRun: boolean
+  ) => Promise<MemoryMutationResult | null>;
+  onBatchFix: (items: BatchFixItem[]) => Promise<boolean>;
+  onAnalyzeFact: (factId: string) => Promise<MemoryFactAnalysis | null>;
+  onDraftRewrite: (
+    factId: string,
+    userInstruction?: string | null,
+    currentDraft?: string | null,
+    previousAnalysis?: string | null
+  ) => Promise<MemoryRewriteDraft | null>;
+  onPromoteToDoc: (
+    targetRelPath: string,
+    contentLine: string,
+    dismissFactId: string | null
+  ) => Promise<boolean>;
+  onUndoMutation: (undoId: string) => Promise<boolean>;
+  onQueryMemory: (query: string, useAi: boolean) => Promise<MemoryQueryAnswer | null>;
   onPinFact: (factId: string, pinned: boolean) => void;
   onDismissFact: (factId: string, dismissed: boolean) => void;
   onSaveConfig: (next: CageConfig) => void;
@@ -71,12 +123,58 @@ const STATUS_META: Record<string, { label: string; tone: "emerald" | "amber" | "
   unverified: { label: "待核验", tone: "muted" },
 };
 
-const LLM_PRESETS: { label: string; provider: string; base_url: string; model: string }[] = [
-  { label: "Ollama 本地", provider: "openai_compatible", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:14b" },
-  { label: "DeepSeek", provider: "openai_compatible", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-  { label: "智谱 GLM", provider: "openai_compatible", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4.5-air" },
-  { label: "Anthropic", provider: "anthropic", base_url: "https://api.anthropic.com", model: "claude-sonnet-4-5" },
-];
+const UNDO_KIND_LABEL: Record<string, { label: string; tone: "accent" | "coral" | "indigo" | "emerald" | "muted" }> = {
+  replace: { label: "改写", tone: "accent" },
+  delete: { label: "删除", tone: "coral" },
+  conflict: { label: "冲突裁决", tone: "indigo" },
+  batch: { label: "批量修复", tone: "emerald" },
+  promote: { label: "写入文档", tone: "accent" },
+};
+
+const VERDICT_META: Record<string, { label: string; tone: "emerald" | "amber" | "coral" | "muted" }> = {
+  accurate: { label: "准确有效", tone: "emerald" },
+  outdated: { label: "疑似过期", tone: "amber" },
+  incorrect: { label: "存在错误", tone: "coral" },
+  ambiguous: { label: "表述模糊", tone: "muted" },
+};
+
+function looksEnglish(text: string): boolean {
+  const cjk = (text.match(/[\u4e00-\u9fff]/g) ?? []).length;
+  const latin = (text.match(/[A-Za-z]/g) ?? []).length;
+  return latin >= 12 && cjk === 0;
+}
+
+function renderRichAnswerText(text: string) {
+  // Lightweight safe renderer for **bold** and `inline code` in grounded AI answers
+  const tokens = text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g);
+  return tokens.map((tok, i) => {
+    if (tok.startsWith("**") && tok.endsWith("**") && tok.length > 4) {
+      return <strong key={i}>{tok.slice(2, -2)}</strong>;
+    }
+    if (tok.startsWith("`") && tok.endsWith("`") && tok.length > 2) {
+      return (
+        <code key={i} className="mem-inline-code">
+          {tok.slice(1, -1)}
+        </code>
+      );
+    }
+    return tok;
+  });
+}
+
+function getFactOriginalLine(fact: MemoryFact): string {
+  if (fact.suggested_fix?.original_line) return fact.suggested_fix.original_line;
+  const matched = fact.context_lines?.find((c) => c.is_match)?.text;
+  if (matched) return matched;
+  return `- ${fact.detail}`;
+}
+
+function replaceFirstToken(line: string, oldTok: string, newTok: string): string {
+  if (!oldTok || oldTok === newTok) return line;
+  const idx = line.indexOf(oldTok);
+  if (idx < 0) return line;
+  return `${line.slice(0, idx)}${newTok}${line.slice(idx + oldTok.length)}`;
+}
 
 export function MemoryView({
   status,
@@ -87,37 +185,101 @@ export function MemoryView({
   onSelectProject,
   onReloadProject,
   onDistillWithLlm,
-  onTestLlm,
+  onOpenLlmSettings,
   onRemoveLine,
+  onReplaceLine,
+  onFindCrossFileSync,
+  onResolveConflict,
+  onBatchFix,
+  onAnalyzeFact,
+  onDraftRewrite,
+  onPromoteToDoc,
+  onUndoMutation,
+  onQueryMemory,
   onPinFact,
   onDismissFact,
   onSaveConfig,
   onOpenPath,
   onCopy,
 }: Props) {
-  const [subTab, setSubTab] = useState<SubTab>("board");
+  const [subTab, setSubTab] = useState<SubTab>("qa");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [catFilter, setCatFilter] = useState<CatFilter>("all");
   const [query, setQuery] = useState("");
+  const [qaInput, setQaInput] = useState("");
+  const [qaLoading, setQaLoading] = useState(false);
+  const [qaResult, setQaResult] = useState<MemoryQueryAnswer | null>(null);
   const [selectedFact, setSelectedFact] = useState<MemoryFact | null>(null);
-  const [showLlmPanel, setShowLlmPanel] = useState(false);
-  const [confirmDeleteLine, setConfirmDeleteLine] = useState(false);
 
-  useEffect(() => {
-    setConfirmDeleteLine(false);
-  }, [selectedFact?.id]);
+  // Drawer correction states
+  const [confirmDeleteLine, setConfirmDeleteLine] = useState(false);
+  const [editingLine, setEditingLine] = useState(false);
+  const [draftLine, setDraftLine] = useState("");
+  const [savingLine, setSavingLine] = useState(false);
+  const [draftingAi, setDraftingAi] = useState(false);
+  const [aiDraftMeta, setAiDraftMeta] = useState<{
+    reason: string;
+    model: string;
+    latencyMs: number;
+  } | null>(null);
+  const [analyzingAi, setAnalyzingAi] = useState(false);
+  const [aiAnalysis, setAiAnalysis] = useState<MemoryFactAnalysis | null>(null);
+  const [feedbackInput, setFeedbackInput] = useState("");
+  const [aiReviewDraft, setAiReviewDraft] = useState<MemoryRewriteDraft | null>(null);
+  const [reviewRound, setReviewRound] = useState(0);
+  const pendingAutoAnalyzeRef = useRef<string | null>(null);
+  const [chosenAltToken, setChosenAltToken] = useState<string | null>(null);
+  const [syncCandidates, setSyncCandidates] = useState<CrossFileSyncCandidate[]>([]);
+  const [selectedSyncKeys, setSelectedSyncKeys] = useState<Set<string>>(new Set());
+
+  // Read-only promotion states
+  const [promoting, setPromoting] = useState(false);
+  const [promoteTarget, setPromoteTarget] = useState<"AGENTS.md" | "CLAUDE.md">("AGENTS.md");
+  const [promoteText, setPromoteText] = useState("");
+  const [promoteDismiss, setPromoteDismiss] = useState(false);
+  const [savingPromote, setSavingPromote] = useState(false);
+
+  // Conflict resolution inline preview
+  const [conflictPreview, setConflictPreview] = useState<ConflictPreviewState | null>(null);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
+
+  // Batch Fix Modal & Undo History Modal
+  const [batchModalOpen, setBatchModalOpen] = useState(false);
+  const [batchCheckedIds, setBatchCheckedIds] = useState<Set<string>>(new Set());
+  const [applyingBatch, setApplyingBatch] = useState(false);
+  const [undoModalOpen, setUndoModalOpen] = useState(false);
+  const [undoingId, setUndoingId] = useState<string | null>(null);
 
   const projects = status.memory_overview.projects;
-  const llm = status.config.llm;
+  const hub = status.config.llm_hub;
+
+  const modelQuickOptions = useMemo(() => {
+    const opts: { value: string; label: string }[] = [];
+    for (const p of hub?.providers ?? []) {
+      if (!p.enabled) continue;
+      for (const m of p.models) {
+        if (!m.enabled) continue;
+        opts.push({ value: `${p.id}::${m.id}`, label: `${p.name} / ${m.id}` });
+      }
+    }
+    return opts;
+  }, [hub?.providers]);
+
+  const activeAuditRef = hub?.audit_model ?? hub?.default_model ?? null;
+  const activeAuditValue =
+    activeAuditRef && activeAuditRef.provider_id && activeAuditRef.model_id
+      ? `${activeAuditRef.provider_id}::${activeAuditRef.model_id}`
+      : "";
+  const hasReadyLlm = modelQuickOptions.length > 0 && Boolean(activeAuditValue);
 
   const projectOptions = useMemo(
     () =>
       projects.map((p) => {
         const drift = p.hallucinated_count + p.conflict_count;
-        const badge = drift > 0 ? ` · ⚠${drift}` : ` · ${p.trust_score}分`;
+        const badge = drift > 0 ? `⚠ ${drift}` : `${p.trust_score} 分`;
         return {
           value: p.path,
-          label: `${p.name} (${p.total_sources}份${badge})`,
+          label: `${p.name} · ${p.total_sources} 份 · ${badge}`,
         };
       }),
     [projects]
@@ -125,8 +287,110 @@ export function MemoryView({
 
   const activeFact = useMemo(() => {
     if (!selectedFact || !detail) return null;
-    return detail.facts.find((f) => f.id === selectedFact.id) ?? selectedFact;
+    return detail.facts.find((f) => f.id === selectedFact.id) ?? null;
   }, [detail, selectedFact]);
+
+  const activeSuggested = activeFact?.suggested_fix ?? null;
+  const activeOriginalLine = activeFact ? getFactOriginalLine(activeFact) : "";
+  const effectiveNewToken = chosenAltToken ?? activeSuggested?.new_token ?? "";
+  const effectiveSuggestedLine = useMemo(() => {
+    if (!activeSuggested) return "";
+    if (chosenAltToken && chosenAltToken !== activeSuggested.new_token) {
+      return replaceFirstToken(
+        activeSuggested.original_line,
+        activeSuggested.old_token,
+        chosenAltToken
+      );
+    }
+    return activeSuggested.replacement_line;
+  }, [activeSuggested, chosenAltToken]);
+
+  // Reset Q&A result when switching project
+  useEffect(() => {
+    setQaResult(null);
+    setQaInput("");
+  }, [selectedProjectPath]);
+
+  const handleRunMemoryQuery = async (customQuery?: string, useAi = true) => {
+    const q = (customQuery ?? qaInput).trim();
+    if (!q) return;
+    if (useAi && !hasReadyLlm) {
+      onOpenLlmSettings();
+      return;
+    }
+    if (customQuery !== undefined) setQaInput(customQuery);
+    setQaLoading(true);
+    try {
+      const res = await onQueryMemory(q, useAi);
+      if (res) setQaResult(res);
+    } finally {
+      setQaLoading(false);
+    }
+  };
+
+  // Reset drawer local states whenever switching selected fact
+  useEffect(() => {
+    setConfirmDeleteLine(false);
+    setEditingLine(false);
+    setDraftLine("");
+    setAiDraftMeta(null);
+    setAiAnalysis(null);
+    setFeedbackInput("");
+    setAiReviewDraft(null);
+    setReviewRound(0);
+    setChosenAltToken(null);
+    setSyncCandidates([]);
+    setSelectedSyncKeys(new Set());
+    setPromoting(false);
+    setPromoteText("");
+    setPromoteDismiss(false);
+    if (activeFact && pendingAutoAnalyzeRef.current === activeFact.id) {
+      pendingAutoAnalyzeRef.current = null;
+      handleAnalyzeFact(activeFact);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeFact?.id]);
+
+  // Auto-discover sibling Agent docs referencing the same stale token
+  useEffect(() => {
+    if (!activeFact || !activeSuggested || !effectiveNewToken) {
+      setSyncCandidates([]);
+      setSelectedSyncKeys(new Set());
+      return;
+    }
+    let cancelled = false;
+    onFindCrossFileSync(
+      activeFact.source_path,
+      activeSuggested.old_token,
+      effectiveNewToken
+    ).then((cands) => {
+      if (cancelled) return;
+      setSyncCandidates(cands);
+      setSelectedSyncKeys(new Set(cands.map((c) => `${c.path}:${c.line_number}`)));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeFact?.id,
+    activeFact?.source_path,
+    activeSuggested?.old_token,
+    effectiveNewToken,
+    onFindCrossFileSync,
+  ]);
+
+  // Close modals on Escape
+  useEffect(() => {
+    if (!batchModalOpen && !undoModalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setBatchModalOpen(false);
+        setUndoModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [batchModalOpen, undoModalOpen]);
 
   const filteredFacts = useMemo(() => {
     if (!detail) return [];
@@ -155,21 +419,281 @@ export function MemoryView({
     );
   }, [detail]);
 
-  const updateLlm = (patch: Partial<LlmConfig>) => {
+  const autoFixableFacts = useMemo(() => {
+    if (!detail) return [];
+    return detail.facts.filter(
+      (f) =>
+        !f.dismissed &&
+        Boolean(f.editable) &&
+        Boolean(f.line_number) &&
+        f.suggested_fix?.confidence === "high"
+    );
+  }, [detail]);
+
+  const undoHistory = detail?.undo_history ?? [];
+  const activeUndoCount = undoHistory.filter((u) => !u.undone).length;
+
+  const handleQuickSelectModel = (val: string) => {
+    const idx = val.indexOf("::");
+    if (idx <= 0 || !hub) return;
+    const picked = { provider_id: val.slice(0, idx), model_id: val.slice(idx + 2) };
     onSaveConfig({
       ...status.config,
-      llm: { ...llm, ...patch },
+      llm_hub: {
+        ...hub,
+        default_model: hub.default_model ?? picked,
+        audit_model: picked,
+      },
     });
   };
 
-  const handleGraphSelect = (node: GraphNode) => {
+  const handleSelectFactById = (factId: string) => {
     if (!detail) return;
-    if (node.kind === "fact") {
-      const found = detail.facts.find((f) => f.id === node.id || f.id === node.ref_id);
-      if (found) setSelectedFact(found);
-    } else if (node.kind === "source") {
-      const firstFromSource = detail.facts.find((f) => f.source_id === node.id && !f.dismissed);
-      if (firstFromSource) setSelectedFact(firstFromSource);
+    const found = detail.facts.find((f) => f.id === factId);
+    if (found) setSelectedFact(found);
+  };
+
+  const openInlineEdit = (fact: MemoryFact, prefill?: string) => {
+    setConfirmDeleteLine(false);
+    setPromoting(false);
+    setDraftLine(prefill ?? getFactOriginalLine(fact));
+    setEditingLine(true);
+  };
+
+  const handleApplyQuickFix = async () => {
+    if (!activeFact || !activeFact.line_number || !effectiveSuggestedLine) return;
+    setSavingLine(true);
+    try {
+      const chosenSyncs: CrossFileSyncItem[] = syncCandidates
+        .filter((c) => selectedSyncKeys.has(`${c.path}:${c.line_number}`))
+        .map((c) => ({ path: c.path, line_number: c.line_number, new_line: c.new_line }));
+      const ok = await onReplaceLine(
+        activeFact.source_path,
+        activeFact.line_number,
+        effectiveSuggestedLine,
+        chosenSyncs
+      );
+      if (ok) {
+        setEditingLine(false);
+        setAiDraftMeta(null);
+      }
+    } finally {
+      setSavingLine(false);
+    }
+  };
+
+  const handleSaveInlineEdit = async () => {
+    if (!activeFact || !activeFact.line_number) return;
+    const normalized = draftLine.replace(/[\r\n]+/g, " ").trimEnd();
+    if (!normalized.trim() || normalized === activeOriginalLine) return;
+    setSavingLine(true);
+    try {
+      const ok = await onReplaceLine(
+        activeFact.source_path,
+        activeFact.line_number,
+        normalized,
+        []
+      );
+      if (ok) {
+        setEditingLine(false);
+        setAiDraftMeta(null);
+      }
+    } finally {
+      setSavingLine(false);
+    }
+  };
+
+  const handleAnalyzeFact = async (fact: MemoryFact) => {
+    if (!hasReadyLlm) {
+      onOpenLlmSettings();
+      return;
+    }
+    setAnalyzingAi(true);
+    setConfirmDeleteLine(false);
+    try {
+      const res = await onAnalyzeFact(fact.id);
+      if (res) {
+        setAiAnalysis(res);
+      }
+    } finally {
+      setAnalyzingAi(false);
+    }
+  };
+
+  const handleGuidedAiRevise = async (fact: MemoryFact, instructionOverride?: string) => {
+    if (!hasReadyLlm) {
+      onOpenLlmSettings();
+      return;
+    }
+    const instr = (instructionOverride ?? feedbackInput).trim();
+    if (!instr) return;
+    setDraftingAi(true);
+    setConfirmDeleteLine(false);
+    try {
+      const draft = await onDraftRewrite(
+        fact.id,
+        instr,
+        aiReviewDraft?.suggested_line ?? null,
+        aiAnalysis ? `${aiAnalysis.zh_translation}\n${aiAnalysis.analysis}` : null
+      );
+      if (draft) {
+        setAiReviewDraft(draft);
+        setReviewRound((r) => r + 1);
+        setFeedbackInput("");
+        setEditingLine(false);
+      }
+    } finally {
+      setDraftingAi(false);
+    }
+  };
+
+  const handleAcceptAiReview = async () => {
+    if (!activeFact || !aiReviewDraft) return;
+    const normalized = aiReviewDraft.suggested_line.replace(/[\r\n]+/g, " ").trimEnd();
+    if (!normalized.trim()) return;
+    if (canEditActiveLine && activeFact.line_number) {
+      setSavingLine(true);
+      try {
+        const ok = await onReplaceLine(
+          activeFact.source_path,
+          activeFact.line_number,
+          normalized,
+          []
+        );
+        if (ok) {
+          setAiReviewDraft(null);
+          setAiAnalysis(null);
+          setReviewRound(0);
+          setFeedbackInput("");
+        }
+      } finally {
+        setSavingLine(false);
+      }
+    } else if (detail && !detail.summary.is_global) {
+      setPromoteText(normalized.replace(/^[-*]\s*/, ""));
+      setPromoteDismiss(
+        activeFact.status === "hallucinated" || activeFact.status === "stale"
+      );
+      setPromoting(true);
+      setAiReviewDraft(null);
+    }
+  };
+
+  const handleAiRewrite = async (fact: MemoryFact) => {
+    if (!hasReadyLlm) {
+      onOpenLlmSettings();
+      return;
+    }
+    setDraftingAi(true);
+    try {
+      const draft = await onDraftRewrite(
+        fact.id,
+        null,
+        null,
+        aiAnalysis ? `${aiAnalysis.zh_translation}\n${aiAnalysis.analysis}` : null
+      );
+      if (draft) {
+        setDraftLine(draft.suggested_line);
+        setAiDraftMeta({
+          reason: draft.reason,
+          model: draft.model_used,
+          latencyMs: draft.latency_ms,
+        });
+        setEditingLine(true);
+        setConfirmDeleteLine(false);
+      }
+    } finally {
+      setDraftingAi(false);
+    }
+  };
+
+  const handlePreviewConflict = async (
+    conflictId: string,
+    winnerFactId: string,
+    loserFactId: string,
+    winnerLabel: string,
+    loserLabel: string
+  ) => {
+    setResolvingConflict(true);
+    try {
+      const res = await onResolveConflict(winnerFactId, loserFactId, null, true);
+      if (res && res.diffs.length > 0) {
+        setConflictPreview({
+          conflictId,
+          winnerFactId,
+          loserFactId,
+          winnerLabel,
+          loserLabel,
+          diff: res.diffs[0],
+          customLine: res.diffs[0].new_line,
+        });
+      }
+    } finally {
+      setResolvingConflict(false);
+    }
+  };
+
+  const handleApplyConflict = async () => {
+    if (!conflictPreview) return;
+    const nextLine = conflictPreview.customLine.replace(/[\r\n]+/g, " ").trimEnd();
+    if (!nextLine.trim()) return;
+    setResolvingConflict(true);
+    try {
+      const res = await onResolveConflict(
+        conflictPreview.winnerFactId,
+        conflictPreview.loserFactId,
+        nextLine,
+        false
+      );
+      if (res?.ok) {
+        setConflictPreview(null);
+      }
+    } finally {
+      setResolvingConflict(false);
+    }
+  };
+
+  const handleOpenBatchModal = () => {
+    setBatchCheckedIds(new Set(autoFixableFacts.map((f) => f.id)));
+    setBatchModalOpen(true);
+  };
+
+  const handleApplyBatch = async () => {
+    const picked = autoFixableFacts.filter((f) => batchCheckedIds.has(f.id));
+    if (picked.length === 0) return;
+    setApplyingBatch(true);
+    try {
+      const items: BatchFixItem[] = picked
+        .filter((f) => f.line_number && f.suggested_fix)
+        .map((f) => ({
+          source_path: f.source_path,
+          line_number: f.line_number!,
+          new_line: f.suggested_fix!.replacement_line,
+        }));
+      const ok = await onBatchFix(items);
+      if (ok) setBatchModalOpen(false);
+    } finally {
+      setApplyingBatch(false);
+    }
+  };
+
+  const handleConfirmPromote = async () => {
+    if (!activeFact) return;
+    const clean = promoteText.replace(/[\r\n]+/g, " ").trim();
+    if (!clean) return;
+    setSavingPromote(true);
+    try {
+      const ok = await onPromoteToDoc(
+        promoteTarget,
+        clean,
+        promoteDismiss ? activeFact.id : null
+      );
+      if (ok) {
+        setPromoting(false);
+        if (promoteDismiss) setSelectedFact(null);
+      }
+    } finally {
+      setSavingPromote(false);
     }
   };
 
@@ -178,6 +702,19 @@ export function MemoryView({
     score >= 85 ? "var(--emerald)" : score >= 65 ? "var(--amber)" : "var(--coral)";
   const driftTotal =
     (detail?.summary.hallucinated_count ?? 0) + (detail?.summary.conflict_count ?? 0);
+  const canEditActiveLine = Boolean(activeFact?.editable && activeFact?.line_number);
+  const altChoices = useMemo(() => {
+    if (!activeSuggested) return [];
+    const seen = new Set<string>([activeSuggested.new_token]);
+    const list = [activeSuggested.new_token];
+    for (const a of activeSuggested.alternatives) {
+      if (a && !seen.has(a)) {
+        seen.add(a);
+        list.push(a);
+      }
+    }
+    return list;
+  }, [activeSuggested]);
 
   return (
     <div className="split-pane">
@@ -199,6 +736,7 @@ export function MemoryView({
                 options={projectOptions}
                 onChange={(val) => {
                   setSelectedFact(null);
+                  setConflictPreview(null);
                   onSelectProject(val);
                 }}
               />
@@ -215,20 +753,23 @@ export function MemoryView({
             </button>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-            <button
-              className="btn sm"
-              onClick={() => setShowLlmPanel((v) => !v)}
-            >
-              <SlidersHorizontal size={12} /> LLM 设置
+          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+            {modelQuickOptions.length > 0 && (
+              <MacPopUpButton
+                value={activeAuditValue}
+                options={modelQuickOptions}
+                onChange={handleQuickSelectModel}
+              />
+            )}
+            <button className="btn sm" onClick={onOpenLlmSettings}>
+              <SlidersHorizontal size={12} /> 模型服务
             </button>
             <button
               className="btn primary sm"
               disabled={distilling || !detail}
               onClick={() => {
-                const isLocal = llm.base_url.includes("127.0.0.1") || llm.base_url.includes("localhost");
-                if (!llm.base_url.trim() || !llm.model.trim() || (!isLocal && !llm.api_key.trim())) {
-                  setShowLlmPanel(true);
+                if (!hasReadyLlm) {
+                  onOpenLlmSettings();
                   return;
                 }
                 onDistillWithLlm();
@@ -240,79 +781,6 @@ export function MemoryView({
           </div>
         </div>
 
-        {/* Optional Collapsible LLM Quick Configuration */}
-        {showLlmPanel && (
-          <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <div style={{ fontWeight: 600, fontSize: 13 }}>
-                AI 深度提炼与语义冲突审计模型（可选 · 默认零 Token 离线验真）
-              </div>
-              <button className="icon-btn" onClick={() => setShowLlmPanel(false)}>
-                <X size={13} />
-              </button>
-            </div>
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {LLM_PRESETS.map((p) => (
-                <button
-                  key={p.label}
-                  className={`btn sm ${llm.base_url === p.base_url ? "primary" : ""}`}
-                  onClick={() =>
-                    updateLlm({
-                      enabled: true,
-                      provider: p.provider,
-                      base_url: p.base_url,
-                      model: p.model,
-                    })
-                  }
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 8 }}>
-              <input
-                className="mac-input mono"
-                style={{ minWidth: 0 }}
-                placeholder="接口地址（如 https://api.deepseek.com/v1）"
-                value={llm.base_url}
-                onChange={(e) => updateLlm({ base_url: e.target.value, enabled: true })}
-              />
-              <input
-                className="mac-input mono"
-                style={{ minWidth: 0 }}
-                placeholder="模型名（如 deepseek-chat）"
-                value={llm.model}
-                onChange={(e) => updateLlm({ model: e.target.value, enabled: true })}
-              />
-              <input
-                className="mac-input mono"
-                style={{ minWidth: 0 }}
-                type="password"
-                placeholder="API Key（本地 Ollama 可留空）"
-                value={llm.api_key}
-                onChange={(e) => updateLlm({ api_key: e.target.value, enabled: true })}
-              />
-            </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5, gap: 8, flexWrap: "wrap" }}>
-              <span className="muted">
-                密钥仅保存在本机 0600 权限配置文件中，默认直连请求不经过代理
-              </span>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
-                  <span className="secondary">允许走代理</span>
-                  <MacToggle
-                    checked={llm.use_proxy}
-                    onChange={(v) => updateLlm({ use_proxy: v })}
-                  />
-                </label>
-                <button className="btn sm" onClick={onTestLlm}>
-                  <Zap size={12} /> 测试连通
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
         {loading && !detail ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div className="bento-hero">
@@ -323,9 +791,9 @@ export function MemoryView({
           </div>
         ) : !detail ? (
           <div className="card" style={{ textAlign: "center", padding: 36 }}>
-            <div style={{ fontWeight: 600, marginBottom: 6 }}>暂无可展示的项目记忆</div>
+            <div style={{ fontWeight: 600, marginBottom: 6 }}>暂无项目记忆</div>
             <div className="muted" style={{ fontSize: 12 }}>
-              可在「设置与授权」中添加额外的工作区根目录，Cage 将自动扫描其中的 AGENTS.md、CLAUDE.md、docs/ 与 Agent 记忆库。
+              可在「设置与授权」中添加额外的工作区根目录
             </div>
           </div>
         ) : (
@@ -420,7 +888,7 @@ export function MemoryView({
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
                     <span style={{ fontWeight: 600, fontSize: 13 }}>多源记忆覆盖</span>
                     <span className="muted mono" style={{ fontSize: 11.5 }}>
-                      共 {detail.summary.total_sources} 份记忆源
+                      共 {detail.summary.total_sources} 份
                     </span>
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -446,7 +914,6 @@ export function MemoryView({
                   }}
                 >
                   <div className="secondary truncate">
-                    真实代码锚点：
                     {detail.truth_anchor.tech_stack.length > 0
                       ? detail.truth_anchor.tech_stack.join(" · ")
                       : "通用项目"}
@@ -454,7 +921,7 @@ export function MemoryView({
                   </div>
                   <div className="muted mono truncate">
                     {detail.truth_anchor.real_files_count > 0
-                      ? `已索引 ${detail.truth_anchor.real_files_count} 个真实文件 · ${detail.truth_anchor.declared_deps_count} 项依赖`
+                      ? `${detail.truth_anchor.real_files_count} 个文件 · ${detail.truth_anchor.declared_deps_count} 项依赖`
                       : detail.summary.path}
                   </div>
                 </div>
@@ -476,13 +943,13 @@ export function MemoryView({
               >
                 <Sparkles size={15} style={{ color: "var(--indigo)", marginTop: 2, flexShrink: 0 }} />
                 <div style={{ fontSize: 12.5, lineHeight: 1.55 }}>
-                  <strong style={{ color: "var(--indigo)" }}>AI 关键记忆摘要：</strong>
+                  <strong style={{ color: "var(--indigo)" }}>AI 摘要：</strong>
                   {detail.llm_summary}
                 </div>
               </div>
             )}
 
-            {/* Sub-View Switcher + Search */}
+            {/* Sub-View Switcher + Quick Correction Toolbar */}
             <div
               style={{
                 display: "flex",
@@ -492,26 +959,250 @@ export function MemoryView({
                 flexWrap: "wrap",
               }}
             >
-              <SegmentedControl<SubTab>
-                value={subTab}
-                onChange={setSubTab}
-                options={[
-                  { value: "board", label: `关键记忆 (${detail.summary.total_facts})` },
-                  { value: "drift", label: `幻觉与漂移 (${driftFacts.length + detail.conflicts.length})` },
-                  { value: "graph", label: "记忆图谱" },
-                  { value: "sources", label: `记忆源与演变 (${detail.sources.length})` },
-                ]}
-              />
-              {subTab === "board" && (
-                <input
-                  className="mac-input"
-                  style={{ width: 205 }}
-                  placeholder="搜索关键记忆或来源..."
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+              <div style={{ maxWidth: "100%", overflowX: "auto" }}>
+                <SegmentedControl<SubTab>
+                  value={subTab}
+                  onChange={setSubTab}
+                  options={[
+                    { value: "qa", label: "记忆问答" },
+                    { value: "board", label: `关键记忆 · ${detail.summary.total_facts}` },
+                    { value: "drift", label: `漂移与冲突 · ${driftFacts.length + detail.conflicts.length}` },
+                    { value: "graph", label: "记忆图谱" },
+                    { value: "sources", label: `记忆源 · ${detail.sources.length}` },
+                  ]}
                 />
-              )}
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {autoFixableFacts.length > 0 && (
+                  <button
+                    className="btn primary sm"
+                    onClick={handleOpenBatchModal}
+                  >
+                    <Wand2 size={12} /> 批量修复 · {autoFixableFacts.length}
+                  </button>
+                )}
+                {undoHistory.length > 0 && (
+                  <button
+                    className="btn sm"
+                    onClick={() => setUndoModalOpen(true)}
+                  >
+                    <History size={12} /> 撤销记录{activeUndoCount > 0 ? ` · ${activeUndoCount}` : ""}
+                  </button>
+                )}
+                {subTab === "board" && (
+                  <input
+                    className="mac-input"
+                    style={{ width: 185 }}
+                    placeholder="搜索记忆或来源..."
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                )}
+              </div>
             </div>
+
+            {/* SUB-TAB 0: Grounded Project Memory Q&A + Business Topics */}
+            {subTab === "qa" && (
+              <div className="mem-qa-shell">
+                <div className="mem-qa-bar">
+                  <input
+                    className="mem-qa-input"
+                    value={qaInput}
+                    onChange={(e) => setQaInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && qaInput.trim() && !qaLoading) {
+                        e.preventDefault();
+                        handleRunMemoryQuery(qaInput, hasReadyLlm);
+                      }
+                    }}
+                    placeholder="输入业务或技术问题，如：SA 补量对应的客户需求清单是什么？"
+                  />
+                  <button
+                    className="btn primary sm"
+                    disabled={qaLoading || !qaInput.trim()}
+                    onClick={() => handleRunMemoryQuery(qaInput, true)}
+                  >
+                    <Sparkles size={12} className={qaLoading ? "spin" : ""} />
+                    {qaLoading ? "检索中..." : "AI 回答"}
+                  </button>
+                  <button
+                    className="btn sm"
+                    disabled={qaLoading || !qaInput.trim()}
+                    onClick={() => handleRunMemoryQuery(qaInput, false)}
+                  >
+                    <Search size={12} /> 全文检索
+                  </button>
+                  {qaResult && (
+                    <button
+                      className="btn ghost sm"
+                      onClick={() => {
+                        setQaResult(null);
+                        setQaInput("");
+                      }}
+                    >
+                      清空
+                    </button>
+                  )}
+                </div>
+
+                {/* Q&A Result: Grounded AI Answer + Verbatim Evidence */}
+                {qaResult && (
+                  <>
+                    {qaResult.answer_md && (
+                      <div className="mem-qa-answer">
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <Sparkles size={13} style={{ color: "var(--indigo)", flexShrink: 0 }} />
+                            <strong style={{ fontSize: 13 }}>AI 记忆答复</strong>
+                            <span className="muted mono" style={{ fontSize: 11 }}>
+                              {qaResult.total_docs_scanned} 份来源 · {qaResult.total_chunks_scanned} 章节
+                              {qaResult.model_used ? ` · ${qaResult.model_used}` : ""} · {qaResult.latency_ms} ms
+                            </span>
+                          </div>
+                          <button
+                            className="btn ghost sm"
+                            onClick={() => onCopy(qaResult.answer_md!, "记忆答复")}
+                          >
+                            <Copy size={11} /> 复制
+                          </button>
+                        </div>
+
+                        {qaResult.key_points.length > 0 && (
+                          <div className="mem-qa-points">
+                            {qaResult.key_points.map((pt, idx) => (
+                              <div
+                                key={idx}
+                                style={{ display: "flex", alignItems: "flex-start", gap: 6, fontSize: 12, lineHeight: 1.5 }}
+                              >
+                                <span style={{ color: "var(--indigo)", fontWeight: 700 }}>·</span>
+                                <span>{pt}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div className="mem-qa-body">{renderRichAnswerText(qaResult.answer_md)}</div>
+                      </div>
+                    )}
+
+                    <div>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          marginBottom: 7,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div className="group-caption" style={{ marginBottom: 0 }}>
+                          原文依据 · {qaResult.hits.length}
+                          {!qaResult.answer_md && (
+                            <span className="muted mono" style={{ marginLeft: 8, fontWeight: 400 }}>
+                              {qaResult.total_docs_scanned} 份来源 · {qaResult.total_chunks_scanned} 章节 · {qaResult.latency_ms} ms
+                            </span>
+                          )}
+                        </div>
+                        {!qaResult.answer_md && qaResult.hits.length > 0 && (
+                          <button
+                            className="btn primary sm"
+                            disabled={qaLoading}
+                            onClick={() => handleRunMemoryQuery(qaResult.query, true)}
+                          >
+                            <Sparkles size={11} /> AI 综合总结
+                          </button>
+                        )}
+                      </div>
+
+                      {qaResult.hits.length === 0 ? (
+                        <div className="card muted" style={{ textAlign: "center", padding: 26, fontSize: 12.5 }}>
+                          未在已扫描的 {qaResult.total_docs_scanned} 份记忆中找到匹配片段
+                        </div>
+                      ) : (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 9 }}>
+                          {qaResult.hits.map((h) => (
+                            <div key={h.id} className="mem-evidence-card">
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
+                                  <FileCode2 size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                                  <strong className="truncate" style={{ fontSize: 12.5 }}>{h.heading}</strong>
+                                  <span className="muted mono" style={{ fontSize: 11 }}>
+                                    {h.source_label} · L{h.line_start}-{h.line_end}
+                                  </span>
+                                </div>
+                                <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
+                                  <button
+                                    className="btn ghost sm"
+                                    onClick={() => onCopy(h.snippet, "原文片段")}
+                                  >
+                                    <Copy size={11} /> 复制
+                                  </button>
+                                  <button
+                                    className="btn sm"
+                                    onClick={() => onOpenPath(h.source_path)}
+                                  >
+                                    <FolderOpen size={11} /> 打开
+                                  </button>
+                                </div>
+                              </div>
+
+                              {h.matched_terms.length > 0 && (
+                                <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                                  {h.matched_terms.map((t) => (
+                                    <span key={t} className="tag accent">{t}</span>
+                                  ))}
+                                </div>
+                              )}
+
+                              <div className="mem-evidence-snippet">{h.snippet}</div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {/* Business Topic Digests (Shown cleanly by default or beneath results) */}
+                {(detail.topics?.length ?? 0) > 0 && (
+                  <div>
+                    <div className="group-caption">业务专题 · {detail.topics!.length}</div>
+                    <div className="mem-topic-grid">
+                      {detail.topics!.map((tp) => (
+                        <button
+                          key={tp.id}
+                          type="button"
+                          className="mem-topic-card"
+                          onClick={() => handleRunMemoryQuery(tp.sample_query, hasReadyLlm)}
+                        >
+                          <strong className="truncate" style={{ fontSize: 12.5 }}>
+                            {tp.title}
+                          </strong>
+                          <div
+                            className="secondary"
+                            style={{
+                              fontSize: 11.5,
+                              lineHeight: 1.45,
+                              display: "-webkit-box",
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: "vertical",
+                              overflow: "hidden",
+                            }}
+                          >
+                            {tp.snippet}
+                          </div>
+                          <div className="muted mono truncate" style={{ fontSize: 10.5, marginTop: "auto" }}>
+                            {tp.source_label} · L{tp.line_start}-{tp.line_end}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* SUB-TAB 1: Key Memory Board */}
             {subTab === "board" && (
@@ -521,9 +1212,9 @@ export function MemoryView({
                     {(
                       [
                         ["all", "全部"],
-                        ["drift", `仅看幻觉/冲突 (${driftTotal})`],
-                        ["stale", `疑似过期 (${detail.summary.stale_count})`],
-                        ["pinned", `人工锁定 (${detail.summary.pinned_count})`],
+                        ["drift", `幻觉与冲突 · ${driftTotal}`],
+                        ["stale", `疑似过期 · ${detail.summary.stale_count}`],
+                        ["pinned", `人工锁定 · ${detail.summary.pinned_count}`],
                         ["llm", "AI 提炼"],
                       ] as [StatusFilter, string][]
                     ).map(([val, label]) => (
@@ -583,6 +1274,12 @@ export function MemoryView({
                               )}
                               <span className={`tag ${st.tone}`}>{st.label}</span>
                               <span className={`tag ${cat.tone}`}>{cat.label}</span>
+                              {f.suggested_fix && (
+                                <span className="tag emerald">可修复</span>
+                              )}
+                              {looksEnglish(`${f.title} ${f.detail}`) && (
+                                <span className="tag indigo">EN</span>
+                              )}
                               {f.origin === "llm" && <span className="tag indigo">AI 提炼</span>}
                               <strong className="truncate" style={{ fontSize: 13 }}>
                                 {f.title}
@@ -592,7 +1289,7 @@ export function MemoryView({
                               {f.evidence}
                             </div>
                             <div className="muted mono truncate" style={{ fontSize: 11 }}>
-                              来源：{f.source_label}
+                              {f.source_label}
                               {f.line_number ? ` · 第 ${f.line_number} 行` : ""}
                             </div>
                           </div>
@@ -604,18 +1301,35 @@ export function MemoryView({
                             <span className="row-actions-hover">
                               <button
                                 className="icon-btn"
-                                title={f.pinned ? "取消锁定" : "锁定为人工确认真相"}
+                                title="AI 解析"
+                                onClick={() => {
+                                  if (activeFact?.id === f.id) {
+                                    handleAnalyzeFact(f);
+                                  } else {
+                                    pendingAutoAnalyzeRef.current = f.id;
+                                    setSelectedFact(f);
+                                  }
+                                }}
+                              >
+                                <Sparkles size={13} style={{ color: "var(--indigo)" }} />
+                              </button>
+                              <button
+                                className="icon-btn"
+                                title={f.pinned ? "取消锁定" : "锁定为真相"}
                                 onClick={() => onPinFact(f.id, !f.pinned)}
                               >
                                 <Pin size={13} style={{ color: f.pinned ? "var(--accent)" : undefined }} />
                               </button>
-                              {f.fix_prompt && (
+                              {f.editable && f.line_number && (
                                 <button
                                   className="icon-btn"
-                                  title="复制 AI 纠偏提示词"
-                                  onClick={() => onCopy(f.fix_prompt!, "纠偏提示词")}
+                                  title="编辑该行"
+                                  onClick={() => {
+                                    setSelectedFact(f);
+                                    setTimeout(() => openInlineEdit(f), 0);
+                                  }}
                                 >
-                                  <Copy size={13} />
+                                  <Pencil size={13} />
                                 </button>
                               )}
                             </span>
@@ -629,63 +1343,155 @@ export function MemoryView({
               </>
             )}
 
-            {/* SUB-TAB 2: Drift & Hallucination Triage */}
+            {/* SUB-TAB 2: Drift & Conflict Triage */}
             {subTab === "drift" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 {detail.conflicts.length > 0 && (
                   <div>
-                    <div className="group-caption">跨文档语义冲突（{detail.conflicts.length} 组）</div>
+                    <div className="group-caption">跨文档冲突 · {detail.conflicts.length}</div>
                     <div className="inset-group">
-                      {detail.conflicts.map((c) => (
-                        <div
-                          key={c.id}
-                          className="list-row"
-                          style={{ flexDirection: "column", alignItems: "stretch", gap: 8, padding: "12px 14px" }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
-                              <AlertTriangle size={14} style={{ color: "var(--coral)", flexShrink: 0 }} />
-                              <strong>{c.topic}</strong>
-                              <span className="muted" style={{ fontSize: 12 }}>{c.explanation}</span>
-                            </div>
-                            <button
-                              className="btn ghost sm"
-                              style={{ flexShrink: 0 }}
-                              onClick={() =>
-                                onCopy(
-                                  `项目存在记忆文档冲突（${c.topic}）：「${c.left_label}」写的是“${c.left_claim}”，而「${c.right_label}」写的是“${c.right_claim}”。请核对当前仓库实际代码并统一修正过时文档。`,
-                                  "冲突纠偏提示词"
-                                )
-                              }
-                            >
-                              <Copy size={11} /> 复制纠偏指令
-                            </button>
-                          </div>
+                      {detail.conflicts.map((c) => {
+                        const isPreviewing = conflictPreview?.conflictId === c.id;
+                        return (
                           <div
-                            className="conflict-compare-grid"
-                            style={activeFact ? { gridTemplateColumns: "1fr" } : undefined}
+                            key={c.id}
+                            className="list-row"
+                            style={{ flexDirection: "column", alignItems: "stretch", gap: 10, padding: "12px 14px" }}
                           >
-                            <div className="kv-code">
-                              <div className="muted" style={{ fontSize: 10.5, marginBottom: 3 }}>{c.left_label}</div>
-                              {c.left_claim}
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
+                                <AlertTriangle size={14} style={{ color: "var(--coral)", flexShrink: 0 }} />
+                                <strong>{c.topic}</strong>
+                                <span className="muted" style={{ fontSize: 12 }}>{c.explanation}</span>
+                              </div>
+                              <button
+                                className="btn ghost sm"
+                                style={{ flexShrink: 0 }}
+                                onClick={() =>
+                                  onCopy(
+                                    `项目存在记忆文档冲突（${c.topic}）：「${c.left_label}」写的是“${c.left_claim}”，而「${c.right_label}」写的是“${c.right_claim}”。请核对当前仓库实际代码并统一修正过时文档。`,
+                                    "冲突纠偏提示词"
+                                  )
+                                }
+                              >
+                                <Copy size={11} /> 复制提示词
+                              </button>
                             </div>
-                            <div className="kv-code">
-                              <div className="muted" style={{ fontSize: 10.5, marginBottom: 3 }}>{c.right_label}</div>
-                              {c.right_claim}
+
+                            <div
+                              className="conflict-compare-grid"
+                              style={activeFact ? { gridTemplateColumns: "1fr" } : undefined}
+                            >
+                              <div className="kv-code" style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                                  <span className="muted truncate" style={{ fontSize: 10.5, flex: 1, minWidth: 0 }}>{c.left_label}</span>
+                                  <button
+                                    className="btn sm"
+                                    style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                                    disabled={resolvingConflict}
+                                    onClick={() =>
+                                      handlePreviewConflict(
+                                        c.id,
+                                        c.left_fact_id,
+                                        c.right_fact_id,
+                                        c.left_label,
+                                        c.right_label
+                                      )
+                                    }
+                                  >
+                                    <Check size={11} /> 以此为准
+                                  </button>
+                                </div>
+                                <div style={{ fontFamily: "var(--font-sans)", fontSize: 12, lineHeight: 1.45 }}>
+                                  {c.left_claim}
+                                </div>
+                              </div>
+
+                              <div className="kv-code" style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, minWidth: 0 }}>
+                                  <span className="muted truncate" style={{ fontSize: 10.5, flex: 1, minWidth: 0 }}>{c.right_label}</span>
+                                  <button
+                                    className="btn sm"
+                                    style={{ flexShrink: 0, whiteSpace: "nowrap" }}
+                                    disabled={resolvingConflict}
+                                    onClick={() =>
+                                      handlePreviewConflict(
+                                        c.id,
+                                        c.right_fact_id,
+                                        c.left_fact_id,
+                                        c.right_label,
+                                        c.left_label
+                                      )
+                                    }
+                                  >
+                                    <Check size={11} /> 以此为准
+                                  </button>
+                                </div>
+                                <div style={{ fontFamily: "var(--font-sans)", fontSize: 12, lineHeight: 1.45 }}>
+                                  {c.right_claim}
+                                </div>
+                              </div>
                             </div>
+
+                            {isPreviewing && conflictPreview && (
+                              <div className="mem-fix-card">
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                  <span style={{ fontSize: 12, fontWeight: 600 }}>
+                                    将更新 {conflictPreview.diff.label} · 第 {conflictPreview.diff.line_number} 行
+                                  </span>
+                                  <span className="tag accent">以 {conflictPreview.winnerLabel} 为准</span>
+                                </div>
+                                <div className="mem-diff-box">
+                                  <div className="mem-diff-line mem-diff-del">
+                                    <span className="mem-diff-sign">-</span>
+                                    <span>{conflictPreview.diff.old_line}</span>
+                                  </div>
+                                  <div className="mem-diff-line mem-diff-add">
+                                    <span className="mem-diff-sign">+</span>
+                                    <span>{conflictPreview.customLine}</span>
+                                  </div>
+                                </div>
+                                <input
+                                  className="mac-input mono"
+                                  style={{ width: "100%", fontSize: 11.5 }}
+                                  value={conflictPreview.customLine}
+                                  onChange={(e) =>
+                                    setConflictPreview({
+                                      ...conflictPreview,
+                                      customLine: e.target.value,
+                                    })
+                                  }
+                                />
+                                <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                                  <button
+                                    className="btn ghost sm"
+                                    onClick={() => setConflictPreview(null)}
+                                  >
+                                    取消
+                                  </button>
+                                  <button
+                                    className="btn primary sm"
+                                    disabled={resolvingConflict || !conflictPreview.customLine.trim()}
+                                    onClick={handleApplyConflict}
+                                  >
+                                    <Check size={12} /> 确认裁决
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
                 <div>
-                  <div className="group-caption">路径失效 / 命令漂移 / 疑似过期记忆（{driftFacts.length} 项）</div>
+                  <div className="group-caption">漂移与过期 · {driftFacts.length}</div>
                   <div className="inset-group">
                     {driftFacts.length === 0 ? (
                       <div className="list-row" style={{ justifyContent: "center", padding: 28, color: "var(--emerald)" }}>
-                        未检测到路径幻觉或明显过期的关键记忆，文档与代码保持一致。
+                        文档与仓库代码保持一致
                       </div>
                     ) : (
                       driftFacts.map((f) => {
@@ -700,6 +1506,9 @@ export function MemoryView({
                             <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
                               <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                                 <span className={`tag ${st.tone}`}>{st.label}</span>
+                                {f.suggested_fix && (
+                                  <span className="tag emerald">{f.suggested_fix.label}</span>
+                                )}
                                 <strong className="truncate">{f.title}</strong>
                               </div>
                               <div className="secondary" style={{ fontSize: 12 }}>{f.evidence}</div>
@@ -712,14 +1521,12 @@ export function MemoryView({
                               style={{ display: "flex", gap: 6, flexShrink: 0 }}
                               onClick={(e) => e.stopPropagation()}
                             >
-                              {f.fix_prompt && (
-                                <button
-                                  className="btn sm"
-                                  onClick={() => onCopy(f.fix_prompt!, "纠偏提示词")}
-                                >
-                                  <Copy size={11} /> 复制纠偏
-                                </button>
-                              )}
+                              <button
+                                className={`btn sm ${f.suggested_fix ? "primary" : ""}`}
+                                onClick={() => setSelectedFact(f)}
+                              >
+                                <Wand2 size={11} /> 修正
+                              </button>
                               <button
                                 className="btn ghost sm"
                                 onClick={() => onDismissFact(f.id, true)}
@@ -736,30 +1543,22 @@ export function MemoryView({
               </div>
             )}
 
-            {/* SUB-TAB 3: Interactive Visual SVG Memory Graph */}
+            {/* SUB-TAB 3: Interactive Full-Lineage Memory Knowledge Graph */}
             {subTab === "graph" && (
-              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                  <span className="section-label">项目记忆关系图谱（仓库锚点 → 记忆源 → 关键事实）</span>
-                  <div style={{ display: "flex", gap: 12, fontSize: 11.5 }}>
-                    <span className="secondary"><span className="dot emerald" /> 已验证</span>
-                    <span className="secondary"><span className="dot amber" /> 过期/冲突</span>
-                    <span className="secondary"><span className="dot coral" /> 疑似幻觉</span>
-                  </div>
-                </div>
-                <MemoryGraphCanvas
-                  graph={detail.graph}
-                  selectedId={activeFact?.id ?? null}
-                  onSelectNode={handleGraphSelect}
-                />
-              </div>
+              <MemoryGraphCanvas
+                detail={detail}
+                selectedFactId={activeFact?.id ?? null}
+                onSelectFact={handleSelectFactById}
+                onOpenPath={onOpenPath}
+                onJumpConflicts={() => setSubTab("drift")}
+              />
             )}
 
             {/* SUB-TAB 4: Memory Sources & Evolution Timeline */}
             {subTab === "sources" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div>
-                  <div className="group-caption">已扫描的记忆与文档来源（{detail.sources.length} 份）</div>
+                  <div className="group-caption">记忆来源 · {detail.sources.length}</div>
                   <div className="inset-group">
                     {detail.sources.map((s) => (
                       <div key={s.id} className="list-row">
@@ -769,12 +1568,12 @@ export function MemoryView({
                             <strong className="truncate">{s.title}</strong>
                             <span className="tag muted">{s.agent_label}</span>
                             {s.drift_count > 0 && (
-                              <span className="tag coral">漂移 {s.drift_count}</span>
+                              <span className="tag coral">漂移 · {s.drift_count}</span>
                             )}
                             {s.stale && <span className="tag amber">长期未更新</span>}
                           </div>
                           <div className="muted mono truncate" style={{ fontSize: 11, marginTop: 2 }}>
-                            {s.fact_count} 条关键记忆 · {s.line_count} 行 · {fmtBytes(s.size_bytes)}
+                            {s.fact_count} 条记忆 · {s.line_count} 行 · {fmtBytes(s.size_bytes)}
                           </div>
                         </div>
                         <button
@@ -790,11 +1589,11 @@ export function MemoryView({
                 </div>
 
                 <div>
-                  <div className="group-caption">记忆演变时间线（Git 文档变更 · Codex 记忆 · Antigravity 会话）</div>
+                  <div className="group-caption">演变时间线</div>
                   <div className="inset-group">
                     {detail.timeline.length === 0 ? (
                       <div className="list-row muted" style={{ justifyContent: "center", padding: 20 }}>
-                        暂无可追踪的近期记忆演变记录
+                        暂无近期记忆变更记录
                       </div>
                     ) : (
                       detail.timeline.map((ev, idx) => (
@@ -829,10 +1628,10 @@ export function MemoryView({
         )}
       </div>
 
-      {/* Proxyman-Style Right Fact Inspector Drawer */}
+      {/* Right Fact Inspector & Correction Workbench */}
       {activeFact && (
         <InspectorDrawer
-          title="关键记忆核验详情"
+          title="记忆详情"
           onClose={() => setSelectedFact(null)}
         >
           <>
@@ -843,15 +1642,455 @@ export function MemoryView({
               <span className={`tag ${(CAT_META[activeFact.category] ?? { tone: "muted" }).tone}`}>
                 {(CAT_META[activeFact.category] ?? { label: activeFact.category }).label}
               </span>
-              {activeFact.pinned && <span className="tag accent">人工已锁定</span>}
+              {looksEnglish(`${activeFact.title} ${activeFact.detail}`) && (
+                <span className="tag indigo">EN</span>
+              )}
+              {activeFact.pinned && <span className="tag accent">已锁定</span>}
+              {!canEditActiveLine && <span className="tag muted">只读来源</span>}
             </div>
 
             <div style={{ fontWeight: 600, fontSize: 14, lineHeight: 1.45 }}>
               {activeFact.title}
             </div>
 
+            {/* 0. Human-in-the-Loop AI Analysis & Feedback-Guided Revision Workbench */}
+            {!aiAnalysis && !aiReviewDraft ? (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  className="btn sm"
+                  style={{ borderColor: "var(--indigo-border)", color: "var(--indigo)" }}
+                  disabled={analyzingAi}
+                  onClick={() => handleAnalyzeFact(activeFact)}
+                >
+                  <Sparkles size={12} className={analyzingAi ? "spin" : ""} />
+                  {analyzingAi ? "AI 解析中..." : "AI 解析与指导修改"}
+                </button>
+              </div>
+            ) : (
+              <div className="mem-ai-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <Sparkles size={12} style={{ color: "var(--indigo)", flexShrink: 0 }} />
+                    <span style={{ fontSize: 12, fontWeight: 600 }}>AI 解析</span>
+                    {aiAnalysis && (
+                      <span
+                        className={`tag ${(VERDICT_META[aiAnalysis.verdict] ?? { tone: "muted" }).tone}`}
+                      >
+                        {(VERDICT_META[aiAnalysis.verdict] ?? { label: aiAnalysis.verdict }).label}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    className="icon-btn"
+                    title="收起"
+                    onClick={() => {
+                      setAiAnalysis(null);
+                      setAiReviewDraft(null);
+                      setReviewRound(0);
+                      setFeedbackInput("");
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+
+                {aiAnalysis && (
+                  <>
+                    <div className="muted mono" style={{ fontSize: 10.5 }}>
+                      {aiAnalysis.model_used} · {aiAnalysis.latency_ms} ms
+                    </div>
+                    <div className="mem-ai-zh">{aiAnalysis.zh_translation}</div>
+                    <div className="secondary" style={{ fontSize: 12, lineHeight: 1.5 }}>
+                      {aiAnalysis.analysis}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--accent)", lineHeight: 1.45 }}>
+                      建议：{aiAnalysis.recommended_direction}
+                    </div>
+                  </>
+                )}
+
+                {/* Pending Human Evaluation Area */}
+                {aiReviewDraft && (
+                  <div
+                    style={{
+                      borderTop: "1px solid var(--hairline)",
+                      paddingTop: 8,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 7,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>
+                        待评估修改 · 第 {reviewRound} 轮
+                      </span>
+                      <span className="muted mono" style={{ fontSize: 10.5 }}>
+                        {aiReviewDraft.model_used} · {aiReviewDraft.latency_ms} ms
+                      </span>
+                    </div>
+
+                    <div className="mem-diff-box">
+                      <div className="mem-diff-line mem-diff-del">
+                        <span className="mem-diff-sign">-</span>
+                        <span>{aiReviewDraft.original_line}</span>
+                      </div>
+                      <div className="mem-diff-line mem-diff-add">
+                        <span className="mem-diff-sign">+</span>
+                        <span>{aiReviewDraft.suggested_line}</span>
+                      </div>
+                    </div>
+
+                    {aiReviewDraft.zh_preview && (
+                      <div className="mem-ai-review-zh">
+                        <span className="muted" style={{ fontSize: 10.5, display: "block", marginBottom: 2 }}>
+                          中文对照
+                        </span>
+                        {aiReviewDraft.zh_preview}
+                      </div>
+                    )}
+
+                    <div className="secondary" style={{ fontSize: 11.5 }}>
+                      {aiReviewDraft.reason}
+                    </div>
+
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        className="btn primary sm"
+                        disabled={savingLine}
+                        onClick={handleAcceptAiReview}
+                      >
+                        <Check size={12} />
+                        {savingLine
+                          ? "保存中..."
+                          : canEditActiveLine
+                          ? "采纳并保存"
+                          : "写入项目文档"}
+                      </button>
+                      {canEditActiveLine && (
+                        <button
+                          className="btn sm"
+                          onClick={() => {
+                            openInlineEdit(activeFact, aiReviewDraft.suggested_line);
+                            setAiReviewDraft(null);
+                          }}
+                        >
+                          <Pencil size={12} /> 手动微调
+                        </button>
+                      )}
+                      <button
+                        className="btn ghost sm"
+                        onClick={() => setAiReviewDraft(null)}
+                      >
+                        放弃
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* User Modification Instruction Box (Supports Multi-Round Iteration) */}
+                <div
+                  style={{
+                    borderTop: "1px solid var(--hairline)",
+                    paddingTop: 8,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  }}
+                >
+                  <textarea
+                    className="mem-feedback-input"
+                    value={feedbackInput}
+                    onChange={(e) => setFeedbackInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && feedbackInput.trim() && !draftingAi) {
+                        e.preventDefault();
+                        handleGuidedAiRevise(activeFact);
+                      }
+                    }}
+                    placeholder={
+                      aiReviewDraft
+                        ? "继续输入修改意见进行下一轮调整..."
+                        : "输入你的修改意见，如：路径改为 frontend/src，保留英文..."
+                    }
+                  />
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      className="btn primary sm"
+                      disabled={draftingAi || !feedbackInput.trim()}
+                      onClick={() => handleGuidedAiRevise(activeFact)}
+                    >
+                      <Sparkles size={12} className={draftingAi ? "spin" : ""} />
+                      {draftingAi
+                        ? "AI 修改中..."
+                        : aiReviewDraft
+                        ? "按意见继续改"
+                        : "按意见修改"}
+                    </button>
+                    {aiAnalysis && !aiReviewDraft && (
+                      <button
+                        className="btn sm"
+                        disabled={draftingAi}
+                        onClick={() =>
+                          handleGuidedAiRevise(activeFact, aiAnalysis.recommended_direction)
+                        }
+                      >
+                        按建议生成草稿
+                      </button>
+                    )}
+                    <button
+                      className="btn ghost sm"
+                      disabled={analyzingAi}
+                      onClick={() => handleAnalyzeFact(activeFact)}
+                    >
+                      重新解析
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* 1. Deterministic Quick-Fix Card */}
+            {canEditActiveLine && activeSuggested && !editingLine && (
+              <div className="mem-fix-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, display: "flex", alignItems: "center", gap: 5 }}>
+                    <Wand2 size={12} style={{ color: "var(--accent)" }} /> 建议修复
+                  </span>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <span className="tag accent">{activeSuggested.label}</span>
+                    <span className={`tag ${activeSuggested.confidence === "high" ? "emerald" : "amber"}`}>
+                      {activeSuggested.confidence === "high" ? "高置信" : "候选"}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="mem-diff-box">
+                  <div className="mem-diff-line mem-diff-del">
+                    <span className="mem-diff-sign">-</span>
+                    <span>{activeSuggested.original_line}</span>
+                  </div>
+                  <div className="mem-diff-line mem-diff-add">
+                    <span className="mem-diff-sign">+</span>
+                    <span>{effectiveSuggestedLine}</span>
+                  </div>
+                </div>
+
+                {altChoices.length > 1 && (
+                  <div className="mem-alt-row">
+                    {altChoices.map((tok) => (
+                      <button
+                        key={tok}
+                        type="button"
+                        className={`mem-alt-chip ${effectiveNewToken === tok ? "active" : ""}`}
+                        onClick={() => setChosenAltToken(tok)}
+                        title={tok}
+                      >
+                        {tok}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {syncCandidates.length > 0 && (
+                  <div className="mem-sync-box">
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11 }}>
+                      <span className="secondary" style={{ fontWeight: 600 }}>
+                        同步其他文档 · {selectedSyncKeys.size}/{syncCandidates.length}
+                      </span>
+                    </div>
+                    {syncCandidates.map((c) => {
+                      const key = `${c.path}:${c.line_number}`;
+                      const checked = selectedSyncKeys.has(key);
+                      return (
+                        <label key={key} className="mem-sync-item">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setSelectedSyncKeys((prev) => {
+                                const next = new Set(prev);
+                                if (next.has(key)) next.delete(key);
+                                else next.add(key);
+                                return next;
+                              });
+                            }}
+                          />
+                          <div style={{ minWidth: 0, flex: 1 }}>
+                            <div className="mono" style={{ fontSize: 11, color: "var(--ink-primary)" }}>
+                              {c.label} · 第 {c.line_number} 行
+                            </div>
+                            <div className="muted mono truncate" style={{ fontSize: 10.5 }}>
+                              {c.new_line}
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    className="btn primary sm"
+                    disabled={savingLine}
+                    onClick={handleApplyQuickFix}
+                  >
+                    <Check size={12} /> {savingLine ? "写入中..." : "应用修复"}
+                  </button>
+                  <button
+                    className="btn sm"
+                    onClick={() => openInlineEdit(activeFact, effectiveSuggestedLine)}
+                  >
+                    <Pencil size={12} /> 编辑
+                  </button>
+                  <button
+                    className="btn ghost sm"
+                    disabled={draftingAi}
+                    onClick={() => handleAiRewrite(activeFact)}
+                  >
+                    <Sparkles size={12} className={draftingAi ? "spin" : ""} />
+                    {draftingAi ? "生成中..." : "AI 改写"}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 2. Inline Line Rewrite Editor + Live Diff */}
+            {canEditActiveLine && editingLine && (
+              <div className="mem-fix-card">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>
+                    改写第 {activeFact.line_number} 行
+                  </span>
+                  {aiDraftMeta && (
+                    <span className="muted mono" style={{ fontSize: 10.5 }}>
+                      {aiDraftMeta.model} · {aiDraftMeta.latencyMs} ms
+                    </span>
+                  )}
+                </div>
+
+                <textarea
+                  className="mem-edit-area"
+                  value={draftLine}
+                  onChange={(e) => setDraftLine(e.target.value)}
+                  placeholder="输入修正后的单行记忆文本..."
+                />
+
+                {aiDraftMeta?.reason && (
+                  <div className="secondary" style={{ fontSize: 11.5 }}>
+                    {aiDraftMeta.reason}
+                  </div>
+                )}
+
+                {draftLine.replace(/[\r\n]+/g, " ").trimEnd() !== activeOriginalLine && (
+                  <div className="mem-diff-box">
+                    <div className="mem-diff-line mem-diff-del">
+                      <span className="mem-diff-sign">-</span>
+                      <span>{activeOriginalLine}</span>
+                    </div>
+                    <div className="mem-diff-line mem-diff-add">
+                      <span className="mem-diff-sign">+</span>
+                      <span>{draftLine.replace(/[\r\n]+/g, " ").trimEnd()}</span>
+                    </div>
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    className="btn primary sm"
+                    disabled={
+                      savingLine ||
+                      !draftLine.trim() ||
+                      draftLine.replace(/[\r\n]+/g, " ").trimEnd() === activeOriginalLine
+                    }
+                    onClick={handleSaveInlineEdit}
+                  >
+                    <Check size={12} /> {savingLine ? "保存中..." : "保存"}
+                  </button>
+                  <button
+                    className="btn sm"
+                    disabled={draftingAi}
+                    onClick={() => handleAiRewrite(activeFact)}
+                  >
+                    <Sparkles size={12} className={draftingAi ? "spin" : ""} />
+                    {draftingAi ? "生成中..." : "AI 改写"}
+                  </button>
+                  <button
+                    className="btn ghost sm"
+                    onClick={() => {
+                      setEditingLine(false);
+                      setAiDraftMeta(null);
+                    }}
+                  >
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* 3. Read-Only Source Promotion to Project Doc */}
+            {!canEditActiveLine && promoting && detail && !detail.summary.is_global && (
+              <div className="mem-promote-box">
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>写入项目文档</span>
+                  <SegmentedControl<"AGENTS.md" | "CLAUDE.md">
+                    value={promoteTarget}
+                    onChange={setPromoteTarget}
+                    options={[
+                      { value: "AGENTS.md", label: "AGENTS.md" },
+                      { value: "CLAUDE.md", label: "CLAUDE.md" },
+                    ]}
+                  />
+                </div>
+
+                <textarea
+                  className="mem-edit-area"
+                  value={promoteText}
+                  onChange={(e) => setPromoteText(e.target.value)}
+                  placeholder="输入要写入项目文档的记忆结论..."
+                />
+
+                {promoteText.trim() && (
+                  <div className="mem-diff-box">
+                    <div className="mem-diff-line mem-diff-add">
+                      <span className="mem-diff-sign">+</span>
+                      <span>
+                        {promoteText.trim().startsWith("- ")
+                          ? promoteText.replace(/[\r\n]+/g, " ").trim()
+                          : `- ${promoteText.replace(/[\r\n]+/g, " ").trim()}`}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {(activeFact.status === "hallucinated" || activeFact.status === "stale" || activeFact.status === "conflict") && (
+                  <label className="mem-sync-item">
+                    <input
+                      type="checkbox"
+                      checked={promoteDismiss}
+                      onChange={(e) => setPromoteDismiss(e.target.checked)}
+                    />
+                    <span className="secondary">写入后忽略原告警</span>
+                  </label>
+                )}
+
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="btn primary sm"
+                    disabled={savingPromote || !promoteText.trim()}
+                    onClick={handleConfirmPromote}
+                  >
+                    <Check size={12} /> {savingPromote ? "写入中..." : "确认写入"}
+                  </button>
+                  <button className="btn ghost sm" onClick={() => setPromoting(false)}>
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="kv-block">
-              <span className="kv-label">防幻觉验真依据</span>
+              <span className="kv-label">验真依据</span>
               <div className="kv-code" style={{ fontFamily: "var(--font-sans)", lineHeight: 1.5 }}>
                 {activeFact.evidence}
               </div>
@@ -859,7 +2098,7 @@ export function MemoryView({
 
             {activeFact.referenced_paths.length > 0 && (
               <div className="kv-block">
-                <span className="kv-label">引用的代码路径核验</span>
+                <span className="kv-label">路径核验</span>
                 <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                   {activeFact.referenced_paths.map((pc) => (
                     <div
@@ -885,7 +2124,7 @@ export function MemoryView({
 
             {activeFact.context_lines && activeFact.context_lines.length > 0 ? (
               <div className="kv-block">
-                <span className="kv-label">原文档上下文（±2 行）</span>
+                <span className="kv-label">上下文</span>
                 <div className="kv-code" style={{ padding: "6px 0", overflowX: "auto", whiteSpace: "normal" }}>
                   {activeFact.context_lines.map((cl) => (
                     <div
@@ -916,7 +2155,7 @@ export function MemoryView({
               </div>
             ) : (
               <div className="kv-block">
-                <span className="kv-label">记忆原文节选</span>
+                <span className="kv-label">记忆内容</span>
                 <div className="kv-code" style={{ fontFamily: "var(--font-sans)", lineHeight: 1.55 }}>
                   {activeFact.detail}
                 </div>
@@ -927,7 +2166,7 @@ export function MemoryView({
               <span className="kv-label">来源文件</span>
               <div className="kv-code">
                 {activeFact.source_label}
-                {activeFact.line_number ? ` : 第 ${activeFact.line_number} 行` : ""}
+                {activeFact.line_number ? ` · 第 ${activeFact.line_number} 行` : ""}
               </div>
             </div>
 
@@ -943,15 +2182,9 @@ export function MemoryView({
                 }}
               >
                 <div style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--coral)" }}>
-                  确认删除第 {activeFact.line_number} 行？（会自动备份原文档到 ~/.config/cage/backups/memory/）
+                  确认删除第 {activeFact.line_number} 行？删除后可一键撤销。
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
-                  <button
-                    className="btn sm"
-                    onClick={() => onRemoveLine(activeFact.source_path, activeFact.line_number!, true)}
-                  >
-                    演练预览
-                  </button>
                   <button
                     className="btn danger sm"
                     onClick={() => {
@@ -960,7 +2193,7 @@ export function MemoryView({
                       setSelectedFact(null);
                     }}
                   >
-                    确认删除并备份
+                    确认删除
                   </button>
                   <button className="btn ghost sm" onClick={() => setConfirmDeleteLine(false)}>
                     取消
@@ -970,36 +2203,59 @@ export function MemoryView({
             )}
 
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
+              {canEditActiveLine && !editingLine && (
+                <button
+                  className="btn sm"
+                  onClick={() => openInlineEdit(activeFact)}
+                >
+                  <Pencil size={12} /> 编辑该行
+                </button>
+              )}
+              {!canEditActiveLine && !promoting && detail && !detail.summary.is_global && (
+                <button
+                  className="btn primary sm"
+                  onClick={() => {
+                    setPromoteText(activeFact.detail);
+                    setPromoteDismiss(
+                      activeFact.status === "hallucinated" || activeFact.status === "stale"
+                    );
+                    setPromoting(true);
+                  }}
+                >
+                  <FilePlus2 size={12} /> 写入项目文档
+                </button>
+              )}
               <button
                 className={`btn sm ${activeFact.pinned ? "primary" : ""}`}
                 onClick={() => onPinFact(activeFact.id, !activeFact.pinned)}
               >
-                <Pin size={12} /> {activeFact.pinned ? "已锁定真相" : "锁定为真相"}
+                <Pin size={12} /> {activeFact.pinned ? "已锁定" : "锁定真相"}
               </button>
               <button
                 className="btn sm"
                 onClick={() => onOpenPath(activeFact.source_path)}
               >
-                <FolderOpen size={12} /> 打开原文件
+                <FolderOpen size={12} /> 打开文件
               </button>
               {activeFact.fix_prompt && (
                 <button
-                  className="btn primary sm"
-                  onClick={() => onCopy(activeFact.fix_prompt!, "AI 纠偏提示词")}
+                  className="btn sm"
+                  onClick={() => onCopy(activeFact.fix_prompt!, "纠偏提示词")}
                 >
-                  <Copy size={12} /> 复制纠偏提示词
+                  <Copy size={12} /> 复制提示词
                 </button>
               )}
-              {activeFact.line_number &&
-                (activeFact.source_kind === "instruction" || activeFact.source_kind === "doc") &&
-                (activeFact.status === "hallucinated" || activeFact.status === "stale") && (
-                  <button
-                    className="btn danger sm"
-                    onClick={() => setConfirmDeleteLine((v) => !v)}
-                  >
-                    <Trash2 size={12} /> 删除该行
-                  </button>
-                )}
+              {canEditActiveLine && (
+                <button
+                  className="btn danger sm"
+                  onClick={() => {
+                    setEditingLine(false);
+                    setConfirmDeleteLine((v) => !v);
+                  }}
+                >
+                  <Trash2 size={12} /> 删除该行
+                </button>
+              )}
               <button
                 className="btn ghost sm"
                 onClick={() => {
@@ -1008,11 +2264,172 @@ export function MemoryView({
                   setSelectedFact(null);
                 }}
               >
-                <EyeOff size={12} /> 忽略告警
+                <EyeOff size={12} /> 忽略
               </button>
             </div>
           </>
         </InspectorDrawer>
+      )}
+
+      {/* Batch Fix Modal */}
+      {batchModalOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setBatchModalOpen(false);
+          }}
+        >
+          <div className="modal-sheet">
+            <div className="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Wand2 size={15} style={{ color: "var(--accent)" }} />
+                <strong>批量修复 · {autoFixableFacts.length}</strong>
+              </div>
+              <button className="icon-btn" onClick={() => setBatchModalOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {autoFixableFacts.length === 0 ? (
+                <div className="muted" style={{ textAlign: "center", padding: 24 }}>
+                  当前没有待批量修复的高置信度漂移项
+                </div>
+              ) : (
+                autoFixableFacts.map((f) => {
+                  const sf = f.suggested_fix!;
+                  const checked = batchCheckedIds.has(f.id);
+                  return (
+                    <div key={f.id} className="mem-batch-item">
+                      <label className="mem-sync-item" style={{ alignItems: "center" }}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => {
+                            setBatchCheckedIds((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(f.id)) next.delete(f.id);
+                              else next.add(f.id);
+                              return next;
+                            });
+                          }}
+                        />
+                        <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                          {f.source_label} · 第 {f.line_number} 行
+                        </span>
+                        <span className="tag accent">{sf.label}</span>
+                      </label>
+                      <div className="mem-diff-box">
+                        <div className="mem-diff-line mem-diff-del">
+                          <span className="mem-diff-sign">-</span>
+                          <span>{sf.original_line}</span>
+                        </div>
+                        <div className="mem-diff-line mem-diff-add">
+                          <span className="mem-diff-sign">+</span>
+                          <span>{sf.replacement_line}</span>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+            <div className="modal-footer">
+              <span className="muted" style={{ fontSize: 12 }}>
+                已选 {batchCheckedIds.size} / {autoFixableFacts.length}
+              </span>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button className="btn ghost sm" onClick={() => setBatchModalOpen(false)}>
+                  取消
+                </button>
+                <button
+                  className="btn primary sm"
+                  disabled={applyingBatch || batchCheckedIds.size === 0}
+                  onClick={handleApplyBatch}
+                >
+                  <Check size={12} /> {applyingBatch ? "应用中..." : `应用所选 · ${batchCheckedIds.size}`}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Undo History Modal */}
+      {undoModalOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setUndoModalOpen(false);
+          }}
+        >
+          <div className="modal-sheet">
+            <div className="modal-header">
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <History size={15} style={{ color: "var(--accent)" }} />
+                <strong>撤销记录 · {undoHistory.length}</strong>
+              </div>
+              <button className="icon-btn" onClick={() => setUndoModalOpen(false)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body">
+              {undoHistory.length === 0 ? (
+                <div className="muted" style={{ textAlign: "center", padding: 24 }}>
+                  暂无记忆修改记录
+                </div>
+              ) : (
+                <div className="inset-group">
+                  {undoHistory.map((entry) => {
+                    const meta = UNDO_KIND_LABEL[entry.action_kind] ?? {
+                      label: entry.action_kind,
+                      tone: "muted" as const,
+                    };
+                    return (
+                      <div key={entry.id} className="list-row">
+                        <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className={`tag ${meta.tone}`}>{meta.label}</span>
+                            <strong className="truncate" style={{ fontSize: 12.5 }}>{entry.summary}</strong>
+                          </div>
+                          <div className="muted mono" style={{ fontSize: 11 }}>
+                            {entry.timestamp.slice(0, 19).replace("T", " ")} · {entry.files.length} 个文件
+                          </div>
+                        </div>
+                        {entry.undone ? (
+                          <span className="tag muted" style={{ flexShrink: 0 }}>已撤销</span>
+                        ) : (
+                          <button
+                            className="btn sm"
+                            style={{ flexShrink: 0 }}
+                            disabled={undoingId === entry.id}
+                            onClick={async () => {
+                              setUndoingId(entry.id);
+                              try {
+                                await onUndoMutation(entry.id);
+                              } finally {
+                                setUndoingId(null);
+                              }
+                            }}
+                          >
+                            <RotateCcw size={11} /> {undoingId === entry.id ? "恢复中..." : "撤销"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <div className="modal-footer">
+              <span className="muted" style={{ fontSize: 11.5 }}>
+                保留最近 12 条项目级纠偏快照
+              </span>
+              <button className="btn sm" onClick={() => setUndoModalOpen(false)}>
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

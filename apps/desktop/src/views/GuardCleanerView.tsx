@@ -140,7 +140,7 @@ export function GuardCleanerView({
         <>
           {/* Multi-Agent Hook Strip */}
           <div>
-            <div className="group-caption">多 Agent 护栏钩子一键纳管（自动备份原配置）</div>
+            <div className="group-caption">Agent 护栏钩子</div>
             <div className="inset-group">
               {status.agent_hooks.map((h) => (
                 <div className="list-row" key={h.agent_id}>
@@ -204,7 +204,7 @@ export function GuardCleanerView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter") onCheckCommand(cmdInput);
                 }}
-                placeholder="输入任意命令测试拦截规则（回车立即检测）..."
+                placeholder="输入命令测试拦截规则..."
               />
               <button className="btn primary" onClick={() => onCheckCommand(cmdInput)}>
                 立即检测
@@ -271,7 +271,7 @@ export function GuardCleanerView({
           <div>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
               <span className="group-caption" style={{ paddingBottom: 0 }}>
-                护栏规则矩阵（支持逐条调整阻断 / 告警 / 关闭）
+                护栏规则
               </span>
               <button className="btn sm" onClick={() => setShowAddRule((v) => !v)}>
                 <Plus size={12} /> 新增自定义规则
@@ -283,13 +283,13 @@ export function GuardCleanerView({
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1.4fr", gap: 8 }}>
                   <input
                     className="mac-input"
-                    placeholder="规则名称（如：禁止直接发布 npm）"
+                    placeholder="规则名称"
                     value={newName}
                     onChange={(e) => setNewName(e.target.value)}
                   />
                   <input
                     className="mac-input mono"
-                    placeholder="正则表达式（如：\bnpm\s+publish\b）"
+                    placeholder="正则表达式"
                     value={newPattern}
                     onChange={(e) => setNewPattern(e.target.value)}
                   />
@@ -382,7 +382,7 @@ export function GuardCleanerView({
           {/* Black-Box Timeline */}
           <div>
             <div className="group-caption">
-              拦截黑匣子审计时间线（~/.config/cage/guard-events.jsonl）
+              拦截记录
             </div>
             <div className="inset-group">
               {status.guard_events.length === 0 ? (
@@ -459,7 +459,7 @@ export function GuardCleanerView({
                 const info = cacheCategoryLabel(c.category);
                 return {
                   id: c.category,
-                  label: `${info.label} · ${fmtBytes(c.bytes)}（点击筛选）`,
+                  label: `${info.label} · ${fmtBytes(c.bytes)}`,
                   value: c.bytes,
                   color: info.color,
                 };
@@ -515,7 +515,7 @@ export function GuardCleanerView({
                 <strong className="mono" style={{ color: "var(--ink-primary)" }}>
                   {selectedCacheIds.length}
                 </strong>{" "}
-                项（{fmtBytes(selectedBytes)}）
+                项 · {fmtBytes(selectedBytes)}
               </span>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button className="btn ghost sm" onClick={selectSafeDefaults}>
@@ -623,7 +623,7 @@ export function GuardCleanerView({
                         setConfirmClean(false);
                       }}
                     >
-                      确认清理 {selectedCacheIds.length} 项（{fmtBytes(selectedBytes)}）
+                      确认清理 {selectedCacheIds.length} 项 · {fmtBytes(selectedBytes)}
                     </button>
                     <button className="btn ghost sm" onClick={() => setConfirmClean(false)}>
                       取消
@@ -635,7 +635,7 @@ export function GuardCleanerView({
                     disabled={selectedCacheIds.length === 0}
                     onClick={() => setConfirmClean(true)}
                   >
-                    安全清理（{fmtBytes(selectedBytes)}）
+                    清理 {fmtBytes(selectedBytes)}
                   </button>
                 )}
               </div>

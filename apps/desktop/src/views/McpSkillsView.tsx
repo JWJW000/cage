@@ -224,13 +224,11 @@ export function McpSkillsView({
               { value: "skills", label: `规则与技能 (${hub.skills.length})` },
             ]}
           />
-          <span className="muted" style={{ fontSize: 12 }}>
-            {subTab === "agents"
-              ? `已自动发现 ${agents.length} 个 AI Agent（${runningAgentCount} 个运行中）· 点击卡片可查看或安全卸载`
-              : subTab === "mcp"
-              ? "支持热开关与一键卸载（自动备份原配置）"
-              : "支持点击查看详情、软链识别与安全卸载（移入 Cage 回收站）"}
-          </span>
+          {subTab === "agents" && (
+            <span className="muted" style={{ fontSize: 12 }}>
+              {agents.length} 个 Agent · {runningAgentCount} 运行中
+            </span>
+          )}
         </div>
 
         {/* TAB 1: Local Agents Panorama */}
@@ -355,7 +353,7 @@ export function McpSkillsView({
                     <strong className="mono" style={{ color: ctxPct > 12 ? "var(--amber)" : "var(--ink-primary)" }}>
                       {fmtTokens(hub.effective_tokens)}
                     </strong>{" "}
-                    / 200K 上下文（{ctxPct.toFixed(1)}%）
+                    / 200K · {ctxPct.toFixed(1)}%
                     {hub.tool_search_enabled && (
                       <span className="tag emerald" style={{ marginLeft: 8 }}>
                         已开启按需加载 · 省约 85%
@@ -369,7 +367,7 @@ export function McpSkillsView({
                     className="btn primary sm"
                     onClick={() => onOptimizeToolSearch(false)}
                   >
-                    <Zap size={12} /> 一键开启按需加载（省约 85% Token）
+                    <Zap size={12} /> 开启按需加载
                   </button>
                 )}
               </div>
@@ -450,7 +448,7 @@ export function McpSkillsView({
 
             {/* MCP Grouped List */}
             <div>
-              <div className="group-caption">已发现的本地 MCP 服务（点击查看详情或安全卸载）</div>
+              <div className="group-caption">本地 MCP 服务</div>
               <div className="inset-group">
                 {hub.servers.length === 0 ? (
                   <div className="list-row muted" style={{ justifyContent: "center", padding: 26 }}>
@@ -578,7 +576,7 @@ export function McpSkillsView({
         {subTab === "skills" && (
           <div>
             <div className="group-caption">
-              全局规则与 Agent 技能库（点击卡片可查看详情、软链指向或安全卸载）
+              规则与技能
             </div>
             {hub.skills.length === 0 ? (
               <div className="card muted" style={{ textAlign: "center", padding: 28 }}>
@@ -714,7 +712,7 @@ export function McpSkillsView({
           <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ fontWeight: 600, fontSize: 12.5, display: "flex", alignItems: "center", gap: 6 }}>
               <Trash2 size={13} style={{ color: "var(--coral)" }} />
-              <span>安全卸载计划（可恢复至 Cage 回收站）</span>
+              <span>卸载计划</span>
             </div>
 
             {loadingPlan ? (
@@ -751,7 +749,7 @@ export function McpSkillsView({
                   <>
                     <div className="kv-block">
                       <span className="kv-label">
-                        程序本体与 CLI（{agentPlan.program_items.length} 项 · {fmtBytes(agentPlan.total_program_bytes)}）
+                        程序本体 · {agentPlan.program_items.length} 项 · {fmtBytes(agentPlan.total_program_bytes)}
                       </span>
                       {agentPlan.program_items.length === 0 ? (
                         <div className="muted" style={{ fontSize: 12 }}>
@@ -796,7 +794,7 @@ export function McpSkillsView({
                           <div>
                             <div style={{ fontSize: 12, fontWeight: 500 }}>同时清理配置与记忆目录</div>
                             <div className="muted" style={{ fontSize: 11 }}>
-                              默认关闭以保留历史会话与规则（{agentPlan.config_items.length} 项 · {fmtBytes(agentPlan.total_config_bytes)}）
+                              {agentPlan.config_items.length} 项 · {fmtBytes(agentPlan.total_config_bytes)}
                             </div>
                           </div>
                           <MacToggle checked={removeAgentConfig} onChange={setRemoveAgentConfig} />

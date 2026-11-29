@@ -32,6 +32,37 @@ pub struct SkillRuleItem {
     pub size_bytes: u64,
     pub estimated_tokens: u32,
     pub summary: String,
+    #[serde(default)]
+    pub is_symlink: bool,
+    #[serde(default)]
+    pub symlink_target: Option<String>,
+    #[serde(default)]
+    pub uninstall_target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpUninstallResult {
+    pub source: String,
+    pub source_id: String,
+    pub name: String,
+    pub dry_run: bool,
+    pub config_path: String,
+    pub backup_path: Option<String>,
+    pub removed_from: Vec<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillUninstallResult {
+    pub name: String,
+    pub kind: String,
+    pub dry_run: bool,
+    pub target_path: String,
+    pub is_symlink: bool,
+    pub symlink_target: Option<String>,
+    pub size_bytes: u64,
+    pub trash_path: Option<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,6 +152,12 @@ fn default_sources() -> Vec<SourceSpec> {
             is_toml: false,
         },
         SourceSpec {
+            id: "zcode",
+            label: "ZCode",
+            path: home.join(".zcode").join("cli").join("config.json"),
+            is_toml: false,
+        },
+        SourceSpec {
             id: "pi",
             label: "Pi / Oh-My-Pi",
             path: home.join(".pi").join("agent").join("mcp.json"),
@@ -197,6 +234,20 @@ fn collect_json_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
         Ok(v) => v,
         Err(_) => return,
     };
+
+    if spec.id == "zcode" {
+        if let Some(map) = val
+            .get("mcp")
+            .and_then(|m| m.get("servers"))
+            .and_then(|v| v.as_object())
+        {
+            for (name, cfg) in map {
+                let entry_enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                out.push(json_entry_to_managed(spec, name, cfg, entry_enabled));
+            }
+        }
+        return;
+    }
 
     let active_key = if spec.id == "opencode" { "mcp" } else { "mcpServers" };
     for (key, enabled) in [(active_key, true), ("_cage_disabled_mcpServers", false)] {
@@ -382,7 +433,7 @@ fn quick_risk_flags(
 }
 
 /// Enable or disable an MCP server losslessly (JSON moves between `mcpServers` and `_cage_disabled_mcpServers`;
-/// Codex TOML sets `enabled = true/false`). Always backs up target config before modifying unless `dry_run`.
+/// OpenCode/ZCode toggles `enabled`; Codex TOML sets `enabled = true/false`). Always backs up target config before modifying unless `dry_run`.
 pub fn toggle_mcp_server(
     source_id: &str,
     name: &str,
@@ -390,11 +441,24 @@ pub fn toggle_mcp_server(
     dry_run: bool,
 ) -> Result<McpActionResult> {
     let spec = resolve_source(source_id)?;
-    toggle_mcp_at_path(&spec.path, spec.label, spec.is_toml, name, enable, dry_run)
+    toggle_mcp_at_path_for_source(&spec.path, spec.id, spec.label, spec.is_toml, name, enable, dry_run)
 }
 
+#[cfg(test)]
 pub(crate) fn toggle_mcp_at_path(
     path: &Path,
+    source_label: &str,
+    is_toml: bool,
+    name: &str,
+    enable: bool,
+    dry_run: bool,
+) -> Result<McpActionResult> {
+    toggle_mcp_at_path_for_source(path, "cursor", source_label, is_toml, name, enable, dry_run)
+}
+
+pub(crate) fn toggle_mcp_at_path_for_source(
+    path: &Path,
+    source_id: &str,
     source_label: &str,
     is_toml: bool,
     name: &str,
@@ -462,6 +526,53 @@ pub(crate) fn toggle_mcp_at_path(
     let obj = root
         .as_object_mut()
         .ok_or_else(|| CageError::Command("MCP config root is not a JSON object".into()))?;
+
+    // ZCode (`mcp.servers.<name>.enabled`) and OpenCode (`mcp.<name>.enabled`) support inline boolean flag
+    if source_id == "zcode" || source_id == "opencode" {
+        let entry_opt = if source_id == "zcode" {
+            obj.get_mut("mcp")
+                .and_then(|m| m.get_mut("servers"))
+                .and_then(|s| s.get_mut(name))
+                .and_then(|v| v.as_object_mut())
+        } else {
+            obj.get_mut("mcp")
+                .and_then(|m| m.get_mut(name))
+                .and_then(|v| v.as_object_mut())
+        };
+        let entry = entry_opt.ok_or_else(|| {
+            CageError::NotFound(format!("MCP server '{name}' not found in {source_label}"))
+        })?;
+        if dry_run {
+            return Ok(McpActionResult {
+                source: source_label.into(),
+                name: name.into(),
+                enabled: enable,
+                dry_run: true,
+                config_path: path.display().to_string(),
+                backup_path: None,
+                message: format!(
+                    "演练预览：将备份 {} 并设置 `{name}.enabled = {enable}`。",
+                    path.display()
+                ),
+            });
+        }
+        entry.insert("enabled".into(), json!(enable));
+        let backup = create_backup(path)?;
+        let pretty = serde_json::to_string_pretty(&root)?;
+        fs::write(path, format!("{pretty}\n"))?;
+        return Ok(McpActionResult {
+            source: source_label.into(),
+            name: name.into(),
+            enabled: enable,
+            dry_run: false,
+            config_path: path.display().to_string(),
+            backup_path: Some(backup),
+            message: format!(
+                "{} {source_label} 中的 MCP 服务「{name}」（已自动备份原配置）。",
+                if enable { "已启用" } else { "已停用" }
+            ),
+        });
+    }
 
     let (from_key, to_key) = if enable {
         ("_cage_disabled_mcpServers", "mcpServers")
@@ -544,6 +655,192 @@ pub(crate) fn toggle_mcp_at_path(
             "{} MCP server '{name}' in {source_label}.",
             if enable { "Enabled" } else { "Disabled" }
         ),
+    })
+}
+
+/// Permanently remove an MCP server definition from its tool config file (supporting JSON `mcpServers`,
+/// OpenCode `mcp`, ZCode `mcp.servers`, `_cage_disabled_mcpServers`, and Codex TOML `[mcp_servers]`).
+/// Always creates a timestamped backup in `~/.config/cage/backups/` before writing.
+pub fn uninstall_mcp_server(
+    source_id: &str,
+    name: &str,
+    dry_run: bool,
+) -> Result<McpUninstallResult> {
+    let spec = resolve_source(source_id)?;
+    uninstall_mcp_at_path(&spec.path, spec.id, spec.label, spec.is_toml, name, dry_run)
+}
+
+pub(crate) fn uninstall_mcp_at_path(
+    path: &Path,
+    source_id: &str,
+    source_label: &str,
+    is_toml: bool,
+    name: &str,
+    dry_run: bool,
+) -> Result<McpUninstallResult> {
+    if name.trim().is_empty() {
+        return Err(CageError::SafetyBlocked("MCP 服务名称不能为空".into()));
+    }
+    if !path.exists() {
+        return Err(CageError::NotFound(format!(
+            "未找到 {source_label} 的 MCP 配置文件：{}",
+            path.display()
+        )));
+    }
+
+    if is_toml {
+        let text = fs::read_to_string(path)?;
+        let mut doc: toml::Value = text
+            .parse()
+            .map_err(|e| CageError::Command(format!("TOML 解析失败 ({}): {e}", path.display())))?;
+        let has_entry = doc
+            .get("mcp_servers")
+            .and_then(|v| v.as_table())
+            .map(|t| t.contains_key(name))
+            .unwrap_or(false);
+        if !has_entry {
+            return Err(CageError::NotFound(format!(
+                "在 {source_label} 中未找到 MCP 服务「{name}」"
+            )));
+        }
+        if dry_run {
+            return Ok(McpUninstallResult {
+                source: source_label.into(),
+                source_id: source_id.into(),
+                name: name.into(),
+                dry_run: true,
+                config_path: path.display().to_string(),
+                backup_path: None,
+                removed_from: vec!["mcp_servers".into()],
+                message: format!(
+                    "演练预览：将备份 {} 并移除 [mcp_servers.{name}] 配置段。",
+                    path.display()
+                ),
+            });
+        }
+        let backup = create_backup(path)?;
+        if let Some(tbl) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
+            tbl.remove(name);
+        }
+        let rendered = toml::to_string_pretty(&doc)
+            .map_err(|e| CageError::Command(format!("TOML 序列化失败: {e}")))?;
+        fs::write(path, rendered)?;
+        return Ok(McpUninstallResult {
+            source: source_label.into(),
+            source_id: source_id.into(),
+            name: name.into(),
+            dry_run: false,
+            config_path: path.display().to_string(),
+            backup_path: Some(backup),
+            removed_from: vec!["mcp_servers".into()],
+            message: format!("已从 {source_label} 卸载 MCP 服务「{name}」（原配置已自动备份）。"),
+        });
+    }
+
+    // JSON config path (Standard mcpServers / OpenCode mcp / ZCode mcp.servers / _cage_disabled_mcpServers)
+    let text = fs::read_to_string(path)?;
+    let mut root: Value = serde_json::from_str(&text)?;
+    let obj = root
+        .as_object_mut()
+        .ok_or_else(|| CageError::Command("MCP 配置文件根节点不是合法 JSON 对象".into()))?;
+
+    let mut found_in: Vec<String> = Vec::new();
+    if source_id == "zcode" {
+        if obj
+            .get("mcp")
+            .and_then(|m| m.get("servers"))
+            .and_then(|s| s.as_object())
+            .map(|m| m.contains_key(name))
+            .unwrap_or(false)
+        {
+            found_in.push("mcp.servers".into());
+        }
+    } else {
+        let active_key = if source_id == "opencode" {
+            "mcp"
+        } else {
+            "mcpServers"
+        };
+        if obj
+            .get(active_key)
+            .and_then(|v| v.as_object())
+            .map(|m| m.contains_key(name))
+            .unwrap_or(false)
+        {
+            found_in.push(active_key.into());
+        }
+    }
+    if obj
+        .get("_cage_disabled_mcpServers")
+        .and_then(|v| v.as_object())
+        .map(|m| m.contains_key(name))
+        .unwrap_or(false)
+    {
+        found_in.push("_cage_disabled_mcpServers".into());
+    }
+
+    if found_in.is_empty() {
+        return Err(CageError::NotFound(format!(
+            "在 {source_label} ({}) 中未找到 MCP 服务「{name}」",
+            path.display()
+        )));
+    }
+
+    if dry_run {
+        return Ok(McpUninstallResult {
+            source: source_label.into(),
+            source_id: source_id.into(),
+            name: name.into(),
+            dry_run: true,
+            config_path: path.display().to_string(),
+            backup_path: None,
+            removed_from: found_in.clone(),
+            message: format!(
+                "演练预览：将备份 {} 并从 {} 中移除 MCP 服务「{name}」。",
+                path.display(),
+                found_in.join(" / ")
+            ),
+        });
+    }
+
+    let backup = create_backup(path)?;
+    if source_id == "zcode" {
+        if let Some(servers) = obj
+            .get_mut("mcp")
+            .and_then(|m| m.get_mut("servers"))
+            .and_then(|s| s.as_object_mut())
+        {
+            servers.remove(name);
+        }
+    } else {
+        let active_key = if source_id == "opencode" {
+            "mcp"
+        } else {
+            "mcpServers"
+        };
+        if let Some(m) = obj.get_mut(active_key).and_then(|v| v.as_object_mut()) {
+            m.remove(name);
+        }
+    }
+    if let Some(m) = obj
+        .get_mut("_cage_disabled_mcpServers")
+        .and_then(|v| v.as_object_mut())
+    {
+        m.remove(name);
+    }
+
+    let pretty = serde_json::to_string_pretty(&root)?;
+    fs::write(path, format!("{pretty}\n"))?;
+
+    Ok(McpUninstallResult {
+        source: source_label.into(),
+        source_id: source_id.into(),
+        name: name.into(),
+        dry_run: false,
+        config_path: path.display().to_string(),
+        backup_path: Some(backup),
+        removed_from: found_in,
+        message: format!("已从 {source_label} 卸载 MCP 服务「{name}」（原配置已自动备份）。"),
     })
 }
 
@@ -981,6 +1278,124 @@ pub fn enable_claude_tool_search(dry_run: bool) -> Result<String> {
     Ok("已开启 Claude Code 按需加载 MCP（ENABLE_TOOL_SEARCH = true），自动备份原配置。".into())
 }
 
+/// Compute recursive size of a file or directory without following symlinks.
+pub(crate) fn path_size_bytes(path: &Path) -> u64 {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return 0,
+    };
+    if meta.file_type().is_symlink() || meta.is_file() {
+        return meta.len();
+    }
+    let mut total = 0u64;
+    for entry in walkdir::WalkDir::new(path).follow_links(false).into_iter().flatten() {
+        if let Ok(m) = entry.metadata() {
+            if m.is_file() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+/// Safely quarantine a file or directory into `~/.config/cage/trash/<category>/` instead of permanent deletion.
+/// Uses atomic `fs::rename` on the same volume, with macOS `ditto` / copy fallback across volumes.
+pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Result<PathBuf> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        CageError::NotFound(format!("无法访问待移入回收站的目标 {}: {e}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(CageError::SafetyBlocked(
+            "内部安全检查：软链接应直接解除链接，不应移动目标本体".into(),
+        ));
+    }
+
+    let trash_dir = home.join(".config").join("cage").join("trash").join(category);
+    fs::create_dir_all(&trash_dir)?;
+
+    let raw_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".into());
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| if c == '/' || c == '\0' { '_' } else { c })
+        .collect();
+    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+    let mut dest = trash_dir.join(format!("{stamp}-{safe_name}"));
+    let mut seq = 1u32;
+    while dest.exists() {
+        dest = trash_dir.join(format!("{stamp}-{seq}-{safe_name}"));
+        seq += 1;
+    }
+
+    if fs::rename(path, &dest).is_ok() {
+        return Ok(dest);
+    }
+
+    // Cross-volume fallback (preserve macOS .app bundles & symlinks cleanly via /usr/bin/ditto, or cp -a on Linux)
+    if meta.is_dir() {
+        #[cfg(target_os = "macos")]
+        let status = Command::new("/usr/bin/ditto")
+            .arg(path)
+            .arg(&dest)
+            .status()
+            .map_err(|e| CageError::Command(format!("调用 ditto 迁移失败: {e}")))?;
+        #[cfg(not(target_os = "macos"))]
+        let status = Command::new("cp")
+            .arg("-a")
+            .arg(path)
+            .arg(&dest)
+            .status()
+            .map_err(|e| CageError::Command(format!("调用 cp 迁移失败: {e}")))?;
+        if !status.success() || !dest.exists() {
+            return Err(CageError::Command(format!(
+                "无法将 {} 备份迁移到回收站（权限不足或文件被占用）",
+                path.display()
+            )));
+        }
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::copy(path, &dest)?;
+        if !dest.exists() {
+            return Err(CageError::Command("文件备份到回收站失败".into()));
+        }
+        fs::remove_file(path)?;
+    }
+    Ok(dest)
+}
+
+fn known_global_rule_files(home: &Path) -> Vec<(&'static str, &'static str, PathBuf)> {
+    vec![
+        ("CLAUDE.md", "Claude Code", home.join(".claude").join("CLAUDE.md")),
+        ("AGENTS.md", "Codex CLI", home.join(".codex").join("AGENTS.md")),
+        ("AGENTS.md", "ZCode", home.join(".zcode").join("AGENTS.md")),
+        ("prompt-inject.md", "DeepSeek Harness", home.join(".dsh").join("prompt-inject.md")),
+        ("GEMINI.md", "Gemini CLI", home.join(".gemini").join("GEMINI.md")),
+    ]
+}
+
+fn known_rule_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("Antigravity", home.join(".gemini").join("config").join("rules")),
+        ("Cursor", home.join(".cursor").join("rules")),
+        ("Trae", home.join(".trae").join("rules")),
+    ]
+}
+
+fn known_skill_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("Claude Code", home.join(".claude").join("skills")),
+        ("Antigravity", home.join(".gemini").join("config").join("skills")),
+        ("Codex CLI", home.join(".codex").join("skills")),
+        ("通用技能池 (~/.agents)", home.join(".agents").join("skills")),
+        ("Pi / Oh-My-Pi", home.join(".pi").join("agent").join("skills")),
+        ("DeepSeek Harness", home.join(".dsh").join("skills")),
+        ("WorkBuddy AI", home.join(".workbuddy-ai").join("connectors").join("skills")),
+        ("Cursor", home.join(".cursor").join("skills")),
+    ]
+}
+
 /// Discover local Agent Rules (`CLAUDE.md`, `AGENTS.md`, `rules/*.md`) and Skills folders.
 pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
     let home = match dirs::home_dir() {
@@ -990,58 +1405,75 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
     let mut items = Vec::new();
 
     // Global rule files across all detected agents
-    let rule_files = [
-        ("CLAUDE.md", "Claude Code", home.join(".claude").join("CLAUDE.md")),
-        ("AGENTS.md", "Codex CLI", home.join(".codex").join("AGENTS.md")),
-        ("AGENTS.md", "ZCode", home.join(".zcode").join("AGENTS.md")),
-        ("prompt-inject.md", "DeepSeek Harness", home.join(".dsh").join("prompt-inject.md")),
-        ("GEMINI.md", "Gemini CLI", home.join(".gemini").join("GEMINI.md")),
-    ];
-    for (name, source, path) in rule_files {
-        if let Ok(meta) = fs::metadata(&path) {
-            if meta.is_file() {
-                let text = fs::read_to_string(&path).unwrap_or_default();
-                let summary = first_meaningful_line(&text);
-                let sz = meta.len();
-                items.push(SkillRuleItem {
-                    name: name.into(),
-                    source: source.into(),
-                    kind: "rule".into(),
-                    path: path.display().to_string(),
-                    size_bytes: sz,
-                    estimated_tokens: (sz / 4).max(1) as u32,
-                    summary,
-                });
+    for (name, source, path) in known_global_rule_files(&home) {
+        if let Ok(sym_meta) = fs::symlink_metadata(&path) {
+            let is_symlink = sym_meta.file_type().is_symlink();
+            let symlink_target = if is_symlink {
+                fs::read_link(&path).ok().map(|p| p.display().to_string())
+            } else {
+                None
+            };
+            if let Ok(meta) = fs::metadata(&path) {
+                if meta.is_file() {
+                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    let summary = first_meaningful_line(&text);
+                    let sz = meta.len();
+                    let path_str = path.display().to_string();
+                    items.push(SkillRuleItem {
+                        name: name.into(),
+                        source: source.into(),
+                        kind: "rule".into(),
+                        path: path_str.clone(),
+                        size_bytes: sz,
+                        estimated_tokens: (sz / 4).max(1) as u32,
+                        summary,
+                        is_symlink,
+                        symlink_target,
+                        uninstall_target: path_str,
+                    });
+                }
             }
         }
     }
 
     // Rule directories
-    let rule_dirs = [
-        ("Antigravity", home.join(".gemini").join("config").join("rules")),
-        ("Cursor", home.join(".cursor").join("rules")),
-        ("Trae", home.join(".trae").join("rules")),
-    ];
-    for (source, dir) in rule_dirs {
+    for (source, dir) in known_rule_dirs(&home) {
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if name.starts_with('.') {
+                    continue;
+                }
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                 if matches!(ext, "md" | "mdc") {
-                    let sz = e.metadata().map(|m| m.len()).unwrap_or(0);
+                    let sym_meta = fs::symlink_metadata(&p).ok();
+                    let is_symlink = sym_meta
+                        .as_ref()
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    let symlink_target = if is_symlink {
+                        fs::read_link(&p).ok().map(|t| t.display().to_string())
+                    } else {
+                        None
+                    };
+                    let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                     let text = fs::read_to_string(&p).unwrap_or_default();
-                    let name = p
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                    let path_str = p.display().to_string();
                     items.push(SkillRuleItem {
                         name,
                         source: source.into(),
                         kind: "rule".into(),
-                        path: p.display().to_string(),
+                        path: path_str.clone(),
                         size_bytes: sz,
                         estimated_tokens: (sz / 4).max(1) as u32,
                         summary: first_meaningful_line(&text),
+                        is_symlink,
+                        symlink_target,
+                        uninstall_target: path_str,
                     });
                 }
             }
@@ -1049,19 +1481,17 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
     }
 
     // Skill directories across all detected local agents
-    let skill_dirs = [
-        ("Claude Code", home.join(".claude").join("skills")),
-        ("Antigravity", home.join(".gemini").join("config").join("skills")),
-        ("Codex CLI", home.join(".codex").join("skills")),
-        ("通用技能池 (~/.agents)", home.join(".agents").join("skills")),
-        ("Pi / Oh-My-Pi", home.join(".pi").join("agent").join("skills")),
-        ("DeepSeek Harness", home.join(".dsh").join("skills")),
-        ("WorkBuddy AI", home.join(".workbuddy-ai").join("connectors").join("skills")),
-    ];
-    for (source, dir) in skill_dirs {
+    for (source, dir) in known_skill_dirs(&home) {
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
+                let name = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if name.starts_with('.') {
+                    continue;
+                }
                 if !p.is_dir() {
                     continue;
                 }
@@ -1069,12 +1499,18 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                 if !skill_md.exists() {
                     continue;
                 }
+                let sym_meta = fs::symlink_metadata(&p).ok();
+                let is_symlink = sym_meta
+                    .as_ref()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+                let symlink_target = if is_symlink {
+                    fs::read_link(&p).ok().map(|t| t.display().to_string())
+                } else {
+                    None
+                };
                 let sz = fs::metadata(&skill_md).map(|m| m.len()).unwrap_or(0);
                 let text = fs::read_to_string(&skill_md).unwrap_or_default();
-                let name = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
                 items.push(SkillRuleItem {
                     name,
                     source: source.into(),
@@ -1083,6 +1519,9 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                     size_bytes: sz,
                     estimated_tokens: (sz / 4).max(1) as u32,
                     summary: extract_skill_description(&text),
+                    is_symlink,
+                    symlink_target,
+                    uninstall_target: p.display().to_string(),
                 });
             }
         }
@@ -1090,6 +1529,213 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
 
     items.sort_by(|a, b| a.kind.cmp(&b.kind).then(a.name.cmp(&b.name)));
     items
+}
+
+/// Safely uninstall a discovered Skill directory (or symlink) or Rule file.
+/// Strict allowlist ensures only direct user skills/rules can be uninstalled; builtin/system paths are rejected.
+/// Symlinks are unlinked cleanly without deleting the referenced source directory; real directories/files are moved to `~/.config/cage/trash/skills/`.
+pub fn uninstall_skill_or_rule(path: &str, dry_run: bool) -> Result<SkillUninstallResult> {
+    let home = dirs::home_dir()
+        .ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
+    let expanded = if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(path)
+    };
+    uninstall_skill_at_path(&expanded, &home, dry_run)
+}
+
+pub(crate) fn uninstall_skill_at_path(
+    raw_path: &Path,
+    home: &Path,
+    dry_run: bool,
+) -> Result<SkillUninstallResult> {
+    // Reject path traversal components
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CageError::SafetyBlocked(
+            "安全拦截：路径包含非法上级目录引用 (..)".into(),
+        ));
+    }
+
+    // Protect builtin Antigravity / system application skills
+    let raw_str = raw_path.to_string_lossy();
+    if raw_str.contains("/builtin/skills") || raw_str.starts_with("/Applications/") {
+        return Err(CageError::SafetyBlocked(
+            "系统内置技能受保护，不可卸载".into(),
+        ));
+    }
+
+    // If caller passed `.../skills/<name>/SKILL.md`, resolve to the skill folder `.../skills/<name>`
+    let (target, kind) = if raw_path
+        .file_name()
+        .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
+        .unwrap_or(false)
+    {
+        let parent = raw_path
+            .parent()
+            .ok_or_else(|| CageError::SafetyBlocked("无法解析技能目录".into()))?;
+        (parent.to_path_buf(), "skill")
+    } else {
+        // Check if target is a direct child of a known skill directory or rule file/directory
+        let in_skill_dir = known_skill_dirs(home)
+            .into_iter()
+            .any(|(_, dir)| raw_path.parent() == Some(dir.as_path()));
+        (raw_path.to_path_buf(), if in_skill_dir { "skill" } else { "rule" })
+    };
+
+    // Strict allowlist check: target MUST be either
+    // 1) a direct non-hidden child of one of known_skill_dirs,
+    // 2) a direct .md/.mdc child of one of known_rule_dirs, OR
+    // 3) one of the exact known_global_rule_files.
+    let target_name = target
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if target_name.is_empty() || target_name.starts_with('.') {
+        return Err(CageError::SafetyBlocked(
+            "安全拦截：不允许卸载隐藏目录或根目录".into(),
+        ));
+    }
+
+    let allowed = if kind == "skill" {
+        known_skill_dirs(home)
+            .into_iter()
+            .any(|(_, dir)| target.parent() == Some(dir.as_path()))
+    } else {
+        let is_global_rule = known_global_rule_files(home)
+            .into_iter()
+            .any(|(_, _, p)| p == target);
+        let is_in_rule_dir = known_rule_dirs(home)
+            .into_iter()
+            .any(|(_, dir)| target.parent() == Some(dir.as_path()))
+            && matches!(
+                target.extension().and_then(|s| s.to_str()).unwrap_or(""),
+                "md" | "mdc"
+            );
+        is_global_rule || is_in_rule_dir
+    };
+
+    if !allowed {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全拦截：{} 不在受控的本地 Agent 技能或规则白名单目录中，已拒绝卸载",
+            target.display()
+        )));
+    }
+
+    let sym_meta = fs::symlink_metadata(&target).map_err(|_| {
+        CageError::NotFound(format!("目标不存在或已被移除：{}", target.display()))
+    })?;
+    let is_symlink = sym_meta.file_type().is_symlink();
+    let symlink_target = if is_symlink {
+        fs::read_link(&target).ok().map(|t| t.display().to_string())
+    } else {
+        None
+    };
+    let size_bytes = if is_symlink {
+        sym_meta.len()
+    } else {
+        path_size_bytes(&target)
+    };
+
+    // Detect if other agents symlink to this real skill directory so users know before removing
+    let mut referencing_agents: Vec<String> = Vec::new();
+    if !is_symlink && kind == "skill" {
+        if let Ok(target_canon) = fs::canonicalize(&target) {
+            for (src_label, dir) in known_skill_dirs(home) {
+                if let Ok(rd) = fs::read_dir(&dir) {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p == target {
+                            continue;
+                        }
+                        if fs::symlink_metadata(&p)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                        {
+                            if let Ok(resolved) = fs::canonicalize(&p) {
+                                if resolved == target_canon {
+                                    referencing_agents.push(src_label.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if dry_run {
+        let ref_note = if referencing_agents.is_empty() {
+            String::new()
+        } else {
+            format!("（注意：{} 中有软链指向此目录）", referencing_agents.join("、"))
+        };
+        let msg = if is_symlink {
+            format!(
+                "演练预览：将仅解除软链接 {}（源目录 {} 保持不动）。",
+                target.display(),
+                symlink_target.as_deref().unwrap_or("未知")
+            )
+        } else {
+            format!(
+                "演练预览：将{}「{}」移入 Cage 回收站（~/.config/cage/trash/skills/），可随时恢复。{}",
+                if kind == "skill" { "技能目录" } else { "规则文件" },
+                target_name,
+                ref_note
+            )
+        };
+        return Ok(SkillUninstallResult {
+            name: target_name,
+            kind: kind.into(),
+            dry_run: true,
+            target_path: target.display().to_string(),
+            is_symlink,
+            symlink_target,
+            size_bytes,
+            trash_path: None,
+            message: msg,
+        });
+    }
+
+    if is_symlink {
+        fs::remove_file(&target)?;
+        return Ok(SkillUninstallResult {
+            name: target_name.clone(),
+            kind: kind.into(),
+            dry_run: false,
+            target_path: target.display().to_string(),
+            is_symlink: true,
+            symlink_target: symlink_target.clone(),
+            size_bytes,
+            trash_path: None,
+            message: format!(
+                "已卸载软链{}「{}」（源文件 {} 未受影响）。",
+                if kind == "skill" { "技能" } else { "规则" },
+                target_name,
+                symlink_target.as_deref().unwrap_or("保留")
+            ),
+        });
+    }
+
+    let trash_dest = move_to_cage_trash(&target, home, "skills")?;
+    Ok(SkillUninstallResult {
+        name: target_name.clone(),
+        kind: kind.into(),
+        dry_run: false,
+        target_path: target.display().to_string(),
+        is_symlink: false,
+        symlink_target: None,
+        size_bytes,
+        trash_path: Some(trash_dest.display().to_string()),
+        message: format!(
+            "已卸载{}「{}」，已安全移入 Cage 回收站（可恢复）。",
+            if kind == "skill" { "技能" } else { "规则" },
+            target_name
+        ),
+    })
 }
 
 fn first_meaningful_line(text: &str) -> String {
@@ -1228,5 +1874,125 @@ mod tests {
         assert!(out.contains("http://127.0.0.1:4000/mcp"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstalls_mcp_across_json_opencode_zcode_and_toml_with_backup() {
+        let dir = std::env::temp_dir().join(format!("cage_mcp_uninstall_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Standard JSON (both active and disabled)
+        let std_cfg = dir.join("claude.json");
+        fs::write(
+            &std_cfg,
+            r#"{"mcpServers":{"keep":{"command":"node"},"rm_active":{"command":"npx"}},"_cage_disabled_mcpServers":{"rm_disabled":{"command":"py"}}}"#,
+        )
+        .unwrap();
+        let dry = uninstall_mcp_at_path(&std_cfg, "claude", "Claude Code", false, "rm_active", true).unwrap();
+        assert!(dry.dry_run);
+        assert!(fs::read_to_string(&std_cfg).unwrap().contains("rm_active"));
+
+        let res1 = uninstall_mcp_at_path(&std_cfg, "claude", "Claude Code", false, "rm_active", false).unwrap();
+        assert!(res1.backup_path.is_some());
+        let res2 = uninstall_mcp_at_path(&std_cfg, "claude", "Claude Code", false, "rm_disabled", false).unwrap();
+        assert_eq!(res2.removed_from, vec!["_cage_disabled_mcpServers".to_string()]);
+        let v: Value = serde_json::from_str(&fs::read_to_string(&std_cfg).unwrap()).unwrap();
+        assert!(v["mcpServers"]["keep"].is_object());
+        assert!(v["mcpServers"].get("rm_active").is_none());
+        assert!(v["_cage_disabled_mcpServers"].get("rm_disabled").is_none());
+
+        // 2. OpenCode (`mcp`)
+        let oc_cfg = dir.join("opencode.json");
+        fs::write(&oc_cfg, r#"{"mcp":{"a":{"command":["npx","a"]},"b":{"command":["npx","b"]}}}"#).unwrap();
+        uninstall_mcp_at_path(&oc_cfg, "opencode", "OpenCode", false, "a", false).unwrap();
+        let ov: Value = serde_json::from_str(&fs::read_to_string(&oc_cfg).unwrap()).unwrap();
+        assert!(ov["mcp"].get("a").is_none());
+        assert!(ov["mcp"].get("b").is_some());
+
+        // 3. ZCode (`mcp.servers`)
+        let zc_cfg = dir.join("zcode.json");
+        fs::write(&zc_cfg, r#"{"mcp":{"servers":{"x":{"command":"x"},"y":{"command":"y"}}}}"#).unwrap();
+        uninstall_mcp_at_path(&zc_cfg, "zcode", "ZCode", false, "x", false).unwrap();
+        let zv: Value = serde_json::from_str(&fs::read_to_string(&zc_cfg).unwrap()).unwrap();
+        assert!(zv["mcp"]["servers"].get("x").is_none());
+        assert!(zv["mcp"]["servers"].get("y").is_some());
+
+        // 4. Codex TOML (`[mcp_servers.<name>]` + nested `.env`)
+        let toml_cfg = dir.join("config.toml");
+        fs::write(
+            &toml_cfg,
+            "[mcp_servers.keep]\ncommand = \"node\"\n\n[mcp_servers.remove_me]\ncommand = \"npx\"\n\n[mcp_servers.remove_me.env]\nFOO = \"bar\"\n",
+        )
+        .unwrap();
+        uninstall_mcp_at_path(&toml_cfg, "codex", "Codex CLI", true, "remove_me", false).unwrap();
+        let parsed: toml::Value = fs::read_to_string(&toml_cfg).unwrap().parse().unwrap();
+        let tbl = parsed["mcp_servers"].as_table().unwrap();
+        assert!(tbl.contains_key("keep"));
+        assert!(!tbl.contains_key("remove_me"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn uninstalls_real_skill_symlink_skill_and_blocks_unsafe_paths() {
+        let fake_home = std::env::temp_dir().join(format!("cage_skill_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fake_home);
+
+        // Setup real skill, shared skill target, symlinked skill, and rule file
+        let real_skill = fake_home.join(".claude").join("skills").join("my-skill");
+        let shared_skill = fake_home.join(".agents").join("skills").join("shared-skill");
+        let sym_skill = fake_home.join(".claude").join("skills").join("shared-skill");
+        let rule_file = fake_home.join(".gemini").join("config").join("rules").join("custom.md");
+        let secret_file = fake_home.join(".ssh").join("id_ed25519");
+
+        fs::create_dir_all(&real_skill).unwrap();
+        fs::create_dir_all(&shared_skill).unwrap();
+        fs::create_dir_all(rule_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(secret_file.parent().unwrap()).unwrap();
+        fs::write(real_skill.join("SKILL.md"), "# My Skill\ndescription: test\n").unwrap();
+        fs::write(shared_skill.join("SKILL.md"), "# Shared Skill\n").unwrap();
+        fs::write(&rule_file, "# Rule\n").unwrap();
+        fs::write(&secret_file, "PRIVATE").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&shared_skill, &sym_skill).unwrap();
+
+        // Dry run keeps real skill intact
+        let dry = uninstall_skill_at_path(&real_skill.join("SKILL.md"), &fake_home, true).unwrap();
+        assert!(dry.dry_run);
+        assert!(real_skill.exists());
+
+        // Real uninstall moves skill dir to trash
+        let res = uninstall_skill_at_path(&real_skill.join("SKILL.md"), &fake_home, false).unwrap();
+        assert!(!real_skill.exists());
+        assert!(PathBuf::from(res.trash_path.unwrap()).join("SKILL.md").exists());
+
+        // Symlink uninstall ONLY removes symlink, NEVER deletes shared target!
+        #[cfg(unix)]
+        {
+            let sres = uninstall_skill_at_path(&sym_skill.join("SKILL.md"), &fake_home, false).unwrap();
+            assert!(sres.is_symlink);
+            assert!(fs::symlink_metadata(&sym_skill).is_err());
+            assert!(shared_skill.join("SKILL.md").exists());
+        }
+
+        // Rule uninstall moves single rule file to trash, keeping rules/ dir intact
+        let rres = uninstall_skill_at_path(&rule_file, &fake_home, false).unwrap();
+        assert!(!rule_file.exists());
+        assert!(rule_file.parent().unwrap().exists());
+        assert!(PathBuf::from(rres.trash_path.unwrap()).exists());
+
+        // Safety blocks: secret file, root skills dir, traversal, builtin skills
+        assert!(uninstall_skill_at_path(&secret_file, &fake_home, false).is_err());
+        assert!(uninstall_skill_at_path(&fake_home.join(".claude").join("skills"), &fake_home, false).is_err());
+        assert!(uninstall_skill_at_path(&fake_home.join(".claude/skills/../CLAUDE.md"), &fake_home, false).is_err());
+        assert!(uninstall_skill_at_path(
+            &fake_home.join(".gemini/antigravity/builtin/skills/plugin/SKILL.md"),
+            &fake_home,
+            false
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&fake_home);
     }
 }

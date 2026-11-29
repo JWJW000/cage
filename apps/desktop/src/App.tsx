@@ -15,11 +15,19 @@ import {
   X,
 } from "lucide-react";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
-import { DEMO_LICENSE, DEMO_MEMORY_DETAIL, DEMO_SNAPSHOT } from "./demoData";
+import {
+  buildDemoAgentUninstallPlan,
+  DEMO_LICENSE,
+  DEMO_MEMORY_DETAIL,
+  DEMO_SNAPSHOT,
+} from "./demoData";
 import type {
+  AgentUninstallPlan,
+  AgentUninstallResult,
   CageConfig,
   CleanResult,
   CostReport,
+  DetectedAgent,
   GuardRuleInfo,
   GuardVerdict,
   HookInstallResult,
@@ -28,12 +36,16 @@ import type {
   ManagedMcpServer,
   McpActionResult,
   McpSyncResult,
+  McpUninstallResult,
+  MemoryLineEditResult,
   ProjectMemoryDetail,
+  SkillRuleItem,
+  SkillUninstallResult,
   StatusSnapshot,
 } from "./types";
 import { fmtBytes, fmtMoney } from "./utils";
 import { BillingView } from "./views/BillingView";
-import { GuardCleanerView } from "./views/GuardCleanerView";
+import { GuardCleanerView, type GuardTab } from "./views/GuardCleanerView";
 import { McpSkillsView } from "./views/McpSkillsView";
 import { MemoryView } from "./views/MemoryView";
 import { OverviewView } from "./views/OverviewView";
@@ -96,6 +108,7 @@ export default function App() {
   const [costWindow, setCostWindow] = useState<string>("30");
   const [allCostReport, setAllCostReport] = useState<CostReport | null>(null);
   const [guardVerdict, setGuardVerdict] = useState<GuardVerdict | null>(null);
+  const [guardTab, setGuardTab] = useState<GuardTab>("guard");
 
   // Project Memory state
   const [selectedProjectPath, setSelectedProjectPath] = useState<string>(() =>
@@ -112,6 +125,7 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<ToastMsg | null>(null);
   const toastTimer = useRef<number | null>(null);
+  const scrollContentRef = useRef<HTMLDivElement | null>(null);
 
   const showToast = useCallback((text: string, tone: ToastMsg["tone"] = "ok") => {
     setToast({ text, tone });
@@ -368,6 +382,47 @@ export default function App() {
     }
   }, [selectedProjectPath, showToast]);
 
+  const handleTestLlm = useCallback(async () => {
+    if (IS_DEMO) {
+      showToast("演示模式：LLM 接口连通性测试通过（142ms）");
+      return;
+    }
+    try {
+      const msg = await invoke<string>("test_llm_config");
+      showToast(msg);
+    } catch (e) {
+      showToast(`连通性测试失败：${String(e)}`, "err");
+    }
+  }, [showToast]);
+
+  const handleRemoveMemoryLine = useCallback(
+    async (sourcePath: string, lineNumber: number, dryRun: boolean) => {
+      if (IS_DEMO) {
+        showToast(
+          dryRun
+            ? `演练预览：将备份原文档并删除第 ${lineNumber} 行幻觉描述`
+            : `已安全删除第 ${lineNumber} 行并自动备份原文档`
+        );
+        return;
+      }
+      try {
+        const res = await invoke<MemoryLineEditResult>("remove_memory_fact_line", {
+          sourcePath,
+          lineNumber,
+          dryRun,
+        });
+        showToast(res.message);
+        if (!dryRun && selectedProjectPath) {
+          await loadProjectMemory(selectedProjectPath);
+          await refresh(true);
+        }
+      } catch (e) {
+        showToast(`删除行失败：${String(e)}`, "err");
+      }
+    },
+    [loadProjectMemory, refresh, selectedProjectPath, showToast]
+  );
+
   const handleToggleAutostart = useCallback(
     async (enabled: boolean) => {
       if (IS_DEMO) {
@@ -608,6 +663,151 @@ export default function App() {
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`优化配置失败：${String(e)}`, "err");
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handleUninstallMcp = useCallback(
+    async (srv: ManagedMcpServer, dryRun: boolean): Promise<boolean> => {
+      if (IS_DEMO) {
+        if (dryRun) {
+          showToast(
+            `演练预览：将备份 ${srv.config_path} 并移除 ${srv.source} 中的 MCP「${srv.name}」`,
+            "info"
+          );
+          return true;
+        }
+        setStatus((prev) => {
+          if (!prev) return prev;
+          const servers = prev.mcp_overview.servers.filter(
+            (s) => !(s.source_id === srv.source_id && s.name === srv.name)
+          );
+          return {
+            ...prev,
+            mcp_overview: {
+              ...prev.mcp_overview,
+              servers,
+              enabled_count: servers.filter((s) => s.enabled).length,
+            },
+          };
+        });
+        showToast(`已从 ${srv.source} 卸载 MCP「${srv.name}」（原配置已自动备份）`);
+        return true;
+      }
+      try {
+        const res = await invoke<McpUninstallResult>("uninstall_mcp", {
+          sourceId: srv.source_id,
+          name: srv.name,
+          dryRun,
+        });
+        showToast(res.message, dryRun ? "info" : "ok");
+        if (!dryRun) await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`卸载 MCP 失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handleUninstallSkill = useCallback(
+    async (item: SkillRuleItem, dryRun: boolean): Promise<boolean> => {
+      const targetPath = item.uninstall_target || item.path;
+      if (IS_DEMO) {
+        if (dryRun) {
+          showToast(
+            item.is_symlink
+              ? `演练预览：将仅解除软链 ${targetPath}（源目录保持不动）`
+              : `演练预览：将「${item.name}」移入 ~/.config/cage/trash/skills/（可恢复）`,
+            "info"
+          );
+          return true;
+        }
+        setStatus((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            mcp_overview: {
+              ...prev.mcp_overview,
+              skills: prev.mcp_overview.skills.filter((s) => s.path !== item.path),
+            },
+          };
+        });
+        showToast(
+          item.is_symlink
+            ? `已解除软链技能「${item.name}」（源目录未受影响）`
+            : `已卸载「${item.name}」并安全移入 Cage 回收站`
+        );
+        return true;
+      }
+      try {
+        const res = await invoke<SkillUninstallResult>("uninstall_skill", {
+          path: targetPath,
+          dryRun,
+        });
+        showToast(res.message, dryRun ? "info" : "ok");
+        if (!dryRun) await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`卸载失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handleLoadAgentUninstallPlan = useCallback(
+    async (agent: DetectedAgent): Promise<AgentUninstallPlan | null> => {
+      if (IS_DEMO) {
+        return buildDemoAgentUninstallPlan(agent);
+      }
+      if (!IS_TAURI) return null;
+      try {
+        return await invoke<AgentUninstallPlan>("get_agent_uninstall_plan", {
+          agentId: agent.id,
+        });
+      } catch (e) {
+        showToast(`扫描卸载计划失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleUninstallAgent = useCallback(
+    async (agent: DetectedAgent, removeConfig: boolean, dryRun: boolean): Promise<boolean> => {
+      if (IS_DEMO) {
+        if (dryRun) {
+          showToast(
+            `演练预览：将为「${agent.name}」卸载程序${removeConfig ? "及专属配置目录" : "（保留配置目录）"}`,
+            "info"
+          );
+          return true;
+        }
+        setStatus((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            detected_agents: prev.detected_agents.filter((a) => a.id !== agent.id),
+          };
+        });
+        showToast(`已完成「${agent.name}」卸载（已移入 Cage 回收站可恢复）`);
+        return true;
+      }
+      try {
+        const res = await invoke<AgentUninstallResult>("uninstall_agent", {
+          agentId: agent.id,
+          removeConfig,
+          dryRun,
+        });
+        showToast(res.message, dryRun ? "info" : "ok");
+        if (!dryRun) await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`卸载 Agent 失败：${String(e)}`, "err");
+        return false;
       }
     },
     [refresh, showToast]
@@ -879,7 +1079,10 @@ export default function App() {
           id: "goto-cleaner",
           label: `前往清理本地 AI 与开发缓存（可安全释放 ${fmtBytes(status.cleaner.safe_reclaimable_bytes)}）`,
           meta: "空间清理",
-          run: () => setView("guard"),
+          run: () => {
+            setGuardTab("cleaner");
+            setView("guard");
+          },
         });
       }
     }
@@ -896,7 +1099,8 @@ export default function App() {
     ? status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts
     : 0;
 
-  const isSplitPaneView = view === "memory" || view === "runtime" || view === "billing";
+  const isSplitPaneView =
+    view === "memory" || view === "runtime" || view === "billing" || view === "mcp";
 
   return (
     <div className="app-shell">
@@ -1054,16 +1258,22 @@ export default function App() {
           </div>
         </header>
 
-        <div className="workspace-body">
+        <div
+          className="workspace-body"
+          onScrollCapture={(e) => {
+            const t = e.target;
+            if (
+              t instanceof HTMLElement &&
+              (t.classList.contains("scroll-content") || t.classList.contains("split-main"))
+            ) {
+              setScrolled(t.scrollTop > 4);
+            }
+          }}
+        >
           <div
+            ref={scrollContentRef}
             key={view}
-            className="scroll-content"
-            style={isSplitPaneView ? { overflow: "hidden" } : undefined}
-            onScroll={(e) => {
-              if (!isSplitPaneView) {
-                setScrolled(e.currentTarget.scrollTop > 4);
-              }
-            }}
+            className={`scroll-content ${isSplitPaneView ? "split-host" : ""}`}
           >
             {!status ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1094,6 +1304,8 @@ export default function App() {
                     onSelectProject={setSelectedProjectPath}
                     onReloadProject={() => loadProjectMemory(selectedProjectPath)}
                     onDistillWithLlm={handleDistillWithLlm}
+                    onTestLlm={handleTestLlm}
+                    onRemoveLine={handleRemoveMemoryLine}
                     onPinFact={handlePinFact}
                     onDismissFact={handleDismissFact}
                     onSaveConfig={handleSaveConfig}
@@ -1131,8 +1343,12 @@ export default function App() {
                   <McpSkillsView
                     status={status}
                     onToggleMcp={handleToggleMcp}
+                    onUninstallMcp={handleUninstallMcp}
                     onSyncMcp={handleSyncMcp}
                     onOptimizeToolSearch={handleOptimizeToolSearch}
+                    onUninstallSkill={handleUninstallSkill}
+                    onLoadAgentUninstallPlan={handleLoadAgentUninstallPlan}
+                    onUninstallAgent={handleUninstallAgent}
                     onOpenPath={handleOpenFolder}
                   />
                 )}
@@ -1140,6 +1356,12 @@ export default function App() {
                 {view === "guard" && (
                   <GuardCleanerView
                     status={status}
+                    activeTab={guardTab}
+                    onTabChange={(t) => {
+                      setGuardTab(t);
+                      setScrolled(false);
+                      scrollContentRef.current?.scrollTo({ top: 0 });
+                    }}
                     guardVerdict={guardVerdict}
                     onCheckCommand={handleCheckCommand}
                     onInstallAgentHook={handleInstallAgentHook}
@@ -1150,6 +1372,7 @@ export default function App() {
                     onCleanCaches={handleCleanCaches}
                     onRescanCaches={() => refresh(false)}
                     onAutoFix={handleAutoFix}
+                    onOpenPath={handleOpenFolder}
                     onCopy={handleCopy}
                   />
                 )}

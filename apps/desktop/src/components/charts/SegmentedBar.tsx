@@ -11,6 +11,7 @@ interface Props {
   height?: number;
   highlightId?: string | null;
   onHover?: (id: string | null) => void;
+  onSelect?: (id: string) => void;
 }
 
 export function SegmentedBar({
@@ -19,6 +20,7 @@ export function SegmentedBar({
   height = 14,
   highlightId,
   onHover,
+  onSelect,
 }: Props) {
   const sum = segments.reduce((a, s) => a + s.value, 0);
   const denom = Math.max(1, totalCapacity ?? sum);
@@ -45,6 +47,7 @@ export function SegmentedBar({
             key={seg.id}
             title={seg.label}
             onMouseEnter={() => onHover?.(seg.id)}
+            onClick={() => onSelect?.(seg.id)}
             style={{
               width: `${pct}%`,
               height: "100%",
@@ -52,7 +55,7 @@ export function SegmentedBar({
               background: seg.color,
               opacity: dimmed ? 0.35 : 1,
               transition: "opacity 140ms ease, width 300ms cubic-bezier(0.22, 1, 0.36, 1)",
-              cursor: onHover ? "pointer" : "default",
+              cursor: onHover || onSelect ? "pointer" : "default",
             }}
           />
         );

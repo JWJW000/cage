@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -12,7 +12,9 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { MemoryGraphCanvas } from "../components/charts/MemoryGraphCanvas";
 import { RingGauge } from "../components/charts/RingGauge";
@@ -44,6 +46,8 @@ interface Props {
   onSelectProject: (path: string) => void;
   onReloadProject: () => void;
   onDistillWithLlm: () => void;
+  onTestLlm: () => void;
+  onRemoveLine: (sourcePath: string, lineNumber: number, dryRun: boolean) => void;
   onPinFact: (factId: string, pinned: boolean) => void;
   onDismissFact: (factId: string, dismissed: boolean) => void;
   onSaveConfig: (next: CageConfig) => void;
@@ -83,6 +87,8 @@ export function MemoryView({
   onSelectProject,
   onReloadProject,
   onDistillWithLlm,
+  onTestLlm,
+  onRemoveLine,
   onPinFact,
   onDismissFact,
   onSaveConfig,
@@ -95,6 +101,11 @@ export function MemoryView({
   const [query, setQuery] = useState("");
   const [selectedFact, setSelectedFact] = useState<MemoryFact | null>(null);
   const [showLlmPanel, setShowLlmPanel] = useState(false);
+  const [confirmDeleteLine, setConfirmDeleteLine] = useState(false);
+
+  useEffect(() => {
+    setConfirmDeleteLine(false);
+  }, [selectedFact?.id]);
 
   const projects = status.memory_overview.projects;
   const llm = status.config.llm;
@@ -169,18 +180,8 @@ export function MemoryView({
     (detail?.summary.hallucinated_count ?? 0) + (detail?.summary.conflict_count ?? 0);
 
   return (
-    <div style={{ display: "flex", flex: 1, minHeight: 0, margin: "-6px -22px -28px" }}>
-      <div
-        style={{
-          flex: 1,
-          minWidth: 0,
-          overflowY: "auto",
-          padding: "6px 22px 28px",
-          display: "flex",
-          flexDirection: "column",
-          gap: 14,
-        }}
-      >
+    <div className="split-pane">
+      <div className="split-main">
         {/* Top Project Bar */}
         <div
           style={{
@@ -268,38 +269,46 @@ export function MemoryView({
                 </button>
               ))}
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1.3fr 1fr 1fr", gap: 8 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(175px, 1fr))", gap: 8 }}>
               <input
                 className="mac-input mono"
+                style={{ minWidth: 0 }}
                 placeholder="接口地址（如 https://api.deepseek.com/v1）"
                 value={llm.base_url}
                 onChange={(e) => updateLlm({ base_url: e.target.value, enabled: true })}
               />
               <input
                 className="mac-input mono"
+                style={{ minWidth: 0 }}
                 placeholder="模型名（如 deepseek-chat）"
                 value={llm.model}
                 onChange={(e) => updateLlm({ model: e.target.value, enabled: true })}
               />
               <input
                 className="mac-input mono"
+                style={{ minWidth: 0 }}
                 type="password"
                 placeholder="API Key（本地 Ollama 可留空）"
                 value={llm.api_key}
                 onChange={(e) => updateLlm({ api_key: e.target.value, enabled: true })}
               />
             </div>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5, gap: 8, flexWrap: "wrap" }}>
               <span className="muted">
                 密钥仅保存在本机 0600 权限配置文件中，默认直连请求不经过代理
               </span>
-              <label style={{ display: "inline-flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
-                <span className="secondary">允许走系统代理</span>
-                <MacToggle
-                  checked={llm.use_proxy}
-                  onChange={(v) => updateLlm({ use_proxy: v })}
-                />
-              </label>
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 7, cursor: "pointer" }}>
+                  <span className="secondary">允许走代理</span>
+                  <MacToggle
+                    checked={llm.use_proxy}
+                    onChange={(v) => updateLlm({ use_proxy: v })}
+                  />
+                </label>
+                <button className="btn sm" onClick={onTestLlm}>
+                  <Zap size={12} /> 测试连通
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -633,14 +642,15 @@ export function MemoryView({
                           className="list-row"
                           style={{ flexDirection: "column", alignItems: "stretch", gap: 8, padding: "12px 14px" }}
                         >
-                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                            <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                              <AlertTriangle size={14} style={{ color: "var(--coral)" }} />
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0 }}>
+                              <AlertTriangle size={14} style={{ color: "var(--coral)", flexShrink: 0 }} />
                               <strong>{c.topic}</strong>
                               <span className="muted" style={{ fontSize: 12 }}>{c.explanation}</span>
                             </div>
                             <button
                               className="btn ghost sm"
+                              style={{ flexShrink: 0 }}
                               onClick={() =>
                                 onCopy(
                                   `项目存在记忆文档冲突（${c.topic}）：「${c.left_label}」写的是“${c.left_claim}”，而「${c.right_label}」写的是“${c.right_claim}”。请核对当前仓库实际代码并统一修正过时文档。`,
@@ -651,7 +661,10 @@ export function MemoryView({
                               <Copy size={11} /> 复制纠偏指令
                             </button>
                           </div>
-                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                          <div
+                            className="conflict-compare-grid"
+                            style={activeFact ? { gridTemplateColumns: "1fr" } : undefined}
+                          >
                             <div className="kv-code">
                               <div className="muted" style={{ fontSize: 10.5, marginBottom: 3 }}>{c.left_label}</div>
                               {c.left_claim}
@@ -766,6 +779,7 @@ export function MemoryView({
                         </div>
                         <button
                           className="btn ghost sm"
+                          style={{ flexShrink: 0 }}
                           onClick={() => onOpenPath(s.path)}
                         >
                           <FolderOpen size={12} /> 打开
@@ -795,7 +809,7 @@ export function MemoryView({
                               </div>
                             </div>
                           </div>
-                          <span className="tag muted">
+                          <span className="tag muted" style={{ flexShrink: 0 }}>
                             {ev.kind === "git_doc_edit"
                               ? "Git 变更"
                               : ev.kind === "codex_memory"
@@ -869,12 +883,45 @@ export function MemoryView({
               </div>
             )}
 
-            <div className="kv-block">
-              <span className="kv-label">记忆原文节选</span>
-              <div className="kv-code" style={{ fontFamily: "var(--font-sans)", lineHeight: 1.55 }}>
-                {activeFact.detail}
+            {activeFact.context_lines && activeFact.context_lines.length > 0 ? (
+              <div className="kv-block">
+                <span className="kv-label">原文档上下文（±2 行）</span>
+                <div className="kv-code" style={{ padding: "6px 0", overflowX: "auto", whiteSpace: "normal" }}>
+                  {activeFact.context_lines.map((cl) => (
+                    <div
+                      key={cl.line_number}
+                      style={{
+                        display: "flex",
+                        gap: 8,
+                        padding: "2px 9px",
+                        background: cl.is_match
+                          ? activeFact.status === "hallucinated"
+                            ? "var(--coral-soft)"
+                            : "var(--accent-soft)"
+                          : "transparent",
+                        color: cl.is_match ? "var(--ink-primary)" : "var(--ink-tertiary)",
+                        fontSize: 11,
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      <span style={{ width: 28, textAlign: "right", flexShrink: 0, opacity: 0.65 }}>
+                        {cl.line_number}
+                      </span>
+                      <span style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+                        {cl.text || " "}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
+            ) : (
+              <div className="kv-block">
+                <span className="kv-label">记忆原文节选</span>
+                <div className="kv-code" style={{ fontFamily: "var(--font-sans)", lineHeight: 1.55 }}>
+                  {activeFact.detail}
+                </div>
+              </div>
+            )}
 
             <div className="kv-block">
               <span className="kv-label">来源文件</span>
@@ -883,6 +930,44 @@ export function MemoryView({
                 {activeFact.line_number ? ` : 第 ${activeFact.line_number} 行` : ""}
               </div>
             </div>
+
+            {confirmDeleteLine && activeFact.line_number && (
+              <div
+                className="kv-code"
+                style={{
+                  borderColor: "var(--coral-border)",
+                  background: "var(--coral-soft)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ fontFamily: "var(--font-sans)", fontSize: 12, color: "var(--coral)" }}>
+                  确认删除第 {activeFact.line_number} 行？（会自动备份原文档到 ~/.config/cage/backups/memory/）
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="btn sm"
+                    onClick={() => onRemoveLine(activeFact.source_path, activeFact.line_number!, true)}
+                  >
+                    演练预览
+                  </button>
+                  <button
+                    className="btn danger sm"
+                    onClick={() => {
+                      onRemoveLine(activeFact.source_path, activeFact.line_number!, false);
+                      setConfirmDeleteLine(false);
+                      setSelectedFact(null);
+                    }}
+                  >
+                    确认删除并备份
+                  </button>
+                  <button className="btn ghost sm" onClick={() => setConfirmDeleteLine(false)}>
+                    取消
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
               <button
@@ -905,10 +990,21 @@ export function MemoryView({
                   <Copy size={12} /> 复制纠偏提示词
                 </button>
               )}
+              {activeFact.line_number &&
+                (activeFact.source_kind === "instruction" || activeFact.source_kind === "doc") &&
+                (activeFact.status === "hallucinated" || activeFact.status === "stale") && (
+                  <button
+                    className="btn danger sm"
+                    onClick={() => setConfirmDeleteLine((v) => !v)}
+                  >
+                    <Trash2 size={12} /> 删除该行
+                  </button>
+                )}
               <button
                 className="btn ghost sm"
                 onClick={() => {
                   onDismissFact(activeFact.id, true);
+                  setConfirmDeleteLine(false);
                   setSelectedFact(null);
                 }}
               >

@@ -1,4 +1,10 @@
-import type { LicenseState, ProjectMemoryDetail, StatusSnapshot } from "./types";
+import type {
+  AgentUninstallPlan,
+  DetectedAgent,
+  LicenseState,
+  ProjectMemoryDetail,
+  StatusSnapshot,
+} from "./types";
 
 /**
  * Clean realistic fixture used ONLY when opening Vite preview in a browser with `?demo=1`
@@ -323,6 +329,42 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         detail: "建议开启 Cage 主动护栏，仅在受信任会话中按需启用高权限 MCP。",
         remediation: "前往「护栏与清理」开启主动护栏，或在闲置时关闭该 MCP 开关。",
       },
+      {
+        id: "AUD-ENV-01",
+        category: "凭据防泄露",
+        severity: "medium",
+        title: "仓库 .gitignore 未显式忽略 .env.local",
+        target: "~/workPlace/saas-web",
+        detail: "AI Agent 自动执行 git add . 时可能意外暂存本地密钥文件。",
+        remediation: "将 .env*.local 加入 .gitignore 规则",
+      },
+      {
+        id: "AUD-DOCKER-01",
+        category: "容器卫生",
+        severity: "low",
+        title: "存在长期停止的遗留 Docker 容器占用磁盘层",
+        target: "legacy-worker (Exited 2 weeks ago)",
+        detail: "建议定期执行 docker container prune 释放悬空读写层。",
+        remediation: "docker container prune -f",
+      },
+      {
+        id: "AUD-SSH-01",
+        category: "SSH 权限",
+        severity: "low",
+        title: "SSH config 权限为 644，建议收紧为 600",
+        target: "~/.ssh/config",
+        detail: "收紧 ~/.ssh/config 权限可避免本地其他用户读取主机别名与端口信息。",
+        remediation: "chmod 600 ~/.ssh/config",
+      },
+      {
+        id: "AUD-MCP-09",
+        category: "上下文效率",
+        severity: "low",
+        title: "Claude Code 尚未开启 MCP 工具按需加载",
+        target: "~/.claude/settings.json",
+        detail: "开启 ENABLE_TOOL_SEARCH 后可减少约 85% 的常驻工具描述 Token 消耗。",
+        remediation: "前往「Agent 与 MCP」一键开启按需加载",
+      },
     ],
     mcp_servers: [],
     ai_processes: [
@@ -459,6 +501,9 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         size_bytes: 3420,
         estimated_tokens: 855,
         summary: "全局编程规范、代码审查清单与常用工作流约定",
+        is_symlink: false,
+        symlink_target: null,
+        uninstall_target: "~/.claude/CLAUDE.md",
       },
       {
         name: "AGENTS.md",
@@ -468,6 +513,9 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         size_bytes: 1840,
         estimated_tokens: 460,
         summary: "Codex 代理默认架构风格、测试要求与提交规范",
+        is_symlink: false,
+        symlink_target: null,
+        uninstall_target: "~/.codex/AGENTS.md",
       },
       {
         name: "direct-first.md",
@@ -477,6 +525,9 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         size_bytes: 980,
         estimated_tokens: 245,
         summary: "网络与代理使用规范（直连优先，防止隐式继承代理）",
+        is_symlink: false,
+        symlink_target: null,
+        uninstall_target: "~/.gemini/config/rules/direct-first.md",
       },
       {
         name: "ego-browser",
@@ -486,17 +537,32 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         size_bytes: 5120,
         estimated_tokens: 1280,
         summary: "使用登录态浏览器执行网站交互、数据提取与 QA 调试",
+        is_symlink: true,
+        symlink_target: "~/.local/share/ego/ego-skills",
+        uninstall_target: "~/.gemini/config/skills/ego-browser",
+      },
+      {
+        name: "orca-cli",
+        source: "通用技能池 (~/.agents)",
+        kind: "skill",
+        path: "~/.agents/skills/orca-cli/SKILL.md",
+        size_bytes: 6240,
+        estimated_tokens: 1560,
+        summary: "通过 orca CLI 操作多 Worktree、终端和嵌入式浏览器",
+        is_symlink: false,
+        symlink_target: null,
+        uninstall_target: "~/.agents/skills/orca-cli",
       },
     ],
   },
   cleaner: {
-    total_reclaimable_bytes: 1_986_000_000,
-    safe_reclaimable_bytes: 1_180_000_000,
+    total_reclaimable_bytes: 7_426_000_000,
+    safe_reclaimable_bytes: 5_210_000_000,
     categories: [
-      { category: "packages", bytes: 956_000_000 },
-      { category: "ai", bytes: 580_000_000 },
-      { category: "ide", bytes: 310_000_000 },
-      { category: "build", bytes: 140_000_000 },
+      { category: "packages", bytes: 2_896_000_000 },
+      { category: "ai", bytes: 1_940_000_000 },
+      { category: "ide", bytes: 1_450_000_000 },
+      { category: "build", bytes: 1_140_000_000 },
     ],
     items: [
       {
@@ -505,11 +571,35 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         name: "pnpm 全局孤立包回收（prune）",
         description: "安全调用 pnpm store prune 回收未被引用的硬链接包，绝不破坏现有项目",
         path_display: "~/Library/pnpm/store",
-        size_bytes: 806_000_000,
+        size_bytes: 1_120_000_000,
         file_count: 14200,
         safe_default: false,
         app_running_blocker: null,
         warning: "仅回收未被引用的孤立包",
+      },
+      {
+        id: "xcode_derived",
+        category: "build",
+        name: "Xcode DerivedData 编译缓存",
+        description: "清理历史 iOS / macOS 项目编译索引与中间产物",
+        path_display: "~/Library/Developer/Xcode/DerivedData",
+        size_bytes: 780_000_000,
+        file_count: 6420,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "uv_cache",
+        category: "packages",
+        name: "Python uv 包下载与 Wheel 缓存",
+        description: "清理 ~/.cache/uv 历史 wheel 包与解压归档",
+        path_display: "~/.cache/uv",
+        size_bytes: 684_000_000,
+        file_count: 5180,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
       },
       {
         id: "codex_cache",
@@ -524,13 +614,97 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         warning: null,
       },
       {
+        id: "antigravity_cache",
+        category: "ai",
+        name: "Antigravity 浏览器快照与临时产物",
+        description: "清理过期的浏览器调试快照与临时索引，不触碰 brain 记忆库",
+        path_display: "~/.gemini/antigravity/browser_recordings",
+        size_bytes: 498_000_000,
+        file_count: 892,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "cursor_cache",
+        category: "ide",
+        name: "Cursor 编辑器 GPU 与扩展缓存",
+        description: "清理 Chromium GPUCache、Code Cache 与旧版 VSIX 安装包",
+        path_display: "~/Library/Application Support/Cursor/CachedData",
+        size_bytes: 486_000_000,
+        file_count: 2340,
+        safe_default: false,
+        app_running_blocker: "Cursor",
+        warning: null,
+      },
+      {
+        id: "claude_debug_logs",
+        category: "ai",
+        name: "Claude Code 历史调试日志与快照",
+        description: "清理 ~/.claude/debug 与 30 天前临时文件（保留会话记录与配置）",
+        path_display: "~/.claude/debug",
+        size_bytes: 440_000_000,
+        file_count: 1120,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "homebrew_cache",
+        category: "packages",
+        name: "Homebrew 历史 Bottle 归档",
+        description: "清理已安装软件的旧版 .tar.gz 下载包",
+        path_display: "~/Library/Caches/Homebrew/downloads",
+        size_bytes: 418_000_000,
+        file_count: 184,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
         id: "vscode_cache",
         category: "ide",
         name: "VS Code 编辑器与扩展缓存",
         description: "清理 V8 字节码、GPU 缓存与历史 .vsix 安装包",
         path_display: "~/Library/Application Support/Code/Cache",
-        size_bytes: 310_000_000,
+        size_bytes: 392_000_000,
         file_count: 1840,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "npm_cache",
+        category: "packages",
+        name: "npm _cacache 全局下载缓存",
+        description: "清理 ~/.npm/_cacache 历史 tarballs（不影响项目 node_modules）",
+        path_display: "~/.npm/_cacache",
+        size_bytes: 364_000_000,
+        file_count: 8940,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "rust_target_stale",
+        category: "build",
+        name: "Rust 项目闲置增量编译产物",
+        description: "清理超过 14 天未修改仓库中的 target/debug 增量目录",
+        path_display: "~/workPlace/legacy-cli/target/debug",
+        size_bytes: 360_000_000,
+        file_count: 2210,
+        safe_default: false,
+        app_running_blocker: null,
+        warning: "下次 cargo build 需重新编译",
+      },
+      {
+        id: "zcode_cache",
+        category: "ide",
+        name: "ZCode 历史索引与渲染缓存",
+        description: "清理 ~/.zcode/cache 渲染缓存（保留 AGENTS.md 与规则配置）",
+        path_display: "~/.zcode/cache",
+        size_bytes: 312_000_000,
+        file_count: 1560,
         safe_default: true,
         app_running_blocker: null,
         warning: null,
@@ -541,8 +715,44 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
         name: "Rust Cargo Crate 下载缓存",
         description: "清理 ~/.cargo/registry/cache 与解压源码（绝不碰 credentials.toml）",
         path_display: "~/.cargo/registry/cache",
-        size_bytes: 150_000_000,
+        size_bytes: 310_000_000,
         file_count: 680,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "opencode_cache",
+        category: "ai",
+        name: "OpenCode 临时工具输出缓存",
+        description: "清理 ~/.cache/opencode 大体积输出日志",
+        path_display: "~/.cache/opencode",
+        size_bytes: 274_000_000,
+        file_count: 540,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "jetbrains_cache",
+        category: "ide",
+        name: "JetBrains 旧版 IDE 索引缓存",
+        description: "清理 ~/Library/Caches/JetBrains 已卸载版本的索引快照",
+        path_display: "~/Library/Caches/JetBrains",
+        size_bytes: 260_000_000,
+        file_count: 3410,
+        safe_default: true,
+        app_running_blocker: null,
+        warning: null,
+      },
+      {
+        id: "playwright_browsers_old",
+        category: "ai",
+        name: "Playwright / Puppeteer 旧版浏览器内核",
+        description: "清理已被新版本取代的 Chromium 测试二进制文件（末尾第 16 项）",
+        path_display: "~/Library/Caches/ms-playwright/chromium-old",
+        size_bytes: 216_000_000,
+        file_count: 318,
         safe_default: true,
         app_running_blocker: null,
         warning: null,
@@ -853,6 +1063,24 @@ export const DEMO_SNAPSHOT: StatusSnapshot = {
           { kind: "agent_memory", label: "其他 Agent", count: 3 },
         ],
       },
+      ...Array.from({ length: 10 }, (_, i) => ({
+        id: `demo-extra-${i + 1}`,
+        name: `workspace-service-${String(i + 1).padStart(2, "0")}`,
+        path: `/Users/dev/workPlace/workspace-service-${String(i + 1).padStart(2, "0")}`,
+        is_git: true,
+        is_global: false,
+        last_code_commit: "2026-11-26T09:00:00Z",
+        total_sources: 4 + (i % 5),
+        total_facts: 8 + i,
+        verified_count: 7 + i,
+        stale_count: i % 2,
+        hallucinated_count: 0,
+        conflict_count: 0,
+        pinned_count: 0,
+        trust_score: 96 - (i % 6),
+        llm_distilled_at: null,
+        source_buckets: [{ kind: "doc", label: "项目文档", count: 4 }],
+      })),
     ],
   },
   installed_apps: [
@@ -990,6 +1218,12 @@ export const DEMO_MEMORY_DETAIL: ProjectMemoryDetail = {
         { path: "backend/scheduler/legacy_dispatcher.py", exists: false },
         { path: "core/task/scheduler.go", exists: true },
       ],
+      context_lines: [
+        { line_number: 45, text: "## 2. 调度器入口约定", is_match: false },
+        { line_number: 46, text: "", is_match: false },
+        { line_number: 47, text: "- 所有 DOI 任务均由 `backend/scheduler/legacy_dispatcher.py` 统一派发并写入队列。", is_match: true },
+        { line_number: 48, text: "- Go 核心调度逻辑位于 `core/task/scheduler.go`。", is_match: false },
+      ],
       pinned: false,
       dismissed: false,
       origin: "deterministic",
@@ -1073,6 +1307,25 @@ export const DEMO_MEMORY_DETAIL: ProjectMemoryDetail = {
       origin: "deterministic",
       fix_prompt: null,
     },
+    ...Array.from({ length: 8 }, (_, idx) => ({
+      id: `fact-extra-${idx + 7}`,
+      category: (["constraint", "architecture", "decision", "gotcha", "command"] as const)[idx % 5],
+      title: `关键架构约定 #${idx + 7}：分布式任务状态机与失败重试策略`,
+      detail: `第 ${idx + 7} 条用于验证长记忆列表完整滚动与抽屉检查体验的持久化记忆条目。`,
+      source_id: "src-phase5",
+      source_kind: "doc",
+      source_label: "docs/crawlab-phase5-contract-security-and-statemachine-20261129.md",
+      source_path: "/Users/dev/workPlace/crawlab/docs/crawlab-phase5-contract-security-and-statemachine-20261129.md",
+      line_number: 120 + idx * 14,
+      updated_at: "2026-11-29T01:12:00Z",
+      status: idx === 7 ? "stale" : "verified",
+      evidence: idx === 7 ? "该文档条目超过 21 天未同步更新，建议人工复核（末尾第 14 项）" : "已对照当前仓库文件索引核验通过",
+      referenced_paths: [],
+      pinned: false,
+      dismissed: false,
+      origin: "deterministic",
+      fix_prompt: null,
+    })),
   ],
   conflicts: [
     {
@@ -1142,3 +1395,85 @@ export const DEMO_MEMORY_DETAIL: ProjectMemoryDetail = {
     ],
   },
 };
+
+export function buildDemoAgentUninstallPlan(ag: DetectedAgent): AgentUninstallPlan {
+  const isProtected = ag.id === "shared-agents";
+  const programItems = isProtected
+    ? []
+    : ag.id === "codex"
+    ? [
+        {
+          kind: "npm_package",
+          label: "npm 全局包 @openai/codex",
+          path: "~/.nvm/versions/node/v22.23.2/bin/codex",
+          size_bytes: 0,
+          is_program: true,
+          is_symlink: true,
+          command_preview: "npm uninstall -g @openai/codex",
+        },
+      ]
+    : [
+        ...(ag.hook_installed
+          ? [
+              {
+                kind: "guard_hook",
+                label: `移除 Cage 主动护栏钩子 (${ag.id})`,
+                path: ag.mcp_config_path ?? ag.id,
+                size_bytes: 0,
+                is_program: true,
+                is_symlink: false,
+                command_preview: null,
+              },
+            ]
+          : []),
+        ...(ag.app_or_bin_path
+          ? [
+              {
+                kind: ag.app_or_bin_path.endsWith(".app") ? "app_bundle" : "cli_binary",
+                label: ag.app_or_bin_path.split("/").pop() ?? ag.name,
+                path: ag.app_or_bin_path,
+                size_bytes: ag.app_or_bin_path.endsWith(".app") ? 428_000_000 : 128_000_000,
+                is_program: true,
+                is_symlink: !ag.app_or_bin_path.endsWith(".app"),
+                command_preview: null,
+              },
+            ]
+          : []),
+      ];
+
+  const configItems =
+    !isProtected && ag.config_dir
+      ? [
+          {
+            kind: "config_dir",
+            label: ag.config_dir,
+            path: ag.config_dir,
+            size_bytes: 64_200_000,
+            is_program: false,
+            is_symlink: false,
+            command_preview: null,
+          },
+        ]
+      : [];
+
+  const warnings: string[] = [];
+  if (isProtected) {
+    warnings.push("「~/.agents」为跨 Agent 共享技能池，不可整目录卸载；请前往「规则与技能」页签逐条卸载单个技能。");
+  }
+  if (ag.running) {
+    warnings.push(`检测到 ${ag.name} 正在运行，请先彻底退出应用/进程后再执行卸载。`);
+  }
+
+  return {
+    agent_id: ag.id,
+    agent_name: ag.name,
+    running: ag.running,
+    protected: isProtected,
+    protected_reason: isProtected ? warnings[0] : null,
+    program_items: programItems,
+    config_items: configItems,
+    total_program_bytes: programItems.reduce((a, i) => a + i.size_bytes, 0),
+    total_config_bytes: configItems.reduce((a, i) => a + i.size_bytes, 0),
+    warnings,
+  };
+}

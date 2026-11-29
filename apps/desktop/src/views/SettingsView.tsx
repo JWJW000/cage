@@ -225,7 +225,7 @@ export function SettingsView({
             <div style={{ fontWeight: 500 }}>接口地址 (Base URL)</div>
             <input
               className="mac-input mono"
-              style={{ width: 290 }}
+              style={{ width: "min(290px, 100%)" }}
               value={config.llm.base_url}
               onChange={(e) =>
                 onSaveConfig({
@@ -240,7 +240,7 @@ export function SettingsView({
             <div style={{ fontWeight: 500 }}>模型名称</div>
             <input
               className="mac-input mono"
-              style={{ width: 220 }}
+              style={{ width: "min(220px, 100%)" }}
               value={config.llm.model}
               onChange={(e) =>
                 onSaveConfig({
@@ -261,7 +261,7 @@ export function SettingsView({
             <input
               className="mac-input mono"
               type="password"
-              style={{ width: 220 }}
+              style={{ width: "min(220px, 100%)" }}
               placeholder="sk-..."
               value={config.llm.api_key}
               onChange={(e) =>
@@ -282,7 +282,7 @@ export function SettingsView({
             </div>
             <input
               className="mac-input mono"
-              style={{ width: 240 }}
+              style={{ width: "min(240px, 100%)" }}
               placeholder="~/my-repos, ~/lab"
               value={config.memory_watch_roots.join(", ")}
               onChange={(e) =>

@@ -44,8 +44,8 @@ export function BillingView({
   const discountFold = (effFx / 7.25) * 10;
 
   return (
-    <div style={{ display: "flex", flex: 1, minHeight: 0, margin: "-6px -22px -28px" }}>
-      <div style={{ flex: 1, overflowY: "auto", padding: "6px 22px 28px", display: "flex", flexDirection: "column", gap: 14 }}>
+    <div className="split-pane">
+      <div className="split-main">
         {/* Header Bar */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <SegmentedControl
@@ -199,7 +199,7 @@ export function BillingView({
                   const hit = denom > 0 ? Math.round((m.usage.cache_read_tokens / denom) * 100) : 0;
                   return (
                     <div className="list-row" key={`${m.source}-${m.model}`}>
-                      <div style={{ minWidth: 0 }}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
                         <div className="mono truncate" style={{ fontWeight: 500 }}>
                           {m.model}
                           {m.estimated_pricing ? "*" : ""}
@@ -208,7 +208,7 @@ export function BillingView({
                           {m.source} · {m.usage.turns} 轮 · 缓存命中 {hit}%
                         </div>
                       </div>
-                      <span className="mono" style={{ fontWeight: 600 }}>
+                      <span className="mono" style={{ fontWeight: 600, flexShrink: 0 }}>
                         {fmtMoney(m.usage.cost_usd, cfg)}
                       </span>
                     </div>
@@ -219,7 +219,7 @@ export function BillingView({
           </div>
 
           {/* High-Burn Session Inspector */}
-          <div className="card">
+          <div className="card" style={{ minWidth: 0 }}>
             <div className="section-head">
               <span className="section-label">高耗能单会话排查（防上下文膨胀）</span>
               <span className="muted" style={{ fontSize: 11.5 }}>点击查看诊断</span>
@@ -266,7 +266,7 @@ export function BillingView({
                         ]}
                       />
 
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 11 }}>
                         <span className={`tag ${diag.tone}`}>{diag.text}</span>
                         <span className="muted mono">
                           {s.turns} 轮 · 末轮上下文 {fmtTokens(s.latest_context_tokens)}

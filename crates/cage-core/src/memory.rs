@@ -82,6 +82,13 @@ pub struct PathCheck {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextLine {
+    pub line_number: usize,
+    pub text: String,
+    pub is_match: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryFact {
     pub id: String,
     /// "constraint" | "architecture" | "decision" | "gotcha" | "command"
@@ -98,11 +105,13 @@ pub struct MemoryFact {
     pub status: String,
     pub evidence: String,
     pub referenced_paths: Vec<PathCheck>,
+    pub context_lines: Vec<ContextLine>,
     pub pinned: bool,
     pub dismissed: bool,
     /// "deterministic" | "llm"
     pub origin: String,
     pub fix_prompt: Option<String>,
+    pub importance: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -121,7 +130,7 @@ pub struct MemoryConflict {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryTimelineEvent {
     pub timestamp: String,
-    /// "git_doc_edit" | "codex_memory" | "antigravity_session" | "llm_distill"
+    /// "git_doc_edit" | "codex_memory" | "antigravity_session" | "claude_session" | "llm_distill"
     pub kind: String,
     pub title: String,
     pub actor: String,
@@ -166,6 +175,16 @@ pub struct ProjectMemoryDetail {
     pub llm_summary: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryLineEditResult {
+    pub path: String,
+    pub line_number: usize,
+    pub dry_run: bool,
+    pub removed_line: String,
+    pub backup_path: Option<String>,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct MemoryUserState {
     pinned_ids: HashSet<String>,
@@ -182,9 +201,12 @@ struct CachedLlmDistill {
 }
 
 struct RepoTruth {
+    root: Option<PathBuf>,
     anchor: ProjectTruthAnchor,
     rel_paths: HashSet<String>,
     basenames: HashSet<String>,
+    top_dirs_all: HashSet<String>,
+    package_managers: HashSet<String>,
     deps: HashSet<String>,
     scripts: HashSet<String>,
     last_commit_dt: Option<DateTime<Utc>>,
@@ -200,6 +222,8 @@ struct RawSourceDoc {
     content: String,
     size_bytes: u64,
     updated_at: Option<DateTime<Utc>>,
+    is_readme_like: bool,
+    is_historical_archive: bool,
 }
 
 const GLOBAL_PROJECT_PATH: &str = "__cage_global_memory__";
@@ -263,8 +287,83 @@ pub fn toggle_dismiss_memory_fact(fact_id: &str, dismissed: bool) -> Result<()> 
     save_user_state(&st)
 }
 
+/// Safely remove a specific hallucinated/drifted line from a markdown memory file (creates automatic backup).
+pub fn remove_memory_line(
+    source_path: &str,
+    line_number: usize,
+    dry_run: bool,
+) -> Result<MemoryLineEditResult> {
+    let path = PathBuf::from(source_path);
+    if !path.is_file() {
+        return Err(CageError::NotFound(format!("文件不存在: {source_path}")));
+    }
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_doc_file = matches!(ext.as_str(), "md" | "mdc" | "txt")
+        || matches!(fname.as_str(), ".cursorrules" | ".windsurfrules" | ".clinerules");
+    if !is_doc_file {
+        return Err(CageError::SafetyBlocked(
+            "安全护栏：仅允许对 Markdown / Agent 规则记忆文档执行删行纠偏，禁止直接修改源码或数据库文件。".into(),
+        ));
+    }
+
+    let raw = fs::read_to_string(&path)?;
+    let mut lines: Vec<&str> = raw.lines().collect();
+    if line_number == 0 || line_number > lines.len() {
+        return Err(CageError::NotFound(format!(
+            "行号越界（文件共 {} 行，请求第 {line_number} 行）",
+            lines.len()
+        )));
+    }
+    let target_line = lines[line_number - 1].to_string();
+
+    if dry_run {
+        return Ok(MemoryLineEditResult {
+            path: source_path.into(),
+            line_number,
+            dry_run: true,
+            removed_line: target_line.clone(),
+            backup_path: None,
+            message: format!("演练预览：将自动备份原文件并删除第 {line_number} 行「{}」", truncate_chars(target_line.trim(), 52)),
+        });
+    }
+
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位主目录".into()))?;
+    let bak_dir = home.join(".config").join("cage").join("backups").join("memory");
+    fs::create_dir_all(&bak_dir)?;
+    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+    let safe_name = fname.replace(['/', '\\', ' '], "_");
+    let bak = bak_dir.join(format!("{safe_name}.{stamp}.bak"));
+    fs::copy(&path, &bak)?;
+
+    lines.remove(line_number - 1);
+    let mut next_content = lines.join("\n");
+    if raw.ends_with('\n') {
+        next_content.push('\n');
+    }
+    let tmp = path.with_extension("cage.tmp");
+    fs::write(&tmp, next_content)?;
+    fs::rename(&tmp, &path)?;
+
+    Ok(MemoryLineEditResult {
+        path: source_path.into(),
+        line_number,
+        dry_run: false,
+        removed_line: target_line,
+        backup_path: Some(bak.display().to_string()),
+        message: format!("已删除第 {line_number} 行幻觉条目，原文档已备份至 {}", bak.display()),
+    })
+}
+
 fn stable_hash(input: &str) -> String {
-    // Deterministic 64-bit FNV-1a hex hash (zero external crypto dep)
     let mut h: u64 = 0xcbf29ce484222325;
     for b in input.as_bytes() {
         h ^= *b as u64;
@@ -278,7 +377,6 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
     let projects_paths = discover_project_roots(extra_dirs);
     let mut summaries = Vec::new();
 
-    // Always include Global Cross-Project Agent Memory
     let global_detail = inspect_global_memory();
     if global_detail.summary.total_sources > 0 {
         summaries.push(global_detail.summary);
@@ -291,7 +389,6 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
         }
     }
 
-    // Sort: projects with hallucinations/conflicts first, then most sources, keeping global neat
     summaries.sort_by(|a, b| {
         a.is_global
             .cmp(&b.is_global)
@@ -345,12 +442,10 @@ fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     };
 
-    // 1. Extra active workspace dirs (e.g., from dev ports or cwd)
     for d in extra_dirs {
         push_dir(find_git_root_or_self(d));
     }
 
-    // 2. User configured watch roots
     for r in &cfg.memory_watch_roots {
         let pb = expand_tilde(r, &home);
         if pb.join(".git").exists() || has_memory_marker(&pb) {
@@ -364,7 +459,6 @@ fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
 
-    // 3. Common workspace parent directories on macOS
     for parent_name in ["workPlace", "workSpace", "Projects", "Developer", "workspace", "code"] {
         let parent = home.join(parent_name);
         if let Ok(rd) = fs::read_dir(&parent) {
@@ -384,7 +478,6 @@ fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
 
-    // 4. Antigravity registered projects (~/.gemini/config/projects/*.json)
     let agy_proj_dir = home.join(".gemini").join("config").join("projects");
     if let Ok(rd) = fs::read_dir(&agy_proj_dir) {
         for e in rd.flatten() {
@@ -417,6 +510,9 @@ fn has_memory_marker(dir: &Path) -> bool {
         "CLAUDE.md",
         "AGENTS.md",
         "GEMINI.md",
+        "LESSONS.md",
+        "MEMORY.md",
+        "SOUL.md",
         ".cursorrules",
         "docs",
         "README.md",
@@ -452,15 +548,15 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
         None => return empty_project_detail(GLOBAL_PROJECT_PATH, "全局跨项目记忆", true),
     };
     let mut raw_docs = Vec::new();
-    let global_files: Vec<(&str, &str, PathBuf)> = vec![
-        ("Claude Code", "CLAUDE.md", home.join(".claude").join("CLAUDE.md")),
-        ("Codex CLI", "AGENTS.md", home.join(".codex").join("AGENTS.md")),
-        ("ZCode", "AGENTS.md", home.join(".zcode").join("AGENTS.md")),
-        ("DeepSeek Harness", "prompt-inject.md", home.join(".dsh").join("prompt-inject.md")),
-        ("Gemini CLI", "GEMINI.md", home.join(".gemini").join("GEMINI.md")),
+    let global_files: Vec<(&str, &str, PathBuf, bool)> = vec![
+        ("Claude Code", "CLAUDE.md", home.join(".claude").join("CLAUDE.md"), false),
+        ("Codex CLI", "AGENTS.md", home.join(".codex").join("AGENTS.md"), false),
+        ("ZCode", "AGENTS.md", home.join(".zcode").join("AGENTS.md"), false),
+        ("Gemini CLI", "GEMINI.md", home.join(".gemini").join("GEMINI.md"), false),
+        ("DeepSeek Harness", "prompt-inject.md", home.join(".dsh").join("prompt-inject.md"), true),
     ];
-    for (agent, title, path) in global_files {
-        if let Some(doc) = read_markdown_doc(&path, "instruction", agent, title) {
+    for (agent, title, path, is_archive) in global_files {
+        if let Some(doc) = read_markdown_doc(&path, if is_archive { "agent_memory" } else { "instruction" }, agent, title, is_archive, is_archive) {
             raw_docs.push(doc);
         }
     }
@@ -472,8 +568,28 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
             let p = e.path();
             if p.extension().and_then(|s| s.to_str()) == Some("md") {
                 let title = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                if let Some(doc) = read_markdown_doc(&p, "agent_memory", "Antigravity 规则", &title) {
+                if let Some(doc) = read_markdown_doc(&p, "instruction", "Antigravity 规则", &title, false, false) {
                     raw_docs.push(doc);
+                }
+            }
+        }
+    }
+
+    // Orca bots MEMORY.md / SOUL.md / AGENTS.md
+    let orca_bots = home.join(".orca").join("bots");
+    if orca_bots.is_dir() {
+        for entry in WalkDir::new(&orca_bots).max_depth(3).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                let fname = entry.file_name().to_string_lossy();
+                if matches!(fname.as_ref(), "MEMORY.md" | "SOUL.md" | "AGENTS.md") {
+                    let rel = entry
+                        .path()
+                        .strip_prefix(&orca_bots)
+                        .map(|r| format!("orca/{}", r.display()))
+                        .unwrap_or_else(|_| fname.to_string());
+                    if let Some(doc) = read_markdown_doc(entry.path(), "agent_memory", "Orca Bot", &rel, false, false) {
+                        raw_docs.push(doc);
+                    }
                 }
             }
         }
@@ -486,23 +602,18 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
             let p = e.path();
             if p.is_file() {
                 let title = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                if let Some(doc) = read_markdown_doc(&p, "agent_memory", "Pi 每日记忆", &title) {
+                if let Some(doc) = read_markdown_doc(&p, "agent_memory", "Pi 每日记忆", &title, false, false) {
                     raw_docs.push(doc);
                 }
             }
         }
     }
 
-    // OpenMausBot brief.json
-    let omb = home.join(".openmausbot").join("brief.json");
-    if let Some(doc) = read_markdown_doc(&omb, "agent_memory", "OpenMausBot", "brief.json") {
-        raw_docs.push(doc);
-    }
-
     let truth = RepoTruth {
+        root: None,
         anchor: ProjectTruthAnchor {
             package_manager: None,
-            tech_stack: vec!["跨 Agent 全局规则与日常记忆".into()],
+            tech_stack: vec!["跨 Agent 全局规则与常驻记忆".into()],
             declared_deps_count: 0,
             real_files_count: 0,
             top_dirs: vec![],
@@ -512,6 +623,8 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
         },
         rel_paths: HashSet::new(),
         basenames: HashSet::new(),
+        top_dirs_all: HashSet::new(),
+        package_managers: HashSet::new(),
         deps: HashSet::new(),
         scripts: HashSet::new(),
         last_commit_dt: None,
@@ -529,7 +642,7 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
     )
 }
 
-fn inspect_project_memory_internal(root: &Path, include_timeline_and_sqlite: bool) -> ProjectMemoryDetail {
+fn inspect_project_memory_internal(root: &Path, include_deep_sources: bool) -> ProjectMemoryDetail {
     let name = root
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -542,15 +655,11 @@ fn inspect_project_memory_internal(root: &Path, include_timeline_and_sqlite: boo
     let mut timeline = Vec::new();
 
     if let Some(home) = dirs::home_dir() {
-        // Claude Code per-project auto-memory (~/.claude/projects/<encoded>/memory/*.md)
-        collect_claude_project_memory(&home, root, &mut raw_docs);
+        collect_claude_project_memory(&home, root, &mut raw_docs, &mut timeline, include_deep_sources);
 
-        if include_timeline_and_sqlite {
-            // Codex SQLite memories (~/.codex/memories_1.sqlite)
-            collect_codex_sqlite_memories(&home, &name, &path_str, &mut raw_docs, &mut timeline);
-            // Antigravity conversation summaries & brain artifacts
+        if include_deep_sources {
+            collect_codex_memories_and_threads(&home, &name, &path_str, &mut raw_docs, &mut timeline);
             collect_antigravity_memories(&home, &path_str, &mut raw_docs, &mut timeline);
-            // Git commit timeline for memory/doc files
             if is_git {
                 collect_git_memory_timeline(root, &mut timeline);
             }
@@ -564,6 +673,7 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     let mut rel_paths = HashSet::new();
     let mut basenames = HashSet::new();
     let mut top_dirs = Vec::new();
+    let mut top_dirs_all = HashSet::new();
     let mut deps = HashSet::new();
     let mut scripts = HashSet::new();
     let mut tech_stack = Vec::new();
@@ -571,66 +681,143 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     if let Ok(rd) = fs::read_dir(root) {
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
-            if fname.starts_with('.') || matches!(fname.as_str(), "node_modules" | "target" | "dist" | "__pycache__") {
-                continue;
-            }
-            if e.path().is_dir() {
-                top_dirs.push(fname);
+            if e.path().is_dir() && fname != ".git" {
+                top_dirs_all.insert(fname.to_ascii_lowercase());
+                if !fname.starts_with('.')
+                    && !matches!(fname.as_str(), "node_modules" | "target" | "dist" | "__pycache__")
+                {
+                    top_dirs.push(fname);
+                }
             }
         }
     }
     top_dirs.sort();
     top_dirs.truncate(12);
 
-    // Bounded fast walk (max 8000 entries, depth 6)
     let mut file_count = 0usize;
-    let walker = WalkDir::new(root)
-        .max_depth(6)
-        .into_iter()
-        .filter_entry(|e| {
-            let n = e.file_name().to_string_lossy();
-            !matches!(
-                n.as_ref(),
-                ".git" | "node_modules" | "target" | "dist" | "build" | ".venv" | "venv" | "__pycache__" | ".next" | ".nuxt" | "vendor" | ".pytest_cache" | ".mypy_cache"
-            )
-        });
+    let mut pkg_json_paths: Vec<PathBuf> = Vec::new();
+    let mut used_git_index = false;
 
-    for entry in walker.flatten() {
-        if file_count >= 8000 {
-            break;
-        }
-        if let Ok(rel) = entry.path().strip_prefix(root) {
-            let rel_s = rel.to_string_lossy().replace('\\', "/");
-            if !rel_s.is_empty() {
-                rel_paths.insert(rel_s.clone());
-                if let Some(bn) = entry.file_name().to_str() {
-                    basenames.insert(bn.to_string());
-                }
-                if entry.file_type().is_file() {
+    // Fast, depth-unlimited real file index via `git ls-files` for Git repos!
+    if is_git {
+        if let Ok(out) = Command::new("git")
+            .current_dir(root)
+            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+            .output()
+        {
+            if out.status.success() {
+                used_git_index = true;
+                for line in String::from_utf8_lossy(&out.stdout).lines() {
+                    let rel_s = line.trim().replace('\\', "/");
+                    if rel_s.is_empty() {
+                        continue;
+                    }
                     file_count += 1;
+                    if let Some(bn) = rel_s.rsplit('/').next() {
+                        basenames.insert(bn.to_string());
+                        if bn == "package.json" && pkg_json_paths.len() < 16 {
+                            pkg_json_paths.push(root.join(&rel_s));
+                        }
+                    }
+                    // Also register every parent directory prefix so directory checks match!
+                    let mut cur = rel_s.as_str();
+                    while let Some((parent, _)) = cur.rsplit_once('/') {
+                        if !rel_paths.insert(parent.to_string()) {
+                            break;
+                        }
+                        cur = parent;
+                    }
+                    rel_paths.insert(rel_s);
                 }
             }
         }
     }
 
-    // Package manager detection
-    let package_manager = if root.join("pnpm-lock.yaml").exists()
-        || root.join("apps/desktop/pnpm-lock.yaml").exists()
+    if !used_git_index {
+        let walker = WalkDir::new(root)
+            .max_depth(8)
+            .into_iter()
+            .filter_entry(|e| {
+                let n = e.file_name().to_string_lossy();
+                !matches!(
+                    n.as_ref(),
+                    ".git"
+                        | "node_modules"
+                        | "target"
+                        | "dist"
+                        | "build"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | ".next"
+                        | ".nuxt"
+                        | "vendor"
+                        | ".pytest_cache"
+                        | ".mypy_cache"
+                )
+            });
+
+        for entry in walker.flatten() {
+            if file_count >= 15_000 {
+                break;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(root) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                if !rel_s.is_empty() {
+                    rel_paths.insert(rel_s.clone());
+                    if let Some(bn) = entry.file_name().to_str() {
+                        basenames.insert(bn.to_string());
+                        if bn == "package.json" && entry.file_type().is_file() && pkg_json_paths.len() < 16 {
+                            pkg_json_paths.push(entry.path().to_path_buf());
+                        }
+                    }
+                    if entry.file_type().is_file() {
+                        file_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut package_managers = HashSet::new();
+    if root.join("pnpm-lock.yaml").exists()
+        || rel_paths.iter().any(|p| p == "pnpm-lock.yaml" || p.ends_with("/pnpm-lock.yaml"))
     {
-        Some("pnpm".to_string())
-    } else if root.join("bun.lock").exists() || root.join("bun.lockb").exists() {
-        Some("bun".to_string())
-    } else if root.join("yarn.lock").exists() {
-        Some("yarn".to_string())
-    } else if root.join("package-lock.json").exists() {
-        Some("npm".to_string())
+        package_managers.insert("pnpm".to_string());
+    }
+    if root.join("package-lock.json").exists()
+        || rel_paths.iter().any(|p| p == "package-lock.json" || p.ends_with("/package-lock.json"))
+    {
+        package_managers.insert("npm".to_string());
+    }
+    if root.join("yarn.lock").exists()
+        || rel_paths.iter().any(|p| p == "yarn.lock" || p.ends_with("/yarn.lock"))
+    {
+        package_managers.insert("yarn".to_string());
+    }
+    if root.join("bun.lock").exists()
+        || root.join("bun.lockb").exists()
+        || rel_paths.iter().any(|p| p.ends_with("bun.lock") || p.ends_with("bun.lockb"))
+    {
+        package_managers.insert("bun".to_string());
+    }
+    let package_manager = if package_managers.len() == 1 {
+        package_managers.iter().next().cloned()
+    } else if package_managers.len() > 1 {
+        let mut list: Vec<String> = package_managers.iter().cloned().collect();
+        list.sort();
+        Some(list.join(" + "))
     } else {
         None
     };
 
-    // Parse package.json (root & apps/desktop / frontend)
-    for pj_rel in ["package.json", "frontend/package.json", "apps/desktop/package.json"] {
-        let pj = root.join(pj_rel);
+    for pj_rel in ["package.json", "frontend/package.json", "apps/desktop/package.json", "apps/web/package.json", "apps/admin/package.json"] {
+        let cand = root.join(pj_rel);
+        if cand.exists() && !pkg_json_paths.contains(&cand) {
+            pkg_json_paths.push(cand);
+        }
+    }
+    for pj in pkg_json_paths {
         if let Ok(txt) = fs::read_to_string(&pj) {
             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                 if !tech_stack.contains(&"Node.js / TypeScript".to_string()) {
@@ -652,18 +839,21 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
         }
     }
 
-    // Parse Cargo.toml
-    if let Ok(txt) = fs::read_to_string(root.join("Cargo.toml")) {
-        tech_stack.push("Rust".into());
-        if let Ok(v) = txt.parse::<toml::Value>() {
-            for path_keys in [vec!["dependencies"], vec!["workspace", "dependencies"]] {
-                let mut cur = Some(&v);
-                for k in path_keys {
-                    cur = cur.and_then(|c| c.get(k));
-                }
-                if let Some(tbl) = cur.and_then(|x| x.as_table()) {
-                    for k in tbl.keys() {
-                        deps.insert(k.to_ascii_lowercase());
+    for cargo_rel in ["Cargo.toml", "src-tauri/Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"] {
+        if let Ok(txt) = fs::read_to_string(root.join(cargo_rel)) {
+            if !tech_stack.contains(&"Rust".to_string()) {
+                tech_stack.push("Rust".into());
+            }
+            if let Ok(v) = txt.parse::<toml::Value>() {
+                for path_keys in [vec!["dependencies"], vec!["workspace", "dependencies"]] {
+                    let mut cur = Some(&v);
+                    for k in path_keys {
+                        cur = cur.and_then(|c| c.get(k));
+                    }
+                    if let Some(tbl) = cur.and_then(|x| x.as_table()) {
+                        for k in tbl.keys() {
+                            deps.insert(k.to_ascii_lowercase());
+                        }
                     }
                 }
             }
@@ -685,7 +875,10 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     if deps.contains("next") {
         tech_stack.push("Next.js".into());
     }
-    if deps.contains("@tauri-apps/api") || root.join("apps/desktop/src-tauri/Cargo.toml").exists() {
+    if deps.contains("@tauri-apps/api")
+        || root.join("src-tauri/Cargo.toml").exists()
+        || root.join("apps/desktop/src-tauri/Cargo.toml").exists()
+    {
         tech_stack.push("Tauri 2".into());
     }
 
@@ -700,6 +893,7 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     recent_hot_dirs.truncate(6);
 
     RepoTruth {
+        root: Some(root.to_path_buf()),
         anchor: ProjectTruthAnchor {
             package_manager,
             tech_stack,
@@ -712,6 +906,8 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
         },
         rel_paths,
         basenames,
+        top_dirs_all,
+        package_managers,
         deps,
         scripts,
         last_commit_dt,
@@ -764,12 +960,17 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
     let mut docs = Vec::new();
     let mut seen_paths = HashSet::new();
 
-    // 1. Root & nested (depth <= 2) instruction files
+    // 1. Instruction & agent-memory files (root & depth <= 2 subdirs)
     let inst_names = [
         ("CLAUDE.md", "Claude Code"),
         ("CLAUDE.local.md", "Claude Code"),
         ("AGENTS.md", "多 Agent 指令"),
         ("GEMINI.md", "Gemini / Antigravity"),
+        ("LESSONS.md", "历史踩坑教训"),
+        ("MEMORY.md", "项目显式记忆"),
+        ("SOUL.md", "Agent 灵魂约定"),
+        ("CONTEXT.md", "项目上下文"),
+        ("CONVENTIONS.md", "编码约定"),
         (".cursorrules", "Cursor"),
         (".windsurfrules", "Windsurf"),
         (".clinerules", "Cline"),
@@ -782,7 +983,7 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
             let n = e.file_name().to_string_lossy();
             !matches!(
                 n.as_ref(),
-                ".git" | "node_modules" | "target" | "dist" | ".venv" | "__pycache__" | ".pytest_cache" | "vendor"
+                ".git" | "node_modules" | "target" | "dist" | ".venv" | "__pycache__" | ".pytest_cache" | "vendor" | "third_party" | "external"
             )
         });
 
@@ -799,14 +1000,17 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
 
         if let Some((_, agent)) = inst_names.iter().find(|(n, _)| fname.eq_ignore_ascii_case(n)) {
             if seen_paths.insert(p.to_path_buf()) {
-                if let Some(doc) = read_markdown_doc(p, "instruction", agent, &rel) {
+                if let Some(doc) = read_markdown_doc(p, "instruction", agent, &rel, false, false) {
                     docs.push(doc);
                 }
             }
             continue;
         }
 
-        if rel.starts_with(".cursor/rules/") || rel.starts_with(".trae/rules/") || rel == ".github/copilot-instructions.md" {
+        if rel.starts_with(".cursor/rules/")
+            || rel.starts_with(".trae/rules/")
+            || rel == ".github/copilot-instructions.md"
+        {
             let agent = if rel.starts_with(".cursor/") {
                 "Cursor"
             } else if rel.starts_with(".trae/") {
@@ -815,7 +1019,7 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
                 "GitHub Copilot"
             };
             if seen_paths.insert(p.to_path_buf()) {
-                if let Some(doc) = read_markdown_doc(p, "instruction", agent, &rel) {
+                if let Some(doc) = read_markdown_doc(p, "instruction", agent, &rel, false, false) {
                     docs.push(doc);
                 }
             }
@@ -823,23 +1027,33 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
     }
 
     // 2. Root architecture/readme/decision docs
-    for name in ["ARCHITECTURE.md", "DECISIONS.md", "DESIGN.md", "TODO.md", "README.md"] {
+    for (name, is_readme) in [
+        ("ARCHITECTURE.md", false),
+        ("DECISIONS.md", false),
+        ("DESIGN.md", false),
+        ("TODO.md", false),
+        ("README.md", true),
+    ] {
         let p = root.join(name);
         if p.is_file() && seen_paths.insert(p.clone()) {
-            if let Some(doc) = read_markdown_doc(&p, "doc", "项目文档", name) {
+            if let Some(doc) = read_markdown_doc(&p, "doc", "项目文档", name, is_readme, false) {
                 docs.push(doc);
             }
         }
     }
 
-    // 3. docs/ markdown files (sorted newest first, cap 24 so even giant projects stay snappy)
+    // 3. docs/ markdown files (sorted newest first, cap 24; tag plans/specs/releases as historical archives)
     let docs_dir = root.join("docs");
     if docs_dir.is_dir() {
         let mut md_files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
         for entry in WalkDir::new(&docs_dir).max_depth(3).into_iter().flatten() {
             if entry.file_type().is_file() {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()).map(|e| e.eq_ignore_ascii_case("md")).unwrap_or(false) {
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("md"))
+                    .unwrap_or(false)
+                {
                     let mtime = entry
                         .metadata()
                         .ok()
@@ -856,7 +1070,14 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
                     .strip_prefix(root)
                     .map(|r| r.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
-                if let Some(doc) = read_markdown_doc(&p, "doc", "项目文档", &rel) {
+                let rel_lc = rel.to_ascii_lowercase();
+                let is_archive = rel_lc.contains("/plans/")
+                    || rel_lc.contains("/specs/")
+                    || rel_lc.contains("/releases/")
+                    || rel_lc.contains("changelog")
+                    || rel_lc.contains("refactor-design");
+                let agent_lbl = if is_archive { "历史方案/归档" } else { "项目文档" };
+                if let Some(doc) = read_markdown_doc(&p, "doc", agent_lbl, &rel, false, is_archive) {
                     docs.push(doc);
                 }
             }
@@ -866,11 +1087,14 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
     docs
 }
 
-fn collect_claude_project_memory(home: &Path, root: &Path, docs: &mut Vec<RawSourceDoc>) {
-    let encoded = root
-        .display()
-        .to_string()
-        .replace(['/', ' ', '_'], "-");
+fn collect_claude_project_memory(
+    home: &Path,
+    root: &Path,
+    docs: &mut Vec<RawSourceDoc>,
+    timeline: &mut Vec<MemoryTimelineEvent>,
+    include_sessions: bool,
+) {
+    let encoded = root.display().to_string().replace(['/', ' ', '_'], "-");
     let projects_dir = home.join(".claude").join("projects");
     let proj_name_lower = root
         .file_name()
@@ -883,103 +1107,260 @@ fn collect_claude_project_memory(home: &Path, root: &Path, docs: &mut Vec<RawSou
     };
     for e in rd.flatten() {
         let dname = e.file_name().to_string_lossy().into_owned();
-        if dname != encoded && (proj_name_lower.len() < 3 || !dname.to_ascii_lowercase().ends_with(&format!("-{proj_name_lower}"))) {
+        if dname != encoded
+            && (proj_name_lower.len() < 3
+                || !dname
+                    .to_ascii_lowercase()
+                    .ends_with(&format!("-{proj_name_lower}")))
+        {
             continue;
         }
+        // 1. Explicit ~/.claude/projects/<encoded>/memory/*.md
         let mem_dir = e.path().join("memory");
         if let Ok(mrd) = fs::read_dir(&mem_dir) {
             for me in mrd.flatten() {
                 let p = me.path();
                 if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md") {
                     let fname = me.file_name().to_string_lossy().into_owned();
-                    if let Some(doc) = read_markdown_doc(&p, "claude_memory", "Claude 自动记忆", &format!("memory/{fname}")) {
+                    if let Some(doc) =
+                        read_markdown_doc(&p, "claude_memory", "Claude 自动记忆", &format!("memory/{fname}"), false, false)
+                    {
                         docs.push(doc);
                     }
+                }
+            }
+        }
+
+        // 2. Recent Claude Code session JSONLs (extract user goals & compaction summaries)
+        if include_sessions {
+            let mut jsonls: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+            if let Ok(srd) = fs::read_dir(e.path()) {
+                for se in srd.flatten() {
+                    let p = se.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                        let mt = se
+                            .metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok())
+                            .unwrap_or(std::time::UNIX_EPOCH);
+                        jsonls.push((p, mt));
+                    }
+                }
+            }
+            jsonls.sort_by_key(|a| std::cmp::Reverse(a.1));
+            for (sp, mt) in jsonls.into_iter().take(4) {
+                if let Some((title, summary_md)) = extract_claude_session_summary(&sp) {
+                    let dt = DateTime::<Utc>::from(mt);
+                    let sz = summary_md.len() as u64;
+                    docs.push(RawSourceDoc {
+                        id: format!("src-claudesess-{}", stable_hash(&sp.display().to_string())),
+                        kind: "claude_memory".into(),
+                        agent_label: "Claude 会话记忆".into(),
+                        title: format!("Claude 会话 · {}", truncate_chars(&title, 34)),
+                        path: sp.display().to_string(),
+                        content: summary_md,
+                        size_bytes: sz,
+                        updated_at: Some(dt),
+                        is_readme_like: false,
+                        is_historical_archive: false,
+                    });
+                    timeline.push(MemoryTimelineEvent {
+                        timestamp: dt.to_rfc3339(),
+                        kind: "claude_session".into(),
+                        title: truncate_chars(&title, 64),
+                        actor: "Claude Code".into(),
+                        files: vec![sp.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()],
+                        commit_hash: None,
+                    });
                 }
             }
         }
     }
 }
 
-fn collect_codex_sqlite_memories(
+fn extract_claude_session_summary(path: &Path) -> Option<(String, String)> {
+    let raw = fs::read_to_string(path).ok()?;
+    let mut user_goals = Vec::new();
+    for line in raw.lines().take(120) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let role = v
+            .get("message")
+            .and_then(|m| m.get("role"))
+            .and_then(|r| r.as_str())
+            .or_else(|| v.get("type").and_then(|t| t.as_str()));
+        if role != Some("user") {
+            continue;
+        }
+        let text = v
+            .get("message")
+            .and_then(|m| m.get("content"))
+            .and_then(|c| {
+                if let Some(s) = c.as_str() {
+                    Some(s.to_string())
+                } else {
+                    c.as_array().and_then(|arr| {
+                        arr.iter()
+                            .find_map(|item| item.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                    })
+                }
+            })
+            .unwrap_or_default();
+        let cleaned = text.trim();
+        if cleaned.chars().count() >= 10
+            && !cleaned.starts_with('<')
+            && !cleaned.starts_with('[')
+            && user_goals.len() < 5
+        {
+            user_goals.push(truncate_chars(cleaned.lines().next().unwrap_or(cleaned), 160));
+        }
+    }
+    if user_goals.is_empty() {
+        return None;
+    }
+    let title = user_goals[0].clone();
+    let md = format!(
+        "## 会话目标与关键决策\n{}",
+        user_goals
+            .iter()
+            .map(|g| format!("- 决策/需求：{g}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    Some((title, md))
+}
+
+fn collect_codex_memories_and_threads(
     home: &Path,
     project_name: &str,
     project_path: &str,
     docs: &mut Vec<RawSourceDoc>,
     timeline: &mut Vec<MemoryTimelineEvent>,
 ) {
-    let db = home.join(".codex").join("memories_1.sqlite");
-    if !db.exists() || project_name.len() < 3 {
-        return;
+    // 1. Codex consolidated memories_1.sqlite (if populated)
+    let mem_db = home.join(".codex").join("memories_1.sqlite");
+    if mem_db.exists() && project_name.len() >= 3 {
+        if let Ok(out) = Command::new("/usr/bin/sqlite3")
+            .args([
+                "-readonly",
+                "-json",
+                &mem_db.display().to_string(),
+                "SELECT thread_id, rollout_slug, rollout_summary, raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 60;",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
+                    let nn = project_name.to_ascii_lowercase();
+                    let np = project_path.to_ascii_lowercase();
+                    let mut matched = 0usize;
+                    for row in rows {
+                        if matched >= 4 {
+                            break;
+                        }
+                        let slug = row.get("rollout_slug").and_then(|v| v.as_str()).unwrap_or("");
+                        let summary = row.get("rollout_summary").and_then(|v| v.as_str()).unwrap_or("");
+                        let raw_mem = row.get("raw_memory").and_then(|v| v.as_str()).unwrap_or("");
+                        let combined = format!("{slug}\n{summary}\n{raw_mem}").to_ascii_lowercase();
+                        if !combined.contains(&np) && !combined.contains(&nn) {
+                            continue;
+                        }
+                        matched += 1;
+                        let tid = row.get("thread_id").and_then(|v| v.as_str()).unwrap_or("codex");
+                        let ts = row
+                            .get("generated_at")
+                            .and_then(|v| v.as_i64())
+                            .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
+                        let title = if !slug.is_empty() {
+                            format!("Codex 记忆 · {slug}")
+                        } else {
+                            format!("Codex 记忆 · {}", &tid[..tid.len().min(8)])
+                        };
+                        let content = if !raw_mem.trim().is_empty() { raw_mem } else { summary };
+                        docs.push(RawSourceDoc {
+                            id: format!("src-codexmem-{}", stable_hash(&format!("{tid}:{project_path}"))),
+                            kind: "codex_memory".into(),
+                            agent_label: "Codex 记忆库".into(),
+                            title: title.clone(),
+                            path: mem_db.display().to_string(),
+                            content: content.to_string(),
+                            size_bytes: content.len() as u64,
+                            updated_at: ts,
+                            is_readme_like: false,
+                            is_historical_archive: false,
+                        });
+                    }
+                }
+            }
+        }
     }
-    let out = Command::new("/usr/bin/sqlite3")
-        .args([
-            "-readonly",
-            "-json",
-            &db.display().to_string(),
-            "SELECT thread_id, rollout_slug, rollout_summary, raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 80;",
-        ])
-        .output();
-    let stdout = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => return,
-    };
-    let rows: Vec<Value> = match serde_json::from_str(&stdout) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
 
-    let needle_name = project_name.to_ascii_lowercase();
-    let needle_path = project_path.to_ascii_lowercase();
-    let mut matched = 0usize;
-
-    for row in rows {
-        if matched >= 6 {
-            break;
-        }
-        let slug = row.get("rollout_slug").and_then(|v| v.as_str()).unwrap_or("");
-        let summary = row.get("rollout_summary").and_then(|v| v.as_str()).unwrap_or("");
-        let raw_mem = row.get("raw_memory").and_then(|v| v.as_str()).unwrap_or("");
-        let combined_lc = format!("{slug}\n{summary}\n{raw_mem}").to_ascii_lowercase();
-        if !combined_lc.contains(&needle_path) && !combined_lc.contains(&needle_name) {
-            continue;
-        }
-        matched += 1;
-        let tid = row.get("thread_id").and_then(|v| v.as_str()).unwrap_or("codex");
-        let ts = row
-            .get("generated_at")
-            .and_then(|v| v.as_i64())
-            .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0));
-        let title = if !slug.is_empty() {
-            format!("Codex 记忆 · {slug}")
-        } else {
-            format!("Codex 记忆 · {}", &tid[..tid.len().min(8)])
-        };
-        let content = if !raw_mem.trim().is_empty() {
-            raw_mem.to_string()
-        } else {
-            summary.to_string()
-        };
-        let sz = content.len() as u64;
-        docs.push(RawSourceDoc {
-            id: format!("src-codex-{}", stable_hash(&format!("{tid}:{project_path}"))),
-            kind: "codex_memory".into(),
-            agent_label: "Codex 记忆库".into(),
-            title: title.clone(),
-            path: db.display().to_string(),
-            content,
-            size_bytes: sz,
-            updated_at: ts,
-        });
-        if let Some(dt) = ts {
-            timeline.push(MemoryTimelineEvent {
-                timestamp: dt.to_rfc3339(),
-                kind: "codex_memory".into(),
-                title,
-                actor: "Codex CLI".into(),
-                files: vec!["~/.codex/memories_1.sqlite".into()],
-                commit_hash: None,
-            });
+    // 2. Codex real project threads from ~/.codex/state_5.sqlite (90+ real project threads!)
+    let state_db = home.join(".codex").join("state_5.sqlite");
+    if state_db.exists() {
+        let escaped_path = project_path.replace('\'', "''");
+        let sql = format!(
+            "SELECT id, title, updated_at FROM threads WHERE (cwd = '{escaped_path}' OR cwd LIKE '{escaped_path}/%') AND title != '' AND title NOT LIKE '[Orca:%' AND title != 'Guardian review' ORDER BY updated_at DESC LIMIT 8;"
+        );
+        if let Ok(out) = Command::new("/usr/bin/sqlite3")
+            .args(["-readonly", "-json", &state_db.display().to_string(), &sql])
+            .output()
+        {
+            if out.status.success() {
+                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
+                    if !rows.is_empty() {
+                        let mut lines_md = Vec::new();
+                        let mut latest_ts = None;
+                        for row in &rows {
+                            let raw_title = row.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
+                            if raw_title.is_empty() {
+                                continue;
+                            }
+                            let one_line = raw_title
+                                .lines()
+                                .map(|l| l.trim())
+                                .filter(|l| !l.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let short = truncate_chars(&one_line, 140);
+                            let ts = row
+                                .get("updated_at")
+                                .and_then(|v| v.as_i64())
+                                .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
+                            if latest_ts.is_none() {
+                                latest_ts = ts;
+                            }
+                            lines_md.push(format!("- 决策/任务：{short}"));
+                            if let Some(dt) = ts {
+                                timeline.push(MemoryTimelineEvent {
+                                    timestamp: dt.to_rfc3339(),
+                                    kind: "codex_memory".into(),
+                                    title: truncate_chars(&one_line, 64),
+                                    actor: "Codex CLI".into(),
+                                    files: vec!["~/.codex/state_5.sqlite".into()],
+                                    commit_hash: None,
+                                });
+                            }
+                        }
+                        if !lines_md.is_empty() {
+                            let body = format!("## Codex 项目历史任务与决策\n{}", lines_md.join("\n"));
+                            docs.push(RawSourceDoc {
+                                id: format!("src-codexthr-{}", stable_hash(project_path)),
+                                kind: "codex_memory".into(),
+                                agent_label: "Codex 会话库".into(),
+                                title: format!("Codex 近期对话 ({} 条)", lines_md.len()),
+                                path: state_db.display().to_string(),
+                                size_bytes: body.len() as u64,
+                                content: body,
+                                updated_at: latest_ts,
+                                is_readme_like: false,
+                                is_historical_archive: false,
+                            });
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -990,17 +1371,20 @@ fn collect_antigravity_memories(
     docs: &mut Vec<RawSourceDoc>,
     timeline: &mut Vec<MemoryTimelineEvent>,
 ) {
-    let db = home.join(".gemini").join("antigravity").join("conversation_summaries.db");
+    let db = home
+        .join(".gemini")
+        .join("antigravity")
+        .join("conversation_summaries.db");
     if !db.exists() {
         return;
     }
+    // Filter directly in SQLite (`title != ''` AND matching workspace URI!) so empty stubs never waste slots!
+    let escaped = project_path.replace('\'', "''");
+    let sql = format!(
+        "SELECT conversation_id, title, preview, last_modified_time FROM conversation_summaries WHERE title != '' AND workspace_uris LIKE '%{escaped}%' ORDER BY last_modified_time DESC LIMIT 8;"
+    );
     let out = Command::new("/usr/bin/sqlite3")
-        .args([
-            "-readonly",
-            "-json",
-            &db.display().to_string(),
-            "SELECT conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries ORDER BY last_modified_time DESC LIMIT 120;",
-        ])
+        .args(["-readonly", "-json", &db.display().to_string(), &sql])
         .output();
     let stdout = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -1012,64 +1396,72 @@ fn collect_antigravity_memories(
     };
 
     let brain_root = home.join(".gemini").join("antigravity").join("brain");
-    let mut matched = 0usize;
+    let mut conv_lines = Vec::new();
+    let mut latest_dt = None;
 
     for row in rows {
-        if matched >= 6 {
-            break;
-        }
-        let uris = row.get("workspace_uris").and_then(|v| v.as_str()).unwrap_or("");
-        if !uris.contains(project_path) {
-            continue;
-        }
-        matched += 1;
         let cid = row.get("conversation_id").and_then(|v| v.as_str()).unwrap_or("");
-        let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("Antigravity 会话");
-        let preview = row.get("preview").and_then(|v| v.as_str()).unwrap_or("");
+        let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
         let mtime_s = row.get("last_modified_time").and_then(|v| v.as_str()).unwrap_or("");
         let dt = DateTime::parse_from_rfc3339(mtime_s)
             .ok()
             .map(|d| d.with_timezone(&Utc));
-
-        if !preview.trim().is_empty() || !title.trim().is_empty() {
-            let body = format!("# {title}\n\n{preview}");
-            let sz = body.len() as u64;
-            docs.push(RawSourceDoc {
-                id: format!("src-agy-{}", stable_hash(cid)),
-                kind: "antigravity".into(),
-                agent_label: "Antigravity 会话".into(),
-                title: title.to_string(),
-                path: db.display().to_string(),
-                content: body,
-                size_bytes: sz,
-                updated_at: dt,
-            });
+        if latest_dt.is_none() {
+            latest_dt = dt;
+        }
+        if !title.is_empty() {
+            conv_lines.push(format!("- 决策/阶段：{title}"));
+            if !mtime_s.is_empty() {
+                timeline.push(MemoryTimelineEvent {
+                    timestamp: mtime_s.to_string(),
+                    kind: "antigravity_session".into(),
+                    title: truncate_chars(title, 64),
+                    actor: "Antigravity".into(),
+                    files: vec![format!("brain/{}", &cid[..cid.len().min(8)])],
+                    commit_hash: None,
+                });
+            }
         }
 
-        // Also inspect top-level markdown artifacts in ~/.gemini/antigravity/brain/<cid>/
+        // Load real markdown artifacts produced inside ~/.gemini/antigravity/brain/<cid>/*.md
         let conv_brain = brain_root.join(cid);
         if let Ok(rd) = fs::read_dir(&conv_brain) {
             for e in rd.flatten().take(4) {
                 let p = e.path();
                 if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md") {
                     let fname = e.file_name().to_string_lossy().into_owned();
-                    if let Some(doc) = read_markdown_doc(&p, "antigravity", "Antigravity 产出", &format!("{title} / {fname}")) {
+                    if fname.starts_with("teamwork_prompt_") {
+                        continue;
+                    }
+                    if let Some(doc) = read_markdown_doc(
+                        &p,
+                        "antigravity",
+                        "Antigravity 报告",
+                        &format!("brain/{fname}"),
+                        false,
+                        true,
+                    ) {
                         docs.push(doc);
                     }
                 }
             }
         }
+    }
 
-        if !mtime_s.is_empty() {
-            timeline.push(MemoryTimelineEvent {
-                timestamp: mtime_s.to_string(),
-                kind: "antigravity_session".into(),
-                title: title.to_string(),
-                actor: "Antigravity".into(),
-                files: vec![format!("brain/{}", &cid[..cid.len().min(8)])],
-                commit_hash: None,
-            });
-        }
+    if !conv_lines.is_empty() {
+        let body = format!("## Antigravity 近期会话记录\n{}", conv_lines.join("\n"));
+        docs.push(RawSourceDoc {
+            id: format!("src-agysumm-{}", stable_hash(project_path)),
+            kind: "antigravity".into(),
+            agent_label: "Antigravity 会话".into(),
+            title: format!("Antigravity 会话索引 ({} 条)", conv_lines.len()),
+            path: db.display().to_string(),
+            size_bytes: body.len() as u64,
+            content: body,
+            updated_at: latest_dt,
+            is_readme_like: false,
+            is_historical_archive: false,
+        });
     }
 }
 
@@ -1085,6 +1477,7 @@ fn collect_git_memory_timeline(root: &Path, timeline: &mut Vec<MemoryTimelineEve
             "CLAUDE.md",
             "AGENTS.md",
             "GEMINI.md",
+            "LESSONS.md",
             "README.md",
             "ARCHITECTURE.md",
             "docs",
@@ -1110,12 +1503,18 @@ fn collect_git_memory_timeline(root: &Path, timeline: &mut Vec<MemoryTimelineEve
     }
 }
 
-fn read_markdown_doc(path: &Path, kind: &str, agent_label: &str, title: &str) -> Option<RawSourceDoc> {
+fn read_markdown_doc(
+    path: &Path,
+    kind: &str,
+    agent_label: &str,
+    title: &str,
+    is_readme_like: bool,
+    is_historical_archive: bool,
+) -> Option<RawSourceDoc> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    // Cap raw read at 120 KB to keep parsing instant
     let raw = fs::read_to_string(path).ok()?;
     let content: String = if raw.len() > 120_000 {
         raw.chars().take(40_000).collect()
@@ -1132,6 +1531,8 @@ fn read_markdown_doc(path: &Path, kind: &str, agent_label: &str, title: &str) ->
         content,
         size_bytes: meta.len(),
         updated_at,
+        is_readme_like,
+        is_historical_archive,
     })
 }
 
@@ -1148,10 +1549,11 @@ fn assemble_project_detail(
     let user_state = load_user_state();
 
     let path_re = Regex::new(
-        r"`([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]+(?:\.[A-Za-z0-9_]+)?)`|`([A-Za-z0-9_.\-]+\.(?:rs|ts|tsx|js|jsx|py|go|toml|json|yaml|yml|md|sh|sql|css|html))`",
+        r"`([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]+(?:\.[A-Za-z0-9_]+)?)`|`([A-Za-z0-9_.\-]+\.(?:rs|ts|tsx|js|jsx|py|go|vue|svelte|toml|json|yaml|yml|md|sh|sql|css|html))`",
     )
     .expect("valid path regex");
-    let script_re = Regex::new(r"(?i)\b(npm|pnpm|yarn|bun)\s+run\s+([a-zA-Z0-9:_\-]+)").expect("valid script regex");
+    let script_re =
+        Regex::new(r"(?i)\b(npm|pnpm|yarn|bun)\s+run\s+([a-zA-Z][a-zA-Z0-9:_\-]*)").expect("valid script regex");
 
     let mut sources = Vec::new();
     let mut facts = Vec::new();
@@ -1207,17 +1609,13 @@ fn assemble_project_detail(
                 for mut f in cached.facts {
                     f.pinned = user_state.pinned_ids.contains(&f.id);
                     f.dismissed = user_state.dismissed_ids.contains(&f.id);
-                    // Re-verify LLM referenced paths against real repo
                     if !is_global && !f.referenced_paths.is_empty() {
                         for pc in &mut f.referenced_paths {
                             pc.exists = check_path_exists(&pc.path, &truth);
                         }
                         if f.referenced_paths.iter().any(|pc| !pc.exists) && f.status == "verified" {
                             f.status = "hallucinated".into();
-                            f.evidence = format!(
-                                "{}（经本地仓库二次验真：存在失效路径）",
-                                f.evidence
-                            );
+                            f.evidence = format!("{}（经本地仓库二次验真：存在失效路径）", f.evidence);
                         }
                     }
                     facts.push(f);
@@ -1226,19 +1624,17 @@ fn assemble_project_detail(
         }
     }
 
-    // Cross-document contradiction detection
-    let conflicts = detect_cross_doc_conflicts(&mut facts);
+    let conflicts = detect_cross_doc_conflicts(&mut facts, &truth.package_managers);
 
-    // Sort facts: pinned first, then LLM / hallucinated / conflict / stale / verified
+    // Sort: pinned -> active -> hallucinated/conflict -> LLM -> high-importance active rules -> stale archives
     facts.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
             .then(a.dismissed.cmp(&b.dismissed))
-            .then(status_priority(&a.status).cmp(&status_priority(&b.status)))
-            .then((b.origin == "llm").cmp(&(a.origin == "llm")))
+            .then(board_priority(a).cmp(&board_priority(b)))
+            .then(b.importance.cmp(&a.importance))
     });
 
-    // Cap deterministic facts to keep view ultra-scannable (keep ALL hallucinated/conflict/pinned/llm!)
     let mut kept = Vec::new();
     let mut normal_budget = 48usize;
     for f in facts {
@@ -1251,11 +1647,9 @@ fn assemble_project_detail(
     }
     let facts = kept;
 
-    // Sort timeline newest first
     timeline.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    timeline.truncate(20);
+    timeline.truncate(24);
 
-    // Compute counts & Trust Score
     let active_facts: Vec<&MemoryFact> = facts.iter().filter(|f| !f.dismissed).collect();
     let verified_count = active_facts.iter().filter(|f| f.status == "verified").count();
     let stale_count = active_facts.iter().filter(|f| f.status == "stale").count();
@@ -1268,7 +1662,6 @@ fn assemble_project_detail(
         + (stale_count as i32 * 3).min(24);
     let trust_score = (100 - penalty).clamp(15, 100) as u8;
 
-    // Bucket counts by source kind
     let mut bucket_map: HashMap<&str, usize> = HashMap::new();
     for s in &sources {
         *bucket_map.entry(s.kind.as_str()).or_insert(0) += 1;
@@ -1277,7 +1670,7 @@ fn assemble_project_detail(
         ("instruction", "核心指令"),
         ("doc", "项目文档"),
         ("claude_memory", "Claude 记忆"),
-        ("codex_memory", "Codex 记忆"),
+        ("codex_memory", "Codex 会话/记忆"),
         ("antigravity", "Antigravity"),
         ("agent_memory", "其他 Agent"),
     ];
@@ -1382,6 +1775,28 @@ fn status_priority(status: &str) -> u8 {
     }
 }
 
+fn board_priority(f: &MemoryFact) -> u8 {
+    if f.status == "hallucinated" {
+        return 0;
+    }
+    if f.status == "conflict" {
+        return 1;
+    }
+    if f.origin == "llm" {
+        return 2;
+    }
+    if f.source_kind == "instruction" && f.status != "stale" {
+        return 3;
+    }
+    if f.status == "verified" {
+        return 4;
+    }
+    if f.status == "stale" {
+        return 5;
+    }
+    6
+}
+
 fn is_doc_stale(
     doc_mtime: Option<DateTime<Utc>>,
     last_commit: Option<DateTime<Utc>>,
@@ -1410,19 +1825,38 @@ fn extract_facts_from_doc(
     script_re: &Regex,
     user_state: &MemoryUserState,
 ) -> Vec<MemoryFact> {
+    let all_lines: Vec<&str> = doc.content.lines().collect();
     let mut out = Vec::new();
     let mut in_code_fence = false;
+    let mut in_injected_block = false;
     let mut current_heading = String::new();
     let mut seen_titles = HashSet::new();
 
-    for (idx, raw_line) in doc.content.lines().enumerate() {
+    for (idx, raw_line) in all_lines.iter().enumerate() {
         let line_num = idx + 1;
         let trimmed = raw_line.trim();
         if trimmed.starts_with("```") {
             in_code_fence = !in_code_fence;
             continue;
         }
-        if in_code_fence || trimmed.is_empty() || trimmed.starts_with('|') || trimmed.starts_with("---") {
+        // Skip third-party auto-injected boilerplate blocks (e.g., <!-- ASTRYX:START --> ... <!-- ASTRYX:END -->)
+        if trimmed.starts_with("<!--") && trimmed.contains(":START") {
+            in_injected_block = true;
+            continue;
+        }
+        if trimmed.starts_with("<!--") && trimmed.contains(":END") {
+            in_injected_block = false;
+            continue;
+        }
+        if in_code_fence
+            || in_injected_block
+            || trimmed.is_empty()
+            || trimmed.starts_with('|')
+            || trimmed.starts_with("---")
+            || trimmed.starts_with("<!--")
+            || trimmed.starts_with("[![")
+            || trimmed.starts_with("![")
+        {
             continue;
         }
         if let Some(h) = trimmed.strip_prefix('#') {
@@ -1430,7 +1864,11 @@ fn extract_facts_from_doc(
             continue;
         }
 
-        // Only keep high-signal bullets, numbered items, or bold/rule statements
+        // Skip TOC links (`- [Section](#section)`)
+        if (trimmed.starts_with("- [") || trimmed.starts_with("* [")) && trimmed.contains("](#") {
+            continue;
+        }
+
         let is_bullet = trimmed.starts_with("- ")
             || trimmed.starts_with("* ")
             || trimmed.starts_with("> ")
@@ -1455,17 +1893,22 @@ fn extract_facts_from_doc(
             continue;
         }
 
-        // Extract & verify concrete repo paths
+        let importance = compute_fact_importance(doc, &current_heading, &category, &cleaned);
+
         let mut ref_paths: Vec<PathCheck> = Vec::new();
         let mut seen_ref = HashSet::new();
-        if !is_global {
+        let line_is_external_context = cleaned.contains("file:///Volumes/")
+            || cleaned.contains("ssh ")
+            || cleaned.contains("http://")
+            || cleaned.contains("https://");
+        if !is_global && !line_is_external_context {
             for cap in path_re.captures_iter(&cleaned) {
                 let candidate = cap
                     .get(1)
                     .or_else(|| cap.get(2))
                     .map(|m| m.as_str())
                     .unwrap_or("");
-                if !is_verifiable_repo_path(candidate) {
+                if !is_verifiable_repo_path(candidate, truth, doc.is_readme_like) {
                     continue;
                 }
                 if seen_ref.insert(candidate.to_string()) {
@@ -1478,7 +1921,6 @@ fn extract_facts_from_doc(
             }
         }
 
-        // Verify against real repo truth anchor
         let (status, evidence, fix_prompt) = evaluate_fact_grounding(
             &cleaned,
             &doc.title,
@@ -1487,6 +1929,7 @@ fn extract_facts_from_doc(
             truth,
             is_global,
             doc_stale,
+            doc.is_historical_archive,
             script_re,
         );
 
@@ -1496,6 +1939,17 @@ fn extract_facts_from_doc(
         );
         let pinned = user_state.pinned_ids.contains(&id);
         let dismissed = user_state.dismissed_ids.contains(&id);
+
+        // Build ±2 line surrounding context snippet for instant drawer verification
+        let start = idx.saturating_sub(2);
+        let end = (idx + 3).min(all_lines.len());
+        let context_lines: Vec<ContextLine> = (start..end)
+            .map(|li| ContextLine {
+                line_number: li + 1,
+                text: truncate_chars(all_lines[li], 140),
+                is_match: li == idx,
+            })
+            .collect();
 
         out.push(MemoryFact {
             id,
@@ -1511,19 +1965,79 @@ fn extract_facts_from_doc(
             status,
             evidence,
             referenced_paths: ref_paths,
+            context_lines,
             pinned,
             dismissed,
             origin: "deterministic".into(),
             fix_prompt,
+            importance,
         });
-
-        // Cap per single doc so one giant spec doesn't drown out AGENTS.md
-        if out.len() >= 10 {
-            break;
-        }
     }
 
+    // Keep top-scoring facts per document (instruction files keep up to 14, docs up to 8)
+    out.sort_by(|a, b| {
+        status_priority(&a.status)
+            .cmp(&status_priority(&b.status))
+            .then(b.importance.cmp(&a.importance))
+    });
+    let per_doc_cap = if is_global {
+        if doc.is_historical_archive { 2 } else { 6 }
+    } else if doc.kind == "instruction" {
+        14
+    } else if doc.is_historical_archive {
+        4
+    } else {
+        8
+    };
+    out.truncate(per_doc_cap);
     out
+}
+
+fn compute_fact_importance(doc: &RawSourceDoc, heading: &str, category: &str, text: &str) -> u8 {
+    let mut score: u8 = 50;
+    if doc.kind == "instruction" {
+        score = score.saturating_add(25);
+    } else if doc.is_readme_like || doc.is_historical_archive {
+        score = score.saturating_sub(20);
+    }
+    let hl = heading.to_ascii_lowercase();
+    if [
+        "铁律", "红线", "规范", "约束", "项目事实", "架构", "决策", "验证命令", "教训", "避坑",
+        "rules", "constraints", "architecture", "decisions", "lessons", "workflow", "invariants",
+    ]
+    .iter()
+    .any(|k| hl.contains(k))
+    {
+        score = score.saturating_add(15);
+    }
+    if category == "constraint" || category == "gotcha" {
+        score = score.saturating_add(8);
+    }
+    if has_rule_keyword(text) {
+        score = score.saturating_add(6);
+    }
+    score
+}
+
+fn describes_deleted_or_planned_file(text: &str) -> bool {
+    // Strip backticked code spans so filenames like `deleted_ghost.tsx` or `legacy_dispatcher.py` never trigger this!
+    let mut prose = String::with_capacity(text.len());
+    let mut in_tick = false;
+    for ch in text.chars() {
+        if ch == '`' {
+            in_tick = !in_tick;
+            prose.push(' ');
+        } else if !in_tick {
+            prose.push(ch);
+        }
+    }
+    let lc = prose.to_ascii_lowercase();
+    [
+        "删除", "移除", "清理", "废除", "遗留", "已删", "已下线", "抽离", "旧版", "死代码", "残留",
+        "create:", "delete:", "removed", "deleted", "legacy", "deprecated", "replaced", "obsolete",
+    ]
+    .iter()
+    .any(|k| lc.contains(k))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1535,6 +2049,7 @@ fn evaluate_fact_grounding(
     truth: &RepoTruth,
     is_global: bool,
     doc_stale: bool,
+    doc_is_archive: bool,
     script_re: &Regex,
 ) -> (String, String, Option<String>) {
     if is_global {
@@ -1545,7 +2060,6 @@ fn evaluate_fact_grounding(
         );
     }
 
-    // 1. Check hallucinated/deleted file paths
     let missing: Vec<&str> = ref_paths
         .iter()
         .filter(|p| !p.exists)
@@ -1553,6 +2067,23 @@ fn evaluate_fact_grounding(
         .collect();
     if !missing.is_empty() {
         let joined = missing.join(", ");
+        // If the sentence explicitly documents removing/deprecating a legacy file, absence is expected!
+        if describes_deleted_or_planned_file(text) {
+            return (
+                "verified".into(),
+                format!("文档提及已删除/演进的历史路径 `{joined}`，已核验仓库中确已不存在"),
+                None,
+            );
+        }
+        if doc_is_archive {
+            return (
+                "stale".into(),
+                format!("历史归档方案提及的路径 `{joined}` 已随迭代重构或迁移"),
+                Some(format!(
+                    "历史文档 `{source_label}` 第 {line_num} 行引用的 `{joined}` 已不存在，如已过时请标注归档或清理。"
+                )),
+            );
+        }
         let prompt = format!(
             "请核对并修正项目记忆文档 `{source_label}` 第 {line_num} 行：该条记忆引用的路径 `{joined}` 在当前仓库中已不存在，请根据最新代码结构更新或删除这条过时/幻觉描述。"
         );
@@ -1563,20 +2094,25 @@ fn evaluate_fact_grounding(
         );
     }
 
-    // 2. Check package manager / script drift
     if let Some(cap) = script_re.captures(text) {
-        let mentioned_pm = cap.get(1).map(|m| m.as_str().to_ascii_lowercase()).unwrap_or_default();
+        let mentioned_pm = cap
+            .get(1)
+            .map(|m| m.as_str().to_ascii_lowercase())
+            .unwrap_or_default();
         let script_name = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        if let Some(ref real_pm) = truth.anchor.package_manager {
-            if mentioned_pm != *real_pm && matches!(mentioned_pm.as_str(), "npm" | "yarn" | "pnpm" | "bun") {
-                let prompt = format!(
-                    "请修正 `{source_label}` 第 {line_num} 行：当前仓库锁文件使用的是 `{real_pm}`，而非 `{mentioned_pm}`，请将命令改为 `{real_pm} run {script_name}`。"
-                );
-                return (
-                    "hallucinated".into(),
-                    format!("包管理器漂移：文档写了 `{mentioned_pm} run {script_name}`，但仓库实际锁定使用 `{real_pm}`"),
-                    Some(prompt),
-                );
+        // Only flag package-manager drift when the repo strictly locks a single PM family (not hybrid monorepos!)
+        if truth.package_managers.len() == 1 && !truth.package_managers.contains(&mentioned_pm) {
+            if let Some(real_pm) = truth.package_managers.iter().next() {
+                if matches!(mentioned_pm.as_str(), "npm" | "yarn" | "pnpm" | "bun") {
+                    let prompt = format!(
+                        "请修正 `{source_label}` 第 {line_num} 行：当前仓库锁文件使用的是 `{real_pm}`，而非 `{mentioned_pm}`，请将命令改为 `{real_pm} run {script_name}`。"
+                    );
+                    return (
+                        "hallucinated".into(),
+                        format!("包管理器漂移：文档写了 `{mentioned_pm} run {script_name}`，但仓库实际锁定使用 `{real_pm}`"),
+                        Some(prompt),
+                    );
+                }
             }
         }
         if !truth.scripts.is_empty() && !truth.scripts.contains(script_name) {
@@ -1591,13 +2127,15 @@ fn evaluate_fact_grounding(
         }
     }
 
-    // 3. Verified via existing file paths
     if !ref_paths.is_empty() {
         let found: Vec<&str> = ref_paths.iter().map(|p| p.path.as_str()).collect();
         if doc_stale {
             return (
                 "stale".into(),
-                format!("引用路径 `{}` 仍存在，但文档已超过 14 天未随近期提交同步更新", found.join(", ")),
+                format!(
+                    "引用路径 `{}` 仍存在，但文档已超过 14 天未随近期提交同步更新",
+                    found.join(", ")
+                ),
                 Some(format!("请复查 `{source_label}` 第 {line_num} 行描述是否仍符合近期代码改动。")),
             );
         }
@@ -1608,7 +2146,6 @@ fn evaluate_fact_grounding(
         );
     }
 
-    // 4. Stale fallback
     if doc_stale {
         return (
             "stale".into(),
@@ -1617,7 +2154,6 @@ fn evaluate_fact_grounding(
         );
     }
 
-    // 5. Tech stack or real dependency match -> verified
     let lc = text.to_ascii_lowercase();
     if let Some(dep) = truth
         .deps
@@ -1647,17 +2183,50 @@ fn evaluate_fact_grounding(
 }
 
 fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
-    let norm = candidate.trim_start_matches("./").trim_end_matches('/');
+    // Strip EXACT "./" prefix only (never strip leading "." from `.github/` or `.cursor/`!)
+    let norm = candidate
+        .strip_prefix("./")
+        .unwrap_or(candidate)
+        .trim_end_matches('/');
     if truth.rel_paths.contains(norm) || truth.basenames.contains(norm) {
         return true;
     }
-    // Check suffix match (e.g., `src/App.tsx` inside `apps/desktop/src/App.tsx`)
-    truth.rel_paths.iter().any(|p| p.ends_with(&format!("/{norm}")) || p == norm)
+    if truth
+        .rel_paths
+        .iter()
+        .any(|p| p.ends_with(&format!("/{norm}")) || p == norm)
+    {
+        return true;
+    }
+    // Direct filesystem check prevents ANY walker depth/cap/hidden-folder false positive!
+    // Also check common extensionless module targets (e.g. `db/schema` -> `db/schema.ts` / `db/schema/index.ts`)
+    let suffixes = ["", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".vue", "/index.ts", "/index.js"];
+    for sfx in suffixes {
+        let cand_rel = format!("{norm}{sfx}");
+        if truth.rel_paths.contains(&cand_rel)
+            || truth.rel_paths.iter().any(|p| p.ends_with(&format!("/{cand_rel}")))
+        {
+            return true;
+        }
+        if let Some(ref root) = truth.root {
+            if root.join(&cand_rel).exists() {
+                return true;
+            }
+            for sub in ["frontend", "backend", "apps/desktop", "apps/web", "apps/admin", "apps/site", "src-tauri", "core"] {
+                if root.join(sub).join(&cand_rel).exists() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
-fn is_verifiable_repo_path(s: &str) -> bool {
+fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_like: bool) -> bool {
     let t = s.trim();
-    if t.is_empty()
+    // Only verify concrete repo-relative paths containing `/` (bare filenames are usually runtime data, endpoints, or remote scripts)
+    if !t.contains('/')
+        || t.is_empty()
         || t.len() > 120
         || t.contains('*')
         || t.contains('<')
@@ -1665,6 +2234,10 @@ fn is_verifiable_repo_path(s: &str) -> bool {
         || t.contains('{')
         || t.contains('$')
         || t.contains("...")
+        || t.contains("//")
+        || t.contains("X.Y")
+        || t.contains("YYYY")
+        || t.contains("__pycache__")
         || t.starts_with("http://")
         || t.starts_with("https://")
         || t.starts_with('/')
@@ -1675,8 +2248,17 @@ fn is_verifiable_repo_path(s: &str) -> bool {
     {
         return false;
     }
+
     let lower = t.to_ascii_lowercase();
-    // Exclude MIME types, git branches, API routes, and npm scoped packages (@scope/pkg)
+
+    // Reject pure numeric ratios (`180/180`, `51/51`, `10/0/0`)
+    if t.split('/')
+        .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+
+    // Reject build output, hashed Vite bundles, release artifacts, MIME types, API routes, GitHub/Reddit refs
     if lower.starts_with('@')
         || lower.starts_with("application/")
         || lower.starts_with("text/")
@@ -1691,7 +2273,19 @@ fn is_verifiable_repo_path(s: &str) -> bool {
         || lower.starts_with("feat/")
         || lower.starts_with("fix/")
         || lower.starts_with("http/")
+        || lower.starts_with("r/")
+        || lower.starts_with("releases/")
+        || lower.starts_with("assets/")
+        || lower.starts_with(".tauri/")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+        || lower.starts_with("build/")
+        || lower.contains("/build/")
+        || lower.starts_with("target/")
+        || lower.contains("/target/")
         || lower.starts_with("node_modules/")
+        || lower.contains("/node_modules/")
+        || lower.starts_with(".next/")
     {
         return false;
     }
@@ -1702,42 +2296,37 @@ fn is_verifiable_repo_path(s: &str) -> bool {
     ];
     let has_code_ext = CODE_EXTS.iter().any(|ext| lower.ends_with(ext));
 
-    if t.contains('/') {
-        // Must either end with a code/doc extension or start with a concrete repo folder prefix
-        let known_dir_prefix = [
-            "src/", "apps/", "crates/", "docs/", "packages/", "frontend/", "backend/", "scripts/",
-            "core/", "tests/", "test/", "lib/", "config/", "cmd/", "internal/", "services/",
-            "components/", "pages/", "routes/", "migrations/", "public/", "assets/", "deploy/",
-        ]
-        .iter()
-        .any(|p| lower.starts_with(p));
-        return has_code_ext || known_dir_prefix;
-    }
-
-    // Single filename: require code extension and exclude overly generic names
-    if !has_code_ext {
+    let norm = t.strip_prefix("./").unwrap_or(t);
+    let first_seg = norm.split('/').next().unwrap_or("").to_ascii_lowercase();
+    let is_real_top_dir = truth.top_dirs_all.contains(&first_seg);
+    let is_known_code_dir = matches!(
+        first_seg.as_str(),
+        "src" | "apps" | "crates" | "docs" | "packages" | "frontend" | "backend" | "scripts"
+            | "core" | "tests" | "test" | "lib" | "config" | "cmd" | "internal" | "services"
+            | "components" | "pages" | "routes" | "migrations" | "public" | "deploy"
+            | "src-tauri" | ".github" | ".cursor"
+    );
+    // Dot-folders without an explicit code/config extension (e.g. `.omp/agents`, `.github/copilot`) are usually runtime dirs
+    if first_seg.starts_with('.') && !has_code_ext {
         return false;
     }
-    !matches!(
-        lower.as_str(),
-        "index.ts"
-            | "index.js"
-            | "main.rs"
-            | "lib.rs"
-            | "app.tsx"
-            | "config.json"
-            | "settings.json"
-            | "readme.md"
-            | "package.json"
-            | "cargo.toml"
-            | "claude.md"
-            | "agents.md"
-            | "gemini.md"
-    )
+    if !is_real_top_dir && !is_known_code_dir {
+        return false;
+    }
+    if let Some(last_seg) = lower.rsplit('/').next() {
+        if matches!(last_seg, "latest.json" | "update.json" | "manifest.json") {
+            return false;
+        }
+    }
+    has_code_ext || is_real_top_dir
 }
 
-fn detect_cross_doc_conflicts(facts: &mut [MemoryFact]) -> Vec<MemoryConflict> {
+fn detect_cross_doc_conflicts(
+    facts: &mut [MemoryFact],
+    package_managers: &HashSet<String>,
+) -> Vec<MemoryConflict> {
     let mut conflicts = Vec::new();
+    let is_hybrid_pm = package_managers.len() > 1;
     let topic_pairs: &[(&str, &[&str], &[&str], &str)] = &[
         ("包管理器约定", &["pnpm"], &["npm install", "npm run", "yarn "], "一份记忆指定 pnpm，另一份提及 npm/yarn"),
         ("数据库选型", &["postgresql", "postgres"], &["sqlite", "mongodb"], "不同记忆文档对主数据库选型描述不一致"),
@@ -1745,6 +2334,9 @@ fn detect_cross_doc_conflicts(facts: &mut [MemoryFact]) -> Vec<MemoryConflict> {
     ];
 
     for (topic, left_kw, right_kw, explanation) in topic_pairs {
+        if *topic == "包管理器约定" && is_hybrid_pm {
+            continue;
+        }
         let left_idx = facts.iter().position(|f| {
             !f.dismissed && left_kw.iter().any(|k| f.detail.to_ascii_lowercase().contains(k))
         });
@@ -1798,11 +2390,11 @@ fn build_memory_graph(
         ref_id: None,
     });
 
-    // Pick top 6 most informative sources for clean visual clarity
     let mut sorted_sources: Vec<&MemorySourceItem> = sources.iter().collect();
     sorted_sources.sort_by(|a, b| {
         b.drift_count
             .cmp(&a.drift_count)
+            .then((b.kind == "instruction").cmp(&(a.kind == "instruction")))
             .then(b.fact_count.cmp(&a.fact_count))
     });
     let chosen_sources: Vec<&MemorySourceItem> = sorted_sources.into_iter().take(6).collect();
@@ -1831,7 +2423,6 @@ fn build_memory_graph(
         });
     }
 
-    // Attach up to 2 highest-priority facts per chosen source (max 12 fact nodes so SVG stays crisp)
     let mut per_src: HashMap<&str, usize> = HashMap::new();
     let mut added_fact_ids = HashSet::new();
     for f in facts.iter().filter(|f| !f.dismissed) {
@@ -1875,8 +2466,9 @@ fn build_memory_graph(
 fn has_rule_keyword(s: &str) -> bool {
     let lc = s.to_ascii_lowercase();
     [
-        "必须", "禁止", "严禁", "不要", "切勿", "默认", "优先", "决定", "采用", "架构", "注意", "避坑", "约定", "规范",
-        "must ", "never ", "do not ", "always ", "avoid ", "critical", "important", "rule",
+        "必须", "禁止", "严禁", "不要", "切勿", "默认", "优先", "决定", "采用", "架构", "注意", "避坑",
+        "约定", "规范", "铁律", "绝不允许", "教训", "must ", "never ", "do not ", "always ", "avoid ",
+        "critical", "important", "rule",
     ]
     .iter()
     .any(|k| lc.contains(k))
@@ -1885,7 +2477,8 @@ fn has_rule_keyword(s: &str) -> bool {
 fn classify_fact_category(heading: &str, text: &str) -> String {
     let combined = format!("{heading} {text}").to_ascii_lowercase();
     if [
-        "禁止", "严禁", "不得", "切勿", "不要", "红线", "安全", "规范", "约束", "never", "must not", "do not", "forbid", "always ",
+        "禁止", "严禁", "不得", "切勿", "不要", "红线", "铁律", "安全", "规范", "约束", "绝不允许",
+        "never", "must not", "do not", "forbid", "always ",
     ]
     .iter()
     .any(|k| combined.contains(k))
@@ -1893,7 +2486,8 @@ fn classify_fact_category(heading: &str, text: &str) -> String {
         return "constraint".into();
     }
     if [
-        "坑", "故障", "事故", "复盘", "避坑", "陷阱", "workaround", "gotcha", "bug", "报错", "失败", "兼容",
+        "坑", "故障", "事故", "复盘", "避坑", "陷阱", "教训", "lessons", "workaround", "gotcha", "bug",
+        "报错", "失败", "兼容",
     ]
     .iter()
     .any(|k| combined.contains(k))
@@ -1901,7 +2495,8 @@ fn classify_fact_category(heading: &str, text: &str) -> String {
         return "gotcha".into();
     }
     if [
-        "pnpm ", "npm ", "cargo ", "pytest", "docker ", "make ", "uvicorn", "tauri ", "命令", "构建", "启动", "部署",
+        "pnpm ", "npm ", "yarn ", "cargo ", "pytest", "docker ", "make ", "uvicorn ", "git ",
+        "tauri build", "tauri dev", "验证命令", "常用命令", "build command",
     ]
     .iter()
     .any(|k| combined.contains(k))
@@ -1909,7 +2504,8 @@ fn classify_fact_category(heading: &str, text: &str) -> String {
         return "command".into();
     }
     if [
-        "决策", "决定", "选型", "方案", "路线", "切换", "迁移", "放弃", "phase", "adr", "decided", "chosen", "route",
+        "决策", "决定", "选型", "方案", "路线", "切换", "迁移", "放弃", "phase", "adr", "decided",
+        "chosen", "route",
     ]
     .iter()
     .any(|k| combined.contains(k))
@@ -1926,7 +2522,6 @@ fn strip_markdown_prefix(s: &str) -> String {
             t = rest.trim();
         }
     }
-    // Strip leading numbered list `1. ` or `1、`
     let bytes = t.as_bytes();
     if bytes.len() > 2 && bytes[0].is_ascii_digit() {
         if let Some(idx) = t.find(". ") {
@@ -1943,7 +2538,6 @@ fn strip_markdown_prefix(s: &str) -> String {
 }
 
 fn make_concise_title(cleaned: &str, heading: &str) -> String {
-    // If statement starts with `标题：内容` or `Title: content`, keep concise prefix + core
     if let Some((head, _)) = cleaned.split_once('：') {
         if head.chars().count() >= 4 && head.chars().count() <= 32 {
             return truncate_chars(cleaned, 56);
@@ -1967,9 +2561,29 @@ fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
+/// Quick ping to verify configured LLM endpoint, credentials, and model connectivity.
+pub fn test_llm_connection() -> Result<String> {
+    let cfg = load_config();
+    let llm = &cfg.llm;
+    if llm.base_url.trim().is_empty() || llm.model.trim().is_empty() {
+        return Err(CageError::Command("请先填写接口地址与模型名称。".into()));
+    }
+    let is_local = llm.base_url.contains("127.0.0.1") || llm.base_url.contains("localhost");
+    if !is_local && llm.api_key.trim().is_empty() {
+        return Err(CageError::Command("远程 LLM 接口需要填写 API Key。".into()));
+    }
+    let start = std::time::Instant::now();
+    let reply = call_llm_via_curl(llm, "回复 OK 两字即可。", "ping")?;
+    let ms = start.elapsed().as_millis();
+    Ok(format!(
+        "模型 {} 连通成功（{}ms · 返回：{}）",
+        llm.model,
+        ms,
+        truncate_chars(reply.trim(), 24)
+    ))
+}
+
 /// Optional LLM Deep Distillation & Semantic Hallucination Audit.
-/// Uses macOS `/usr/bin/curl` with stdin config (`-K -`) so API keys NEVER appear in process args,
-/// and respects direct-first networking (`--noproxy '*'` unless user explicitly enables `llm.use_proxy`).
 pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemoryDetail> {
     let cfg = load_config();
     let llm = &cfg.llm;
@@ -1990,12 +2604,14 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         return Err(CageError::NotFound("当前项目未发现可供提炼的记忆或文档文件。".into()));
     }
 
-    // Build compact high-signal prompt payload (< 14KB)
     let mut doc_snippets = String::new();
     for s in detail.sources.iter().take(8) {
         if let Ok(txt) = fs::read_to_string(&s.path) {
             let excerpt: String = txt.chars().take(1400).collect();
-            doc_snippets.push_str(&format!("\n--- 来源: {} ({}) ---\n{}\n", s.title, s.agent_label, excerpt));
+            doc_snippets.push_str(&format!(
+                "\n--- 来源: {} ({}) ---\n{}\n",
+                s.title, s.agent_label, excerpt
+            ));
         }
     }
     if doc_snippets.trim().is_empty() {
@@ -2102,10 +2718,12 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                 status: status.into(),
                 evidence: evidence.into(),
                 referenced_paths: ref_paths,
+                context_lines: vec![],
                 pinned: false,
                 dismissed: false,
                 origin: "llm".into(),
                 fix_prompt,
+                importance: 95,
             });
         }
     }
@@ -2164,7 +2782,6 @@ fn call_llm_via_curl(llm: &crate::config::LlmConfig, system: &str, user: &str) -
         (ep, payload)
     };
 
-    // Write payload to temporary 0600 file so we can pass secrets safely via curl `-K -` stdin!
     let tmp_payload = std::env::temp_dir().join(format!(
         "cage_llm_{}.json",
         stable_hash(&format!("{}:{}", std::process::id(), Utc::now().timestamp_nanos_opt().unwrap_or(0)))
@@ -2260,7 +2877,6 @@ fn parse_llm_json_response(raw: &str) -> Result<Value> {
     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
         return Ok(v);
     }
-    // Strip ```json ... ``` fences or locate outermost `{ ... }`
     if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
         if end > start {
             if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
@@ -2268,7 +2884,9 @@ fn parse_llm_json_response(raw: &str) -> Result<Value> {
             }
         }
     }
-    Err(CageError::Command("AI 返回的内容无法解析为结构化记忆 JSON，请重试。".into()))
+    Err(CageError::Command(
+        "AI 返回的内容无法解析为结构化记忆 JSON，请重试。".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -2276,11 +2894,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_hallucinated_paths_and_package_manager_drift() {
+    fn detects_hallucinated_paths_and_ignores_frameworks_and_build_artifacts() {
         let dir = std::env::temp_dir().join(format!("cage_mem_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join(".github/workflows")).unwrap();
         fs::write(dir.join("src/real_file.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join(".github/workflows/release.yml"), "name: rel\n").unwrap();
         fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
         fs::write(
             dir.join("package.json"),
@@ -2289,16 +2909,26 @@ mod tests {
         .unwrap();
         fs::write(
             dir.join("AGENTS.md"),
-            "# 规范\n- 核心入口位于 `src/real_file.rs`，禁止随意改动。\n- 历史组件在 `src/deleted_ghost.tsx`，需要重构。\n- 构建请运行 `npm run build`。\n",
+            "# 规范\n\
+             - 核心入口位于 `src/real_file.rs`，禁止随意改动。\n\
+             - 发布流程由 `.github/workflows/release.yml` 触发并生成 `latest.json` 与 `dist/index.html`。\n\
+             - 前端支持 `Next.js` 与 `Vue.js`，测试覆盖 `180/180` 路由，参考 `tw93/Mole`。\n\
+             - 历史组件在 `src/deleted_ghost.tsx`，需要重构。\n\
+             - 构建请运行 `npm run build`。\n",
         )
         .unwrap();
 
         let detail = inspect_project_memory_internal(&dir, false);
         assert_eq!(detail.summary.total_sources, 1);
         assert!(detail.facts.iter().any(|f| f.status == "verified" && f.detail.contains("real_file.rs")));
+        assert!(detail.facts.iter().any(|f| f.status == "verified" && f.detail.contains("release.yml")));
+        // Zero false positives on Next.js, 180/180, latest.json, dist/index.html, tw93/Mole!
+        assert!(!detail.facts.iter().any(|f| f.status == "hallucinated" && f.detail.contains("Next.js")));
+        assert!(!detail.facts.iter().any(|f| f.status == "hallucinated" && f.detail.contains("release.yml")));
+        // True hallucinations caught!
         assert!(detail.facts.iter().any(|f| f.status == "hallucinated" && f.detail.contains("deleted_ghost.tsx")));
         assert!(detail.facts.iter().any(|f| f.status == "hallucinated" && f.evidence.contains("pnpm")));
-        assert!(detail.summary.trust_score < 90);
+        assert_eq!(detail.summary.hallucinated_count, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2322,6 +2952,33 @@ mod tests {
         let detail = inspect_project_memory_internal(&dir, false);
         assert!(!detail.conflicts.is_empty());
         assert_eq!(detail.conflicts[0].topic, "数据库选型");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removes_hallucinated_line_safely_with_dry_run_and_backup() {
+        let dir = std::env::temp_dir().join(format!("cage_mem_rm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("AGENTS.md");
+        fs::write(&md, "# Rules\n- Keep this line\n- Delete hallucination\n").unwrap();
+
+        let dry = remove_memory_line(&md.display().to_string(), 3, true).unwrap();
+        assert!(dry.dry_run);
+        assert!(fs::read_to_string(&md).unwrap().contains("Delete hallucination"));
+
+        let real = remove_memory_line(&md.display().to_string(), 3, false).unwrap();
+        assert!(!real.dry_run);
+        assert!(real.backup_path.is_some());
+        let after = fs::read_to_string(&md).unwrap();
+        assert!(!after.contains("Delete hallucination"));
+        assert!(after.contains("Keep this line"));
+
+        // Safety block on source code file
+        let rs = dir.join("main.rs");
+        fs::write(&rs, "fn main() {}\n").unwrap();
+        assert!(remove_memory_line(&rs.display().to_string(), 1, false).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

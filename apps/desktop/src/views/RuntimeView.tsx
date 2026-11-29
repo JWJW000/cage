@@ -78,8 +78,8 @@ export function RuntimeView({
   );
 
   return (
-    <div style={{ display: "flex", flex: 1, minHeight: 0, gap: 0, margin: "-6px -22px -28px" }}>
-      <div style={{ flex: 1, overflowY: "auto", padding: "6px 22px 28px", display: "flex", flexDirection: "column", gap: 16 }}>
+    <div className="split-pane">
+      <div className="split-main" style={{ gap: 16 }}>
         {/* Filter Bar */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <SegmentedControl<RuntimeTab>
@@ -101,7 +101,7 @@ export function RuntimeView({
             )}
             <input
               className="mac-input"
-              style={{ width: 210 }}
+              style={{ width: 210, maxWidth: "100%" }}
               placeholder="过滤端口、框架或仓库..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -261,8 +261,12 @@ export function RuntimeView({
                           {c.image}
                         </span>
                       </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                        <span className="muted mono" style={{ fontSize: 11.5 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                        <span
+                          className="muted mono truncate"
+                          style={{ fontSize: 11.5, maxWidth: selected ? 110 : 190 }}
+                          title={c.ports || c.status}
+                        >
                           {c.ports || c.status}
                         </span>
                         <span
@@ -316,16 +320,16 @@ export function RuntimeView({
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
                         <span className={`dot ${p.telemetry_flags.length > 0 ? "coral" : p.is_orphan ? "amber" : "indigo"}`} />
-                        <strong>{p.name}</strong>
-                        <span className="tag muted">{p.kind}</span>
-                        {p.is_orphan && <span className="tag amber">孤儿进程</span>}
-                        {p.telemetry_flags.length > 0 && <span className="tag coral">存在遥测外联</span>}
+                        <strong className="truncate">{p.name}</strong>
+                        <span className="tag muted" style={{ flexShrink: 0 }}>{p.kind}</span>
+                        {p.is_orphan && <span className="tag amber" style={{ flexShrink: 0 }}>孤儿进程</span>}
+                        {p.telemetry_flags.length > 0 && <span className="tag coral" style={{ flexShrink: 0 }}>存在遥测外联</span>}
                       </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
                         <span className="muted mono" style={{ fontSize: 11.5 }}>
                           {p.outbound_endpoints.length} 个外联
                         </span>
-                        <InlineMeter ratio={p.memory_bytes / maxAiMem} />
+                        {!selected && <InlineMeter ratio={p.memory_bytes / maxAiMem} />}
                         <span className="mono secondary" style={{ width: 64, textAlign: "right", fontSize: 12 }}>
                           {fmtBytes(p.memory_bytes)}
                         </span>

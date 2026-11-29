@@ -20,6 +20,7 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -40,10 +41,27 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
   }, [open]);
 
   useEffect(() => {
+    if (!open) return;
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onGlobalKey);
+    return () => window.removeEventListener("keydown", onGlobalKey);
+  }, [open, onClose]);
+
+  useEffect(() => {
     if (selected >= filtered.length) {
       setSelected(0);
     }
   }, [filtered.length, selected]);
+
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[selected]?.scrollIntoView({ block: "nearest" });
+  }, [open, selected]);
 
   if (!open) return null;
 
@@ -89,9 +107,12 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
               {emptyText}
             </div>
           ) : (
-            filtered.slice(0, 14).map((a, idx) => (
+            filtered.map((a, idx) => (
               <button
                 key={a.id}
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
                 className={`palette-item ${idx === selected ? "selected" : ""}`}
                 onMouseEnter={() => setSelected(idx)}
                 onClick={() => {
@@ -99,8 +120,12 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
                   onClose();
                 }}
               >
-                <span>{a.label}</span>
-                {a.meta && <span className="muted mono" style={{ fontSize: 11 }}>{a.meta}</span>}
+                <span className="truncate">{a.label}</span>
+                {a.meta && (
+                  <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                    {a.meta}
+                  </span>
+                )}
               </button>
             ))
           )}

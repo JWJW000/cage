@@ -100,6 +100,18 @@ export function MemoryGraphCanvas({ graph, selectedId, onSelectNode }: Props) {
         viewBox={`0 0 ${W} ${H}`}
         style={{ width: "100%", minWidth: 680, height: "auto", display: "block" }}
       >
+        <defs>
+          {graph.nodes.map((node) => {
+            const box = pos.get(node.id);
+            if (!box) return null;
+            return (
+              <clipPath key={`clip-${node.id}`} id={`mg-clip-${node.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`}>
+                <rect x={box.x + 22} y={box.y} width={Math.max(20, box.w - 30)} height={box.h} />
+              </clipPath>
+            );
+          })}
+        </defs>
+
         {/* Column Headers */}
         <text x={24} y={16} fill="var(--ink-tertiary)" fontSize="11" fontWeight="600">
           真实仓库锚点
@@ -203,6 +215,7 @@ export function MemoryGraphCanvas({ graph, selectedId, onSelectNode }: Props) {
                 if (node.kind !== "project") onSelectNode(node);
               }}
             >
+              <title>{node.label}</title>
               <rect
                 x={box.x}
                 y={box.y}
@@ -220,6 +233,7 @@ export function MemoryGraphCanvas({ graph, selectedId, onSelectNode }: Props) {
                 fill="var(--ink-primary)"
                 fontSize={node.kind === "project" ? "12.5" : "11.5"}
                 fontWeight={node.kind === "project" ? "700" : "500"}
+                clipPath={`url(#mg-clip-${node.id.replace(/[^a-zA-Z0-9_-]/g, "_")})`}
               >
                 {node.label}
               </text>

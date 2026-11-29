@@ -1,6 +1,7 @@
 mod format;
 mod tui;
 
+use cage_core::agents::{discover_local_agents, uninstall_agent};
 use cage_core::audit::run_audit;
 use cage_core::collect_status;
 use cage_core::cost::analyze_costs;
@@ -8,7 +9,11 @@ use cage_core::guard::{
     claude_hook_status, evaluate_claude_hook_payload, evaluate_command, install_claude_hook,
     GuardDecision,
 };
-use cage_core::mcp::{list_mcp_servers, sync_mcp_servers, toggle_mcp_server};
+use cage_core::mcp::{
+    discover_skills_and_rules, list_mcp_servers, sync_mcp_servers, toggle_mcp_server,
+    uninstall_mcp_server, uninstall_skill_or_rule,
+};
+use cage_core::memory::{get_memory_overview, inspect_project_memory};
 use cage_core::ports::{kill_port, scan_ports};
 use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Read};
@@ -82,10 +87,28 @@ enum Commands {
         #[command(subcommand)]
         action: GuardCommands,
     },
-    /// Inspect, enable/disable, and sync MCP servers across Claude Code, Codex, Cursor, and Antigravity
+    /// Inspect, enable/disable, sync, and uninstall MCP servers across local AI tools
     Mcp {
         #[command(subcommand)]
         action: McpCommands,
+    },
+    /// List and safely uninstall local AI agents (app bundles, CLIs, and optional config dirs)
+    Agents {
+        #[command(subcommand)]
+        action: AgentCommands,
+    },
+    /// List and safely uninstall local Agent skills and global rule files
+    Skills {
+        #[command(subcommand)]
+        action: SkillCommands,
+    },
+    /// Inspect project memories, verify against real repo files, and detect AI hallucinations/drift
+    Memory {
+        /// Optional project directory path (defaults to overview of all discovered projects)
+        path: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Launch interactive multi-tab terminal dashboard
     Tui,
@@ -139,6 +162,61 @@ enum McpCommands {
         #[arg(long)]
         dry_run: bool,
         /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently remove an MCP server entry from its tool config (creates automatic backup)
+    Uninstall {
+        /// MCP server name
+        name: String,
+        /// Tool config source: claude, codex, antigravity, opencode, zcode, cursor, etc.
+        #[arg(long)]
+        source: String,
+        /// Preview without modifying config
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum AgentCommands {
+    /// Discover all installed AI agents on this Mac
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely uninstall an AI agent (moves app/files to ~/.config/cage/trash/agents/)
+    Uninstall {
+        /// Agent ID (e.g. cursor, zcode, codex, claude, opencode)
+        agent_id: String,
+        /// Also move agent-exclusive config/memory directories to Cage trash
+        #[arg(long)]
+        remove_config: bool,
+        /// Preview uninstall plan without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SkillCommands {
+    /// List all discovered local Agent skills and rules
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely uninstall a skill folder/symlink or rule file (recoverable in ~/.config/cage/trash/skills/)
+    Uninstall {
+        /// Path to the skill directory, SKILL.md, or rule file
+        path: String,
+        /// Preview without modifying files
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -386,6 +464,137 @@ fn main() {
                     process::exit(1);
                 }
             },
+            McpCommands::Uninstall {
+                name,
+                source,
+                dry_run,
+                json,
+            } => match uninstall_mcp_server(&source, &name, dry_run) {
+                Ok(res) => {
+                    if json {
+                        print_json(&res);
+                    } else {
+                        println!("{}", res.message);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            },
+        },
+        Commands::Agents { action } => match action {
+            AgentCommands::List { json } => {
+                let agents = discover_local_agents();
+                if json {
+                    print_json(&agents);
+                } else {
+                    for a in &agents {
+                        println!(
+                            "{:18} {:20} {:8} mcp={:<2} skills={:<2} {}",
+                            a.id,
+                            a.name,
+                            if a.running { "running" } else { "idle" },
+                            a.mcp_count,
+                            a.skills_count,
+                            a.app_or_bin_path.as_deref().or(a.config_dir.as_deref()).unwrap_or("-")
+                        );
+                    }
+                }
+            }
+            AgentCommands::Uninstall {
+                agent_id,
+                remove_config,
+                dry_run,
+                json,
+            } => match uninstall_agent(&agent_id, remove_config, dry_run) {
+                Ok(res) => {
+                    if json {
+                        print_json(&res);
+                    } else {
+                        println!("{}", res.message);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            },
+        },
+        Commands::Skills { action } => match action {
+            SkillCommands::List { json } => {
+                let items = discover_skills_and_rules();
+                if json {
+                    print_json(&items);
+                } else {
+                    for it in &items {
+                        println!(
+                            "{:5} {:28} {:18} {}{}",
+                            it.kind,
+                            it.name,
+                            it.source,
+                            if it.is_symlink { "[symlink] " } else { "" },
+                            it.uninstall_target
+                        );
+                    }
+                }
+            }
+            SkillCommands::Uninstall {
+                path,
+                dry_run,
+                json,
+            } => match uninstall_skill_or_rule(&path, dry_run) {
+                Ok(res) => {
+                    if json {
+                        print_json(&res);
+                    } else {
+                        println!("{}", res.message);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            },
+        },
+        Commands::Memory { path, json } => match path {
+            Some(p) => match inspect_project_memory(&p) {
+                Ok(detail) => {
+                    if json {
+                        print_json(&detail);
+                    } else {
+                        println!(
+                            "{} | score={} | sources={} | facts={} | hallucinations={} | conflicts={}",
+                            detail.summary.name,
+                            detail.summary.trust_score,
+                            detail.summary.total_sources,
+                            detail.summary.total_facts,
+                            detail.summary.hallucinated_count,
+                            detail.summary.conflict_count
+                        );
+                        for f in detail.facts.iter().take(15) {
+                            println!("  [{}][{}] {} ({})", f.status, f.category, f.title, f.source_label);
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            },
+            None => {
+                let ov = get_memory_overview(&[]);
+                if json {
+                    print_json(&ov);
+                } else {
+                    for p in &ov.projects {
+                        println!(
+                            "{:28} score={:3} src={:2} facts={:2} hall={:2} conf={:2}",
+                            p.name, p.trust_score, p.total_sources, p.total_facts, p.hallucinated_count, p.conflict_count
+                        );
+                    }
+                }
+            }
         },
         Commands::Tui => {
             if let Err(err) = tui::run_tui(cwd) {

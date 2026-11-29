@@ -134,7 +134,7 @@ export function SmoothAreaChart({
           <span>0</span>
         </div>
 
-        <div>
+        <div style={{ minWidth: 0 }}>
           <svg
             viewBox={`0 0 ${w} ${height}`}
             style={{ width: "100%", height, display: "block", overflow: "visible" }}

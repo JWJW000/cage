@@ -181,6 +181,75 @@ export interface SkillRuleItem {
   size_bytes: number;
   estimated_tokens: number;
   summary: string;
+  is_symlink?: boolean;
+  symlink_target?: string | null;
+  uninstall_target?: string;
+}
+
+export interface McpUninstallResult {
+  source: string;
+  source_id: string;
+  name: string;
+  dry_run: boolean;
+  config_path: string;
+  backup_path: string | null;
+  removed_from: string[];
+  message: string;
+}
+
+export interface SkillUninstallResult {
+  name: string;
+  kind: string;
+  dry_run: boolean;
+  target_path: string;
+  is_symlink: boolean;
+  symlink_target: string | null;
+  size_bytes: number;
+  trash_path: string | null;
+  message: string;
+}
+
+export interface UninstallActionItem {
+  kind:
+    | "app_bundle"
+    | "cli_binary"
+    | "npm_package"
+    | "brew_package"
+    | "guard_hook"
+    | "config_dir"
+    | "config_file"
+    | string;
+  label: string;
+  path: string;
+  size_bytes: number;
+  is_program: boolean;
+  is_symlink: boolean;
+  command_preview: string | null;
+}
+
+export interface AgentUninstallPlan {
+  agent_id: string;
+  agent_name: string;
+  running: boolean;
+  protected: boolean;
+  protected_reason: string | null;
+  program_items: UninstallActionItem[];
+  config_items: UninstallActionItem[];
+  total_program_bytes: number;
+  total_config_bytes: number;
+  warnings: string[];
+}
+
+export interface AgentUninstallResult {
+  agent_id: string;
+  agent_name: string;
+  dry_run: boolean;
+  remove_config: boolean;
+  removed: string[];
+  failed: string[];
+  trash_paths: string[];
+  freed_bytes: number;
+  message: string;
 }
 
 export interface McpOverview {
@@ -419,6 +488,21 @@ export interface PathCheck {
   exists: boolean;
 }
 
+export interface ContextLine {
+  line_number: number;
+  text: string;
+  is_match: boolean;
+}
+
+export interface MemoryLineEditResult {
+  path: string;
+  line_number: number;
+  dry_run: boolean;
+  removed_line: string;
+  backup_path: string | null;
+  message: string;
+}
+
 export interface MemoryFact {
   id: string;
   category: "constraint" | "architecture" | "decision" | "gotcha" | "command" | string;
@@ -433,10 +517,12 @@ export interface MemoryFact {
   status: "verified" | "stale" | "hallucinated" | "conflict" | "unverified" | string;
   evidence: string;
   referenced_paths: PathCheck[];
+  context_lines?: ContextLine[];
   pinned: boolean;
   dismissed: boolean;
   origin: "deterministic" | "llm" | string;
   fix_prompt: string | null;
+  importance?: number;
 }
 
 export interface MemoryConflict {

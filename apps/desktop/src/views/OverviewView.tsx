@@ -228,7 +228,7 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
 
       {/* Middle Row: Smooth Area Trend + Actionable Findings */}
       <section className="bento-two">
-        <div className="card">
+        <div className="card" style={{ minWidth: 0 }}>
           <div className="section-head">
             <span className="section-label">近 14 日 AI 消耗趋势</span>
             <button className="btn ghost sm" onClick={() => onNavigate("billing")}>
@@ -242,7 +242,7 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
           />
         </div>
 
-        <div className="card" style={{ display: "flex", flexDirection: "column" }}>
+        <div className="card" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
           <div className="section-head">
             <span className="section-label">待处理安全审计</span>
             <button className="btn ghost sm" onClick={() => onNavigate("guard")}>

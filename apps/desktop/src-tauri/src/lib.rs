@@ -1,6 +1,9 @@
 mod license;
 
-use cage_core::agents::{discover_local_agents, DetectedAgent};
+use cage_core::agents::{
+    build_agent_uninstall_plan, discover_local_agents, uninstall_agent as core_uninstall_agent,
+    AgentUninstallPlan, AgentUninstallResult, DetectedAgent,
+};
 use cage_core::audit::{
     docker_container_action, docker_prune_stopped, fix_file_permissions, fix_gitignore_env,
     run_audit_multi, AuditReport,
@@ -16,11 +19,13 @@ use cage_core::guard::{
 };
 use cage_core::mcp::{
     enable_claude_tool_search, get_mcp_overview, list_mcp_servers, sync_mcp_servers,
-    toggle_mcp_server, ManagedMcpServer, McpActionResult, McpOverview, McpSyncResult,
+    toggle_mcp_server, uninstall_mcp_server, uninstall_skill_or_rule, ManagedMcpServer,
+    McpActionResult, McpOverview, McpSyncResult, McpUninstallResult, SkillUninstallResult,
 };
 use cage_core::memory::{
     distill_project_memory_with_llm, get_memory_overview, inspect_project_memory,
-    toggle_dismiss_memory_fact, toggle_pin_memory_fact, MemoryOverview, ProjectMemoryDetail,
+    remove_memory_line, test_llm_connection, toggle_dismiss_memory_fact, toggle_pin_memory_fact,
+    MemoryLineEditResult, MemoryOverview, ProjectMemoryDetail,
 };
 use cage_core::ports::{kill_port, scan_ports, KillResult, PortEntry};
 use cage_core::system::{
@@ -145,6 +150,42 @@ fn sync_mcp(from_id: String, to_id: String, dry_run: bool) -> Result<McpSyncResu
 #[tauri::command]
 fn optimize_tool_search(dry_run: bool) -> Result<String, String> {
     enable_claude_tool_search(dry_run).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn uninstall_mcp(
+    source_id: String,
+    name: String,
+    dry_run: bool,
+) -> Result<McpUninstallResult, String> {
+    uninstall_mcp_server(&source_id, &name, dry_run).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn uninstall_skill(path: String, dry_run: bool) -> Result<SkillUninstallResult, String> {
+    uninstall_skill_or_rule(&path, dry_run).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_agent_uninstall_plan(agent_id: String) -> Result<AgentUninstallPlan, String> {
+    tauri::async_runtime::spawn_blocking(move || build_agent_uninstall_plan(&agent_id))
+        .await
+        .map_err(|e| format!("扫描卸载计划线程异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn uninstall_agent(
+    agent_id: String,
+    remove_config: bool,
+    dry_run: bool,
+) -> Result<AgentUninstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_uninstall_agent(&agent_id, remove_config, dry_run)
+    })
+    .await
+    .map_err(|e| format!("执行卸载线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -393,6 +434,23 @@ async fn distill_project_memory(project_path: String) -> Result<ProjectMemoryDet
 }
 
 #[tauri::command]
+fn remove_memory_fact_line(
+    source_path: String,
+    line_number: usize,
+    dry_run: bool,
+) -> Result<MemoryLineEditResult, String> {
+    remove_memory_line(&source_path, line_number, dry_run).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn test_llm_config() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(test_llm_connection)
+        .await
+        .map_err(|e| format!("LLM 测试线程异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_license() -> LicenseState {
     license::load_license()
 }
@@ -527,6 +585,10 @@ pub fn run() {
             set_mcp_enabled,
             sync_mcp,
             optimize_tool_search,
+            uninstall_mcp,
+            uninstall_skill,
+            get_agent_uninstall_plan,
+            uninstall_agent,
             scan_dev_caches,
             clean_dev_caches,
             check_guard_command,
@@ -562,6 +624,8 @@ pub fn run() {
             pin_memory_fact,
             dismiss_memory_fact,
             distill_project_memory,
+            remove_memory_fact_line,
+            test_llm_config,
             get_license,
             activate_license_key,
             clear_license_key

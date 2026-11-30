@@ -8,6 +8,7 @@ pub mod llm;
 pub mod mcp;
 pub mod memory;
 pub mod memory_fix;
+pub mod memory_graph;
 pub mod memory_qa;
 pub mod ports;
 pub mod system;

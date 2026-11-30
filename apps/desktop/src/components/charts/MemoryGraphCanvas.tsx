@@ -81,6 +81,9 @@ function nodeBorderColor(node: GraphNode, isSelected: boolean): string {
   if (isSelected) return "var(--accent)";
   if (node.kind === "project") return "var(--accent-border)";
   if (node.kind === "code" && node.category === "rename_target") return "var(--accent-border)";
+  if (node.kind === "code" && node.category === "god_node") {
+    return node.status === "stale" ? "var(--amber-border)" : "var(--indigo-border)";
+  }
   if (node.status === "hallucinated" || node.status === "conflict") return "var(--coral-border)";
   if (node.status === "stale") return "var(--amber-border)";
   if (node.kind === "code" && node.status === "verified") return "var(--emerald-border)";
@@ -91,6 +94,9 @@ function nodeFillColor(node: GraphNode, isSelected: boolean): string {
   if (isSelected) return "var(--row-selected)";
   if (node.kind === "project") return "var(--accent-soft)";
   if (node.kind === "code" && node.category === "rename_target") return "var(--accent-soft)";
+  if (node.kind === "code" && node.category === "god_node") {
+    return node.status === "stale" ? "var(--amber-soft)" : "var(--indigo-soft)";
+  }
   if (node.status === "hallucinated" || node.status === "conflict") return "var(--coral-soft)";
   if (node.status === "stale") return "var(--amber-soft)";
   if (node.kind === "group") return "var(--bg-surface)";
@@ -1326,6 +1332,37 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                   );
                 }
 
+                if (e.kind === "imports") {
+                  let impD = "";
+                  if (layout === "flow") {
+                    const x1 = a.x + a.w;
+                    const y1 = a.y + a.h / 2;
+                    const x2 = b.x + b.w;
+                    const y2 = b.y + b.h / 2;
+                    const cx = Math.max(x1, x2) + 42;
+                    impD = `M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`;
+                  } else {
+                    const x1 = a.x + a.w / 2;
+                    const y1 = a.y + a.h / 2;
+                    const x2 = b.x + b.w / 2;
+                    const y2 = b.y + b.h / 2;
+                    const mx = (x1 + x2) / 2;
+                    const my = (y1 + y2) / 2;
+                    impD = `M ${x1} ${y1} Q ${mx * 1.1} ${my * 1.1}, ${x2} ${y2}`;
+                  }
+                  return (
+                    <path
+                      key={`edge-${idx}`}
+                      d={impD}
+                      fill="none"
+                      stroke="var(--indigo)"
+                      strokeWidth={isLit && lineage ? 2 : 1.5}
+                      opacity={opacity}
+                      style={{ transition: "opacity 140ms ease" }}
+                    />
+                  );
+                }
+
                 // Standard directional edge
                 let pathD = "";
                 if (layout === "flow") {
@@ -1347,10 +1384,13 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
 
                 const isBroken = e.kind === "broken_ref";
                 const isRef = e.kind === "references";
+                const isCommunity = e.kind === "community_member";
                 const stroke = isBroken
                   ? "var(--coral)"
                   : isRef
                   ? "var(--emerald)"
+                  : isCommunity
+                  ? "var(--indigo)"
                   : "var(--border-strong)";
 
                 return (
@@ -1360,7 +1400,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                     fill="none"
                     stroke={stroke}
                     strokeWidth={isLit && lineage ? 2 : isBroken ? 1.6 : 1.25}
-                    strokeDasharray={isBroken || isRef ? "4 3" : undefined}
+                    strokeDasharray={isBroken || isRef || isCommunity ? "4 3" : undefined}
                     markerEnd={
                       layout === "flow"
                         ? isBroken
@@ -1552,13 +1592,16 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
             <span className="dot emerald" /> 已验证
           </span>
           <span className="mg-legend-chip">
+            <span className="dot" style={{ background: "var(--indigo)" }} /> 核心枢纽
+          </span>
+          <span className="mg-legend-chip">
             <span className="dot amber" /> 疑似过期
           </span>
           <span className="mg-legend-chip">
             <span className="dot coral" /> 幻觉/冲突
           </span>
           <span className="mg-legend-chip">
-            <span className="mg-edge-swatch ref" /> 真实代码引用
+            <span className="mg-edge-swatch ref" /> 代码引用
           </span>
           <span className="mg-legend-chip">
             <span className="mg-edge-swatch broken" /> 失效路径
@@ -1566,12 +1609,12 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
           <span className="mg-legend-chip">
             <span className="mg-edge-swatch conflict" /> 跨文档冲突
           </span>
-          <span className="mg-legend-chip">
-            <span className="mg-edge-swatch rename" /> 迁移建议
-          </span>
         </div>
         <div className="mono muted">
           来源 {visibleCounts.sources} · 记忆 {visibleCounts.facts} · 代码锚点 {visibleCounts.codes}
+          {detail.architecture?.confidence_summary
+            ? ` · EXTRACTED ${detail.architecture.confidence_summary.extracted} · INFERRED ${detail.architecture.confidence_summary.inferred}`
+            : ""}
           {visibleCounts.conflicts > 0 ? ` · 冲突 ${visibleCounts.conflicts}` : ""}
         </div>
       </div>

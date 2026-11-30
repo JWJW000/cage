@@ -26,8 +26,9 @@ export function BillingView({
   onUpdateConfig,
   onCopy,
 }: Props) {
-  const [groupTab, setGroupTab] = useState<"project" | "model">("project");
+  const [groupTab, setGroupTab] = useState<"agent" | "project" | "model">("agent");
   const [selectedSession, setSelectedSession] = useState<SessionCostRow | null>(null);
+  const bySource = activeCost.by_source ?? [];
 
   const cfg = status.config;
   const budgetUsd = Math.max(1, cfg.monthly_budget_usd);
@@ -67,7 +68,8 @@ export function BillingView({
               ]}
             />
             <span className="muted mono" style={{ fontSize: 11.5 }}>
-              {activeCost.files_scanned} 份会话日志 · {activeCost.total.turns} 轮
+              {bySource.length > 0 ? `${bySource.length} 个 Agent · ` : ""}
+              {activeCost.files_scanned} 份日志 · {activeCost.total.turns} 轮
             </span>
           </div>
         </div>
@@ -162,13 +164,42 @@ export function BillingView({
                 value={groupTab}
                 onChange={setGroupTab}
                 options={[
+                  { value: "agent", label: "按 Agent" },
                   { value: "project", label: "按项目" },
                   { value: "model", label: "按模型" },
                 ]}
               />
             </div>
 
-            {groupTab === "project" ? (
+            {groupTab === "agent" ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
+                {bySource.map((s) => {
+                  const totalUsd = Math.max(0.0001, activeCost.total.cost_usd);
+                  const maxUsd = Math.max(0.0001, ...bySource.map((x) => x.usage.cost_usd));
+                  const pct = Math.max(3, (s.usage.cost_usd / maxUsd) * 100);
+                  const share = Math.round((s.usage.cost_usd / totalUsd) * 100);
+                  return (
+                    <div key={s.source} style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12.5 }}>
+                        <span className="truncate" style={{ fontWeight: 500, minWidth: 0 }}>
+                          {s.source}
+                        </span>
+                        <span className="mono" style={{ flexShrink: 0 }}>
+                          <strong>{fmtMoney(s.usage.cost_usd, cfg)}</strong>{" "}
+                          <span className="muted">
+                            · {share}% · {s.sessions} 会话 · {s.usage.turns} 轮
+                          </span>
+                        </span>
+                      </div>
+                      <div style={{ height: 5, borderRadius: 999, background: "var(--bar-track)", overflow: "hidden" }}>
+                        <div style={{ width: `${pct}%`, height: "100%", borderRadius: 999, background: "var(--indigo)" }} />
+                      </div>
+                    </div>
+                  );
+                })}
+                {bySource.length === 0 && <div className="muted">暂无 Agent 消耗记录</div>}
+              </div>
+            ) : groupTab === "project" ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
                 {activeCost.by_project.slice(0, 8).map((p) => {
                   const totalUsd = Math.max(0.0001, activeCost.total.cost_usd);
@@ -181,7 +212,7 @@ export function BillingView({
                         <span className="mono truncate" style={{ fontWeight: 500, minWidth: 0 }}>{p.project}</span>
                         <span className="mono" style={{ flexShrink: 0 }}>
                           <strong>{fmtMoney(p.usage.cost_usd, cfg)}</strong>{" "}
-                          <span className="muted">({share}% · {p.usage.turns} 轮)</span>
+                          <span className="muted">· {share}% · {p.usage.turns} 轮</span>
                         </span>
                       </div>
                       <div style={{ height: 5, borderRadius: 999, background: "var(--bar-track)", overflow: "hidden" }}>

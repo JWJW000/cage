@@ -42,6 +42,7 @@ import type {
   GuardRuleInfo,
   GuardVerdict,
   HookInstallResult,
+  GraphReportExportResult,
   KillResult,
   LicenseState,
   LlmFetchModelsResult,
@@ -318,7 +319,7 @@ export default function App() {
       if (IS_DEMO) {
         showToast(
           dryRun
-            ? "演练预览：将下载 Cage-v0.4.0-macos-arm64.app.tar.gz、校验 SHA256 并备份旧版后原地更新"
+            ? "演练预览：将下载 Cage-v0.4.1-macos-arm64.app.tar.gz、校验 SHA256 并备份旧版后原地更新"
             : "演示模式：已通过 SHA256 校验并完成应用内更新",
           dryRun ? "info" : "ok"
         );
@@ -1324,6 +1325,40 @@ export default function App() {
     [selectedProjectPath, showToast]
   );
 
+  const handleExportGraphReport = useCallback(
+    async (writeToRepo: boolean): Promise<GraphReportExportResult | null> => {
+      if (!selectedProjectPath) return null;
+      if (IS_DEMO) {
+        const md = "# Demo · 项目知识图谱报告\n\n- 可信度评分：96 / 100\n- 核心枢纽：`crates/cage-core/src/memory.rs`（被依赖 6）\n";
+        if (!writeToRepo) {
+          await navigator.clipboard?.writeText(md).catch(() => {});
+          showToast("已复制图谱报告");
+        } else {
+          showToast("已写入 GRAPH_REPORT.md");
+        }
+        return { markdown: md, written_path: writeToRepo ? "GRAPH_REPORT.md" : null, message: "ok" };
+      }
+      try {
+        const res = await invoke<GraphReportExportResult>("export_project_graph_report", {
+          projectPath: selectedProjectPath,
+          writeToRepo,
+        });
+        if (!writeToRepo) {
+          await navigator.clipboard?.writeText(res.markdown).catch(() => {});
+          showToast("已复制图谱报告");
+        } else {
+          showToast(res.message);
+          loadProjectMemory(selectedProjectPath);
+        }
+        return res;
+      } catch (e) {
+        showToast(`导出图谱报告失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [selectedProjectPath, showToast, loadProjectMemory]
+  );
+
   const handleToggleAutostart = useCallback(
     async (enabled: boolean) => {
       if (IS_DEMO) {
@@ -2186,7 +2221,7 @@ export default function App() {
           {license?.active ? (
             <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
           ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.4.0"}</span>
+            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.4.1"}</span>
           )}
         </div>
 
@@ -2406,6 +2441,7 @@ export default function App() {
                     onPromoteToDoc={handlePromoteMemoryToDoc}
                     onUndoMutation={handleUndoMemoryMutation}
                     onQueryMemory={handleQueryProjectMemory}
+                    onExportGraphReport={handleExportGraphReport}
                     onPinFact={handlePinFact}
                     onDismissFact={handleDismissFact}
                     onSaveConfig={handleSaveConfig}

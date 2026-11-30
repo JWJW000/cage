@@ -18,7 +18,7 @@ use cage_core::mcp::{
     discover_skills_and_rules, list_mcp_servers, sync_mcp_servers, toggle_mcp_server,
     uninstall_mcp_server, uninstall_skill_or_rule,
 };
-use cage_core::memory::{get_memory_overview, inspect_project_memory};
+use cage_core::memory::{export_project_graph_report, get_memory_overview, inspect_project_memory};
 use cage_core::memory_fix::{batch_apply_memory_fixes, undo_memory_edit, BatchFixItem};
 use cage_core::memory_qa::query_project_memory;
 use cage_core::ports::{kill_port, scan_ports};
@@ -129,6 +129,12 @@ enum Commands {
         /// Undo a previous memory correction by its undo ID
         #[arg(long)]
         undo: Option<String>,
+        /// Export Graphify-style project knowledge graph report (GRAPH_REPORT.md)
+        #[arg(long)]
+        graph_report: bool,
+        /// Write GRAPH_REPORT.md to project root (used with --graph-report)
+        #[arg(long)]
+        write: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -637,8 +643,33 @@ fn main() {
             fix,
             dry_run,
             undo,
+            graph_report,
+            write,
             json,
         } => {
+            if graph_report {
+                let target = path.unwrap_or_else(|| {
+                    cwd.as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| ".".into())
+                });
+                match export_project_graph_report(&target, write) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else if write {
+                            println!("{}", res.message);
+                        } else {
+                            println!("{}", res.markdown);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
             if let Some(q) = ask {
                 let target = path.unwrap_or_else(|| {
                     cwd.as_ref()

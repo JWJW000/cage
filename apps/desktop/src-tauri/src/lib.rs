@@ -28,9 +28,10 @@ use cage_core::mcp::{
     McpActionResult, McpOverview, McpSyncResult, McpUninstallResult, SkillUninstallResult,
 };
 use cage_core::memory::{
-    distill_project_memory_with_llm, get_memory_overview, inspect_project_memory,
-    invalidate_memory_cache, remove_memory_line, test_llm_connection, toggle_dismiss_memory_fact,
-    toggle_pin_memory_fact, MemoryLineEditResult, MemoryOverview, ProjectMemoryDetail,
+    distill_project_memory_with_llm, export_project_graph_report as core_export_project_graph_report,
+    get_memory_overview, inspect_project_memory, invalidate_memory_cache, remove_memory_line,
+    test_llm_connection, toggle_dismiss_memory_fact, toggle_pin_memory_fact,
+    GraphReportExportResult, MemoryLineEditResult, MemoryOverview, ProjectMemoryDetail,
 };
 use cage_core::memory_fix::{
     analyze_memory_fact_with_llm, batch_apply_memory_fixes, draft_memory_rewrite_with_llm,
@@ -704,6 +705,19 @@ async fn query_project_memory(
 }
 
 #[tauri::command]
+async fn export_project_graph_report(
+    project_path: String,
+    write_to_repo: bool,
+) -> Result<GraphReportExportResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_export_project_graph_report(&project_path, write_to_repo)
+    })
+    .await
+    .map_err(|e| format!("导出图谱报告线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn test_llm_config() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(test_llm_connection)
         .await
@@ -981,6 +995,7 @@ pub fn run() {
             promote_memory_fact_to_doc,
             undo_memory_mutation,
             query_project_memory,
+            export_project_graph_report,
             test_llm_config,
             get_llm_presets,
             discover_local_llm_sources,

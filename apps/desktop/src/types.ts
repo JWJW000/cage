@@ -204,6 +204,12 @@ export interface TokenBucket {
   turns: number;
 }
 
+export interface SourceCostRow {
+  source: string;
+  sessions: number;
+  usage: TokenBucket;
+}
+
 export interface ModelCostRow {
   source: string;
   model: string;
@@ -259,6 +265,7 @@ export interface CostReport {
   days_window: number | null;
   files_scanned: number;
   total: TokenBucket;
+  by_source?: SourceCostRow[];
   by_model: ModelCostRow[];
   by_project: ProjectCostRow[];
   by_day: DailyCostRow[];
@@ -722,6 +729,7 @@ export interface MemoryFact {
   line_number: number | null;
   updated_at: string | null;
   status: "verified" | "stale" | "hallucinated" | "conflict" | "unverified" | string;
+  confidence?: "EXTRACTED" | "INFERRED" | "AMBIGUOUS" | string;
   evidence: string;
   referenced_paths: PathCheck[];
   context_lines?: ContextLine[];
@@ -771,13 +779,87 @@ export interface GraphNode {
 export interface GraphEdge {
   from: string;
   to: string;
-  kind: "contains" | "extracts" | "references" | "broken_ref" | "conflict" | "rename_hint" | string;
+  kind:
+    | "contains"
+    | "extracts"
+    | "references"
+    | "broken_ref"
+    | "conflict"
+    | "rename_hint"
+    | "imports"
+    | "community_member"
+    | string;
   label?: string | null;
+  confidence?: "EXTRACTED" | "INFERRED" | "AMBIGUOUS" | string;
 }
 
 export interface MemoryGraph {
   nodes: GraphNode[];
   edges: GraphEdge[];
+}
+
+export interface CodeCommunity {
+  id: string;
+  label: string;
+  file_count: number;
+  symbol_count: number;
+  cohesion: number;
+  internal_edges: number;
+  external_edges: number;
+  doc_fact_count: number;
+  top_files: string[];
+  top_symbols: string[];
+}
+
+export interface GodNode {
+  path: string;
+  community_id: string;
+  community_label: string;
+  in_degree: number;
+  out_degree: number;
+  doc_mentions: number;
+  symbols: string[];
+  undocumented: boolean;
+}
+
+export interface CrossCommunityBridge {
+  from_file: string;
+  to_file: string;
+  from_community: string;
+  to_community: string;
+  relation: string;
+  confidence: string;
+}
+
+export interface InlineRationale {
+  path: string;
+  line_number: number;
+  tag: string;
+  text: string;
+}
+
+export interface EdgeConfidenceSummary {
+  extracted: number;
+  inferred: number;
+  ambiguous: number;
+}
+
+export interface ArchitectureInsights {
+  files_parsed: number;
+  symbols_extracted: number;
+  import_edges_count: number;
+  communities: CodeCommunity[];
+  god_nodes: GodNode[];
+  undocumented_hubs: GodNode[];
+  cross_bridges: CrossCommunityBridge[];
+  inline_rationales: InlineRationale[];
+  confidence_summary: EdgeConfidenceSummary;
+}
+
+export interface GraphReportExportResult {
+  markdown: string;
+  written_path: string | null;
+  message: string;
 }
 
 export interface MemoryTopicDigest {
@@ -830,6 +912,7 @@ export interface ProjectMemoryDetail {
   undo_history?: MemoryUndoEntry[];
   auto_fixable_count?: number;
   topics?: MemoryTopicDigest[];
+  architecture?: ArchitectureInsights | null;
 }
 
 export interface StatusSnapshot {

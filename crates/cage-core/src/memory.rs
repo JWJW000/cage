@@ -92,6 +92,22 @@ pub struct ContextLine {
     pub is_match: bool,
 }
 
+fn default_confidence_inferred() -> String {
+    "INFERRED".into()
+}
+
+fn confidence_for_fact(status: &str, origin: &str, evidence: &str) -> String {
+    if matches!(status, "hallucinated" | "conflict" | "stale") {
+        "AMBIGUOUS".into()
+    } else if origin == "llm" || status == "unverified" {
+        "INFERRED".into()
+    } else if status == "verified" && !evidence.contains("AI 深度提炼") {
+        "EXTRACTED".into()
+    } else {
+        "INFERRED".into()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryFact {
     pub id: String,
@@ -107,6 +123,9 @@ pub struct MemoryFact {
     pub updated_at: Option<String>,
     /// "verified" | "stale" | "hallucinated" | "conflict" | "unverified"
     pub status: String,
+    /// Graphify-style provenance tier: "EXTRACTED" | "INFERRED" | "AMBIGUOUS"
+    #[serde(default = "default_confidence_inferred")]
+    pub confidence: String,
     pub evidence: String,
     pub referenced_paths: Vec<PathCheck>,
     pub context_lines: Vec<ContextLine>,
@@ -169,16 +188,26 @@ pub struct GraphNode {
 pub struct GraphEdge {
     pub from: String,
     pub to: String,
-    /// "contains" | "extracts" | "references" | "broken_ref" | "conflict" | "rename_hint"
+    /// "contains" | "extracts" | "references" | "broken_ref" | "conflict" | "rename_hint" | "imports" | "community_member"
     pub kind: String,
     #[serde(default)]
     pub label: Option<String>,
+    /// "EXTRACTED" | "INFERRED" | "AMBIGUOUS"
+    #[serde(default = "default_confidence_inferred")]
+    pub confidence: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryGraph {
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphReportExportResult {
+    pub markdown: String,
+    pub written_path: Option<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,6 +226,8 @@ pub struct ProjectMemoryDetail {
     pub auto_fixable_count: usize,
     #[serde(default)]
     pub topics: Vec<crate::memory_qa::MemoryTopicDigest>,
+    #[serde(default)]
+    pub architecture: Option<crate::memory_graph::ArchitectureInsights>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -452,6 +483,45 @@ pub fn get_memory_overview_cached(
         }
     }
     get_memory_overview(extra_dirs)
+}
+
+pub(crate) fn stable_hash_pub(input: &str) -> String {
+    stable_hash(input)
+}
+
+pub fn export_project_graph_report(
+    project_path: &str,
+    write_to_repo: bool,
+) -> Result<GraphReportExportResult> {
+    let detail = inspect_project_memory(project_path)?;
+    let markdown = crate::memory_graph::render_graph_report_markdown(&detail);
+    if !write_to_repo {
+        return Ok(GraphReportExportResult {
+            markdown,
+            written_path: None,
+            message: "已生成项目知识图谱报告（Graphify 风格，未写入磁盘）".into(),
+        });
+    }
+    if detail.summary.is_global {
+        return Err(CageError::SafetyBlocked(
+            "全局跨项目记忆没有单一仓库根目录，请使用复制报告".into(),
+        ));
+    }
+    let root = PathBuf::from(&detail.summary.path);
+    if !root.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "项目目录不存在：{}",
+            root.display()
+        )));
+    }
+    let target = root.join("GRAPH_REPORT.md");
+    fs::write(&target, &markdown)?;
+    invalidate_memory_cache();
+    Ok(GraphReportExportResult {
+        markdown,
+        written_path: Some(target.display().to_string()),
+        message: format!("已导出架构图谱报告至 {}", target.display()),
+    })
 }
 
 fn stable_hash(input: &str) -> String {
@@ -805,6 +875,7 @@ fn inspect_global_memory() -> ProjectMemoryDetail {
         "全局跨项目记忆",
         true,
         false,
+        false,
         raw_docs,
         truth,
         vec![],
@@ -835,7 +906,16 @@ fn inspect_project_memory_internal(root: &Path, include_deep_sources: bool) -> P
         }
     }
 
-    assemble_project_detail(&path_str, &name, false, is_git, raw_docs, truth, timeline)
+    assemble_project_detail(
+        &path_str,
+        &name,
+        false,
+        is_git,
+        include_deep_sources,
+        raw_docs,
+        truth,
+        timeline,
+    )
 }
 
 fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
@@ -1254,6 +1334,8 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
                 let is_archive = rel_lc.contains("/plans/")
                     || rel_lc.contains("/specs/")
                     || rel_lc.contains("/releases/")
+                    || rel_lc.contains("/release-records/")
+                    || rel_lc.contains("/release_records/")
                     || rel_lc.contains("changelog")
                     || rel_lc.contains("refactor-design");
                 let agent_lbl = if is_archive { "历史方案/归档" } else { "项目文档" };
@@ -1718,11 +1800,90 @@ fn read_markdown_doc(
     })
 }
 
+fn batch_check_gitignored(root: &Path, paths: &[String]) -> HashSet<String> {
+    let mut ignored = HashSet::new();
+    if paths.is_empty() {
+        return ignored;
+    }
+    let mut query_lines: Vec<String> = Vec::new();
+    let mut seen_q: HashSet<String> = HashSet::new();
+    for p in paths {
+        let norm = p.strip_prefix("./").unwrap_or(p);
+        if seen_q.insert(norm.to_string()) {
+            query_lines.push(norm.to_string());
+        }
+        let no_slash = norm.trim_end_matches('/');
+        if !no_slash.is_empty() && seen_q.insert(no_slash.to_string()) {
+            query_lines.push(no_slash.to_string());
+        }
+    }
+    let mut child = match Command::new("git")
+        .current_dir(root)
+        .args(["check-ignore", "--stdin", "--no-index"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return ignored,
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let payload = query_lines.join("\n");
+        let _ = stdin.write_all(payload.as_bytes());
+        let _ = stdin.write_all(b"\n");
+    }
+    if let Ok(out) = child.wait_with_output() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let trimmed = line.trim().replace('\\', "/");
+            if !trimmed.is_empty() {
+                ignored.insert(trimmed.clone());
+                ignored.insert(trimmed.trim_end_matches('/').to_string());
+                ignored.insert(format!("{}/", trimmed.trim_end_matches('/')));
+            }
+        }
+    }
+    ignored
+}
+
+fn collect_doc_expected_absent_paths(doc: &RawSourceDoc, path_re: &Regex) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut in_code_fence = false;
+    for raw_line in doc.content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() {
+            continue;
+        }
+        if describes_expected_absent_path(trimmed) {
+            for cap in path_re.captures_iter(trimmed) {
+                let cand = cap
+                    .get(1)
+                    .or_else(|| cap.get(2))
+                    .map(|m| m.as_str())
+                    .unwrap_or("");
+                let norm = cand.strip_prefix("./").unwrap_or(cand).trim();
+                if !norm.is_empty() {
+                    out.insert(norm.to_string());
+                    out.insert(norm.trim_end_matches('/').to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn assemble_project_detail(
     project_path: &str,
     project_name: &str,
     is_global: bool,
     is_git: bool,
+    include_architecture: bool,
     raw_docs: Vec<RawSourceDoc>,
     truth: RepoTruth,
     mut timeline: Vec<MemoryTimelineEvent>,
@@ -1742,19 +1903,17 @@ fn assemble_project_detail(
 
     for doc in &raw_docs {
         let stale = is_doc_stale(doc.updated_at, truth.last_commit_dt, &truth.hot_dirs, &doc.content);
+        let doc_exempt_paths = collect_doc_expected_absent_paths(doc, &path_re);
         let extracted = extract_facts_from_doc(
             doc,
             &truth,
             is_global,
             stale,
+            &doc_exempt_paths,
             &path_re,
             &script_re,
             &user_state,
         );
-        let drift_count = extracted
-            .iter()
-            .filter(|f| matches!(f.status.as_str(), "hallucinated" | "conflict" | "stale"))
-            .count();
         let line_count = doc.content.lines().count();
         sources.push(MemorySourceItem {
             id: doc.id.clone(),
@@ -1766,10 +1925,52 @@ fn assemble_project_detail(
             updated_at: doc.updated_at.map(|d| d.to_rfc3339()),
             line_count,
             fact_count: extracted.len(),
-            drift_count,
+            drift_count: 0,
             stale,
         });
         facts.extend(extracted);
+    }
+
+    // Batch `.gitignore` verification (single git check-ignore call) so codegen/local-ignored paths never false-flag!
+    if is_git && !is_global {
+        if let Some(ref root) = truth.root {
+            let missing_paths: Vec<String> = facts
+                .iter()
+                .flat_map(|f| f.referenced_paths.iter())
+                .filter(|pc| !pc.exists)
+                .map(|pc| pc.path.clone())
+                .collect();
+            let ignored = batch_check_gitignored(root, &missing_paths);
+            if !ignored.is_empty() {
+                for f in &mut facts {
+                    if f.status != "hallucinated" && f.status != "stale" {
+                        continue;
+                    }
+                    let mut ignored_hits: Vec<String> = Vec::new();
+                    for pc in &mut f.referenced_paths {
+                        if !pc.exists {
+                            let norm = pc.path.strip_prefix("./").unwrap_or(&pc.path);
+                            if ignored.contains(norm)
+                                || ignored.contains(norm.trim_end_matches('/'))
+                            {
+                                pc.exists = true;
+                                ignored_hits.push(pc.path.clone());
+                            }
+                        }
+                    }
+                    if !ignored_hits.is_empty() && f.referenced_paths.iter().all(|pc| pc.exists) {
+                        f.status = "verified".into();
+                        f.confidence = "EXTRACTED".into();
+                        f.evidence = format!(
+                            "路径 `{}` 命中 .gitignore（本地构建/代码生成或私有目录，未入库属正常）",
+                            ignored_hits.join(", ")
+                        );
+                        f.fix_prompt = None;
+                        f.suggested_fix = None;
+                    }
+                }
+            }
+        }
     }
 
     // Merge cached LLM distilled facts if present
@@ -1797,9 +1998,11 @@ fn assemble_project_detail(
                         }
                         if f.referenced_paths.iter().any(|pc| !pc.exists) && f.status == "verified" {
                             f.status = "hallucinated".into();
+                            f.confidence = "AMBIGUOUS".into();
                             f.evidence = format!("{}（经本地仓库二次验真：存在失效路径）", f.evidence);
                         }
                     }
+                    f.confidence = confidence_for_fact(&f.status, &f.origin, &f.evidence);
                     facts.push(f);
                 }
             }
@@ -1829,6 +2032,17 @@ fn assemble_project_detail(
     }
     let facts = kept;
 
+    // Recompute per-source drift_count accurately after .gitignore exemption & conflict detection
+    let mut drift_by_source: HashMap<&str, usize> = HashMap::new();
+    for f in facts.iter().filter(|f| !f.dismissed) {
+        if matches!(f.status.as_str(), "hallucinated" | "conflict" | "stale") {
+            *drift_by_source.entry(f.source_id.as_str()).or_insert(0) += 1;
+        }
+    }
+    for s in &mut sources {
+        s.drift_count = *drift_by_source.get(s.id.as_str()).unwrap_or(&0);
+    }
+
     timeline.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     timeline.truncate(24);
 
@@ -1839,9 +2053,15 @@ fn assemble_project_detail(
     let conflict_count = conflicts.len();
     let pinned_count = active_facts.iter().filter(|f| f.pinned).count();
 
-    let penalty = (hallucinated_count as i32 * 12)
-        + (conflict_count as i32 * 10)
-        + (stale_count as i32 * 3).min(24);
+    // Proportional calibrated trust score:
+    // strict on small repos (<=10 facts: ~12pt/hallucination), smoothly scaled on large repos so
+    // isolated issues flag clearly without unfairly trashing a 50-fact well-documented repository.
+    let denom = (active_facts.len().max(10)) as f64;
+    let scale = (10.0 / denom).min(1.0);
+    let hall_penalty = (hallucinated_count as f64) * (4.0 + 8.0 * scale);
+    let conf_penalty = (conflict_count as f64) * (4.0 + 6.0 * scale);
+    let stale_penalty = ((stale_count as f64) * (1.2 + 1.8 * scale)).min(18.0);
+    let penalty = (hall_penalty + conf_penalty + stale_penalty).round() as i32;
     let trust_score = (100 - penalty).clamp(15, 100) as u8;
 
     let mut bucket_map: HashMap<&str, usize> = HashMap::new();
@@ -1872,7 +2092,36 @@ fn assemble_project_detail(
         })
         .collect();
 
-    let graph = build_memory_graph(project_name, &truth.anchor, &sources, &facts, &conflicts);
+    // Graphify-style deterministic code structure, clustering & God Node analysis (on detail inspect)
+    let mut architecture = if include_architecture && !is_global {
+        truth
+            .root
+            .as_deref()
+            .and_then(|root| crate::memory_graph::analyze_code_architecture(root, &truth.rel_paths, &facts))
+    } else {
+        None
+    };
+
+    let graph = build_memory_graph(
+        project_name,
+        &truth.anchor,
+        &sources,
+        &facts,
+        &conflicts,
+        architecture.as_ref(),
+    );
+
+    if let Some(ref mut arch) = architecture {
+        let mut cs = crate::memory_graph::EdgeConfidenceSummary::default();
+        for e in &graph.edges {
+            match e.confidence.as_str() {
+                "EXTRACTED" => cs.extracted += 1,
+                "AMBIGUOUS" => cs.ambiguous += 1,
+                _ => cs.inferred += 1,
+            }
+        }
+        arch.confidence_summary = cs;
+    }
 
     let summary = ProjectMemorySummary {
         id: project_id,
@@ -1919,6 +2168,7 @@ fn assemble_project_detail(
         undo_history,
         auto_fixable_count,
         topics,
+        architecture,
     }
 }
 
@@ -1964,6 +2214,7 @@ fn empty_project_detail(path: &str, name: &str, is_global: bool) -> ProjectMemor
         undo_history: vec![],
         auto_fixable_count: 0,
         topics: vec![],
+        architecture: None,
     }
 }
 
@@ -2018,11 +2269,13 @@ fn is_doc_stale(
     hot_dirs.iter().any(|d| content.contains(d))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_facts_from_doc(
     doc: &RawSourceDoc,
     truth: &RepoTruth,
     is_global: bool,
     doc_stale: bool,
+    doc_exempt_paths: &HashSet<String>,
     path_re: &Regex,
     script_re: &Regex,
     user_state: &MemoryUserState,
@@ -2128,6 +2381,7 @@ fn extract_facts_from_doc(
             &doc.title,
             line_num,
             &ref_paths,
+            doc_exempt_paths,
             truth,
             is_global,
             doc_stale,
@@ -2168,6 +2422,8 @@ fn extract_facts_from_doc(
             None
         };
 
+        let confidence = confidence_for_fact(&status, "deterministic", &evidence);
+
         out.push(MemoryFact {
             id,
             category,
@@ -2180,6 +2436,7 @@ fn extract_facts_from_doc(
             line_number: Some(line_num),
             updated_at: doc.updated_at.map(|d| d.to_rfc3339()),
             status,
+            confidence,
             evidence,
             referenced_paths: ref_paths,
             context_lines,
@@ -2238,7 +2495,7 @@ fn compute_fact_importance(doc: &RawSourceDoc, heading: &str, category: &str, te
     score
 }
 
-fn describes_deleted_or_planned_file(text: &str) -> bool {
+fn describes_expected_absent_path(text: &str) -> bool {
     // Strip backticked code spans so filenames like `deleted_ghost.tsx` or `legacy_dispatcher.py` never trigger this!
     let mut prose = String::with_capacity(text.len());
     let mut in_tick = false;
@@ -2253,7 +2510,11 @@ fn describes_deleted_or_planned_file(text: &str) -> bool {
     let lc = prose.to_ascii_lowercase();
     [
         "删除", "移除", "清理", "废除", "遗留", "已删", "已下线", "抽离", "旧版", "死代码", "残留",
+        "备份", "快照", "自动生成", "编译生成", "构建产物", "未入库", "不在本仓", "忽略文件",
         "create:", "delete:", "removed", "deleted", "legacy", "deprecated", "replaced", "obsolete",
+        "gitignored", "gitignore", "codegen", "regenerated", "auto-generated", "generated by",
+        "not present in this repo", "not committed", "not tracked", "maintainer's local",
+        "local tree", "build artifact", "build output", "generated at build",
     ]
     .iter()
     .any(|k| lc.contains(k))
@@ -2265,6 +2526,7 @@ fn evaluate_fact_grounding(
     source_label: &str,
     line_num: usize,
     ref_paths: &[PathCheck],
+    doc_exempt_paths: &HashSet<String>,
     truth: &RepoTruth,
     is_global: bool,
     doc_stale: bool,
@@ -2286,11 +2548,24 @@ fn evaluate_fact_grounding(
         .collect();
     if !missing.is_empty() {
         let joined = missing.join(", ");
-        // If the sentence explicitly documents removing/deprecating a legacy file, absence is expected!
-        if describes_deleted_or_planned_file(text) {
+        // If the sentence explicitly documents removing/deprecating/gitignoring/codegen-ing a file, absence is expected!
+        if describes_expected_absent_path(text) {
             return (
                 "verified".into(),
-                format!("文档提及已删除/演进的历史路径 `{joined}`，已核验仓库中确已不存在"),
+                format!("文档明确说明 `{joined}` 为忽略/生成/已演进路径，当前未入库符合预期"),
+                None,
+            );
+        }
+        // If an earlier/sibling sentence in the same document declared every missing path as gitignored/local/deleted:
+        let all_doc_exempt = missing.iter().all(|m| {
+            let norm = m.strip_prefix("./").unwrap_or(m);
+            doc_exempt_paths.contains(norm)
+                || doc_exempt_paths.contains(norm.trim_end_matches('/'))
+        });
+        if all_doc_exempt {
+            return (
+                "verified".into(),
+                format!("文档上下文已声明 `{joined}` 为未入库/忽略或构建生成路径"),
                 None,
             );
         }
@@ -2533,11 +2808,80 @@ fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_like: bool) ->
         return false;
     }
     if let Some(last_seg) = lower.rsplit('/').next() {
-        if matches!(last_seg, "latest.json" | "update.json" | "manifest.json") {
+        if matches!(last_seg, "latest.json" | "update.json" | "manifest.json")
+            || last_seg.contains(".bak")
+            || last_seg.ends_with(".orig")
+            || last_seg.ends_with(".tmp")
+            || last_seg.ends_with(".swp")
+            || last_seg.ends_with(".log")
+        {
             return false;
         }
     }
+
+    // Reject 2-segment slash-separated language/tech/option pairs (`python/js`, `ts/js`, `mac/linux`, `read/write`)
+    // unless they have a real code extension, trailing slash, or already exist in the repo.
+    if !has_code_ext && !t.ends_with('/') {
+        let segs: Vec<&str> = norm.split('/').collect();
+        if segs.len() == 2 && !check_path_exists(t, truth) {
+            let second_lc = segs[1].to_ascii_lowercase();
+            const OPTION_PAIR_WORDS: &[&str] = &[
+                "js", "ts", "tsx", "jsx", "py", "python", "go", "rs", "rust", "css", "html",
+                "json", "yaml", "yml", "toml", "sql", "sh", "bash", "zsh", "mac", "macos",
+                "linux", "win", "windows", "ios", "android", "web", "cli", "gui", "tui", "ui",
+                "api", "sdk", "mcp", "llm", "ai", "dev", "prod", "read", "write", "get", "post",
+                "true", "false", "on", "off", "yes", "no", "dark", "light", "cpu", "gpu", "dest",
+            ];
+            if OPTION_PAIR_WORDS.contains(&second_lc.as_str()) {
+                return false;
+            }
+        }
+    }
+
     has_code_ext || is_real_top_dir
+}
+
+fn contains_keyword_bounded(haystack_lc: &str, kw: &str) -> bool {
+    let kw_trim = kw.trim_end();
+    if kw_trim.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lc.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lc[start..].find(kw) {
+        let pos = start + rel;
+        let end = pos + kw_bytes.len();
+        let left_ok = if kw_bytes[0].is_ascii_alphanumeric() {
+            pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric()
+        } else {
+            true
+        };
+        let right_ok = if kw_bytes[kw_bytes.len() - 1].is_ascii_alphanumeric() {
+            end >= bytes.len() || !bytes[end].is_ascii_alphanumeric()
+        } else {
+            true
+        };
+        if left_ok && right_ok {
+            // Check local prefix (~24 bytes before match) for negation like "禁止 npm run", "无需 npm install", "avoid yarn"
+            let mut prefix_start = pos.saturating_sub(28);
+            while prefix_start > 0 && !haystack_lc.is_char_boundary(prefix_start) {
+                prefix_start -= 1;
+            }
+            let prefix = &haystack_lc[prefix_start..pos];
+            let negated = [
+                "禁止", "不要", "勿用", "无需", "而非", "避免", "不用", "不得",
+                "never ", "avoid ", "don't ", "do not ", "instead of ", "not ", "no ",
+            ]
+            .iter()
+            .any(|neg| prefix.contains(neg));
+            if !negated {
+                return true;
+            }
+        }
+        start = pos + 1;
+    }
+    false
 }
 
 fn detect_cross_doc_conflicts(
@@ -2556,19 +2900,31 @@ fn detect_cross_doc_conflicts(
         if *topic == "包管理器约定" && is_hybrid_pm {
             continue;
         }
+        let matches_side = |text_lc: &str, kws: &[&str]| kws.iter().any(|k| contains_keyword_bounded(text_lc, k));
         let left_idx = facts.iter().position(|f| {
-            !f.dismissed && left_kw.iter().any(|k| f.detail.to_ascii_lowercase().contains(k))
+            if f.dismissed {
+                return false;
+            }
+            let lc = f.detail.to_ascii_lowercase();
+            // Skip comparative sentences mentioning both sides (e.g. "Postgres/DuckDB ... SQLite 亦可承载")
+            matches_side(&lc, left_kw) && !matches_side(&lc, right_kw)
         });
         let right_idx = facts.iter().position(|f| {
-            !f.dismissed
-                && right_kw.iter().any(|k| f.detail.to_ascii_lowercase().contains(k))
-                && Some(f.source_id.as_str()) != left_idx.map(|i| facts[i].source_id.as_str())
+            if f.dismissed
+                || Some(f.source_id.as_str()) == left_idx.map(|i| facts[i].source_id.as_str())
+            {
+                return false;
+            }
+            let lc = f.detail.to_ascii_lowercase();
+            matches_side(&lc, right_kw) && !matches_side(&lc, left_kw)
         });
 
         if let (Some(li), Some(ri)) = (left_idx, right_idx) {
             if li != ri {
                 facts[li].status = "conflict".into();
                 facts[ri].status = "conflict".into();
+                facts[li].confidence = "AMBIGUOUS".into();
+                facts[ri].confidence = "AMBIGUOUS".into();
                 facts[li].evidence = format!("跨文档冲突（{topic}）：{explanation}");
                 facts[ri].evidence = format!("跨文档冲突（{topic}）：{explanation}");
                 let left = &facts[li];
@@ -2597,12 +2953,13 @@ fn build_memory_graph(
     sources: &[MemorySourceItem],
     facts: &[MemoryFact],
     conflicts: &[MemoryConflict],
+    architecture: Option<&crate::memory_graph::ArchitectureInsights>,
 ) -> MemoryGraph {
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     let mut edge_dedup: HashSet<(String, String, String)> = HashSet::new();
 
-    let mut push_edge = |from: String, to: String, kind: &str, label: Option<String>| {
+    let mut push_edge = |from: String, to: String, kind: &str, label: Option<String>, confidence: &str| {
         let key = (from.clone(), to.clone(), kind.to_string());
         if edge_dedup.insert(key) {
             edges.push(GraphEdge {
@@ -2610,6 +2967,7 @@ fn build_memory_graph(
                 to,
                 kind: kind.to_string(),
                 label,
+                confidence: confidence.to_string(),
             });
         }
     };
@@ -2713,7 +3071,7 @@ fn build_memory_graph(
                 fixable: false,
                 pinned: false,
             });
-            push_edge("root".into(), gid, "contains", None);
+            push_edge("root".into(), gid, "contains", None, "EXTRACTED");
         }
     }
 
@@ -2761,27 +3119,36 @@ fn build_memory_graph(
         });
         let parent_group = format!("group:{}", s.kind);
         if group_counts.contains_key(&s.kind) {
-            push_edge(parent_group, s.id.clone(), "contains", None);
+            push_edge(parent_group, s.id.clone(), "contains", None, "EXTRACTED");
         } else {
-            push_edge("root".into(), s.id.clone(), "contains", None);
+            push_edge("root".into(), s.id.clone(), "contains", None, "EXTRACTED");
         }
     }
 
-    // Layer 3: ALL Active Memory Facts + Layer 4: Code Anchors (Real Files, Ghost Paths, Rename Targets, Modules/Toolchain)
+    // Layer 3: ALL Active Memory Facts + Layer 4: Code Anchors (Real Files, God Nodes, Ghost Paths, Rename Targets, Modules/Toolchain)
     let mut added_fact_ids: HashSet<String> = HashSet::new();
     let mut code_nodes_map: HashMap<String, GraphNode> = HashMap::new();
     let mut code_order: Vec<String> = Vec::new();
+
+    let god_map: HashMap<&str, &crate::memory_graph::GodNode> = architecture
+        .map(|a| a.god_nodes.iter().map(|g| (g.path.as_str(), g)).collect())
+        .unwrap_or_default();
 
     let mut ensure_code_node = |code_id: String,
                                 label: String,
                                 status: &str,
                                 category: &str,
-                                ref_path: String| {
+                                ref_path: String|
+     -> bool {
         if let Some(existing) = code_nodes_map.get_mut(&code_id) {
             existing.count += 1;
             if status == "hallucinated" {
                 existing.status = "hallucinated".into();
             }
+            if category == "god_node" {
+                existing.category = "god_node".into();
+            }
+            true
         } else {
             code_order.push(code_id.clone());
             code_nodes_map.insert(
@@ -2799,6 +3166,7 @@ fn build_memory_graph(
                     pinned: false,
                 },
             );
+            false
         }
     };
 
@@ -2823,7 +3191,13 @@ fn build_memory_graph(
             fixable: f.suggested_fix.is_some(),
             pinned: f.pinned,
         });
-        push_edge(f.source_id.clone(), f.id.clone(), "extracts", None);
+        push_edge(
+            f.source_id.clone(),
+            f.id.clone(),
+            "extracts",
+            None,
+            if f.origin == "llm" { "INFERRED" } else { "EXTRACTED" },
+        );
 
         // Code anchors from explicit referenced paths
         let mut linked_any_code = false;
@@ -2834,18 +3208,26 @@ fn build_memory_graph(
             }
             linked_any_code = true;
             let cid = format!("code:{norm}");
-            let st = if pc.exists { "verified" } else { "hallucinated" };
-            let cat = if norm.contains('.') { "file" } else { "dir" };
+            let is_broken = !pc.exists && f.status != "verified";
+            let st = if !is_broken { "verified" } else { "hallucinated" };
+            let cat = if god_map.contains_key(norm) {
+                "god_node"
+            } else if norm.contains('.') {
+                "file"
+            } else {
+                "dir"
+            };
             ensure_code_node(cid.clone(), norm.to_string(), st, cat, norm.to_string());
             push_edge(
                 f.id.clone(),
                 cid.clone(),
-                if pc.exists { "references" } else { "broken_ref" },
+                if !is_broken { "references" } else { "broken_ref" },
                 None,
+                if !is_broken { "EXTRACTED" } else { "AMBIGUOUS" },
             );
 
             // If this ghost path has a deterministic rename/fuzzy suggestion, connect ghost -> real target!
-            if !pc.exists {
+            if is_broken {
                 if let Some(ref sf) = f.suggested_fix {
                     if matches!(sf.kind.as_str(), "path_rename" | "path_fuzzy") {
                         let old_norm = sf.old_token.trim_start_matches("./").trim_end_matches('/');
@@ -2864,6 +3246,7 @@ fn build_memory_graph(
                                 target_cid,
                                 "rename_hint",
                                 Some(sf.label.clone()),
+                                if sf.kind == "path_rename" { "EXTRACTED" } else { "INFERRED" },
                             );
                         }
                     }
@@ -2897,6 +3280,7 @@ fn build_memory_graph(
                     cid,
                     if is_drift { "broken_ref" } else { "references" },
                     None,
+                    if is_drift { "AMBIGUOUS" } else { "EXTRACTED" },
                 );
                 linked_any_code = true;
             }
@@ -2917,35 +3301,82 @@ fn build_memory_graph(
                         "dir",
                         dir.clone(),
                     );
-                    push_edge(f.id.clone(), cid, "references", None);
+                    push_edge(f.id.clone(), cid, "references", None, "INFERRED");
                     break;
                 }
             }
         }
     }
 
-    // Finalize code anchor subtitles & append in deterministic order (ghost paths first, then highest ref count)
+    // Graphify Fusion: surface top God Nodes (architectural hubs, including undocumented blind spots)
+    // and deterministic cross-hub `imports` edges directly inside the Layer 4 code anchor column!
+    if let Some(arch) = architecture {
+        for g in arch.god_nodes.iter().take(6) {
+            let cid = format!("code:{}", g.path);
+            let st = if g.undocumented { "stale" } else { "verified" };
+            let already_linked =
+                ensure_code_node(cid.clone(), g.path.clone(), st, "god_node", g.path.clone());
+            // Connect to root when no fact references this God Node so hubs are always reachable in topology
+            if !already_linked {
+                push_edge(
+                    "root".into(),
+                    cid,
+                    "community_member",
+                    Some(g.community_label.clone()),
+                    "EXTRACTED",
+                );
+            }
+        }
+        for b in arch.cross_bridges.iter().take(10) {
+            let from_cid = format!("code:{}", b.from_file);
+            let to_cid = format!("code:{}", b.to_file);
+            if code_nodes_map.contains_key(&from_cid) && code_nodes_map.contains_key(&to_cid) {
+                push_edge(
+                    from_cid,
+                    to_cid,
+                    "imports",
+                    Some(format!("{} → {}", b.from_community, b.to_community)),
+                    &b.confidence,
+                );
+            }
+        }
+    }
+
+    // Finalize code anchor subtitles & append in deterministic order (ghost paths -> God Nodes -> rename targets -> ref count)
     code_order.sort_by(|a, b| {
         let na = &code_nodes_map[a];
         let nb = &code_nodes_map[b];
         (nb.status == "hallucinated")
             .cmp(&(na.status == "hallucinated"))
+            .then((nb.category == "god_node").cmp(&(na.category == "god_node")))
             .then((nb.category == "rename_target").cmp(&(na.category == "rename_target")))
             .then(nb.count.cmp(&na.count))
             .then(na.label.cmp(&nb.label))
     });
     for cid in code_order {
         if let Some(mut cn) = code_nodes_map.remove(&cid) {
-            let state_txt = if cn.status == "hallucinated" {
-                "不存在"
-            } else if cn.category == "rename_target" {
-                "建议迁移目标"
-            } else if cn.category == "toolchain" {
-                "仓库锁文件锚点"
+            if cn.category == "god_node" {
+                if let Some(g) = god_map.get(cn.label.as_str()) {
+                    let blind = if g.undocumented { " · 无文档覆盖" } else { "" };
+                    cn.subtitle = Some(format!(
+                        "核心枢纽 · 被依赖 {} · {}{}",
+                        g.in_degree, g.community_label, blind
+                    ));
+                } else {
+                    cn.subtitle = Some(format!("核心枢纽 · {} 处关联", cn.count));
+                }
             } else {
-                "真实存在"
-            };
-            cn.subtitle = Some(format!("{state_txt} · {} 处关联", cn.count));
+                let state_txt = if cn.status == "hallucinated" {
+                    "不存在"
+                } else if cn.category == "rename_target" {
+                    "建议迁移目标"
+                } else if cn.category == "toolchain" {
+                    "仓库锁文件锚点"
+                } else {
+                    "真实存在"
+                };
+                cn.subtitle = Some(format!("{state_txt} · {} 处关联", cn.count));
+            }
             nodes.push(cn);
         }
     }
@@ -2957,6 +3388,7 @@ fn build_memory_graph(
                 c.right_fact_id.clone(),
                 "conflict",
                 Some(c.topic.clone()),
+                "AMBIGUOUS",
             );
         }
     }
@@ -3195,6 +3627,7 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                 line_number: None,
                 updated_at: Some(Utc::now().to_rfc3339()),
                 status: status.into(),
+                confidence: confidence_for_fact(status, "llm", evidence),
                 evidence: evidence.into(),
                 referenced_paths: ref_paths,
                 context_lines: vec![],
@@ -3349,6 +3782,45 @@ mod tests {
         let rs = dir.join("main.rs");
         fs::write(&rs, "fn main() {}\n").unwrap();
         assert!(remove_memory_line_in(&bak_dir, &rs.display().to_string(), 1, false).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exempts_gitignored_codegen_doc_context_option_pairs_and_pnpm_word_boundaries() {
+        let dir = std::env::temp_dir().join(format!("cage_mem_eval_fix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join("python")).unwrap();
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join("src/main.rs"), "pub fn entry() {}\n").unwrap();
+        fs::write(dir.join("python/eval.py"), "def run(): pass\n").unwrap();
+        fs::write(dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+
+        fs::write(
+            dir.join("AGENTS.md"),
+            "# Architecture\n\
+             - Native bridge (`src/bridge_generated.rs`): these are gitignored and regenerated by CI codegen.\n\
+             - Web target uses `flutter/web/js/` (gitignored — not present in this repo, lives in maintainer's local tree).\n\
+             - The matching Web-side logic must be written in TS/JS under `flutter/web/js/`.\n\
+             - Evaluator maps `py/js` to `python/js` at runtime.\n\
+             - Release backup snapshot saved at `deploy/compose.yml.bak-20261117`.\n\
+             - Run unit tests via `pnpm run test` across the workspace.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("docs/notes.md"),
+            "# Notes\n\
+             - Frontend strictly runs `pnpm run build`, never `npm run build`.\n\
+             - Data evaluation: Postgres/DuckDB or SQLite can all fit 3M rows comfortably.\n",
+        )
+        .unwrap();
+
+        let detail = inspect_project_memory_internal(&dir, true);
+        assert_eq!(detail.summary.hallucinated_count, 0, "facts: {:?}", detail.facts);
+        assert_eq!(detail.summary.conflict_count, 0, "conflicts: {:?}", detail.conflicts);
+        assert_eq!(detail.summary.trust_score, 100);
+        assert!(detail.architecture.is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

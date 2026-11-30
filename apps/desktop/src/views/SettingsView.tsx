@@ -312,7 +312,7 @@ export function SettingsView({
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 500 }}>当前版本</span>
                     <span className="mono" style={{ fontWeight: 600 }}>
-                      v{updateInfo?.current_version ?? "0.4.0"}
+                      v{updateInfo?.current_version ?? "0.4.1"}
                     </span>
                     {updateInfo &&
                       (updateInfo.has_update ? (

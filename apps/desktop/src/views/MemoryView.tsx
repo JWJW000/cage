@@ -32,6 +32,7 @@ import type {
   CageConfig,
   CrossFileSyncCandidate,
   CrossFileSyncItem,
+  GraphReportExportResult,
   MemoryFact,
   MemoryFactAnalysis,
   MemoryLineDiff,
@@ -100,6 +101,7 @@ interface Props {
   ) => Promise<boolean>;
   onUndoMutation: (undoId: string) => Promise<boolean>;
   onQueryMemory: (query: string, useAi: boolean) => Promise<MemoryQueryAnswer | null>;
+  onExportGraphReport: (writeToRepo: boolean) => Promise<GraphReportExportResult | null>;
   onPinFact: (factId: string, pinned: boolean) => void;
   onDismissFact: (factId: string, dismissed: boolean) => void;
   onSaveConfig: (next: CageConfig) => void;
@@ -196,6 +198,7 @@ export function MemoryView({
   onPromoteToDoc,
   onUndoMutation,
   onQueryMemory,
+  onExportGraphReport,
   onPinFact,
   onDismissFact,
   onSaveConfig,
@@ -1543,15 +1546,182 @@ export function MemoryView({
               </div>
             )}
 
-            {/* SUB-TAB 3: Interactive Full-Lineage Memory Knowledge Graph */}
+            {/* SUB-TAB 3: Interactive Full-Lineage Memory Knowledge Graph + Graphify Architecture Insights */}
             {subTab === "graph" && (
-              <MemoryGraphCanvas
-                detail={detail}
-                selectedFactId={activeFact?.id ?? null}
-                onSelectFact={handleSelectFactById}
-                onOpenPath={onOpenPath}
-                onJumpConflicts={() => setSubTab("drift")}
-              />
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <MemoryGraphCanvas
+                  detail={detail}
+                  selectedFactId={activeFact?.id ?? null}
+                  onSelectFact={handleSelectFactById}
+                  onOpenPath={onOpenPath}
+                  onJumpConflicts={() => setSubTab("drift")}
+                />
+
+                {detail.architecture && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                    <div
+                      className="card"
+                      style={{
+                        padding: "11px 14px",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <strong style={{ fontSize: 13 }}>代码拓扑</strong>
+                        <span className="muted mono" style={{ fontSize: 11.5 }}>
+                          {detail.architecture.files_parsed} 源文件 · {detail.architecture.symbols_extracted} 符号 · {detail.architecture.import_edges_count} 依赖
+                        </span>
+                        <span className="tag emerald mono">
+                          EXTRACTED {detail.architecture.confidence_summary.extracted}
+                        </span>
+                        <span className="tag accent mono">
+                          INFERRED {detail.architecture.confidence_summary.inferred}
+                        </span>
+                        {detail.architecture.confidence_summary.ambiguous > 0 && (
+                          <span className="tag coral mono">
+                            AMBIGUOUS {detail.architecture.confidence_summary.ambiguous}
+                          </span>
+                        )}
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <button
+                          className="btn sm"
+                          onClick={() => onExportGraphReport(false)}
+                        >
+                          <Copy size={12} /> 复制报告
+                        </button>
+                        {!detail.summary.is_global && (
+                          <button
+                            className="btn primary sm"
+                            onClick={() => onExportGraphReport(true)}
+                          >
+                            <FilePlus2 size={12} /> 写入 GRAPH_REPORT.md
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div
+                      className="bento-two"
+                      style={activeFact ? { gridTemplateColumns: "1fr" } : undefined}
+                    >
+                      {/* God Nodes */}
+                      <div className="card" style={{ minWidth: 0 }}>
+                        <div className="section-head">
+                          <span className="section-label">
+                            核心枢纽 · {detail.architecture.god_nodes.length}
+                          </span>
+                          {detail.architecture.undocumented_hubs.length > 0 && (
+                            <span className="tag amber">
+                              无文档覆盖 · {detail.architecture.undocumented_hubs.length}
+                            </span>
+                          )}
+                        </div>
+                        <div className="inset-group" style={{ boxShadow: "none" }}>
+                          {detail.architecture.god_nodes.slice(0, 8).map((g) => (
+                            <div key={g.path} className="list-row">
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  <span className="mono truncate" style={{ fontWeight: 500, fontSize: 12 }}>
+                                    {g.path}
+                                  </span>
+                                  {g.undocumented && <span className="tag amber">无文档</span>}
+                                </div>
+                                <div className="muted mono truncate" style={{ fontSize: 11, marginTop: 2 }}>
+                                  {g.community_label} · 被依赖 {g.in_degree} · 依赖 {g.out_degree}
+                                  {g.doc_mentions > 0 ? ` · 文档提及 ${g.doc_mentions}` : ""}
+                                </div>
+                              </div>
+                              <button
+                                className="btn ghost sm"
+                                style={{ flexShrink: 0 }}
+                                onClick={() => onOpenPath(`${detail.summary.path}/${g.path}`)}
+                              >
+                                <FolderOpen size={11} />
+                              </button>
+                            </div>
+                          ))}
+                          {detail.architecture.god_nodes.length === 0 && (
+                            <div className="list-row muted" style={{ justifyContent: "center" }}>
+                              暂无高依赖枢纽
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Architecture Communities */}
+                      <div className="card" style={{ minWidth: 0 }}>
+                        <div className="section-head">
+                          <span className="section-label">
+                            架构社区 · {detail.architecture.communities.length}
+                          </span>
+                        </div>
+                        <div className="inset-group" style={{ boxShadow: "none" }}>
+                          {detail.architecture.communities.slice(0, 8).map((c) => (
+                            <div key={c.id} className="list-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <strong className="mono truncate" style={{ fontSize: 12 }}>
+                                  {c.label}
+                                </strong>
+                                <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                                  {c.file_count} 文件 · 内聚 {c.cohesion}% · 记忆 {c.doc_fact_count}
+                                </span>
+                              </div>
+                              {c.top_symbols.length > 0 && (
+                                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                                  {c.top_symbols.slice(0, 5).map((sym) => (
+                                    <span key={sym} className="tag muted mono" style={{ fontSize: 10 }}>
+                                      {sym}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {detail.architecture.inline_rationales.length > 0 && (
+                      <div className="card" style={{ minWidth: 0 }}>
+                        <div className="section-head">
+                          <span className="section-label">
+                            代码设计注释 · {detail.architecture.inline_rationales.length}
+                          </span>
+                        </div>
+                        <div className="inset-group" style={{ boxShadow: "none" }}>
+                          {detail.architecture.inline_rationales.slice(0, 8).map((r, i) => (
+                            <div key={`${r.path}-${r.line_number}-${i}`} className="list-row">
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                  <span className="tag indigo mono">{r.tag}</span>
+                                  <span className="mono muted" style={{ fontSize: 11 }}>
+                                    {r.path} · L{r.line_number}
+                                  </span>
+                                </div>
+                                <div style={{ fontSize: 12, marginTop: 3, lineHeight: 1.45 }}>
+                                  {r.text}
+                                </div>
+                              </div>
+                              <button
+                                className="btn ghost sm"
+                                style={{ flexShrink: 0 }}
+                                onClick={() => onOpenPath(`${detail.summary.path}/${r.path}`)}
+                              >
+                                <FolderOpen size={11} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
 
             {/* SUB-TAB 4: Memory Sources & Evolution Timeline */}

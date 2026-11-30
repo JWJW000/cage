@@ -2,10 +2,11 @@ use crate::config::CageConfig;
 use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use walkdir::WalkDir;
@@ -14,6 +15,8 @@ use walkdir::WalkDir;
 struct CachedJsonlFile {
     mtime: Option<SystemTime>,
     len: u64,
+    extra_mtime: Option<SystemTime>,
+    extra_len: u64,
     events: Vec<UsageEvent>,
 }
 
@@ -48,6 +51,13 @@ impl TokenBucket {
         self.no_cache_penalty_usd += other.no_cache_penalty_usd;
         self.turns += other.turns;
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SourceCostRow {
+    pub source: String,
+    pub sessions: usize,
+    pub usage: TokenBucket,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -111,6 +121,8 @@ pub struct CostReport {
     pub days_window: Option<u32>,
     pub files_scanned: usize,
     pub total: TokenBucket,
+    #[serde(default)]
+    pub by_source: Vec<SourceCostRow>,
     pub by_model: Vec<ModelCostRow>,
     pub by_project: Vec<ProjectCostRow>,
     pub by_day: Vec<DailyCostRow>,
@@ -143,19 +155,13 @@ struct UsageEvent {
 
 pub fn analyze_costs(days: Option<u32>) -> CostReport {
     let cfg = crate::config::load_config();
-    let home = dirs::home_dir();
-    let claude_root = home.as_ref().map(|h| h.join(".claude").join("projects"));
-    let codex_root = home.as_ref().map(|h| h.join(".codex").join("sessions"));
-    let (events, files_scanned) = load_all_events(claude_root.as_deref(), codex_root.as_deref());
+    let (events, files_scanned) = load_all_events_default();
     aggregate_events(&events, files_scanned, days, &cfg)
 }
 
 /// Single-pass offline scan returning (today, 7d, 30d, active 5h rolling session block).
 pub fn analyze_cost_windows(cfg: &CageConfig) -> (CostReport, CostReport, CostReport, ActiveBlock5h) {
-    let home = dirs::home_dir();
-    let claude_root = home.as_ref().map(|h| h.join(".claude").join("projects"));
-    let codex_root = home.as_ref().map(|h| h.join(".codex").join("sessions"));
-    let (events, files_scanned) = load_all_events(claude_root.as_deref(), codex_root.as_deref());
+    let (events, files_scanned) = load_all_events_default();
     let today = aggregate_events(&events, files_scanned, Some(1), cfg);
     let d7 = aggregate_events(&events, files_scanned, Some(7), cfg);
     let d30 = aggregate_events(&events, files_scanned, Some(30), cfg);
@@ -169,66 +175,330 @@ pub fn analyze_costs_from_paths(
     days: Option<u32>,
 ) -> CostReport {
     let cfg = CageConfig::default();
-    let (events, files_scanned) = load_all_events(claude_dir, codex_dir);
+    let scan = CostScanPaths {
+        claude_dir: claude_dir.map(|p| p.to_path_buf()),
+        codex_dir: codex_dir.map(|p| p.to_path_buf()),
+        ..Default::default()
+    };
+    let (events, files_scanned) = load_events_from_scan(&scan);
     aggregate_events(&events, files_scanned, days, &cfg)
 }
 
-fn load_all_events(claude_dir: Option<&Path>, codex_dir: Option<&Path>) -> (Vec<UsageEvent>, usize) {
+#[derive(Default)]
+struct CostScanPaths {
+    claude_dir: Option<PathBuf>,
+    codex_dir: Option<PathBuf>,
+    omp_dirs: Vec<PathBuf>,
+    alma_dbs: Vec<PathBuf>,
+    dsh_dir: Option<PathBuf>,
+    cue_dir: Option<PathBuf>,
+    zcode_dir: Option<PathBuf>,
+    workbuddy_dir: Option<PathBuf>,
+    openmausbot_dir: Option<PathBuf>,
+    opencode_db: Option<PathBuf>,
+    opencode_legacy_dir: Option<PathBuf>,
+    gemini_dir: Option<PathBuf>,
+    magpie_usage: Option<PathBuf>,
+}
+
+impl CostScanPaths {
+    fn from_home(home: &Path) -> Self {
+        let mut alma_dbs = vec![
+            home.join("Library")
+                .join("Application Support")
+                .join("alma")
+                .join("chat_threads.db"),
+            home.join(".config").join("alma").join("chat_threads.db"),
+            home.join(".local")
+                .join("share")
+                .join("alma")
+                .join("chat_threads.db"),
+        ];
+        alma_dbs.retain(|p| p.exists());
+
+        Self {
+            claude_dir: Some(home.join(".claude").join("projects")),
+            codex_dir: Some(home.join(".codex").join("sessions")),
+            omp_dirs: vec![
+                home.join(".omp").join("agent").join("sessions"),
+                home.join(".pi").join("agent").join("sessions"),
+            ],
+            alma_dbs,
+            dsh_dir: Some(home.join(".dsh").join("sessions")),
+            cue_dir: Some(home.join(".cue-dsh").join("sessions")),
+            zcode_dir: Some(home.join(".zcode").join("cli").join("rollout")),
+            workbuddy_dir: Some(home.join(".workbuddy-ai").join("projects")),
+            openmausbot_dir: Some(home.join(".openmausbot").join("usage")),
+            opencode_db: Some(home.join(".local").join("share").join("opencode").join("opencode.db")),
+            opencode_legacy_dir: Some(
+                home.join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("storage")
+                    .join("message"),
+            ),
+            gemini_dir: Some(home.join(".gemini").join("tmp")),
+            magpie_usage: Some(home.join(".config").join("magpie").join("usage.jsonl")),
+        }
+    }
+}
+
+fn load_all_events_default() -> (Vec<UsageEvent>, usize) {
+    let Some(home) = dirs::home_dir() else {
+        return (Vec::new(), 0);
+    };
+    let scan = CostScanPaths::from_home(&home);
+    load_events_from_scan(&scan)
+}
+
+fn cached_parse_file<F>(
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    p: &Path,
+    extra_sidecar: Option<&Path>,
+    parser: F,
+) -> Vec<UsageEvent>
+where
+    F: FnOnce(&Path, &mut Vec<UsageEvent>),
+{
+    let meta = std::fs::metadata(p).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let extra_meta = extra_sidecar.and_then(|ep| std::fs::metadata(ep).ok());
+    let extra_mtime = extra_meta.as_ref().and_then(|m| m.modified().ok());
+    let extra_len = extra_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(p) {
+            if entry.len == len
+                && entry.mtime == mtime
+                && entry.extra_len == extra_len
+                && entry.extra_mtime == extra_mtime
+            {
+                return entry.events.clone();
+            }
+        }
+    }
+
+    let mut parsed = Vec::new();
+    parser(p, &mut parsed);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            p.to_path_buf(),
+            CachedJsonlFile {
+                mtime,
+                len,
+                extra_mtime,
+                extra_len,
+                events: parsed.clone(),
+            },
+        );
+    }
+    parsed
+}
+
+fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
     let mut events = Vec::new();
     let mut files_scanned = 0usize;
     let cache = JSONL_EVENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
-    let mut process_file = |p: &Path, is_claude: bool| {
-        files_scanned += 1;
-        let meta = std::fs::metadata(p).ok();
-        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-
-        if let Ok(guard) = cache.lock() {
-            if let Some(entry) = guard.get(p) {
-                if entry.len == len && entry.mtime == mtime {
-                    events.extend(entry.events.iter().cloned());
-                    return;
-                }
-            }
-        }
-
-        let mut parsed = Vec::new();
-        if is_claude {
-            parse_claude_jsonl(p, &mut parsed);
-        } else {
-            parse_codex_jsonl(p, &mut parsed);
-        }
-        events.extend(parsed.iter().cloned());
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(
-                p.to_path_buf(),
-                CachedJsonlFile {
-                    mtime,
-                    len,
-                    events: parsed,
-                },
-            );
-        }
-    };
-
-    if let Some(dir) = claude_dir {
+    // 1. Claude Code (~/.claude/projects/**/*.jsonl)
+    if let Some(dir) = scan.claude_dir.as_deref() {
         if dir.exists() {
             for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    process_file(p, true);
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, parse_claude_jsonl));
                 }
             }
         }
     }
 
-    if let Some(dir) = codex_dir {
+    // 2. Codex CLI (~/.codex/sessions/**/*.jsonl)
+    if let Some(dir) = scan.codex_dir.as_deref() {
         if dir.exists() {
             for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    process_file(p, false);
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, parse_codex_jsonl));
+                }
+            }
+        }
+    }
+
+    // 3. Pi / Oh-My-Pi (~/.omp/agent/sessions/**/*.jsonl, ~/.pi/agent/sessions/**/*.jsonl)
+    for dir in &scan.omp_dirs {
+        if dir.exists() {
+            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, parse_omp_jsonl));
+                }
+            }
+        }
+    }
+
+    // 4. Alma (SQLite chat_threads.db: usage_records + aux_usage_records)
+    for db_path in &scan.alma_dbs {
+        if db_path.is_file() {
+            files_scanned += 1;
+            let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+            events.extend(cached_parse_file(cache, db_path, Some(&wal), parse_alma_sqlite));
+        }
+    }
+
+    // 5. DeepSeek Harness (~/.dsh/sessions/**/session*.jsonl[.zstd])
+    if let Some(dir) = scan.dsh_dir.as_deref() {
+        if dir.exists() {
+            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if is_dsh_session_file(p) {
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, |path, out| {
+                        parse_dsh_session(path, "DeepSeek Harness", out);
+                    }));
+                }
+            }
+        }
+    }
+
+    // 6. Cue (~/.cue-dsh/sessions/**/session*.jsonl[.zstd])
+    if let Some(dir) = scan.cue_dir.as_deref() {
+        if dir.exists() {
+            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if is_dsh_session_file(p) {
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, |path, out| {
+                        parse_dsh_session(path, "Cue", out);
+                    }));
+                }
+            }
+        }
+    }
+
+    // 7. ZCode (~/.zcode/cli/rollout/*.jsonl)
+    if let Some(dir) = scan.zcode_dir.as_deref() {
+        if dir.exists() {
+            for entry in WalkDir::new(dir).max_depth(2).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, parse_zcode_jsonl));
+                }
+            }
+        }
+    }
+
+    // 8. WorkBuddy AI (~/.workbuddy-ai/projects/**/*.jsonl)
+    if let Some(dir) = scan.workbuddy_dir.as_deref() {
+        if dir.exists() {
+            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, parse_workbuddy_jsonl));
+                }
+            }
+        }
+    }
+
+    // 9. OpenMausBot (~/.openmausbot/usage/*.jsonl — top-level turn summaries only, skip spans/)
+    if let Some(dir) = scan.openmausbot_dir.as_deref() {
+        if dir.exists() {
+            if let Ok(rd) = std::fs::read_dir(dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                        files_scanned += 1;
+                        events.extend(cached_parse_file(cache, &p, None, parse_openmausbot_jsonl));
+                    }
+                }
+            }
+        }
+    }
+
+    // 10. OpenCode (SQLite opencode.db v2 + legacy storage/message/*.json v1)
+    if let Some(db_path) = scan.opencode_db.as_deref() {
+        if db_path.is_file() {
+            files_scanned += 1;
+            let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+            events.extend(cached_parse_file(cache, db_path, Some(&wal), parse_opencode_sqlite));
+        }
+    }
+    if let Some(dir) = scan.opencode_legacy_dir.as_deref() {
+        if dir.exists() {
+            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, parse_opencode_legacy_json));
+                }
+            }
+        }
+    }
+
+    // 11. Gemini CLI (~/.gemini/tmp/**/chats/session-*.json)
+    if let Some(dir) = scan.gemini_dir.as_deref() {
+        if dir.exists() {
+            for entry in WalkDir::new(dir).max_depth(4).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                let is_chat_json = p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("chats");
+                if is_chat_json {
+                    files_scanned += 1;
+                    events.extend(cached_parse_file(cache, p, None, parse_gemini_cli_json));
+                }
+            }
+        }
+    }
+
+    // 12. Magpie router fallback (~/.config/magpie/usage.jsonl)
+    // Only include agents NOT already covered by native parsers above so we NEVER double-count!
+    if let Some(mp_path) = scan.magpie_usage.as_deref() {
+        if mp_path.is_file() {
+            let native_sources: HashSet<String> = events.iter().map(|e| e.source.clone()).collect();
+            files_scanned += 1;
+            let meta = std::fs::metadata(mp_path).ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mut hit = false;
+            if let Ok(guard) = cache.lock() {
+                if let Some(entry) = guard.get(mp_path) {
+                    if entry.len == len && entry.mtime == mtime {
+                        events.extend(
+                            entry
+                                .events
+                                .iter()
+                                .filter(|e| !native_sources.contains(&e.source))
+                                .cloned(),
+                        );
+                        hit = true;
+                    }
+                }
+            }
+            if !hit {
+                let mut parsed = Vec::new();
+                parse_magpie_usage_jsonl(mp_path, &mut parsed);
+                events.extend(
+                    parsed
+                        .iter()
+                        .filter(|e| !native_sources.contains(&e.source))
+                        .cloned(),
+                );
+                if let Ok(mut guard) = cache.lock() {
+                    guard.insert(
+                        mp_path.to_path_buf(),
+                        CachedJsonlFile {
+                            mtime,
+                            len,
+                            extra_mtime: None,
+                            extra_len: 0,
+                            events: parsed,
+                        },
+                    );
                 }
             }
         }
@@ -275,6 +545,7 @@ fn aggregate_events(
     });
 
     let mut total = TokenBucket::default();
+    let mut by_source_map: HashMap<String, (HashSet<String>, TokenBucket)> = HashMap::new();
     let mut by_model_map: HashMap<(String, String), (bool, TokenBucket)> = HashMap::new();
     let mut by_project_map: HashMap<String, TokenBucket> = HashMap::new();
     let mut by_day_map: BTreeMap<String, TokenBucket> = BTreeMap::new();
@@ -307,6 +578,12 @@ fn aggregate_events(
 
         total.add(&bucket);
 
+        let s_entry = by_source_map
+            .entry(ev.source.clone())
+            .or_insert_with(|| (HashSet::new(), TokenBucket::default()));
+        s_entry.0.insert(ev.session_id.clone());
+        s_entry.1.add(&bucket);
+
         let m_entry = by_model_map
             .entry((ev.source.clone(), ev.model.clone()))
             .or_insert_with(|| (rates.estimated, TokenBucket::default()));
@@ -323,8 +600,9 @@ fn aggregate_events(
             .add(&bucket);
 
         let turn_ctx = ev.input_tokens + ev.cache_write_tokens + ev.cache_read_tokens;
+        let session_key = format!("{}::{}", ev.source, ev.session_id);
         let acc = sessions_map
-            .entry(ev.session_id.clone())
+            .entry(session_key)
             .or_insert_with(|| SessionAcc {
                 session_id: ev.session_id.clone(),
                 source: ev.source.clone(),
@@ -357,6 +635,21 @@ fn aggregate_events(
             };
         }
     }
+
+    let mut by_source: Vec<SourceCostRow> = by_source_map
+        .into_iter()
+        .map(|(source, (sessions, usage))| SourceCostRow {
+            source,
+            sessions: sessions.len(),
+            usage,
+        })
+        .collect();
+    by_source.sort_by(|a, b| {
+        b.usage
+            .cost_usd
+            .partial_cmp(&a.usage.cost_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
 
     let mut by_model: Vec<ModelCostRow> = by_model_map
         .into_iter()
@@ -403,7 +696,7 @@ fn aggregate_events(
 
     let mut notes = Vec::new();
     if files_scanned == 0 {
-        notes.push("未检测到本地 Claude Code 或 Codex 会话日志。".to_string());
+        notes.push("未检测到本地 AI Agent 会话日志。".to_string());
     }
     if has_estimated {
         notes.push("带 * 标记的模型按基准估算单价计算。".to_string());
@@ -413,6 +706,7 @@ fn aggregate_events(
         days_window: days,
         files_scanned,
         total,
+        by_source,
         by_model,
         by_project,
         by_day,
@@ -694,7 +988,7 @@ fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         let candidate = UsageEvent {
             session_id,
             source: "Claude Code".to_string(),
-            model: model.to_string(),
+            model: normalize_model_name(model),
             project,
             timestamp,
             date,
@@ -824,7 +1118,7 @@ fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             out.push(UsageEvent {
                 session_id: session_id.clone(),
                 source: "Codex CLI".to_string(),
-                model: cur_model.clone(),
+                model: normalize_model_name(&cur_model),
                 project: cur_project.clone(),
                 timestamp,
                 date,
@@ -837,8 +1131,910 @@ fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     }
 }
 
+/// Normalize raw input tokens across OpenAI-style (input includes cached) vs Anthropic-style (input excludes cached).
+fn normalize_non_cached_input(
+    raw_in: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    reported_total: u64,
+) -> u64 {
+    if reported_total > 0 && raw_in + cache_read + cache_write + output > reported_total {
+        raw_in.saturating_sub(cache_read + cache_write)
+    } else {
+        raw_in
+    }
+}
+
+/// Strip opaque local proxy/account prefixes (e.g. `mwbt8q...:auto/glm-5.4` -> `glm-5.4`,
+/// `custom-local:newapi-5wjw/gemini-3.8-flash-high` -> `gemini-3.8-flash-high`).
+fn normalize_model_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return "unknown".to_string();
+    }
+    if let Some((_, after_slash)) = s.rsplit_once('/') {
+        if !after_slash.is_empty() {
+            s = after_slash;
+        }
+    }
+    if let Some((prefix, after_colon)) = s.split_once(':') {
+        // Keep Ollama tag suffixes like `qwen2.5:14b`, strip long provider IDs like `mwbt8q...:model`
+        let looks_like_size_tag = after_colon
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+            || matches!(after_colon, "latest" | "free" | "thinking");
+        if !looks_like_size_tag && !after_colon.is_empty() && prefix.len() >= 4 {
+            s = after_colon;
+        }
+    }
+    s.trim().to_string()
+}
+
+fn find_sqlite3_bin() -> &'static str {
+    if Path::new("/usr/bin/sqlite3").is_file() {
+        "/usr/bin/sqlite3"
+    } else {
+        "sqlite3"
+    }
+}
+
+fn find_zstd_bin() -> Option<&'static str> {
+    for cand in ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"] {
+        if Path::new(cand).is_file() {
+            return Some(cand);
+        }
+    }
+    Some("zstd")
+}
+
+fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
+    let out = match Command::new(find_sqlite3_bin())
+        .arg("-readonly")
+        .arg("-json")
+        .arg(db_path)
+        .arg(sql)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<Value>>(trimmed).unwrap_or_default()
+}
+
+fn parse_any_timestamp_utc(v: Option<&Value>, fallback_path: &Path) -> DateTime<Utc> {
+    if let Some(val) = v {
+        if let Some(s) = val.as_str() {
+            if let Some(dt) = parse_timestamp_utc(Some(s)) {
+                return dt;
+            }
+            if let Ok(n) = s.trim().parse::<i64>() {
+                if let Some(dt) = epoch_to_utc(n) {
+                    return dt;
+                }
+            }
+        } else if let Some(n) = val.as_i64() {
+            if let Some(dt) = epoch_to_utc(n) {
+                return dt;
+            }
+        } else if let Some(f) = val.as_f64() {
+            if let Some(dt) = epoch_to_utc(f as i64) {
+                return dt;
+            }
+        }
+    }
+    file_mtime_utc(fallback_path)
+}
+
+fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
+    if n >= 1_000_000_000_000 {
+        Utc.timestamp_millis_opt(n).single()
+    } else if n >= 1_000_000_000 {
+        Utc.timestamp_opt(n, 0).single()
+    } else {
+        None
+    }
+}
+
+fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let file_session_id = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "omp-session".into());
+    let mut session_id = file_session_id;
+    let mut project = project_name_from_claude_path(path);
+    if project == "sessions" || project.is_empty() {
+        project = "Pi / Oh-My-Pi".to_string();
+    }
+    let mut fallback_model = "unknown".to_string();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for (idx, line) in reader.lines().map_while(std::result::Result::ok).enumerate() {
+        if !line.contains("\"usage\"")
+            && !line.contains("\"cwd\"")
+            && !line.contains("\"modelId\"")
+        {
+            continue;
+        }
+        let obj: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if typ == "session" {
+            if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    session_id = id.to_string();
+                }
+            }
+            if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+                if !cwd.is_empty() {
+                    project = short_project_name(cwd);
+                }
+            }
+            continue;
+        }
+        if typ == "model_change" {
+            if let Some(m) = obj.get("modelId").and_then(|v| v.as_str()) {
+                if !m.is_empty() {
+                    fallback_model = normalize_model_name(m);
+                }
+            }
+            continue;
+        }
+        if typ != "message" {
+            continue;
+        }
+        let Some(msg) = obj.get("message").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(usage) = msg.get("usage").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let ev_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("line-{idx}"));
+        if !seen_ids.insert(ev_id) {
+            continue;
+        }
+
+        let raw_in = usage
+            .get("input")
+            .or_else(|| usage.get("inputTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cacheRead")
+            .or_else(|| usage.get("cacheReadTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write = usage
+            .get("cacheWrite")
+            .or_else(|| usage.get("cacheWriteTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output = usage
+            .get("output")
+            .or_else(|| usage.get("outputTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = usage
+            .get("totalTokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let input_tokens = normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+        if input_tokens + cache_write + cache_read + output == 0 {
+            continue;
+        }
+
+        let model = msg
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| fallback_model.clone());
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("timestamp").or_else(|| msg.get("timestamp")),
+            path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id: session_id.clone(),
+            source: "Pi / Oh-My-Pi".to_string(),
+            model,
+            project: project.clone(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+        });
+    }
+}
+
+fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+    let queries = [
+        "SELECT u.thread_id AS sid, u.model AS model, u.input_tokens AS inp, u.output_tokens AS outp, \
+         COALESCE(u.cached_input_tokens, 0) AS cr, COALESCE(u.cache_write_input_tokens, 0) AS cw, \
+         COALESCE(u.total_tokens, 0) AS tot, COALESCE(u.timestamp, u.created_at) AS ts, \
+         COALESCE(NULLIF(w.name, ''), NULLIF(t.title, ''), 'Alma') AS project \
+         FROM usage_records u \
+         LEFT JOIN chat_threads t ON u.thread_id = t.id \
+         LEFT JOIN workspaces w ON t.workspace_id = w.id",
+        "SELECT COALESCE(u.thread_id, 'alma-aux') AS sid, u.model AS model, u.input_tokens AS inp, u.output_tokens AS outp, \
+         COALESCE(u.cached_input_tokens, 0) AS cr, COALESCE(u.cache_write_input_tokens, 0) AS cw, \
+         COALESCE(u.total_tokens, 0) AS tot, COALESCE(u.timestamp, u.created_at) AS ts, \
+         COALESCE(NULLIF(w.name, ''), NULLIF(t.title, ''), 'Alma') AS project \
+         FROM aux_usage_records u \
+         LEFT JOIN chat_threads t ON u.thread_id = t.id \
+         LEFT JOIN workspaces w ON t.workspace_id = w.id",
+    ];
+
+    for sql in queries {
+        for row in run_sqlite_json(db_path, sql) {
+            let raw_in = row.get("inp").and_then(|v| v.as_u64()).unwrap_or(0);
+            let output = row.get("outp").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cache_read = row.get("cr").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cache_write = row.get("cw").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total = row.get("tot").and_then(|v| v.as_u64()).unwrap_or(0);
+            let input_tokens =
+                normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+            if input_tokens + cache_write + cache_read + output == 0 {
+                continue;
+            }
+            let model = row
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(normalize_model_name)
+                .unwrap_or_else(|| "unknown".into());
+            let sid = row
+                .get("sid")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("alma-session")
+                .to_string();
+            let project = row
+                .get("project")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(short_project_name)
+                .unwrap_or_else(|| "Alma".into());
+            let timestamp = parse_any_timestamp_utc(row.get("ts"), db_path);
+            let date = timestamp.with_timezone(&Local).date_naive();
+
+            out.push(UsageEvent {
+                session_id: sid,
+                source: "Alma".to_string(),
+                model,
+                project,
+                timestamp,
+                date,
+                input_tokens,
+                cache_write_tokens: cache_write,
+                cache_read_tokens: cache_read,
+                output_tokens: output,
+            });
+        }
+    }
+}
+
+fn is_dsh_session_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.ends_with(".jsonl.zstd") || (name.starts_with("session") && name.ends_with(".jsonl"))
+}
+
+fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<UsageEvent>) {
+    let content = if path.extension().and_then(|s| s.to_str()) == Some("zstd") {
+        let Some(zstd_bin) = find_zstd_bin() else {
+            return;
+        };
+        let Ok(res) = Command::new(zstd_bin).args(["-dc"]).arg(path).output() else {
+            return;
+        };
+        if !res.status.success() {
+            return;
+        }
+        String::from_utf8_lossy(&res.stdout).into_owned()
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(_) => return,
+        }
+    };
+
+    let mut session_id = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dsh-session".into());
+    let mut project = source_label.to_string();
+    let mut cur_model = "deepseek-flash".to_string();
+
+    for line in content.lines() {
+        if !line.contains("\"session\"")
+            && !line.contains("\"request/header\"")
+            && !line.contains("\"model/selection\"")
+            && !line.contains("\"assistant/message\"")
+        {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match typ {
+            "session" => {
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        session_id = id.to_string();
+                    }
+                }
+                if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+                    if !cwd.is_empty() {
+                        project = short_project_name(cwd);
+                    }
+                }
+            }
+            "request/header" => {
+                if let Some(m) = obj
+                    .get("data")
+                    .and_then(|d| d.get("header"))
+                    .and_then(|h| h.get("config"))
+                    .and_then(|c| c.get("model"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !m.is_empty() {
+                        cur_model = normalize_model_name(m);
+                    }
+                }
+            }
+            "model/selection" => {
+                if let Some(m) = obj
+                    .get("data")
+                    .and_then(|d| d.get("model"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !m.is_empty() {
+                        cur_model = normalize_model_name(m);
+                    }
+                }
+            }
+            "assistant/message" => {
+                let Some(usage) = obj
+                    .get("data")
+                    .and_then(|d| d.get("usage"))
+                    .and_then(|u| u.as_object())
+                else {
+                    continue;
+                };
+                let raw_in = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_read = usage.get("cacheReadTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_write = usage
+                    .get("cacheWriteTokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let input_tokens =
+                    normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+                if input_tokens + cache_write + cache_read + output == 0 {
+                    continue;
+                }
+                let timestamp = parse_any_timestamp_utc(obj.get("time"), path);
+                let date = timestamp.with_timezone(&Local).date_naive();
+
+                out.push(UsageEvent {
+                    session_id: session_id.clone(),
+                    source: source_label.to_string(),
+                    model: cur_model.clone(),
+                    project: project.clone(),
+                    timestamp,
+                    date,
+                    input_tokens,
+                    cache_write_tokens: cache_write,
+                    cache_read_tokens: cache_read,
+                    output_tokens: output,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let fallback_sid = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "zcode-session".into());
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(usage) = obj
+            .get("response")
+            .and_then(|r| r.get("usage"))
+            .and_then(|u| u.as_object())
+        else {
+            continue;
+        };
+        let raw_in = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = usage.get("cacheReadTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_write = usage.get("cacheWriteTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let input_tokens = normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+        if input_tokens + cache_write + cache_read + output == 0 {
+            continue;
+        }
+        let model = obj
+            .get("model")
+            .and_then(|m| m.get("modelId").or(Some(m)))
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("response").and_then(|r| r.get("modelId")).and_then(|v| v.as_str()))
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".into());
+        let session_id = obj
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| fallback_sid.clone());
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("completedAt").or_else(|| obj.get("startedAt")),
+            path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id,
+            source: "ZCode".to_string(),
+            model,
+            project: "ZCode".to_string(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+        });
+    }
+}
+
+fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let fallback_sid = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "workbuddy-session".into());
+    let mut project = "WorkBuddy AI".to_string();
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if !line.contains("\"assistant\"") && !line.contains("\"cwd\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+            if !cwd.is_empty() {
+                project = short_project_name(cwd);
+            }
+        }
+        if obj.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(pd) = obj.get("providerData").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(usage) = pd.get("usage").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let raw_in = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = usage
+            .get("inputTokensDetails")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let input_tokens = normalize_non_cached_input(raw_in, cache_read, 0, output, total);
+        if input_tokens + cache_read + output == 0 {
+            continue;
+        }
+        let model = pd
+            .get("requestModelId")
+            .or_else(|| pd.get("model"))
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".into());
+        let session_id = obj
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| fallback_sid.clone());
+        let timestamp = parse_any_timestamp_utc(obj.get("timestamp"), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id,
+            source: "WorkBuddy AI".to_string(),
+            model,
+            project: project.clone(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+        });
+    }
+}
+
+fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let raw_in = obj.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = obj.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = obj.get("cachedInput").and_then(|v| v.as_u64()).unwrap_or(0);
+        let input_tokens = raw_in.saturating_sub(cache_read);
+        if input_tokens + cache_read + output == 0 {
+            continue;
+        }
+        let model = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".into());
+        let session_id = obj
+            .get("threadId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openmausbot")
+            .to_string();
+        let project = obj
+            .get("botName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("OpenMausBot")
+            .to_string();
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("endedAt").or_else(|| obj.get("startedAt")),
+            path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id,
+            source: "OpenMausBot".to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+        });
+    }
+}
+
+fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+    let sql = "SELECT id, directory, model, tokens_input, tokens_output, tokens_cache_read, \
+               tokens_cache_write, time_updated, time_created \
+               FROM session_v2 \
+               WHERE (COALESCE(tokens_input,0) + COALESCE(tokens_output,0) + \
+                      COALESCE(tokens_cache_read,0) + COALESCE(tokens_cache_write,0)) > 0";
+    for row in run_sqlite_json(db_path, sql) {
+        let input_tokens = row.get("tokens_input").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = row.get("tokens_output").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = row.get("tokens_cache_read").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_write = row.get("tokens_cache_write").and_then(|v| v.as_u64()).unwrap_or(0);
+        if input_tokens + output + cache_read + cache_write == 0 {
+            continue;
+        }
+        let model_raw = row
+            .get("model")
+            .and_then(|v| v.as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(|x| x.to_string()))
+            .or_else(|| row.get("model").and_then(|v| v.as_str()).map(|x| x.to_string()))
+            .unwrap_or_else(|| "unknown".into());
+        let project = row
+            .get("directory")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(short_project_name)
+            .unwrap_or_else(|| "OpenCode".into());
+        let session_id = row
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("opencode-session")
+            .to_string();
+        let timestamp = parse_any_timestamp_utc(
+            row.get("time_updated").or_else(|| row.get("time_created")),
+            db_path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id,
+            source: "OpenCode".to_string(),
+            model: normalize_model_name(&model_raw),
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+        });
+    }
+}
+
+fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(obj) = serde_json::from_str::<Value>(&txt) else {
+        return;
+    };
+    if obj.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        return;
+    }
+    let Some(tokens) = obj.get("tokens").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let input_tokens = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
+    let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cache = tokens.get("cache").and_then(|v| v.as_object());
+    let cache_read = cache
+        .and_then(|c| c.get("read"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_write = cache
+        .and_then(|c| c.get("write"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if input_tokens + output + cache_read + cache_write == 0 {
+        return;
+    }
+    let model = obj
+        .get("modelID")
+        .or_else(|| obj.get("model"))
+        .and_then(|v| v.as_str())
+        .map(normalize_model_name)
+        .unwrap_or_else(|| "unknown".into());
+    let session_id = obj
+        .get("sessionID")
+        .and_then(|v| v.as_str())
+        .unwrap_or("opencode-legacy")
+        .to_string();
+    let project = obj
+        .get("path")
+        .and_then(|p| p.get("cwd").or_else(|| p.get("root")))
+        .and_then(|v| v.as_str())
+        .map(short_project_name)
+        .unwrap_or_else(|| "OpenCode".into());
+    let ts_val = obj
+        .get("time")
+        .and_then(|t| t.get("completed").or_else(|| t.get("created")));
+    let timestamp = parse_any_timestamp_utc(ts_val, path);
+    let date = timestamp.with_timezone(&Local).date_naive();
+
+    out.push(UsageEvent {
+        session_id,
+        source: "OpenCode".to_string(),
+        model,
+        project,
+        timestamp,
+        date,
+        input_tokens,
+        cache_write_tokens: cache_write,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+    });
+}
+
+fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(obj) = serde_json::from_str::<Value>(&txt) else {
+        return;
+    };
+    let Some(messages) = obj.get("messages").and_then(|v| v.as_array()) else {
+        return;
+    };
+    let session_id = obj
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "gemini-session".into())
+        });
+    let project = obj
+        .get("projectHash")
+        .and_then(|v| v.as_str())
+        .map(|s| format!("gemini-{}", &s[..s.len().min(8)]))
+        .unwrap_or_else(|| "Gemini CLI".into());
+
+    for msg in messages {
+        if msg.get("type").and_then(|v| v.as_str()) != Some("gemini") {
+            continue;
+        }
+        let Some(tokens) = msg.get("tokens").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let raw_in = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = tokens.get("cached").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0)
+            + tokens.get("thoughts").and_then(|v| v.as_u64()).unwrap_or(0);
+        let input_tokens = raw_in.saturating_sub(cache_read);
+        if input_tokens + cache_read + output == 0 {
+            continue;
+        }
+        let model = msg
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "gemini-2.5-pro".into());
+        let timestamp = parse_any_timestamp_utc(msg.get("timestamp"), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id: session_id.clone(),
+            source: "Gemini CLI".to_string(),
+            model,
+            project: project.clone(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+        });
+    }
+}
+
+fn map_magpie_agent_to_source(raw: &str) -> Option<String> {
+    let lc = raw.trim().to_ascii_lowercase();
+    if lc.is_empty() || matches!(lc.as_str(), "node" | "curl" | "python" | "unknown") {
+        return None;
+    }
+    let mapped = match lc.as_str() {
+        "claude" | "claude-code" | "claudecode" => "Claude Code",
+        "claude-desktop" | "claudedesktop" => "Claude Desktop",
+        "codex" | "codex-cli" => "Codex CLI",
+        "omp" | "pi" | "oh-my-pi" => "Pi / Oh-My-Pi",
+        "alma" => "Alma",
+        "orca" | "orca_desktop" | "orca-desktop" => "Orca",
+        "workbuddy" | "workbuddy-ai" => "WorkBuddy AI",
+        "zcode" => "ZCode",
+        "opencode" => "OpenCode",
+        "dsh" | "deepseek-harness" => "DeepSeek Harness",
+        "cue" | "cue-dsh" => "Cue",
+        "openmausbot" | "mausbot" => "OpenMausBot",
+        "gemini" | "gemini-cli" => "Gemini CLI",
+        "cursor" => "Cursor",
+        "windsurf" => "Windsurf",
+        "trae" => "Trae",
+        "antigravity" => "Antigravity",
+        "aider" => "Aider",
+        "cline" => "Cline",
+        "roo" | "roo-code" => "Roo Code",
+        "copilot" | "github-copilot" => "GitHub Copilot",
+        _ => return Some(raw.trim().to_string()),
+    };
+    Some(mapped.to_string())
+}
+
+fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if line.contains("\"kind\":\"mcp\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if obj.get("kind").and_then(|v| v.as_str()) == Some("mcp") {
+            continue;
+        }
+        let raw_in = obj.get("in").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = obj.get("out").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = obj.get("cache_read").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_write = obj.get("cache_write").and_then(|v| v.as_u64()).unwrap_or(0);
+        let input_tokens = raw_in.saturating_sub(cache_read);
+        if input_tokens + cache_read + cache_write + output == 0 {
+            continue;
+        }
+        let Some(source) = obj
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .and_then(map_magpie_agent_to_source)
+        else {
+            continue;
+        };
+        let model = obj
+            .get("served")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".into());
+        let timestamp = parse_any_timestamp_utc(obj.get("t"), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+        let session_id = format!("magpie-{}-{}", source, date.format("%Y-%m-%d"));
+
+        out.push(UsageEvent {
+            session_id,
+            source: source.clone(),
+            model,
+            project: source,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+        });
+    }
+}
+
 fn lookup_model_rates(model: &str) -> ModelRates {
-    let m = model.to_ascii_lowercase();
+    let m = normalize_model_name(model).to_ascii_lowercase();
 
     // Anthropic Claude family (2025-2026 official rates, USD per 1M tokens)
     if m.contains("claude") && m.contains("opus") {
@@ -873,7 +2069,7 @@ fn lookup_model_rates(model: &str) -> ModelRates {
         return ModelRates { input: 0.27, cache_write: 0.27, cache_read: 0.07, output: 1.10, estimated: false };
     }
 
-    if m.contains("gpt-5") || m.contains("codex-1") || m.contains("o3") {
+    if m.contains("gpt-6") || m.contains("gpt-5") || m.contains("codex-1") || m.contains("o3") {
         return ModelRates { input: 2.0, cache_write: 2.0, cache_read: 0.50, output: 8.0, estimated: false };
     }
     if m.contains("o4-mini") || m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") {
@@ -890,10 +2086,14 @@ fn lookup_model_rates(model: &str) -> ModelRates {
         return ModelRates { input: 1.25, cache_write: 1.25, cache_read: 0.31, output: 10.0, estimated: false };
     }
 
+    if m.contains("grok") {
+        return ModelRates { input: 2.0, cache_write: 2.0, cache_read: 0.50, output: 10.0, estimated: true };
+    }
+
     if m.contains("glm") && m.contains("flash") {
         return ModelRates { input: 0.10, cache_write: 0.10, cache_read: 0.02, output: 0.40, estimated: true };
     }
-    if m.contains("glm") || m.contains("qwen") || m.contains("minimax") {
+    if m.contains("glm") || m.contains("qwen") || m.contains("minimax") || m.contains("kimi") {
         return ModelRates { input: 0.50, cache_write: 0.50, cache_read: 0.10, output: 2.00, estimated: true };
     }
 
@@ -958,6 +2158,7 @@ mod tests {
         assert_eq!(report.total.input_tokens, 1000);
         assert_eq!(report.total.output_tokens, 200);
         assert_eq!(report.by_project[0].project, "myapp");
+        assert_eq!(report.by_source[0].source, "Claude Code");
         // Verify Sonnet 4.5 uses $3/$15 rate, not $2/$10!
         let r = lookup_model_rates("claude-sonnet-4-5");
         assert!((r.input - 3.0).abs() < 0.01);
@@ -982,6 +2183,79 @@ mod tests {
         assert_eq!(report.total.cache_read_tokens, 12000);
         assert_eq!(report.total.output_tokens, 1000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_multi_agent_sources_and_avoids_magpie_double_counting() {
+        let root = std::env::temp_dir().join(format!("cage_multi_cost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let omp_dir = root.join("omp");
+        let zcode_dir = root.join("zcode");
+        let wb_dir = root.join("workbuddy");
+        let om_dir = root.join("openmausbot");
+        let gemini_dir = root.join("gemini").join("proj1").join("chats");
+        std::fs::create_dir_all(&omp_dir).unwrap();
+        std::fs::create_dir_all(&zcode_dir).unwrap();
+        std::fs::create_dir_all(&wb_dir).unwrap();
+        std::fs::create_dir_all(&om_dir).unwrap();
+        std::fs::create_dir_all(&gemini_dir).unwrap();
+
+        // Pi / Oh-My-Pi
+        let mut f = File::create(omp_dir.join("s1.jsonl")).unwrap();
+        writeln!(f, r#"{{"type":"session","id":"omp1","cwd":"/work/repoA"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"message","id":"m1","timestamp":"2026-11-28T02:00:00Z","message":{{"role":"assistant","model":"newapi-5wjw/gemini-3.8-flash-high","usage":{{"input":10000,"output":500,"cacheRead":2000,"cacheWrite":0,"totalTokens":12500}}}}}}"#).unwrap();
+
+        // ZCode
+        let mut f = File::create(zcode_dir.join("model-io-1.jsonl")).unwrap();
+        writeln!(f, r#"{{"completedAt":"2026-11-28T03:00:00Z","sessionId":"zc1","model":{{"modelId":"GLM-5.3-Flash"}},"response":{{"usage":{{"inputTokens":18000,"outputTokens":200,"totalTokens":18200,"cacheReadTokens":0,"cacheWriteTokens":0}}}}}}"#).unwrap();
+
+        // WorkBuddy AI (inputTokens includes cached_tokens)
+        let mut f = File::create(wb_dir.join("wb1.jsonl")).unwrap();
+        writeln!(f, r#"{{"id":"w1","timestamp":1795834800000,"role":"assistant","sessionId":"wbs1","cwd":"/work/wbproj","providerData":{{"requestModelId":"custom-local:newapi/gemini-3.8-flash-high","usage":{{"inputTokens":20000,"outputTokens":400,"totalTokens":20400,"inputTokensDetails":[{{"cached_tokens":5000}}]}}}}}}"#).unwrap();
+
+        // OpenMausBot
+        let mut f = File::create(om_dir.join("2026-11.jsonl")).unwrap();
+        writeln!(f, r#"{{"botName":"MausBot","threadId":"t1","model":"gemini-3.8-flash-high","input":5000,"output":300,"startedAt":"2026-11-28T04:00:00Z"}}"#).unwrap();
+
+        // Gemini CLI
+        let mut f = File::create(gemini_dir.join("session-1.json")).unwrap();
+        writeln!(f, r#"{{"sessionId":"g1","messages":[{{"type":"gemini","model":"gemini-2.5-pro","timestamp":"2026-11-28T05:00:00Z","tokens":{{"input":4000,"cached":1000,"output":200,"thoughts":100}}}}]}}"#).unwrap();
+
+        // Magpie proxy: contains omp (MUST be skipped as native exists) + orca_desktop (MUST be included!)
+        let mp_path = root.join("magpie-usage.jsonl");
+        let mut f = File::create(&mp_path).unwrap();
+        writeln!(f, r#"{{"t":"2026-11-28T02:00:01+08:00","agent":"omp","model":"gemini-3.8-flash-high","in":10000,"out":500,"cache_read":0,"cache_write":0}}"#).unwrap();
+        writeln!(f, r#"{{"t":"2026-11-28T06:00:00+08:00","agent":"orca_desktop","served":"GLM-5.3-Flash","in":12000,"out":300,"cache_read":0,"cache_write":0}}"#).unwrap();
+        writeln!(f, r#"{{"t":"2026-11-28T06:01:00+08:00","agent":"node","kind":"mcp","in":0,"out":0}}"#).unwrap();
+
+        let scan = CostScanPaths {
+            omp_dirs: vec![omp_dir],
+            zcode_dir: Some(zcode_dir),
+            workbuddy_dir: Some(wb_dir),
+            openmausbot_dir: Some(om_dir),
+            gemini_dir: Some(root.join("gemini")),
+            magpie_usage: Some(mp_path),
+            ..Default::default()
+        };
+        let (events, files_scanned) = load_events_from_scan(&scan);
+        let report = aggregate_events(&events, files_scanned, None, &CageConfig::default());
+
+        assert_eq!(report.total.turns, 6); // 5 native + 1 Orca from Magpie (omp NOT double-counted!)
+        let sources: HashSet<String> = report.by_source.iter().map(|s| s.source.clone()).collect();
+        assert!(sources.contains("Pi / Oh-My-Pi"));
+        assert!(sources.contains("ZCode"));
+        assert!(sources.contains("WorkBuddy AI"));
+        assert!(sources.contains("OpenMausBot"));
+        assert!(sources.contains("Gemini CLI"));
+        assert!(sources.contains("Orca"));
+        // Verify WorkBuddy cached_tokens were subtracted from raw inputTokens (20000 - 5000 = 15000)
+        let wb = report.by_source.iter().find(|s| s.source == "WorkBuddy AI").unwrap();
+        assert_eq!(wb.usage.input_tokens, 15000);
+        assert_eq!(wb.usage.cache_read_tokens, 5000);
+        // Verify model name normalization stripped proxy prefixes
+        assert_eq!(normalize_model_name("mwbt8qyxxhvkn95sbhs:auto/glm-5.4"), "glm-5.4");
+        assert_eq!(normalize_model_name("qwen2.5:14b"), "qwen2.5:14b");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

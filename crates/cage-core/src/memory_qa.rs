@@ -326,7 +326,25 @@ pub fn query_project_memory(
     }
 
     let t0 = Instant::now();
-    let raw_docs = collect_all_raw_docs_for_project(project_path)?;
+    let mut raw_docs = collect_all_raw_docs_for_project(project_path)?;
+    // Fuse deterministic Graphify code topology (God Nodes, Communities, Bridges, WHY/NOTE) into searchable corpus
+    if let Ok(detail) = inspect_project_memory(project_path) {
+        if detail.architecture.is_some() {
+            let report_md = crate::memory_graph::render_graph_report_markdown(&detail);
+            raw_docs.push(RawSourceDoc {
+                id: format!("graph-report-{}", detail.summary.id),
+                kind: "architecture".into(),
+                agent_label: "代码知识图谱".into(),
+                title: "GRAPH_REPORT.md (实时拓扑)".into(),
+                path: detail.summary.path.clone(),
+                size_bytes: report_md.len() as u64,
+                content: report_md,
+                updated_at: None,
+                is_readme_like: false,
+                is_historical_archive: false,
+            });
+        }
+    }
     let total_docs_scanned = raw_docs.len();
     let (hits, total_chunks_scanned) = search_raw_docs_for_query(&raw_docs, q, 8);
 

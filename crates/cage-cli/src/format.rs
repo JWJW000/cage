@@ -264,6 +264,30 @@ pub fn print_cost(report: &CostReport, by_project: bool) {
         format_usd(report.total.cache_savings_usd).green().bold()
     );
 
+    if !report.by_source.is_empty() {
+        println!("\n  {}", "Breakdown by Agent".bold().underline());
+        println!(
+            "  {:<20} {:>8} {:>8} {:>10} {:>10} {:>11}",
+            "AGENT".bold(),
+            "SESSIONS".bold(),
+            "TURNS".bold(),
+            "CACHE-R".bold(),
+            "OUT".bold(),
+            "COST".bold()
+        );
+        for s in &report.by_source {
+            println!(
+                "  {:<20} {:>8} {:>8} {:>10} {:>10} {:>11}",
+                truncate(&s.source, 20),
+                s.sessions,
+                s.usage.turns,
+                format_tokens(s.usage.cache_read_tokens).cyan(),
+                format_tokens(s.usage.output_tokens).magenta(),
+                format_usd(s.usage.cost_usd).yellow()
+            );
+        }
+    }
+
     if !report.by_model.is_empty() {
         println!("\n  {}", "Breakdown by Model".bold().underline());
         println!(

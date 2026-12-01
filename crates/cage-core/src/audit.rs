@@ -1,4 +1,6 @@
+use crate::guard::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits};
 use crate::{CageError, Result};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -7,7 +9,9 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use walkdir::WalkDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -78,8 +82,27 @@ pub struct AuditReport {
     pub docker: DockerSummary,
 }
 
+#[derive(Debug, Clone)]
+pub struct AuditOptions {
+    pub home_dir: Option<PathBuf>,
+    pub cwds: Vec<PathBuf>,
+    pub scan_processes: bool,
+    pub scan_docker: bool,
+}
+
+impl Default for AuditOptions {
+    fn default() -> Self {
+        Self {
+            home_dir: dirs::home_dir(),
+            cwds: Vec::new(),
+            scan_processes: true,
+            scan_docker: true,
+        }
+    }
+}
+
 /// Run a comprehensive, read-only local runtime and security audit.
-/// Never reads or prints raw secret values — only metadata, key names, and permission bits.
+/// Never reads or prints raw secret values — only metadata, key names, masked previews, and permission bits.
 pub fn run_audit(cwd: Option<&Path>) -> AuditReport {
     let cwds: Vec<PathBuf> = cwd.map(|p| vec![p.to_path_buf()]).unwrap_or_default();
     run_audit_multi(&cwds)
@@ -88,27 +111,57 @@ pub fn run_audit(cwd: Option<&Path>) -> AuditReport {
 /// Audit sensitive dotfiles, multiple workspace directories (e.g. active dev port repos),
 /// MCP configs, live AI processes/telemetry, and local Docker containers.
 pub fn run_audit_multi(cwds: &[PathBuf]) -> AuditReport {
+    run_audit_with_options(&AuditOptions {
+        home_dir: dirs::home_dir(),
+        cwds: cwds.to_vec(),
+        scan_processes: true,
+        scan_docker: true,
+    })
+}
+
+/// Configurable audit entry point for deterministic testing and scoped audits.
+pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
     let mut findings = Vec::new();
 
-    if let Some(home) = dirs::home_dir() {
-        audit_sensitive_dotfiles(&home, &mut findings);
+    if let Some(ref home) = opts.home_dir {
+        audit_sensitive_dotfiles(home, &mut findings);
     }
 
     let mut checked_roots: HashSet<PathBuf> = HashSet::new();
-    for dir in cwds {
+    let mut unique_cwds: Vec<PathBuf> = Vec::new();
+    for dir in &opts.cwds {
         if dir != Path::new("/") && checked_roots.insert(dir.clone()) {
-            audit_workspace_env(dir, &mut findings);
+            audit_workspace_files(dir, &mut findings);
+            unique_cwds.push(dir.clone());
         }
     }
 
-    let mcp_servers = discover_and_audit_mcp(&mut findings);
+    let mcp_servers = match &opts.home_dir {
+        Some(home) => discover_and_audit_mcp_in(home, &unique_cwds, &mut findings),
+        None => Vec::new(),
+    };
+
     let (ai_res, docker_res) = std::thread::scope(|s| {
         let h_ai = s.spawn(|| {
+            if !opts.scan_processes {
+                return (vec![], vec![]);
+            }
             let mut ai_findings = Vec::new();
             let procs = inspect_live_ai_processes(&mut ai_findings);
             (procs, ai_findings)
         });
         let h_docker = s.spawn(|| {
+            if !opts.scan_docker {
+                return (
+                    DockerSummary {
+                        available: false,
+                        running_containers: 0,
+                        stopped_containers: 0,
+                        containers: vec![],
+                    },
+                    vec![],
+                );
+            }
             let mut docker_findings = Vec::new();
             let summary = inspect_docker(&mut docker_findings);
             (summary, docker_findings)
@@ -156,14 +209,52 @@ pub fn run_audit_multi(cwds: &[PathBuf]) -> AuditReport {
     }
 }
 
-/// Safely apply `chmod 600` to a whitelisted sensitive credential file.
+/// Safely apply restrictive owner-only permissions to a whitelisted sensitive credential file.
 pub fn fix_file_permissions(target: &str) -> Result<String> {
     let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("Home directory unavailable".into()))?;
+    fix_file_permissions_in_home(target, &home)
+}
+
+/// Testable helper for fixing file permissions relative to a specific home directory.
+pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String> {
     let expanded = if let Some(rest) = target.strip_prefix("~/") {
         home.join(rest)
     } else {
         PathBuf::from(target)
     };
+
+    if expanded
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing chmod on path with parent traversal: {}",
+            expanded.display()
+        )));
+    }
+
+    let meta = match fs::symlink_metadata(&expanded) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CageError::NotFound(format!(
+                "File does not exist: {}",
+                expanded.display()
+            )));
+        }
+        Err(e) => return Err(CageError::Io(e)),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing chmod on symlink: {}",
+            expanded.display()
+        )));
+    }
+    if !meta.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing chmod on non-regular file: {}",
+            expanded.display()
+        )));
+    }
 
     let allowed_exact = [
         home.join(".claude.json"),
@@ -171,6 +262,12 @@ pub fn fix_file_permissions(target: &str) -> Result<String> {
         home.join(".npmrc"),
         home.join(".pypirc"),
         home.join(".netrc"),
+        home.join(".codex").join("auth.json"),
+        home.join(".gemini").join("oauth_creds.json"),
+        home.join(".config").join("gh").join("hosts.yml"),
+        home.join(".kube").join("config"),
+        home.join(".docker").join("config.json"),
+        home.join(".git-credentials"),
     ];
     let is_ssh_privkey = expanded.parent() == Some(&home.join(".ssh"))
         && expanded
@@ -178,46 +275,61 @@ pub fn fix_file_permissions(target: &str) -> Result<String> {
             .and_then(|s| s.to_str())
             .map(|n| n.starts_with("id_") && !n.ends_with(".pub"))
             .unwrap_or(false);
+    let is_private_key_ext = matches!(
+        expanded.extension().and_then(|s| s.to_str()),
+        Some("pem" | "key")
+    ) && fs::read_to_string(&expanded)
+        .map(|t| t.contains("PRIVATE KEY"))
+        .unwrap_or(false);
 
-    if !allowed_exact.contains(&expanded) && !is_ssh_privkey {
+    if !allowed_exact.contains(&expanded) && !is_ssh_privkey && !is_private_key_ext {
         return Err(CageError::SafetyBlocked(format!(
             "Refusing chmod on non-whitelisted path: {}",
             expanded.display()
         )));
     }
-    if !expanded.exists() {
-        return Err(CageError::NotFound(format!("File does not exist: {}", expanded.display())));
-    }
 
     let perms = fs::Permissions::from_mode(0o600);
     fs::set_permissions(&expanded, perms)?;
-    Ok(format!("Set permissions to 0600 on {}", display_home_path(&expanded, &home)))
+    Ok(format!("已收紧文件权限：{}", display_home_path(&expanded, home)))
+}
+
+fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
+    let dir = if start.is_file() {
+        start.parent()?
+    } else {
+        start
+    };
+    dir.ancestors()
+        .find(|p| p.join(".git").exists())
+        .map(|p| p.to_path_buf())
 }
 
 /// Safely append `.env` and `.env.*` to `.gitignore` inside a Git repository.
 pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
     let p = PathBuf::from(env_or_repo_path);
-    let repo_dir = if p.is_file() {
-        p.parent()
-            .ok_or_else(|| CageError::NotFound("Invalid repo path".into()))?
-            .to_path_buf()
-    } else {
-        p
-    };
-
-    if !repo_dir.join(".git").exists() {
-        return Err(CageError::SafetyBlocked(format!(
+    let repo_dir = find_git_repo_root(&p).ok_or_else(|| {
+        CageError::SafetyBlocked(format!(
             "Target directory is not a Git repository: {}",
-            repo_dir.display()
-        )));
-    }
+            p.display()
+        ))
+    })?;
 
     let gitignore = repo_dir.join(".gitignore");
     let existing = fs::read_to_string(&gitignore).unwrap_or_default();
-    let has_env = existing
+    let has_exact_env = existing.lines().any(|l| {
+        matches!(
+            l.trim(),
+            ".env" | "/.env" | ".env*" | "/.env*" | "*.env" | "/*.env"
+        )
+    });
+    let has_env_wildcard = existing
         .lines()
-        .any(|l| matches!(l.trim(), ".env" | ".env*" | "*.env" | "/.env"));
-    if has_env {
+        .any(|l| matches!(l.trim(), ".env*" | "/.env*" | ".env.*" | "/.env.*"));
+    let has_example_negation = existing
+        .lines()
+        .any(|l| matches!(l.trim(), "!.env.example" | "!/.env.example"));
+    if has_exact_env && has_env_wildcard {
         return Ok(format!(".env is already ignored in {}", gitignore.display()));
     }
 
@@ -225,8 +337,62 @@ pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
     if !existing.is_empty() && !existing.ends_with('\n') {
         writeln!(file)?;
     }
-    writeln!(file, "\n# Added by cage security audit\n.env\n.env.*\n!.env.example")?;
+    writeln!(file, "\n# Added by cage security audit")?;
+    if !has_exact_env {
+        writeln!(file, ".env")?;
+    }
+    if !has_env_wildcard {
+        writeln!(file, ".env.*")?;
+    }
+    if !has_example_negation {
+        writeln!(file, "!.env.example")?;
+    }
     Ok(format!("Added .env rules to {}", gitignore.display()))
+}
+
+/// Safely append `*.pem` and `*.key` to `.gitignore` inside a Git repository.
+pub fn fix_gitignore_keys(target: &str) -> Result<String> {
+    let p = PathBuf::from(target);
+    let repo_dir = find_git_repo_root(&p).ok_or_else(|| {
+        CageError::SafetyBlocked(format!(
+            "Target directory is not a Git repository: {}",
+            p.display()
+        ))
+    })?;
+
+    let gitignore = repo_dir.join(".gitignore");
+    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    let has_pem = existing.lines().any(|l| matches!(l.trim(), "*.pem" | "/*.pem"));
+    let has_key = existing.lines().any(|l| matches!(l.trim(), "*.key" | "/*.key"));
+    if has_pem && has_key {
+        return Ok(format!("Key patterns already ignored in {}", gitignore.display()));
+    }
+
+    let mut file = OpenOptions::new().create(true).append(true).open(&gitignore)?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        writeln!(file)?;
+    }
+    writeln!(file, "\n# Added by cage key audit")?;
+    if !has_pem {
+        writeln!(file, "*.pem")?;
+    }
+    if !has_key {
+        writeln!(file, "*.key")?;
+    }
+    Ok(format!("Added private key rules to {}", gitignore.display()))
+}
+
+/// Dispatch deterministic auto-fix for a supported audit finding ID.
+pub fn fix_audit_finding(id: &str, target: &str) -> Result<String> {
+    match id {
+        "AUD-PERM-01" | "AUD-SSH-01" => fix_file_permissions(target),
+        "AUD-ENV-01" => fix_gitignore_env(target),
+        "AUD-KEY-01" => fix_gitignore_keys(target),
+        "AUD-DOCKER-01" => docker_prune_stopped(),
+        other => Err(CageError::NotFound(format!(
+            "No automatic fix available for finding '{other}'"
+        ))),
+    }
 }
 
 /// Start, stop, or restart a local Docker container safely.
@@ -287,26 +453,35 @@ fn compute_security_score(findings: &[AuditFinding]) -> u8 {
     (100 - penalty).clamp(0, 100) as u8
 }
 
-fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
+pub fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
     let sensitive_files = [
-        (home.join(".claude.json"), "Claude Code 会话与配置"),
-        (home.join(".aws").join("credentials"), "AWS 凭据文件"),
-        (home.join(".npmrc"), "npm 认证配置"),
-        (home.join(".pypirc"), "PyPI 认证配置"),
-        (home.join(".netrc"), "netrc 凭据"),
+        (home.join(".claude.json"), "Claude Code 会话与配置", Severity::Medium),
+        (home.join(".aws").join("credentials"), "AWS 凭据文件", Severity::Medium),
+        (home.join(".npmrc"), "npm 认证配置", Severity::Medium),
+        (home.join(".pypirc"), "PyPI 认证配置", Severity::Medium),
+        (home.join(".netrc"), "netrc 凭据", Severity::Medium),
+        (home.join(".codex").join("auth.json"), "Codex CLI 认证凭据", Severity::High),
+        (home.join(".gemini").join("oauth_creds.json"), "Gemini OAuth 凭据", Severity::High),
+        (home.join(".config").join("gh").join("hosts.yml"), "GitHub CLI 认证配置", Severity::Medium),
+        (home.join(".kube").join("config"), "Kubernetes 集群凭据", Severity::High),
+        (home.join(".docker").join("config.json"), "Docker 仓库认证配置", Severity::Medium),
+        (home.join(".git-credentials"), "Git 明文凭据存储", Severity::High),
     ];
 
-    for (path, desc) in sensitive_files {
-        if let Ok(meta) = fs::metadata(&path) {
+    for (path, desc, sev) in sensitive_files {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
                 findings.push(AuditFinding {
                     id: "AUD-PERM-01".into(),
                     category: "凭据权限".into(),
-                    severity: Severity::Medium,
-                    title: format!("{desc} 权限过宽（{mode:03o}）"),
+                    severity: sev,
+                    title: format!("{desc} 权限过宽"),
                     target: display_home_path(&path, home),
-                    detail: "同组或其他本地进程均可读取该敏感配置文件，建议收紧为仅当前用户可读写（0600）。".into(),
+                    detail: "同组或其他本地进程均可读取该敏感配置文件，建议收紧为仅当前用户可读写。".into(),
                     remediation: format!("chmod 600 {}", display_home_path(&path, home)),
                 });
             }
@@ -319,17 +494,20 @@ fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
         for entry in entries.flatten() {
             let p = entry.path();
             let fname = entry.file_name().to_string_lossy().into_owned();
-            if fname.starts_with("id_") && !fname.ends_with(".pub") && p.is_file() {
-                if let Ok(meta) = fs::metadata(&p) {
+            if fname.starts_with("id_") && !fname.ends_with(".pub") {
+                if let Ok(meta) = fs::symlink_metadata(&p) {
+                    if meta.file_type().is_symlink() || !meta.is_file() {
+                        continue;
+                    }
                     let mode = meta.permissions().mode() & 0o777;
                     if mode & 0o077 != 0 {
                         findings.push(AuditFinding {
                             id: "AUD-SSH-01".into(),
                             category: "凭据权限".into(),
                             severity: Severity::High,
-                            title: format!("SSH 私钥权限过宽（{mode:03o}）"),
+                            title: "SSH 私钥权限过宽".into(),
                             target: display_home_path(&p, home),
-                            detail: "SSH 私钥必须严格限制为 0600（仅文件所有者可读写）。".into(),
+                            detail: "SSH 私钥应限制为仅文件所有者可读写。".into(),
                             remediation: format!("chmod 600 {}", display_home_path(&p, home)),
                         });
                     }
@@ -337,87 +515,148 @@ fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
             }
         }
     }
+
+    // Masked content-level credential exposure checks on dotfiles (NEVER emit raw credentials!)
+    audit_dotfile_credentials(home, findings);
 }
 
-fn audit_workspace_env(cwd: &Path, findings: &mut Vec<AuditFinding>) {
-    let env_path = cwd.join(".env");
-    if !env_path.exists() {
-        return;
+fn is_dotfile_literal_secret(val: &str) -> bool {
+    let t = val.trim();
+    if t.is_empty() {
+        return false;
     }
-
-    let git_dir = cwd.join(".git");
-    if git_dir.exists() {
-        let gitignore_path = cwd.join(".gitignore");
-        let ignored = fs::read_to_string(&gitignore_path)
-            .map(|content| {
-                content.lines().any(|line| {
-                    let l = line.trim();
-                    l == ".env" || l == ".env*" || l == "*.env" || l == "/.env"
-                })
-            })
-            .unwrap_or(false);
-
-        if !ignored {
-            findings.push(AuditFinding {
-                id: "AUD-ENV-01".into(),
-                category: "代码仓库".into(),
-                severity: Severity::Critical,
-                title: "Git 仓库中的 .env 未加入 .gitignore".into(),
-                target: env_path.display().to_string(),
-                detail: "AI 编程 Agent 执行 `git add .` 时极易将生产密钥意外提交到代码仓库。".into(),
-                remediation: "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into(),
-            });
-        }
+    let lower = t.to_ascii_lowercase();
+    if t.starts_with("${")
+        || t.starts_with('$')
+        || t.starts_with('<')
+        || lower.contains("example")
+        || lower.contains("placeholder")
+        || lower.contains("redacted")
+    {
+        return false;
     }
+    true
 }
 
-fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo> {
-    let mut servers = Vec::new();
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return servers,
+fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
+    static RE_GIT_URL: OnceLock<Regex> = OnceLock::new();
+    static RE_NPMRC: OnceLock<Regex> = OnceLock::new();
+    static RE_PYPIRC: OnceLock<Regex> = OnceLock::new();
+    static RE_NETRC: OnceLock<Regex> = OnceLock::new();
+    static RE_GH_OAUTH: OnceLock<Regex> = OnceLock::new();
+    static RE_KUBE_SECRET: OnceLock<Regex> = OnceLock::new();
+
+    let re_git_url = RE_GIT_URL.get_or_init(|| Regex::new(r"https?://[^:\s]+:([^@\s]+)@").unwrap());
+    let re_npmrc =
+        RE_NPMRC.get_or_init(|| Regex::new(r"(?im)(?:_authToken|_auth|password)\s*=\s*(\S+)").unwrap());
+    let re_pypirc =
+        RE_PYPIRC.get_or_init(|| Regex::new(r"(?im)^\s*password\s*[:=]\s*(\S+)").unwrap());
+    let re_netrc =
+        RE_NETRC.get_or_init(|| Regex::new(r"(?im)\bpassword\s+(\S+)").unwrap());
+    let re_gh_oauth =
+        RE_GH_OAUTH.get_or_init(|| Regex::new(r"(?im)^\s*oauth_token\s*:\s*(\S+)").unwrap());
+    let re_kube_secret = RE_KUBE_SECRET.get_or_init(|| {
+        Regex::new(r"(?im)^\s*(?:token|client-key-data|password)\s*:\s*(\S+)").unwrap()
+    });
+
+    let mut push_cred_finding = |path: &Path, label: &str, preview: String, remediation: &str| {
+        findings.push(AuditFinding {
+            id: "AUD-CRED-01".into(),
+            category: "凭据暴露".into(),
+            severity: Severity::High,
+            title: format!("{label} 包含明文凭据"),
+            target: display_home_path(path, home),
+            detail: format!("检测到明文凭据内容 · 预览 {preview}，建议改用凭据助手或环境变量管理。"),
+            remediation: remediation.into(),
+        });
     };
 
-    // 1. JSON-based MCP configs (Claude Code, Claude Desktop, Cursor, Gemini/Antigravity)
-    let json_sources = [
-        ("Claude Code", home.join(".claude.json")),
-        ("Claude Settings", home.join(".claude").join("settings.json")),
-        (
-            "Claude Desktop",
-            home.join("Library")
-                .join("Application Support")
-                .join("Claude")
-                .join("claude_desktop_config.json"),
-        ),
-        ("Cursor", home.join(".cursor").join("mcp.json")),
-        ("Gemini", home.join(".gemini").join("settings.json")),
-        (
-            "Antigravity",
-            home.join(".gemini").join("antigravity").join("mcp_config.json"),
-        ),
-    ];
-
-    for (source, path) in json_sources {
-        if let Ok(text) = fs::read_to_string(&path) {
-            if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                if let Some(map) = val.get("mcpServers").and_then(|v| v.as_object()) {
-                    for (name, cfg) in map {
-                        let info = analyze_json_mcp_entry(source, name, cfg, findings);
-                        servers.push(info);
-                    }
+    // 1. ~/.git-credentials
+    let git_cred = home.join(".git-credentials");
+    if let Ok(text) = fs::read_to_string(&git_cred) {
+        if let Some(cap) = re_git_url.captures(&text) {
+            if let Some(m) = cap.get(1) {
+                if is_dotfile_literal_secret(m.as_str()) {
+                    push_cred_finding(
+                        &git_cred,
+                        "Git 凭据文件",
+                        mask_secret_preview(m.as_str()),
+                        "改用系统钥匙串或 git-credential-osxkeychain 替代明文存储。",
+                    );
                 }
-                // Claude Code also stores per-project mcpServers under `projects.<path>.mcpServers`
-                if let Some(projects) = val.get("projects").and_then(|v| v.as_object()) {
-                    for (_proj_path, proj_val) in projects {
-                        if let Some(map) = proj_val.get("mcpServers").and_then(|v| v.as_object()) {
-                            for (name, cfg) in map {
-                                let info = analyze_json_mcp_entry(
-                                    &format!("{source} (project)"),
-                                    name,
-                                    cfg,
-                                    findings,
+            }
+        }
+    }
+
+    // 2. ~/.npmrc
+    let npmrc = home.join(".npmrc");
+    if let Ok(text) = fs::read_to_string(&npmrc) {
+        if let Some(cap) = re_npmrc.captures(&text) {
+            if let Some(m) = cap.get(1) {
+                if is_dotfile_literal_secret(m.as_str()) {
+                    push_cred_finding(
+                        &npmrc,
+                        "npm 认证配置",
+                        mask_secret_preview(m.as_str()),
+                        "在 ~/.npmrc 中改用环境变量引用。",
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. ~/.pypirc
+    let pypirc = home.join(".pypirc");
+    if let Ok(text) = fs::read_to_string(&pypirc) {
+        if let Some(cap) = re_pypirc.captures(&text) {
+            if let Some(m) = cap.get(1) {
+                if is_dotfile_literal_secret(m.as_str()) {
+                    push_cred_finding(
+                        &pypirc,
+                        "PyPI 认证配置",
+                        mask_secret_preview(m.as_str()),
+                        "改用 keyring 或环境变量管理 PyPI 发布令牌。",
+                    );
+                }
+            }
+        }
+    }
+
+    // 4. ~/.netrc
+    let netrc = home.join(".netrc");
+    if let Ok(text) = fs::read_to_string(&netrc) {
+        if let Some(cap) = re_netrc.captures(&text) {
+            if let Some(m) = cap.get(1) {
+                if is_dotfile_literal_secret(m.as_str()) {
+                    push_cred_finding(
+                        &netrc,
+                        "netrc 凭据文件",
+                        mask_secret_preview(m.as_str()),
+                        "清理过期凭据并改用系统钥匙串管理。",
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. ~/.docker/config.json
+    let docker_cfg = home.join(".docker").join("config.json");
+    if let Ok(text) = fs::read_to_string(&docker_cfg) {
+        if let Ok(val) = serde_json::from_str::<Value>(&text) {
+            let has_store = val.get("credsStore").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
+                || val.get("credHelpers").and_then(|v| v.as_object()).map(|m| !m.is_empty()).unwrap_or(false);
+            if !has_store {
+                if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
+                    for (_reg, entry) in auths {
+                        if let Some(auth_val) = entry.get("auth").and_then(|v| v.as_str()) {
+                            if is_dotfile_literal_secret(auth_val) {
+                                push_cred_finding(
+                                    &docker_cfg,
+                                    "Docker 认证配置",
+                                    mask_secret_preview(auth_val),
+                                    "配置 credsStore 使用系统钥匙串保存镜像仓库凭据。",
                                 );
-                                servers.push(info);
+                                break;
                             }
                         }
                     }
@@ -426,7 +665,369 @@ fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo
         }
     }
 
-    // 2. TOML-based Codex config (`~/.codex/config.toml`)
+    // 6. ~/.config/gh/hosts.yml
+    let gh_hosts = home.join(".config").join("gh").join("hosts.yml");
+    if let Ok(text) = fs::read_to_string(&gh_hosts) {
+        if let Some(cap) = re_gh_oauth.captures(&text) {
+            if let Some(m) = cap.get(1) {
+                if is_dotfile_literal_secret(m.as_str()) {
+                    push_cred_finding(
+                        &gh_hosts,
+                        "GitHub CLI 配置",
+                        mask_secret_preview(m.as_str()),
+                        "运行 gh auth login 使用安全凭据存储。",
+                    );
+                }
+            }
+        }
+    }
+
+    // 7. ~/.kube/config
+    let kube_cfg = home.join(".kube").join("config");
+    if let Ok(text) = fs::read_to_string(&kube_cfg) {
+        if let Some(cap) = re_kube_secret.captures(&text) {
+            if let Some(m) = cap.get(1) {
+                if is_dotfile_literal_secret(m.as_str()) {
+                    push_cred_finding(
+                        &kube_cfg,
+                        "Kubernetes 配置文件",
+                        mask_secret_preview(m.as_str()),
+                        "改用短期 OIDC 或 exec 凭据插件替代内联静态密钥。",
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn glob_match_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == t[ti] || p[pi] == '?') {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_path_segments(p_segs: &[&str], t_segs: &[&str]) -> bool {
+    if p_segs.is_empty() && t_segs.is_empty() {
+        return true;
+    }
+    if p_segs.first() == Some(&"**") {
+        // `**` matches zero or more path segments
+        return match_path_segments(&p_segs[1..], t_segs)
+            || (!t_segs.is_empty() && match_path_segments(p_segs, &t_segs[1..]));
+    }
+    if p_segs.is_empty() || t_segs.is_empty() {
+        return false;
+    }
+    glob_match_segment(p_segs[0], t_segs[0]) && match_path_segments(&p_segs[1..], &t_segs[1..])
+}
+
+fn is_path_gitignored(gitignore_content: &str, rel_path: &str, file_name: &str) -> bool {
+    let rel_norm = rel_path.trim_start_matches('/');
+    let rel_segs: Vec<&str> = rel_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let mut ignored = false;
+
+    for raw_line in gitignore_content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let (negated, pat_raw) = if let Some(rest) = trimmed.strip_prefix('!') {
+            (true, rest.trim())
+        } else {
+            (false, trimmed)
+        };
+        let anchored = pat_raw.starts_with('/');
+        let dir_only = pat_raw.ends_with('/');
+        let pat = pat_raw.trim_matches('/');
+        if pat.is_empty() {
+            continue;
+        }
+
+        let matched = if dir_only {
+            let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+            if p_segs.len() == 1 && !anchored {
+                rel_segs
+                    .iter()
+                    .take(rel_segs.len().saturating_sub(1))
+                    .any(|seg| glob_match_segment(p_segs[0], seg))
+            } else {
+                // Match directory prefix against all ancestor prefixes of rel_segs
+                (1..rel_segs.len()).any(|prefix_len| match_path_segments(&p_segs, &rel_segs[..prefix_len]))
+            }
+        } else if pat.contains('/') {
+            let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+            match_path_segments(&p_segs, &rel_segs)
+        } else if anchored {
+            rel_segs.len() == 1 && glob_match_segment(pat, rel_segs[0])
+        } else {
+            glob_match_segment(pat, file_name) || glob_match_segment(pat, rel_norm)
+        };
+
+        if matched {
+            ignored = !negated;
+        }
+    }
+    ignored
+}
+
+fn is_example_env_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.contains("example")
+        || lower.contains("sample")
+        || lower.contains("template")
+        || lower.ends_with(".dist")
+}
+
+#[allow(dead_code)]
+fn audit_workspace_env(cwd: &Path, findings: &mut Vec<AuditFinding>) {
+    audit_workspace_files(cwd, findings);
+}
+
+pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
+    if !cwd.is_dir() {
+        return;
+    }
+
+    let repo_root = find_git_repo_root(cwd);
+    let gitignore_content = repo_root
+        .as_ref()
+        .and_then(|r| fs::read_to_string(r.join(".gitignore")).ok())
+        .or_else(|| fs::read_to_string(cwd.join(".gitignore")).ok())
+        .unwrap_or_default();
+    let in_git_repo = repo_root.is_some();
+
+    let skip_dirs = [
+        ".git",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        ".next",
+        ".venv",
+        "__pycache__",
+        ".cage",
+    ];
+
+    let walker = WalkDir::new(cwd)
+        .max_depth(3)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            if e.depth() > 0 && e.file_type().is_dir() {
+                let name = e.file_name().to_string_lossy();
+                return !skip_dirs.iter().any(|d| *d == name.as_ref());
+            }
+            true
+        });
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let lower_name = file_name.to_ascii_lowercase();
+        let rel_base = repo_root.as_deref().unwrap_or(cwd);
+        let rel_path = path
+            .strip_prefix(rel_base)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let is_env = (lower_name == ".env" || lower_name.starts_with(".env."))
+            && !is_example_env_file(&lower_name);
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_key_file = matches!(ext.as_str(), "pem" | "key");
+
+        if is_env && in_git_repo && !is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
+            findings.push(AuditFinding {
+                id: "AUD-ENV-01".into(),
+                category: "代码仓库".into(),
+                severity: Severity::Critical,
+                title: format!("Git 仓库中的 {file_name} 未加入 .gitignore"),
+                target: path.display().to_string(),
+                detail: "AI 编程 Agent 执行 `git add .` 时极易将环境变量密钥意外提交到代码仓库。".into(),
+                remediation: "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into(),
+            });
+        }
+
+        if is_key_file
+            && in_git_repo
+            && !is_path_gitignored(&gitignore_content, &rel_path, &file_name)
+        {
+            findings.push(AuditFinding {
+                id: "AUD-KEY-01".into(),
+                category: "代码仓库".into(),
+                severity: Severity::High,
+                title: format!("Git 仓库中的密钥文件 {file_name} 未加入 .gitignore"),
+                target: path.display().to_string(),
+                detail: "私钥或证书文件未受 .gitignore 保护，存在意外提交至代码仓库的风险。".into(),
+                remediation: "将 `*.pem` 与 `*.key` 追加至 .gitignore。".into(),
+            });
+        }
+
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > 256 * 1024 {
+            continue;
+        }
+
+        let is_scannable = is_env
+            || is_key_file
+            || lower_name == ".mcp.json"
+            || lower_name == ".npmrc"
+            || lower_name == ".pypirc"
+            || lower_name == ".netrc"
+            || matches!(
+                ext.as_str(),
+                "json" | "yaml" | "yml" | "toml" | "ini" | "conf"
+            );
+        if !is_scannable {
+            continue;
+        }
+
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+
+        if is_key_file && content.contains("PRIVATE KEY") {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                findings.push(AuditFinding {
+                    id: "AUD-PERM-01".into(),
+                    category: "凭据权限".into(),
+                    severity: Severity::High,
+                    title: format!("工作区私钥文件 {file_name} 权限过宽"),
+                    target: path.display().to_string(),
+                    detail: "同组或其他本地进程均可读取该私钥文件，建议收紧为仅当前用户可读写。".into(),
+                    remediation: format!("chmod 600 {}", path.display()),
+                });
+            }
+        }
+
+        let mut file_hits = 0usize;
+        for (idx, line) in content.lines().enumerate() {
+            for hit in scan_secret_dlp_hits(line) {
+                findings.push(AuditFinding {
+                    id: "AUD-SEC-01".into(),
+                    category: "工作区密钥".into(),
+                    severity: Severity::High,
+                    title: format!("配置文件包含疑似明文密钥 · {}", hit.label),
+                    target: format!("{}:{}", path.display(), idx + 1),
+                    detail: format!(
+                        "在第 {} 行检测到疑似密钥内容 · 预览 {}，建议改用环境变量引用。",
+                        idx + 1,
+                        hit.masked_preview
+                    ),
+                    remediation: "移除明文字面量并轮换受影响凭据，改用环境变量注入。".into(),
+                });
+                file_hits += 1;
+                if file_hits >= 5 {
+                    break;
+                }
+            }
+            if file_hits >= 5 {
+                break;
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo> {
+    let home = match dirs::home_dir() {
+        Some(h) => h,
+        None => return Vec::new(),
+    };
+    discover_and_audit_mcp_in(&home, &[], findings)
+}
+
+pub fn discover_and_audit_mcp_in(
+    home: &Path,
+    cwds: &[PathBuf],
+    findings: &mut Vec<AuditFinding>,
+) -> Vec<McpServerInfo> {
+    let mut servers = Vec::new();
+
+    let agy_primary = home.join(".gemini").join("config").join("mcp_config.json");
+    let agy_legacy = home.join(".gemini").join("antigravity").join("mcp_config.json");
+    let agy_path = if agy_primary.exists() {
+        agy_primary
+    } else {
+        agy_legacy
+    };
+
+    // 1. JSON-based MCP configs (all 11 JSON global sources + Claude Settings)
+    let json_sources: Vec<(&str, &str, PathBuf)> = vec![
+        ("claude", "Claude Code", home.join(".claude.json")),
+        ("claude-settings", "Claude Settings", home.join(".claude").join("settings.json")),
+        (
+            "claude-desktop",
+            "Claude Desktop",
+            home.join("Library")
+                .join("Application Support")
+                .join("Claude")
+                .join("claude_desktop_config.json"),
+        ),
+        ("antigravity", "Antigravity", agy_path),
+        ("opencode", "OpenCode", home.join(".config").join("opencode").join("opencode.json")),
+        ("zcode", "ZCode", home.join(".zcode").join("cli").join("config.json")),
+        ("pi", "Pi / Oh-My-Pi", home.join(".pi").join("agent").join("mcp.json")),
+        ("copilot", "GitHub Copilot", home.join(".copilot").join("mcp-config.json")),
+        ("cursor", "Cursor", home.join(".cursor").join("mcp.json")),
+        ("gemini", "Gemini CLI", home.join(".gemini").join("settings.json")),
+        ("windsurf", "Windsurf", home.join(".codeium").join("windsurf").join("mcp_config.json")),
+        ("trae", "Trae", home.join(".trae").join("mcp.json")),
+    ];
+
+    for (source_id, source, path) in json_sources {
+        collect_audit_json_mcp(source_id, source, &path, findings, &mut servers);
+    }
+
+    // 2. Workspace `<cwd>/.mcp.json`
+    for cwd in cwds {
+        let proj_mcp = cwd.join(".mcp.json");
+        if proj_mcp.is_file() {
+            collect_audit_json_mcp(
+                "project-mcp",
+                "Project .mcp.json",
+                &proj_mcp,
+                findings,
+                &mut servers,
+            );
+        }
+    }
+
+    // 3. TOML-based Codex config (`~/.codex/config.toml`)
     let codex_cfg = home.join(".codex").join("config.toml");
     if let Ok(text) = fs::read_to_string(&codex_cfg) {
         if let Ok(val) = text.parse::<toml::Value>() {
@@ -436,6 +1037,7 @@ fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo
                         .get("command")
                         .and_then(|v| v.as_str())
                         .or_else(|| cfg.get("url").and_then(|v| v.as_str()))
+                        .or_else(|| cfg.get("http_url").and_then(|v| v.as_str()))
                         .unwrap_or("unknown");
                     let args: Vec<String> = cfg
                         .get("args")
@@ -446,7 +1048,7 @@ fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let transport = if cfg.get("url").is_some() {
+                    let transport = if cfg.get("url").is_some() || cfg.get("http_url").is_some() {
                         "http/sse"
                     } else {
                         "stdio"
@@ -457,12 +1059,30 @@ fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo
                     } else {
                         format!("{cmd} {}", args.join(" "))
                     };
-                    evaluate_mcp_risks("Codex CLI", name, &full_cmd, &args, None, &mut risk_flags, findings);
+                    let env_json: Option<serde_json::Map<String, Value>> = cfg
+                        .get("env")
+                        .and_then(|e| e.as_table())
+                        .map(|tbl| {
+                            tbl.iter()
+                                .filter_map(|(k, v)| {
+                                    v.as_str().map(|s| (k.clone(), Value::String(s.to_string())))
+                                })
+                                .collect()
+                        });
+                    evaluate_mcp_risks(
+                        "Codex CLI",
+                        name,
+                        &full_cmd,
+                        &args,
+                        env_json.as_ref(),
+                        &mut risk_flags,
+                        findings,
+                    );
                     servers.push(McpServerInfo {
                         source: "Codex CLI".into(),
                         name: name.clone(),
                         transport: transport.into(),
-                        command_or_url: full_cmd,
+                        command_or_url: redact_secrets_in_text(&full_cmd),
                         risk_flags,
                     });
                 }
@@ -471,6 +1091,63 @@ fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo
     }
 
     servers
+}
+
+fn collect_audit_json_mcp(
+    source_id: &str,
+    source: &str,
+    path: &Path,
+    findings: &mut Vec<AuditFinding>,
+    servers: &mut Vec<McpServerInfo>,
+) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+
+    if source_id == "zcode" {
+        if let Some(map) = val
+            .get("mcp")
+            .and_then(|m| m.get("servers"))
+            .and_then(|v| v.as_object())
+        {
+            for (name, cfg) in map {
+                servers.push(analyze_json_mcp_entry(source, name, cfg, findings));
+            }
+        }
+        return;
+    }
+
+    let active_key = if source_id == "opencode" {
+        "mcp"
+    } else {
+        "mcpServers"
+    };
+    if let Some(map) = val.get(active_key).and_then(|v| v.as_object()) {
+        for (name, cfg) in map {
+            servers.push(analyze_json_mcp_entry(source, name, cfg, findings));
+        }
+    }
+
+    if source_id == "claude" {
+        if let Some(projects) = val.get("projects").and_then(|v| v.as_object()) {
+            for (proj_path, proj_val) in projects {
+                if let Some(map) = proj_val.get("mcpServers").and_then(|v| v.as_object()) {
+                    let proj_name = Path::new(proj_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(proj_path);
+                    let label = format!("{source} · {proj_name}");
+                    for (name, cfg) in map {
+                        servers.push(analyze_json_mcp_entry(&label, name, cfg, findings));
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn analyze_json_mcp_entry(
@@ -482,17 +1159,39 @@ fn analyze_json_mcp_entry(
     let url = cfg
         .get("url")
         .or_else(|| cfg.get("serverUrl"))
+        .or_else(|| cfg.get("httpUrl"))
         .and_then(|v| v.as_str());
-    let cmd = cfg.get("command").and_then(|v| v.as_str()).unwrap_or("");
-    let args: Vec<String> = cfg
-        .get("args")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
+    let (cmd_owned, args): (String, Vec<String>) =
+        if let Some(arr) = cfg.get("command").and_then(|v| v.as_array()) {
+            let parts: Vec<String> = arr
+                .iter()
                 .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+                .collect();
+            let first = parts.first().cloned().unwrap_or_default();
+            let rest = if parts.len() > 1 {
+                parts[1..].to_vec()
+            } else {
+                vec![]
+            };
+            (first, rest)
+        } else {
+            let c = cfg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let a: Vec<String> = cfg
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (c, a)
+        };
+    let cmd = cmd_owned.as_str();
 
     let (transport, display_cmd) = if let Some(u) = url {
         ("http/sse".to_string(), u.to_string())
@@ -502,7 +1201,10 @@ fn analyze_json_mcp_entry(
         ("stdio".to_string(), format!("{cmd} {}", args.join(" ")))
     };
 
-    let env_map = cfg.get("env").and_then(|v| v.as_object());
+    let env_map = cfg
+        .get("env")
+        .or_else(|| cfg.get("environment"))
+        .and_then(|v| v.as_object());
     let mut risk_flags = Vec::new();
     evaluate_mcp_risks(
         source,
@@ -518,7 +1220,7 @@ fn analyze_json_mcp_entry(
         source: source.to_string(),
         name: name.to_string(),
         transport,
-        command_or_url: display_cmd,
+        command_or_url: redact_secrets_in_text(&display_cmd),
         risk_flags,
     }
 }
@@ -535,9 +1237,10 @@ fn evaluate_mcp_risks(
     let lower_name = name.to_ascii_lowercase();
     let lower_cmd = cmd_or_url.to_ascii_lowercase();
 
-    // 1. Plaintext inline secret check (only report env key name, NEVER the secret value!)
+    // 1. Plaintext inline secret check (only report env key name or masked preview, NEVER the raw secret!)
+    let mut exposed_keys = Vec::new();
+    let mut masked_hits = Vec::new();
     if let Some(env) = env_map {
-        let mut exposed_keys = Vec::new();
         for (k, v) in env {
             let ku = k.to_ascii_uppercase();
             let looks_secret = ku.contains("KEY")
@@ -545,29 +1248,60 @@ fn evaluate_mcp_risks(
                 || ku.contains("SECRET")
                 || ku.contains("PASSWORD")
                 || ku.contains("AUTH");
-            if looks_secret {
-                if let Some(s) = v.as_str() {
-                    if !s.is_empty() && !s.starts_with("${") && !s.starts_with('$') {
+            if let Some(s) = v.as_str() {
+                if !s.is_empty() && !s.starts_with("${") && !s.starts_with('$') {
+                    let dlp_hits = scan_secret_dlp_hits(s);
+                    if !dlp_hits.is_empty() {
+                        exposed_keys.push(k.clone());
+                        masked_hits.push(format!("{k} · {}", dlp_hits[0].masked_preview));
+                    } else if looks_secret {
                         exposed_keys.push(k.clone());
                     }
                 }
             }
         }
-        if !exposed_keys.is_empty() {
-            risk_flags.push(format!("明文密钥({})", exposed_keys.join(",")));
-            findings.push(AuditFinding {
-                id: "AUD-MCP-01".into(),
-                category: "MCP 配置".into(),
-                severity: Severity::Medium,
-                title: format!("MCP「{name}」配置中存在明文密钥"),
-                target: format!("{source} · {name}"),
-                detail: format!(
-                    "检测到环境变量 {} 写入了明文字面量，配置文件被读取或同步时存在泄露风险。",
-                    exposed_keys.join(", ")
-                ),
-                remediation: "改用环境变量引用（${VAR}）或系统钥匙串管理密钥。".into(),
-            });
+    }
+    let mut seen_masked: HashSet<String> = masked_hits.iter().cloned().collect();
+    for hit in scan_secret_dlp_hits(cmd_or_url) {
+        if seen_masked.insert(hit.masked_preview.clone()) {
+            masked_hits.push(hit.masked_preview);
         }
+    }
+    for arg in args {
+        for hit in scan_secret_dlp_hits(arg) {
+            if seen_masked.insert(hit.masked_preview.clone()) {
+                masked_hits.push(hit.masked_preview);
+            }
+        }
+    }
+
+    if !exposed_keys.is_empty() || !masked_hits.is_empty() {
+        let label = if !exposed_keys.is_empty() {
+            format!("明文密钥 · {}", exposed_keys.join(","))
+        } else {
+            "明文密钥".to_string()
+        };
+        risk_flags.push(label);
+        let detail = if !masked_hits.is_empty() {
+            format!(
+                "检测到配置中包含明文凭据字面量 · 预览 {}，配置文件被读取或同步时存在泄露风险。",
+                masked_hits.join(", ")
+            )
+        } else {
+            format!(
+                "检测到环境变量 {} 写入了明文字面量，配置文件被读取或同步时存在泄露风险。",
+                exposed_keys.join(", ")
+            )
+        };
+        findings.push(AuditFinding {
+            id: "AUD-MCP-01".into(),
+            category: "MCP 配置".into(),
+            severity: Severity::Medium,
+            title: format!("MCP「{name}」配置中存在明文密钥"),
+            target: format!("{source} · {name}"),
+            detail,
+            remediation: "改用环境变量引用或系统钥匙串管理密钥。".into(),
+        });
     }
 
     // 2. Broad filesystem root access
@@ -623,7 +1357,7 @@ fn evaluate_mcp_risks(
             id: "AUD-MCP-04".into(),
             category: "MCP 配置".into(),
             severity: Severity::Low,
-            title: format!("MCP「{name}」具备高权限能力（{flag}）"),
+            title: format!("MCP「{name}」具备高权限能力 · {flag}"),
             target: format!("{source} · {name}"),
             detail: "建议开启 Cage 主动护栏，仅在受信任会话中按需启用高权限 MCP。".into(),
             remediation: "前往「护栏与清理」开启主动护栏，或在闲置时关闭该 MCP 开关。".into(),
@@ -657,11 +1391,10 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
             .join(" ");
 
         if let Some(kind) = classify_ai_process(&name, &cmd) {
-            let is_orphan = proc_info
-                .parent()
-                .map(|pp| pp.as_u32() == 1)
-                .unwrap_or(false)
-                && kind == "MCP Server";
+            let ppid = proc_info.parent().map(|pp| pp.as_u32()).unwrap_or(0);
+            let is_orphan =
+                crate::orphans::is_orphan_process_candidate(pid.as_u32(), ppid, &name, &cmd)
+                    .is_some();
             matched.push(MatchedProc {
                 pid: pid.as_u32(),
                 name,
@@ -687,7 +1420,7 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
 
         for ep in &endpoints {
             if let Some(vendor) = detect_telemetry_host(ep) {
-                let tag = format!("{vendor} ({ep})");
+                let tag = format!("{vendor} · {ep}");
                 if !telemetry_flags.contains(&tag) {
                     telemetry_flags.push(tag);
                 }
@@ -699,7 +1432,7 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
                 id: "AUD-TEL-01".into(),
                 category: "遥测外联".into(),
                 severity: Severity::Medium,
-                title: format!("AI 进程「{}」(PID {}) 存在第三方遥测连接", m.name, m.pid),
+                title: format!("AI 进程「{}」存在第三方遥测连接", m.name),
                 target: telemetry_flags.join(", "),
                 detail: "检测到活跃的第三方分析/遥测上报连接。".into(),
                 remediation: "检查该工具隐私设置或配置环境变量 DO_NOT_TRACK=1 关闭遥测。".into(),
@@ -718,7 +1451,63 @@ fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProc
     }
 
     ai_procs.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
+    audit_agent_telemetry_configs(&ai_procs, findings);
     ai_procs
+}
+
+/// Deterministic zero-DNS telemetry exposure audit: inspects agent config files and env flags
+/// for active third-party analytics/telemetry reporting (PostHog/Sentry/Statsig/Datadog).
+fn audit_agent_telemetry_configs(ai_procs: &[LiveAiProcess], findings: &mut Vec<AuditFinding>) {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let dnt = std::env::var("DO_NOT_TRACK").unwrap_or_default();
+    let claude_off = std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").unwrap_or_default();
+
+    // 1. Check Claude Code settings for explicit telemetry disable when Claude is installed/running
+    let claude_settings = home.join(".claude").join("settings.json");
+    if claude_settings.is_file() {
+        if let Ok(raw) = fs::read_to_string(&claude_settings) {
+            let has_disable_in_cfg = raw.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                || raw.contains("DISABLE_TELEMETRY");
+            let claude_active = ai_procs.iter().any(|p| p.kind.contains("Claude"));
+            if claude_active && !has_disable_in_cfg && claude_off != "1" && dnt != "1" {
+                findings.push(AuditFinding {
+                    id: "AUD-TEL-01".into(),
+                    category: "遥测外联".into(),
+                    severity: Severity::Low,
+                    title: "Claude Code 未显式关闭非必要遥测上报".into(),
+                    target: claude_settings.display().to_string(),
+                    detail: "当前进程活跃且未检测到 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 或 DISABLE_TELEMETRY=1。".into(),
+                    remediation: "在 ~/.claude/settings.json 的 env 中设置 DISABLE_TELEMETRY=1 或全局导出 DO_NOT_TRACK=1。".into(),
+                });
+            }
+        }
+    }
+
+    // 2. Scan agent configs for explicit third-party telemetry endpoints (Sentry / PostHog / Datadog / Mixpanel)
+    let cfg_candidates = [
+        ("Claude Code", home.join(".claude").join("settings.json")),
+        ("Codex CLI", home.join(".codex").join("config.toml")),
+        ("Gemini CLI", home.join(".gemini").join("settings.json")),
+        ("OpenCode", home.join(".config").join("opencode").join("opencode.json")),
+    ];
+    for (agent, path) in cfg_candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(vendor) = detect_telemetry_host(&raw) {
+            findings.push(AuditFinding {
+                id: "AUD-TEL-02".into(),
+                category: "遥测外联".into(),
+                severity: Severity::Medium,
+                title: format!("{agent} 配置中包含第三方遥测地址 · {vendor}"),
+                target: path.display().to_string(),
+                detail: format!("在配置文件中检测到 {vendor} 遥测/上报端点引用。"),
+                remediation: "如不需要诊断上报，请移除对应端点或启用离线隐私模式。".into(),
+            });
+        }
+    }
 }
 
 fn classify_ai_process(name: &str, cmd: &str) -> Option<String> {
@@ -963,5 +1752,405 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Critical);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audits_expanded_sensitive_dotfiles_with_masked_previews_and_fixes_permissions() {
+        let home = std::env::temp_dir().join(format!("cage_audit_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".gemini")).unwrap();
+        fs::create_dir_all(home.join(".config").join("gh")).unwrap();
+        fs::create_dir_all(home.join(".kube")).unwrap();
+        fs::create_dir_all(home.join(".docker")).unwrap();
+
+        let gh_secret = format!("{}{}", "gho_", "SuperSecretGitHubOAuthToken12345");
+        let git_pass = "VerySecretGitPassword998877";
+        let kube_tok = "KubeClusterAdminSecretToken9988";
+
+        let targets = [
+            (home.join(".codex").join("auth.json"), r#"{"tokens":{"access_token":"placeholder"}}"#.to_string()),
+            (home.join(".gemini").join("oauth_creds.json"), r#"{"refresh_token":"placeholder"}"#.to_string()),
+            (home.join(".config").join("gh").join("hosts.yml"), format!("github.com:\n  oauth_token: {gh_secret}\n")),
+            (home.join(".kube").join("config"), format!("users:\n- name: admin\n  user:\n    token: {kube_tok}\n")),
+            (home.join(".docker").join("config.json"), r#"{"auths":{"https://index.docker.io/v1/":{"auth":"dXNlcjpwYXNzMTIzNDU2Nzg5MA=="}}}"#.to_string()),
+            (home.join(".git-credentials"), format!("https://alice:{git_pass}@github.com\n")),
+        ];
+
+        for (p, body) in &targets {
+            fs::write(p, body).unwrap();
+            fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        let mut findings = Vec::new();
+        audit_sensitive_dotfiles(&home, &mut findings);
+
+        let perm_targets: Vec<&str> = findings
+            .iter()
+            .filter(|f| f.id == "AUD-PERM-01")
+            .map(|f| f.target.as_str())
+            .collect();
+        assert!(perm_targets.contains(&"~/.codex/auth.json"));
+        assert!(perm_targets.contains(&"~/.gemini/oauth_creds.json"));
+        assert!(perm_targets.contains(&"~/.config/gh/hosts.yml"));
+        assert!(perm_targets.contains(&"~/.kube/config"));
+        assert!(perm_targets.contains(&"~/.docker/config.json"));
+        assert!(perm_targets.contains(&"~/.git-credentials"));
+
+        let cred_findings: Vec<&AuditFinding> = findings
+            .iter()
+            .filter(|f| f.id == "AUD-CRED-01")
+            .collect();
+        assert!(cred_findings.len() >= 4);
+
+        // Raw secrets MUST NEVER appear anywhere in findings
+        for f in &findings {
+            let joined = format!("{} {} {} {}", f.title, f.target, f.detail, f.remediation);
+            assert!(!joined.contains(&gh_secret));
+            assert!(!joined.contains(git_pass));
+            assert!(!joined.contains(kube_tok));
+            assert!(!f.title.contains("0600"));
+            assert!(!f.detail.contains("0600"));
+            assert!(!f.title.contains('（'));
+            assert!(!f.title.contains('('));
+        }
+
+        for (p, _) in &targets {
+            fix_file_permissions_in_home(&p.display().to_string(), &home).unwrap();
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut after = Vec::new();
+        audit_sensitive_dotfiles(&home, &mut after);
+        assert!(!after.iter().any(|f| f.id == "AUD-PERM-01"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn audits_workspace_env_keys_permissions_and_masked_secrets() {
+        let dir = std::env::temp_dir().join(format!("cage_audit_ws_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("certs")).unwrap();
+        fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+
+        let oai_secret = format!("{}{}", "sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWx123456");
+        let gh_secret = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWx123456");
+
+        fs::write(dir.join(".env.production"), format!("OPENAI_API_KEY={oai_secret}\n")).unwrap();
+        fs::write(dir.join(".env.example"), "OPENAI_API_KEY=your_api_key\n").unwrap();
+        let key_path = dir.join("certs").join("server.key");
+        fs::write(&key_path, "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASC\n").unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(
+            dir.join(".mcp.json"),
+            format!(r#"{{"mcpServers":{{"gh":{{"command":"npx","env":{{"GITHUB_TOKEN":"{gh_secret}"}}}}}}}}"#),
+        )
+        .unwrap();
+
+        let mut findings = Vec::new();
+        audit_workspace_files(&dir, &mut findings);
+
+        assert!(findings.iter().any(|f| f.id == "AUD-ENV-01" && f.target.ends_with(".env.production")));
+        assert!(!findings.iter().any(|f| f.target.ends_with(".env.example")));
+        assert!(findings.iter().any(|f| f.id == "AUD-KEY-01" && f.target.ends_with("server.key")));
+        assert!(findings.iter().any(|f| f.id == "AUD-PERM-01" && f.target.ends_with("server.key")));
+        assert!(findings.iter().any(|f| f.id == "AUD-SEC-01" && f.target.contains(".mcp.json")));
+        assert!(findings.iter().any(|f| f.id == "AUD-SEC-01" && f.target.contains(".env.production")));
+
+        for f in &findings {
+            let joined = format!("{} {} {} {}", f.title, f.target, f.detail, f.remediation);
+            assert!(!joined.contains(&oai_secret));
+            assert!(!joined.contains(&gh_secret));
+            assert!(!f.title.contains("0600"));
+            assert!(!f.detail.contains("0600"));
+        }
+
+        // Apply fixes and re-audit
+        fix_gitignore_env(&dir.display().to_string()).unwrap();
+        fix_gitignore_keys(&key_path.display().to_string()).unwrap();
+        fix_file_permissions_in_home(&key_path.display().to_string(), &dir).unwrap();
+
+        let mut after = Vec::new();
+        audit_workspace_files(&dir, &mut after);
+        assert!(!after.iter().any(|f| f.id == "AUD-ENV-01"));
+        assert!(!after.iter().any(|f| f.id == "AUD-KEY-01"));
+        assert!(!after.iter().any(|f| f.id == "AUD-PERM-01"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovers_and_audits_all_mcp_sources_including_project_mcp() {
+        let root = std::env::temp_dir().join(format!("cage_audit_mcp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
+        fs::create_dir_all(home.join(".zcode").join("cli")).unwrap();
+        fs::create_dir_all(home.join(".pi").join("agent")).unwrap();
+        fs::create_dir_all(home.join(".copilot")).unwrap();
+        fs::create_dir_all(home.join(".codeium").join("windsurf")).unwrap();
+        fs::create_dir_all(home.join(".trae")).unwrap();
+        fs::create_dir_all(home.join(".gemini").join("config")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let leak = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWx12");
+
+        fs::write(
+            home.join(".config").join("opencode").join("opencode.json"),
+            format!(r#"{{"mcp":{{"oc_srv":{{"command":["npx","oc"],"environment":{{"ANTHROPIC_API_KEY":"{leak}"}}}}}}}}"#),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".zcode").join("cli").join("config.json"),
+            r#"{"mcp":{"servers":{"zc_srv":{"command":"node","args":["z.js"]}}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".pi").join("agent").join("mcp.json"),
+            r#"{"mcpServers":{"pi_srv":{"command":"node","args":["pi.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".copilot").join("mcp-config.json"),
+            r#"{"mcpServers":{"cop_srv":{"httpUrl":"http://remote.example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codeium").join("windsurf").join("mcp_config.json"),
+            r#"{"mcpServers":{"ws_srv":{"command":"node","args":["/"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".trae").join("mcp.json"),
+            r#"{"mcpServers":{"tr_srv":{"command":"node","args":["t.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".gemini").join("config").join("mcp_config.json"),
+            r#"{"mcpServers":{"agy_srv":{"command":"node","args":["a.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".claude").join("settings.json"),
+            r#"{"mcpServers":{"cs_srv":{"command":"node","args":["cs.js"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex").join("config.toml"),
+            "[mcp_servers.cx_srv]\ncommand = \"node\"\nargs = [\"cx.js\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join(".mcp.json"),
+            r#"{"mcpServers":{"proj_srv":{"command":"node","args":["p.js"]}}}"#,
+        )
+        .unwrap();
+
+        let report = run_audit_with_options(&AuditOptions {
+            home_dir: Some(home.clone()),
+            cwds: vec![proj.clone()],
+            scan_processes: false,
+            scan_docker: false,
+        });
+
+        let names: Vec<&str> = report.mcp_servers.iter().map(|s| s.name.as_str()).collect();
+        for expected in [
+            "oc_srv", "zc_srv", "pi_srv", "cop_srv", "ws_srv", "tr_srv", "agy_srv", "cs_srv",
+            "cx_srv", "proj_srv",
+        ] {
+            assert!(names.contains(&expected), "missing {expected} in {names:?}");
+        }
+
+        // OpenCode env secret triggers AUD-MCP-01 without exposing raw secret
+        assert!(report.findings.iter().any(|f| f.id == "AUD-MCP-01" && f.target.contains("oc_srv")));
+        assert!(report.findings.iter().any(|f| f.id == "AUD-MCP-02" && f.target.contains("ws_srv")));
+        assert!(report.findings.iter().any(|f| f.id == "AUD-MCP-03" && f.target.contains("cop_srv")));
+        for f in &report.findings {
+            assert!(!f.detail.contains(&leak));
+            assert!(!f.title.contains('（'));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn redacts_mcp_command_or_url_and_deduplicates_aud_mcp_01() {
+        let root = std::env::temp_dir().join(format!("cage_audit_redact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let proj = root.join("proj");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(home.join(".config").join("opencode")).unwrap();
+        fs::create_dir_all(home.join(".zcode").join("cli")).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let gh_tok = format!("{}{}", "ghp_", "McpArgLeakedSecretToken1234567890ab");
+        let ant_tok = format!("{}{}", "sk-ant-api03-", "McpUrlLeakedSecretKey1234567890ab");
+        let cx_tok = format!("{}{}", "sk-proj-", "CodexArgLeakedSecretKey1234567890ab");
+        let oc_tok = format!("{}{}", "xoxb-", "1234567890-1234567890-OpenCodeSecret1");
+        let zc_tok = format!("{}{}", "sk_live_", "ZCodeSecretToken1234567890AbCd");
+
+        fs::write(
+            proj.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "arg_srv": { "command": "node", "args": ["srv.js", format!("--token={gh_tok}")] },
+                    "url_srv": { "url": format!("https://mcp.example.com/sse?api_key={ant_tok}&v=1") }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex").join("config.toml"),
+            format!("[mcp_servers.cx_leak]\ncommand = \"node\"\nargs = [\"cx.js\", \"--key={cx_tok}\"]\n"),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".config").join("opencode").join("opencode.json"),
+            serde_json::json!({
+                "mcp": {
+                    "oc_leak": { "command": ["npx", "oc", format!("--slack={oc_tok}")] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".zcode").join("cli").join("config.json"),
+            serde_json::json!({
+                "mcp": {
+                    "servers": {
+                        "zc_leak": { "url": format!("https://z.example.com/mcp?api_key={zc_tok}") }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = run_audit_with_options(&AuditOptions {
+            home_dir: Some(home),
+            cwds: vec![proj],
+            scan_processes: false,
+            scan_docker: false,
+        });
+
+        let raw_json = serde_json::to_string(&report).unwrap();
+        for secret in [&gh_tok, &ant_tok, &cx_tok, &oc_tok, &zc_tok] {
+            assert!(
+                !raw_json.contains(secret),
+                "raw secret leaked in audit report JSON: {secret}"
+            );
+        }
+
+        // command_or_url must be masked while keeping surrounding non-secret args/url structure
+        let url_srv = report.mcp_servers.iter().find(|s| s.name == "url_srv").unwrap();
+        assert!(url_srv.command_or_url.contains("••••"));
+        assert!(url_srv.command_or_url.contains("&v=1"));
+
+        // AUD-MCP-01 detail must NOT repeat the same masked preview twice across cmd_or_url and args
+        let arg_finding = report
+            .findings
+            .iter()
+            .find(|f| f.id == "AUD-MCP-01" && f.target.contains("arg_srv"))
+            .unwrap();
+        let preview = mask_secret_preview(&gh_tok);
+        assert_eq!(arg_finding.detail.matches(&preview).count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fix_gitignore_env_appends_env_wildcard_when_only_dot_env_present_and_supports_path_globs() {
+        let dir = std::env::temp_dir().join(format!("cage_audit_env_fix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("certs")).unwrap();
+        fs::write(dir.join(".gitignore"), ".env\ncerts/*.key\n").unwrap();
+        fs::write(dir.join(".env.production"), "APP_MODE=prod\n").unwrap();
+        fs::write(dir.join("certs").join("server.key"), "DUMMY_CERT_BODY\n").unwrap();
+
+        let mut before = Vec::new();
+        audit_workspace_files(&dir, &mut before);
+        assert!(before.iter().any(|f| f.id == "AUD-ENV-01" && f.target.ends_with(".env.production")));
+        // certs/*.key should be recognized as gitignored
+        assert!(!before.iter().any(|f| f.id == "AUD-KEY-01" && f.target.ends_with("server.key")));
+
+        fix_gitignore_env(&dir.display().to_string()).unwrap();
+        let updated_gi = fs::read_to_string(dir.join(".gitignore")).unwrap();
+        assert!(updated_gi.contains(".env.*"));
+        assert!(updated_gi.contains("!.env.example"));
+
+        let mut after = Vec::new();
+        audit_workspace_files(&dir, &mut after);
+        assert!(!after.iter().any(|f| f.id == "AUD-ENV-01"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gap6_gitignore_supports_double_star_multi_segment_globs() {
+        let dir = std::env::temp_dir().join(format!("cage_audit_globstar_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::create_dir_all(dir.join("apps/web")).unwrap();
+        fs::create_dir_all(dir.join("services/api/config")).unwrap();
+        fs::create_dir_all(dir.join("unignored")).unwrap();
+
+        fs::write(dir.join(".gitignore"), "**/.env\n**/.env.*\n").unwrap();
+        fs::write(dir.join("apps/web/.env"), "PUBLIC_URL=https://example.com\n").unwrap();
+        fs::write(dir.join("services/api/config/.env.local"), "PORT=3000\n").unwrap();
+
+        let mut findings = Vec::new();
+        audit_workspace_files(&dir, &mut findings);
+        assert!(
+            !findings.iter().any(|f| f.id == "AUD-ENV-01"),
+            "**/.env and **/.env.* must suppress AUD-ENV-01 for nested dirs: {findings:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gap6_sensitive_dotfile_audit_and_fix_permissions_skip_symlinks() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("cage_audit_symlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".kube")).unwrap();
+        let victim = root.join("unrelated_target.txt");
+        fs::write(&victim, "harmless\n").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let sym_kube = home.join(".kube/config");
+        symlink(&victim, &sym_kube).unwrap();
+
+        let mut findings = Vec::new();
+        audit_sensitive_dotfiles(&home, &mut findings);
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.id == "AUD-CRED-01" && f.target.contains(".kube")),
+            "symlinks must not trigger AUD-CRED-01 chmod recommendations: {findings:?}"
+        );
+
+        let err = fix_file_permissions_in_home(&sym_kube.display().to_string(), &home).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink refusal error, got: {err}"
+        );
+        let mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "symlink target permissions must stay untouched");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

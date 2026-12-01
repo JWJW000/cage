@@ -2,6 +2,7 @@ use crate::{CageError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,23 @@ pub struct ManagedMcpServer {
     pub estimated_tokens: u32,
     pub tool_count_est: u32,
     pub health: String, // "online" | "offline" | "disabled" | "unknown"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerSpec {
+    pub source: String,
+    pub source_id: String,
+    pub config_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_path: Option<String>,
+    pub name: String,
+    pub transport: String, // "stdio" | "http" | "sse" | "http/sse"
+    pub enabled: bool,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +130,10 @@ fn default_sources() -> Vec<SourceSpec> {
         Some(h) => h,
         None => return vec![],
     };
+    default_sources_in(&home)
+}
+
+fn default_sources_in(home: &Path) -> Vec<SourceSpec> {
     let agy_config = home.join(".gemini").join("config").join("mcp_config.json");
     let agy_legacy = home.join(".gemini").join("antigravity").join("mcp_config.json");
     let agy_path = if agy_config.exists() { agy_config } else { agy_legacy };
@@ -225,6 +247,361 @@ pub fn list_mcp_servers() -> Vec<ManagedMcpServer> {
     out
 }
 
+/// Extract structured `McpServerSpec` records (preserving args, env, and HTTP headers)
+/// across all 12 global sources, `~/.claude/settings.json`, `~/.claude.json` projects, and `<cwd>/.mcp.json`.
+pub fn list_mcp_server_specs(cwd: Option<&Path>) -> Vec<McpServerSpec> {
+    let home = dirs::home_dir();
+    list_mcp_server_specs_in(home.as_deref(), cwd)
+}
+
+/// Testable variant of `list_mcp_server_specs` using explicit `home` and optional `cwd`.
+pub fn list_mcp_server_specs_in(home: Option<&Path>, cwd: Option<&Path>) -> Vec<McpServerSpec> {
+    let mut out = Vec::new();
+
+    if let Some(h) = home {
+        for src in default_sources_in(h) {
+            if !src.path.exists() {
+                continue;
+            }
+            if src.is_toml {
+                collect_toml_mcp_specs(&src, &mut out);
+            } else {
+                collect_json_mcp_specs(&src, cwd, &mut out);
+            }
+        }
+
+        let claude_settings = h.join(".claude").join("settings.json");
+        if claude_settings.is_file() {
+            let src = SourceSpec {
+                id: "claude-settings",
+                label: "Claude Settings",
+                path: claude_settings,
+                is_toml: false,
+            };
+            collect_json_mcp_specs(&src, cwd, &mut out);
+        }
+    }
+
+    if let Some(c) = cwd {
+        let project_mcp = c.join(".mcp.json");
+        if project_mcp.is_file() {
+            let src = SourceSpec {
+                id: "project-mcp",
+                label: "Project .mcp.json",
+                path: project_mcp,
+                is_toml: false,
+            };
+            collect_json_mcp_specs(&src, None, &mut out);
+        }
+    }
+
+    out.sort_by(|a, b| {
+        a.source_id
+            .cmp(&b.source_id)
+            .then(a.name.cmp(&b.name))
+            .then(a.config_path.cmp(&b.config_path))
+    });
+    out
+}
+
+fn canonical_dir_str(path: &Path) -> String {
+    fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn collect_json_mcp_specs(src: &SourceSpec, cwd: Option<&Path>, out: &mut Vec<McpServerSpec>) {
+    let text = match fs::read_to_string(&src.path) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let val: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let project_scope = if src.id == "project-mcp" {
+        src.path.parent().map(canonical_dir_str)
+    } else {
+        None
+    };
+
+    if src.id == "zcode" {
+        if let Some(map) = val
+            .get("mcp")
+            .and_then(|m| m.get("servers"))
+            .and_then(|v| v.as_object())
+        {
+            for (name, cfg) in map {
+                let entry_enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                out.push(json_entry_to_spec(
+                    src.label,
+                    src.id,
+                    &src.path,
+                    project_scope.clone(),
+                    name,
+                    cfg,
+                    entry_enabled,
+                ));
+            }
+        }
+        return;
+    }
+
+    let active_key = if src.id == "opencode" { "mcp" } else { "mcpServers" };
+    for (key, enabled) in [(active_key, true), ("_cage_disabled_mcpServers", false)] {
+        if let Some(map) = val.get(key).and_then(|v| v.as_object()) {
+            for (name, cfg) in map {
+                let entry_enabled = if enabled {
+                    cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                } else {
+                    false
+                };
+                out.push(json_entry_to_spec(
+                    src.label,
+                    src.id,
+                    &src.path,
+                    project_scope.clone(),
+                    name,
+                    cfg,
+                    entry_enabled,
+                ));
+            }
+        }
+    }
+
+    // Claude Code per-project entries in `~/.claude.json`: `projects.<path>.mcpServers`
+    if src.id == "claude" {
+        if let Some(projects) = val.get("projects").and_then(|v| v.as_object()) {
+            let cwd_canon = cwd.and_then(|c| fs::canonicalize(c).ok().or_else(|| Some(c.to_path_buf())));
+            for (proj_path, proj_val) in projects {
+                let p_path = Path::new(proj_path);
+                let p_canon = fs::canonicalize(p_path).unwrap_or_else(|_| p_path.to_path_buf());
+                if let Some(ref want) = cwd_canon {
+                    if &p_canon != want && !want.starts_with(&p_canon) {
+                        continue;
+                    }
+                }
+                let proj_name = Path::new(proj_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(proj_path);
+                let label = format!("Claude Code · {proj_name}");
+                let proj_scope = Some(p_canon.display().to_string());
+                for (key, enabled) in [("mcpServers", true), ("_cage_disabled_mcpServers", false)] {
+                    if let Some(map) = proj_val.get(key).and_then(|v| v.as_object()) {
+                        for (name, cfg) in map {
+                            let entry_enabled = if enabled {
+                                cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                            } else {
+                                false
+                            };
+                            out.push(json_entry_to_spec(
+                                &label,
+                                "claude-project",
+                                &src.path,
+                                proj_scope.clone(),
+                                name,
+                                cfg,
+                                entry_enabled,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn json_entry_to_spec(
+    source_label: &str,
+    source_id: &str,
+    path: &Path,
+    project_path: Option<String>,
+    name: &str,
+    cfg: &Value,
+    enabled: bool,
+) -> McpServerSpec {
+    let url = cfg
+        .get("url")
+        .or_else(|| cfg.get("serverUrl"))
+        .or_else(|| cfg.get("httpUrl"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let (cmd, args): (Option<String>, Vec<String>) =
+        if let Some(arr) = cfg.get("command").and_then(|v| v.as_array()) {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect();
+            let first = parts.first().cloned().filter(|s| !s.is_empty());
+            let rest = if parts.len() > 1 {
+                parts[1..].to_vec()
+            } else {
+                vec![]
+            };
+            (first, rest)
+        } else {
+            let c = cfg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let a: Vec<String> = cfg
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            (c, a)
+        };
+
+    let mut env = BTreeMap::new();
+    if let Some(env_obj) = cfg
+        .get("env")
+        .or_else(|| cfg.get("environment"))
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in env_obj {
+            if let Some(s) = v.as_str() {
+                env.insert(k.clone(), s.to_string());
+            } else if v.is_number() || v.is_boolean() {
+                env.insert(k.clone(), v.to_string());
+            }
+        }
+    }
+
+    let mut headers = BTreeMap::new();
+    if let Some(hdr_obj) = cfg.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in hdr_obj {
+            if let Some(s) = v.as_str() {
+                headers.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+
+    let explicit_type = cfg
+        .get("type")
+        .or_else(|| cfg.get("transport"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    let transport = if let Some(ref u) = url {
+        if explicit_type.as_deref() == Some("sse") || u.contains("/sse") {
+            "sse".to_string()
+        } else if matches!(explicit_type.as_deref(), Some("http" | "streamable-http" | "streamable_http")) {
+            "http".to_string()
+        } else {
+            "http/sse".to_string()
+        }
+    } else {
+        "stdio".to_string()
+    };
+
+    McpServerSpec {
+        source: source_label.to_string(),
+        source_id: source_id.to_string(),
+        config_path: path.display().to_string(),
+        project_path,
+        name: name.to_string(),
+        transport,
+        enabled,
+        command: cmd,
+        args,
+        env,
+        url,
+        headers,
+    }
+}
+
+fn collect_toml_mcp_specs(src: &SourceSpec, out: &mut Vec<McpServerSpec>) {
+    let text = match fs::read_to_string(&src.path) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let val: toml::Value = match text.parse() {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    if let Some(table) = val.get("mcp_servers").and_then(|v| v.as_table()) {
+        for (name, cfg) in table {
+            let enabled = cfg
+                .get("enabled")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let url = cfg
+                .get("url")
+                .or_else(|| cfg.get("http_url"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let cmd = cfg
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .filter(|s| !s.is_empty());
+            let args: Vec<String> = cfg
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut env = BTreeMap::new();
+            if let Some(env_tbl) = cfg.get("env").and_then(|v| v.as_table()) {
+                for (k, v) in env_tbl {
+                    if let Some(s) = v.as_str() {
+                        env.insert(k.clone(), s.to_string());
+                    }
+                }
+            }
+
+            let mut headers = BTreeMap::new();
+            for key in ["headers", "http_headers"] {
+                if let Some(hdr_tbl) = cfg.get(key).and_then(|v| v.as_table()) {
+                    for (k, v) in hdr_tbl {
+                        if let Some(s) = v.as_str() {
+                            headers.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+            }
+
+            let transport = if let Some(ref u) = url {
+                if u.contains("/sse") {
+                    "sse".to_string()
+                } else {
+                    "http/sse".to_string()
+                }
+            } else {
+                "stdio".to_string()
+            };
+
+            out.push(McpServerSpec {
+                source: src.label.to_string(),
+                source_id: src.id.to_string(),
+                config_path: src.path.display().to_string(),
+                project_path: None,
+                name: name.clone(),
+                transport,
+                enabled,
+                command: cmd,
+                args,
+                env,
+                url,
+                headers,
+            });
+        }
+    }
+}
+
 fn collect_json_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
     let text = match fs::read_to_string(&spec.path) {
         Ok(t) => t,
@@ -273,6 +650,7 @@ fn json_entry_to_managed(
     let url = cfg
         .get("url")
         .or_else(|| cfg.get("serverUrl"))
+        .or_else(|| cfg.get("httpUrl"))
         .and_then(|v| v.as_str());
     let (cmd_owned, args): (String, Vec<String>) =
         if let Some(arr) = cfg.get("command").and_then(|v| v.as_array()) {
@@ -314,7 +692,14 @@ fn json_entry_to_managed(
         ("stdio".to_string(), format!("{cmd} {}", args.join(" ")))
     };
 
-    let risk_flags = quick_risk_flags(name, &command_or_url, &args, cfg.get("env").and_then(|v| v.as_object()));
+    let risk_flags = quick_risk_flags(
+        name,
+        &command_or_url,
+        &args,
+        cfg.get("env")
+            .or_else(|| cfg.get("environment"))
+            .and_then(|v| v.as_object()),
+    );
     let (tool_count_est, estimated_tokens) = estimate_mcp_token_tax(name, &command_or_url, &args);
     let health = if !enabled {
         "disabled".to_string()
@@ -370,7 +755,17 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
             } else {
                 ("stdio".to_string(), format!("{cmd} {}", args.join(" ")))
             };
-            let risk_flags = quick_risk_flags(name, &command_or_url, &args, None);
+            let env_json: Option<serde_json::Map<String, Value>> = cfg
+                .get("env")
+                .and_then(|e| e.as_table())
+                .map(|tbl| {
+                    tbl.iter()
+                        .filter_map(|(k, v)| {
+                            v.as_str().map(|s| (k.clone(), Value::String(s.to_string())))
+                        })
+                        .collect()
+                });
+            let risk_flags = quick_risk_flags(name, &command_or_url, &args, env_json.as_ref());
             let (tool_count_est, estimated_tokens) = estimate_mcp_token_tax(name, &command_or_url, &args);
             let health = if !enabled {
                 "disabled".to_string()
@@ -415,7 +810,7 @@ fn quick_risk_flags(
             }
         }
         if !secrets.is_empty() {
-            flags.push(format!("明文密钥({})", secrets.join(",")));
+            flags.push(format!("明文密钥 · {}", secrets.join(",")));
         }
     }
     if args.iter().any(|a| matches!(a.trim(), "/" | "~" | "$HOME")) {
@@ -474,19 +869,18 @@ pub(crate) fn toggle_mcp_at_path_for_source(
 
     if is_toml {
         let text = fs::read_to_string(path)?;
-        let mut doc: toml::Value = text
+        let doc: toml::Value = text
             .parse()
             .map_err(|e| CageError::Command(format!("Invalid TOML in {}: {e}", path.display())))?;
         let table = doc
-            .get_mut("mcp_servers")
-            .and_then(|v| v.as_table_mut())
+            .get("mcp_servers")
+            .and_then(|v| v.as_table())
             .ok_or_else(|| CageError::NotFound("No [mcp_servers] section found".into()))?;
-        let srv = table
-            .get_mut(name)
-            .and_then(|v| v.as_table_mut())
-            .ok_or_else(|| {
-                CageError::NotFound(format!("MCP server '{name}' not found in {source_label}"))
-            })?;
+        if !table.contains_key(name) {
+            return Err(CageError::NotFound(format!(
+                "MCP server '{name}' not found in {source_label}"
+            )));
+        }
 
         let action_word = if enable { "enable" } else { "disable" };
         if dry_run {
@@ -504,11 +898,9 @@ pub(crate) fn toggle_mcp_at_path_for_source(
             });
         }
 
-        srv.insert("enabled".into(), toml::Value::Boolean(enable));
         let backup = create_backup(path)?;
-        let rendered = toml::to_string_pretty(&doc)
-            .map_err(|e| CageError::Command(format!("Failed to serialize TOML: {e}")))?;
-        fs::write(path, rendered)?;
+        let updated = set_toml_mcp_enabled_preserving_comments(&text, name, enable);
+        atomic_write_text(path, &updated)?;
         return Ok(McpActionResult {
             source: source_label.into(),
             name: name.into(),
@@ -568,7 +960,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
             config_path: path.display().to_string(),
             backup_path: Some(backup),
             message: format!(
-                "{} {source_label} 中的 MCP 服务「{name}」（已自动备份原配置）。",
+                "{} {source_label} 中的 MCP 服务「{name}」· 已备份原配置",
                 if enable { "已启用" } else { "已停用" }
             ),
         });
@@ -690,7 +1082,7 @@ pub(crate) fn uninstall_mcp_at_path(
 
     if is_toml {
         let text = fs::read_to_string(path)?;
-        let mut doc: toml::Value = text
+        let doc: toml::Value = text
             .parse()
             .map_err(|e| CageError::Command(format!("TOML 解析失败 ({}): {e}", path.display())))?;
         let has_entry = doc
@@ -719,12 +1111,8 @@ pub(crate) fn uninstall_mcp_at_path(
             });
         }
         let backup = create_backup(path)?;
-        if let Some(tbl) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
-            tbl.remove(name);
-        }
-        let rendered = toml::to_string_pretty(&doc)
-            .map_err(|e| CageError::Command(format!("TOML 序列化失败: {e}")))?;
-        fs::write(path, rendered)?;
+        let updated = remove_toml_mcp_section_preserving_comments(&text, name);
+        atomic_write_text(path, &updated)?;
         return Ok(McpUninstallResult {
             source: source_label.into(),
             source_id: source_id.into(),
@@ -733,7 +1121,7 @@ pub(crate) fn uninstall_mcp_at_path(
             config_path: path.display().to_string(),
             backup_path: Some(backup),
             removed_from: vec!["mcp_servers".into()],
-            message: format!("已从 {source_label} 卸载 MCP 服务「{name}」（原配置已自动备份）。"),
+            message: format!("已从 {source_label} 卸载 MCP 服务「{name}」· 已备份原配置"),
         });
     }
 
@@ -840,7 +1228,7 @@ pub(crate) fn uninstall_mcp_at_path(
         config_path: path.display().to_string(),
         backup_path: Some(backup),
         removed_from: found_in,
-        message: format!("已从 {source_label} 卸载 MCP 服务「{name}」（原配置已自动备份）。"),
+        message: format!("已从 {source_label} 卸载 MCP 服务「{name}」· 已备份原配置"),
     })
 }
 
@@ -972,11 +1360,23 @@ fn sync_mcp_between_paths(
         json!({})
     };
 
-    let existing_names: Vec<String> = root
-        .get("mcpServers")
-        .and_then(|v| v.as_object())
-        .map(|m| m.keys().cloned().collect())
-        .unwrap_or_default();
+    let existing_names: Vec<String> = if to_spec.id == "opencode" {
+        root.get("mcp")
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    } else if to_spec.id == "zcode" {
+        root.get("mcp")
+            .and_then(|m| m.get("servers"))
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    } else {
+        root.get("mcpServers")
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default()
+    };
 
     for (name, _) in &source_entries {
         if existing_names.contains(name) {
@@ -1021,20 +1421,44 @@ fn sync_mcp_between_paths(
     let root_obj = root
         .as_object_mut()
         .ok_or_else(|| CageError::Command("Target JSON root is not an object".into()))?;
-    let target_map = root_obj
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}))
-        .as_object_mut()
-        .ok_or_else(|| CageError::Command("Target `mcpServers` is not an object".into()))?;
+    let target_map = if to_spec.id == "opencode" {
+        root_obj
+            .entry("mcp")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("Target `mcp` is not an object".into()))?
+    } else if to_spec.id == "zcode" {
+        let mcp_obj = root_obj
+            .entry("mcp")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("Target `mcp` is not an object".into()))?;
+        mcp_obj
+            .entry("servers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("Target `mcp.servers` is not an object".into()))?
+    } else {
+        root_obj
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("Target `mcpServers` is not an object".into()))?
+    };
 
     for (name, val) in source_entries {
         if added.contains(&name) {
-            target_map.insert(name, val);
+            let formatted = if to_spec.id == "opencode" {
+                normalized_to_opencode_entry(&val)
+            } else {
+                val
+            };
+            target_map.insert(name, formatted);
         }
     }
 
     let pretty = serde_json::to_string_pretty(&root)?;
-    fs::write(&to_spec.path, format!("{pretty}\n"))?;
+    atomic_write_text(&to_spec.path, &format!("{pretty}\n"))?;
 
     Ok(McpSyncResult {
         from: from_spec.label.into(),
@@ -1046,6 +1470,76 @@ fn sync_mcp_between_paths(
         backup_path: backup,
         message: format!("Synced {} MCP server(s) into {}.", added.len(), to_spec.label),
     })
+}
+
+fn normalized_to_opencode_entry(val: &Value) -> Value {
+    let Some(obj) = val.as_object() else {
+        return val.clone();
+    };
+    if let Some(url) = obj
+        .get("url")
+        .or_else(|| obj.get("serverUrl"))
+        .and_then(|v| v.as_str())
+    {
+        return json!({
+            "type": "remote",
+            "url": url,
+            "enabled": true
+        });
+    }
+    let mut cmd_arr: Vec<Value> = Vec::new();
+    if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
+        cmd_arr.push(Value::String(cmd.to_string()));
+    } else if let Some(arr) = obj.get("command").and_then(|v| v.as_array()) {
+        cmd_arr.extend(arr.iter().cloned());
+    }
+    if let Some(args) = obj.get("args").and_then(|v| v.as_array()) {
+        cmd_arr.extend(args.iter().cloned());
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("type".into(), Value::String("local".into()));
+    out.insert("command".into(), Value::Array(cmd_arr));
+    out.insert("enabled".into(), Value::Bool(true));
+    if let Some(env) = obj.get("env").and_then(|v| v.as_object()) {
+        if !env.is_empty() {
+            out.insert("environment".into(), Value::Object(env.clone()));
+        }
+    }
+    Value::Object(out)
+}
+
+fn opencode_entry_to_normalized(cfg: &Value) -> Value {
+    let Some(obj) = cfg.as_object() else {
+        return cfg.clone();
+    };
+    if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+        return json!({ "url": url });
+    }
+    if let Some(arr) = obj.get("command").and_then(|v| v.as_array()) {
+        let strs: Vec<String> = arr
+            .iter()
+            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+            .collect();
+        if let Some((cmd, rest)) = strs.split_first() {
+            let mut out = serde_json::Map::new();
+            out.insert("command".into(), Value::String(cmd.clone()));
+            out.insert(
+                "args".into(),
+                Value::Array(rest.iter().map(|s| Value::String(s.clone())).collect()),
+            );
+            if let Some(env) = obj
+                .get("environment")
+                .or_else(|| obj.get("env"))
+                .and_then(|v| v.as_object())
+            {
+                if !env.is_empty() {
+                    out.insert("env".into(), Value::Object(env.clone()));
+                }
+            }
+            return Value::Object(out);
+        }
+    }
+    cfg.clone()
 }
 
 fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(String, Value)>> {
@@ -1068,13 +1562,362 @@ fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(String, Value)>>
         }
     } else {
         let doc: Value = serde_json::from_str(&text)?;
-        if let Some(map) = doc.get("mcpServers").and_then(|v| v.as_object()) {
+        if spec.id == "opencode" {
+            if let Some(map) = doc.get("mcp").and_then(|v| v.as_object()) {
+                for (name, cfg) in map {
+                    if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                        continue;
+                    }
+                    list.push((name.clone(), opencode_entry_to_normalized(cfg)));
+                }
+            }
+        } else if spec.id == "zcode" {
+            if let Some(map) = doc
+                .get("mcp")
+                .and_then(|m| m.get("servers"))
+                .and_then(|v| v.as_object())
+            {
+                for (name, cfg) in map {
+                    if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                        continue;
+                    }
+                    list.push((name.clone(), cfg.clone()));
+                }
+            }
+        } else if let Some(map) = doc.get("mcpServers").and_then(|v| v.as_object()) {
             for (name, cfg) in map {
                 list.push((name.clone(), cfg.clone()));
             }
         }
     }
     Ok(list)
+}
+
+fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("cage-tmp");
+    fs::write(&tmp, content)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn toml_section_matches_mcp(header_line: &str, server_name: &str) -> bool {
+    let t = header_line.trim();
+    if !t.starts_with('[') || !t.ends_with(']') {
+        return false;
+    }
+    let inner = t[1..t.len() - 1].trim();
+    let Some(rest) = inner.strip_prefix("mcp_servers.") else {
+        return false;
+    };
+    let rest = rest.trim();
+    rest == server_name
+        || rest == format!("\"{server_name}\"")
+        || rest.starts_with(&format!("{server_name}."))
+        || rest.starts_with(&format!("\"{server_name}\"."))
+}
+
+fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, enable: bool) -> String {
+    let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
+    let target_header = |l: &str| {
+        let t = l.trim();
+        t == format!("[mcp_servers.{name}]") || t == format!("[mcp_servers.\"{name}\"]")
+    };
+    if let Some(hdr_idx) = lines.iter().position(|l| target_header(l)) {
+        let mut insert_at = hdr_idx + 1;
+        let mut replaced = false;
+        for (i, line) in lines.iter_mut().enumerate().skip(hdr_idx + 1) {
+            let t = line.trim();
+            if t.starts_with('[') {
+                insert_at = i;
+                break;
+            }
+            if t.starts_with("enabled") && t.contains('=') {
+                *line = format!("enabled = {enable}");
+                replaced = true;
+                break;
+            }
+            insert_at = i + 1;
+        }
+        if !replaced {
+            lines.insert(insert_at, format!("enabled = {enable}"));
+        }
+        return format!("{}\n", lines.join("\n"));
+    }
+    // Fallback if server was defined inline under [mcp_servers]
+    if let Ok(mut doc) = text.parse::<toml::Value>() {
+        if let Some(srv) = doc
+            .get_mut("mcp_servers")
+            .and_then(|v| v.as_table_mut())
+            .and_then(|t| t.get_mut(name))
+            .and_then(|v| v.as_table_mut())
+        {
+            srv.insert("enabled".into(), toml::Value::Boolean(enable));
+            if let Ok(rendered) = toml::to_string_pretty(&doc) {
+                return rendered;
+            }
+        }
+    }
+    text.to_string()
+}
+
+fn remove_toml_mcp_section_preserving_comments(text: &str, name: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut skipping = false;
+    let mut removed_any = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if toml_section_matches_mcp(t, name) {
+                skipping = true;
+                removed_any = true;
+                continue;
+            } else {
+                skipping = false;
+            }
+        }
+        if !skipping {
+            out.push(line);
+        }
+    }
+    if removed_any {
+        return format!("{}\n", out.join("\n").trim_end());
+    }
+    if let Ok(mut doc) = text.parse::<toml::Value>() {
+        if let Some(tbl) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
+            tbl.remove(name);
+            if let Ok(rendered) = toml::to_string_pretty(&doc) {
+                return rendered;
+            }
+        }
+    }
+    text.to_string()
+}
+
+fn append_toml_mcp_section_preserving_comments(
+    text: &str,
+    name: &str,
+    command: &str,
+    args: &[&str],
+) -> String {
+    let mut out = text.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    let args_toml: Vec<String> = args
+        .iter()
+        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    let cmd_esc = command.replace('\\', "\\\\").replace('"', "\\\"");
+    out.push_str(&format!(
+        "[mcp_servers.{name}]\ncommand = \"{cmd_esc}\"\nargs = [{}]\nenabled = true\n",
+        args_toml.join(", ")
+    ));
+    out
+}
+
+/// Register Cage's built-in local Code-Graph & Verified-Memory MCP Server (`cage mcp serve`)
+/// into a target coding agent (`claude` | `codex` | `cursor` | `opencode` | `gemini`).
+pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActionResult> {
+    let spec = default_sources()
+        .into_iter()
+        .find(|s| s.id == agent_id)
+        .ok_or_else(|| CageError::NotFound(format!("不支持的 MCP 目标：{agent_id}")))?;
+    let cage_bin = crate::guard::resolve_cage_cli_bin()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "cage".to_string());
+    let server_name = "cage";
+
+    if dry_run {
+        return Ok(McpActionResult {
+            source: spec.label.into(),
+            name: server_name.into(),
+            enabled: true,
+            dry_run: true,
+            config_path: spec.path.display().to_string(),
+            backup_path: None,
+            message: format!(
+                "演练预览：将本地代码图谱与项目记忆 MCP 写入 {} · `{cage_bin} mcp serve`",
+                spec.path.display()
+            ),
+        });
+    }
+
+    if let Some(parent) = spec.path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let backup = if spec.path.exists() {
+        Some(create_backup(&spec.path)?)
+    } else {
+        None
+    };
+
+    if spec.is_toml {
+        let existing = if spec.path.is_file() {
+            fs::read_to_string(&spec.path)?
+        } else {
+            String::new()
+        };
+        let cleaned = remove_toml_mcp_section_preserving_comments(&existing, server_name);
+        let updated = append_toml_mcp_section_preserving_comments(
+            &cleaned,
+            server_name,
+            &cage_bin,
+            &["mcp", "serve"],
+        );
+        atomic_write_text(&spec.path, &updated)?;
+    } else {
+        let mut root: Value = if spec.path.is_file() {
+            let raw = fs::read_to_string(&spec.path)?;
+            if raw.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&raw)?
+            }
+        } else {
+            json!({})
+        };
+        let root_obj = root
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("目标 MCP 配置不是合法 JSON 对象".into()))?;
+        if spec.id == "opencode" {
+            let map = root_obj
+                .entry("mcp")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| CageError::Command("`mcp` 字段不是对象".into()))?;
+            map.insert(
+                server_name.into(),
+                json!({
+                    "type": "local",
+                    "command": [cage_bin, "mcp", "serve"],
+                    "enabled": true
+                }),
+            );
+        } else if spec.id == "zcode" {
+            let mcp_obj = root_obj
+                .entry("mcp")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| CageError::Command("`mcp` 字段不是对象".into()))?;
+            let map = mcp_obj
+                .entry("servers")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| CageError::Command("`mcp.servers` 字段不是对象".into()))?;
+            map.insert(
+                server_name.into(),
+                json!({
+                    "command": cage_bin,
+                    "args": ["mcp", "serve"],
+                    "enabled": true
+                }),
+            );
+        } else {
+            let map = root_obj
+                .entry("mcpServers")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .ok_or_else(|| CageError::Command("`mcpServers` 字段不是对象".into()))?;
+            map.insert(
+                server_name.into(),
+                json!({
+                    "command": cage_bin,
+                    "args": ["mcp", "serve"]
+                }),
+            );
+        }
+        let pretty = serde_json::to_string_pretty(&root)?;
+        atomic_write_text(&spec.path, &format!("{pretty}\n"))?;
+    }
+
+    Ok(McpActionResult {
+        source: spec.label.into(),
+        name: server_name.into(),
+        enabled: true,
+        dry_run: false,
+        config_path: spec.path.display().to_string(),
+        backup_path: backup,
+        message: format!("已向 {} 注册 Cage 本地代码图谱与记忆 MCP 服务。", spec.label),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CageMcpTargetStatus {
+    pub agent_id: String,
+    pub label: String,
+    pub config_path: String,
+    pub config_exists: bool,
+    pub registered: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CageMcpStatusOverview {
+    pub cli_bin: String,
+    pub cli_found: bool,
+    pub targets: Vec<CageMcpTargetStatus>,
+}
+
+/// Inspect which local coding agents already have Cage's built-in stdio MCP server (`cage mcp serve`) registered.
+pub fn get_cage_mcp_status() -> CageMcpStatusOverview {
+    let resolved = crate::guard::resolve_cage_cli_bin();
+    let cli_found = resolved.is_some();
+    let cli_bin = resolved
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "cage".to_string());
+    let servers = list_mcp_servers();
+    let priority_ids = ["claude", "codex", "cursor", "opencode", "gemini", "antigravity"];
+    let mut targets = Vec::new();
+    for spec in default_sources() {
+        if !priority_ids.contains(&spec.id) {
+            continue;
+        }
+        let existing = servers
+            .iter()
+            .find(|s| s.source == spec.label && s.name == "cage");
+        let config_exists = spec.path.is_file()
+            || spec
+                .path
+                .parent()
+                .map(|p| p.is_dir())
+                .unwrap_or(false);
+        targets.push(CageMcpTargetStatus {
+            agent_id: spec.id.into(),
+            label: spec.label.into(),
+            config_path: spec.path.display().to_string(),
+            config_exists,
+            registered: existing.is_some(),
+            enabled: existing.map(|e| e.enabled).unwrap_or(false),
+        });
+    }
+    CageMcpStatusOverview {
+        cli_bin,
+        cli_found,
+        targets,
+    }
+}
+
+/// Register Cage's built-in stdio MCP server (`cage mcp serve`) into one agent or `"all"` detected agents.
+pub fn register_cage_mcp_multi(agent_id: &str, dry_run: bool) -> Result<Vec<McpActionResult>> {
+    if agent_id == "all" {
+        let overview = get_cage_mcp_status();
+        let mut results = Vec::new();
+        for t in overview.targets {
+            if t.config_exists {
+                results.push(register_cage_mcp_server(&t.agent_id, dry_run)?);
+            }
+        }
+        if results.is_empty() {
+            return Err(CageError::NotFound(
+                "未检测到已安装的 Coding Agent 配置目录".into(),
+            ));
+        }
+        return Ok(results);
+    }
+    Ok(vec![register_cage_mcp_server(agent_id, dry_run)?])
 }
 
 fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
@@ -1268,7 +2111,7 @@ pub fn enable_claude_tool_search(dry_run: bool) -> Result<String> {
     let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("Home directory unavailable".into()))?;
     let path = home.join(".claude").join("settings.json");
     if dry_run {
-        return Ok("安全演练：将在 ~/.claude/settings.json 中写入 env.ENABLE_TOOL_SEARCH = \"true\"（预计减少 60%–80% MCP 上下文占用）。".into());
+        return Ok("安全演练：将在 ~/.claude/settings.json 开启按需加载工具".into());
     }
 
     let mut root: Value = if path.exists() {
@@ -1295,7 +2138,7 @@ pub fn enable_claude_tool_search(dry_run: bool) -> Result<String> {
     env_obj.insert("ENABLE_TOOL_SEARCH".into(), json!("true"));
 
     fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
-    Ok("已开启 Claude Code 按需加载 MCP（ENABLE_TOOL_SEARCH = true），自动备份原配置。".into())
+    Ok("已开启 Claude Code 按需加载工具 · 已备份原配置".into())
 }
 
 /// Compute recursive size of a file or directory without following symlinks.
@@ -1370,7 +2213,7 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
             .map_err(|e| CageError::Command(format!("调用 cp 迁移失败: {e}")))?;
         if !status.success() || !dest.exists() {
             return Err(CageError::Command(format!(
-                "无法将 {} 备份迁移到回收站（权限不足或文件被占用）",
+                "无法将 {} 备份迁移到回收站 · 权限不足或文件被占用",
                 path.display()
             )));
         }
@@ -1691,17 +2534,17 @@ pub(crate) fn uninstall_skill_at_path(
         let ref_note = if referencing_agents.is_empty() {
             String::new()
         } else {
-            format!("（注意：{} 中有软链指向此目录）", referencing_agents.join("、"))
+            format!(" · {} 中有软链指向此目录", referencing_agents.join("、"))
         };
         let msg = if is_symlink {
             format!(
-                "演练预览：将仅解除软链接 {}（源目录 {} 保持不动）。",
+                "演练预览：将解除软链接 {} · 源目录 {} 保持不动",
                 target.display(),
                 symlink_target.as_deref().unwrap_or("未知")
             )
         } else {
             format!(
-                "演练预览：将{}「{}」移入 Cage 回收站（~/.config/cage/trash/skills/），可随时恢复。{}",
+                "演练预览：将{}「{}」移入 Cage 回收站 · ~/.config/cage/trash/skills/{}",
                 if kind == "skill" { "技能目录" } else { "规则文件" },
                 target_name,
                 ref_note
@@ -1732,7 +2575,7 @@ pub(crate) fn uninstall_skill_at_path(
             size_bytes,
             trash_path: None,
             message: format!(
-                "已卸载软链{}「{}」（源文件 {} 未受影响）。",
+                "已卸载软链{}「{}」· 源文件 {} 未受影响",
                 if kind == "skill" { "技能" } else { "规则" },
                 target_name,
                 symlink_target.as_deref().unwrap_or("保留")
@@ -1751,7 +2594,7 @@ pub(crate) fn uninstall_skill_at_path(
         size_bytes,
         trash_path: Some(trash_dest.display().to_string()),
         message: format!(
-            "已卸载{}「{}」，已安全移入 Cage 回收站（可恢复）。",
+            "已卸载{}「{}」· 已移入 Cage 回收站",
             if kind == "skill" { "技能" } else { "规则" },
             target_name
         ),

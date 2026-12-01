@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,7 +29,7 @@ impl Default for LicenseState {
             activated_at: None,
             last_verified_at: None,
             offline_grace_until: None,
-            message: "Free preview active. Activate a $9 Early Bird / $19 Lifetime license key (Creem / Mianbaoduo) to unlock Pro desktop automation.".into(),
+            message: "Free preview active. Activate a license key to unlock Pro.".into(),
         }
     }
 }
@@ -79,9 +79,13 @@ pub fn deactivate_license() -> Result<LicenseState, String> {
 /// Activate a license key against Creem's official License API (`https://api.creem.io/v1/licenses/activate`).
 /// Supports a local evaluation key prefix (`CAGE-EVAL-...`) so developers can test the full Pro flow offline before publishing on Creem.
 pub fn activate_license(raw_key: &str) -> Result<LicenseState, String> {
+    activate_license_at(license_file_path().as_deref(), raw_key)
+}
+
+fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<LicenseState, String> {
     let key = raw_key.trim();
     if key.len() < 8 {
-        return Err("License key is too short. Expected a Creem license key or `CAGE-EVAL-XXXX`.".into());
+        return Err("License key is too short.".into());
     }
 
     let now = Utc::now();
@@ -98,9 +102,17 @@ pub fn activate_license(raw_key: &str) -> Result<LicenseState, String> {
             activated_at: Some(now),
             last_verified_at: Some(now),
             offline_grace_until: Some(now + Duration::days(30)),
-            message: "Local Pro evaluation license activated (for development & QA testing).".into(),
+            message: "Local Pro evaluation license activated.".into(),
         };
-        save_license(&state)?;
+        if let Some(p) = save_path {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let body = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+            fs::write(p, format!("{body}\n")).map_err(|e| e.to_string())?;
+        } else {
+            save_license(&state)?;
+        }
         return Ok(state);
     }
 
@@ -116,8 +128,16 @@ pub fn activate_license(raw_key: &str) -> Result<LicenseState, String> {
     .to_string();
 
     let mut cmd = Command::new("curl");
+    cmd.env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY");
     cmd.args([
         "-sS",
+        "--noproxy",
+        "*",
         "--max-time",
         "10",
         "-X",
@@ -142,7 +162,7 @@ pub fn activate_license(raw_key: &str) -> Result<LicenseState, String> {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let parsed: Value = serde_json::from_str(&stdout)
-        .map_err(|_| "Unexpected response from Creem license API. Check key or API configuration.".to_string())?;
+        .map_err(|_| "Unexpected response from license API. Check key or API configuration.".to_string())?;
 
     let status_str = parsed
         .get("status")
@@ -167,17 +187,25 @@ pub fn activate_license(raw_key: &str) -> Result<LicenseState, String> {
             activated_at: Some(now),
             last_verified_at: Some(now),
             offline_grace_until: Some(now + Duration::days(14)),
-            message: "Cage Pro lifetime license activated via Creem (valid for 2 machines).".into(),
+            message: "Cage Pro license activated.".into(),
         };
-        save_license(&state)?;
+        if let Some(p) = save_path {
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let body = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+            fs::write(p, format!("{body}\n")).map_err(|e| e.to_string())?;
+        } else {
+            save_license(&state)?;
+        }
         Ok(state)
     } else {
         let err_msg = parsed
             .get("message")
             .or_else(|| parsed.get("error"))
             .and_then(|v| v.as_str())
-            .unwrap_or("License key was rejected by Creem API.");
-        Err(format!("{err_msg} (Tip: use `CAGE-EVAL-2026` to preview Pro mode locally.)"))
+            .unwrap_or("License key was rejected.");
+        Err(err_msg.to_string())
     }
 }
 
@@ -200,4 +228,33 @@ fn local_machine_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "cage-workstation".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn license_default_and_eval_messages_comply_with_clean_ui_copy() {
+        let def = LicenseState::default();
+        for forbidden in ["(", ")", "Early Bird", "0600", "LaunchAgent", "Creem"] {
+            assert!(
+                !def.message.contains(forbidden),
+                "default message contains '{forbidden}': {}",
+                def.message
+            );
+        }
+
+        let dir = std::env::temp_dir().join(format!("cage-lic-test-{}", std::process::id()));
+        let path = dir.join("license.json");
+        let eval = activate_license_at(Some(&path), "CAGE-EVAL-2026").unwrap();
+        assert!(eval.active);
+        assert_eq!(eval.plan, "pro_eval");
+        assert!(!eval.message.contains('(') && !eval.message.contains(')'));
+
+        let short_err = activate_license_at(Some(&path), "short").unwrap_err();
+        assert!(!short_err.contains('(') && !short_err.contains(')'));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

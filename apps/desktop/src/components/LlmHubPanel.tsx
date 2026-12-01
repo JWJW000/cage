@@ -287,7 +287,7 @@ export function LlmHubPanel({
     let newName = preset.name;
     let k = 2;
     while (existingNames.has(newName.toLowerCase())) {
-      newName = `${preset.name} (${k})`;
+      newName = `${preset.name} · ${k}`;
       k += 1;
     }
     const created: LlmProviderConfig = {
@@ -751,7 +751,7 @@ export function LlmHubPanel({
                       >
                         {activeTest.ok
                           ? `✓ ${activeTest.model_id} 连通成功 · HTTP ${activeTest.http_status} · ${activeTest.latency_ms} ms`
-                          : `✕ 连通失败${activeTest.http_status ? ` (HTTP ${activeTest.http_status})` : ""}：${activeTest.error ?? "未知错误"}`}
+                          : `✕ 连通失败${activeTest.http_status ? ` · HTTP ${activeTest.http_status}` : ""} · ${activeTest.error ?? "未知错误"}`}
                       </span>
                       <button
                         className="icon-btn"
@@ -769,7 +769,7 @@ export function LlmHubPanel({
                     <div className="muted" style={{ fontSize: 11.5 }}>
                       {activeTest.diagnostic_hint}
                       {activeTest.ok && activeTest.reply_preview
-                        ? `（返回：${activeTest.reply_preview}）`
+                        ? ` · ${activeTest.reply_preview}`
                         : ""}
                     </div>
                   </div>
@@ -1368,9 +1368,6 @@ export function LlmHubPanel({
                 <button className="btn ghost sm" disabled={scanningLocal} onClick={openImportModal}>
                   <RefreshCw size={12} className={scanningLocal ? "spin" : ""} /> 重新扫描
                 </button>
-                <span className="muted" style={{ fontSize: 11.5 }}>
-                  仅读取配置，不修改原文件
-                </span>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 <button className="btn sm" onClick={() => setImportModalOpen(false)}>

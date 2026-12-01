@@ -13,7 +13,7 @@ import { InlineMeter } from "../components/charts/InlineMeter";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import type { DockerContainer, InstalledApp, LiveAiProcess, PortEntry, StatusSnapshot } from "../types";
+import type { DockerContainer, InstalledApp, LiveAiProcess, OrphanProcess, PortEntry, StatusSnapshot } from "../types";
 import { fmtBytes } from "../utils";
 
 type RuntimeTab = "all" | "ports" | "docker" | "ai";
@@ -24,10 +24,12 @@ type SelectedItem =
 
 interface Props {
   status: StatusSnapshot;
+  orphans: OrphanProcess[];
   onKillPort: (port: number, dryRun: boolean, force: boolean) => void;
   onDockerAction: (id: string, action: "start" | "stop" | "restart") => void;
   onDockerPrune: () => void;
   onKillPid: (pid: number) => void;
+  onCleanupOrphans: (dryRun: boolean, pids?: number[]) => void;
   onOpenUrl: (port: number) => void;
   onOpenFolder: (path: string) => void;
   onOpenInApp: (bundleId: string, path: string) => void;
@@ -36,10 +38,12 @@ interface Props {
 
 export function RuntimeView({
   status,
+  orphans,
   onKillPort,
   onDockerAction,
   onDockerPrune,
   onKillPid,
+  onCleanupOrphans,
   onOpenUrl,
   onOpenFolder,
   onOpenInApp,
@@ -231,7 +235,7 @@ export function RuntimeView({
               </span>
               {status.audit.docker.available && status.audit.docker.stopped_containers > 0 && (
                 <button className="btn danger sm" onClick={onDockerPrune}>
-                  清理已停止容器 ({status.audit.docker.stopped_containers})
+                  清理已停止容器 · {status.audit.docker.stopped_containers}
                 </button>
               )}
             </div>
@@ -301,8 +305,32 @@ export function RuntimeView({
         {/* AI & MCP Processes Section */}
         {(tab === "all" || tab === "ai") && (
           <div>
-            <div className="group-caption">
-              AI 后台进程 · {status.audit.ai_processes.length}
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
+              <span className="group-caption" style={{ paddingBottom: 0 }}>
+                AI 后台进程 · {status.audit.ai_processes.length}
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span className="muted mono" style={{ fontSize: 11.5 }}>
+                  孤儿进程 · {orphans.length}
+                  {orphans.length > 0
+                    ? ` · ${fmtBytes(orphans.reduce((acc, o) => acc + o.memory_kb * 1024, 0))}`
+                    : ""}
+                </span>
+                <button
+                  className="btn sm"
+                  disabled={orphans.length === 0}
+                  onClick={() => onCleanupOrphans(true)}
+                >
+                  演练预览
+                </button>
+                <button
+                  className="btn danger sm"
+                  disabled={orphans.length === 0}
+                  onClick={() => onCleanupOrphans(false)}
+                >
+                  <Trash2 size={12} /> 清理孤儿
+                </button>
+              </div>
             </div>
             <div className="inset-group">
               {status.audit.ai_processes.length === 0 ? (
@@ -364,7 +392,7 @@ export function RuntimeView({
               ? `:${selected.data.port} · ${selected.data.framework}`
               : selected.kind === "docker"
               ? selected.data.name
-              : `${selected.data.name} (PID ${selected.data.pid})`
+              : `${selected.data.name} · PID ${selected.data.pid}`
           }
           onClose={() => setSelected(null)}
         >
@@ -491,8 +519,12 @@ export function RuntimeView({
                 </div>
               )}
               <div style={{ display: "flex", gap: 6 }}>
-                <button className="btn danger sm" onClick={() => onKillPid(selected.data.pid)}>
-                  向 PID {selected.data.pid} 发送 SIGTERM
+                <button
+                  className="btn danger sm"
+                  title={`向 PID ${selected.data.pid} 发送 SIGTERM`}
+                  onClick={() => onKillPid(selected.data.pid)}
+                >
+                  结束进程
                 </button>
                 {primaryIde && (
                   <span className="muted" style={{ fontSize: 11, alignSelf: "center" }}>

@@ -166,6 +166,50 @@ impl Default for LlmHubConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ModelPricingOverride {
+    pub model_pattern: String,
+    pub input_per_m: f64,
+    pub output_per_m: f64,
+    pub cache_read_per_m: f64,
+    pub cache_write_per_m: f64,
+}
+
+impl ModelPricingOverride {
+    pub fn validate(&self) -> Result<()> {
+        if self.model_pattern.trim().is_empty() {
+            return Err(crate::CageError::SafetyBlocked(
+                "model_pattern cannot be empty".into(),
+            ));
+        }
+        for (label, val) in [
+            ("input_per_m", self.input_per_m),
+            ("output_per_m", self.output_per_m),
+            ("cache_read_per_m", self.cache_read_per_m),
+            ("cache_write_per_m", self.cache_write_per_m),
+        ] {
+            if !val.is_finite() || val < 0.0 {
+                return Err(crate::CageError::SafetyBlocked(format!(
+                    "{label} must be a finite non-negative number"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn sanitized(&self) -> Self {
+        let clamp_rate = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+        Self {
+            model_pattern: self.model_pattern.trim().to_string(),
+            input_per_m: clamp_rate(self.input_per_m),
+            output_per_m: clamp_rate(self.output_per_m),
+            cache_read_per_m: clamp_rate(self.cache_read_per_m),
+            cache_write_per_m: clamp_rate(self.cache_write_per_m),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CageConfig {
@@ -193,6 +237,9 @@ pub struct CageConfig {
     pub trusted_dirs: Vec<String>,
     /// Extra workspace root folders to scan for Project Memory
     pub memory_watch_roots: Vec<String>,
+    /// Custom per-model token pricing overrides (USD per 1M tokens)
+    #[serde(default)]
+    pub custom_model_pricing: Vec<ModelPricingOverride>,
     /// Legacy single-LLM config (auto-migrated & synced with `llm_hub.default_model`)
     pub llm: LlmConfig,
     /// Full multi-provider LLM Hub configuration
@@ -214,10 +261,56 @@ impl Default for CageConfig {
             custom_rules: Vec::new(),
             trusted_dirs: Vec::new(),
             memory_watch_roots: Vec::new(),
+            custom_model_pricing: Vec::new(),
             llm: LlmConfig::default(),
             llm_hub: LlmHubConfig::default(),
         }
     }
+}
+
+pub fn upsert_model_pricing_override_in_config(
+    cfg: &mut CageConfig,
+    entry: ModelPricingOverride,
+) -> Result<()> {
+    entry.validate()?;
+    let clean = entry.sanitized();
+    if let Some(existing) = cfg
+        .custom_model_pricing
+        .iter_mut()
+        .find(|item| item.model_pattern.trim().eq_ignore_ascii_case(&clean.model_pattern))
+    {
+        *existing = clean;
+    } else {
+        cfg.custom_model_pricing.push(clean);
+    }
+    Ok(())
+}
+
+pub fn delete_model_pricing_override_in_config(cfg: &mut CageConfig, pattern: &str) -> bool {
+    let target = pattern.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let before = cfg.custom_model_pricing.len();
+    cfg.custom_model_pricing
+        .retain(|item| !item.model_pattern.trim().eq_ignore_ascii_case(target));
+    cfg.custom_model_pricing.len() != before
+}
+
+pub fn upsert_model_pricing_override(entry: ModelPricingOverride) -> Result<CageConfig> {
+    let mut cfg = load_config();
+    upsert_model_pricing_override_in_config(&mut cfg, entry)?;
+    save_config(&cfg)?;
+    Ok(cfg)
+}
+
+pub fn delete_model_pricing_override(pattern: &str) -> Result<bool> {
+    let mut cfg = load_config();
+    let removed = delete_model_pricing_override_in_config(&mut cfg, pattern);
+    if removed {
+        save_config(&cfg)?;
+    }
+    Ok(removed)
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -402,5 +495,86 @@ impl CageConfig {
                 self.llm.use_proxy = p.use_proxy;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_pricing_override_validate_and_sanitize() {
+        let valid = ModelPricingOverride {
+            model_pattern: " claude-sonnet-4-5 ".into(),
+            input_per_m: 3.0,
+            output_per_m: 15.0,
+            cache_read_per_m: 0.3,
+            cache_write_per_m: 3.75,
+        };
+        assert!(valid.validate().is_ok());
+        assert_eq!(valid.sanitized().model_pattern, "claude-sonnet-4-5");
+
+        let empty_pat = ModelPricingOverride {
+            model_pattern: "   ".into(),
+            ..valid.clone()
+        };
+        assert!(empty_pat.validate().is_err());
+
+        let neg = ModelPricingOverride {
+            model_pattern: "gpt-4o".into(),
+            input_per_m: -5.0,
+            output_per_m: f64::NAN,
+            cache_read_per_m: f64::INFINITY,
+            cache_write_per_m: -1.0,
+        };
+        assert!(neg.validate().is_err());
+        let san = neg.sanitized();
+        assert_eq!(san.input_per_m, 0.0);
+        assert_eq!(san.output_per_m, 0.0);
+        assert_eq!(san.cache_read_per_m, 0.0);
+        assert_eq!(san.cache_write_per_m, 0.0);
+    }
+
+    #[test]
+    fn model_pricing_override_crud_in_config_case_insensitive() {
+        let mut cfg = CageConfig::default();
+        upsert_model_pricing_override_in_config(
+            &mut cfg,
+            ModelPricingOverride {
+                model_pattern: "Claude-Sonnet-4-5".into(),
+                input_per_m: 4.0,
+                output_per_m: 16.0,
+                cache_read_per_m: 0.4,
+                cache_write_per_m: 5.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.custom_model_pricing.len(), 1);
+
+        upsert_model_pricing_override_in_config(
+            &mut cfg,
+            ModelPricingOverride {
+                model_pattern: "claude-sonnet-4-5".into(),
+                input_per_m: 6.0,
+                output_per_m: 18.0,
+                cache_read_per_m: 0.6,
+                cache_write_per_m: 7.5,
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.custom_model_pricing.len(), 1);
+        assert_eq!(cfg.custom_model_pricing[0].input_per_m, 6.0);
+
+        assert!(delete_model_pricing_override_in_config(&mut cfg, "CLAUDE-SONNET-4-5"));
+        assert!(cfg.custom_model_pricing.is_empty());
+        assert!(!delete_model_pricing_override_in_config(&mut cfg, "missing"));
+    }
+
+    #[test]
+    fn legacy_config_without_custom_model_pricing_deserializes() {
+        let raw = r#"{"currency":"USD","fx_rate":1.0,"monthly_budget_usd":100.0}"#;
+        let cfg: CageConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.currency, "USD");
+        assert!(cfg.custom_model_pricing.is_empty());
     }
 }

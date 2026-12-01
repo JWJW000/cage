@@ -5,8 +5,11 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Plus,
   RefreshCw,
   Sparkles,
+  Terminal,
+  Trash2,
 } from "lucide-react";
 import { LlmHubPanel } from "../components/LlmHubPanel";
 import { MacToggle } from "../components/ui/MacToggle";
@@ -22,6 +25,7 @@ import type {
   LocalImportPick,
   LocalImportResult,
   LocalImportSource,
+  ModelPricingOverrideInput,
 } from "../types";
 import { fmtBytes } from "../utils";
 
@@ -36,6 +40,8 @@ interface Props {
   config: CageConfig;
   llmPresets: LlmPresetDef[];
   onSaveConfig: (next: CageConfig) => void;
+  onUpsertModelPricing: (entry: ModelPricingOverrideInput) => Promise<void>;
+  onDeleteModelPricing: (modelPattern: string) => Promise<void>;
   onDiscoverLocalLlm: () => Promise<LocalImportSource[]>;
   onImportLocalLlm: (picks: LocalImportPick[]) => Promise<LocalImportResult | null>;
   onFetchLlmModels: (provider: LlmProviderConfig) => Promise<LlmFetchModelsResult | null>;
@@ -52,6 +58,9 @@ interface Props {
   license: LicenseState | null;
   onActivateLicense: (key: string) => void;
   onDeactivateLicense: () => void;
+  cageCliPath: string | null;
+  installingCli: boolean;
+  onInstallCli: () => void;
 }
 
 export function SettingsView({
@@ -62,6 +71,8 @@ export function SettingsView({
   config,
   llmPresets,
   onSaveConfig,
+  onUpsertModelPricing,
+  onDeleteModelPricing,
   onDiscoverLocalLlm,
   onImportLocalLlm,
   onFetchLlmModels,
@@ -78,8 +89,18 @@ export function SettingsView({
   license,
   onActivateLicense,
   onDeactivateLicense,
+  cageCliPath,
+  installingCli,
+  onInstallCli,
 }: Props) {
   const [keyInput, setKeyInput] = useState("");
+  const [showPricingForm, setShowPricingForm] = useState(false);
+  const [pricingPattern, setPricingPattern] = useState("");
+  const [pricingInput, setPricingInput] = useState("");
+  const [pricingOutput, setPricingOutput] = useState("");
+  const [pricingCacheRead, setPricingCacheRead] = useState("");
+  const [pricingCacheWrite, setPricingCacheWrite] = useState("");
+  const pricingOverrides = config.custom_model_pricing ?? [];
   const effFx = config.fx_rate * config.group_multiplier;
   const hub = config.llm_hub;
   const enabledProviderCount = hub?.providers.filter((p) => p.enabled).length ?? 0;
@@ -237,6 +258,165 @@ export function SettingsView({
                   />
                 </div>
               </div>
+
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>5 小时窗口上限</div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span className="muted mono">$</span>
+                  <input
+                    type="number"
+                    step="1"
+                    className="mac-input mono"
+                    style={{ width: 84, textAlign: "right" }}
+                    value={config.block_limit_usd}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (!Number.isNaN(v) && v > 0) {
+                        onSaveConfig({ ...config, block_limit_usd: v });
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Group 2b: Custom Model Pricing Overrides */}
+          <div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+              <span className="group-caption" style={{ paddingBottom: 0 }}>
+                自定义模型定价 · {pricingOverrides.length}
+              </span>
+              <button
+                className="btn sm"
+                onClick={() => {
+                  setPricingPattern("");
+                  setPricingInput("");
+                  setPricingOutput("");
+                  setPricingCacheRead("");
+                  setPricingCacheWrite("");
+                  setShowPricingForm((v) => !v);
+                }}
+              >
+                <Plus size={12} /> 新增定价规则
+              </button>
+            </div>
+            <div className="inset-group">
+              {showPricingForm && (
+                <div
+                  className="list-row"
+                  style={{ flexDirection: "column", alignItems: "stretch", gap: 8, padding: "12px 14px" }}
+                >
+                  <input
+                    className="mac-input mono"
+                    placeholder="模型匹配前缀，例如 claude-sonnet-4-5"
+                    value={pricingPattern}
+                    onChange={(e) => setPricingPattern(e.target.value)}
+                  />
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6 }}>
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="mac-input mono"
+                      placeholder="输入 $/1M"
+                      value={pricingInput}
+                      onChange={(e) => setPricingInput(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="mac-input mono"
+                      placeholder="输出 $/1M"
+                      value={pricingOutput}
+                      onChange={(e) => setPricingOutput(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="mac-input mono"
+                      placeholder="缓存读 $/1M"
+                      value={pricingCacheRead}
+                      onChange={(e) => setPricingCacheRead(e.target.value)}
+                    />
+                    <input
+                      type="number"
+                      step="0.01"
+                      className="mac-input mono"
+                      placeholder="缓存写 $/1M"
+                      value={pricingCacheWrite}
+                      onChange={(e) => setPricingCacheWrite(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                    <button className="btn ghost sm" onClick={() => setShowPricingForm(false)}>
+                      取消
+                    </button>
+                    <button
+                      className="btn primary sm"
+                      disabled={!pricingPattern.trim()}
+                      onClick={async () => {
+                        const parseOptionalRate = (raw: string): number | null => {
+                          const trimmed = raw.trim();
+                          if (!trimmed) return null;
+                          const n = Number(trimmed);
+                          return Number.isFinite(n) ? n : null;
+                        };
+                        await onUpsertModelPricing({
+                          model_pattern: pricingPattern.trim(),
+                          input_per_m: parseFloat(pricingInput) || 0,
+                          output_per_m: parseFloat(pricingOutput) || 0,
+                          cache_read_per_m: parseOptionalRate(pricingCacheRead),
+                          cache_write_per_m: parseOptionalRate(pricingCacheWrite),
+                        });
+                        setShowPricingForm(false);
+                      }}
+                    >
+                      保存定价
+                    </button>
+                  </div>
+                </div>
+              )}
+              {pricingOverrides.length === 0 ? (
+                <div className="list-row muted" style={{ justifyContent: "center", padding: 16 }}>
+                  暂无自定义模型定价规则
+                </div>
+              ) : (
+                pricingOverrides.map((ov) => (
+                  <div className="list-row" key={ov.model_pattern}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="mono truncate" style={{ fontWeight: 600 }}>
+                        {ov.model_pattern}
+                      </div>
+                      <div className="muted mono" style={{ fontSize: 11.5, marginTop: 2 }}>
+                        输入 ${ov.input_per_m} · 输出 ${ov.output_per_m} · 缓存读 ${ov.cache_read_per_m} · 缓存写 ${ov.cache_write_per_m}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <button
+                        className="btn ghost sm"
+                        onClick={() => {
+                          setPricingPattern(ov.model_pattern);
+                          setPricingInput(String(ov.input_per_m));
+                          setPricingOutput(String(ov.output_per_m));
+                          setPricingCacheRead(String(ov.cache_read_per_m));
+                          setPricingCacheWrite(String(ov.cache_write_per_m));
+                          setShowPricingForm(true);
+                        }}
+                      >
+                        编辑
+                      </button>
+                      <button
+                        className="icon-btn"
+                        style={{ color: "var(--coral)" }}
+                        title={`删除 ${ov.model_pattern}`}
+                        onClick={() => onDeleteModelPricing(ov.model_pattern)}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
 
@@ -283,9 +463,9 @@ export function SettingsView({
             </div>
           </div>
 
-          {/* Group 4: Notifications */}
+          {/* Group 4: Notifications & CLI */}
           <div>
-            <div className="group-caption">通知</div>
+            <div className="group-caption">通知与命令行</div>
             <div className="inset-group">
               <div className="list-row">
                 <div style={{ fontWeight: 500 }}>高危命令拦截通知</div>
@@ -293,6 +473,29 @@ export function SettingsView({
                   checked={config.notify_on_guard_block}
                   onChange={(v) => onSaveConfig({ ...config, notify_on_guard_block: v })}
                 />
+              </div>
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>预算超限预警通知</div>
+                <MacToggle
+                  checked={config.notify_on_budget_alert}
+                  onChange={(v) => onSaveConfig({ ...config, notify_on_budget_alert: v })}
+                />
+              </div>
+              <div className="list-row">
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 500 }}>命令行工具</div>
+                  <div className="muted mono truncate" style={{ fontSize: 11.5, marginTop: 2 }}>
+                    {cageCliPath ?? "未检测到 cage"}
+                  </div>
+                </div>
+                <button
+                  className="btn sm"
+                  disabled={installingCli}
+                  onClick={onInstallCli}
+                >
+                  <Terminal size={12} />
+                  <span>{installingCli ? "安装中..." : cageCliPath ? "重新链接到 PATH" : "安装到 PATH"}</span>
+                </button>
               </div>
               <div className="list-row">
                 <div style={{ fontWeight: 500 }}>系统通知测试</div>
@@ -312,7 +515,7 @@ export function SettingsView({
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 500 }}>当前版本</span>
                     <span className="mono" style={{ fontWeight: 600 }}>
-                      v{updateInfo?.current_version ?? "0.4.1"}
+                      v{updateInfo?.current_version ?? "0.5.0"}
                     </span>
                     {updateInfo &&
                       (updateInfo.has_update ? (
@@ -416,7 +619,9 @@ export function SettingsView({
               {license?.active ? (
                 <div className="list-row">
                   <div className="muted" style={{ fontSize: 12 }}>
-                    有效期至 {license.offline_grace_until?.slice(0, 10) ?? "-"}
+                    {license.activated_at
+                      ? `已激活 · ${license.activated_at.slice(0, 10)}`
+                      : "永久授权已激活"}
                   </div>
                   <button className="btn ghost sm" style={{ color: "var(--coral)" }} onClick={onDeactivateLicense}>
                     取消授权

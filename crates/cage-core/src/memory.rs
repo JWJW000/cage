@@ -458,6 +458,17 @@ static MEMORY_OVERVIEW_CACHE: std::sync::OnceLock<
     std::sync::Mutex<Option<(std::time::Instant, MemoryOverview)>>,
 > = std::sync::OnceLock::new();
 
+#[derive(Clone)]
+struct CachedProjectDetail {
+    fingerprint: String,
+    built_at: std::time::Instant,
+    detail: ProjectMemoryDetail,
+}
+
+static MEMORY_DETAIL_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, CachedProjectDetail>>,
+> = std::sync::OnceLock::new();
+
 pub fn invalidate_memory_cache() {
     if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
         .get_or_init(|| std::sync::Mutex::new(None))
@@ -465,6 +476,71 @@ pub fn invalidate_memory_cache() {
     {
         *g = None;
     }
+    if let Ok(mut g) = MEMORY_DETAIL_CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        g.clear();
+    }
+    crate::memory_graph::invalidate_code_graph_cache();
+}
+
+fn file_mtime_nanos(p: &Path) -> u128 {
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// Fast zero-subprocess fingerprint combining git HEAD ref, key memory/manifest mtimes, and Cage state mtimes.
+fn project_cache_fingerprint(root: &Path) -> String {
+    let mut parts = Vec::with_capacity(14);
+    let git_head = root.join(".git/HEAD");
+    if let Ok(head_txt) = fs::read_to_string(&git_head) {
+        let trimmed = head_txt.trim();
+        parts.push(trimmed.to_string());
+        if let Some(ref_path) = trimmed.strip_prefix("ref:") {
+            let ref_file = root.join(".git").join(ref_path.trim());
+            if let Ok(sha) = fs::read_to_string(&ref_file) {
+                parts.push(sha.trim().to_string());
+            } else {
+                parts.push(file_mtime_nanos(&root.join(".git/packed-refs")).to_string());
+            }
+        }
+        parts.push(file_mtime_nanos(&root.join(".git/index")).to_string());
+    }
+    for rel in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "GEMINI.md",
+        "PROJECT_MEMORY.md",
+        "README.md",
+        "GRAPH_REPORT.md",
+        "Cargo.toml",
+        "package.json",
+        ".cursor/rules",
+    ] {
+        let p = root.join(rel);
+        let mt = file_mtime_nanos(&p);
+        if mt > 0 {
+            parts.push(format!("{rel}:{mt}"));
+        }
+    }
+    parts.push(format!("root:{}", file_mtime_nanos(root)));
+    if let Some(cage_dir) = dirs::home_dir().map(|h| h.join(".cage")) {
+        parts.push(format!("st:{}", file_mtime_nanos(&cage_dir.join("memory_state.json"))));
+        parts.push(format!(
+            "llm:{}",
+            file_mtime_nanos(&cage_dir.join("memory_llm_cache.json"))
+        ));
+        parts.push(format!(
+            "undo:{}",
+            file_mtime_nanos(&cage_dir.join("memory_backups/history.json"))
+        ));
+    }
+    stable_hash(&parts.join("|"))
 }
 
 /// Cached project memory overview with TTL so background 20s refreshes stay instant.
@@ -616,7 +692,55 @@ pub fn inspect_project_memory(project_path: &str) -> Result<ProjectMemoryDetail>
     if !pb.exists() || !pb.is_dir() {
         return Err(CageError::NotFound(format!("项目目录不存在: {project_path}")));
     }
-    Ok(inspect_project_memory_internal(&pb, true))
+    let canon = fs::canonicalize(&pb).unwrap_or_else(|_| pb.clone());
+    let key = canon.display().to_string();
+    let fp = project_cache_fingerprint(&canon);
+
+    if let Ok(g) = MEMORY_DETAIL_CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if let Some(entry) = g.get(&key) {
+            if entry.fingerprint == fp && entry.built_at.elapsed() < std::time::Duration::from_secs(120) {
+                return Ok(entry.detail.clone());
+            }
+        }
+    }
+
+    let detail = inspect_project_memory_internal(&pb, true);
+    if let Ok(mut g) = MEMORY_DETAIL_CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        if g.len() > 24 {
+            g.clear();
+        }
+        g.insert(
+            key,
+            CachedProjectDetail {
+                fingerprint: fp,
+                built_at: std::time::Instant::now(),
+                detail: detail.clone(),
+            },
+        );
+    }
+    Ok(detail)
+}
+
+/// Force-rebuilds a project's memory & architecture topology snapshot (used by git post-commit hook
+/// and explicit refresh actions). If the repo already tracks `GRAPH_REPORT.md`, keeps it up to date.
+pub fn refresh_project_memory_cache(project_path: &str) -> Result<ProjectMemoryDetail> {
+    invalidate_memory_cache();
+    let detail = inspect_project_memory(project_path)?;
+    if !detail.summary.is_global {
+        let root = PathBuf::from(&detail.summary.path);
+        let graph_report = root.join("GRAPH_REPORT.md");
+        if graph_report.exists() {
+            let md = crate::memory_graph::render_graph_report_markdown(&detail);
+            let _ = fs::write(&graph_report, md);
+        }
+    }
+    Ok(detail)
 }
 
 fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
@@ -1891,27 +2015,33 @@ fn assemble_project_detail(
     let project_id = stable_hash(project_path);
     let user_state = load_user_state();
 
-    let path_re = Regex::new(
-        r"`([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]+(?:\.[A-Za-z0-9_]+)?)`|`([A-Za-z0-9_.\-]+\.(?:rs|ts|tsx|js|jsx|py|go|vue|svelte|toml|json|yaml|yml|md|sh|sql|css|html))`",
-    )
-    .expect("valid path regex");
-    let script_re =
-        Regex::new(r"(?i)\b(npm|pnpm|yarn|bun)\s+run\s+([a-zA-Z][a-zA-Z0-9:_\-]*)").expect("valid script regex");
+    static PATH_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static SCRIPT_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let path_re = PATH_RE.get_or_init(|| {
+        Regex::new(
+            r"`([A-Za-z0-9_.\-]+/[A-Za-z0-9_.\-/]+(?:\.[A-Za-z0-9_]+)?)`|`([A-Za-z0-9_.\-]+\.(?:rs|ts|tsx|js|jsx|py|go|vue|svelte|toml|json|yaml|yml|md|sh|sql|css|html))`",
+        )
+        .expect("valid path regex")
+    });
+    let script_re = SCRIPT_RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(npm|pnpm|yarn|bun)\s+run\s+([a-zA-Z][a-zA-Z0-9:_\-]*)")
+            .expect("valid script regex")
+    });
 
     let mut sources = Vec::new();
     let mut facts = Vec::new();
 
     for doc in &raw_docs {
         let stale = is_doc_stale(doc.updated_at, truth.last_commit_dt, &truth.hot_dirs, &doc.content);
-        let doc_exempt_paths = collect_doc_expected_absent_paths(doc, &path_re);
+        let doc_exempt_paths = collect_doc_expected_absent_paths(doc, path_re);
         let extracted = extract_facts_from_doc(
             doc,
             &truth,
             is_global,
             stale,
             &doc_exempt_paths,
-            &path_re,
-            &script_re,
+            path_re,
+            script_re,
             &user_state,
         );
         let line_count = doc.content.lines().count();

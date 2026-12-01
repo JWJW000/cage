@@ -1,8 +1,13 @@
+use cage_core::attention::{AttentionEvent, AttentionKind};
 use cage_core::audit::{AuditReport, Severity};
+use cage_core::config::ModelPricingOverride;
 use cage_core::cost::CostReport;
 use cage_core::guard::{GuardDecision, GuardVerdict, HookInstallResult, HookStatus};
 use cage_core::mcp::{ManagedMcpServer, McpActionResult, McpSyncResult};
+use cage_core::mcp_security::{McpPinRecord, McpPinStatus, McpProbeResult, McpSecurityReport};
+use cage_core::orphans::{OrphanCleanupResult, OrphanProcess};
 use cage_core::ports::{KillResult, PortEntry};
+use cage_core::quota::SubscriptionQuota;
 use cage_core::StatusSnapshot;
 use colored::*;
 
@@ -599,4 +604,301 @@ fn severity_badge(sev: Severity) -> ColoredString {
         Severity::Low => " LOW  ".on_blue().white().bold(),
         Severity::Info => " INFO ".on_bright_black().white(),
     }
+}
+
+pub fn print_mcp_probe_results(probes: &[McpProbeResult]) {
+    println!(
+        "\n{} {} · {}",
+        "🔍".bright_cyan(),
+        "MCP Live Probe".bold(),
+        probes.len()
+    );
+    println!("{}", "─".repeat(94).dimmed());
+
+    if probes.is_empty() {
+        println!("  {}", "No matching MCP servers found.".dimmed());
+        println!();
+        return;
+    }
+
+    for p in probes {
+        let reach = if p.reachable {
+            "ONLINE".green().bold()
+        } else {
+            "OFFLINE".red().bold()
+        };
+        let pin = match &p.pin_status {
+            McpPinStatus::Unpinned => "unpinned".dimmed().to_string(),
+            McpPinStatus::Pinned => "pinned".green().to_string(),
+            McpPinStatus::Tampered { .. } => "TAMPERED".red().bold().to_string(),
+            McpPinStatus::PinStoreCorrupted { .. } => "PIN_STORE_ERR".red().bold().to_string(),
+        };
+        let risk_count: usize = p.tools.iter().map(|t| t.risk_findings.len()).sum();
+        println!(
+            "  {}  {:<14} {:<18} {} · {} tools · {} · {} risks",
+            reach,
+            truncate(&p.source, 14).dimmed(),
+            truncate(&p.server_name, 18).bold(),
+            p.transport,
+            p.tools.len(),
+            pin,
+            risk_count
+        );
+        if let Some(ref err) = p.error {
+            println!("      {}", truncate(err, 84).dimmed());
+        }
+    }
+    println!();
+}
+
+pub fn print_mcp_security_report(report: &McpSecurityReport) {
+    print_mcp_probe_results(&report.probes);
+
+    if let Some(ref store_err) = report.pin_store_error {
+        println!("  {} {}", "Pin Store Error:".red().bold(), store_err);
+        println!();
+    }
+
+    if !report.poisoning_findings.is_empty() {
+        println!("  {}", format!("Tool Poisoning · {}", report.poisoning_findings.len()).bold().underline());
+        for pf in &report.poisoning_findings {
+            println!(
+                "    {} [{}] {} · {} :: {}",
+                severity_badge(pf.finding.severity),
+                pf.finding.rule_id.dimmed(),
+                pf.server_name.bold(),
+                pf.tool_name.cyan(),
+                pf.finding.detail
+            );
+        }
+        println!();
+    }
+
+    if !report.shadowing_conflicts.is_empty() {
+        println!("  {}", format!("Tool Shadowing · {}", report.shadowing_conflicts.len()).bold().underline());
+        for sc in &report.shadowing_conflicts {
+            println!(
+                "    {} {} · {}",
+                severity_badge(sc.severity),
+                sc.tool_name.bold(),
+                sc.servers.join(" , ").dimmed()
+            );
+            println!("      {}", sc.detail.dimmed());
+        }
+        println!();
+    }
+
+    if report.poisoning_findings.is_empty() && report.shadowing_conflicts.is_empty() {
+        println!("  {} No tool poisoning or shadowing conflicts detected.\n", "✓".green().bold());
+    }
+}
+
+pub fn print_mcp_pin_record(rec: &McpPinRecord) {
+    println!(
+        "\n  {} Pinned {} · {} · {} tools · {}",
+        "[OK]".green().bold(),
+        rec.source_id.dimmed(),
+        rec.server_name.bold(),
+        rec.tool_hashes.len(),
+        truncate(&rec.schema_bundle_sha256, 16).cyan()
+    );
+    println!();
+}
+
+pub fn format_countdown(secs: u64) -> String {
+    if secs == 0 {
+        return "0s".to_string();
+    }
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else if m > 0 {
+        format!("{m}m {s}s")
+    } else {
+        format!("{s}s")
+    }
+}
+
+pub fn print_quotas(quotas: &[SubscriptionQuota]) {
+    println!(
+        "\n{} {} · {}",
+        "⏱".bright_cyan(),
+        "Subscription Quotas".bold(),
+        quotas.len()
+    );
+    println!("{}", "─".repeat(94).dimmed());
+
+    if quotas.is_empty() {
+        println!(
+            "  {}",
+            "No local subscription quota or active usage window detected.".dimmed()
+        );
+        println!();
+        return;
+    }
+
+    for q in quotas {
+        let ratio = (q.used_pct / 100.0).clamp(0.0, 1.0);
+        let b = bar(ratio, 14);
+        let status_colored = if q.burn_rate_status.starts_with("exceeds") {
+            q.burn_rate_status.red().bold()
+        } else if q.burn_rate_status.starts_with("warning") {
+            q.burn_rate_status.yellow().bold()
+        } else {
+            q.burn_rate_status.green()
+        };
+        println!(
+            "  {:<13} {:<14} {:<4} {} {:>5.1}% used · {:>5.1}% left · reset {} · {}",
+            truncate(&q.provider, 13).bold(),
+            truncate(&q.plan, 14).dimmed(),
+            truncate(&q.window_label, 4).cyan(),
+            b.cyan(),
+            q.used_pct,
+            q.remaining_pct,
+            format_countdown(q.reset_in_secs).bright_white(),
+            status_colored
+        );
+    }
+    println!();
+}
+
+pub fn print_pricing_overrides(overrides: &[ModelPricingOverride]) {
+    println!(
+        "\n{} {} · {}",
+        "💲".bright_yellow(),
+        "Custom Model Pricing".bold(),
+        overrides.len()
+    );
+    println!("{}", "─".repeat(88).dimmed());
+
+    if overrides.is_empty() {
+        println!("  {}", "No custom model pricing overrides configured.".dimmed());
+        println!();
+        return;
+    }
+
+    println!(
+        "  {:<28} {:>10} {:>10} {:>11} {:>11}",
+        "PATTERN".bold(),
+        "INPUT/1M".bold(),
+        "OUTPUT/1M".bold(),
+        "CACHE-R/1M".bold(),
+        "CACHE-W/1M".bold()
+    );
+    for ov in overrides {
+        println!(
+            "  {:<28} {:>10} {:>10} {:>11} {:>11}",
+            truncate(&ov.model_pattern, 28).bold(),
+            format_usd(ov.input_per_m).yellow(),
+            format_usd(ov.output_per_m).yellow(),
+            format_usd(ov.cache_read_per_m).cyan(),
+            format_usd(ov.cache_write_per_m).dimmed()
+        );
+    }
+    println!();
+}
+
+pub fn print_attention_events(events: &[AttentionEvent]) {
+    let unacked = events.iter().filter(|e| !e.acknowledged).count();
+    println!(
+        "\n{} {} · {} · {} unacked",
+        "🔔".bright_yellow(),
+        "Agent Attention Events".bold(),
+        events.len(),
+        unacked
+    );
+    println!("{}", "─".repeat(92).dimmed());
+
+    if events.is_empty() {
+        println!("  {}", "No attention events recorded.".dimmed());
+        println!();
+        return;
+    }
+
+    for ev in events {
+        let kind_badge = match ev.event_type {
+            AttentionKind::ApprovalWait => " WAIT ".on_yellow().black().bold(),
+            AttentionKind::TaskCompleted => " DONE ".on_green().black().bold(),
+        };
+        let state = if ev.acknowledged {
+            "ack".dimmed()
+        } else {
+            "new".bright_yellow().bold()
+        };
+        println!(
+            "  {}  {:<12} {:<14} {:<14} {}  {}",
+            kind_badge,
+            truncate(&ev.agent, 12).bold(),
+            truncate(&ev.project, 14).cyan(),
+            truncate(&ev.id, 14).dimmed(),
+            state,
+            truncate(&ev.message, 40)
+        );
+    }
+    println!();
+}
+
+pub fn print_orphans(orphans: &[OrphanProcess]) {
+    let total_kb: u64 = orphans.iter().map(|o| o.memory_kb).sum();
+    println!(
+        "\n{} {} · {} · {}",
+        "🧹".bright_cyan(),
+        "Orphan Processes".bold(),
+        orphans.len(),
+        format_bytes(total_kb * 1024)
+    );
+    println!("{}", "─".repeat(92).dimmed());
+
+    if orphans.is_empty() {
+        println!("  {}", "No orphan AI or MCP processes detected.".dimmed());
+        println!();
+        return;
+    }
+
+    println!(
+        "  {:<8} {:<17} {:<20} {:>9}  {}",
+        "PID".bold(),
+        "CATEGORY".bold(),
+        "PROCESS".bold(),
+        "RAM".bold(),
+        "COMMAND".bold()
+    );
+    for o in orphans {
+        println!(
+            "  {:<8} {:<17} {:<20} {:>9}  {}",
+            o.pid.to_string().bright_cyan().bold(),
+            truncate(&o.category, 17).yellow(),
+            truncate(&o.name, 20).bold(),
+            format_bytes(o.memory_kb * 1024),
+            truncate(&o.cmd, 38).dimmed()
+        );
+    }
+    println!();
+}
+
+pub fn print_orphan_cleanup(res: &OrphanCleanupResult) {
+    let prefix = if res.dry_run {
+        "[DRY-RUN]".yellow().bold()
+    } else {
+        "[OK]".green().bold()
+    };
+    println!("\n  {} {}", prefix, res.message);
+    for t in &res.targets {
+        println!(
+            "    -> PID {:<7} {} · {} · {}",
+            t.pid,
+            t.name.bold(),
+            t.category.cyan(),
+            format_bytes(t.memory_kb * 1024)
+        );
+    }
+    for s in &res.skipped {
+        println!("    -- PID {:<7} {}", s.pid, s.reason.dimmed());
+    }
+    println!();
 }

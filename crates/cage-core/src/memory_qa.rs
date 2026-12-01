@@ -327,10 +327,11 @@ pub fn query_project_memory(
 
     let t0 = Instant::now();
     let mut raw_docs = collect_all_raw_docs_for_project(project_path)?;
-    // Fuse deterministic Graphify code topology (God Nodes, Communities, Bridges, WHY/NOTE) into searchable corpus
-    if let Ok(detail) = inspect_project_memory(project_path) {
+    // Fetch cached project detail ONCE (reused for Graphify topology injection & AI anchor)
+    let detail_anchor = inspect_project_memory(project_path).ok();
+    if let Some(ref detail) = detail_anchor {
         if detail.architecture.is_some() {
-            let report_md = crate::memory_graph::render_graph_report_markdown(&detail);
+            let report_md = crate::memory_graph::render_graph_report_markdown(detail);
             raw_docs.push(RawSourceDoc {
                 id: format!("graph-report-{}", detail.summary.id),
                 kind: "architecture".into(),
@@ -378,7 +379,6 @@ pub fn query_project_memory(
         });
     }
 
-    let detail_anchor = inspect_project_memory(project_path).ok();
     let proj_name = detail_anchor
         .as_ref()
         .map(|d| d.summary.name.as_str())

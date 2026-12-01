@@ -223,7 +223,11 @@ pub(crate) fn record_undo_entry_in(
     Ok(id)
 }
 
-fn create_file_backup(bak_dir: &Path, target: &Path, seq: usize) -> Result<MemoryUndoFileRecord> {
+pub(crate) fn create_file_backup(
+    bak_dir: &Path,
+    target: &Path,
+    seq: usize,
+) -> Result<MemoryUndoFileRecord> {
     fs::create_dir_all(bak_dir)?;
     if !target.exists() {
         return Ok(MemoryUndoFileRecord {
@@ -248,7 +252,7 @@ fn create_file_backup(bak_dir: &Path, target: &Path, seq: usize) -> Result<Memor
     })
 }
 
-fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -266,7 +270,7 @@ pub fn undo_memory_edit(undo_id: &str) -> Result<MemoryMutationResult> {
     undo_memory_edit_in(&bak_dir, undo_id)
 }
 
-fn undo_memory_edit_in(bak_dir: &Path, undo_id: &str) -> Result<MemoryMutationResult> {
+pub(crate) fn undo_memory_edit_in(bak_dir: &Path, undo_id: &str) -> Result<MemoryMutationResult> {
     let mut history = load_all_history_in(bak_dir);
     let Some(pos) = history.iter().position(|e| e.id == undo_id) else {
         return Err(CageError::NotFound("未找到对应的撤销记录".into()));
@@ -1447,12 +1451,23 @@ fn promote_memory_to_doc_in(
     if existing.trim().is_empty() {
         next_content = format!("# 项目约定\n\n{heading}\n\n{bullet_line}\n");
         inserted_line_num = 5;
-    } else if existing.contains(heading) {
-        if !next_content.ends_with('\n') {
-            next_content.push('\n');
+    } else if let Some(sec_idx) = existing.lines().position(|l| l.trim() == heading) {
+        let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+        let mut insert_at = lines.len();
+        for (i, l) in lines.iter().enumerate().skip(sec_idx + 1) {
+            let t = l.trim_start();
+            if t.starts_with("# ") || t.starts_with("## ") {
+                insert_at = i;
+                break;
+            }
         }
-        inserted_line_num = next_content.lines().count() + 1;
-        next_content.push_str(&bullet_line);
+        // Keep blank lines before the next heading outside the inserted bullet
+        while insert_at > sec_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        lines.insert(insert_at, bullet_line.clone());
+        inserted_line_num = insert_at + 1;
+        next_content = lines.join("\n");
         next_content.push('\n');
     } else {
         if !next_content.ends_with('\n') {
@@ -1838,5 +1853,42 @@ mod tests {
         .unwrap();
         assert!(draft.suggested_line.contains("web/src/"));
         assert!(draft.zh_preview.unwrap().contains("TypeScript"));
+    }
+
+    #[test]
+    fn promote_memory_to_doc_inserts_under_existing_section_before_next_heading() {
+        let root = std::env::temp_dir().join(format!(
+            "cage_promote_section_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let bak = root.join(".bak");
+        fs::create_dir_all(&bak).unwrap();
+        let doc = root.join("AGENTS.md");
+        fs::write(
+            &doc,
+            "# 规范\n\n## 项目关键记忆\n\n- 旧规则一\n\n## 发布流程\n\n- 使用 git tag\n",
+        )
+        .unwrap();
+
+        let res = promote_memory_to_doc_in(
+            &bak,
+            root.to_str().unwrap(),
+            "AGENTS.md",
+            "新规则二",
+            None,
+            false,
+        )
+        .unwrap();
+        let content = fs::read_to_string(&doc).unwrap();
+        let idx_new = content.find("- 新规则二").expect("new bullet present");
+        let idx_next = content.find("## 发布流程").expect("next heading present");
+        assert!(
+            idx_new < idx_next,
+            "new bullet should be inserted inside ## 项目关键记忆 before ## 发布流程, got:\n{content}"
+        );
+        assert_eq!(res.diffs[0].line_number, 6);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,14 +1,20 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  Check,
   ChevronRight,
+  Cpu,
   FileCode2,
   FolderOpen,
   Link2,
+  Lock,
+  Radar,
+  RefreshCw,
   ShieldAlert,
   Sparkles,
   Trash2,
+  Unlock,
   Zap,
 } from "lucide-react";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
@@ -18,12 +24,15 @@ import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
   AgentUninstallPlan,
+  CageMcpStatusOverview,
   DetectedAgent,
   ManagedMcpServer,
+  McpProbeResult,
+  McpSecurityReport,
   SkillRuleItem,
   StatusSnapshot,
 } from "../types";
-import { fmtBytes, fmtTokens } from "../utils";
+import { fmtBytes, fmtTokens, sevLabel, sevTone } from "../utils";
 
 const SYNC_OPTIONS = [
   { value: "claude", label: "Claude Code" },
@@ -74,6 +83,15 @@ interface Props {
     removeConfig: boolean,
     dryRun: boolean
   ) => Promise<boolean>;
+  cageMcpStatus: CageMcpStatusOverview | null;
+  registeringCageMcp: boolean;
+  onRegisterCageMcp: (agentId: string) => Promise<void>;
+  mcpSecurity: McpSecurityReport | null;
+  probingMcp: boolean;
+  pinningKey: string | null;
+  onProbeMcpServers: () => Promise<void>;
+  onPinMcpServer: (srv: ManagedMcpServer) => Promise<void>;
+  onUnpinMcpServer: (srv: ManagedMcpServer) => Promise<void>;
   onOpenPath: (path: string) => void;
 }
 
@@ -86,6 +104,15 @@ export function McpSkillsView({
   onUninstallSkill,
   onLoadAgentUninstallPlan,
   onUninstallAgent,
+  cageMcpStatus,
+  registeringCageMcp,
+  onRegisterCageMcp,
+  mcpSecurity,
+  probingMcp,
+  pinningKey,
+  onProbeMcpServers,
+  onPinMcpServer,
+  onUnpinMcpServer,
   onOpenPath,
 }: Props) {
   const [subTab, setSubTab] = useState<"agents" | "mcp" | "skills">("agents");
@@ -128,6 +155,22 @@ export function McpSkillsView({
     [hub.servers, selected]
   );
 
+  const findProbeForServer = (srv: ManagedMcpServer): McpProbeResult | undefined =>
+    mcpSecurity?.probes.find(
+      (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
+    );
+
+  const activeMcpProbe = activeMcp ? findProbeForServer(activeMcp) : undefined;
+  const pinnedCount = mcpSecurity?.probes.filter((p) => p.pin_status.status === "pinned").length ?? 0;
+  const tamperedCount =
+    mcpSecurity?.probes.filter((p) => p.pin_status.status === "tampered").length ?? 0;
+  const hasPinStoreError = Boolean(
+    mcpSecurity?.pin_store_error ||
+      mcpSecurity?.probes.some((p) => p.pin_status.status === "pin_store_corrupted")
+  );
+  const poisoningCount = mcpSecurity?.poisoning_findings.length ?? 0;
+  const shadowingCount = mcpSecurity?.shadowing_conflicts.length ?? 0;
+
   const activeSkill = useMemo(
     () =>
       selected?.kind === "skill"
@@ -143,9 +186,14 @@ export function McpSkillsView({
     setConfirmInlineMcp(null);
   }, [selected, subTab]);
 
-  // Load agent uninstall plan whenever an Agent is selected
+  const activeAgentId = activeAgent?.id ?? null;
+  const activeAgentRef = useRef<DetectedAgent | null>(activeAgent);
+  activeAgentRef.current = activeAgent;
+
+  // Load agent uninstall plan only when the selected Agent ID changes (prevents 20s poll skeleton flash)
   useEffect(() => {
-    if (!activeAgent) {
+    const target = activeAgentRef.current;
+    if (!activeAgentId || !target) {
       setAgentPlan(null);
       setLoadingPlan(false);
       return;
@@ -153,7 +201,7 @@ export function McpSkillsView({
     let cancelled = false;
     setLoadingPlan(true);
     setAgentPlan(null);
-    onLoadAgentUninstallPlan(activeAgent)
+    onLoadAgentUninstallPlan(target)
       .then((plan) => {
         if (!cancelled) setAgentPlan(plan);
       })
@@ -163,7 +211,7 @@ export function McpSkillsView({
     return () => {
       cancelled = true;
     };
-  }, [activeAgent, onLoadAgentUninstallPlan]);
+  }, [activeAgentId, onLoadAgentUninstallPlan]);
 
   const ctxPct = Math.min(100, (hub.effective_tokens / 200_000) * 100);
 
@@ -219,9 +267,9 @@ export function McpSkillsView({
               setSelected(null);
             }}
             options={[
-              { value: "agents", label: `本机 Agent (${agents.length})` },
-              { value: "mcp", label: `MCP 服务 (${hub.servers.length})` },
-              { value: "skills", label: `规则与技能 (${hub.skills.length})` },
+              { value: "agents", label: `本机 Agent · ${agents.length}` },
+              { value: "mcp", label: `MCP 服务 · ${hub.servers.length}` },
+              { value: "skills", label: `规则与技能 · ${hub.skills.length}` },
             ]}
           />
           {subTab === "agents" && (
@@ -236,8 +284,8 @@ export function McpSkillsView({
           <>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               {[
-                ["all", `全部 (${agents.length})`],
-                ["running", `运行中 (${runningAgentCount})`],
+                ["all", `全部 · ${agents.length}`],
+                ["running", `运行中 · ${runningAgentCount}`],
                 ["ide", "AI IDE"],
                 ["cli", "终端 CLI"],
                 ["desktop", "桌面端"],
@@ -410,6 +458,69 @@ export function McpSkillsView({
               )}
             </div>
 
+            {/* Built-in Cage Local Code-Graph & Memory MCP Registration Strip */}
+            {cageMcpStatus && (
+              <div
+                className="card"
+                style={{
+                  padding: "12px 16px",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 10,
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <Cpu size={14} style={{ color: "var(--accent)" }} />
+                    <strong style={{ fontSize: 13 }}>Cage 本地记忆 MCP</strong>
+                    <span className="muted mono" style={{ fontSize: 11.5 }}>
+                      {cageMcpStatus.targets.filter((t) => t.registered).length} /{" "}
+                      {cageMcpStatus.targets.length} 已接入 · 6 个图谱与记忆工具
+                    </span>
+                  </div>
+                  <button
+                    className="btn primary sm"
+                    disabled={registeringCageMcp}
+                    onClick={() => onRegisterCageMcp("all")}
+                  >
+                    <Zap size={12} />
+                    <span>{registeringCageMcp ? "接入中..." : "一键接入全部"}</span>
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {cageMcpStatus.targets.map((t) => (
+                    <button
+                      key={t.agent_id}
+                      className={`btn sm ${t.registered ? "ghost" : ""}`}
+                      style={
+                        t.registered
+                          ? {
+                              borderColor: "var(--emerald-border)",
+                              color: "var(--emerald)",
+                              background: "var(--emerald-soft)",
+                            }
+                          : undefined
+                      }
+                      disabled={registeringCageMcp}
+                      title={`${t.config_path}${t.registered ? " · 已注册，点击可刷新路径" : " · 点击一键注册"}`}
+                      onClick={() => onRegisterCageMcp(t.agent_id)}
+                    >
+                      {t.registered && <Check size={11} />}
+                      <span>{t.label}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {/* Custom MacPopUpButton Sync Strip */}
             <div
               className="card"
@@ -446,6 +557,111 @@ export function McpSkillsView({
               </div>
             </div>
 
+            {/* MCP Security Probe & Pin Summary Card */}
+            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Radar size={14} style={{ color: "var(--accent)" }} />
+                  <strong style={{ fontSize: 13 }}>MCP 工具安全探测与定义锁定</strong>
+                  <span className="tag emerald">已锁定 · {pinnedCount}</span>
+                  {hasPinStoreError && (
+                    <span className="tag coral">锁定文件异常</span>
+                  )}
+                  {tamperedCount > 0 && (
+                    <span className="tag coral">定义已变更 · {tamperedCount}</span>
+                  )}
+                  {poisoningCount > 0 && (
+                    <span className="tag coral">工具投毒 · {poisoningCount}</span>
+                  )}
+                  {shadowingCount > 0 && (
+                    <span className="tag amber">工具遮蔽 · {shadowingCount}</span>
+                  )}
+                </div>
+                <button
+                  className="btn primary sm"
+                  disabled={probingMcp}
+                  onClick={onProbeMcpServers}
+                >
+                  <RefreshCw size={12} className={probingMcp ? "spin" : ""} />
+                  <span>{probingMcp ? "探测中..." : "立即探测"}</span>
+                </button>
+              </div>
+
+              {mcpSecurity?.pin_store_error && (
+                <div
+                  className="kv-code"
+                  style={{
+                    fontFamily: "var(--font-sans)",
+                    borderColor: "var(--coral-border)",
+                    background: "var(--coral-soft)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 3,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <span className="tag coral">高危</span>
+                    <strong>MCP 锁定文件异常</strong>
+                  </div>
+                  <div className="secondary" style={{ fontSize: 11.5 }}>
+                    {mcpSecurity.pin_store_error}
+                  </div>
+                </div>
+              )}
+
+              {mcpSecurity && mcpSecurity.shadowing_conflicts.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {mcpSecurity.shadowing_conflicts.map((sc, idx) => (
+                    <div
+                      key={`${sc.tool_name}-${idx}`}
+                      className="kv-code"
+                      style={{
+                        fontFamily: "var(--font-sans)",
+                        borderColor: "var(--amber-border)",
+                        background: "var(--amber-soft)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 3,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                        <span className={`tag ${sevTone(sc.severity)}`}>{sevLabel(sc.severity)}</span>
+                        <strong>工具遮蔽冲突 · {sc.tool_name}</strong>
+                        <span className="muted mono" style={{ fontSize: 11 }}>{sc.servers.join(" · ")}</span>
+                      </div>
+                      <div className="secondary" style={{ fontSize: 11.5 }}>{sc.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {mcpSecurity && mcpSecurity.poisoning_findings.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  {mcpSecurity.poisoning_findings.map((pf, idx) => (
+                    <div
+                      key={`${pf.server_name}-${pf.tool_name}-${idx}`}
+                      className="kv-code"
+                      style={{
+                        fontFamily: "var(--font-sans)",
+                        borderColor: "var(--coral-border)",
+                        background: "var(--coral-soft)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 3,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                        <span className={`tag ${sevTone(pf.finding.severity)}`}>{sevLabel(pf.finding.severity)}</span>
+                        <strong>工具投毒告警 · {pf.server_name} / {pf.tool_name}</strong>
+                        <span className="muted mono" style={{ fontSize: 11 }}>{pf.finding.rule_id}</span>
+                      </div>
+                      <div className="secondary" style={{ fontSize: 11.5 }}>{pf.finding.detail}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* MCP Grouped List */}
             <div>
               <div className="group-caption">本地 MCP 服务</div>
@@ -460,8 +676,17 @@ export function McpSkillsView({
                     const nameKey = srv.name.toLowerCase();
                     const isSel = activeMcp && `${activeMcp.source_id}::${activeMcp.name}` === rowKey;
                     const highlighted = hoverMcp === nameKey;
+                    const probe = findProbeForServer(srv);
+                    const serverPoisonCount = probe
+                      ? probe.tools.reduce((acc, t) => acc + t.risk_findings.length, 0) +
+                        (probe.instructions_risk_findings?.length ?? 0)
+                      : 0;
                     const dotClass = !srv.enabled
                       ? "hollow"
+                      : probe?.pin_status.status === "tampered" ||
+                        probe?.pin_status.status === "pin_store_corrupted" ||
+                        serverPoisonCount > 0
+                      ? "coral"
                       : srv.risk_flags.length > 0
                       ? "amber"
                       : srv.health === "online"
@@ -494,6 +719,32 @@ export function McpSkillsView({
                               <span className="muted mono" style={{ fontSize: 11 }}>
                                 {srv.transport} · {healthText}
                               </span>
+                              {probe && (
+                                <span
+                                  className={`tag ${
+                                    probe.pin_status.status === "pinned"
+                                      ? "emerald"
+                                      : probe.pin_status.status === "tampered" ||
+                                        probe.pin_status.status === "pin_store_corrupted"
+                                      ? "coral"
+                                      : "muted"
+                                  }`}
+                                >
+                                  {probe.pin_status.status === "pinned"
+                                    ? "已锁定"
+                                    : probe.pin_status.status === "tampered"
+                                    ? "定义已变更"
+                                    : probe.pin_status.status === "pin_store_corrupted"
+                                    ? "锁定文件异常"
+                                    : "未锁定"}
+                                </span>
+                              )}
+                              {serverPoisonCount > 0 && (
+                                <span className="tag coral">工具投毒 · {serverPoisonCount}</span>
+                              )}
+                              {probe && !probe.reachable && (
+                                <span className="tag amber">探测未响应</span>
+                              )}
                               {srv.risk_flags.map((rf) => (
                                 <span key={rf} className="tag amber">
                                   {rf}
@@ -838,7 +1089,7 @@ export function McpSkillsView({
                       >
                         <div style={{ fontSize: 12, color: "var(--coral)" }}>
                           确认卸载「{activeAgent.name}」？
-                          {removeAgentConfig ? "（含专属配置目录，均将移入 ~/.config/cage/trash/agents/ 可恢复）" : "（保留配置目录，程序本体将移入 Cage 回收站）"}
+                          {removeAgentConfig ? "将同时移除配置与记忆目录。" : "将保留配置目录。"}
                         </div>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           <button
@@ -888,7 +1139,7 @@ export function McpSkillsView({
                       >
                         <Trash2 size={12} />{" "}
                         {removeAgentConfig ? "彻底卸载" : "卸载程序"}
-                        {agentPlannedBytes > 0 ? ` (${fmtBytes(agentPlannedBytes)})` : ""}
+                        {agentPlannedBytes > 0 ? ` · ${fmtBytes(agentPlannedBytes)}` : ""}
                       </button>
                     </div>
                   </>
@@ -938,6 +1189,118 @@ export function McpSkillsView({
             </div>
           )}
 
+          {/* Tool Schema Pinning & Probed Tool Inventory */}
+          <div className="kv-block">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="kv-label">工具定义锁定</span>
+              {activeMcpProbe && (
+                <span
+                  className={`tag ${
+                    activeMcpProbe.pin_status.status === "pinned"
+                      ? "emerald"
+                      : activeMcpProbe.pin_status.status === "tampered" ||
+                        activeMcpProbe.pin_status.status === "pin_store_corrupted"
+                      ? "coral"
+                      : "muted"
+                  }`}
+                >
+                  {activeMcpProbe.pin_status.status === "pinned"
+                    ? "已锁定"
+                    : activeMcpProbe.pin_status.status === "tampered"
+                    ? "定义已变更"
+                    : activeMcpProbe.pin_status.status === "pin_store_corrupted"
+                    ? "锁定文件异常"
+                    : "未锁定"}
+                </span>
+              )}
+            </div>
+            {activeMcpProbe?.pin_status.status === "tampered" && (
+              <div className="kv-code" style={{ color: "var(--coral)", borderColor: "var(--coral-border)" }}>
+                已锁定指纹：{activeMcpProbe.pin_status.pinned_sha256.slice(0, 12)}
+                {"\n"}当前指纹：{activeMcpProbe.pin_status.current_sha256.slice(0, 12)}
+              </div>
+            )}
+            {activeMcpProbe?.pin_status.status === "pin_store_corrupted" && (
+              <div className="kv-code" style={{ color: "var(--coral)", borderColor: "var(--coral-border)" }}>
+                {activeMcpProbe.pin_status.error}
+              </div>
+            )}
+            {activeMcpProbe?.error && (
+              <div className="kv-code" style={{ color: "var(--amber)", borderColor: "var(--amber-border)" }}>
+                {activeMcpProbe.error}
+              </div>
+            )}
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
+              <button
+                className="btn primary sm"
+                disabled={pinningKey === `${activeMcp.source_id}::${activeMcp.name}`}
+                onClick={() => onPinMcpServer(activeMcp)}
+              >
+                <Lock size={11} />
+                <span>
+                  {activeMcpProbe?.pin_status.status === "tampered"
+                    ? "重新锁定"
+                    : activeMcpProbe?.pin_status.status === "pinned"
+                    ? "刷新锁定"
+                    : "锁定定义"}
+                </span>
+              </button>
+              {(activeMcpProbe?.pin_status.status === "pinned" ||
+                activeMcpProbe?.pin_status.status === "tampered") && (
+                <button
+                  className="btn ghost sm"
+                  disabled={pinningKey === `${activeMcp.source_id}::${activeMcp.name}`}
+                  onClick={() => onUnpinMcpServer(activeMcp)}
+                >
+                  <Unlock size={11} /> 解除锁定
+                </button>
+              )}
+            </div>
+          </div>
+
+          {activeMcpProbe && activeMcpProbe.tools.length > 0 && (
+            <div className="kv-block">
+              <span className="kv-label">探测工具清单 · {activeMcpProbe.tools.length}</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {activeMcpProbe.tools.map((tool) => (
+                  <div key={tool.name} className="kv-code" style={{ fontFamily: "var(--font-sans)", display: "flex", flexDirection: "column", gap: 4 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <strong className="mono" style={{ fontSize: 11.5 }}>{tool.name}</strong>
+                      {tool.risk_findings.length > 0 ? (
+                        <span className="tag coral">风险 · {tool.risk_findings.length}</span>
+                      ) : (
+                        <span className="tag emerald">正常</span>
+                      )}
+                    </div>
+                    {tool.description && (
+                      <div className="muted" style={{ fontSize: 11, lineHeight: 1.4 }}>
+                        {tool.description}
+                      </div>
+                    )}
+                    {tool.risk_findings.map((rf, idx) => (
+                      <div
+                        key={`${rf.rule_id}-${idx}`}
+                        style={{
+                          fontSize: 11,
+                          color: "var(--coral)",
+                          borderTop: "1px solid var(--hairline)",
+                          paddingTop: 4,
+                        }}
+                      >
+                        <span className="mono">{rf.rule_id}</span> · {rf.detail}
+                        {rf.matched_snippet && (
+                          <div className="mono muted" style={{ fontSize: 10.5, marginTop: 2 }}>
+                            {rf.matched_snippet}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {confirmDrawerUninstall && (
             <div
               className="kv-code"
@@ -951,7 +1314,7 @@ export function McpSkillsView({
               }}
             >
               <div style={{ fontSize: 12, color: "var(--coral)" }}>
-                确认从「{activeMcp.source}」移除 MCP 服务「{activeMcp.name}」？（修改前自动备份原配置文件至 ~/.config/cage/backups/）
+                确认从「{activeMcp.source}」移除 MCP「{activeMcp.name}」？
               </div>
               <div style={{ display: "flex", gap: 6 }}>
                 <button
@@ -1054,7 +1417,7 @@ export function McpSkillsView({
             >
               <ShieldAlert size={13} style={{ color: "var(--emerald)", flexShrink: 0, marginTop: 2 }} />
               <span className="secondary" style={{ fontSize: 11.5 }}>
-                卸载时将安全移入 ~/.config/cage/trash/skills/ 回收站，随时可手动恢复。
+                卸载时将移入回收站，可手动恢复。
               </span>
             </div>
           )}
@@ -1080,8 +1443,8 @@ export function McpSkillsView({
             >
               <div style={{ fontSize: 12, color: "var(--coral)" }}>
                 {activeSkill.is_symlink
-                  ? `确认解除「${activeSkill.name}」的软链接？（源目录保持不动）`
-                  : `确认卸载「${activeSkill.name}」并移入 Cage 回收站？`}
+                  ? `确认解除「${activeSkill.name}」的软链接？`
+                  : `确认卸载「${activeSkill.name}」并移入回收站？`}
               </div>
               <div style={{ display: "flex", gap: 6 }}>
                 <button

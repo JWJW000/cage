@@ -231,10 +231,11 @@ dependencies = [
 
 [[package]]
 name = "cage-core"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "dirs 6.0.0",
+ "libc",
  "regex",
  "serde",
  "serde_json",
@@ -246,7 +247,7 @@ dependencies = [
 
 [[package]]
 name = "cage-desktop"
-version = "0.4.1"
+version = "0.5.0"
 dependencies = [
  "cage-core",
  "chrono",

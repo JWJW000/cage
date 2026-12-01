@@ -1613,7 +1613,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         <div className="mono muted">
           来源 {visibleCounts.sources} · 记忆 {visibleCounts.facts} · 代码锚点 {visibleCounts.codes}
           {detail.architecture?.confidence_summary
-            ? ` · EXTRACTED ${detail.architecture.confidence_summary.extracted} · INFERRED ${detail.architecture.confidence_summary.inferred}`
+            ? ` · 确定 ${detail.architecture.confidence_summary.extracted} · 推断 ${detail.architecture.confidence_summary.inferred}`
             : ""}
           {visibleCounts.conflicts > 0 ? ` · 冲突 ${visibleCounts.conflicts}` : ""}
         </div>

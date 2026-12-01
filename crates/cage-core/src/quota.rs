@@ -1,0 +1,972 @@
+use crate::config::CageConfig;
+use crate::cost::{
+    compute_active_5h_block, event_cost_usd_with_config, load_events_from_scan_with_cache,
+    parse_any_timestamp_utc, parse_optional_timestamp_value_utc, parse_timestamp_utc,
+    run_sqlite_json, CostScanPaths, UsageEvent,
+};
+use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubscriptionQuota {
+    pub provider: String,
+    pub plan: String,
+    pub window_label: String,
+    pub used_pct: f64,
+    pub remaining_pct: f64,
+    pub reset_at_iso: String,
+    pub reset_in_secs: u64,
+    pub burn_rate_status: String,
+    pub source: String,
+}
+
+fn sanitize_pct(v: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+fn format_window_label(window_minutes: u64) -> String {
+    match window_minutes {
+        300 => "5h".to_string(),
+        10080 => "7d".to_string(),
+        m if m >= 1440 && m % 1440 == 0 => format!("{}d", m / 1440),
+        m if m >= 60 && m % 60 == 0 => format!("{}h", m / 60),
+        m => format!("{m}m"),
+    }
+}
+
+fn compute_burn_rate_status(used_pct: f64, window_minutes: u64, reset_in_secs: u64) -> String {
+    let pct = sanitize_pct(used_pct);
+    let total_secs = window_minutes.saturating_mul(60);
+    let elapsed_secs = total_secs.saturating_sub(reset_in_secs);
+
+    let eta_mins = if pct > 1.0 && elapsed_secs >= 300 && reset_in_secs > 0 && pct < 100.0 {
+        let rate_per_sec = pct / (elapsed_secs as f64);
+        let secs_to_100 = (100.0 - pct) / rate_per_sec;
+        if secs_to_100.is_finite() && secs_to_100 < (reset_in_secs as f64) {
+            Some(((secs_to_100 / 60.0).round() as u64).max(1))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if pct >= 90.0 {
+        match eta_mins {
+            Some(m) => format!("exceeds · ETA {m}m"),
+            None => "exceeds".to_string(),
+        }
+    } else if pct >= 70.0 || eta_mins.is_some() {
+        match eta_mins {
+            Some(m) => format!("warning · ETA {m}m"),
+            None => "warning".to_string(),
+        }
+    } else {
+        "ok".to_string()
+    }
+}
+
+fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQuota> {
+    let sessions_dir = home.join(".codex").join("sessions");
+    if !sessions_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = WalkDir::new(&sessions_dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .map(|e| {
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            (mtime, e.path().to_path_buf())
+        })
+        .collect();
+
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut best_event: Option<(
+        DateTime<Utc>,
+        std::time::SystemTime,
+        serde_json::Map<String, Value>,
+    )> = None;
+
+    for (file_mtime, path) in files.into_iter().take(25) {
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let reader = BufReader::new(file);
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            if !line.contains("\"rate_limits\"") {
+                continue;
+            }
+            let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if obj.get("type").and_then(|v| v.as_str()) != Some("event_msg") {
+                continue;
+            }
+            let Some(payload) = obj.get("payload").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            if payload.get("type").and_then(|v| v.as_str()) != Some("token_count") {
+                continue;
+            }
+            let Some(rl) = payload.get("rate_limits").and_then(|v| v.as_object()) else {
+                continue;
+            };
+
+            let has_valid_window = ["primary", "secondary"].iter().any(|k| {
+                rl.get(*k)
+                    .and_then(|w| w.as_object())
+                    .and_then(|w| w.get("used_percent"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v.is_finite())
+                    .unwrap_or(false)
+            });
+            if !has_valid_window {
+                continue;
+            }
+
+            let ev_ts = parse_any_timestamp_utc(obj.get("timestamp"), &path);
+            let replace = best_event
+                .as_ref()
+                .map(|(best_ts, best_mtime, _)| {
+                    ev_ts > *best_ts || (ev_ts == *best_ts && file_mtime >= *best_mtime)
+                })
+                .unwrap_or(true);
+            if replace {
+                best_event = Some((ev_ts, file_mtime, rl.clone()));
+            }
+        }
+    }
+
+    let Some((ev_ts, _, rl)) = best_event else {
+        return Vec::new();
+    };
+
+    let plan = rl
+        .get("plan_type")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Codex")
+        .to_string();
+
+    let mut out = Vec::new();
+    for (key, default_mins) in [("primary", 300u64), ("secondary", 10080u64)] {
+        let Some(win) = rl.get(key).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(raw_used) = win.get("used_percent").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !raw_used.is_finite() {
+            continue;
+        }
+        let used_pct = sanitize_pct(raw_used);
+        let remaining_pct = sanitize_pct(100.0 - used_pct);
+
+        let window_minutes = win
+            .get("window_minutes")
+            .and_then(|v| v.as_u64())
+            .filter(|m| *m > 0)
+            .unwrap_or(default_mins);
+        let window_label = format_window_label(window_minutes);
+
+        let reset_at = if let Some(dt) = win
+            .get("resets_at")
+            .filter(|v| !v.is_null())
+            .and_then(|v| parse_optional_timestamp_value_utc(Some(v)))
+        {
+            dt
+        } else if let Some(ris) = win
+            .get("resets_in_seconds")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite())
+        {
+            if ris < 0.0 {
+                ev_ts.min(now)
+            } else {
+                let max_reset_secs: f64 = 10.0 * 365.0 * 86_400.0;
+                let secs = ris.round().clamp(0.0, max_reset_secs) as i64;
+                Duration::try_seconds(secs)
+                    .and_then(|d| ev_ts.checked_add_signed(d))
+                    .unwrap_or(ev_ts)
+            }
+        } else {
+            let mins = window_minutes.min(525_600 * 10) as i64;
+            Duration::try_minutes(mins)
+                .and_then(|d| ev_ts.checked_add_signed(d))
+                .unwrap_or(ev_ts)
+        };
+
+        let reset_in_secs = (reset_at - now).num_seconds().max(0) as u64;
+        let burn_rate_status = compute_burn_rate_status(used_pct, window_minutes, reset_in_secs);
+
+        out.push(SubscriptionQuota {
+            provider: "Codex CLI".to_string(),
+            plan: plan.clone(),
+            window_label,
+            used_pct,
+            remaining_pct,
+            reset_at_iso: reset_at.to_rfc3339(),
+            reset_in_secs,
+            burn_rate_status,
+            source: "codex_session_jsonl".to_string(),
+        });
+    }
+
+    out
+}
+
+fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQuota> {
+    let creds_path = home.join(".claude").join(".credentials.json");
+    if !creds_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(txt) = std::fs::read_to_string(&creds_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+        return Vec::new();
+    };
+    let Some(oauth) = val.get("claudeAiOauth").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let Some(token) = oauth
+        .get("accessToken")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Vec::new();
+    };
+    if let Some(exp_ms) = oauth.get("expiresAt").and_then(|v| v.as_i64()) {
+        if exp_ms > 0 && exp_ms < now.timestamp_millis() {
+            return Vec::new();
+        }
+    }
+
+    let curl_bin = if Path::new("/usr/bin/curl").is_file() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+
+    let mut cfg_stdin = String::new();
+    cfg_stdin.push_str("url = \"https://api.anthropic.com/api/oauth/usage\"\n");
+    cfg_stdin.push_str("header = \"Accept: application/json\"\n");
+    cfg_stdin.push_str("header = \"User-Agent: cage-cli\"\n");
+    cfg_stdin.push_str("header = \"anthropic-beta: oauth-2025-04-20\"\n");
+    cfg_stdin.push_str(&format!("header = \"Authorization: Bearer {token}\"\n"));
+
+    let Ok(mut child) = Command::new(curl_bin)
+        .arg("--noproxy")
+        .arg("*")
+        .arg("-sS")
+        .arg("--connect-timeout")
+        .arg("2")
+        .arg("--max-time")
+        .arg("3")
+        .arg("-K")
+        .arg("-")
+        .arg("-w")
+        .arg("\n__HTTP_STATUS__:%{http_code}")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    else {
+        return Vec::new();
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg_stdin.as_bytes());
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let Some((body, status_str)) = raw.rsplit_once("\n__HTTP_STATUS__:") else {
+        return Vec::new();
+    };
+    if status_str.trim() != "200" {
+        return Vec::new();
+    }
+    let plan = oauth
+        .get("subscriptionType")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Claude");
+
+    let mut out = parse_claude_oauth_usage_json(body, now);
+    for q in &mut out {
+        q.plan = plan.to_string();
+    }
+    out
+}
+
+pub(crate) fn parse_claude_oauth_usage_json(
+    body: &str,
+    now: DateTime<Utc>,
+) -> Vec<SubscriptionQuota> {
+    let Ok(resp) = serde_json::from_str::<Value>(body.trim()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for (key, label, mins) in [
+        ("five_hour", "5h", 300u64),
+        ("seven_day", "7d", 10080u64),
+    ] {
+        let Some(win) = resp.get(key).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(util) = win.get("utilization").and_then(|v| v.as_f64()) else {
+            continue;
+        };
+        if !util.is_finite() {
+            continue;
+        }
+        let used_pct = sanitize_pct(util);
+        let remaining_pct = sanitize_pct(100.0 - used_pct);
+        let reset_at = win
+            .get("resets_at")
+            .and_then(|v| v.as_str())
+            .and_then(|s| parse_timestamp_utc(Some(s)))
+            .unwrap_or_else(|| now + Duration::minutes(mins as i64));
+        let reset_in_secs = (reset_at - now).num_seconds().max(0) as u64;
+        let burn_rate_status = compute_burn_rate_status(used_pct, mins, reset_in_secs);
+
+        out.push(SubscriptionQuota {
+            provider: "Claude Code".to_string(),
+            plan: "Claude".to_string(),
+            window_label: label.to_string(),
+            used_pct,
+            remaining_pct,
+            reset_at_iso: reset_at.to_rfc3339(),
+            reset_in_secs,
+            burn_rate_status,
+            source: "anthropic_oauth".to_string(),
+        });
+    }
+    out
+}
+
+fn next_utc_monday_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+    let days_ahead = match now.weekday().num_days_from_monday() {
+        0 => 7,
+        d => 7 - d,
+    };
+    let target_date = now.date_naive() + Duration::days(days_ahead as i64);
+    Utc.from_utc_datetime(&target_date.and_hms_opt(0, 0, 0).unwrap_or_default())
+}
+
+fn collect_local_window_quotas(
+    events: &[UsageEvent],
+    cfg: &CageConfig,
+    now: DateTime<Utc>,
+    has_live_claude_5h: bool,
+) -> Vec<SubscriptionQuota> {
+    let mut out = Vec::new();
+    let block = compute_active_5h_block(events, now, cfg);
+    let has_claude_events = events.iter().any(|e| e.source == "Claude Code");
+    let has_claude_in_block = if block.active {
+        block
+            .block_start
+            .map(|bs| {
+                let be = block.block_end.unwrap_or(now);
+                events
+                    .iter()
+                    .any(|e| e.source == "Claude Code" && e.timestamp >= bs && e.timestamp <= be)
+            })
+            .unwrap_or(false)
+    } else {
+        has_claude_events
+    };
+
+    if !has_live_claude_5h && (block.active || has_claude_events) {
+        let limit = cfg.block_limit_usd.max(1.0);
+        let used_pct = sanitize_pct((block.cost_usd / limit) * 100.0);
+        let remaining_pct = sanitize_pct(100.0 - used_pct);
+        let reset_at = block.block_end.unwrap_or(now);
+        let reset_in_secs = if block.active {
+            (reset_at - now).num_seconds().max(0) as u64
+        } else {
+            0
+        };
+        let burn_rate_status = if block.active && block.usd_per_hour > 0.0 && block.cost_usd < limit {
+            let eta_mins = (((limit - block.cost_usd) / block.usd_per_hour) * 60.0).round() as u64;
+            let eta_mins = eta_mins.max(1);
+            if block.status == "exceeds" {
+                format!("exceeds · ETA {eta_mins}m")
+            } else if block.status == "warning" {
+                format!("warning · ETA {eta_mins}m")
+            } else {
+                block.status.clone()
+            }
+        } else {
+            block.status.clone()
+        };
+
+        let provider = if has_claude_in_block {
+            "Claude Code".to_string()
+        } else {
+            "Local 5h Block".to_string()
+        };
+
+        out.push(SubscriptionQuota {
+            provider,
+            plan: "Local 5h Block".to_string(),
+            window_label: "5h".to_string(),
+            used_pct,
+            remaining_pct,
+            reset_at_iso: reset_at.to_rfc3339(),
+            reset_in_secs,
+            burn_rate_status,
+            source: "local_5h_block".to_string(),
+        });
+    }
+
+    let cutoff_7d = now - Duration::days(7);
+    let cost_7d: f64 = events
+        .iter()
+        .filter(|e| e.timestamp >= cutoff_7d && e.timestamp <= now)
+        .map(|e| event_cost_usd_with_config(e, cfg).0)
+        .sum();
+    if cost_7d > 0.0 {
+        let budget = cfg.monthly_budget_usd.max(1.0);
+        let used_pct = sanitize_pct((cost_7d / budget) * 100.0);
+        let remaining_pct = sanitize_pct(100.0 - used_pct);
+        let reset_at = next_utc_monday_midnight(now);
+        let reset_in_secs = (reset_at - now).num_seconds().max(0) as u64;
+        let burn_rate_status = compute_burn_rate_status(used_pct, 10080, reset_in_secs);
+        out.push(SubscriptionQuota {
+            provider: "Local Budget".to_string(),
+            plan: "7d Rolling".to_string(),
+            window_label: "7d".to_string(),
+            used_pct,
+            remaining_pct,
+            reset_at_iso: reset_at.to_rfc3339(),
+            reset_in_secs,
+            burn_rate_status,
+            source: "local_7d_rolling".to_string(),
+        });
+    }
+
+    out
+}
+
+fn collect_cursor_local_quota(
+    home: &Path,
+    events: &[UsageEvent],
+    cfg: &CageConfig,
+    now: DateTime<Utc>,
+) -> Option<SubscriptionQuota> {
+    let db_candidates = [
+        home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb"),
+        home.join(".config/Cursor/User/globalStorage/state.vscdb"),
+    ];
+    let db_path = db_candidates.into_iter().find(|p| p.is_file())?;
+    let rows = run_sqlite_json(
+        &db_path,
+        "SELECT CAST(value AS TEXT) AS val FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType' LIMIT 1",
+    );
+    let plan = rows
+        .first()
+        .and_then(|r| r.get("val"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('"').to_string())?;
+
+    let cutoff_30d = now - Duration::days(30);
+    let cursor_cost: f64 = events
+        .iter()
+        .filter(|e| e.source == "Cursor" && e.timestamp >= cutoff_30d)
+        .map(|e| event_cost_usd_with_config(e, cfg).0)
+        .sum();
+    let budget = cfg.monthly_budget_usd.max(1.0);
+    let used_pct = sanitize_pct((cursor_cost / budget) * 100.0);
+    let remaining_pct = sanitize_pct(100.0 - used_pct);
+    let reset_at = next_utc_monday_midnight(now);
+    let reset_in_secs = (reset_at - now).num_seconds().max(0) as u64;
+    let burn_rate_status = compute_burn_rate_status(used_pct, 43200, reset_in_secs);
+
+    Some(SubscriptionQuota {
+        provider: "Cursor".to_string(),
+        plan,
+        window_label: "30d".to_string(),
+        used_pct,
+        remaining_pct,
+        reset_at_iso: reset_at.to_rfc3339(),
+        reset_in_secs,
+        burn_rate_status,
+        source: "cursor_state_db".to_string(),
+    })
+}
+
+pub fn collect_subscription_quotas(cfg: &CageConfig) -> Vec<SubscriptionQuota> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+    collect_subscription_quotas_in(&home, cfg, &extra_roots, Utc::now(), true)
+}
+
+pub fn collect_subscription_quotas_in(
+    home: &Path,
+    cfg: &CageConfig,
+    extra_roots: &[PathBuf],
+    now: DateTime<Utc>,
+    allow_network: bool,
+) -> Vec<SubscriptionQuota> {
+    let mut quotas = Vec::new();
+
+    // 1. Codex CLI session rate_limits
+    quotas.extend(parse_codex_rate_limits(home, now));
+
+    // 2. Optional direct-first Claude OAuth probe (only when local credentials exist)
+    let live_claude = if allow_network {
+        probe_claude_oauth_direct(home, now)
+    } else {
+        Vec::new()
+    };
+    let has_live_claude_5h = live_claude.iter().any(|q| q.window_label == "5h");
+    quotas.extend(live_claude);
+
+    // 3. Local 5h & 7d rolling windows + Cursor local metadata
+    let scan = CostScanPaths::from_home_with_config(home, cfg, extra_roots);
+    let (events, _) = load_events_from_scan_with_cache(&scan, false);
+    quotas.extend(collect_local_window_quotas(
+        &events,
+        cfg,
+        now,
+        has_live_claude_5h,
+    ));
+
+    if let Some(cursor_q) = collect_cursor_local_quota(home, &events, cfg, now) {
+        quotas.push(cursor_q);
+    }
+
+    // Final finiteness guard on all floats
+    for q in &mut quotas {
+        q.used_pct = sanitize_pct(q.used_pct);
+        q.remaining_pct = sanitize_pct(q.remaining_pct);
+    }
+
+    quotas
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempHome {
+        path: PathBuf,
+    }
+
+    impl TempHome {
+        fn new(prefix: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let id = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self { path: p }
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn parses_codex_rate_limits_primary_and_secondary_and_countdown() {
+        let home = TempHome::new("cage_quota_codex");
+        let sess_dir = home.path.join(".codex/sessions/2026/12/01");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let file_path = sess_dir.join("rollout-1.jsonl");
+        let ev_ts = "2026-12-01T10:00:00Z";
+        let line = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": ev_ts,
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 10000,
+                        "cached_input_tokens": 0,
+                        "output_tokens": 1000
+                    }
+                },
+                "rate_limits": {
+                    "plan_type": "plus",
+                    "primary": { "used_percent": 35.0, "resets_in_seconds": 7200, "window_minutes": 300 },
+                    "secondary": { "used_percent": 18.0, "resets_in_seconds": 86400, "window_minutes": 10080 }
+                }
+            }
+        });
+        std::fs::write(&file_path, format!("{line}\n")).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:10:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let quotas = collect_subscription_quotas_in(
+            &home.path,
+            &CageConfig::default(),
+            &[],
+            now,
+            false,
+        );
+        let codex: Vec<_> = quotas
+            .iter()
+            .filter(|q| q.provider == "Codex CLI")
+            .collect();
+        assert_eq!(codex.len(), 2);
+        assert_eq!(codex[0].window_label, "5h");
+        assert_eq!(codex[0].plan, "plus");
+        assert!((codex[0].used_pct - 35.0).abs() < 0.01);
+        assert!((codex[0].remaining_pct - 65.0).abs() < 0.01);
+        // 7200s from 10:00:00 minus 600s elapsed at 10:10:00 = 6600s
+        assert_eq!(codex[0].reset_in_secs, 6600);
+
+        assert_eq!(codex[1].window_label, "7d");
+        assert!((codex[1].used_pct - 18.0).abs() < 0.01);
+        assert_eq!(codex[1].reset_in_secs, 85800);
+    }
+
+    #[test]
+    fn skips_corrupt_codex_rate_limits_and_clamps_expired_resets() {
+        let home = TempHome::new("cage_quota_corrupt");
+        let sess_dir = home.path.join(".codex/sessions/2026/12/01");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let bad_line = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-01T08:00:00Z",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": { "unexpected_field": "corrupt", "primary": { "used_percent": "bad" } }
+            }
+        });
+        std::fs::write(sess_dir.join("bad.jsonl"), format!("{bad_line}\n")).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let quotas = collect_subscription_quotas_in(
+            &home.path,
+            &CageConfig::default(),
+            &[],
+            now,
+            false,
+        );
+        assert!(quotas.iter().all(|q| q.provider != "Codex CLI"));
+
+        // Expired reset_at clamps reset_in_secs to 0
+        let expired_line = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-01T08:00:00Z",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "primary": { "used_percent": 95.0, "resets_at": "2026-12-01T09:00:00Z", "window_minutes": 300 }
+                }
+            }
+        });
+        std::fs::write(sess_dir.join("expired.jsonl"), format!("{expired_line}\n")).unwrap();
+        let quotas2 = collect_subscription_quotas_in(
+            &home.path,
+            &CageConfig::default(),
+            &[],
+            now,
+            false,
+        );
+        let codex_exp = quotas2.iter().find(|q| q.provider == "Codex CLI").unwrap();
+        assert_eq!(codex_exp.reset_in_secs, 0);
+        assert!(codex_exp.burn_rate_status.starts_with("exceeds"));
+    }
+
+    #[test]
+    fn computes_local_5h_and_7d_rolling_quotas_with_burn_eta() {
+        let home = TempHome::new("cage_quota_local");
+        let claude_proj = home.path.join(".claude/projects/demo");
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        // 1M input @ $3/M = $3.00 at 09:30Z, queried at 10:30Z with block_limit_usd = 4.0 -> 75% (warning)
+        let ev_line = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-01T09:30:00Z",
+            "cwd": "/tmp/demo",
+            "message": {
+                "id": "m1",
+                "model": "claude-sonnet-4-5",
+                "usage": { "input_tokens": 1_000_000, "output_tokens": 0 }
+            }
+        });
+        std::fs::write(claude_proj.join("s1.jsonl"), format!("{ev_line}\n")).unwrap();
+
+        let cfg = CageConfig {
+            block_limit_usd: 4.0,
+            monthly_budget_usd: 10.0,
+            ..CageConfig::default()
+        };
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let quotas = collect_subscription_quotas_in(&home.path, &cfg, &[], now, false);
+
+        let q5h = quotas
+            .iter()
+            .find(|q| q.provider == "Claude Code" && q.window_label == "5h")
+            .unwrap();
+        assert!((q5h.used_pct - 75.0).abs() < 0.01);
+        assert!((q5h.remaining_pct - 25.0).abs() < 0.01);
+        // Block floored to 09:00Z -> ends 14:00Z -> 3h30m = 12600s left
+        assert_eq!(q5h.reset_in_secs, 12600);
+        assert!(q5h.burn_rate_status.starts_with("warning") || q5h.burn_rate_status.starts_with("exceeds"));
+
+        let q7d = quotas
+            .iter()
+            .find(|q| q.window_label == "7d")
+            .unwrap();
+        assert!((q7d.used_pct - 30.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn codex_null_resets_at_and_negative_resets_in_seconds_handled_correctly() {
+        let home = TempHome::new("cage_quota_codex_resets");
+        let sess_dir = home.path.join(".codex/sessions/2026/12/01");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let ev_ts = "2026-12-01T10:00:00Z";
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:16:40Z") // +1000s
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let line = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": ev_ts,
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "plan_type": "pro",
+                    "primary": {
+                        "used_percent": 40.0,
+                        "resets_at": null,
+                        "resets_in_seconds": 7200,
+                        "window_minutes": 300
+                    },
+                    "secondary": {
+                        "used_percent": 150.0,
+                        "resets_in_seconds": -30,
+                        "window_minutes": 10080
+                    }
+                }
+            }
+        });
+        std::fs::write(sess_dir.join("r1.jsonl"), format!("{line}\n")).unwrap();
+
+        let quotas =
+            collect_subscription_quotas_in(&home.path, &CageConfig::default(), &[], now, false);
+        let codex: Vec<_> = quotas
+            .iter()
+            .filter(|q| q.provider == "Codex CLI")
+            .collect();
+        assert_eq!(codex.len(), 2);
+
+        // resets_at: null falls through to resets_in_seconds: 7200 - 1000 = 6200s
+        assert_eq!(codex[0].window_label, "5h");
+        assert!((codex[0].used_pct - 40.0).abs() < 0.01);
+        assert_eq!(codex[0].reset_in_secs, 6200);
+
+        // negative resets_in_seconds clamps reset_in_secs to 0 (not +10080m) and used_pct to 100.0
+        assert_eq!(codex[1].window_label, "7d");
+        assert!((codex[1].used_pct - 100.0).abs() < 0.01);
+        assert_eq!(codex[1].reset_in_secs, 0);
+    }
+
+    #[test]
+    fn codex_picks_newest_event_timestamp_across_multiple_recent_files() {
+        let home = TempHome::new("cage_quota_codex_multi");
+        let sess_dir = home.path.join(".codex/sessions/2026/12/01");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+
+        let now = DateTime::parse_from_rfc3339("2026-12-01T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let newer_ev = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-01T11:55:00Z",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "primary": { "used_percent": 77.0, "resets_in_seconds": 3600, "window_minutes": 300 }
+                }
+            }
+        });
+        let older_ev = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-01T08:00:00Z",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "primary": { "used_percent": 12.0, "resets_in_seconds": 3600, "window_minutes": 300 }
+                }
+            }
+        });
+
+        let newer_path = sess_dir.join("newer_event.jsonl");
+        let older_path = sess_dir.join("older_event.jsonl");
+        std::fs::write(&newer_path, format!("{newer_ev}\n")).unwrap();
+        std::fs::write(&older_path, format!("{older_ev}\n")).unwrap();
+
+        // Give newer_event.jsonl an older mtime than older_event.jsonl
+        let t_old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let t_new = std::time::SystemTime::now();
+        File::options()
+            .write(true)
+            .open(&newer_path)
+            .unwrap()
+            .set_modified(t_old)
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&older_path)
+            .unwrap()
+            .set_modified(t_new)
+            .unwrap();
+
+        let quotas =
+            collect_subscription_quotas_in(&home.path, &CageConfig::default(), &[], now, false);
+        let codex = quotas.iter().find(|q| q.provider == "Codex CLI").unwrap();
+        assert!((codex.used_pct - 77.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_claude_oauth_usage_json_offline_for_five_hour_and_seven_day() {
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let body = serde_json::json!({
+            "five_hour": {
+                "utilization": 75.0,
+                "resets_at": "2026-12-01T11:00:00Z"
+            },
+            "seven_day": {
+                "utilization": 92.5,
+                "resets_at": "2026-12-03T10:00:00Z"
+            }
+        })
+        .to_string();
+
+        let quotas = parse_claude_oauth_usage_json(&body, now);
+        assert_eq!(quotas.len(), 2);
+
+        assert_eq!(quotas[0].provider, "Claude Code");
+        assert_eq!(quotas[0].window_label, "5h");
+        assert!((quotas[0].used_pct - 75.0).abs() < 0.01);
+        assert!((quotas[0].remaining_pct - 25.0).abs() < 0.01);
+        assert_eq!(quotas[0].reset_in_secs, 3600);
+        assert_eq!(quotas[0].source, "anthropic_oauth");
+        assert!(quotas[0].burn_rate_status.starts_with("warning"));
+
+        assert_eq!(quotas[1].window_label, "7d");
+        assert!((quotas[1].used_pct - 92.5).abs() < 0.01);
+        assert!((quotas[1].remaining_pct - 7.5).abs() < 0.01);
+        assert_eq!(quotas[1].reset_in_secs, 172_800);
+        assert!(quotas[1].burn_rate_status.starts_with("exceeds"));
+
+        // Invalid JSON returns empty without panic
+        assert!(parse_claude_oauth_usage_json("{bad", now).is_empty());
+    }
+
+    #[test]
+    fn local_5h_block_labels_non_claude_events_accurately() {
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ev_ts = DateTime::parse_from_rfc3339("2026-12-01T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let events = vec![UsageEvent {
+            session_id: "cur-1".into(),
+            source: "Cursor".into(),
+            model: "claude-sonnet-4-5".into(),
+            project: "demo".into(),
+            timestamp: ev_ts,
+            date: ev_ts.date_naive(),
+            input_tokens: 500_000,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            dedup_id: None,
+        }];
+        let quotas = collect_local_window_quotas(&events, &CageConfig::default(), now, false);
+        let q5h = quotas.iter().find(|q| q.window_label == "5h").unwrap();
+        assert_eq!(q5h.provider, "Local 5h Block");
+    }
+
+    #[test]
+    fn handles_extreme_codex_reset_seconds_and_window_minutes_without_panic() {
+        let home = TempHome::new("extreme_codex");
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let sess_dir = home.path.join(".codex").join("sessions").join("2026").join("12").join("01");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let ev = serde_json::json!({
+            "type": "event_msg",
+            "timestamp": "2026-12-01T09:55:00Z",
+            "payload": {
+                "type": "token_count",
+                "rate_limits": {
+                    "primary": { "used_percent": 40.0, "resets_in_seconds": 1e20 },
+                    "secondary": { "used_percent": 20.0, "window_minutes": u64::MAX }
+                }
+            }
+        });
+        std::fs::write(sess_dir.join("extreme.jsonl"), format!("{ev}\n")).unwrap();
+
+        let quotas =
+            collect_subscription_quotas_in(&home.path, &CageConfig::default(), &[], now, false);
+        let primary = quotas
+            .iter()
+            .find(|q| q.provider == "Codex CLI" && q.window_label == "5h")
+            .unwrap();
+        assert!(primary.reset_in_secs > 0);
+        assert!(!primary.reset_at_iso.is_empty());
+
+        let secondary = quotas
+            .iter()
+            .find(|q| q.provider == "Codex CLI" && q.window_label != "5h")
+            .unwrap();
+        assert!(secondary.reset_in_secs > 0);
+        assert!(!secondary.reset_at_iso.is_empty());
+    }
+}

@@ -45,3 +45,39 @@ jobs:
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile || pnpm install
       - run: pnpm run build
+
+  desktop-tauri:
+    name: Desktop Tauri Clippy, Tests & Packaging Lint
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Build desktop frontend dist
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile || pnpm install
+          pnpm run build
+      - name: Run Desktop Tauri Clippy
+        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol --all-targets -- -D warnings
+      - name: Run Desktop Tauri Tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Validate Homebrew & install script syntax
+        run: |
+          ruby -c packaging/homebrew/cage.rb
+          ruby -c packaging/homebrew/Casks/cage.rb
+          sh -n packaging/install.sh

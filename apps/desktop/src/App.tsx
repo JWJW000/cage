@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
   ArrowUpCircle,
@@ -19,11 +20,16 @@ import {
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import {
   buildDemoAgentUninstallPlan,
+  DEMO_ATTENTION_EVENTS,
+  DEMO_COST_ALL,
   DEMO_LICENSE,
   DEMO_LLM_PRESETS,
   DEMO_LOCAL_IMPORT_SOURCES,
+  DEMO_MCP_SECURITY_REPORT,
   DEMO_MEMORY_DETAIL,
+  DEMO_ORPHANS,
   DEMO_SNAPSHOT,
+  DEMO_SUBSCRIPTION_QUOTAS,
   DEMO_UPDATE_INFO,
 } from "./demoData";
 import type {
@@ -31,18 +37,23 @@ import type {
   AgentUninstallResult,
   AppUpdateInfo,
   AppUpdateInstallResult,
+  AttentionEvent,
   BatchFixItem,
   CageConfig,
+  CageMcpStatusOverview,
   CleanResult,
   CleanerReport,
+  CostExportResult,
   CostReport,
   CrossFileSyncCandidate,
   CrossFileSyncItem,
   DetectedAgent,
+  GuardEvent,
   GuardRuleInfo,
   GuardVerdict,
   HookInstallResult,
   GraphReportExportResult,
+  ImpactReport,
   KillResult,
   LicenseState,
   LlmFetchModelsResult,
@@ -54,23 +65,35 @@ import type {
   LocalImportSource,
   ManagedMcpServer,
   McpActionResult,
+  McpPinRecord,
+  McpSecurityReport,
   McpSyncResult,
   McpUninstallResult,
   MemoryFactAnalysis,
+  MemoryGitHookResult,
+  MemoryGitHookStatus,
   MemoryLineEditResult,
   MemoryMutationResult,
   MemoryQueryAnswer,
   MemoryRewriteDraft,
+  ModelPricingOverride,
+  ModelPricingOverrideInput,
+  OrphanCleanupResult,
+  OrphanProcess,
   ProjectMemoryDetail,
+  RuleSyncPlan,
   SkillRuleItem,
   SkillUninstallResult,
   StatusSnapshot,
+  SubscriptionQuota,
+  TrayPopoverState,
 } from "./types";
 import { fmtBytes, fmtMoney } from "./utils";
 import { BillingView } from "./views/BillingView";
 import { GuardCleanerView, type GuardTab } from "./views/GuardCleanerView";
 import { McpSkillsView } from "./views/McpSkillsView";
 import { MemoryView } from "./views/MemoryView";
+import { MenuBarPopover } from "./views/MenuBarPopover";
 import { OverviewView } from "./views/OverviewView";
 import { RuntimeView } from "./views/RuntimeView";
 import { SettingsView, type SettingsTab, type ThemeMode } from "./views/SettingsView";
@@ -98,6 +121,9 @@ const IS_DEMO =
   !IS_TAURI &&
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("demo") === "1";
+const IS_POPOVER =
+  typeof window !== "undefined" &&
+  new URLSearchParams(window.location.search).get("view") === "popover";
 
 function loadSavedTheme(): ThemeMode {
   if (typeof window === "undefined") return "dark";
@@ -117,11 +143,57 @@ function resolveEffectiveTheme(mode: ThemeMode): "dark" | "light" {
 }
 
 export default function App() {
-  const [view, setView] = useState<ViewId>("overview");
   const [theme, setTheme] = useState<ThemeMode>(loadSavedTheme);
   const [effectiveTheme, setEffectiveTheme] = useState<"dark" | "light">(() =>
     resolveEffectiveTheme(loadSavedTheme())
   );
+
+  // Theme application + OS media listener
+  useEffect(() => {
+    const apply = () => {
+      const eff = resolveEffectiveTheme(theme);
+      setEffectiveTheme(eff);
+      document.documentElement.dataset.theme = eff;
+    };
+    apply();
+    window.localStorage.setItem("cage.theme", theme);
+    if (theme !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const listener = () => apply();
+    mq.addEventListener("change", listener);
+    return () => mq.removeEventListener("change", listener);
+  }, [theme]);
+
+  if (IS_POPOVER) {
+    return (
+      <MenuBarPopover
+        isDemo={IS_DEMO}
+        isTauri={IS_TAURI}
+        effectiveTheme={effectiveTheme}
+        onToggleTheme={() => setTheme(effectiveTheme === "dark" ? "light" : "dark")}
+      />
+    );
+  }
+
+  return (
+    <MainApp
+      theme={theme}
+      effectiveTheme={effectiveTheme}
+      onThemeChange={setTheme}
+    />
+  );
+}
+
+function MainApp({
+  theme,
+  effectiveTheme,
+  onThemeChange: setTheme,
+}: {
+  theme: ThemeMode;
+  effectiveTheme: "dark" | "light";
+  onThemeChange: (t: ThemeMode) => void;
+}) {
+  const [view, setView] = useState<ViewId>("overview");
 
   const [status, setStatus] = useState<StatusSnapshot | null>(() =>
     IS_DEMO ? DEMO_SNAPSHOT : null
@@ -129,6 +201,20 @@ export default function App() {
   const [license, setLicense] = useState<LicenseState | null>(() =>
     IS_DEMO ? DEMO_LICENSE : null
   );
+  const [quotas, setQuotas] = useState<SubscriptionQuota[]>(() =>
+    IS_DEMO ? DEMO_SUBSCRIPTION_QUOTAS : []
+  );
+  const [orphans, setOrphans] = useState<OrphanProcess[]>(() =>
+    IS_DEMO ? DEMO_ORPHANS : []
+  );
+  const [attentionEvents, setAttentionEvents] = useState<AttentionEvent[]>(() =>
+    IS_DEMO ? DEMO_ATTENTION_EVENTS : []
+  );
+  const [mcpSecurity, setMcpSecurity] = useState<McpSecurityReport | null>(() =>
+    IS_DEMO ? DEMO_MCP_SECURITY_REPORT : null
+  );
+  const [probingMcp, setProbingMcp] = useState(false);
+  const [pinningKey, setPinningKey] = useState<string | null>(null);
   const [costWindow, setCostWindow] = useState<string>("30");
   const [allCostReport, setAllCostReport] = useState<CostReport | null>(null);
   const [guardVerdict, setGuardVerdict] = useState<GuardVerdict | null>(null);
@@ -157,6 +243,75 @@ export default function App() {
   );
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [cageMcpStatus, setCageMcpStatus] = useState<CageMcpStatusOverview | null>(() =>
+    IS_DEMO
+      ? {
+          cli_bin: "/usr/local/bin/cage",
+          cli_found: true,
+          targets: [
+            {
+              agent_id: "claude",
+              label: "Claude Code",
+              config_path: "~/.claude.json",
+              config_exists: true,
+              registered: true,
+              enabled: true,
+            },
+            {
+              agent_id: "codex",
+              label: "Codex CLI",
+              config_path: "~/.codex/config.toml",
+              config_exists: true,
+              registered: false,
+              enabled: false,
+            },
+            {
+              agent_id: "cursor",
+              label: "Cursor",
+              config_path: "~/.cursor/mcp.json",
+              config_exists: true,
+              registered: false,
+              enabled: false,
+            },
+            {
+              agent_id: "opencode",
+              label: "OpenCode",
+              config_path: "~/.config/opencode/opencode.json",
+              config_exists: true,
+              registered: false,
+              enabled: false,
+            },
+            {
+              agent_id: "gemini",
+              label: "Gemini CLI",
+              config_path: "~/.gemini/settings.json",
+              config_exists: true,
+              registered: false,
+              enabled: false,
+            },
+          ],
+        }
+      : null
+  );
+  const [registeringCageMcp, setRegisteringCageMcp] = useState(false);
+  const [cageCliPath, setCageCliPath] = useState<string | null>(() =>
+    IS_DEMO ? "/usr/local/bin/cage" : null
+  );
+  const [installingCli, setInstallingCli] = useState(false);
+  const [gitHookStatus, setGitHookStatus] = useState<MemoryGitHookStatus | null>(() =>
+    IS_DEMO
+      ? {
+          project_path: DEMO_SNAPSHOT.memory_overview.projects[0]?.path ?? "",
+          is_git_repo: true,
+          hook_path: ".git/hooks/post-commit",
+          installed: false,
+          has_other_hooks: false,
+          cli_bin: "/usr/local/bin/cage",
+          graph_report_tracked: true,
+        }
+      : null
+  );
+  const [togglingGitHook, setTogglingGitHook] = useState(false);
 
   const toastTimer = useRef<number | null>(null);
   const configSaveTimer = useRef<number | null>(null);
@@ -182,22 +337,6 @@ export default function App() {
     },
     []
   );
-
-  // Theme application + OS media listener
-  useEffect(() => {
-    const apply = () => {
-      const eff = resolveEffectiveTheme(theme);
-      setEffectiveTheme(eff);
-      document.documentElement.dataset.theme = eff;
-    };
-    apply();
-    window.localStorage.setItem("cage.theme", theme);
-    if (theme !== "system" || !window.matchMedia) return;
-    const mq = window.matchMedia("(prefers-color-scheme: dark)");
-    const listener = () => apply();
-    mq.addEventListener("change", listener);
-    return () => mq.removeEventListener("change", listener);
-  }, [theme]);
 
   const loadProjectMemory = useCallback(
     async (projectPath: string) => {
@@ -231,12 +370,21 @@ export default function App() {
       refreshInFlightRef.current = true;
       if (!silent) setRefreshing(true);
       try {
-        const [snap, lic] = await Promise.all([
+        const [snap, lic, pop, qList] = await Promise.all([
           invoke<StatusSnapshot>("get_status", { forceRefresh }),
           invoke<LicenseState>("get_license"),
+          invoke<TrayPopoverState>("get_tray_popover_state").catch(() => null),
+          invoke<SubscriptionQuota[]>("get_subscription_quotas").catch(() => null),
         ]);
         setStatus(snap);
         setLicense(lic);
+        if (pop) {
+          setAttentionEvents(pop.attention_events);
+          setOrphans(pop.orphans);
+        }
+        if (qList) {
+          setQuotas(qList);
+        }
         if (!selectedProjectPathRef.current && snap.memory_overview.projects.length > 0) {
           setSelectedProjectPath(snap.memory_overview.projects[0].path);
         }
@@ -283,12 +431,54 @@ export default function App() {
     };
   }, [refresh]);
 
+  // Real-time Tauri event listeners for attention alerts and DLP guard events
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    let unsubs: Array<() => void> = [];
+    let cancelled = false;
+    Promise.all([
+      listen<AttentionEvent>("cage://attention", (ev) => {
+        setAttentionEvents((prev) =>
+          prev.some((x) => x.id === ev.payload.id) ? prev : [ev.payload, ...prev].slice(0, 20)
+        );
+        showToast(`${ev.payload.agent} · ${ev.payload.message}`, "info");
+      }),
+      listen<number>("cage://attention-changed", () => {
+        invoke<TrayPopoverState>("get_tray_popover_state")
+          .then((pop) => setAttentionEvents(pop.attention_events))
+          .catch(() => {});
+      }),
+      listen<GuardEvent>("cage://guard-event", (ev) => {
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                guard_events: [ev.payload, ...prev.guard_events].slice(0, 50),
+              }
+            : prev
+        );
+      }),
+    ])
+      .then((fns) => {
+        if (cancelled) {
+          fns.forEach((u) => u());
+        } else {
+          unsubs = fns;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unsubs.forEach((u) => u());
+    };
+  }, [showToast]);
+
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
       if (IS_DEMO) {
         setUpdateInfo(DEMO_UPDATE_INFO);
         if (!silent) {
-          showToast(`发现新版本 v${DEMO_UPDATE_INFO.latest_version}（演示）`, "info");
+          showToast(`发现新版本 v${DEMO_UPDATE_INFO.latest_version}`, "info");
         }
         return;
       }
@@ -301,7 +491,7 @@ export default function App() {
           showToast(
             info.has_update
               ? `发现新版本 v${info.latest_version}，可在「设置与授权 → 软件更新」一键升级`
-              : `当前已是最新版本 (v${info.current_version})`,
+              : `当前已是最新版本 · v${info.current_version}`,
             info.has_update ? "info" : "ok"
           );
         }
@@ -319,8 +509,8 @@ export default function App() {
       if (IS_DEMO) {
         showToast(
           dryRun
-            ? "演练预览：将下载 Cage-v0.4.1-macos-arm64.app.tar.gz、校验 SHA256 并备份旧版后原地更新"
-            : "演示模式：已通过 SHA256 校验并完成应用内更新",
+            ? "预览：将下载并更新至 v0.5.0"
+            : "已完成应用内更新",
           dryRun ? "info" : "ok"
         );
         if (!dryRun) {
@@ -369,12 +559,36 @@ export default function App() {
     return () => window.clearTimeout(t);
   }, [handleCheckUpdate]);
 
-  // Load selected project memory whenever switching to MemoryView or picking a project
+  // Load selected project memory & git hook status whenever switching to MemoryView or picking a project
   useEffect(() => {
     if (view === "memory" && selectedProjectPath) {
       loadProjectMemory(selectedProjectPath);
+      if (!IS_DEMO && IS_TAURI && selectedProjectPath !== "__global__") {
+        invoke<MemoryGitHookStatus>("get_memory_git_hook_status", {
+          projectPath: selectedProjectPath,
+        })
+          .then(setGitHookStatus)
+          .catch(() => setGitHookStatus(null));
+      } else if (selectedProjectPath === "__global__") {
+        setGitHookStatus(null);
+      }
     }
   }, [view, selectedProjectPath, loadProjectMemory]);
+
+  // Load Cage built-in MCP registration status & CLI binary path
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    if (view === "mcp" || view === "memory") {
+      invoke<CageMcpStatusOverview>("get_cage_mcp_status")
+        .then(setCageMcpStatus)
+        .catch(() => {});
+    }
+    if (view === "settings") {
+      invoke<string | null>("get_cage_cli_path")
+        .then(setCageCliPath)
+        .catch(() => {});
+    }
+  }, [view]);
 
   // Global macOS keyboard shortcuts
   useEffect(() => {
@@ -440,16 +654,42 @@ export default function App() {
   const handleWindowChange = useCallback(
     async (win: string) => {
       setCostWindow(win);
-      if (win === "all" && !IS_DEMO && IS_TAURI) {
-        try {
-          const allCost = await invoke<CostReport>("get_cost", { days: null });
-          setAllCostReport(allCost);
-        } catch (e) {
-          showToast(`读取全部历史失败：${String(e)}`, "err");
+      if (win === "all") {
+        if (IS_DEMO) {
+          setAllCostReport(DEMO_COST_ALL);
+          return;
+        }
+        if (IS_TAURI) {
+          try {
+            const allCost = await invoke<CostReport>("get_cost", { days: null });
+            setAllCostReport(allCost);
+          } catch (e) {
+            showToast(`读取全部历史失败：${String(e)}`, "err");
+          }
         }
       }
     },
     [showToast]
+  );
+
+  const handleExportCost = useCallback(
+    async (format: "csv" | "json") => {
+      if (!IS_TAURI || IS_DEMO) return;
+      const win = costWindow === "all" ? "all" : `${costWindow}d`;
+      const stamp = new Date().toISOString().slice(0, 10);
+      const outputPath = `~/Downloads/cage-cost-${win}-${stamp}.${format}`;
+      try {
+        const res = await invoke<CostExportResult>("export_cost_report", {
+          window: win,
+          format,
+          outputPath,
+        });
+        showToast(`已导出至 ${res.written_path ?? res.file_name}`);
+      } catch (e) {
+        showToast(`导出账单失败：${String(e)}`, "err");
+      }
+    },
+    [costWindow, showToast]
   );
 
   // Config updates: instant local UI update + 350ms debounced IPC write (prevents keystroke thrashing)
@@ -478,7 +718,7 @@ export default function App() {
 
   const handleRescanCaches = useCallback(async () => {
     if (IS_DEMO) {
-      showToast("演示模式：已重新扫描本地缓存", "info");
+      showToast("已重新扫描本地缓存", "info");
       return;
     }
     if (!IS_TAURI) return;
@@ -486,7 +726,7 @@ export default function App() {
     try {
       const report = await invoke<CleanerReport>("scan_dev_caches");
       setStatus((prev) => (prev ? { ...prev, cleaner: report } : prev));
-      showToast(`缓存扫描完成：发现 ${report.items.length} 项（${fmtBytes(report.total_reclaimable_bytes)}）`);
+      showToast(`缓存扫描完成 · ${report.items.length} 项 · ${fmtBytes(report.total_reclaimable_bytes)}`);
     } catch (e) {
       showToast(`扫描缓存失败：${String(e)}`, "err");
     } finally {
@@ -548,7 +788,7 @@ export default function App() {
   const handleDistillWithLlm = useCallback(async () => {
     if (!selectedProjectPath) return;
     if (IS_DEMO) {
-      showToast("演示模式：已展示 AI 深度提炼后的关键记忆", "info");
+      showToast("已展示 AI 深度提炼后的关键记忆", "info");
       return;
     }
     setDistilling(true);
@@ -996,7 +1236,7 @@ export default function App() {
               "这条英文规范包含两层要求：前端使用 TS/JS 编写、与 Go gRPC 协议对齐。经核验，仓库中已不存在 `frontend/web/legacy_src/`，实际前端代码位于 `frontend/` 目录。",
             recommended_action: "rewrite",
             recommended_direction:
-              "保留 TS/JS 与 Go gRPC 同步约束，将路径修正为当前真实的 `frontend/src/`（或按实际目录调整）。",
+              "保留 TS/JS 与 Go gRPC 同步约束，将路径修正为当前真实的 `frontend/src/`。",
             model_used: "DeepSeek / deepseek-reasoner",
             latency_ms: 528,
           };
@@ -1074,7 +1314,7 @@ export default function App() {
             suggested = `- The matching Web-side logic must be written in ${strictTs ? "TypeScript" : "TS/JS"} under \`${targetPath}\` and stay aligned with Go gRPC schemas.`;
             zhPreview = `对应的 Web 端逻辑必须使用 ${strictTs ? "TypeScript" : "TS/JS"} 编写在 \`${targetPath}\` 目录下，并与 Go gRPC Schema 保持一致。`;
             reason = instr
-              ? `已按你的意见保留英文并更新路径为 ${targetPath}${strictTs ? "（限定 TypeScript）" : ""}`
+              ? `已保留英文并将路径更新为 ${targetPath}${strictTs ? " · 限定 TypeScript" : ""}`
               : `已将失效路径更新为 ${targetPath} 并保留英文原文结构`;
           }
         } else if (f?.suggested_fix && !instr) {
@@ -1085,7 +1325,7 @@ export default function App() {
           suggested = pathMatch
             ? base.replace(/`[^`]+\/[^`]+`/, `\`${pathMatch[1]}\``)
             : instr
-            ? `${base.replace(/[。.]$/, "")}（${instr.slice(0, 32)}）。`
+            ? `${base.replace(/[。.]$/, "")} · ${instr.slice(0, 32)}。`
             : `${base.replace(/[。.]$/, "")}，并与当前仓库结构保持一致。`;
           zhPreview = suggested.replace(/^[-*]\s*/, "");
           reason = instr ? `已按意见「${instr.slice(0, 24)}」改写` : "已结合仓库事实改写";
@@ -1359,11 +1599,285 @@ export default function App() {
     [selectedProjectPath, showToast, loadProjectMemory]
   );
 
+  const handleRegisterCageMcp = useCallback(
+    async (agentId: string) => {
+      if (IS_DEMO) {
+        setCageMcpStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                targets: prev.targets.map((t) =>
+                  agentId === "all" || t.agent_id === agentId
+                    ? { ...t, registered: true, enabled: true }
+                    : t
+                ),
+              }
+            : prev
+        );
+        showToast(
+          agentId === "all"
+            ? "已向全部本机 Agent 注册 Cage 本地记忆 MCP"
+            : `已向 ${agentId} 注册 Cage 本地记忆 MCP`
+        );
+        return;
+      }
+      setRegisteringCageMcp(true);
+      try {
+        const results = await invoke<McpActionResult[]>("register_cage_mcp", {
+          agentId,
+          dryRun: false,
+        });
+        showToast(
+          results.length === 1
+            ? results[0].message
+            : `已向 ${results.length} 个 Agent 注册 Cage 本地记忆 MCP`
+        );
+        const st = await invoke<CageMcpStatusOverview>("get_cage_mcp_status");
+        setCageMcpStatus(st);
+        await refresh(true);
+      } catch (e) {
+        showToast(`注册 Cage MCP 失败：${String(e)}`, "err");
+      } finally {
+        setRegisteringCageMcp(false);
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handleInstallCli = useCallback(async () => {
+    if (IS_DEMO) {
+      setCageCliPath("/usr/local/bin/cage");
+      showToast("已将 cage CLI 链接至 /usr/local/bin/cage");
+      return;
+    }
+    setInstallingCli(true);
+    try {
+      const msg = await invoke<string>("install_cage_cli_to_path");
+      showToast(msg);
+      const p = await invoke<string | null>("get_cage_cli_path");
+      setCageCliPath(p);
+    } catch (e) {
+      showToast(`安装 CLI 失败：${String(e)}`, "err");
+    } finally {
+      setInstallingCli(false);
+    }
+  }, [showToast]);
+
+  const handleTraceImpact = useCallback(
+    async (target: string): Promise<ImpactReport | null> => {
+      if (!selectedProjectPath || !target.trim()) return null;
+      if (IS_DEMO) {
+        return {
+          query: target,
+          matched_files: [target.includes("/") ? target : `crates/cage-core/src/${target}`],
+          direct_dependents: [
+            {
+              path: "crates/cage-core/src/memory_qa.rs",
+              community_label: "crates/cage-core",
+              hop: 1,
+              in_degree: 3,
+              symbols: ["query_project_memory"],
+              via: target,
+            },
+            {
+              path: "crates/cage-core/src/mcp_server.rs",
+              community_label: "crates/cage-core",
+              hop: 1,
+              in_degree: 2,
+              symbols: ["serve_stdio", "handle_jsonrpc_message"],
+              via: target,
+            },
+            {
+              path: "apps/desktop/src-tauri/src/lib.rs",
+              community_label: "apps/desktop",
+              hop: 1,
+              in_degree: 1,
+              symbols: ["run"],
+              via: target,
+            },
+          ],
+          transitive_dependents: [
+            {
+              path: "crates/cage-cli/src/main.rs",
+              community_label: "crates/cage-cli",
+              hop: 2,
+              in_degree: 0,
+              symbols: ["main"],
+              via: "crates/cage-core/src/mcp_server.rs",
+            },
+          ],
+          direct_dependencies: [
+            {
+              path: "crates/cage-core/src/memory_graph.rs",
+              community_label: "crates/cage-core",
+              hop: 1,
+              in_degree: 4,
+              symbols: ["analyze_code_architecture", "trace_code_impact"],
+              via: target,
+            },
+          ],
+          affected_communities: ["apps/desktop", "crates/cage-cli", "crates/cage-core"],
+          total_blast_radius: 4,
+          risk_level: "high",
+          risk_reason: "高耦合节点，直接被 3 个文件依赖、间接波及 1 个文件",
+          is_god_node: true,
+          related_facts: (memoryDetail?.facts ?? []).slice(0, 2).map((f) => ({
+            id: f.id,
+            title: f.title,
+            status: f.status,
+            source_label: f.source_label,
+            line_number: f.line_number,
+          })),
+        };
+      }
+      try {
+        return await invoke<ImpactReport>("trace_project_impact", {
+          projectPath: selectedProjectPath,
+          target,
+        });
+      } catch (e) {
+        showToast(`影响半径分析失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [memoryDetail?.facts, selectedProjectPath, showToast]
+  );
+
+  const handlePreviewRuleSync = useCallback(
+    async (canonicalRelPath: string | null): Promise<RuleSyncPlan | null> => {
+      if (!selectedProjectPath || selectedProjectPath === "__global__") return null;
+      if (IS_DEMO) {
+        const canon = canonicalRelPath ?? "AGENTS.md";
+        return {
+          project_path: selectedProjectPath,
+          canonical_rel_path: canon,
+          canonical_exists: true,
+          canonical_line_count: 68,
+          available_sources: ["AGENTS.md", "CLAUDE.md", "PROJECT_MEMORY.md"],
+          targets: [
+            {
+              id: "claude",
+              label: "CLAUDE.md",
+              rel_path: "CLAUDE.md",
+              exists: true,
+              already_synced: true,
+              in_sync: false,
+              status: "outdated",
+              changed_lines: 12,
+            },
+            {
+              id: "gemini",
+              label: "GEMINI.md",
+              rel_path: "GEMINI.md",
+              exists: false,
+              already_synced: false,
+              in_sync: false,
+              status: "create",
+              changed_lines: 70,
+            },
+            {
+              id: "cursor",
+              label: "Cursor Rule",
+              rel_path: ".cursor/rules/cage-synced.mdc",
+              exists: true,
+              already_synced: true,
+              in_sync: true,
+              status: "in_sync",
+              changed_lines: 0,
+            },
+            {
+              id: "copilot",
+              label: "Copilot Instructions",
+              rel_path: ".github/copilot-instructions.md",
+              exists: false,
+              already_synced: false,
+              in_sync: false,
+              status: "create",
+              changed_lines: 70,
+            },
+          ].filter((t) => t.rel_path !== canon),
+        };
+      }
+      try {
+        return await invoke<RuleSyncPlan>("preview_rule_sync", {
+          projectPath: selectedProjectPath,
+          canonicalRelPath,
+        });
+      } catch (e) {
+        showToast(`规则同步预览失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [selectedProjectPath, showToast]
+  );
+
+  const handleApplyRuleSync = useCallback(
+    async (
+      canonicalRelPath: string | null,
+      targetIds: string[],
+      dryRun: boolean
+    ): Promise<boolean> => {
+      if (!selectedProjectPath) return false;
+      if (IS_DEMO) {
+        showToast(`已从 ${canonicalRelPath ?? "AGENTS.md"} 同步 ${targetIds.length} 份规则文件`);
+        return true;
+      }
+      try {
+        const res = await invoke<MemoryMutationResult>("apply_rule_sync", {
+          projectPath: selectedProjectPath,
+          canonicalRelPath,
+          targetIds,
+          dryRun,
+        });
+        showToast(res.message, "ok", res.undo_id ?? undefined);
+        await loadProjectMemory(selectedProjectPath);
+        await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`规则同步失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [loadProjectMemory, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleToggleGitHook = useCallback(
+    async (install: boolean) => {
+      if (!selectedProjectPath) return;
+      if (IS_DEMO) {
+        setGitHookStatus((prev) => (prev ? { ...prev, installed: install } : prev));
+        showToast(install ? "已安装 post-commit 自动刷新钩子" : "已移除 post-commit 钩子");
+        return;
+      }
+      setTogglingGitHook(true);
+      try {
+        const res = install
+          ? await invoke<MemoryGitHookResult>("install_memory_git_hook", {
+              projectPath: selectedProjectPath,
+              dryRun: false,
+            })
+          : await invoke<MemoryGitHookResult>("uninstall_memory_git_hook", {
+              projectPath: selectedProjectPath,
+            });
+        showToast(res.message);
+        const st = await invoke<MemoryGitHookStatus>("get_memory_git_hook_status", {
+          projectPath: selectedProjectPath,
+        });
+        setGitHookStatus(st);
+      } catch (e) {
+        showToast(`操作 Git 钩子失败：${String(e)}`, "err");
+      } finally {
+        setTogglingGitHook(false);
+      }
+    },
+    [selectedProjectPath, showToast]
+  );
+
   const handleToggleAutostart = useCallback(
     async (enabled: boolean) => {
       if (IS_DEMO) {
         setStatus((prev) => (prev ? { ...prev, autostart_enabled: enabled } : prev));
-        showToast(enabled ? "已开启开机自启（演示）" : "已关闭开机自启（演示）");
+        showToast(enabled ? "已开启开机自启" : "已关闭开机自启");
         return;
       }
       try {
@@ -1379,7 +1893,7 @@ export default function App() {
 
   const handleTestNotify = useCallback(async () => {
     if (IS_DEMO) {
-      showToast("演示模式：已触发模拟桌面通知", "info");
+      showToast("已触发模拟桌面通知", "info");
       return;
     }
     try {
@@ -1422,7 +1936,7 @@ export default function App() {
   const handleDockerAction = useCallback(
     async (id: string, action: "start" | "stop" | "restart") => {
       if (IS_DEMO) {
-        showToast(`演示模式：已执行容器 ${action}`);
+        showToast(`已执行容器 ${action}`);
         return;
       }
       try {
@@ -1438,7 +1952,7 @@ export default function App() {
 
   const handleDockerPrune = useCallback(async () => {
     if (IS_DEMO) {
-      showToast("演示模式：已清理停止的容器");
+      showToast("已清理停止的容器");
       return;
     }
     try {
@@ -1453,7 +1967,19 @@ export default function App() {
   const handleKillPid = useCallback(
     async (pid: number) => {
       if (IS_DEMO) {
-        showToast(`演示模式：已向 PID ${pid} 发送终止信号`);
+        setOrphans((prev) => prev.filter((o) => o.pid !== pid));
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                audit: {
+                  ...prev.audit,
+                  ai_processes: prev.audit.ai_processes.filter((p) => p.pid !== pid),
+                },
+              }
+            : prev
+        );
+        showToast(`已向 PID ${pid} 发送终止信号`);
         return;
       }
       try {
@@ -1462,6 +1988,108 @@ export default function App() {
         await refresh(true);
       } catch (e) {
         showToast(`终止进程失败：${String(e)}`, "err");
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handleCleanupOrphans = useCallback(
+    async (dryRun: boolean, pids?: number[]) => {
+      if (IS_DEMO) {
+        const targets = pids ? orphans.filter((o) => pids.includes(o.pid)) : orphans;
+        if (dryRun) {
+          showToast(`预览：将清理 ${targets.length} 个孤儿进程`, "info");
+          return;
+        }
+        const killedSet = new Set(targets.map((t) => t.pid));
+        setOrphans((prev) => prev.filter((o) => !killedSet.has(o.pid)));
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                audit: {
+                  ...prev.audit,
+                  ai_processes: prev.audit.ai_processes.filter(
+                    (p) => !(p.is_orphan && (pids ? killedSet.has(p.pid) : true))
+                  ),
+                },
+              }
+            : prev
+        );
+        showToast(`已清理 ${targets.length} 个孤儿进程`);
+        return;
+      }
+      try {
+        const res = await invoke<OrphanCleanupResult>("cleanup_orphan_processes", {
+          pids: pids ?? null,
+          dryRun,
+        });
+        showToast(res.message, dryRun ? "info" : "ok");
+        if (!dryRun) await refresh(true);
+      } catch (e) {
+        showToast(`清理孤儿进程失败：${String(e)}`, "err");
+      }
+    },
+    [orphans, refresh, showToast]
+  );
+
+  const handleAckAttention = useCallback(
+    async (id: string) => {
+      if (IS_DEMO) {
+        setAttentionEvents((prev) =>
+          prev.map((ev) => (ev.id === id ? { ...ev, acknowledged: true } : ev))
+        );
+        showToast("已确认提醒");
+        return;
+      }
+      try {
+        await invoke<boolean>("acknowledge_attention_event", { id });
+        await refresh(true);
+      } catch (e) {
+        showToast(`确认提醒失败：${String(e)}`, "err");
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handleClearAttention = useCallback(
+    async (acknowledgedOnly = false) => {
+      if (IS_DEMO) {
+        setAttentionEvents((prev) =>
+          acknowledgedOnly ? prev.filter((e) => !e.acknowledged) : []
+        );
+        showToast("已清空提醒");
+        return;
+      }
+      try {
+        await invoke<number>("clear_attention_events", { acknowledgedOnly });
+        await refresh(true);
+      } catch (e) {
+        showToast(`清空提醒失败：${String(e)}`, "err");
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handleFocusAttention = useCallback(
+    async (ev: AttentionEvent) => {
+      if (IS_DEMO) {
+        setAttentionEvents((prev) =>
+          prev.map((x) => (x.id === ev.id ? { ...x, acknowledged: true } : x))
+        );
+        showToast(`已聚焦 ${ev.agent} · ${ev.project}`);
+        return;
+      }
+      try {
+        const msg = await invoke<string>("focus_attention_target", {
+          cwd: ev.cwd ?? null,
+          agent: ev.agent,
+          eventId: ev.id,
+        });
+        showToast(msg);
+        await refresh(true);
+      } catch (e) {
+        showToast(`聚焦窗口失败：${String(e)}`, "err");
       }
     },
     [refresh, showToast]
@@ -1590,7 +2218,7 @@ export default function App() {
               }
             : prev
         );
-        showToast("已开启 Claude Code 按需加载（ENABLE_TOOL_SEARCH）");
+        showToast("已开启 Claude Code 按需加载");
         return;
       }
       try {
@@ -1604,12 +2232,129 @@ export default function App() {
     [refresh, showToast]
   );
 
+  const handleProbeMcpServers = useCallback(async () => {
+    if (IS_DEMO) {
+      setMcpSecurity((prev) => prev ?? DEMO_MCP_SECURITY_REPORT);
+      const count = (mcpSecurity ?? DEMO_MCP_SECURITY_REPORT).probes.length;
+      showToast(`探测完成 · ${count} 个 MCP 服务`);
+      return;
+    }
+    if (!IS_TAURI) return;
+    setProbingMcp(true);
+    try {
+      const report = await invoke<McpSecurityReport>("probe_mcp_servers", { cwd: null });
+      setMcpSecurity(report);
+      showToast(`探测完成 · ${report.probes.length} 个 MCP 服务`);
+    } catch (e) {
+      showToast(`探测 MCP 失败：${String(e)}`, "err");
+    } finally {
+      setProbingMcp(false);
+    }
+  }, [mcpSecurity, showToast]);
+
+  const handlePinMcpServer = useCallback(
+    async (srv: ManagedMcpServer) => {
+      const key = `${srv.source_id}::${srv.name}`;
+      if (IS_DEMO) {
+        setMcpSecurity((prev) => {
+          const base = prev ?? DEMO_MCP_SECURITY_REPORT;
+          const exists = base.probes.some(
+            (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
+          );
+          const probes = exists
+            ? base.probes.map((p) =>
+                p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
+                  ? { ...p, pin_status: { status: "pinned" as const } }
+                  : p
+              )
+            : [
+                ...base.probes,
+                {
+                  server_name: srv.name,
+                  source: srv.source,
+                  source_id: srv.source_id,
+                  reachable: srv.health === "online",
+                  transport: srv.transport,
+                  tools: [],
+                  schema_bundle_sha256: "demo-pinned",
+                  pin_status: { status: "pinned" as const },
+                  error: null,
+                },
+              ];
+          return { ...base, probes };
+        });
+        showToast(`已锁定「${srv.name}」工具定义`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      const matchedProbe = mcpSecurity?.probes.find(
+        (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
+      );
+      setPinningKey(key);
+      try {
+        await invoke<McpPinRecord>("pin_mcp_server", {
+          source: srv.source_id || srv.source,
+          serverName: srv.name,
+          cwd: matchedProbe?.scope_path ?? null,
+        });
+        showToast(`已锁定「${srv.name}」工具定义`);
+        await handleProbeMcpServers();
+      } catch (e) {
+        showToast(`锁定工具定义失败：${String(e)}`, "err");
+      } finally {
+        setPinningKey(null);
+      }
+    },
+    [handleProbeMcpServers, mcpSecurity, showToast]
+  );
+
+  const handleUnpinMcpServer = useCallback(
+    async (srv: ManagedMcpServer) => {
+      const key = `${srv.source_id}::${srv.name}`;
+      if (IS_DEMO) {
+        setMcpSecurity((prev) =>
+          prev
+            ? {
+                ...prev,
+                probes: prev.probes.map((p) =>
+                  p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
+                    ? { ...p, pin_status: { status: "unpinned" as const } }
+                    : p
+                ),
+              }
+            : prev
+        );
+        showToast(`已解除「${srv.name}」工具定义锁定`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      const matchedProbe = mcpSecurity?.probes.find(
+        (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
+      );
+      setPinningKey(key);
+      try {
+        await invoke<boolean>("unpin_mcp_server", {
+          source: srv.source_id || srv.source,
+          serverName: srv.name,
+          cwd: matchedProbe?.scope_path ?? null,
+        });
+        showToast(`已解除「${srv.name}」工具定义锁定`);
+        await handleProbeMcpServers();
+      } catch (e) {
+        showToast(`解除锁定失败：${String(e)}`, "err");
+      } finally {
+        setPinningKey(null);
+      }
+    },
+    [handleProbeMcpServers, mcpSecurity, showToast]
+  );
+
   const handleUninstallMcp = useCallback(
     async (srv: ManagedMcpServer, dryRun: boolean): Promise<boolean> => {
       if (IS_DEMO) {
         if (dryRun) {
           showToast(
-            `演练预览：将备份 ${srv.config_path} 并移除 ${srv.source} 中的 MCP「${srv.name}」`,
+            `预览：将备份 ${srv.config_path} 并移除 ${srv.source} 中的 MCP「${srv.name}」`,
             "info"
           );
           return true;
@@ -1628,7 +2373,7 @@ export default function App() {
             },
           };
         });
-        showToast(`已从 ${srv.source} 卸载 MCP「${srv.name}」（原配置已自动备份）`);
+        showToast(`已从 ${srv.source} 卸载 MCP「${srv.name}」`);
         return true;
       }
       try {
@@ -1655,8 +2400,8 @@ export default function App() {
         if (dryRun) {
           showToast(
             item.is_symlink
-              ? `演练预览：将仅解除软链 ${targetPath}（源目录保持不动）`
-              : `演练预览：将「${item.name}」移入 ~/.config/cage/trash/skills/（可恢复）`,
+              ? `预览：将解除软链 ${targetPath}`
+              : `预览：将「${item.name}」移入回收站`,
             "info"
           );
           return true;
@@ -1673,8 +2418,8 @@ export default function App() {
         });
         showToast(
           item.is_symlink
-            ? `已解除软链技能「${item.name}」（源目录未受影响）`
-            : `已卸载「${item.name}」并安全移入 Cage 回收站`
+            ? `已解除软链技能「${item.name}」`
+            : `已卸载「${item.name}」并移入回收站`
         );
         return true;
       }
@@ -1717,7 +2462,9 @@ export default function App() {
       if (IS_DEMO) {
         if (dryRun) {
           showToast(
-            `演练预览：将为「${agent.name}」卸载程序${removeConfig ? "及专属配置目录" : "（保留配置目录）"}`,
+            removeConfig
+              ? `预览：将卸载「${agent.name}」程序与配置`
+              : `预览：将仅卸载「${agent.name}」程序`,
             "info"
           );
           return true;
@@ -1729,7 +2476,7 @@ export default function App() {
             detected_agents: prev.detected_agents.filter((a) => a.id !== agent.id),
           };
         });
-        showToast(`已完成「${agent.name}」卸载（已移入 Cage 回收站可恢复）`);
+        showToast(`已卸载「${agent.name}」`);
         return true;
       }
       try {
@@ -1753,7 +2500,55 @@ export default function App() {
   const handleCheckCommand = useCallback(
     async (command: string) => {
       if (IS_DEMO) {
-        const danger = /(rm\s+-rf|curl.*\|\s*(sh|bash)|git\s+push.*--force|chmod\s+777)/i.test(command);
+        const maskToken = (raw: string) =>
+          raw.length <= 8 ? "••••" : `${raw.slice(0, 4)}••••${raw.slice(-4)}`;
+        const keyMatch = command.match(/(sk-ant-[A-Za-z0-9_-]{6,}|sk-proj-[A-Za-z0-9_-]{6,}|gh[pous]_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,})/);
+        if (keyMatch) {
+          setGuardVerdict({
+            decision: "block",
+            rule_id: "CAGE-010",
+            reason: "检测到 AI 或云服务密钥，已触发密钥防泄露阻断。",
+            matched_excerpt: maskToken(keyMatch[1]),
+          });
+          return;
+        }
+        if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(command) || /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}/.test(command)) {
+          setGuardVerdict({
+            decision: "block",
+            rule_id: "CAGE-011",
+            reason: "检测到私钥块或完整令牌，已触发密钥防泄露阻断。",
+            matched_excerpt: "-----BEGIN … PRIVATE KEY-----",
+          });
+          return;
+        }
+        const bearerMatch = command.match(/(Authorization:\s*Bearer\s+|(?:api_key|token|secret)\s*=\s*)([^\s'"]{6,})/i);
+        if (bearerMatch) {
+          setGuardVerdict({
+            decision: "block",
+            rule_id: "CAGE-012",
+            reason: "检测到内联凭据赋值，已触发密钥防泄露阻断。",
+            matched_excerpt: `${bearerMatch[1]}${maskToken(bearerMatch[2])}`,
+          });
+          return;
+        }
+        const customMatch = (status?.guard_rules ?? []).find((r) => {
+          if (!r.is_custom || r.current_mode === "off") return false;
+          try {
+            return new RegExp(r.pattern, "i").test(command);
+          } catch {
+            return command.includes(r.pattern);
+          }
+        });
+        if (customMatch) {
+          setGuardVerdict({
+            decision: customMatch.current_mode === "warn" ? "warn" : "block",
+            rule_id: customMatch.id,
+            reason: customMatch.description || `命中自定义规则「${customMatch.name}」`,
+            matched_excerpt: command.slice(0, 80),
+          });
+          return;
+        }
+        const danger = /(rm\s+-rf|DROP\s+DATABASE|DROP\s+TABLE|volume\s+delete|curl.*\|\s*(sh|bash)|curl.*@\.env|git\s+push.*--force|chmod\s+777)/i.test(command);
         setGuardVerdict({
           decision: danger ? "block" : "allow",
           rule_id: danger ? "CAGE-001" : null,
@@ -1769,7 +2564,7 @@ export default function App() {
         showToast(`模拟检测失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [showToast, status?.guard_rules]
   );
 
   const handleInstallAgentHook = useCallback(
@@ -1857,7 +2652,19 @@ export default function App() {
   const handleAddCustomRule = useCallback(
     async (name: string, pattern: string, decision: string, reason: string) => {
       if (IS_DEMO) {
-        showToast(`演示模式：已添加自定义规则「${name}」`);
+        const nextRule: GuardRuleInfo = {
+          id: `CUSTOM-${Date.now().toString(36).toUpperCase()}`,
+          name: name.trim() || pattern.trim(),
+          description: reason.trim() || "自定义拦截规则",
+          pattern: pattern.trim(),
+          default_mode: decision,
+          current_mode: decision,
+          is_custom: true,
+        };
+        setStatus((prev) =>
+          prev ? { ...prev, guard_rules: [...prev.guard_rules, nextRule] } : prev
+        );
+        showToast(`已添加自定义规则「${nextRule.name}」`);
         return;
       }
       try {
@@ -1879,7 +2686,12 @@ export default function App() {
   const handleDeleteCustomRule = useCallback(
     async (ruleId: string) => {
       if (IS_DEMO) {
-        showToast(`演示模式：已删除规则 ${ruleId}`);
+        setStatus((prev) =>
+          prev
+            ? { ...prev, guard_rules: prev.guard_rules.filter((r) => r.id !== ruleId) }
+            : prev
+        );
+        showToast(`已删除规则 ${ruleId}`);
         return;
       }
       try {
@@ -1915,21 +2727,29 @@ export default function App() {
   const handleAutoFix = useCallback(
     async (id: string, target: string) => {
       if (IS_DEMO) {
-        showToast(`演示模式：已一键修复 ${id}`);
+        setStatus((prev) => {
+          if (!prev) return prev;
+          const remaining = prev.audit.findings.filter(
+            (f) => !(f.id === id && f.target === target)
+          );
+          const nextScore = Math.min(100, prev.audit.score + (remaining.length < prev.audit.findings.length ? 4 : 0));
+          const nextGrade =
+            nextScore >= 90 ? "A" : nextScore >= 80 ? "B" : nextScore >= 70 ? "C" : "D";
+          return {
+            ...prev,
+            audit: {
+              ...prev.audit,
+              findings: remaining,
+              score: nextScore,
+              grade: nextGrade,
+            },
+          };
+        });
+        showToast(`已一键修复 ${id}`);
         return;
       }
       try {
-        let msg = "";
-        if (id === "AUD-PERM-01" || id === "AUD-SSH-01") {
-          msg = await invoke<string>("fix_audit_permissions", { target });
-        } else if (id === "AUD-ENV-01") {
-          msg = await invoke<string>("fix_audit_gitignore", { repoDir: target });
-        } else if (id === "AUD-DOCKER-01") {
-          msg = await invoke<string>("docker_prune");
-        } else {
-          showToast("该项需手动确认配置", "info");
-          return;
-        }
+        const msg = await invoke<string>("auto_fix_audit_finding", { id, target });
         showToast(msg);
         await refresh(true);
       } catch (e) {
@@ -1937,6 +2757,78 @@ export default function App() {
       }
     },
     [refresh, showToast]
+  );
+
+  const handleUpsertModelPricing = useCallback(
+    async (entry: ModelPricingOverrideInput) => {
+      if (IS_DEMO) {
+        const resolved: ModelPricingOverride = {
+          model_pattern: entry.model_pattern,
+          input_per_m: entry.input_per_m,
+          output_per_m: entry.output_per_m,
+          cache_read_per_m: entry.cache_read_per_m ?? +(entry.input_per_m * 0.1).toFixed(4),
+          cache_write_per_m: entry.cache_write_per_m ?? +(entry.input_per_m * 1.25).toFixed(4),
+        };
+        setStatus((prev) => {
+          if (!prev) return prev;
+          const list = prev.config.custom_model_pricing ?? [];
+          const idx = list.findIndex((x) => x.model_pattern === resolved.model_pattern);
+          const nextList =
+            idx >= 0 ? list.map((x, i) => (i === idx ? resolved : x)) : [...list, resolved];
+          return {
+            ...prev,
+            config: {
+              ...prev.config,
+              custom_model_pricing: nextList,
+            },
+          };
+        });
+        showToast(`已保存定价规则 · ${entry.model_pattern}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      try {
+        const cfg = await invoke<CageConfig>("upsert_model_pricing_override", {
+          overrideEntry: entry,
+        });
+        setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
+        showToast(`已保存定价规则 · ${entry.model_pattern}`);
+      } catch (e) {
+        showToast(`保存定价失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeleteModelPricing = useCallback(
+    async (modelPattern: string) => {
+      if (IS_DEMO) {
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                config: {
+                  ...prev.config,
+                  custom_model_pricing: (prev.config.custom_model_pricing ?? []).filter(
+                    (x) => x.model_pattern !== modelPattern
+                  ),
+                },
+              }
+            : prev
+        );
+        showToast(`已删除定价规则 · ${modelPattern}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      try {
+        const cfg = await invoke<CageConfig>("delete_model_pricing_override", { modelPattern });
+        setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
+        showToast(`已删除定价规则 · ${modelPattern}`);
+      } catch (e) {
+        showToast(`删除定价失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
   );
 
   const handleDiscoverLocalLlm = useCallback(async (): Promise<LocalImportSource[]> => {
@@ -1993,7 +2885,7 @@ export default function App() {
           },
         };
         setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
-        showToast(`已安全导入 ${added.length} 个本机模型服务商（演示）`);
+        showToast(`已导入 ${added.length} 个模型服务商`);
         return {
           imported_count: added.length,
           skipped_count: 0,
@@ -2028,7 +2920,7 @@ export default function App() {
           { id: "deepseek-reasoner", display_name: "deepseek-reasoner", enabled: true, tags: ["reasoning"], context_k: 128, last_latency_ms: 820 },
           { id: "deepseek-coder", display_name: "deepseek-coder", enabled: true, tags: ["fast"], context_k: 128, last_latency_ms: null },
         ];
-        showToast(`已同步 ${demoModels.length} 个模型（演示 · 142 ms）`);
+        showToast(`已同步 ${demoModels.length} 个模型 · 142 ms`);
         return {
           ok: true,
           endpoint: `${provider.base_url.replace(/\/+$/, "")}/models`,
@@ -2054,7 +2946,7 @@ export default function App() {
     async (provider: LlmProviderConfig, modelId?: string): Promise<LlmTestResult | null> => {
       if (IS_DEMO) {
         const mid = modelId || provider.models[0]?.id || "deepseek-chat";
-        showToast(`${provider.name} / ${mid} 连通正常（298 ms）`);
+        showToast(`${provider.name} / ${mid} · 298 ms`);
         return {
           ok: true,
           http_status: 200,
@@ -2074,7 +2966,7 @@ export default function App() {
         });
         showToast(
           res.ok
-            ? `${provider.name} / ${res.model_id} 连通正常（${res.latency_ms} ms）`
+            ? `${provider.name} / ${res.model_id} · ${res.latency_ms} ms`
             : `测试失败：${res.diagnostic_hint || res.error || "未知错误"}`,
           res.ok ? "ok" : "err"
         );
@@ -2090,7 +2982,7 @@ export default function App() {
   const handleActivateLicense = useCallback(
     async (key: string) => {
       if (IS_DEMO) {
-        showToast("演示模式无法激活授权码", "info");
+        showToast("预览状态下无法激活授权码", "info");
         return;
       }
       try {
@@ -2172,7 +3064,7 @@ export default function App() {
         .forEach((p) => {
           items.push({
             id: `open-port-${p.port}`,
-            label: `在浏览器打开 :${p.port} (${p.framework})`,
+            label: `在浏览器打开 :${p.port} · ${p.framework}`,
             meta: p.git_repo ?? p.process_name,
             run: () => handleOpenUrl(p.port),
           });
@@ -2221,7 +3113,7 @@ export default function App() {
           {license?.active ? (
             <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
           ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.4.1"}</span>
+            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.5.0"}</span>
           )}
         </div>
 
@@ -2347,7 +3239,7 @@ export default function App() {
             <span className="kbd">⌘K</span>
           </button>
           <div className="sidebar-status-line">
-            <span>本地离线 · 零遥测</span>
+            <span>系统负载</span>
             {status && (
               <span className="mono">
                 {status.system.cpu_percent.toFixed(0)}% / {status.system.memory_percent.toFixed(0)}%
@@ -2412,8 +3304,12 @@ export default function App() {
                 {view === "overview" && (
                   <OverviewView
                     status={status}
+                    attentionEvents={attentionEvents}
                     onNavigate={setView}
                     onAutoFix={handleAutoFix}
+                    onAckAttention={handleAckAttention}
+                    onFocusAttention={handleFocusAttention}
+                    onClearAttention={handleClearAttention}
                   />
                 )}
 
@@ -2442,6 +3338,15 @@ export default function App() {
                     onUndoMutation={handleUndoMemoryMutation}
                     onQueryMemory={handleQueryProjectMemory}
                     onExportGraphReport={handleExportGraphReport}
+                    cageMcpStatus={cageMcpStatus}
+                    registeringCageMcp={registeringCageMcp}
+                    onRegisterCageMcp={handleRegisterCageMcp}
+                    onTraceImpact={handleTraceImpact}
+                    onPreviewRuleSync={handlePreviewRuleSync}
+                    onApplyRuleSync={handleApplyRuleSync}
+                    gitHookStatus={gitHookStatus}
+                    togglingGitHook={togglingGitHook}
+                    onToggleGitHook={handleToggleGitHook}
                     onPinFact={handlePinFact}
                     onDismissFact={handleDismissFact}
                     onSaveConfig={handleSaveConfig}
@@ -2453,10 +3358,12 @@ export default function App() {
                 {view === "runtime" && (
                   <RuntimeView
                     status={status}
+                    orphans={orphans}
                     onKillPort={handleKillPort}
                     onDockerAction={handleDockerAction}
                     onDockerPrune={handleDockerPrune}
                     onKillPid={handleKillPid}
+                    onCleanupOrphans={handleCleanupOrphans}
                     onOpenUrl={handleOpenUrl}
                     onOpenFolder={handleOpenFolder}
                     onOpenInApp={handleOpenInApp}
@@ -2469,8 +3376,10 @@ export default function App() {
                     status={status}
                     costWindow={costWindow}
                     activeCost={activeCost}
+                    quotas={quotas}
                     onWindowChange={handleWindowChange}
                     onUpdateConfig={handleSaveConfig}
+                    onExportCost={IS_TAURI && !IS_DEMO ? handleExportCost : undefined}
                     onCopy={handleCopy}
                   />
                 )}
@@ -2485,6 +3394,15 @@ export default function App() {
                     onUninstallSkill={handleUninstallSkill}
                     onLoadAgentUninstallPlan={handleLoadAgentUninstallPlan}
                     onUninstallAgent={handleUninstallAgent}
+                    cageMcpStatus={cageMcpStatus}
+                    registeringCageMcp={registeringCageMcp}
+                    onRegisterCageMcp={handleRegisterCageMcp}
+                    mcpSecurity={mcpSecurity}
+                    probingMcp={probingMcp}
+                    pinningKey={pinningKey}
+                    onProbeMcpServers={handleProbeMcpServers}
+                    onPinMcpServer={handlePinMcpServer}
+                    onUnpinMcpServer={handleUnpinMcpServer}
                     onOpenPath={handleOpenFolder}
                   />
                 )}
@@ -2526,6 +3444,8 @@ export default function App() {
                     config={status.config}
                     llmPresets={llmPresets}
                     onSaveConfig={handleSaveConfig}
+                    onUpsertModelPricing={handleUpsertModelPricing}
+                    onDeleteModelPricing={handleDeleteModelPricing}
                     onDiscoverLocalLlm={handleDiscoverLocalLlm}
                     onImportLocalLlm={handleImportLocalLlm}
                     onFetchLlmModels={handleFetchLlmModels}
@@ -2542,6 +3462,9 @@ export default function App() {
                     license={license}
                     onActivateLicense={handleActivateLicense}
                     onDeactivateLicense={handleDeactivateLicense}
+                    cageCliPath={cageCliPath}
+                    installingCli={installingCli}
+                    onInstallCli={handleInstallCli}
                   />
                 )}
               </>

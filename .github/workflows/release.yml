@@ -79,14 +79,22 @@ jobs:
       - name: Install frontend dependencies
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile || pnpm install
+      - name: Build cage-cli sidecar
+        run: |
+          cargo build --release -p cage-cli
+          test -x target/release/cage
       - name: Build Tauri macOS .app bundle
         working-directory: apps/desktop
+        env:
+          CAGE_CLI_BIN: ${{ github.workspace }}/target/release/cage
         run: pnpm tauri build --bundles app
       - name: Package macOS .dmg & .app.tar.gz
         run: |
           TAG="${GITHUB_REF_NAME}"
           APP="apps/desktop/src-tauri/target/release/bundle/macos/Cage.app"
           test -d "$APP"
+          test -x "$APP/Contents/MacOS/cage"
+          "$APP/Contents/MacOS/cage" --version
           DMG="Cage-${TAG}-macos-arm64.dmg"
           TAR="Cage-${TAG}-macos-arm64.app.tar.gz"
           mkdir -p dmg-stage

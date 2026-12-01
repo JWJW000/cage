@@ -79,6 +79,12 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
                 (lsof_name, 0, 0.0, String::new(), None)
             };
 
+        let (framework, is_dev) = classify_process(&process_name, &command, port);
+
+        if dev_only && !is_dev {
+            continue;
+        }
+
         if cwd.is_none() {
             cwd = cwd_cache
                 .entry(pid)
@@ -87,11 +93,6 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
         }
 
         let git_repo = cwd.as_deref().and_then(detect_git_repo_name);
-        let (framework, is_dev) = classify_process(&process_name, &command, port);
-
-        if dev_only && !is_dev {
-            continue;
-        }
 
         results.push(PortEntry {
             port,

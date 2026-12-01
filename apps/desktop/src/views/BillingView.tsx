@@ -1,34 +1,75 @@
-import { useState } from "react";
-import { ChevronRight, Copy } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ChevronRight, Copy, Download } from "lucide-react";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
 import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import type { CageConfig, CostReport, SessionCostRow, StatusSnapshot } from "../types";
+import type { CageConfig, CostReport, SessionCostRow, StatusSnapshot, SubscriptionQuota } from "../types";
 import { fmtMoney, fmtTokens, sessionDiagnosisLabel } from "../utils";
 
 interface Props {
   status: StatusSnapshot;
   costWindow: string; // "7" | "30" | "all"
   activeCost: CostReport;
+  quotas: SubscriptionQuota[];
   onWindowChange: (win: string) => void;
   onUpdateConfig: (next: CageConfig) => void;
+  onExportCost?: (format: "csv" | "json") => void;
   onCopy: (text: string, label: string) => void;
+}
+
+function fmtQuotaCountdown(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h 后重置`;
+  if (h > 0) return `${h}h ${m}m 后重置`;
+  return `${m}m 后重置`;
+}
+
+function triggerFileDownload(filename: string, mime: string, content: string) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
 }
 
 export function BillingView({
   status,
   costWindow,
   activeCost,
+  quotas,
   onWindowChange,
   onUpdateConfig,
+  onExportCost,
   onCopy,
 }: Props) {
   const [groupTab, setGroupTab] = useState<"agent" | "project" | "model">("agent");
   const [selectedSession, setSelectedSession] = useState<SessionCostRow | null>(null);
+  const [sessionAgentFilter, setSessionAgentFilter] = useState<string>("all");
   const bySource = activeCost.by_source ?? [];
+
+  const sessionSources = useMemo(() => {
+    const set = new Set<string>();
+    activeCost.top_sessions.forEach((s) => {
+      if (s.source) set.add(s.source);
+    });
+    return Array.from(set).sort();
+  }, [activeCost.top_sessions]);
+
+  const filteredSessions = useMemo(() => {
+    return sessionAgentFilter === "all"
+      ? activeCost.top_sessions
+      : activeCost.top_sessions.filter((s) => s.source === sessionAgentFilter);
+  }, [activeCost.top_sessions, sessionAgentFilter]);
 
   const cfg = status.config;
   const budgetUsd = Math.max(1, cfg.monthly_budget_usd);
@@ -44,6 +85,39 @@ export function BillingView({
   const effFx = cfg.fx_rate * cfg.group_multiplier;
   const discountFold = (effFx / 7.25) * 10;
 
+  const windowLabel = costWindow === "all" ? "all" : `${costWindow}d`;
+
+  const handleExportCsv = () => {
+    if (onExportCost) {
+      onExportCost("csv");
+      return;
+    }
+    const header = "date,turns,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost_usd,cache_savings_usd";
+    const rows = activeCost.by_day.map((d) => {
+      const u = d.usage;
+      return `${d.date ?? ""},${Number(u.turns || 0)},${Number(u.input_tokens || 0)},${Number(u.output_tokens || 0)},${Number(u.cache_read_tokens || 0)},${Number(u.cache_write_tokens || 0)},${Number(u.cost_usd || 0).toFixed(6)},${Number(u.cache_savings_usd || 0).toFixed(6)}`;
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerFileDownload(
+      `cage-billing-${windowLabel}-${stamp}.csv`,
+      "text/csv;charset=utf-8",
+      `${header}\n${rows.join("\n")}\n`
+    );
+  };
+
+  const handleExportJson = () => {
+    if (onExportCost) {
+      onExportCost("json");
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerFileDownload(
+      `cage-billing-${windowLabel}-${stamp}.json`,
+      "application/json;charset=utf-8",
+      `${JSON.stringify(activeCost, null, 2)}\n`
+    );
+  };
+
   return (
     <div className="split-pane">
       <div className="split-main">
@@ -58,7 +132,7 @@ export function BillingView({
               { value: "all", label: "全部历史" },
             ]}
           />
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <SegmentedControl
               value={cfg.currency === "USD" ? "USD" : "CNY"}
               onChange={(cur) => onUpdateConfig({ ...cfg, currency: cur })}
@@ -67,9 +141,23 @@ export function BillingView({
                 { value: "USD", label: "$ 美元" },
               ]}
             />
+            <button
+              className="btn ghost sm"
+              title="导出当前窗口每日明细 CSV"
+              onClick={handleExportCsv}
+            >
+              <Download size={12} /> CSV
+            </button>
+            <button
+              className="btn ghost sm"
+              title="导出当前窗口完整账单 JSON"
+              onClick={handleExportJson}
+            >
+              <Download size={12} /> JSON
+            </button>
             <span className="muted mono" style={{ fontSize: 11.5 }}>
-              {bySource.length > 0 ? `${bySource.length} 个 Agent · ` : ""}
-              {activeCost.files_scanned} 份日志 · {activeCost.total.turns} 轮
+              {bySource.length > 0 ? `${bySource.length} Agent · ` : ""}
+              {activeCost.files_scanned} 日志 · {activeCost.total.turns} 轮
             </span>
           </div>
         </div>
@@ -145,12 +233,67 @@ export function BillingView({
               </span>
             </div>
             <SmoothAreaChart
-              rows={activeCost.by_day.slice(-18)}
+              rows={activeCost.by_day}
               formatMoney={(u) => fmtMoney(u, cfg)}
               height={196}
             />
           </div>
         </section>
+
+        {/* Subscription Live Quota & Reset Countdown */}
+        {quotas.length > 0 && (
+          <section className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="section-head" style={{ marginBottom: 0 }}>
+              <span className="section-label">订阅额度 · {quotas.length}</span>
+              <span className="muted mono" style={{ fontSize: 11.5 }}>
+                实时配额与重置倒计时
+              </span>
+            </div>
+            <div className="skills-grid">
+              {quotas.map((q) => {
+                const used = Math.max(0, Math.min(100, q.used_pct));
+                const rem = Math.max(0, Math.min(100, q.remaining_pct));
+                const tone = used >= 85 ? "coral" : used >= 65 ? "amber" : "emerald";
+                const barColor =
+                  used >= 85 ? "var(--coral)" : used >= 65 ? "var(--amber)" : "var(--emerald)";
+                return (
+                  <div
+                    key={`${q.provider}-${q.window_label}`}
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-well)",
+                      border: "1px solid var(--border-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 7,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <strong className="truncate" style={{ fontSize: 12.5 }}>{q.provider}</strong>
+                        <span className="tag muted">{q.plan}</span>
+                      </div>
+                      <span className={`tag ${tone}`}>{q.burn_rate_status}</span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5 }}>
+                      <span className="secondary">{q.window_label}</span>
+                      <span className="mono">
+                        已用 {used.toFixed(0)}% · 剩余 {rem.toFixed(0)}%
+                      </span>
+                    </div>
+                    <div style={{ height: 5, borderRadius: 999, background: "var(--bar-track)", overflow: "hidden" }}>
+                      <div style={{ width: `${Math.max(3, used)}%`, height: "100%", borderRadius: 999, background: barColor }} />
+                    </div>
+                    <div className="muted mono" style={{ fontSize: 11 }}>
+                      {fmtQuotaCountdown(q.reset_in_secs)}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
 
         {/* Bottom Two Col: Project/Model Breakdown + Session Bloat Inspector */}
         <section
@@ -201,7 +344,7 @@ export function BillingView({
               </div>
             ) : groupTab === "project" ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
-                {activeCost.by_project.slice(0, 8).map((p) => {
+                {activeCost.by_project.map((p) => {
                   const totalUsd = Math.max(0.0001, activeCost.total.cost_usd);
                   const maxUsd = Math.max(0.0001, ...activeCost.by_project.map((x) => x.usage.cost_usd));
                   const pct = Math.max(3, (p.usage.cost_usd / maxUsd) * 100);
@@ -251,17 +394,38 @@ export function BillingView({
 
           {/* High-Burn Session Inspector */}
           <div className="card" style={{ minWidth: 0 }}>
-            <div className="section-head">
-              <span className="section-label">高耗能会话</span>
+            <div className="section-head" style={{ flexWrap: "wrap", gap: 8 }}>
+              <span className="section-label">
+                高耗能会话 · {filteredSessions.length}
+              </span>
+              {sessionSources.length > 1 && (
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                  <button
+                    className={`btn sm ${sessionAgentFilter === "all" ? "primary" : "ghost"}`}
+                    onClick={() => setSessionAgentFilter("all")}
+                  >
+                    全部
+                  </button>
+                  {sessionSources.map((src) => (
+                    <button
+                      key={src}
+                      className={`btn sm ${sessionAgentFilter === src ? "primary" : "ghost"}`}
+                      onClick={() => setSessionAgentFilter(src)}
+                    >
+                      {src}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
-            {activeCost.top_sessions.length === 0 ? (
+            {filteredSessions.length === 0 ? (
               <div className="muted" style={{ padding: "20px 0", textAlign: "center" }}>
                 当前时间窗口无单会话明细
               </div>
             ) : (
               <div className="inset-group" style={{ boxShadow: "none" }}>
-                {activeCost.top_sessions.slice(0, 6).map((s) => {
+                {filteredSessions.map((s) => {
                   const diag = sessionDiagnosisLabel(s.diagnosis_code);
                   const isSel = selectedSession?.session_id === s.session_id;
                   return (

@@ -1,18 +1,30 @@
-import { ArrowRight, ShieldCheck, Wrench } from "lucide-react";
+import { ArrowRight, Bell, Check, ShieldCheck, Wrench } from "lucide-react";
 import { InlineMeter } from "../components/charts/InlineMeter";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
-import type { StatusSnapshot } from "../types";
+import type { AttentionEvent, StatusSnapshot } from "../types";
 import { fmtBytes, fmtMoney, sevLabel, sevTone } from "../utils";
 
 interface Props {
   status: StatusSnapshot;
+  attentionEvents?: AttentionEvent[];
   onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings") => void;
   onAutoFix: (id: string, target: string) => void;
+  onAckAttention?: (id: string) => void;
+  onFocusAttention?: (ev: AttentionEvent) => void;
+  onClearAttention?: (acknowledgedOnly?: boolean) => void;
 }
 
-export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
+export function OverviewView({
+  status,
+  attentionEvents = [],
+  onNavigate,
+  onAutoFix,
+  onAckAttention,
+  onFocusAttention,
+  onClearAttention,
+}: Props) {
   const score = status.audit.score;
   const healthColor =
     score >= 85 ? "var(--emerald)" : score >= 70 ? "var(--amber)" : "var(--coral)";
@@ -34,13 +46,78 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
       f.id === "AUD-PERM-01" ||
       f.id === "AUD-SSH-01" ||
       f.id === "AUD-ENV-01" ||
+      f.id === "AUD-KEY-01" ||
       f.id === "AUD-DOCKER-01"
   );
 
+  const pendingAttention = attentionEvents.filter((e) => !e.acknowledged);
   const memRatio = status.system.memory_percent / 100;
 
   return (
     <>
+      {pendingAttention.length > 0 && (
+        <section
+          className="card"
+          style={{
+            borderColor: "var(--amber-border)",
+            background: "var(--amber-soft)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+            padding: "11px 14px",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 12.5 }}>
+              <Bell size={13} style={{ color: "var(--amber)" }} />
+              <span>Agent 待处理提醒 · {pendingAttention.length}</span>
+            </div>
+            {onClearAttention && (
+              <button className="btn ghost sm" onClick={() => onClearAttention(false)}>
+                清空全部
+              </button>
+            )}
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {pendingAttention.slice(0, 3).map((ev) => (
+              <div
+                key={ev.id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "6px 8px",
+                  borderRadius: 8,
+                  background: "var(--bg-surface)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                  <span className={`tag ${ev.event_type === "approval_wait" ? "amber" : "emerald"}`}>
+                    {ev.event_type === "approval_wait" ? "审批等待" : "任务完成"}
+                  </span>
+                  <strong className="truncate" style={{ fontSize: 12 }}>{ev.agent}</strong>
+                  <span className="muted mono truncate" style={{ fontSize: 11.5 }}>{ev.project}</span>
+                  <span className="secondary truncate" style={{ fontSize: 12 }}>{ev.message}</span>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  {onFocusAttention && (
+                    <button className="btn sm" onClick={() => onFocusAttention(ev)}>
+                      聚焦
+                    </button>
+                  )}
+                  {onAckAttention && (
+                    <button className="btn ghost sm" onClick={() => onAckAttention(ev.id)}>
+                      <Check size={11} /> 确认
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
       {/* Asymmetric Bento Hero HUD */}
       <section className="bento-hero">
         {/* Hero A: System Health & Guardrail Core */}
@@ -275,6 +352,7 @@ export function OverviewView({ status, onNavigate, onAutoFix }: Props) {
                   f.id === "AUD-PERM-01" ||
                   f.id === "AUD-SSH-01" ||
                   f.id === "AUD-ENV-01" ||
+                  f.id === "AUD-KEY-01" ||
                   f.id === "AUD-DOCKER-01";
                 return (
                   <div

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Cage",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "identifier": "dev.cageapp.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -29,6 +29,19 @@
           "y": 20
         },
         "backgroundColor": "#121214"
+      },
+      {
+        "label": "popover",
+        "title": "Cage",
+        "url": "index.html?view=popover",
+        "width": 360,
+        "height": 480,
+        "resizable": false,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "backgroundColor": "#121214"
       }
     ],
     "security": {
@@ -38,6 +51,7 @@
   "bundle": {
     "active": true,
     "targets": ["app"],
+    "externalBin": ["binaries/cage"],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

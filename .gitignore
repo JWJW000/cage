@@ -7,3 +7,7 @@ target/
 *.log
 node_modules/
 dist/
+apps/desktop/src-tauri/binaries/
+**/__pycache__/
+*.pyc
+.pytest_cache/

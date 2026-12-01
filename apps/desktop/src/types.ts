@@ -153,6 +153,22 @@ export interface LocalImportResult {
   config: CageConfig;
 }
 
+export interface ModelPricingOverride {
+  model_pattern: string;
+  input_per_m: number;
+  output_per_m: number;
+  cache_read_per_m: number;
+  cache_write_per_m: number;
+}
+
+export interface ModelPricingOverrideInput {
+  model_pattern: string;
+  input_per_m: number;
+  output_per_m: number;
+  cache_read_per_m: number | null;
+  cache_write_per_m: number | null;
+}
+
 export interface CageConfig {
   currency: "CNY" | "USD" | string;
   fx_rate: number;
@@ -166,6 +182,7 @@ export interface CageConfig {
   custom_rules: CustomGuardRule[];
   trusted_dirs: string[];
   memory_watch_roots: string[];
+  custom_model_pricing?: ModelPricingOverride[];
   llm: LlmConfig;
   llm_hub: LlmHubConfig;
 }
@@ -271,6 +288,27 @@ export interface CostReport {
   by_day: DailyCostRow[];
   top_sessions: SessionCostRow[];
   notes: string[];
+}
+
+export interface SubscriptionQuota {
+  provider: string;
+  plan: string;
+  window_label: string;
+  used_pct: number;
+  remaining_pct: number;
+  reset_at_iso: string;
+  reset_in_secs: number;
+  burn_rate_status: string;
+  source: string;
+}
+
+export interface CostExportResult {
+  format: string;
+  window: string;
+  file_name: string;
+  content: string;
+  written_path: string | null;
+  bytes: number;
 }
 
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
@@ -407,6 +445,75 @@ export interface McpSyncResult {
   target_path: string;
   backup_path: string | null;
   message: string;
+}
+
+export type McpPinStatus =
+  | { status: "unpinned" }
+  | { status: "pinned" }
+  | { status: "tampered"; pinned_sha256: string; current_sha256: string }
+  | { status: "pin_store_corrupted"; error: string };
+
+export interface ToolRiskFinding {
+  rule_id: string;
+  severity: Severity;
+  category: string;
+  detail: string;
+  matched_snippet: string | null;
+}
+
+export interface McpToolInfo {
+  name: string;
+  title?: string;
+  description: string;
+  input_schema_json: string;
+  output_schema_json?: string | null;
+  annotations_json?: string | null;
+  schema_sha256: string;
+  risk_findings: ToolRiskFinding[];
+}
+
+export interface McpProbeResult {
+  server_name: string;
+  source: string;
+  source_id: string;
+  scope_path?: string | null;
+  reachable: boolean;
+  transport: string;
+  instructions?: string | null;
+  instructions_risk_findings?: ToolRiskFinding[];
+  tools: McpToolInfo[];
+  schema_bundle_sha256: string;
+  pin_status: McpPinStatus;
+  error: string | null;
+}
+
+export interface McpPoisoningFinding {
+  server_name: string;
+  source: string;
+  tool_name: string;
+  finding: ToolRiskFinding;
+}
+
+export interface ToolShadowingConflict {
+  tool_name: string;
+  servers: string[];
+  severity: Severity;
+  detail: string;
+}
+
+export interface McpSecurityReport {
+  probes: McpProbeResult[];
+  poisoning_findings: McpPoisoningFinding[];
+  shadowing_conflicts: ToolShadowingConflict[];
+  pin_store_error?: string | null;
+}
+
+export interface McpPinRecord {
+  source_id: string;
+  server_name: string;
+  schema_bundle_sha256: string;
+  tool_hashes: Record<string, string>;
+  pinned_at: string;
 }
 
 export interface LiveAiProcess {
@@ -967,4 +1074,138 @@ export interface AppUpdateInstallResult {
   sha256_verified: boolean;
   should_relaunch: boolean;
   message: string;
+}
+
+export interface CageMcpTargetStatus {
+  agent_id: string;
+  label: string;
+  config_path: string;
+  config_exists: boolean;
+  registered: boolean;
+  enabled: boolean;
+}
+
+export interface CageMcpStatusOverview {
+  cli_bin: string;
+  cli_found: boolean;
+  targets: CageMcpTargetStatus[];
+}
+
+export interface ImpactNode {
+  path: string;
+  community_label: string;
+  hop: number;
+  in_degree: number;
+  symbols: string[];
+  via: string;
+}
+
+export interface ImpactFactRef {
+  id: string;
+  title: string;
+  status: string;
+  source_label: string;
+  line_number: number | null;
+}
+
+export interface ImpactReport {
+  query: string;
+  matched_files: string[];
+  direct_dependents: ImpactNode[];
+  transitive_dependents: ImpactNode[];
+  direct_dependencies: ImpactNode[];
+  affected_communities: string[];
+  total_blast_radius: number;
+  risk_level: "low" | "medium" | "high" | "critical" | string;
+  risk_reason: string;
+  is_god_node: boolean;
+  related_facts: ImpactFactRef[];
+}
+
+export interface RuleSyncTargetPreview {
+  id: string;
+  label: string;
+  rel_path: string;
+  exists: boolean;
+  already_synced: boolean;
+  in_sync: boolean;
+  status: "in_sync" | "outdated" | "create" | "merge" | string;
+  changed_lines: number;
+}
+
+export interface RuleSyncPlan {
+  project_path: string;
+  canonical_rel_path: string;
+  canonical_exists: boolean;
+  canonical_line_count: number;
+  available_sources: string[];
+  targets: RuleSyncTargetPreview[];
+}
+
+export interface MemoryGitHookStatus {
+  project_path: string;
+  is_git_repo: boolean;
+  hook_path: string;
+  installed: boolean;
+  has_other_hooks: boolean;
+  cli_bin: string;
+  graph_report_tracked: boolean;
+}
+
+export interface MemoryGitHookResult {
+  ok: boolean;
+  installed: boolean;
+  dry_run: boolean;
+  hook_path: string;
+  message: string;
+}
+
+export type AttentionKind = "approval_wait" | "task_completed";
+
+export interface AttentionEvent {
+  id: string;
+  agent: string;
+  event_type: AttentionKind | string;
+  project: string;
+  message: string;
+  cwd?: string | null;
+  timestamp: string;
+  acknowledged: boolean;
+}
+
+export interface OrphanProcess {
+  pid: number;
+  ppid: number;
+  name: string;
+  cmd: string;
+  category: string;
+  memory_kb: number;
+  uptime_secs: number;
+}
+
+export interface OrphanSkippedEntry {
+  pid: number;
+  reason: string;
+}
+
+export interface OrphanCleanupResult {
+  dry_run: boolean;
+  inspected: number;
+  targets: OrphanProcess[];
+  killed_pids: number[];
+  skipped: OrphanSkippedEntry[];
+  message: string;
+}
+
+export interface TrayPopoverState {
+  today_cost_usd: number;
+  active_block_5h: ActiveBlock5h;
+  attention_events: AttentionEvent[];
+  unacknowledged_attention_count: number;
+  dev_ports: PortEntry[];
+  dev_port_count: number;
+  orphans: OrphanProcess[];
+  orphan_count: number;
+  orphan_memory_kb: number;
+  config: CageConfig;
 }

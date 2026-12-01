@@ -1,5 +1,5 @@
 use crate::config::CageConfig;
-use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Utc};
+use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -131,42 +131,130 @@ pub struct CostReport {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ModelRates {
-    input: f64,
-    cache_write: f64,
-    cache_read: f64,
-    output: f64,
-    estimated: bool,
+pub struct ModelRates {
+    pub input: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+    pub output: f64,
+    pub estimated: bool,
 }
 
 #[derive(Debug, Clone)]
-struct UsageEvent {
-    session_id: String,
-    source: String,
-    model: String,
-    project: String,
-    timestamp: DateTime<Utc>,
-    date: NaiveDate,
-    input_tokens: u64,
-    cache_write_tokens: u64,
-    cache_read_tokens: u64,
-    output_tokens: u64,
+pub(crate) struct UsageEvent {
+    pub(crate) session_id: String,
+    pub(crate) source: String,
+    pub(crate) model: String,
+    pub(crate) project: String,
+    pub(crate) timestamp: DateTime<Utc>,
+    pub(crate) date: NaiveDate,
+    pub(crate) input_tokens: u64,
+    pub(crate) cache_write_tokens: u64,
+    pub(crate) cache_read_tokens: u64,
+    pub(crate) output_tokens: u64,
+    pub(crate) dedup_id: Option<String>,
 }
 
 pub fn analyze_costs(days: Option<u32>) -> CostReport {
     let cfg = crate::config::load_config();
-    let (events, files_scanned) = load_all_events_default();
-    aggregate_events(&events, files_scanned, days, &cfg)
+    collect_cost_report(&cfg, days)
+}
+
+pub fn collect_cost_report(cfg: &CageConfig, days: Option<u32>) -> CostReport {
+    let Some(home) = dirs::home_dir() else {
+        return aggregate_events(&[], 0, days, cfg);
+    };
+    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+    let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
+    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
+    aggregate_events(&events, files_scanned, days, cfg)
+}
+
+pub fn collect_cost_report_in(
+    home: &Path,
+    cfg: &CageConfig,
+    extra_roots: &[PathBuf],
+    days: Option<u32>,
+) -> CostReport {
+    let scan = CostScanPaths::from_home_with_config(home, cfg, extra_roots);
+    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, false);
+    aggregate_events(&events, files_scanned, days, cfg)
 }
 
 /// Single-pass offline scan returning (today, 7d, 30d, active 5h rolling session block).
 pub fn analyze_cost_windows(cfg: &CageConfig) -> (CostReport, CostReport, CostReport, ActiveBlock5h) {
-    let (events, files_scanned) = load_all_events_default();
+    let Some(home) = dirs::home_dir() else {
+        return (
+            aggregate_events(&[], 0, Some(1), cfg),
+            aggregate_events(&[], 0, Some(7), cfg),
+            aggregate_events(&[], 0, Some(30), cfg),
+            compute_active_5h_block(&[], Utc::now(), cfg),
+        );
+    };
+    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+    let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
+    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
     let today = aggregate_events(&events, files_scanned, Some(1), cfg);
     let d7 = aggregate_events(&events, files_scanned, Some(7), cfg);
     let d30 = aggregate_events(&events, files_scanned, Some(30), cfg);
     let block_5h = compute_active_5h_block(&events, Utc::now(), cfg);
     (today, d7, d30, block_5h)
+}
+
+pub fn analyze_cost_windows_in(
+    home: &Path,
+    cfg: &CageConfig,
+    extra_roots: &[PathBuf],
+) -> (CostReport, CostReport, CostReport, ActiveBlock5h) {
+    let scan = CostScanPaths::from_home_with_config(home, cfg, extra_roots);
+    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, false);
+    let today = aggregate_events(&events, files_scanned, Some(1), cfg);
+    let d7 = aggregate_events(&events, files_scanned, Some(7), cfg);
+    let d30 = aggregate_events(&events, files_scanned, Some(30), cfg);
+    let block_5h = compute_active_5h_block(&events, Utc::now(), cfg);
+    (today, d7, d30, block_5h)
+}
+
+/// Lightweight tray helper: avoids building unused 7d/30d breakdowns on every 30s ticker.
+pub fn analyze_today_and_5h_block(cfg: &CageConfig) -> (f64, String) {
+    let Some(home) = dirs::home_dir() else {
+        return (0.0, "ok".into());
+    };
+    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+    let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
+    let (events, _) = load_events_from_scan_with_cache(&scan, true);
+    compute_today_and_5h_from_events(&events, Utc::now(), cfg)
+}
+
+pub fn analyze_today_and_5h_block_in(
+    home: &Path,
+    cfg: &CageConfig,
+    extra_roots: &[PathBuf],
+) -> (f64, String) {
+    let scan = CostScanPaths::from_home_with_config(home, cfg, extra_roots);
+    let (events, _) = load_events_from_scan_with_cache(&scan, false);
+    compute_today_and_5h_from_events(&events, Utc::now(), cfg)
+}
+
+fn compute_today_and_5h_from_events(
+    events: &[UsageEvent],
+    now: DateTime<Utc>,
+    cfg: &CageConfig,
+) -> (f64, String) {
+    let today_date = Local::now().date_naive();
+    let mut today_usd = 0.0f64;
+    let recent_cutoff = now - Duration::hours(12);
+    let mut recent_events: Vec<UsageEvent> = Vec::new();
+    for ev in events {
+        if ev.date == today_date {
+            let (c, _, _, _) = event_cost_usd_with_config(ev, cfg);
+            today_usd += c;
+        }
+        if ev.timestamp >= recent_cutoff {
+            recent_events.push(ev.clone());
+        }
+    }
+    let block = compute_active_5h_block(&recent_events, now, cfg);
+    (today_usd, block.status)
 }
 
 pub fn analyze_costs_from_paths(
@@ -184,25 +272,63 @@ pub fn analyze_costs_from_paths(
     aggregate_events(&events, files_scanned, days, &cfg)
 }
 
-#[derive(Default)]
-struct CostScanPaths {
-    claude_dir: Option<PathBuf>,
-    codex_dir: Option<PathBuf>,
-    omp_dirs: Vec<PathBuf>,
-    alma_dbs: Vec<PathBuf>,
-    dsh_dir: Option<PathBuf>,
-    cue_dir: Option<PathBuf>,
-    zcode_dir: Option<PathBuf>,
-    workbuddy_dir: Option<PathBuf>,
-    openmausbot_dir: Option<PathBuf>,
-    opencode_db: Option<PathBuf>,
-    opencode_legacy_dir: Option<PathBuf>,
-    gemini_dir: Option<PathBuf>,
-    magpie_usage: Option<PathBuf>,
+#[derive(Default, Clone)]
+pub struct CostScanPaths {
+    pub home_dir: Option<PathBuf>,
+    pub claude_dir: Option<PathBuf>,
+    pub codex_dir: Option<PathBuf>,
+    pub omp_dirs: Vec<PathBuf>,
+    pub alma_dbs: Vec<PathBuf>,
+    pub dsh_dir: Option<PathBuf>,
+    pub cue_dir: Option<PathBuf>,
+    pub zcode_dir: Option<PathBuf>,
+    pub workbuddy_dir: Option<PathBuf>,
+    pub openmausbot_dir: Option<PathBuf>,
+    pub opencode_db: Option<PathBuf>,
+    pub opencode_legacy_dir: Option<PathBuf>,
+    pub gemini_dir: Option<PathBuf>,
+    pub cursor_dbs: Vec<PathBuf>,
+    pub cursor_log_dirs: Vec<PathBuf>,
+    pub antigravity_db: Option<PathBuf>,
+    pub antigravity_brain_dir: Option<PathBuf>,
+    pub antigravity_app_dir: Option<PathBuf>,
+    pub cline_task_dirs: Vec<PathBuf>,
+    pub roo_task_dirs: Vec<PathBuf>,
+    pub aider_history_files: Vec<PathBuf>,
+    pub aider_log_dirs: Vec<PathBuf>,
+    pub magpie_usage: Option<PathBuf>,
+}
+
+fn expand_tilde_path(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+fn find_git_root_up(start: &Path, max_levels: usize) -> Option<PathBuf> {
+    let mut cur = start.to_path_buf();
+    for _ in 0..=max_levels {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
 }
 
 impl CostScanPaths {
-    fn from_home(home: &Path) -> Self {
+    pub fn from_home(home: &Path) -> Self {
+        Self::from_home_with_config(home, &CageConfig::default(), &[])
+    }
+
+    pub fn from_home_with_config(home: &Path, cfg: &CageConfig, extra_roots: &[PathBuf]) -> Self {
         let mut alma_dbs = vec![
             home.join("Library")
                 .join("Application Support")
@@ -216,7 +342,154 @@ impl CostScanPaths {
         ];
         alma_dbs.retain(|p| p.exists());
 
+        // Cursor state.vscdb (globalStorage + bounded workspaceStorage)
+        let mut cursor_dbs: Vec<PathBuf> = Vec::new();
+        let mut cursor_seen: HashSet<PathBuf> = HashSet::new();
+        let mut push_cursor_db = |p: PathBuf| {
+            if p.is_file() {
+                let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                if cursor_seen.insert(canon.clone()) {
+                    cursor_dbs.push(canon);
+                }
+            }
+        };
+        for base in [
+            home.join("Library")
+                .join("Application Support")
+                .join("Cursor")
+                .join("User"),
+            home.join(".config").join("Cursor").join("User"),
+        ] {
+            push_cursor_db(base.join("globalStorage").join("state.vscdb"));
+            let ws_storage = base.join("workspaceStorage");
+            if let Ok(rd) = std::fs::read_dir(&ws_storage) {
+                for entry in rd.flatten().take(50) {
+                    push_cursor_db(entry.path().join("state.vscdb"));
+                }
+            }
+        }
+
+        let mut cursor_log_dirs = Vec::new();
+        let dot_cursor = home.join(".cursor");
+        if dot_cursor.is_dir() {
+            cursor_log_dirs.push(dot_cursor);
+        }
+
+        // Cline & Roo Code task directories across VS Code / IDE hosts
+        let mut cline_task_dirs = Vec::new();
+        let mut roo_task_dirs = Vec::new();
+        let hosts = [
+            "Code",
+            "Code - Insiders",
+            "Cursor",
+            "Windsurf",
+            "Antigravity",
+            "VSCodium",
+        ];
+        for app_base in [
+            home.join("Library").join("Application Support"),
+            home.join(".config"),
+        ] {
+            for host in hosts {
+                let gs = app_base.join(host).join("User").join("globalStorage");
+                let cline_tasks = gs.join("saoudrizwan.claude-dev").join("tasks");
+                if cline_tasks.is_dir() {
+                    cline_task_dirs.push(cline_tasks);
+                }
+                let roo_tasks = gs.join("rooveterinaryinc.roo-cline").join("tasks");
+                if roo_tasks.is_dir() {
+                    roo_task_dirs.push(roo_tasks);
+                }
+            }
+        }
+
+        // Aider .aider.chat.history.md discovery (home, extra_roots + git parents, memory_watch_roots, trusted_dirs, dev roots)
+        let mut aider_history_files = Vec::new();
+        let mut aider_seen: HashSet<PathBuf> = HashSet::new();
+        let mut push_aider_dir = |dir: PathBuf| {
+            let candidate = dir.join(".aider.chat.history.md");
+            if candidate.is_file() {
+                let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+                if aider_seen.insert(canon.clone()) {
+                    aider_history_files.push(canon);
+                }
+            }
+        };
+
+        push_aider_dir(home.to_path_buf());
+
+        for root in extra_roots {
+            push_aider_dir(root.clone());
+            if let Some(git_root) = find_git_root_up(root, 5) {
+                push_aider_dir(git_root);
+            }
+        }
+
+        for r in &cfg.memory_watch_roots {
+            let pb = expand_tilde_path(r, home);
+            push_aider_dir(pb.clone());
+            if let Ok(rd) = std::fs::read_dir(&pb) {
+                for entry in rd.flatten().take(40) {
+                    if entry.path().is_dir() {
+                        push_aider_dir(entry.path());
+                    }
+                }
+            }
+        }
+
+        for r in &cfg.trusted_dirs {
+            let pb = expand_tilde_path(r, home);
+            push_aider_dir(pb);
+        }
+
+        for parent_name in ["workPlace", "workSpace", "Projects", "Developer", "workspace", "code"] {
+            let parent = home.join(parent_name);
+            if let Ok(rd) = std::fs::read_dir(&parent) {
+                for entry in rd.flatten().take(40) {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        let fname = entry.file_name().to_string_lossy().into_owned();
+                        if !fname.starts_with('.') {
+                            push_aider_dir(p);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also discover ~/.aider* log dirs and ~/.aider*.history.md files
+        let mut aider_log_dirs = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(home) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if !fname.starts_with(".aider") || fname.starts_with(".aider.tags.cache") {
+                    continue;
+                }
+                let p = entry.path();
+                if p.is_dir() {
+                    aider_log_dirs.push(p);
+                } else if p.is_file()
+                    && (fname.ends_with(".history.md") || fname.ends_with(".jsonl"))
+                {
+                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
+                    if aider_seen.insert(canon.clone()) {
+                        aider_history_files.push(canon);
+                    }
+                }
+            }
+        }
+
+        let ag_app_dir = [
+            home.join("Library")
+                .join("Application Support")
+                .join("Antigravity"),
+            home.join(".config").join("Antigravity"),
+        ]
+        .into_iter()
+        .find(|p| p.is_dir());
+
         Self {
+            home_dir: Some(home.to_path_buf()),
             claude_dir: Some(home.join(".claude").join("projects")),
             codex_dir: Some(home.join(".codex").join("sessions")),
             omp_dirs: vec![
@@ -238,21 +511,27 @@ impl CostScanPaths {
                     .join("message"),
             ),
             gemini_dir: Some(home.join(".gemini").join("tmp")),
+            cursor_dbs,
+            cursor_log_dirs,
+            antigravity_db: Some(
+                home.join(".gemini")
+                    .join("antigravity")
+                    .join("conversation_summaries.db"),
+            ),
+            antigravity_brain_dir: Some(home.join(".gemini").join("antigravity").join("brain")),
+            antigravity_app_dir: ag_app_dir,
+            cline_task_dirs,
+            roo_task_dirs,
+            aider_history_files,
+            aider_log_dirs,
             magpie_usage: Some(home.join(".config").join("magpie").join("usage.jsonl")),
         }
     }
 }
 
-fn load_all_events_default() -> (Vec<UsageEvent>, usize) {
-    let Some(home) = dirs::home_dir() else {
-        return (Vec::new(), 0);
-    };
-    let scan = CostScanPaths::from_home(&home);
-    load_events_from_scan(&scan)
-}
-
-fn cached_parse_file<F>(
+fn maybe_cached_parse_file<F>(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    use_cache: bool,
     p: &Path,
     extra_sidecar: Option<&Path>,
     parser: F,
@@ -260,6 +539,12 @@ fn cached_parse_file<F>(
 where
     F: FnOnce(&Path, &mut Vec<UsageEvent>),
 {
+    if !use_cache {
+        let mut parsed = Vec::new();
+        parser(p, &mut parsed);
+        return parsed;
+    }
+
     let meta = std::fs::metadata(p).ok();
     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
@@ -297,6 +582,13 @@ where
 }
 
 fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
+    load_events_from_scan_with_cache(scan, true)
+}
+
+pub(crate) fn load_events_from_scan_with_cache(
+    scan: &CostScanPaths,
+    use_cache: bool,
+) -> (Vec<UsageEvent>, usize) {
     let mut events = Vec::new();
     let mut files_scanned = 0usize;
     let cache = JSONL_EVENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -308,7 +600,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, parse_claude_jsonl));
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_claude_jsonl));
                 }
             }
         }
@@ -321,7 +613,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, parse_codex_jsonl));
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_codex_jsonl));
                 }
             }
         }
@@ -334,7 +626,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, parse_omp_jsonl));
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_omp_jsonl));
                 }
             }
         }
@@ -345,7 +637,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
         if db_path.is_file() {
             files_scanned += 1;
             let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-            events.extend(cached_parse_file(cache, db_path, Some(&wal), parse_alma_sqlite));
+            events.extend(maybe_cached_parse_file(cache, use_cache, db_path, Some(&wal), parse_alma_sqlite));
         }
     }
 
@@ -356,7 +648,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if is_dsh_session_file(p) {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, |path, out| {
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, |path, out| {
                         parse_dsh_session(path, "DeepSeek Harness", out);
                     }));
                 }
@@ -371,7 +663,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if is_dsh_session_file(p) {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, |path, out| {
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, |path, out| {
                         parse_dsh_session(path, "Cue", out);
                     }));
                 }
@@ -386,7 +678,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, parse_zcode_jsonl));
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_zcode_jsonl));
                 }
             }
         }
@@ -399,7 +691,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, parse_workbuddy_jsonl));
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_workbuddy_jsonl));
                 }
             }
         }
@@ -413,7 +705,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                     let p = entry.path();
                     if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                         files_scanned += 1;
-                        events.extend(cached_parse_file(cache, &p, None, parse_openmausbot_jsonl));
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &p, None, parse_openmausbot_jsonl));
                     }
                 }
             }
@@ -425,7 +717,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
         if db_path.is_file() {
             files_scanned += 1;
             let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-            events.extend(cached_parse_file(cache, db_path, Some(&wal), parse_opencode_sqlite));
+            events.extend(maybe_cached_parse_file(cache, use_cache, db_path, Some(&wal), parse_opencode_sqlite));
         }
     }
     if let Some(dir) = scan.opencode_legacy_dir.as_deref() {
@@ -434,7 +726,7 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                 let p = entry.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("json") {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, parse_opencode_legacy_json));
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_opencode_legacy_json));
                 }
             }
         }
@@ -449,58 +741,106 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
                     && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("chats");
                 if is_chat_json {
                     files_scanned += 1;
-                    events.extend(cached_parse_file(cache, p, None, parse_gemini_cli_json));
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_gemini_cli_json));
                 }
             }
         }
     }
 
-    // 12. Magpie router fallback (~/.config/magpie/usage.jsonl)
+    // 12. Cursor (state.vscdb SQLite + usage JSONL if present)
+    let mut seen_cursor_bubbles: HashSet<String> = HashSet::new();
+    for db_path in &scan.cursor_dbs {
+        if db_path.is_file() {
+            files_scanned += 1;
+            let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+            let parsed =
+                maybe_cached_parse_file(cache, use_cache, db_path, Some(&wal), parse_cursor_sqlite);
+            for ev in parsed {
+                if let Some(bid) = ev.dedup_id.as_ref() {
+                    if !seen_cursor_bubbles.insert(bid.clone()) {
+                        continue;
+                    }
+                }
+                events.push(ev);
+            }
+        }
+    }
+    for dir in &scan.cursor_log_dirs {
+        if dir.is_dir() {
+            for entry in WalkDir::new(dir).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| n.contains("usage") || n.contains("token"))
+                        .unwrap_or(false)
+                {
+                    files_scanned += 1;
+                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_cursor_jsonl));
+                }
+            }
+        }
+    }
+
+    // 13. Antigravity (~/.gemini/antigravity/brain/*/usage.json + metadata from conversation_summaries.db)
+    parse_antigravity(scan, &mut events, &mut files_scanned);
+
+    // 14. Cline (globalStorage/saoudrizwan.claude-dev/tasks/*)
+    for tasks_dir in &scan.cline_task_dirs {
+        parse_cline_like_tasks_dir(tasks_dir, "Cline", &mut events, &mut files_scanned, cache, use_cache);
+    }
+
+    // 15. Roo Code (globalStorage/rooveterinaryinc.roo-cline/tasks/*)
+    for tasks_dir in &scan.roo_task_dirs {
+        parse_cline_like_tasks_dir(tasks_dir, "Roo Code", &mut events, &mut files_scanned, cache, use_cache);
+    }
+
+    // 16. Aider (.aider.chat.history.md + ~/.aider* logs)
+    let home_ref = scan.home_dir.as_deref();
+    for hist_path in &scan.aider_history_files {
+        if hist_path.is_file() {
+            files_scanned += 1;
+            if hist_path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                events.extend(maybe_cached_parse_file(cache, use_cache, hist_path, None, parse_aider_jsonl));
+            } else {
+                parse_aider_history_md(hist_path, home_ref, &mut events);
+            }
+        }
+    }
+    for dir in &scan.aider_log_dirs {
+        if dir.is_dir() {
+            for entry in WalkDir::new(dir).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if p.is_file() {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname.contains(".aider.tags.cache") {
+                        continue;
+                    }
+                    if fname.ends_with(".jsonl") {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_aider_jsonl));
+                    } else if fname.ends_with(".history.md") {
+                        files_scanned += 1;
+                        parse_aider_history_md(p, home_ref, &mut events);
+                    }
+                }
+            }
+        }
+    }
+
+    // 17. Magpie router fallback (~/.config/magpie/usage.jsonl)
     // Only include agents NOT already covered by native parsers above so we NEVER double-count!
     if let Some(mp_path) = scan.magpie_usage.as_deref() {
         if mp_path.is_file() {
             let native_sources: HashSet<String> = events.iter().map(|e| e.source.clone()).collect();
             files_scanned += 1;
-            let meta = std::fs::metadata(mp_path).ok();
-            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-            let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            let mut hit = false;
-            if let Ok(guard) = cache.lock() {
-                if let Some(entry) = guard.get(mp_path) {
-                    if entry.len == len && entry.mtime == mtime {
-                        events.extend(
-                            entry
-                                .events
-                                .iter()
-                                .filter(|e| !native_sources.contains(&e.source))
-                                .cloned(),
-                        );
-                        hit = true;
-                    }
-                }
-            }
-            if !hit {
-                let mut parsed = Vec::new();
-                parse_magpie_usage_jsonl(mp_path, &mut parsed);
-                events.extend(
-                    parsed
-                        .iter()
-                        .filter(|e| !native_sources.contains(&e.source))
-                        .cloned(),
-                );
-                if let Ok(mut guard) = cache.lock() {
-                    guard.insert(
-                        mp_path.to_path_buf(),
-                        CachedJsonlFile {
-                            mtime,
-                            len,
-                            extra_mtime: None,
-                            extra_len: 0,
-                            events: parsed,
-                        },
-                    );
-                }
-            }
+            let parsed = maybe_cached_parse_file(cache, use_cache, mp_path, None, parse_magpie_usage_jsonl);
+            events.extend(
+                parsed
+                    .into_iter()
+                    .filter(|e| !native_sources.contains(&e.source)),
+            );
         }
     }
 
@@ -508,9 +848,12 @@ fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
     (events, files_scanned)
 }
 
-fn event_cost_usd(ev: &UsageEvent, disable_cache_discount: bool) -> (f64, f64, f64, ModelRates) {
-    let rates = lookup_model_rates(&ev.model);
-    let effective_cache_read_rate = if disable_cache_discount {
+pub(crate) fn event_cost_usd_with_config(
+    ev: &UsageEvent,
+    cfg: &CageConfig,
+) -> (f64, f64, f64, ModelRates) {
+    let rates = lookup_model_rates_with_config(&ev.model, cfg);
+    let effective_cache_read_rate = if cfg.disable_cache_discount {
         rates.input
     } else {
         rates.cache_read
@@ -520,12 +863,12 @@ fn event_cost_usd(ev: &UsageEvent, disable_cache_discount: bool) -> (f64, f64, f
         + ev.cache_read_tokens as f64 * effective_cache_read_rate
         + ev.output_tokens as f64 * rates.output)
         / 1_000_000.0;
-    let cache_savings_usd = if disable_cache_discount {
+    let cache_savings_usd = if cfg.disable_cache_discount {
         0.0
     } else {
         (ev.cache_read_tokens as f64 * (rates.input - rates.cache_read).max(0.0)) / 1_000_000.0
     };
-    let no_cache_penalty_usd = if disable_cache_discount {
+    let no_cache_penalty_usd = if cfg.disable_cache_discount {
         (ev.cache_read_tokens as f64 * (rates.input - rates.cache_read).max(0.0)) / 1_000_000.0
     } else {
         0.0
@@ -560,7 +903,7 @@ fn aggregate_events(
         }
 
         let (cost_usd, cache_savings_usd, no_cache_penalty_usd, rates) =
-            event_cost_usd(ev, cfg.disable_cache_discount);
+            event_cost_usd_with_config(ev, cfg);
         if rates.estimated {
             has_estimated = true;
         }
@@ -692,7 +1035,6 @@ fn aggregate_events(
             .partial_cmp(&a.cost_usd)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    top_sessions.truncate(12);
 
     let mut notes = Vec::new();
     if files_scanned == 0 {
@@ -788,7 +1130,7 @@ pub(crate) fn floor_to_utc_hour(ts_ms: i64) -> i64 {
 }
 
 /// Aligns with `ccusage` 5-hour session block algorithm (`floor_to_utc_hour` + 5h cap).
-fn compute_active_5h_block(
+pub(crate) fn compute_active_5h_block(
     events: &[UsageEvent],
     now: DateTime<Utc>,
     cfg: &CageConfig,
@@ -853,7 +1195,7 @@ fn compute_active_5h_block(
     let mut sparkline = vec![0.0f64; 10]; // 10 buckets of 30 minutes across the 5h block
 
     for ev in &cur_events {
-        let (c, _, _, _) = event_cost_usd(ev, cfg.disable_cache_discount);
+        let (c, _, _, _) = event_cost_usd_with_config(ev, cfg);
         cost_usd += c;
         tokens += ev.input_tokens + ev.cache_write_tokens + ev.cache_read_tokens + ev.output_tokens;
         let offset_ms = (ev.timestamp.timestamp_millis() - start_ms).max(0);
@@ -996,6 +1338,7 @@ fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens,
             cache_read_tokens,
             output_tokens,
+            dedup_id: None,
         };
 
         dedup
@@ -1126,6 +1469,7 @@ fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
                 cache_write_tokens: 0,
                 cache_read_tokens: d_cached,
                 output_tokens: d_out,
+                dedup_id: None,
             });
         }
     }
@@ -1190,10 +1534,12 @@ fn find_zstd_bin() -> Option<&'static str> {
     Some("zstd")
 }
 
-fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
+pub(crate) fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
     let out = match Command::new(find_sqlite3_bin())
         .arg("-readonly")
         .arg("-json")
+        .arg("-cmd")
+        .arg(".timeout 2000")
         .arg(db_path)
         .arg(sql)
         .output()
@@ -1209,28 +1555,33 @@ fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
     serde_json::from_str::<Vec<Value>>(trimmed).unwrap_or_default()
 }
 
-fn parse_any_timestamp_utc(v: Option<&Value>, fallback_path: &Path) -> DateTime<Utc> {
-    if let Some(val) = v {
-        if let Some(s) = val.as_str() {
-            if let Some(dt) = parse_timestamp_utc(Some(s)) {
-                return dt;
-            }
-            if let Ok(n) = s.trim().parse::<i64>() {
-                if let Some(dt) = epoch_to_utc(n) {
-                    return dt;
-                }
-            }
-        } else if let Some(n) = val.as_i64() {
+pub(crate) fn parse_optional_timestamp_value_utc(v: Option<&Value>) -> Option<DateTime<Utc>> {
+    let val = v?;
+    if let Some(s) = val.as_str() {
+        if let Some(dt) = parse_timestamp_utc(Some(s)) {
+            return Some(dt);
+        }
+        if let Ok(n) = s.trim().parse::<i64>() {
             if let Some(dt) = epoch_to_utc(n) {
-                return dt;
+                return Some(dt);
             }
-        } else if let Some(f) = val.as_f64() {
+        }
+    } else if let Some(n) = val.as_i64() {
+        if let Some(dt) = epoch_to_utc(n) {
+            return Some(dt);
+        }
+    } else if let Some(f) = val.as_f64() {
+        if f.is_finite() {
             if let Some(dt) = epoch_to_utc(f as i64) {
-                return dt;
+                return Some(dt);
             }
         }
     }
-    file_mtime_utc(fallback_path)
+    None
+}
+
+pub(crate) fn parse_any_timestamp_utc(v: Option<&Value>, fallback_path: &Path) -> DateTime<Utc> {
+    parse_optional_timestamp_value_utc(v).unwrap_or_else(|| file_mtime_utc(fallback_path))
 }
 
 fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
@@ -1367,6 +1718,7 @@ fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens: cache_write,
             cache_read_tokens: cache_read,
             output_tokens: output,
+            dedup_id: None,
         });
     }
 }
@@ -1432,6 +1784,7 @@ fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
                 cache_write_tokens: cache_write,
                 cache_read_tokens: cache_read,
                 output_tokens: output,
+                dedup_id: None,
             });
         }
     }
@@ -1555,6 +1908,7 @@ fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<UsageEvent>)
                     cache_write_tokens: cache_write,
                     cache_read_tokens: cache_read,
                     output_tokens: output,
+                    dedup_id: None,
                 });
             }
             _ => {}
@@ -1626,6 +1980,7 @@ fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens: cache_write,
             cache_read_tokens: cache_read,
             output_tokens: output,
+            dedup_id: None,
         });
     }
 }
@@ -1703,6 +2058,7 @@ fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens: 0,
             cache_read_tokens: cache_read,
             output_tokens: output,
+            dedup_id: None,
         });
     }
 }
@@ -1759,16 +2115,18 @@ fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens: 0,
             cache_read_tokens: cache_read,
             output_tokens: output,
+            dedup_id: None,
         });
     }
 }
 
 fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
-    let sql = "SELECT id, directory, model, tokens_input, tokens_output, tokens_cache_read, \
-               tokens_cache_write, time_updated, time_created \
-               FROM session_v2 \
-               WHERE (COALESCE(tokens_input,0) + COALESCE(tokens_output,0) + \
-                      COALESCE(tokens_cache_read,0) + COALESCE(tokens_cache_write,0)) > 0";
+    let sql = "SELECT s.id, s.directory, s.model, s.tokens_input, s.tokens_output, s.tokens_cache_read, \
+               s.tokens_cache_write, s.time_updated, s.time_created, \
+               COALESCE((SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'assistant'), 1) AS msg_turns \
+               FROM session_v2 s \
+               WHERE (COALESCE(s.tokens_input,0) + COALESCE(s.tokens_output,0) + \
+                      COALESCE(s.tokens_cache_read,0) + COALESCE(s.tokens_cache_write,0)) > 0";
     for row in run_sqlite_json(db_path, sql) {
         let input_tokens = row.get("tokens_input").and_then(|v| v.as_u64()).unwrap_or(0);
         let output = row.get("tokens_output").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1777,6 +2135,11 @@ fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
         if input_tokens + output + cache_read + cache_write == 0 {
             continue;
         }
+        let msg_turns = row
+            .get("msg_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 200);
         let model_raw = row
             .get("model")
             .and_then(|v| v.as_str())
@@ -1800,19 +2163,34 @@ fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             db_path,
         );
         let date = timestamp.with_timezone(&Local).date_naive();
+        let model = normalize_model_name(&model_raw);
 
-        out.push(UsageEvent {
-            session_id,
-            source: "OpenCode".to_string(),
-            model: normalize_model_name(&model_raw),
-            project,
-            timestamp,
-            date,
-            input_tokens,
-            cache_write_tokens: cache_write,
-            cache_read_tokens: cache_read,
-            output_tokens: output,
-        });
+        // Spread cumulative session totals evenly across assistant turns so OpenCode sessions
+        // don't falsely report 1 giant turn with 300k+ context bloat!
+        let per_in = input_tokens / msg_turns;
+        let rem_in = input_tokens % msg_turns;
+        let per_cw = cache_write / msg_turns;
+        let rem_cw = cache_write % msg_turns;
+        let per_cr = cache_read / msg_turns;
+        let rem_cr = cache_read % msg_turns;
+        let per_out = output / msg_turns;
+        let rem_out = output % msg_turns;
+        for i in 0..msg_turns {
+            let last = i + 1 == msg_turns;
+            out.push(UsageEvent {
+                session_id: session_id.clone(),
+                source: "OpenCode".to_string(),
+                model: model.clone(),
+                project: project.clone(),
+                timestamp,
+                date,
+                input_tokens: per_in + if last { rem_in } else { 0 },
+                cache_write_tokens: per_cw + if last { rem_cw } else { 0 },
+                cache_read_tokens: per_cr + if last { rem_cr } else { 0 },
+                output_tokens: per_out + if last { rem_out } else { 0 },
+                dedup_id: None,
+            });
+        }
     }
 }
 
@@ -1877,6 +2255,7 @@ fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>) {
         cache_write_tokens: cache_write,
         cache_read_tokens: cache_read,
         output_tokens: output,
+        dedup_id: None,
     });
 }
 
@@ -1939,6 +2318,1018 @@ fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens: 0,
             cache_read_tokens: cache_read,
             output_tokens: output,
+            dedup_id: None,
+        });
+    }
+}
+
+fn strip_file_uri_project(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_str = trimmed
+        .strip_prefix("file://")
+        .unwrap_or(trimmed);
+    if path_str.is_empty() {
+        return None;
+    }
+    Some(short_project_name(path_str))
+}
+
+fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+    let mut composer_projects: HashMap<String, String> = HashMap::new();
+    let comp_sql = "SELECT key, CAST(value AS TEXT) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%'";
+    for row in run_sqlite_json(db_path, comp_sql) {
+        let key = row.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let fallback_cid = key.strip_prefix("composerData:").unwrap_or("");
+        let Some(val_str) = row.get("val").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(obj) = serde_json::from_str::<Value>(val_str) else {
+            continue;
+        };
+        let cid = obj
+            .get("composerId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_cid);
+        if cid.is_empty() {
+            continue;
+        }
+        let proj = obj
+            .get("workspaceUris")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("workspaceUri").and_then(|v| v.as_str()))
+            .or_else(|| obj.get("cwd").and_then(|v| v.as_str()))
+            .or_else(|| obj.get("projectPath").and_then(|v| v.as_str()))
+            .and_then(strip_file_uri_project);
+        if let Some(p) = proj {
+            composer_projects.insert(cid.to_string(), p);
+        }
+    }
+
+    let mut seen_bubbles: HashSet<String> = HashSet::new();
+    let bub_sql = "SELECT key, CAST(value AS TEXT) AS val FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'";
+    for row in run_sqlite_json(db_path, bub_sql) {
+        let key = row.get("key").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(val_str) = row.get("val").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Ok(obj) = serde_json::from_str::<Value>(val_str) else {
+            continue;
+        };
+        if obj.get("type").and_then(|v| v.as_i64()) == Some(1) {
+            continue;
+        }
+        let Some(tokens) = obj
+            .get("tokenCount")
+            .or_else(|| obj.get("usage"))
+            .or_else(|| obj.get("usageData"))
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+
+        let raw_in = tokens
+            .get("inputTokens")
+            .or_else(|| tokens.get("input_tokens"))
+            .or_else(|| tokens.get("promptTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output = tokens
+            .get("outputTokens")
+            .or_else(|| tokens.get("output_tokens"))
+            .or_else(|| tokens.get("completionTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read = tokens
+            .get("cacheReadTokens")
+            .or_else(|| tokens.get("cache_read_tokens"))
+            .or_else(|| tokens.get("cachedInputTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write = tokens
+            .get("cacheWriteTokens")
+            .or_else(|| tokens.get("cache_write_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = tokens
+            .get("totalTokens")
+            .or_else(|| tokens.get("total_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let input_tokens = if total > 0 {
+            normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
+        } else {
+            raw_in
+        };
+        if input_tokens + cache_write + cache_read + output == 0 {
+            continue;
+        }
+
+        let bubble_id = obj
+            .get("bubbleId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                key.strip_prefix("bubbleId:")
+                    .and_then(|rest| rest.rsplit(':').next())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(key);
+        if !bubble_id.is_empty() && !seen_bubbles.insert(bubble_id.to_string()) {
+            continue;
+        }
+
+        let composer_id = obj
+            .get("composerId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                let mut parts = key.splitn(3, ':');
+                let _ = parts.next();
+                parts.next().filter(|s| !s.is_empty()).map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "cursor-session".to_string());
+
+        let project = composer_projects
+            .get(&composer_id)
+            .cloned()
+            .or_else(|| {
+                obj.get("cwd")
+                    .or_else(|| obj.get("workspaceUri"))
+                    .and_then(|v| v.as_str())
+                    .and_then(strip_file_uri_project)
+            })
+            .unwrap_or_else(|| "Cursor".to_string());
+
+        let model = obj
+            .get("modelName")
+            .or_else(|| obj.get("modelInfo").and_then(|m| m.get("modelName")))
+            .or_else(|| obj.get("model"))
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("createdAt")
+                .or_else(|| obj.get("timestamp"))
+                .or_else(|| obj.get("unixMs")),
+            db_path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id: composer_id,
+            source: "Cursor".to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: (!bubble_id.is_empty()).then(|| bubble_id.to_string()),
+        });
+    }
+}
+
+fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let fallback_sid = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cursor-jsonl".into());
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let tokens = obj
+            .get("tokenCount")
+            .or_else(|| obj.get("usage"))
+            .unwrap_or(&obj);
+        let raw_in = tokens
+            .get("inputTokens")
+            .or_else(|| tokens.get("input_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output = tokens
+            .get("outputTokens")
+            .or_else(|| tokens.get("output_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read = tokens
+            .get("cacheReadTokens")
+            .or_else(|| tokens.get("cache_read_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write = tokens
+            .get("cacheWriteTokens")
+            .or_else(|| tokens.get("cache_write_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = tokens
+            .get("totalTokens")
+            .or_else(|| tokens.get("total_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let input_tokens = if total > 0 {
+            normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
+        } else {
+            raw_in
+        };
+        if input_tokens + cache_write + cache_read + output == 0 {
+            continue;
+        }
+        let model = obj
+            .get("model")
+            .or_else(|| obj.get("modelName"))
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".to_string());
+        let project = obj
+            .get("cwd")
+            .or_else(|| obj.get("project"))
+            .and_then(|v| v.as_str())
+            .and_then(strip_file_uri_project)
+            .unwrap_or_else(|| "Cursor".to_string());
+        let session_id = obj
+            .get("composerId")
+            .or_else(|| obj.get("sessionId"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&fallback_sid)
+            .to_string();
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("timestamp").or_else(|| obj.get("createdAt")),
+            path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+        out.push(UsageEvent {
+            session_id,
+            source: "Cursor".to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: None,
+        });
+    }
+}
+
+struct AntigravityConvMeta {
+    project: Option<String>,
+    timestamp: Option<DateTime<Utc>>,
+    model_hint: Option<String>,
+}
+
+fn looks_like_model_name(raw: &str) -> bool {
+    let lc = raw.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return false;
+    }
+    [
+        "gemini", "claude", "gpt", "deepseek", "qwen", "glm", "o1", "o3", "o4", "grok", "llama",
+        "mistral", "sonnet", "opus", "haiku", "flash",
+    ]
+    .iter()
+    .any(|kw| lc.contains(kw))
+}
+
+fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scanned: &mut usize) {
+    let mut ag_meta: HashMap<String, AntigravityConvMeta> = HashMap::new();
+
+    if let Some(db_path) = scan.antigravity_db.as_deref() {
+        if db_path.is_file() {
+            *files_scanned += 1;
+            let sql = "SELECT conversation_id, last_modified_time, workspace_uris, agent_name, project_id FROM conversation_summaries";
+            for row in run_sqlite_json(db_path, sql) {
+                let Some(cid) = row
+                    .get("conversation_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let project = row
+                    .get("workspace_uris")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| {
+                        serde_json::from_str::<Vec<String>>(s)
+                            .ok()
+                            .and_then(|arr| arr.into_iter().next())
+                            .or_else(|| Some(s.to_string()))
+                    })
+                    .and_then(|uri| strip_file_uri_project(&uri))
+                    .or_else(|| {
+                        row.get("project_id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.to_string())
+                    });
+                let timestamp = row
+                    .get("last_modified_time")
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| parse_timestamp_utc(Some(s)));
+                let model_hint = row
+                    .get("agent_name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| looks_like_model_name(s))
+                    .map(normalize_model_name);
+
+                ag_meta.insert(
+                    cid.to_string(),
+                    AntigravityConvMeta {
+                        project,
+                        timestamp,
+                        model_hint,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut push_ag_record = |obj: &Value, path: &Path, fallback_cid: &str| {
+        let tokens = obj.get("usage").unwrap_or(obj);
+        let raw_in = tokens
+            .get("input_tokens")
+            .or_else(|| tokens.get("inputTokens"))
+            .or_else(|| tokens.get("input"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output = tokens
+            .get("output_tokens")
+            .or_else(|| tokens.get("outputTokens"))
+            .or_else(|| tokens.get("output"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read = tokens
+            .get("cache_read_tokens")
+            .or_else(|| tokens.get("cacheReadTokens"))
+            .or_else(|| tokens.get("cacheRead"))
+            .or_else(|| tokens.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write = tokens
+            .get("cache_write_tokens")
+            .or_else(|| tokens.get("cacheWriteTokens"))
+            .or_else(|| tokens.get("cacheWrite"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = tokens
+            .get("total_tokens")
+            .or_else(|| tokens.get("totalTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        let input_tokens = if total > 0 {
+            normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
+        } else {
+            raw_in
+        };
+        if input_tokens + cache_write + cache_read + output == 0 {
+            return;
+        }
+
+        let cid = obj
+            .get("conversation_id")
+            .or_else(|| obj.get("session_id"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback_cid)
+            .to_string();
+        let meta = ag_meta.get(&cid);
+
+        let model = obj
+            .get("model")
+            .or_else(|| obj.get("modelName"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(normalize_model_name)
+            .or_else(|| meta.and_then(|m| m.model_hint.clone()))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let project = obj
+            .get("project")
+            .or_else(|| obj.get("cwd"))
+            .or_else(|| obj.get("workspace_uri"))
+            .and_then(|v| v.as_str())
+            .and_then(strip_file_uri_project)
+            .or_else(|| meta.and_then(|m| m.project.clone()))
+            .unwrap_or_else(|| "Antigravity".to_string());
+
+        let timestamp = if let Some(ts_val) = obj
+            .get("timestamp")
+            .or_else(|| obj.get("created_at"))
+            .or_else(|| obj.get("ts"))
+        {
+            parse_any_timestamp_utc(Some(ts_val), path)
+        } else if let Some(ts) = meta.and_then(|m| m.timestamp) {
+            ts
+        } else {
+            file_mtime_utc(path)
+        };
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        let dedup_key = format!(
+            "{}:{}:{}:{}:{}",
+            cid,
+            timestamp.timestamp_millis(),
+            input_tokens,
+            output,
+            cache_read
+        );
+        if !seen_keys.insert(dedup_key) {
+            return;
+        }
+
+        out.push(UsageEvent {
+            session_id: cid,
+            source: "Antigravity".to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: None,
+        });
+    };
+
+    if let Some(brain_dir) = scan.antigravity_brain_dir.as_deref() {
+        if brain_dir.is_dir() {
+            for entry in WalkDir::new(brain_dir)
+                .max_depth(3)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let fallback_cid = p
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("antigravity-session");
+                if fname == "usage.json" {
+                    *files_scanned += 1;
+                    if let Ok(txt) = std::fs::read_to_string(p) {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            match val {
+                                Value::Array(arr) => {
+                                    for item in &arr {
+                                        push_ag_record(item, p, fallback_cid);
+                                    }
+                                }
+                                Value::Object(_) => push_ag_record(&val, p, fallback_cid),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if fname == "usage.jsonl" {
+                    *files_scanned += 1;
+                    if let Ok(f) = File::open(p) {
+                        for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                                push_ag_record(&val, p, fallback_cid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(app_dir) = scan.antigravity_app_dir.as_deref() {
+        if app_dir.is_dir() {
+            let walker = WalkDir::new(app_dir).max_depth(4).into_iter().filter_entry(|e| {
+                let name = e.file_name().to_str().unwrap_or("");
+                !matches!(
+                    name,
+                    "Cache"
+                        | "GPUCache"
+                        | "DawnGraphiteCache"
+                        | "DawnWebGPUCache"
+                        | "Code Cache"
+                        | "blob_storage"
+                        | "Session Storage"
+                        | "Local Storage"
+                        | "IndexedDB"
+                        | "Service Worker"
+                        | "Shared Dictionary"
+                )
+            });
+            for entry in walker.filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if fname.starts_with("usage") && fname.ends_with(".json") {
+                    *files_scanned += 1;
+                    if let Ok(txt) = std::fs::read_to_string(p) {
+                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                            match val {
+                                Value::Array(arr) => {
+                                    for item in &arr {
+                                        push_ag_record(item, p, "antigravity-app");
+                                    }
+                                }
+                                Value::Object(_) => push_ag_record(&val, p, "antigravity-app"),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if fname.starts_with("usage") && fname.ends_with(".jsonl") {
+                    *files_scanned += 1;
+                    if let Ok(f) = File::open(p) {
+                        for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                                push_ag_record(&val, p, "antigravity-app");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn parse_cline_ui_messages(
+    path: &Path,
+    source_label: &str,
+    task_id: &str,
+    task_project: &Option<String>,
+    out: &mut Vec<UsageEvent>,
+) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&txt) else {
+        return;
+    };
+    for item in items {
+        if item.get("say").and_then(|v| v.as_str()) != Some("api_req_started") {
+            continue;
+        }
+        let inner = match item.get("text") {
+            Some(Value::String(s)) => match serde_json::from_str::<Value>(s) {
+                Ok(v) => v,
+                Err(_) => continue,
+            },
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => continue,
+        };
+
+        let input_tokens = inner
+            .get("tokensIn")
+            .or_else(|| inner.get("inputTokens"))
+            .or_else(|| inner.get("input_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output_tokens = inner
+            .get("tokensOut")
+            .or_else(|| inner.get("outputTokens"))
+            .or_else(|| inner.get("output_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write_tokens = inner
+            .get("cacheWrites")
+            .or_else(|| inner.get("cacheWriteTokens"))
+            .or_else(|| inner.get("cache_write_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read_tokens = inner
+            .get("cacheReads")
+            .or_else(|| inner.get("cacheReadTokens"))
+            .or_else(|| inner.get("cache_read_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+
+        if input_tokens + output_tokens + cache_write_tokens + cache_read_tokens == 0 {
+            continue;
+        }
+
+        let model = inner
+            .get("model")
+            .or_else(|| inner.get("modelId"))
+            .or_else(|| inner.get("model_id"))
+            .or_else(|| inner.get("apiModel"))
+            .or_else(|| inner.get("apiProtocol"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let timestamp =
+            parse_any_timestamp_utc(item.get("ts").or_else(|| item.get("timestamp")), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+        let project = task_project
+            .clone()
+            .unwrap_or_else(|| source_label.to_string());
+
+        out.push(UsageEvent {
+            session_id: task_id.to_string(),
+            source: source_label.to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens,
+            cache_read_tokens,
+            output_tokens,
+            dedup_id: None,
+        });
+    }
+}
+
+fn parse_cline_api_history(
+    path: &Path,
+    source_label: &str,
+    task_id: &str,
+    task_project: &Option<String>,
+    out: &mut Vec<UsageEvent>,
+) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&txt) else {
+        return;
+    };
+    for item in items {
+        if item.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(usage) = item
+            .get("usage")
+            .or_else(|| item.get("metrics"))
+            .and_then(|v| v.as_object())
+        else {
+            continue;
+        };
+        let input_tokens = usage
+            .get("input_tokens")
+            .or_else(|| usage.get("inputTokens"))
+            .or_else(|| usage.get("tokensIn"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output_tokens = usage
+            .get("output_tokens")
+            .or_else(|| usage.get("outputTokens"))
+            .or_else(|| usage.get("tokensOut"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write_tokens = usage
+            .get("cache_creation_input_tokens")
+            .or_else(|| usage.get("cacheWrites"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read_tokens = usage
+            .get("cache_read_input_tokens")
+            .or_else(|| usage.get("cacheReads"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if input_tokens + output_tokens + cache_write_tokens + cache_read_tokens == 0 {
+            continue;
+        }
+        let model = item
+            .get("model")
+            .or_else(|| item.get("modelId"))
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".to_string());
+        let timestamp =
+            parse_any_timestamp_utc(item.get("ts").or_else(|| item.get("timestamp")), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+        let project = task_project
+            .clone()
+            .unwrap_or_else(|| source_label.to_string());
+        out.push(UsageEvent {
+            session_id: task_id.to_string(),
+            source: source_label.to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens,
+            cache_read_tokens,
+            output_tokens,
+            dedup_id: None,
+        });
+    }
+}
+
+fn parse_cline_like_tasks_dir(
+    tasks_dir: &Path,
+    source_label: &str,
+    out: &mut Vec<UsageEvent>,
+    files_scanned: &mut usize,
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    use_cache: bool,
+) {
+    let Ok(rd) = std::fs::read_dir(tasks_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let task_dir = entry.path();
+        if !task_dir.is_dir() {
+            continue;
+        }
+        let task_id = entry.file_name().to_string_lossy().into_owned();
+        let task_project = {
+            let meta_path = task_dir.join("task_metadata.json");
+            std::fs::read_to_string(meta_path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("cwd")
+                        .or_else(|| v.get("workspace"))
+                        .or_else(|| v.get("workspacePath"))
+                        .or_else(|| v.get("project"))
+                        .and_then(|x| x.as_str())
+                        .and_then(strip_file_uri_project)
+                })
+        };
+
+        let ui_path = task_dir.join("ui_messages.json");
+        let mut yielded = 0usize;
+        if ui_path.is_file() {
+            *files_scanned += 1;
+            let parsed = maybe_cached_parse_file(cache, use_cache, &ui_path, None, |p, buf| {
+                parse_cline_ui_messages(p, source_label, &task_id, &task_project, buf);
+            });
+            yielded = parsed.len();
+            out.extend(parsed);
+        }
+
+        if yielded == 0 {
+            let api_path = task_dir.join("api_conversation_history.json");
+            if api_path.is_file() {
+                *files_scanned += 1;
+                let parsed =
+                    maybe_cached_parse_file(cache, use_cache, &api_path, None, |p, buf| {
+                        parse_cline_api_history(p, source_label, &task_id, &task_project, buf);
+                    });
+                out.extend(parsed);
+            }
+        }
+    }
+}
+
+fn parse_aider_token_count(raw: &str) -> u64 {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches('.')
+        .replace(',', "")
+        .to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return 0;
+    }
+    if let Some(num) = cleaned.strip_suffix('k') {
+        num.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 1_000.0).round() as u64)
+            .unwrap_or(0)
+    } else if let Some(num) = cleaned.strip_suffix('m') {
+        num.parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| (v * 1_000_000.0).round() as u64)
+            .unwrap_or(0)
+    } else {
+        cleaned
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.round() as u64)
+            .unwrap_or(0)
+    }
+}
+
+fn parse_aider_tokens_line(line: &str) -> Option<(u64, u64, u64, u64)> {
+    let trimmed = line.trim().trim_start_matches('>').trim();
+    let rest = trimmed.strip_prefix("Tokens:")?.trim();
+    let token_section = rest.split("Cost:").next().unwrap_or(rest).trim();
+
+    let mut sent = 0u64;
+    let mut received = 0u64;
+    let mut cache_write = 0u64;
+    let mut cache_read = 0u64;
+
+    let mut parts: Vec<&str> = Vec::new();
+    let bytes = token_section.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b',' {
+            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
+            let next_digit = i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit();
+            if !(prev_digit && next_digit) {
+                parts.push(&token_section[start..i]);
+                start = i + 1;
+            }
+        }
+    }
+    parts.push(&token_section[start..]);
+
+    for part in parts {
+        let seg = part.trim().trim_end_matches('.').trim();
+        if seg.is_empty() {
+            continue;
+        }
+        let mut iter = seg.splitn(2, char::is_whitespace);
+        let Some(num_tok) = iter.next() else {
+            continue;
+        };
+        let label = iter.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parse_aider_token_count(num_tok);
+        if label.contains("sent") {
+            sent = sent.saturating_add(val);
+        } else if label.contains("received") {
+            received = received.saturating_add(val);
+        } else if label.contains("cache write") {
+            cache_write = cache_write.saturating_add(val);
+        } else if label.contains("cache read") {
+            cache_read = cache_read.saturating_add(val);
+        }
+    }
+
+    if sent + received + cache_write + cache_read == 0 {
+        None
+    } else {
+        Some((sent, cache_write, cache_read, received))
+    }
+}
+
+fn parse_aider_history_md(path: &Path, home: Option<&Path>, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+
+    let home_canon = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
+    let project = if path.file_name().and_then(|s| s.to_str()) == Some(".aider.chat.history.md") {
+        match path.parent() {
+            Some(parent) => {
+                let parent_canon =
+                    std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+                let is_home = home.map(|h| h == parent).unwrap_or(false)
+                    || home_canon.as_deref() == Some(parent_canon.as_path());
+                if is_home {
+                    "Aider".to_string()
+                } else {
+                    short_project_name(&parent.display().to_string())
+                }
+            }
+            _ => "Aider".to_string(),
+        }
+    } else {
+        "Aider".to_string()
+    };
+
+    let mut cur_ts: Option<DateTime<Utc>> = None;
+    let mut cur_model = "unknown".to_string();
+    let mut block_idx = 0usize;
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        let trimmed = line.trim();
+        if let Some(ts_str) = trimmed.strip_prefix("# aider chat started at ") {
+            if let Some(dt) = parse_timestamp_utc(Some(ts_str.trim())) {
+                cur_ts = Some(dt);
+                block_idx += 1;
+            }
+            continue;
+        }
+        if let Some(m) = trimmed.strip_prefix("#### /model ") {
+            let model_tok = m.split_whitespace().next().unwrap_or("").trim();
+            if !model_tok.is_empty() {
+                cur_model = normalize_model_name(model_tok);
+            }
+            continue;
+        }
+        if let Some(m) = trimmed
+            .strip_prefix("#### Main model:")
+            .or_else(|| trimmed.strip_prefix("Main model:"))
+        {
+            let first = m.split(',').next().unwrap_or("").trim();
+            let model_tok = first.split_whitespace().next().unwrap_or("").trim();
+            if !model_tok.is_empty() {
+                cur_model = normalize_model_name(model_tok);
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("> Tokens:") || trimmed.starts_with("Tokens:") {
+            let Some((input_tokens, cache_write_tokens, cache_read_tokens, output_tokens)) =
+                parse_aider_tokens_line(trimmed)
+            else {
+                continue;
+            };
+            let timestamp = cur_ts.unwrap_or_else(|| file_mtime_utc(path));
+            let date = timestamp.with_timezone(&Local).date_naive();
+            let session_id = format!("aider-{}-{}", project, block_idx.max(1));
+
+            out.push(UsageEvent {
+                session_id,
+                source: "Aider".to_string(),
+                model: cur_model.clone(),
+                project: project.clone(),
+                timestamp,
+                date,
+                input_tokens,
+                cache_write_tokens,
+                cache_read_tokens,
+                output_tokens,
+                dedup_id: None,
+            });
+        }
+    }
+}
+
+fn parse_aider_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let fallback_sid = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "aider-jsonl".into());
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let input_tokens = obj
+            .get("prompt_tokens")
+            .or_else(|| obj.get("input_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output_tokens = obj
+            .get("completion_tokens")
+            .or_else(|| obj.get("output_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read_tokens = obj
+            .get("cache_read_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write_tokens = obj
+            .get("cache_write_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        if input_tokens + output_tokens + cache_read_tokens + cache_write_tokens == 0 {
+            continue;
+        }
+        let model = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".to_string());
+        let project = obj
+            .get("project")
+            .or_else(|| obj.get("cwd"))
+            .and_then(|v| v.as_str())
+            .and_then(strip_file_uri_project)
+            .unwrap_or_else(|| "Aider".to_string());
+        let timestamp = parse_any_timestamp_utc(obj.get("timestamp"), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+        out.push(UsageEvent {
+            session_id: fallback_sid.clone(),
+            source: "Aider".to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens,
+            cache_read_tokens,
+            output_tokens,
+            dedup_id: None,
         });
     }
 }
@@ -1965,10 +3356,10 @@ fn map_magpie_agent_to_source(raw: &str) -> Option<String> {
         "cursor" => "Cursor",
         "windsurf" => "Windsurf",
         "trae" => "Trae",
-        "antigravity" => "Antigravity",
+        "antigravity" | "agy" => "Antigravity",
         "aider" => "Aider",
-        "cline" => "Cline",
-        "roo" | "roo-code" => "Roo Code",
+        "cline" | "claude-dev" => "Cline",
+        "roo" | "roo-code" | "roocode" | "roo_code" => "Roo Code",
         "copilot" | "github-copilot" => "GitHub Copilot",
         _ => return Some(raw.trim().to_string()),
     };
@@ -2029,8 +3420,121 @@ fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens: cache_write,
             cache_read_tokens: cache_read,
             output_tokens: output,
+            dedup_id: None,
         });
     }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn lookup_model_rates_with_config(model: &str, cfg: &CageConfig) -> ModelRates {
+    let raw_lc = model.trim().to_ascii_lowercase();
+    let norm_lc = normalize_model_name(model).to_ascii_lowercase();
+
+    let mut best: Option<((u8, usize, usize), &crate::config::ModelPricingOverride)> = None;
+    for ov in &cfg.custom_model_pricing {
+        let pat_trimmed = ov.model_pattern.trim();
+        if pat_trimmed.is_empty() {
+            continue;
+        }
+        let pat_raw = pat_trimmed.to_ascii_lowercase();
+        let has_provider_prefix = pat_raw.contains('/') || pat_raw.contains(':');
+
+        let tier = if has_provider_prefix {
+            if raw_lc == pat_raw {
+                Some(3u8)
+            } else if pat_raw.contains('*') && glob_match(&pat_raw, &raw_lc) {
+                Some(2u8)
+            } else if !pat_raw.contains('*') && raw_lc.starts_with(&pat_raw) {
+                Some(1u8)
+            } else if !pat_raw.contains('*') && raw_lc.contains(&pat_raw) {
+                Some(0u8)
+            } else {
+                None
+            }
+        } else if raw_lc == pat_raw || norm_lc == pat_raw {
+            Some(3u8)
+        } else if pat_raw.contains('*')
+            && (glob_match(&pat_raw, &raw_lc) || glob_match(&pat_raw, &norm_lc))
+        {
+            Some(2u8)
+        } else if !pat_raw.contains('*')
+            && (raw_lc.starts_with(&pat_raw) || norm_lc.starts_with(&pat_raw))
+        {
+            Some(1u8)
+        } else if !pat_raw.contains('*')
+            && (raw_lc.contains(&pat_raw) || norm_lc.contains(&pat_raw))
+        {
+            Some(0u8)
+        } else {
+            None
+        };
+
+        if let Some(t) = tier {
+            let non_wild_len = pat_raw.chars().filter(|c| *c != '*').count();
+            let score = (t, non_wild_len, pat_raw.len());
+            if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                best = Some((score, ov));
+            }
+        }
+    }
+
+    if let Some((_, matched)) = best {
+        let s = matched.sanitized();
+        return ModelRates {
+            input: s.input_per_m,
+            cache_write: s.cache_write_per_m,
+            cache_read: s.cache_read_per_m,
+            output: s.output_per_m,
+            estimated: false,
+        };
+    }
+
+    lookup_model_rates(model)
+}
+
+pub fn default_cache_rates_for_pattern(model_pattern: &str, input_per_m: f64) -> (f64, f64) {
+    let clean_input = if input_per_m.is_finite() && input_per_m >= 0.0 {
+        input_per_m
+    } else {
+        0.0
+    };
+    let clean_pat = model_pattern.trim();
+    if !clean_pat.contains('*') {
+        let builtin = lookup_model_rates(clean_pat);
+        if !builtin.estimated {
+            return (builtin.cache_read, builtin.cache_write);
+        }
+    }
+    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
+    (round6(clean_input * 0.1), round6(clean_input * 1.25))
 }
 
 fn lookup_model_rates(model: &str) -> ModelRates {
@@ -2106,12 +3610,187 @@ fn lookup_model_rates(model: &str) -> ModelRates {
     }
 }
 
-fn parse_timestamp_utc(ts: Option<&str>) -> Option<DateTime<Utc>> {
-    let s = ts?;
+pub(crate) fn parse_timestamp_utc(ts: Option<&str>) -> Option<DateTime<Utc>> {
+    let s = ts?.trim();
+    if s.is_empty() {
+        return None;
+    }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&Utc));
     }
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f%:z", "%Y-%m-%d %H:%M:%S%:z"] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            if let Some(local_dt) = Local
+                .from_local_datetime(&ndt)
+                .earliest()
+                .or_else(|| Local.from_local_datetime(&ndt).latest())
+            {
+                return Some(local_dt.with_timezone(&Utc));
+            }
+        }
+    }
     None
+}
+
+pub fn export_cost_json(report: &CostReport) -> crate::Result<String> {
+    Ok(serde_json::to_string_pretty(report)?)
+}
+
+fn csv_escape_text(raw: &str) -> String {
+    let safe = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+fn format_csv_usd(v: f64) -> String {
+    let clean = if v.is_finite() { v } else { 0.0 };
+    format!("{clean:.6}")
+}
+
+pub fn export_cost_csv(report: &CostReport) -> String {
+    let mut out = String::from(
+        "section,label,source,model,project,session_id,turns,input_tokens,cache_write_tokens,cache_read_tokens,output_tokens,cost_usd,cache_savings_usd,no_cache_penalty_usd,estimated_pricing\n",
+    );
+
+    if report.total.turns == 0
+        && report.by_day.is_empty()
+        && report.by_source.is_empty()
+        && report.by_model.is_empty()
+        && report.by_project.is_empty()
+        && report.top_sessions.is_empty()
+    {
+        return out;
+    }
+
+    let push_bucket_row = |buf: &mut String,
+                           section: &str,
+                           label: &str,
+                           source: &str,
+                           model: &str,
+                           project: &str,
+                           session_id: &str,
+                           bucket: &TokenBucket,
+                           estimated: &str| {
+        buf.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+            csv_escape_text(section),
+            csv_escape_text(label),
+            csv_escape_text(source),
+            csv_escape_text(model),
+            csv_escape_text(project),
+            csv_escape_text(session_id),
+            bucket.turns,
+            bucket.input_tokens,
+            bucket.cache_write_tokens,
+            bucket.cache_read_tokens,
+            bucket.output_tokens,
+            format_csv_usd(bucket.cost_usd),
+            format_csv_usd(bucket.cache_savings_usd),
+            format_csv_usd(bucket.no_cache_penalty_usd),
+            csv_escape_text(estimated),
+        ));
+    };
+
+    let window_label = match report.days_window {
+        Some(d) => format!("{d}d"),
+        None => "all".to_string(),
+    };
+    push_bucket_row(
+        &mut out,
+        "summary",
+        &window_label,
+        "",
+        "",
+        "",
+        "",
+        &report.total,
+        "",
+    );
+
+    for d in &report.by_day {
+        push_bucket_row(&mut out, "daily", &d.date, "", "", "", "", &d.usage, "");
+    }
+
+    for s in &report.by_source {
+        push_bucket_row(
+            &mut out,
+            "source",
+            &s.sessions.to_string(),
+            &s.source,
+            "",
+            "",
+            "",
+            &s.usage,
+            "",
+        );
+    }
+
+    for m in &report.by_model {
+        let est = if m.estimated_pricing { "true" } else { "false" };
+        push_bucket_row(
+            &mut out,
+            "model",
+            "",
+            &m.source,
+            &m.model,
+            "",
+            "",
+            &m.usage,
+            est,
+        );
+    }
+
+    for p in &report.by_project {
+        push_bucket_row(
+            &mut out,
+            "project",
+            "",
+            "",
+            "",
+            &p.project,
+            "",
+            &p.usage,
+            "",
+        );
+    }
+
+    for sess in &report.top_sessions {
+        let bucket = TokenBucket {
+            input_tokens: sess.input_tokens,
+            cache_write_tokens: sess.cache_write_tokens,
+            cache_read_tokens: sess.cache_read_tokens,
+            output_tokens: sess.output_tokens,
+            cost_usd: sess.cost_usd,
+            cache_savings_usd: 0.0,
+            no_cache_penalty_usd: 0.0,
+            turns: sess.turns,
+        };
+        push_bucket_row(
+            &mut out,
+            "session",
+            &sess.last_active.to_rfc3339(),
+            &sess.source,
+            &sess.model,
+            &sess.project,
+            &sess.session_id,
+            &bucket,
+            "",
+        );
+    }
+
+    out
 }
 
 fn file_mtime_utc(path: &Path) -> DateTime<Utc> {
@@ -2277,11 +3956,592 @@ mod tests {
             cache_write_tokens: 0,
             cache_read_tokens: 0,
             output_tokens: 0,
+            dedup_id: None,
         };
         let block = compute_active_5h_block(&[ev], now, &CageConfig::default());
         assert!(block.active);
         assert_eq!(block.block_start.unwrap().to_rfc3339(), "2026-11-28T10:00:00+00:00");
         assert_eq!(block.reset_in_minutes, 195);
         assert!((block.cost_usd - 3.0).abs() < 0.01);
+    }
+
+    struct TempDirGuard(PathBuf);
+
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn exec_sqlite(db: &Path, sql: &str) {
+        if let Some(p) = db.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let st = Command::new(find_sqlite3_bin())
+            .arg(db)
+            .arg(sql)
+            .status()
+            .unwrap();
+        assert!(st.success(), "sqlite3 setup failed for {}", db.display());
+    }
+
+    #[test]
+    fn parses_five_new_native_sources_and_deduplicates_magpie() {
+        let home = TempDirGuard::new("cage_m2_five_parsers");
+        let now = Utc::now() - Duration::minutes(15);
+        let now_ms = now.timestamp_millis();
+        let now_iso = now.to_rfc3339();
+        let now_local = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        // 1. Cursor state.vscdb
+        let cursor_db = home
+            .0
+            .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
+        let comp_json = serde_json::json!({
+            "composerId": "comp-1",
+            "workspaceUris": ["file:///work/cursor-proj"],
+            "createdAt": now_ms
+        })
+        .to_string()
+        .replace('\'', "''");
+        let bub_json = serde_json::json!({
+            "type": 2,
+            "bubbleId": "bub-1",
+            "composerId": "comp-1",
+            "modelName": "claude-sonnet-4-5",
+            "createdAt": now_ms,
+            "tokenCount": {
+                "inputTokens": 10000,
+                "outputTokens": 1000,
+                "cacheReadTokens": 2000,
+                "cacheWriteTokens": 0
+            }
+        })
+        .to_string()
+        .replace('\'', "''");
+        let cur_sql = format!(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+             CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+             INSERT INTO cursorDiskKV VALUES ('composerData:comp-1', CAST('{comp_json}' AS BLOB)); \
+             INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:bub-1', CAST('{bub_json}' AS BLOB));"
+        );
+        exec_sqlite(&cursor_db, &cur_sql);
+
+        // 2. Antigravity conversation_summaries.db + brain/*/usage.json
+        let ag_db = home.0.join(".gemini/antigravity/conversation_summaries.db");
+        let ag_ts_sql = now.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string();
+        let ag_sql = format!(
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, last_modified_time datetime, workspace_uris text, agent_name text, project_id text, step_count integer); \
+             INSERT INTO conversation_summaries VALUES ('ag-1', '{ag_ts_sql}', '[\"file:///work/ag-proj\"]', 'self', 'ag-proj', 99); \
+             INSERT INTO conversation_summaries VALUES ('ag-no-usage', '{ag_ts_sql}', '[\"file:///work/ag-empty\"]', 'teamwork_explorer', 'ag-empty', 5000);"
+        );
+        exec_sqlite(&ag_db, &ag_sql);
+        let ag_brain = home.0.join(".gemini/antigravity/brain/ag-1");
+        std::fs::create_dir_all(&ag_brain).unwrap();
+        std::fs::write(
+            ag_brain.join("usage.json"),
+            serde_json::json!({
+                "conversation_id": "ag-1",
+                "model": "gemini-2.5-pro",
+                "timestamp": now_iso,
+                "input_tokens": 20000,
+                "output_tokens": 2000,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 3. Cline ui_messages.json (includes malformed inner JSON item alongside valid item)
+        let cline_dir = home
+            .0
+            .join("Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks/t-cline");
+        std::fs::create_dir_all(&cline_dir).unwrap();
+        let cline_items = serde_json::json!([
+            {
+                "ts": now_ms,
+                "type": "say",
+                "say": "api_req_started",
+                "text": "{broken_inner_json"
+            },
+            {
+                "ts": now_ms,
+                "type": "say",
+                "say": "api_req_started",
+                "text": serde_json::json!({
+                    "tokensIn": 20000,
+                    "tokensOut": 4000,
+                    "cacheWrites": 5000,
+                    "cacheReads": 10000,
+                    "model": "claude-sonnet-4-5"
+                }).to_string()
+            }
+        ]);
+        std::fs::write(cline_dir.join("ui_messages.json"), cline_items.to_string()).unwrap();
+
+        // 4. Roo Code ui_messages.json
+        let roo_dir = home
+            .0
+            .join("Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/tasks/t-roo");
+        std::fs::create_dir_all(&roo_dir).unwrap();
+        let roo_items = serde_json::json!([
+            {
+                "ts": now_ms,
+                "type": "say",
+                "say": "api_req_started",
+                "text": serde_json::json!({
+                    "tokensIn": 15000,
+                    "tokensOut": 3000,
+                    "cacheWrites": 0,
+                    "cacheReads": 5000,
+                    "model": "claude-sonnet-4-5"
+                }).to_string()
+            }
+        ]);
+        std::fs::write(roo_dir.join("ui_messages.json"), roo_items.to_string()).unwrap();
+
+        // 5. Aider .aider.chat.history.md (includes valid block + 0-token block to ignore)
+        let ws = home.0.join("aider_ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(
+            ws.join(".aider.chat.history.md"),
+            format!(
+                "# aider chat started at {now_local}\n\n\
+                 #### /model claude-sonnet-4-5\n\n\
+                 > Tokens: 12k sent, 1.5k received. Cost: $0.0585 message, $0.0585 session.\n\n\
+                 > Tokens: 0 sent, 0 received.\n"
+            ),
+        )
+        .unwrap();
+
+        // 6. Magpie fallback with overlapping 5 sources + unique Windsurf
+        let mag_dir = home.0.join(".config/magpie");
+        std::fs::create_dir_all(&mag_dir).unwrap();
+        let mut mag_file = File::create(mag_dir.join("usage.jsonl")).unwrap();
+        for ag in ["cursor", "agy", "claude-dev", "roocode", "aider"] {
+            writeln!(
+                mag_file,
+                "{}",
+                serde_json::json!({"t": now_iso, "agent": ag, "model": "claude-sonnet-4-5", "in": 999999, "out": 999999})
+            )
+            .unwrap();
+        }
+        writeln!(
+            mag_file,
+            "{}",
+            serde_json::json!({"t": now_iso, "agent": "windsurf", "model": "claude-sonnet-4-5", "in": 2000, "out": 400})
+        )
+        .unwrap();
+
+        let cfg = CageConfig {
+            memory_watch_roots: vec![ws.display().to_string()],
+            ..CageConfig::default()
+        };
+        let report = collect_cost_report_in(&home.0, &cfg, std::slice::from_ref(&ws), Some(30));
+
+        let by_source: HashMap<String, &SourceCostRow> = report
+            .by_source
+            .iter()
+            .map(|r| (r.source.clone(), r))
+            .collect();
+
+        for expected in ["Cursor", "Antigravity", "Cline", "Roo Code", "Aider", "Windsurf"] {
+            assert!(
+                by_source.contains_key(expected),
+                "missing source {expected} in {:?}",
+                by_source.keys().collect::<Vec<_>>()
+            );
+        }
+
+        // Verify token counts & non-double-counting from Magpie
+        assert_eq!(by_source["Cursor"].usage.input_tokens, 10000);
+        assert_eq!(by_source["Antigravity"].usage.input_tokens, 20000);
+        assert_eq!(by_source["Antigravity"].usage.turns, 1); // ag-no-usage did NOT fabricate tokens from step_count=5000!
+        assert_eq!(by_source["Cline"].usage.input_tokens, 20000);
+        assert_eq!(by_source["Roo Code"].usage.input_tokens, 15000);
+        assert_eq!(by_source["Aider"].usage.input_tokens, 12000);
+        assert_eq!(by_source["Aider"].usage.output_tokens, 1500);
+        assert_eq!(by_source["Aider"].usage.turns, 1); // 0-token block ignored
+        assert_eq!(by_source["Windsurf"].usage.input_tokens, 2000);
+
+        // Verify project attribution
+        let projects: HashSet<&str> = report.by_project.iter().map(|p| p.project.as_str()).collect();
+        assert!(projects.contains("cursor-proj"));
+        assert!(projects.contains("ag-proj"));
+        assert!(projects.contains("aider_ws"));
+    }
+
+    #[test]
+    fn handles_corrupt_cursor_db_and_antigravity_without_usage_json() {
+        let home = TempDirGuard::new("cage_m2_corrupt_cursor");
+        let cursor_db = home
+            .0
+            .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
+        std::fs::create_dir_all(cursor_db.parent().unwrap()).unwrap();
+        std::fs::write(&cursor_db, b"NOT_A_VALID_SQLITE_DB_0000").unwrap();
+
+        let ag_db = home.0.join(".gemini/antigravity/conversation_summaries.db");
+        exec_sqlite(
+            &ag_db,
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, last_modified_time datetime, workspace_uris text, agent_name text, project_id text, step_count integer); \
+             INSERT INTO conversation_summaries VALUES ('c1', '2026-12-01 07:25:11.441717+00:00', '[\"file:///tmp/x\"]', 'teamwork_explorer', 'x', 4241);",
+        );
+
+        let report = collect_cost_report_in(&home.0, &CageConfig::default(), &[], Some(30));
+        assert_eq!(report.total.cost_usd, 0.0);
+        assert_eq!(report.total.turns, 0);
+        assert!(report.by_source.is_empty());
+    }
+
+    #[test]
+    fn custom_pricing_override_precedence_sanitization_and_block_propagation() {
+        let home = TempDirGuard::new("cage_m2_pricing");
+        let now = Utc::now() - Duration::minutes(10);
+        let claude_proj = home.0.join(".claude/projects/ov");
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        let line = serde_json::json!({
+            "type": "assistant",
+            "timestamp": now.to_rfc3339(),
+            "cwd": "/tmp/ovproj",
+            "message": {
+                "id": "m1",
+                "model": "Anthropic/Claude-Sonnet-4-5",
+                "usage": {
+                    "input_tokens": 500_000,
+                    "cache_read_input_tokens": 500_000,
+                    "output_tokens": 0
+                }
+            }
+        });
+        std::fs::write(claude_proj.join("s.jsonl"), format!("{line}\n")).unwrap();
+
+        let cfg = CageConfig {
+            disable_cache_discount: true,
+            custom_model_pricing: vec![
+                crate::config::ModelPricingOverride {
+                    model_pattern: "claude-sonnet".into(),
+                    input_per_m: 1.0,
+                    output_per_m: 2.0,
+                    cache_read_per_m: 0.1,
+                    cache_write_per_m: 1.0,
+                },
+                crate::config::ModelPricingOverride {
+                    model_pattern: "claude-sonnet-*".into(),
+                    input_per_m: 2.0,
+                    output_per_m: 4.0,
+                    cache_read_per_m: 0.2,
+                    cache_write_per_m: 2.0,
+                },
+                crate::config::ModelPricingOverride {
+                    model_pattern: "claude-sonnet-4-5".into(),
+                    input_per_m: 10.0,
+                    output_per_m: 20.0,
+                    cache_read_per_m: 1.0,
+                    cache_write_per_m: 12.5,
+                },
+                crate::config::ModelPricingOverride {
+                    model_pattern: "neg-model".into(),
+                    input_per_m: -5.0,
+                    output_per_m: -10.0,
+                    cache_read_per_m: -1.0,
+                    cache_write_per_m: -1.0,
+                },
+            ],
+            ..CageConfig::default()
+        };
+
+        // Exact match wins over glob and prefix; disable_cache_discount bills 500k + 500k @ 10.0/M = $10.00
+        let report = collect_cost_report_in(&home.0, &cfg, &[], Some(7));
+        assert!((report.total.cost_usd - 10.0).abs() < 1e-4);
+        assert!((report.total.no_cache_penalty_usd - 4.5).abs() < 1e-4);
+        assert!(!report.by_model[0].estimated_pricing);
+
+        // Flows into active_block_5h and today_cost_usd
+        let (today_rpt, _, _, block) = analyze_cost_windows_in(&home.0, &cfg, &[]);
+        assert!((today_rpt.total.cost_usd - 10.0).abs() < 1e-4);
+        assert!((block.cost_usd - 10.0).abs() < 1e-4);
+
+        let (today_tray, _) = analyze_today_and_5h_block_in(&home.0, &cfg, &[]);
+        assert!((today_tray - 10.0).abs() < 1e-4);
+
+        // Negative rates sanitized to 0.0
+        let neg_rates = lookup_model_rates_with_config("neg-model", &cfg);
+        assert_eq!(neg_rates.input, 0.0);
+        assert_eq!(neg_rates.output, 0.0);
+        assert!(!neg_rates.estimated);
+    }
+
+    #[test]
+    fn exports_rectangular_rfc4180_csv_with_formula_safety_and_json() {
+        let empty = aggregate_events(&[], 0, Some(30), &CageConfig::default());
+        let empty_csv = export_cost_csv(&empty);
+        assert_eq!(empty_csv.lines().count(), 1);
+        assert_eq!(empty_csv.lines().next().unwrap().split(',').count(), 15);
+
+        let ts = Utc::now();
+        let ev = UsageEvent {
+            session_id: "=HYPERLINK(\"http://evil\")".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            project: r#"/tmp/proj, "quoted", name"#.into(),
+            timestamp: ts,
+            date: ts.date_naive(),
+            input_tokens: 10_000_000_000,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 2_000_000_000,
+            dedup_id: None,
+        };
+        let report = aggregate_events(&[ev], 1, Some(30), &CageConfig::default());
+        let csv_out = export_cost_csv(&report);
+        assert!(!csv_out.contains("NaN"));
+        assert!(!csv_out.contains("Infinity"));
+        assert!(csv_out.contains("'=HYPERLINK("));
+        assert!(csv_out.contains(r#""/tmp/proj, ""quoted"", name""#));
+        for line in csv_out.lines() {
+            // Simple RFC 4180 field counter handling quoted commas
+            let mut cols = 1usize;
+            let mut in_quotes = false;
+            for ch in line.chars() {
+                match ch {
+                    '"' => in_quotes = !in_quotes,
+                    ',' if !in_quotes => cols += 1,
+                    _ => {}
+                }
+            }
+            assert_eq!(cols, 15, "non-uniform CSV row: {line}");
+        }
+
+        let json_out = export_cost_json(&report).unwrap();
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["total"]["input_tokens"], 10_000_000_000u64);
+    }
+
+    #[test]
+    fn parses_antigravity_and_aider_timestamps() {
+        assert!(parse_timestamp_utc(Some("2026-12-01 07:25:11.441717+00:00")).is_some());
+        assert!(parse_timestamp_utc(Some("2026-12-01 10:00:00")).is_some());
+        assert!(parse_timestamp_utc(Some("2026-12-01T10:00:00Z")).is_some());
+    }
+
+    #[test]
+    fn parses_aider_comma_formatted_and_suffix_tokens() {
+        assert_eq!(
+            parse_aider_tokens_line(
+                "> Tokens: 12,345 sent, 1,234 cache write, 5,678 cache read, 2,345 received. Cost: $0.10 message, $0.10 session."
+            ),
+            Some((12345, 1234, 5678, 2345))
+        );
+        assert_eq!(
+            parse_aider_tokens_line("> Tokens: 1.5k sent, 0.25M cache read, 500 received."),
+            Some((1500, 0, 250_000, 500))
+        );
+        assert_eq!(
+            parse_aider_tokens_line("> Tokens: 12,345 sent,1,234 received."),
+            Some((12345, 0, 0, 1234))
+        );
+    }
+
+    #[test]
+    fn pricing_override_provider_prefix_wildcard_does_not_hijack_other_models() {
+        let cfg = CageConfig {
+            custom_model_pricing: vec![
+                crate::config::ModelPricingOverride {
+                    model_pattern: "anthropic/*".into(),
+                    input_per_m: 99.0,
+                    output_per_m: 199.0,
+                    cache_read_per_m: 9.0,
+                    cache_write_per_m: 99.0,
+                },
+                crate::config::ModelPricingOverride {
+                    model_pattern: "deepseek-r1".into(),
+                    input_per_m: 0.55,
+                    output_per_m: 2.19,
+                    cache_read_per_m: 0.14,
+                    cache_write_per_m: 0.55,
+                },
+                crate::config::ModelPricingOverride {
+                    model_pattern: "claude-sonnet-4-5".into(),
+                    input_per_m: 6.0,
+                    output_per_m: 12.0,
+                    cache_read_per_m: 0.6,
+                    cache_write_per_m: 6.0,
+                },
+            ],
+            ..CageConfig::default()
+        };
+
+        // "anthropic/*" must NOT match "gpt-4o"
+        let gpt4o = lookup_model_rates_with_config("gpt-4o", &cfg);
+        assert!((gpt4o.input - 2.5).abs() < 1e-6, "gpt-4o was hijacked: {gpt4o:?}");
+
+        // "anthropic/*" DOES match "anthropic/claude-haiku-3"
+        let ant_haiku = lookup_model_rates_with_config("anthropic/claude-haiku-3", &cfg);
+        assert!((ant_haiku.input - 99.0).abs() < 1e-6);
+        assert!(!ant_haiku.estimated);
+
+        // Non-provider-qualified patterns still match vendor-prefixed models via normalized name
+        let ds = lookup_model_rates_with_config("newapi-relay/deepseek-r1", &cfg);
+        assert!((ds.input - 0.55).abs() < 1e-6);
+        assert!(!ds.estimated);
+
+        let sonnet = lookup_model_rates_with_config("Anthropic/Claude-Sonnet-4-5", &cfg);
+        assert!((sonnet.input - 6.0).abs() < 1e-6);
+        assert!(!sonnet.estimated);
+    }
+
+    #[test]
+    fn deduplicates_cursor_bubble_ids_across_global_and_workspace_dbs_including_cache() {
+        let home = TempDirGuard::new("cage_m2_cursor_cross_db");
+        let now = Utc::now() - Duration::minutes(10);
+        let now_ms = now.timestamp_millis();
+
+        let global_db = home
+            .0
+            .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
+        let ws_db = home
+            .0
+            .join("Library/Application Support/Cursor/User/workspaceStorage/ws1/state.vscdb");
+
+        let make_bub = |bid: &str, inp: u64| {
+            serde_json::json!({
+                "type": 2,
+                "bubbleId": bid,
+                "composerId": "comp-1",
+                "modelName": "claude-sonnet-4-5",
+                "createdAt": now_ms,
+                "tokenCount": { "inputTokens": inp, "outputTokens": 100 }
+            })
+            .to_string()
+            .replace('\'', "''")
+        };
+
+        let comp = serde_json::json!({
+            "composerId": "comp-1",
+            "workspaceUris": ["file:///work/cur-proj"],
+            "createdAt": now_ms
+        })
+        .to_string()
+        .replace('\'', "''");
+
+        let b_shared = make_bub("b-shared", 1000);
+        let b_ws1 = make_bub("b-ws1", 500);
+
+        exec_sqlite(
+            &global_db,
+            &format!(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+                 CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+                 INSERT INTO cursorDiskKV VALUES ('composerData:comp-1', CAST('{comp}' AS BLOB)); \
+                 INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b-shared', CAST('{b_shared}' AS BLOB));"
+            ),
+        );
+        exec_sqlite(
+            &ws_db,
+            &format!(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+                 CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+                 INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b-shared', CAST('{b_shared}' AS BLOB)); \
+                 INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b-ws1', CAST('{b_ws1}' AS BLOB));"
+            ),
+        );
+
+        let scan = CostScanPaths::from_home(&home.0);
+        for use_cache in [false, true] {
+            let (events, _) = load_events_from_scan_with_cache(&scan, use_cache);
+            let cursor_events: Vec<_> = events.iter().filter(|e| e.source == "Cursor").collect();
+            assert_eq!(cursor_events.len(), 2, "use_cache={use_cache}");
+            let total_in: u64 = cursor_events.iter().map(|e| e.input_tokens).sum();
+            assert_eq!(total_in, 1500, "use_cache={use_cache}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attributes_home_aider_history_to_aider_even_when_home_is_symlink() {
+        let base = TempDirGuard::new("cage_m2_aider_sym_home");
+        let real_home = base.0.join("real_home");
+        let sym_home = base.0.join("sym_home");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+
+        let now_local = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        std::fs::write(
+            real_home.join(".aider.chat.history.md"),
+            format!(
+                "# aider chat started at {now_local}\n\n\
+                 #### /model claude-sonnet-4-5\n\n\
+                 > Tokens: 1,000 sent, 200 received.\n"
+            ),
+        )
+        .unwrap();
+
+        let report = collect_cost_report_in(&sym_home, &CageConfig::default(), &[], Some(30));
+        assert_eq!(report.total.turns, 1);
+        assert_eq!(report.by_project.len(), 1);
+        assert_eq!(report.by_project[0].project, "Aider");
+    }
+
+    #[test]
+    fn gap7_exports_all_sessions_beyond_12_and_resolves_default_cache_rates() {
+        let base = Utc::now();
+        let events: Vec<UsageEvent> = (0..20)
+            .map(|i| {
+                let ts = base - Duration::minutes(i as i64);
+                UsageEvent {
+                    timestamp: ts,
+                    date: ts.date_naive(),
+                    source: "Claude Code".into(),
+                    session_id: format!("sess-{i:02}"),
+                    project: format!("/work/proj-{i:02}"),
+                    model: "claude-sonnet-4-5".into(),
+                    input_tokens: 1_000 + i as u64,
+                    output_tokens: 200,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    dedup_id: None,
+                }
+            })
+            .collect();
+
+        let report = aggregate_events(&events, 1, Some(30), &CageConfig::default());
+        assert_eq!(
+            report.top_sessions.len(),
+            20,
+            "must not truncate sessions at 12"
+        );
+
+        let csv = export_cost_csv(&report);
+        let session_rows = csv
+            .lines()
+            .filter(|l| l.starts_with("session,"))
+            .count();
+        assert_eq!(session_rows, 20, "CSV export must contain all 20 sessions");
+
+        let json_str = export_cost_json(&report).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed["top_sessions"].as_array().unwrap().len(), 20);
+
+        // Built-in match inherits built-in cache read/write rates
+        let (cr_sonnet, cw_sonnet) = default_cache_rates_for_pattern("claude-sonnet-4-5", 3.0);
+        assert!((cr_sonnet - 0.30).abs() < 1e-6);
+        assert!((cw_sonnet - 3.75).abs() < 1e-6);
+
+        // Unknown custom model falls back to 0.1x input / 1.25x input
+        let (cr_custom, cw_custom) = default_cache_rates_for_pattern("my-private-model", 10.0);
+        assert!((cr_custom - 1.0).abs() < 1e-6);
+        assert!((cw_custom - 12.5).abs() < 1e-6);
     }
 }

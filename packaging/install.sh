@@ -39,7 +39,23 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 echo "Downloading ${URL}..."
-curl -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"
+curl --noproxy '*' -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"
+
+if curl --noproxy '*' -fsSL "${URL}.sha256" -o "${TMP_DIR}/${ASSET}.sha256" 2>/dev/null; then
+  EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/${ASSET}.sha256")"
+  if command -v shasum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+  elif command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
+  else
+    ACTUAL_SHA=""
+  fi
+  if [ -n "$ACTUAL_SHA" ] && [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+    echo "SHA256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+    exit 1
+  fi
+fi
+
 tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
 
 mkdir -p "$INSTALL_DIR"

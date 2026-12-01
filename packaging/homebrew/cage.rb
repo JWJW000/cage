@@ -1,7 +1,7 @@
 class Cage < Formula
-  desc "Runtime guardian & dev control plane for the vibe-coding era"
+  desc "Zero-telemetry runtime guardian & AI coding agent control plane"
   homepage "https://github.com/JWJW000/cage"
-  version "0.1.0"
+  version "0.5.0"
   license "MIT"
 
   on_macos do
@@ -25,9 +25,24 @@ class Cage < Formula
     bin.install "cage"
   end
 
+  def caveats
+    <<~EOS
+      Get started with:
+        cage status
+        cage tui
+        cage mcp scan
+        cage orphans --dry-run
+
+      On macOS, you can also install the menubar desktop app (with bundled CLI):
+        brew install --cask JWJW000/tap/cage
+    EOS
+  end
+
   test do
-    assert_match "cage", shell_output("#{bin}/cage --version")
+    assert_match "0.5.0", shell_output("#{bin}/cage --version")
     output = shell_output("#{bin}/cage guard check 'cargo test'")
     assert_match "ALLOW", output
+    cost_json = shell_output("#{bin}/cage cost --json")
+    assert_match '"total"', cost_json
   end
 end

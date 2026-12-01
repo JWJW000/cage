@@ -337,12 +337,12 @@ pub(crate) fn parse_release_payload(
     };
 
     let app_tar = find_asset(&|n| {
-        n.contains(arch_needle) && n.ends_with(".app.tar.gz")
-    })
-    .or_else(|| find_asset(&|n| n.ends_with(".app.tar.gz")));
+        (n.contains(arch_needle) || n.contains("universal")) && n.ends_with(".app.tar.gz")
+    });
 
-    let dmg_asset = find_asset(&|n| n.contains(arch_needle) && n.ends_with(".dmg"))
-        .or_else(|| find_asset(&|n| n.ends_with(".dmg")));
+    let dmg_asset = find_asset(&|n| {
+        (n.contains(arch_needle) || n.contains("universal")) && n.ends_with(".dmg")
+    });
 
     let primary = app_tar.or(dmg_asset);
     let asset_name = primary
@@ -542,24 +542,27 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         )));
     }
 
-    // 2. Mandatory SHA256 verification when `.sha256` asset is present
-    let mut sha256_verified = false;
-    if let Some(ref sha_url) = info.sha256_asset_api_url {
-        let sha_path = update_dir.join(format!("{asset_name}.sha256"));
-        let scode = curl_download_asset_direct(sha_url, token.as_deref(), &sha_path, 30)?;
-        if !(200..300).contains(&scode) {
-            let _ = fs::remove_file(&archive_path);
-            return Err(CageError::Command(format!(
-                "下载 SHA256 校验文件失败（HTTP {scode}）"
-            )));
-        }
-        let sha_text = fs::read_to_string(&sha_path)?;
-        if let Err(e) = verify_sha256_against_text(&archive_path, &sha_text) {
-            let _ = fs::remove_file(&archive_path);
-            return Err(e);
-        }
-        sha256_verified = true;
+    // 2. Mandatory fail-closed SHA256 verification before extracting or replacing any binary
+    let sha_url = info.sha256_asset_api_url.as_ref().ok_or_else(|| {
+        let _ = fs::remove_file(&archive_path);
+        CageError::SafetyBlocked(
+            "该版本发布页缺少 .sha256 校验文件，为确保完整性已拒绝自动安装".into(),
+        )
+    })?;
+    let sha_path = update_dir.join(format!("{asset_name}.sha256"));
+    let scode = curl_download_asset_direct(sha_url, token.as_deref(), &sha_path, 30)?;
+    if !(200..300).contains(&scode) {
+        let _ = fs::remove_file(&archive_path);
+        return Err(CageError::Command(format!(
+            "下载 SHA256 校验文件失败（HTTP {scode}）"
+        )));
     }
+    let sha_text = fs::read_to_string(&sha_path)?;
+    if let Err(e) = verify_sha256_against_text(&archive_path, &sha_text) {
+        let _ = fs::remove_file(&archive_path);
+        return Err(e);
+    }
+    let sha256_verified = true;
 
     // 3. Extract `.app.tar.gz` if archive, or open `.dmg`
     if asset_name.ends_with(".app.tar.gz") {
@@ -663,6 +666,169 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         message: format!(
             "已下载并校验安装包 v{}，已打开安装镜像。",
             info.latest_version
+        ),
+    })
+}
+
+/// Download, SHA256-verify, and atomically replace the running `cage` CLI binary from GitHub Releases.
+pub fn install_latest_cli_update(
+    current_version: &str,
+    dry_run: bool,
+) -> Result<AppUpdateInstallResult> {
+    let target_triple = if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        "aarch64-apple-darwin"
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "x86_64") {
+        "x86_64-apple-darwin"
+    } else if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
+        "x86_64-unknown-linux-gnu"
+    } else {
+        return Err(CageError::Command(
+            "当前平台暂未提供预编译 CLI 压缩包，请通过 cargo install 升级".into(),
+        ));
+    };
+
+    let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
+    let token = resolve_github_token();
+    let (status, body) = curl_get_direct(
+        &url,
+        "application/vnd.github+json",
+        token.as_deref(),
+        None,
+        15,
+    )?;
+    if status != 200 {
+        return Err(CageError::Command(format!(
+            "检查 GitHub Releases 失败（HTTP {status}）"
+        )));
+    }
+    let v: Value = serde_json::from_str(&body)?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("v0.0.0");
+    let latest_version = tag.trim_start_matches('v').to_string();
+    if !is_newer_version(current_version, &latest_version) {
+        return Ok(AppUpdateInstallResult {
+            dry_run,
+            installed_version: current_version.to_string(),
+            replaced_in_place: false,
+            target_path: String::new(),
+            backup_path: None,
+            sha256_verified: false,
+            should_relaunch: false,
+            message: format!("当前 CLI v{current_version} 已是最新版本。"),
+        });
+    }
+
+    let wanted_name = format!("cage-{target_triple}.tar.gz");
+    let wanted_sha = format!("{wanted_name}.sha256");
+    let assets = v
+        .get("assets")
+        .and_then(|x| x.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let find_url = |name: &str| -> Option<String> {
+        assets.iter().find_map(|a| {
+            if a.get("name").and_then(|n| n.as_str()) == Some(name) {
+                a.get("url")
+                    .or_else(|| a.get("browser_download_url"))
+                    .and_then(|u| u.as_str())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
+    };
+    let bin_url = find_url(&wanted_name).ok_or_else(|| {
+        CageError::NotFound(format!("Release v{latest_version} 缺少 CLI 产物 {wanted_name}"))
+    })?;
+    let sha_url = find_url(&wanted_sha).ok_or_else(|| {
+        CageError::SafetyBlocked(format!(
+            "Release v{latest_version} 缺少校验文件 {wanted_sha}，已拒绝自动替换"
+        ))
+    })?;
+
+    let current_exe = std::env::current_exe()?;
+    if dry_run {
+        return Ok(AppUpdateInstallResult {
+            dry_run: true,
+            installed_version: latest_version.clone(),
+            replaced_in_place: false,
+            target_path: current_exe.display().to_string(),
+            backup_path: None,
+            sha256_verified: false,
+            should_relaunch: false,
+            message: format!(
+                "演练预览：将下载 {wanted_name}、校验 SHA256 并原子替换 {}",
+                current_exe.display()
+            ),
+        });
+    }
+
+    let update_dir = dirs::home_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".config")
+        .join("cage")
+        .join("updates")
+        .join(format!("cli-v{latest_version}"));
+    fs::create_dir_all(&update_dir)?;
+    let archive_path = update_dir.join(&wanted_name);
+    let sha_path = update_dir.join(&wanted_sha);
+
+    let code = curl_download_asset_direct(&bin_url, token.as_deref(), &archive_path, 120)?;
+    if !(200..300).contains(&code) {
+        return Err(CageError::Command(format!("下载 CLI 更新包失败（HTTP {code}）")));
+    }
+    let scode = curl_download_asset_direct(&sha_url, token.as_deref(), &sha_path, 30)?;
+    if !(200..300).contains(&scode) {
+        let _ = fs::remove_file(&archive_path);
+        return Err(CageError::Command(format!("下载 CLI SHA256 失败（HTTP {scode}）")));
+    }
+    let sha_text = fs::read_to_string(&sha_path)?;
+    if let Err(e) = verify_sha256_against_text(&archive_path, &sha_text) {
+        let _ = fs::remove_file(&archive_path);
+        return Err(e);
+    }
+
+    let stage_dir = update_dir.join("extracted");
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)?;
+    let status = Command::new("/usr/bin/tar")
+        .args(["-xzf"])
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&stage_dir)
+        .status()
+        .map_err(|e| CageError::Command(format!("解压 CLI 失败: {e}")))?;
+    if !status.success() {
+        return Err(CageError::Command("解压 CLI 归档失败".into()));
+    }
+    let new_bin = stage_dir.join("cage");
+    if !new_bin.is_file() {
+        return Err(CageError::SafetyBlocked("压缩包中未找到 cage 可执行文件".into()));
+    }
+    let backup = current_exe.with_extension("bak");
+    let _ = fs::copy(&current_exe, &backup);
+    let tmp_next = current_exe.with_extension("new");
+    fs::copy(&new_bin, &tmp_next)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp_next, fs::Permissions::from_mode(0o755));
+    }
+    fs::rename(&tmp_next, &current_exe)?;
+
+    Ok(AppUpdateInstallResult {
+        dry_run: false,
+        installed_version: latest_version.clone(),
+        replaced_in_place: true,
+        target_path: current_exe.display().to_string(),
+        backup_path: Some(backup.display().to_string()),
+        sha256_verified: true,
+        should_relaunch: false,
+        message: format!(
+            "已通过 SHA256 校验并将 CLI 原地更新至 v{latest_version}（{}）",
+            current_exe.display()
         ),
     })
 }

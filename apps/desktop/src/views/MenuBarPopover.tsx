@@ -1,0 +1,511 @@
+import { useCallback, useEffect, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  Bell,
+  Check,
+  ExternalLink,
+  Moon,
+  RefreshCw,
+  Shield,
+  Sun,
+  Trash2,
+} from "lucide-react";
+import { Sparkline } from "../components/charts/Sparkline";
+import { DEMO_SUBSCRIPTION_QUOTAS, DEMO_TRAY_POPOVER_STATE } from "../demoData";
+import type {
+  AttentionEvent,
+  OrphanCleanupResult,
+  SubscriptionQuota,
+  TrayPopoverState,
+} from "../types";
+import { fmtBytes, fmtMoney } from "../utils";
+
+interface Props {
+  isDemo: boolean;
+  isTauri: boolean;
+  effectiveTheme: "dark" | "light";
+  onToggleTheme: () => void;
+}
+
+function fmtCountdownMinutes(mins: number): string {
+  const h = Math.floor(Math.max(0, mins) / 60);
+  const m = Math.max(0, mins) % 60;
+  return h > 0 ? `${h}h${m}m` : `${m}m`;
+}
+
+function fmtCountdownSecs(secs: number): string {
+  const h = Math.floor(Math.max(0, secs) / 3600);
+  const m = Math.floor((Math.max(0, secs) % 3600) / 60);
+  if (h >= 24) {
+    const d = Math.floor(h / 24);
+    const rh = h % 24;
+    return `${d}d${rh}h`;
+  }
+  return h > 0 ? `${h}h${m}m` : `${m}m`;
+}
+
+export function MenuBarPopover({
+  isDemo,
+  isTauri,
+  effectiveTheme,
+  onToggleTheme,
+}: Props) {
+  const [state, setState] = useState<TrayPopoverState | null>(() =>
+    isDemo ? DEMO_TRAY_POPOVER_STATE : null
+  );
+  const [quotas, setQuotas] = useState<SubscriptionQuota[]>(() =>
+    isDemo ? DEMO_SUBSCRIPTION_QUOTAS : []
+  );
+  const [refreshing, setRefreshing] = useState(false);
+  const [cleaningOrphans, setCleaningOrphans] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const flashNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => {
+      setNotice((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  const loadPopover = useCallback(
+    async (quiet = true) => {
+      if (isDemo) {
+        if (!quiet) flashNotice("已刷新状态");
+        return;
+      }
+      if (!isTauri) return;
+      if (!quiet) setRefreshing(true);
+      try {
+        const [pop, q] = await Promise.all([
+          invoke<TrayPopoverState>("get_tray_popover_state"),
+          invoke<SubscriptionQuota[]>("get_subscription_quotas").catch(() => []),
+        ]);
+        setState(pop);
+        setQuotas(q);
+      } catch (e) {
+        if (!quiet) flashNotice(`刷新失败 · ${String(e)}`);
+      } finally {
+        if (!quiet) setRefreshing(false);
+      }
+    },
+    [flashNotice, isDemo, isTauri]
+  );
+
+  useEffect(() => {
+    if (isDemo || !isTauri) return;
+    loadPopover(true);
+    let unsubs: Array<() => void> = [];
+    let cancelled = false;
+    Promise.all([
+      listen("cage://popover-opened", () => loadPopover(true)),
+      listen<AttentionEvent>("cage://attention", (ev) => {
+        setState((prev) => {
+          if (!prev) return prev;
+          const exists = prev.attention_events.some((x) => x.id === ev.payload.id);
+          const nextEvents = exists
+            ? prev.attention_events
+            : [ev.payload, ...prev.attention_events].slice(0, 20);
+          return {
+            ...prev,
+            attention_events: nextEvents,
+            unacknowledged_attention_count: nextEvents.filter((x) => !x.acknowledged).length,
+          };
+        });
+      }),
+      listen<number>("cage://attention-changed", () => loadPopover(true)),
+      listen("cage://guard-event", () => loadPopover(true)),
+    ])
+      .then((fns) => {
+        if (cancelled) {
+          fns.forEach((u) => u());
+        } else {
+          unsubs = fns;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unsubs.forEach((u) => u());
+    };
+  }, [isDemo, isTauri, loadPopover]);
+
+  const handleOpenMainWindow = async () => {
+    if (isDemo) {
+      flashNotice("主窗口已准备就绪");
+      return;
+    }
+    if (!isTauri) return;
+    try {
+      await invoke("open_main_window");
+    } catch (e) {
+      flashNotice(`打开主窗口失败 · ${String(e)}`);
+    }
+  };
+
+  const handleFocusAttention = async (ev: AttentionEvent) => {
+    if (isDemo) {
+      setState((prev) => {
+        if (!prev) return prev;
+        const events = prev.attention_events.map((x) =>
+          x.id === ev.id ? { ...x, acknowledged: true } : x
+        );
+        return {
+          ...prev,
+          attention_events: events,
+          unacknowledged_attention_count: events.filter((x) => !x.acknowledged).length,
+        };
+      });
+      flashNotice(`已聚焦 ${ev.agent} · ${ev.project}`);
+      return;
+    }
+    try {
+      const msg = await invoke<string>("focus_attention_target", {
+        cwd: ev.cwd ?? null,
+        agent: ev.agent,
+        eventId: ev.id,
+      });
+      flashNotice(msg);
+      await loadPopover(true);
+    } catch (e) {
+      flashNotice(`聚焦失败 · ${String(e)}`);
+    }
+  };
+
+  const handleAckAttention = async (id: string) => {
+    if (isDemo) {
+      setState((prev) => {
+        if (!prev) return prev;
+        const events = prev.attention_events.map((x) =>
+          x.id === id ? { ...x, acknowledged: true } : x
+        );
+        return {
+          ...prev,
+          attention_events: events,
+          unacknowledged_attention_count: events.filter((x) => !x.acknowledged).length,
+        };
+      });
+      return;
+    }
+    try {
+      await invoke<boolean>("acknowledge_attention_event", { id });
+      await loadPopover(true);
+    } catch (e) {
+      flashNotice(`确认失败 · ${String(e)}`);
+    }
+  };
+
+  const handleClearAttention = async () => {
+    if (isDemo) {
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              attention_events: [],
+              unacknowledged_attention_count: 0,
+            }
+          : prev
+      );
+      flashNotice("已清空提醒");
+      return;
+    }
+    try {
+      await invoke<number>("clear_attention_events", { acknowledgedOnly: false });
+      await loadPopover(true);
+    } catch (e) {
+      flashNotice(`清空失败 · ${String(e)}`);
+    }
+  };
+
+  const handleOpenPort = async (port: number) => {
+    if (isDemo) {
+      flashNotice(`已打开 :${port}`);
+      return;
+    }
+    try {
+      await invoke<string>("open_local_url", { port });
+    } catch (e) {
+      flashNotice(`打开端口失败 · ${String(e)}`);
+    }
+  };
+
+  const handleCleanupOrphans = async () => {
+    if (isDemo) {
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              orphans: [],
+              orphan_count: 0,
+              orphan_memory_kb: 0,
+            }
+          : prev
+      );
+      flashNotice("已清理孤儿进程");
+      return;
+    }
+    setCleaningOrphans(true);
+    try {
+      const res = await invoke<OrphanCleanupResult>("cleanup_orphan_processes", {
+        pids: null,
+        dryRun: false,
+      });
+      flashNotice(res.message);
+      await loadPopover(true);
+    } catch (e) {
+      flashNotice(`清理失败 · ${String(e)}`);
+    } finally {
+      setCleaningOrphans(false);
+    }
+  };
+
+  const cfg = state?.config;
+  const block5h = state?.active_block_5h;
+  const pendingEvents = (state?.attention_events ?? []).filter((e) => !e.acknowledged);
+  const topQuotas = quotas.slice(0, 2);
+
+  return (
+    <div className="popover-shell">
+      <header className="popover-header" data-tauri-drag-region>
+        <div className="popover-brand" data-tauri-drag-region>
+          <div className="brand-icon" style={{ width: 20, height: 20, borderRadius: 5 }}>
+            <Shield size={11} strokeWidth={2.4} />
+          </div>
+          <span className="brand-name" style={{ fontSize: 13 }}>
+            Cage
+          </span>
+          <span className="muted mono" style={{ fontSize: 10 }}>
+            v0.5.0
+          </span>
+        </div>
+
+        <div className="popover-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 24, height: 24 }}
+            title="切换主题"
+            onClick={onToggleTheme}
+          >
+            {effectiveTheme === "dark" ? <Sun size={12} /> : <Moon size={12} />}
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            style={{ width: 24, height: 24 }}
+            title="刷新"
+            disabled={refreshing}
+            onClick={() => loadPopover(false)}
+          >
+            <RefreshCw size={12} className={refreshing ? "spin" : ""} />
+          </button>
+          <button
+            type="button"
+            className="btn primary sm"
+            style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+            onClick={handleOpenMainWindow}
+          >
+            打开主窗口
+          </button>
+        </div>
+      </header>
+
+      {notice && (
+        <div className="popover-notice">
+          <span className="dot accent" />
+          <span className="truncate">{notice}</span>
+        </div>
+      )}
+
+      {/* Spend & 5h Quota Card */}
+      <section className="popover-card">
+        <div className="popover-spend-top">
+          <div style={{ minWidth: 0 }}>
+            <div className="muted" style={{ fontSize: 11 }}>
+              今日消耗
+            </div>
+            <div className="mono" style={{ fontSize: 19, fontWeight: 700, lineHeight: 1.2 }}>
+              {state ? fmtMoney(state.today_cost_usd, cfg) : "—"}
+            </div>
+          </div>
+          {block5h && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <Sparkline
+                values={block5h.sparkline}
+                width={54}
+                height={20}
+                color={block5h.status === "exceeds" ? "var(--coral)" : "var(--accent)"}
+              />
+              <div style={{ textAlign: "right" }}>
+                <div className="mono" style={{ fontSize: 12, fontWeight: 600 }}>
+                  5h · {fmtMoney(block5h.cost_usd, cfg)}
+                </div>
+                <div className="muted mono" style={{ fontSize: 10.5 }}>
+                  {block5h.active
+                    ? `${fmtCountdownMinutes(block5h.reset_in_minutes)} 后重置`
+                    : "窗口空闲"}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {topQuotas.length > 0 && (
+          <div className="popover-quotas">
+            <div className="popover-section-label">
+              <span>订阅额度</span>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+              {topQuotas.map((q) => (
+                <div
+                  key={`${q.provider}-${q.window_label}`}
+                  className="popover-quota-row"
+                >
+                  <span className="truncate" style={{ fontSize: 11, fontWeight: 500 }}>
+                    {q.provider} · {q.window_label}
+                  </span>
+                  <span className="mono muted" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                    {Math.round(q.used_pct)}% · {fmtCountdownSecs(q.reset_in_secs)} 重置
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* Attention Alerts */}
+      <section className="popover-card">
+        <div className="popover-section-head">
+          <span className="popover-section-title">
+            <Bell size={11} style={{ color: pendingEvents.length > 0 ? "var(--amber)" : "var(--ink-tertiary)" }} />
+            <span>待处理 · {state?.unacknowledged_attention_count ?? 0}</span>
+          </span>
+          {(state?.attention_events.length ?? 0) > 0 && (
+            <button
+              type="button"
+              className="btn ghost sm"
+              style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
+              onClick={handleClearAttention}
+            >
+              清空
+            </button>
+          )}
+        </div>
+
+        {pendingEvents.length === 0 ? (
+          <div className="muted" style={{ fontSize: 11.5, padding: "4px 0" }}>
+            暂无待审批或完成提醒
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            {pendingEvents.slice(0, 3).map((ev) => (
+              <div key={ev.id} className="popover-row">
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                    <span
+                      className={`tag ${ev.event_type === "approval_wait" ? "amber" : "emerald"}`}
+                      style={{ fontSize: 10, padding: "0 5px" }}
+                    >
+                      {ev.event_type === "approval_wait" ? "审批" : "完成"}
+                    </span>
+                    <span className="truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
+                      {ev.agent} · {ev.project}
+                    </span>
+                  </div>
+                  <div className="muted truncate" style={{ fontSize: 10.5, marginTop: 2 }}>
+                    {ev.message}
+                  </div>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    style={{ height: 22, padding: "0 6px", fontSize: 10.5 }}
+                    onClick={() => handleFocusAttention(ev)}
+                  >
+                    聚焦
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 22, height: 22 }}
+                    title="确认已读"
+                    onClick={() => handleAckAttention(ev.id)}
+                  >
+                    <Check size={11} />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Dev Ports */}
+      <section className="popover-card">
+        <div className="popover-section-head">
+          <span className="popover-section-title">
+            开发端口 · {state?.dev_port_count ?? 0}
+          </span>
+        </div>
+        {!state || state.dev_ports.length === 0 ? (
+          <div className="muted" style={{ fontSize: 11.5 }}>
+            暂无活跃开发端口
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            {state.dev_ports.slice(0, 4).map((p) => (
+              <button
+                key={`${p.port}-${p.pid}`}
+                type="button"
+                className="popover-port-btn"
+                onClick={() => handleOpenPort(p.port)}
+              >
+                <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <span className="dot emerald" />
+                  <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
+                    :{p.port}
+                  </span>
+                  <span className="truncate" style={{ fontSize: 11.5 }}>
+                    {p.framework}
+                  </span>
+                </span>
+                <span style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                  <span className="muted truncate" style={{ fontSize: 10.5, maxWidth: 88 }}>
+                    {p.git_repo ?? p.process_name}
+                  </span>
+                  <ExternalLink size={11} className="muted" />
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Orphans Footer */}
+      <section className="popover-card popover-footer-card">
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 11.5, fontWeight: 600 }}>
+            孤儿进程 · {state?.orphan_count ?? 0}
+          </div>
+          <div className="muted mono" style={{ fontSize: 10.5 }}>
+            {state && state.orphan_count > 0
+              ? `占用 ${fmtBytes(state.orphan_memory_kb * 1024)}`
+              : "运行环境干净"}
+          </div>
+        </div>
+        <button
+          type="button"
+          className="btn danger sm"
+          style={{ height: 24, padding: "0 9px", fontSize: 11, flexShrink: 0 }}
+          disabled={cleaningOrphans || !state || state.orphan_count === 0}
+          onClick={handleCleanupOrphans}
+        >
+          <Trash2 size={11} />
+          <span>{cleaningOrphans ? "清理中" : "清理孤儿"}</span>
+        </button>
+      </section>
+    </div>
+  );
+}

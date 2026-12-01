@@ -4,14 +4,17 @@ import {
   Check,
   ChevronRight,
   Copy,
+  Cpu,
   EyeOff,
   FileCode2,
   FilePlus2,
   FolderOpen,
+  GitBranch,
   GitCommitHorizontal,
   History,
   Pencil,
   Pin,
+  Radar,
   RefreshCw,
   RotateCcw,
   Search,
@@ -30,16 +33,20 @@ import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
   BatchFixItem,
   CageConfig,
+  CageMcpStatusOverview,
   CrossFileSyncCandidate,
   CrossFileSyncItem,
   GraphReportExportResult,
+  ImpactReport,
   MemoryFact,
   MemoryFactAnalysis,
+  MemoryGitHookStatus,
   MemoryLineDiff,
   MemoryMutationResult,
   MemoryQueryAnswer,
   MemoryRewriteDraft,
   ProjectMemoryDetail,
+  RuleSyncPlan,
   StatusSnapshot,
 } from "../types";
 import { fmtBytes } from "../utils";
@@ -102,6 +109,19 @@ interface Props {
   onUndoMutation: (undoId: string) => Promise<boolean>;
   onQueryMemory: (query: string, useAi: boolean) => Promise<MemoryQueryAnswer | null>;
   onExportGraphReport: (writeToRepo: boolean) => Promise<GraphReportExportResult | null>;
+  cageMcpStatus: CageMcpStatusOverview | null;
+  registeringCageMcp: boolean;
+  onRegisterCageMcp: (agentId: string) => Promise<void>;
+  onTraceImpact: (target: string) => Promise<ImpactReport | null>;
+  onPreviewRuleSync: (canonicalRelPath: string | null) => Promise<RuleSyncPlan | null>;
+  onApplyRuleSync: (
+    canonicalRelPath: string | null,
+    targetIds: string[],
+    dryRun: boolean
+  ) => Promise<boolean>;
+  gitHookStatus: MemoryGitHookStatus | null;
+  togglingGitHook: boolean;
+  onToggleGitHook: (install: boolean) => Promise<void>;
   onPinFact: (factId: string, pinned: boolean) => void;
   onDismissFact: (factId: string, dismissed: boolean) => void;
   onSaveConfig: (next: CageConfig) => void;
@@ -131,6 +151,7 @@ const UNDO_KIND_LABEL: Record<string, { label: string; tone: "accent" | "coral" 
   conflict: { label: "冲突裁决", tone: "indigo" },
   batch: { label: "批量修复", tone: "emerald" },
   promote: { label: "写入文档", tone: "accent" },
+  sync_rules: { label: "规则同步", tone: "indigo" },
 };
 
 const VERDICT_META: Record<string, { label: string; tone: "emerald" | "amber" | "coral" | "muted" }> = {
@@ -199,6 +220,15 @@ export function MemoryView({
   onUndoMutation,
   onQueryMemory,
   onExportGraphReport,
+  cageMcpStatus,
+  registeringCageMcp,
+  onRegisterCageMcp,
+  onTraceImpact,
+  onPreviewRuleSync,
+  onApplyRuleSync,
+  gitHookStatus,
+  togglingGitHook,
+  onToggleGitHook,
   onPinFact,
   onDismissFact,
   onSaveConfig,
@@ -252,6 +282,94 @@ export function MemoryView({
   const [applyingBatch, setApplyingBatch] = useState(false);
   const [undoModalOpen, setUndoModalOpen] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
+
+  // Blast-Radius Impact Tracer & Canonical Rule Sync states
+  const [impactInput, setImpactInput] = useState("");
+  const [impactLoading, setImpactLoading] = useState(false);
+  const [impactReport, setImpactReport] = useState<ImpactReport | null>(null);
+  const [ruleSyncPlan, setRuleSyncPlan] = useState<RuleSyncPlan | null>(null);
+  const [ruleSyncCanonical, setRuleSyncCanonical] = useState<string>("AGENTS.md");
+  const [ruleSyncTargets, setRuleSyncTargets] = useState<Set<string>>(new Set());
+  const [loadingRuleSync, setLoadingRuleSync] = useState(false);
+  const [applyingRuleSync, setApplyingRuleSync] = useState(false);
+
+  // Reset per-project impact & rule-sync panels when switching project
+  useEffect(() => {
+    setImpactInput("");
+    setImpactReport(null);
+    setRuleSyncPlan(null);
+  }, [selectedProjectPath]);
+
+  // Load canonical rule sync preview whenever Sources tab is active on a local repo
+  useEffect(() => {
+    if (subTab !== "sources" || !detail || detail.summary.is_global) return;
+    let cancelled = false;
+    setLoadingRuleSync(true);
+    onPreviewRuleSync(null)
+      .then((plan) => {
+        if (cancelled || !plan) return;
+        setRuleSyncPlan(plan);
+        setRuleSyncCanonical(plan.canonical_rel_path);
+        setRuleSyncTargets(
+          new Set(plan.targets.filter((t) => !t.in_sync).map((t) => t.id))
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingRuleSync(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [subTab, detail?.summary.path, detail?.summary.is_global, onPreviewRuleSync]);
+
+  const handleRunImpact = async (targetOverride?: string) => {
+    const q = (targetOverride ?? impactInput).trim();
+    if (!q || impactLoading) return;
+    if (targetOverride !== undefined) setImpactInput(q);
+    setImpactLoading(true);
+    try {
+      const res = await onTraceImpact(q);
+      if (res) setImpactReport(res);
+    } finally {
+      setImpactLoading(false);
+    }
+  };
+
+  const handleChangeCanonicalSource = async (nextCanonical: string) => {
+    setRuleSyncCanonical(nextCanonical);
+    setLoadingRuleSync(true);
+    try {
+      const plan = await onPreviewRuleSync(nextCanonical);
+      if (plan) {
+        setRuleSyncPlan(plan);
+        setRuleSyncTargets(
+          new Set(plan.targets.filter((t) => !t.in_sync).map((t) => t.id))
+        );
+      }
+    } finally {
+      setLoadingRuleSync(false);
+    }
+  };
+
+  const handleExecuteRuleSync = async () => {
+    const ids = Array.from(ruleSyncTargets);
+    if (ids.length === 0 || applyingRuleSync) return;
+    setApplyingRuleSync(true);
+    try {
+      const ok = await onApplyRuleSync(ruleSyncCanonical, ids, false);
+      if (ok) {
+        const refreshed = await onPreviewRuleSync(ruleSyncCanonical);
+        if (refreshed) {
+          setRuleSyncPlan(refreshed);
+          setRuleSyncTargets(
+            new Set(refreshed.targets.filter((t) => !t.in_sync).map((t) => t.id))
+          );
+        }
+      }
+    } finally {
+      setApplyingRuleSync(false);
+    }
+  };
 
   const projects = status.memory_overview.projects;
   const hub = status.config.llm_hub;
@@ -1372,7 +1490,7 @@ export function MemoryView({
                                 style={{ flexShrink: 0 }}
                                 onClick={() =>
                                   onCopy(
-                                    `项目存在记忆文档冲突（${c.topic}）：「${c.left_label}」写的是“${c.left_claim}”，而「${c.right_label}」写的是“${c.right_claim}”。请核对当前仓库实际代码并统一修正过时文档。`,
+                                    `项目存在记忆文档冲突 · ${c.topic}：「${c.left_label}」写的是“${c.left_claim}”，而「${c.right_label}」写的是“${c.right_claim}”。请核对当前仓库实际代码并统一修正过时文档。`,
                                     "冲突纠偏提示词"
                                   )
                                 }
@@ -1576,18 +1694,59 @@ export function MemoryView({
                           {detail.architecture.files_parsed} 源文件 · {detail.architecture.symbols_extracted} 符号 · {detail.architecture.import_edges_count} 依赖
                         </span>
                         <span className="tag emerald mono">
-                          EXTRACTED {detail.architecture.confidence_summary.extracted}
+                          确定 {detail.architecture.confidence_summary.extracted}
                         </span>
                         <span className="tag accent mono">
-                          INFERRED {detail.architecture.confidence_summary.inferred}
+                          推断 {detail.architecture.confidence_summary.inferred}
                         </span>
                         {detail.architecture.confidence_summary.ambiguous > 0 && (
                           <span className="tag coral mono">
-                            AMBIGUOUS {detail.architecture.confidence_summary.ambiguous}
+                            待确认 {detail.architecture.confidence_summary.ambiguous}
                           </span>
                         )}
                       </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        {!detail.summary.is_global && gitHookStatus?.is_git_repo && (
+                          <button
+                            className={`btn sm ${gitHookStatus.installed ? "ghost" : ""}`}
+                            style={
+                              gitHookStatus.installed
+                                ? {
+                                    borderColor: "var(--emerald-border)",
+                                    color: "var(--emerald)",
+                                    background: "var(--emerald-soft)",
+                                  }
+                                : undefined
+                            }
+                            disabled={togglingGitHook}
+                            title={
+                              gitHookStatus.installed
+                                ? "已安装 post-commit 钩子，点击移除"
+                                : "安装 post-commit 钩子，提交后自动刷新架构图谱"
+                            }
+                            onClick={() => onToggleGitHook(!gitHookStatus.installed)}
+                          >
+                            <GitBranch size={12} />
+                            <span>
+                              {gitHookStatus.installed ? "post-commit 已开启" : "开启提交自动刷新"}
+                            </span>
+                          </button>
+                        )}
+                        {cageMcpStatus && (
+                          <button
+                            className="btn sm"
+                            disabled={registeringCageMcp}
+                            title="将 Cage 代码图谱与项目记忆 MCP 接入本机 Coding Agent"
+                            onClick={() => onRegisterCageMcp("all")}
+                          >
+                            <Cpu size={12} />
+                            <span>
+                              {cageMcpStatus.targets.some((t) => t.registered)
+                                ? `MCP 已接入 · ${cageMcpStatus.targets.filter((t) => t.registered).length}`
+                                : "一键接入 MCP"}
+                            </span>
+                          </button>
+                        )}
                         <button
                           className="btn sm"
                           onClick={() => onExportGraphReport(false)}
@@ -1604,6 +1763,161 @@ export function MemoryView({
                         )}
                       </div>
                     </div>
+
+                    {/* Interactive Multi-Hop Blast-Radius Impact Tracer */}
+                    {!detail.summary.is_global && (
+                      <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                            <Radar size={14} style={{ color: "var(--accent)" }} />
+                            <strong style={{ fontSize: 13 }}>影响半径分析</strong>
+                          </div>
+                          {impactReport && (
+                            <span
+                              className={`tag ${
+                                impactReport.risk_level === "critical" || impactReport.risk_level === "high"
+                                  ? "coral"
+                                  : impactReport.risk_level === "medium"
+                                  ? "amber"
+                                  : "emerald"
+                              }`}
+                            >
+                              {impactReport.risk_level === "critical"
+                                ? "高危"
+                                : impactReport.risk_level === "high"
+                                ? "高风险"
+                                : impactReport.risk_level === "medium"
+                                ? "中风险"
+                                : "低风险"} · 波及 {impactReport.total_blast_radius} 文件
+                            </span>
+                          )}
+                        </div>
+
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          <input
+                            className="mac-input mono"
+                            style={{ flex: 1 }}
+                            placeholder="输入相对路径或符号名，例如 memory.rs 或 MemoryOverview"
+                            value={impactInput}
+                            onChange={(e) => setImpactInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") handleRunImpact();
+                            }}
+                          />
+                          <button
+                            className="btn primary sm"
+                            disabled={impactLoading || !impactInput.trim()}
+                            onClick={() => handleRunImpact()}
+                          >
+                            <Radar size={12} className={impactLoading ? "spin" : ""} />
+                            <span>{impactLoading ? "追踪中..." : "追踪影响"}</span>
+                          </button>
+                        </div>
+
+                        {impactReport && (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <div className="secondary" style={{ fontSize: 12 }}>
+                              {impactReport.risk_reason}
+                              {impactReport.matched_files.length > 0 && (
+                                <span className="muted mono">
+                                  {" "}· 命中 {impactReport.matched_files.join(", ")}
+                                </span>
+                              )}
+                            </div>
+
+                            <div
+                              className="bento-two"
+                              style={activeFact ? { gridTemplateColumns: "1fr" } : undefined}
+                            >
+                              <div className="inset-group" style={{ boxShadow: "none" }}>
+                                <div className="list-row" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                                  <span>直接依赖方 · {impactReport.direct_dependents.length}</span>
+                                  <span className="muted mono">Hop 1</span>
+                                </div>
+                                {impactReport.direct_dependents.slice(0, 6).map((n) => (
+                                  <div key={n.path} className="list-row">
+                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                      <div className="mono truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
+                                        {n.path}
+                                      </div>
+                                      <div className="muted mono" style={{ fontSize: 10.5 }}>
+                                        {n.community_label} · 被依赖 {n.in_degree}
+                                      </div>
+                                    </div>
+                                    <button
+                                      className="btn ghost sm"
+                                      onClick={() => onOpenPath(`${detail.summary.path}/${n.path}`)}
+                                    >
+                                      <FolderOpen size={11} />
+                                    </button>
+                                  </div>
+                                ))}
+                                {impactReport.direct_dependents.length === 0 && (
+                                  <div className="list-row muted" style={{ fontSize: 11.5 }}>
+                                    无直接上游依赖方
+                                  </div>
+                                )}
+                              </div>
+
+                              <div className="inset-group" style={{ boxShadow: "none" }}>
+                                <div className="list-row" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                                  <span>间接波及与关联约束</span>
+                                  <span className="muted mono">
+                                    Hop 2–3 · {impactReport.transitive_dependents.length}
+                                  </span>
+                                </div>
+                                {impactReport.transitive_dependents.slice(0, 4).map((n) => (
+                                  <div key={n.path} className="list-row">
+                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                      <div className="mono truncate" style={{ fontSize: 11.5 }}>
+                                        {n.path}
+                                      </div>
+                                      <div className="muted mono truncate" style={{ fontSize: 10.5 }}>
+                                        Hop {n.hop} · via {n.via}
+                                      </div>
+                                    </div>
+                                  </div>
+                                ))}
+                                {impactReport.related_facts.slice(0, 3).map((rf) => (
+                                  <div
+                                    key={rf.id}
+                                    className="list-row clickable"
+                                    onClick={() => handleSelectFactById(rf.id)}
+                                  >
+                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                      <div className="truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
+                                        {rf.title}
+                                      </div>
+                                      <div className="muted mono" style={{ fontSize: 10.5 }}>
+                                        {rf.source_label}
+                                        {rf.line_number ? ` · L${rf.line_number}` : ""}
+                                      </div>
+                                    </div>
+                                    <span className={`tag ${(STATUS_META[rf.status] ?? { tone: "muted" }).tone}`}>
+                                      {(STATUS_META[rf.status] ?? { label: rf.status }).label}
+                                    </span>
+                                  </div>
+                                ))}
+                                {impactReport.transitive_dependents.length === 0 &&
+                                  impactReport.related_facts.length === 0 && (
+                                    <div className="list-row muted" style={{ fontSize: 11.5 }}>
+                                      无间接波及文件或关联约束
+                                    </div>
+                                  )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     <div
                       className="bento-two"
@@ -1636,13 +1950,23 @@ export function MemoryView({
                                   {g.doc_mentions > 0 ? ` · 文档提及 ${g.doc_mentions}` : ""}
                                 </div>
                               </div>
-                              <button
-                                className="btn ghost sm"
-                                style={{ flexShrink: 0 }}
-                                onClick={() => onOpenPath(`${detail.summary.path}/${g.path}`)}
-                              >
-                                <FolderOpen size={11} />
-                              </button>
+                              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                                {!detail.summary.is_global && (
+                                  <button
+                                    className="btn ghost sm"
+                                    title="追踪改动影响半径"
+                                    onClick={() => handleRunImpact(g.path)}
+                                  >
+                                    <Radar size={11} />
+                                  </button>
+                                )}
+                                <button
+                                  className="btn ghost sm"
+                                  onClick={() => onOpenPath(`${detail.summary.path}/${g.path}`)}
+                                >
+                                  <FolderOpen size={11} />
+                                </button>
+                              </div>
                             </div>
                           ))}
                           {detail.architecture.god_nodes.length === 0 && (
@@ -1724,9 +2048,124 @@ export function MemoryView({
               </div>
             )}
 
-            {/* SUB-TAB 4: Memory Sources & Evolution Timeline */}
+            {/* SUB-TAB 4: Memory Sources, Cross-Agent Rule Sync & Evolution Timeline */}
             {subTab === "sources" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                {!detail.summary.is_global && (
+                  <div>
+                    <div className="group-caption">跨 Agent 规则同步</div>
+                    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <span style={{ fontSize: 12.5, fontWeight: 500 }}>主规则源</span>
+                          {ruleSyncPlan && ruleSyncPlan.available_sources.length > 0 ? (
+                            <MacPopUpButton
+                              value={ruleSyncCanonical}
+                              onChange={handleChangeCanonicalSource}
+                              options={ruleSyncPlan.available_sources.map((src) => ({
+                                value: src,
+                                label: src,
+                              }))}
+                            />
+                          ) : (
+                            <span className="tag muted mono">{ruleSyncCanonical}</span>
+                          )}
+                          {ruleSyncPlan && (
+                            <span className="muted mono" style={{ fontSize: 11.5 }}>
+                              {ruleSyncPlan.canonical_exists
+                                ? `${ruleSyncPlan.canonical_line_count} 行`
+                                : "未创建主规则"}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          className="btn primary sm"
+                          disabled={
+                            loadingRuleSync ||
+                            applyingRuleSync ||
+                            !ruleSyncPlan?.canonical_exists ||
+                            ruleSyncTargets.size === 0
+                          }
+                          onClick={handleExecuteRuleSync}
+                        >
+                          <RefreshCw size={12} className={applyingRuleSync ? "spin" : ""} />
+                          <span>
+                            {applyingRuleSync
+                              ? "同步中..."
+                              : `一键同步 · ${ruleSyncTargets.size}`}
+                          </span>
+                        </button>
+                      </div>
+
+                      {loadingRuleSync && !ruleSyncPlan ? (
+                        <div className="muted" style={{ fontSize: 12 }}>
+                          正在检测规则同步状态...
+                        </div>
+                      ) : ruleSyncPlan ? (
+                        <div className="inset-group" style={{ boxShadow: "none" }}>
+                          {ruleSyncPlan.targets.map((t) => {
+                            const checked = ruleSyncTargets.has(t.id);
+                            const stTone =
+                              t.status === "in_sync"
+                                ? "emerald"
+                                : t.status === "outdated"
+                                ? "amber"
+                                : t.status === "merge"
+                                ? "accent"
+                                : "muted";
+                            const stLabel =
+                              t.status === "in_sync"
+                                ? "已同步"
+                                : t.status === "outdated"
+                                ? "待更新"
+                                : t.status === "merge"
+                                ? "保留并追加"
+                                : "新建";
+                            return (
+                              <label
+                                key={t.id}
+                                className="list-row clickable"
+                                style={{ cursor: t.in_sync ? "default" : "pointer" }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    disabled={t.in_sync || !ruleSyncPlan.canonical_exists}
+                                    onChange={(e) => {
+                                      setRuleSyncTargets((prev) => {
+                                        const next = new Set(prev);
+                                        if (e.target.checked) next.add(t.id);
+                                        else next.delete(t.id);
+                                        return next;
+                                      });
+                                    }}
+                                  />
+                                  <strong className="mono truncate" style={{ fontSize: 12 }}>
+                                    {t.rel_path}
+                                  </strong>
+                                  <span className={`tag ${stTone}`}>{stLabel}</span>
+                                </div>
+                                <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                                  {t.in_sync ? "一致" : `${t.changed_lines} 行变动`}
+                                </span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <div className="group-caption">记忆来源 · {detail.sources.length}</div>
                   <div className="inset-group">
@@ -2592,7 +3031,7 @@ export function MemoryView({
             </div>
             <div className="modal-footer">
               <span className="muted" style={{ fontSize: 11.5 }}>
-                保留最近 12 条项目级纠偏快照
+                {undoHistory.length > 0 ? `共 ${undoHistory.length} 条快照` : "暂无快照"}
               </span>
               <button className="btn sm" onClick={() => setUndoModalOpen(false)}>
                 关闭

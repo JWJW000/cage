@@ -1,4 +1,5 @@
 pub mod agents;
+pub mod attention;
 pub mod audit;
 pub mod cleaner;
 pub mod config;
@@ -6,11 +7,16 @@ pub mod cost;
 pub mod guard;
 pub mod llm;
 pub mod mcp;
+pub mod mcp_security;
+pub mod mcp_server;
 pub mod memory;
 pub mod memory_fix;
 pub mod memory_graph;
 pub mod memory_qa;
+pub mod memory_sync;
+pub mod orphans;
 pub mod ports;
+pub mod quota;
 pub mod system;
 pub mod updater;
 
@@ -68,28 +74,40 @@ pub struct TraySummary {
     pub active_block_status: String,
     pub guard_event_count: usize,
     pub latest_guard_event: Option<guard::GuardEvent>,
+    #[serde(default)]
+    pub unacked_attention_count: usize,
+    #[serde(default)]
+    pub latest_attention_event: Option<attention::AttentionEvent>,
     pub config: config::CageConfig,
 }
 
 /// Ultra-lightweight summary for the 30s macOS menubar ticker (~15ms vs ~2,100ms full scan).
 pub fn collect_tray_summary() -> TraySummary {
     let cfg = config::load_config();
-    let (dev_port_count, (cost_today, active_block_5h), events) = std::thread::scope(|s| {
-        let h_ports = s.spawn(|| ports::scan_ports(true).map(|v| v.len()).unwrap_or(0));
-        let cfg_ref = &cfg;
-        let h_cost = s.spawn(move || {
-            let (today, _, _, block) = cost::analyze_cost_windows(cfg_ref);
-            (today.total.cost_usd, block.status)
+    let (dev_port_count, (cost_today, active_block_5h), events, attn_tuple) =
+        std::thread::scope(|s| {
+            let h_ports = s.spawn(|| ports::scan_ports(true).map(|v| v.len()).unwrap_or(0));
+            let cfg_ref = &cfg;
+            let h_cost = s.spawn(move || cost::analyze_today_and_5h_block(cfg_ref));
+            let h_events = s.spawn(|| {
+                let count = guard::count_guard_events();
+                let latest = guard::read_guard_events(1).into_iter().next();
+                (count, latest)
+            });
+            let h_attn = s.spawn(|| {
+                let unacked = attention::count_unacknowledged_attention_events();
+                let latest = attention::read_attention_events(1).into_iter().next();
+                (unacked, latest)
+            });
+            (
+                h_ports.join().unwrap_or(0),
+                h_cost.join().unwrap_or_else(|_| (0.0, "ok".into())),
+                h_events.join().unwrap_or((0, None)),
+                h_attn.join().unwrap_or((0, None)),
+            )
         });
-        let h_events = s.spawn(|| guard::read_guard_events(100));
-        (
-            h_ports.join().unwrap_or(0),
-            h_cost.join().unwrap_or_else(|_| (0.0, "ok".into())),
-            h_events.join().unwrap_or_default(),
-        )
-    });
-    let guard_event_count = events.len();
-    let latest_guard_event = events.into_iter().next();
+    let (guard_event_count, latest_guard_event) = events;
+    let (unacked_attention_count, latest_attention_event) = attn_tuple;
 
     TraySummary {
         dev_port_count,
@@ -97,6 +115,8 @@ pub fn collect_tray_summary() -> TraySummary {
         active_block_status: active_block_5h,
         guard_event_count,
         latest_guard_event,
+        unacked_attention_count,
+        latest_attention_event,
         config: cfg,
     }
 }

@@ -526,16 +526,12 @@ fn is_dotfile_literal_secret(val: &str) -> bool {
         return false;
     }
     let lower = t.to_ascii_lowercase();
-    if t.starts_with("${")
+    !(t.starts_with("${")
         || t.starts_with('$')
         || t.starts_with('<')
         || lower.contains("example")
         || lower.contains("placeholder")
-        || lower.contains("redacted")
-    {
-        return false;
-    }
-    true
+        || lower.contains("redacted"))
 }
 
 fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {

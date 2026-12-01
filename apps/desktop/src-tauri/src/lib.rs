@@ -221,13 +221,7 @@ fn should_open_popover_on_tray_click(
     now: Instant,
     debounce: Duration,
 ) -> bool {
-    if is_visible {
-        return false;
-    }
-    if last_blur.is_some_and(|t| now.saturating_duration_since(t) < debounce) {
-        return false;
-    }
-    true
+    !is_visible && last_blur.is_none_or(|t| now.saturating_duration_since(t) >= debounce)
 }
 
 #[allow(clippy::too_many_arguments)]

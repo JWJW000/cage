@@ -1030,10 +1030,10 @@ pub fn launch_command_in_terminal(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (&cwd_str, &clean_cmd);
-        return Err(CageError::Command(format!(
+        Err(CageError::Command(format!(
             "当前操作系统不支持通过 macOS 终端启动 `{}`",
             app.name
-        )));
+        )))
     }
 
     #[cfg(target_os = "macos")]

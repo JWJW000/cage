@@ -529,9 +529,9 @@ pub fn run_sandboxed_command_with_options(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (profile, workspace, extra_write_paths, env_policy, pass_env);
-        return Err(CageError::Command(
+        Err(CageError::Command(
             "当前平台不支持 macOS Seatbelt (sandbox-exec) 内核沙箱".into(),
-        ));
+        ))
     }
     #[cfg(target_os = "macos")]
     {

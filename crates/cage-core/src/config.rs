@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -210,6 +210,19 @@ impl ModelPricingOverride {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LaunchPreset {
+    pub name: String,
+    pub agent: String,
+    pub sandbox_profile: String,
+    pub env_policy: String,
+    pub terminal_id: String,
+    pub allow_write: Vec<String>,
+    pub pass_env: Vec<String>,
+    pub prompt_prefix: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CageConfig {
@@ -229,6 +242,12 @@ pub struct CageConfig {
     pub notify_on_guard_block: bool,
     /// Send macOS notification when budget threshold (80%/100%) is crossed
     pub notify_on_budget_alert: bool,
+    /// Hook-level budget circuit-breaker mode: "off" | "warn" | "block"
+    #[serde(default = "default_budget_guard_mode")]
+    pub budget_guard_mode: String,
+    /// Single-session spend threshold in USD equivalent for bloat warnings
+    #[serde(default = "default_session_cost_warn_usd")]
+    pub session_cost_warn_usd: f64,
     /// Per built-in rule mode overrides: "block" | "warn" | "off"
     pub rule_overrides: HashMap<String, String>,
     /// User-defined regex guard rules
@@ -244,6 +263,48 @@ pub struct CageConfig {
     pub llm: LlmConfig,
     /// Full multi-provider LLM Hub configuration
     pub llm_hub: LlmHubConfig,
+    /// Preferred macOS terminal ID ("auto" | "ghostty" | "iterm2" | "warp" | "wezterm" | "terminal")
+    #[serde(default = "default_preferred_terminal")]
+    pub preferred_terminal: String,
+    /// Enable interactive desktop approval socket bridge on PermissionRequest
+    #[serde(default = "default_true")]
+    pub interactive_approval: bool,
+    /// Interactive approval timeout in seconds (clamped 5..=120)
+    #[serde(default = "default_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
+    /// Desktop notification filter: "all" | "approvals" | "off"
+    #[serde(default = "default_notify_filter")]
+    pub notify_filter: String,
+    /// Play sound on macOS notifications
+    #[serde(default = "default_true")]
+    pub notify_sound: bool,
+    /// Saved quick launch presets (no secrets/API keys permitted)
+    #[serde(default)]
+    pub launch_presets: Vec<LaunchPreset>,
+}
+
+fn default_budget_guard_mode() -> String {
+    "off".into()
+}
+
+fn default_session_cost_warn_usd() -> f64 {
+    5.0
+}
+
+fn default_preferred_terminal() -> String {
+    "auto".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_approval_timeout_secs() -> u64 {
+    55
+}
+
+fn default_notify_filter() -> String {
+    "all".into()
 }
 
 impl Default for CageConfig {
@@ -257,6 +318,8 @@ impl Default for CageConfig {
             block_limit_usd: 20.0,
             notify_on_guard_block: true,
             notify_on_budget_alert: true,
+            budget_guard_mode: default_budget_guard_mode(),
+            session_cost_warn_usd: default_session_cost_warn_usd(),
             rule_overrides: HashMap::new(),
             custom_rules: Vec::new(),
             trusted_dirs: Vec::new(),
@@ -264,8 +327,155 @@ impl Default for CageConfig {
             custom_model_pricing: Vec::new(),
             llm: LlmConfig::default(),
             llm_hub: LlmHubConfig::default(),
+            preferred_terminal: default_preferred_terminal(),
+            interactive_approval: true,
+            approval_timeout_secs: default_approval_timeout_secs(),
+            notify_filter: default_notify_filter(),
+            notify_sound: true,
+            launch_presets: Vec::new(),
         }
     }
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub fn upsert_launch_preset(cfg: &mut CageConfig, mut preset: LaunchPreset) -> Result<()> {
+    let trimmed_name = preset.name.trim().to_string();
+    if trimmed_name.is_empty() {
+        return Err(CageError::SafetyBlocked("启动预设名称不能为空".into()));
+    }
+    if trimmed_name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0'))
+    {
+        return Err(CageError::SafetyBlocked(
+            "启动预设名称包含非法控制字符或换行符".into(),
+        ));
+    }
+    if preset.prompt_prefix.chars().any(|c| c.is_control()) {
+        return Err(CageError::SafetyBlocked(
+            "启动预设提示词前缀包含非法控制字符".into(),
+        ));
+    }
+    if !crate::guard::scan_secret_dlp_hits(&trimmed_name).is_empty()
+        || !crate::guard::scan_secret_dlp_hits(&preset.prompt_prefix).is_empty()
+    {
+        return Err(CageError::SafetyBlocked(
+            "启动预设名称或提示词前缀禁止包含敏感密钥或凭据".into(),
+        ));
+    }
+    let mut clean_allow_write = Vec::with_capacity(preset.allow_write.len());
+    for raw_dir in &preset.allow_write {
+        let dir = raw_dir.trim();
+        if dir.is_empty() {
+            continue;
+        }
+        if dir.chars().any(|c| c.is_control()) {
+            return Err(CageError::SafetyBlocked(
+                "allow_write 路径包含非法控制字符".into(),
+            ));
+        }
+        if !crate::guard::scan_secret_dlp_hits(dir).is_empty() {
+            return Err(CageError::SafetyBlocked(
+                "allow_write 路径禁止包含敏感密钥或凭据".into(),
+            ));
+        }
+        clean_allow_write.push(dir.to_string());
+    }
+    preset.allow_write = clean_allow_write;
+
+    let mut clean_pass_env = Vec::with_capacity(preset.pass_env.len());
+    for env_key in &preset.pass_env {
+        let k = env_key.trim();
+        if k.is_empty()
+            || env_key.chars().any(|c| c.is_control())
+            || !is_valid_env_var_name(k)
+            || !crate::guard::scan_secret_dlp_hits(k).is_empty()
+        {
+            return Err(CageError::SafetyBlocked(
+                "pass_env 仅允许填写合法环境变量名称（^[A-Za-z_][A-Za-z0-9_]*$），不能包含值或密钥"
+                    .into(),
+            ));
+        }
+        clean_pass_env.push(k.to_string());
+    }
+    preset.pass_env = clean_pass_env;
+
+    preset.name = trimmed_name.clone();
+    let agent_norm = preset.agent.trim().to_ascii_lowercase();
+    preset.agent = if agent_norm.is_empty() {
+        "claude".into()
+    } else if matches!(
+        agent_norm.as_str(),
+        "claude" | "codex" | "opencode" | "gemini" | "aider" | "zsh"
+    ) {
+        agent_norm
+    } else {
+        return Err(CageError::SafetyBlocked(format!(
+            "不支持的启动预设 Agent `{}`（可选：claude | codex | opencode | gemini | aider | zsh）",
+            preset.agent.trim()
+        )));
+    };
+
+    let prof_raw = preset.sandbox_profile.trim();
+    let prof_kind = if prof_raw.is_empty() {
+        crate::sandbox::SandboxProfileKind::Strict
+    } else {
+        crate::sandbox::SandboxProfileKind::parse(prof_raw)?
+    };
+    preset.sandbox_profile = prof_kind.as_str().to_string();
+
+    let env_raw = preset.env_policy.trim();
+    let env_kind = if env_raw.is_empty() {
+        crate::sandbox::SandboxEnvPolicy::Scrub
+    } else {
+        crate::sandbox::SandboxEnvPolicy::parse(env_raw)?
+    };
+    preset.env_policy = env_kind.as_str().to_string();
+
+    let term_norm = preset.terminal_id.trim().to_ascii_lowercase();
+    preset.terminal_id = if term_norm.is_empty() {
+        "auto".into()
+    } else if matches!(
+        term_norm.as_str(),
+        "auto" | "ghostty" | "iterm2" | "warp" | "wezterm" | "terminal"
+    ) {
+        term_norm
+    } else {
+        return Err(CageError::SafetyBlocked(format!(
+            "不支持的启动预设终端 `{}`（可选：auto | ghostty | iterm2 | warp | wezterm | terminal）",
+            preset.terminal_id.trim()
+        )));
+    };
+
+    if let Some(existing) = cfg
+        .launch_presets
+        .iter_mut()
+        .find(|p| p.name.trim().eq_ignore_ascii_case(&trimmed_name))
+    {
+        *existing = preset;
+    } else {
+        cfg.launch_presets.push(preset);
+    }
+    Ok(())
+}
+
+pub fn delete_launch_preset(cfg: &mut CageConfig, name: &str) -> bool {
+    let target = name.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let before = cfg.launch_presets.len();
+    cfg.launch_presets
+        .retain(|p| !p.name.trim().eq_ignore_ascii_case(target));
+    cfg.launch_presets.len() != before
 }
 
 pub fn upsert_model_pricing_override_in_config(
@@ -576,5 +786,168 @@ mod tests {
         let cfg: CageConfig = serde_json::from_str(raw).unwrap();
         assert_eq!(cfg.currency, "USD");
         assert!(cfg.custom_model_pricing.is_empty());
+        assert_eq!(cfg.preferred_terminal, "auto");
+        assert!(cfg.interactive_approval);
+        assert_eq!(cfg.approval_timeout_secs, 55);
+        assert_eq!(cfg.notify_filter, "all");
+        assert!(cfg.notify_sound);
+        assert!(cfg.launch_presets.is_empty());
+    }
+
+    #[test]
+    fn launch_preset_crud_rejects_secrets_and_empty_names() {
+        let mut cfg = CageConfig::default();
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "   ".into(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-secret".into(),
+                prompt_prefix: format!("use key {fake_ant}"),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-env-val".into(),
+                pass_env: vec!["API_KEY=12345".into()],
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "Review PR".into(),
+                agent: "claude".into(),
+                sandbox_profile: "review".into(),
+                env_policy: "scrub".into(),
+                terminal_id: "ghostty".into(),
+                allow_write: vec![],
+                pass_env: vec!["RUST_LOG".into()],
+                prompt_prefix: "Review changes carefully".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.launch_presets.len(), 1);
+
+        upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "review pr".into(),
+                agent: "codex".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg.launch_presets.len(), 1);
+        assert_eq!(cfg.launch_presets[0].agent, "codex");
+
+        assert!(delete_launch_preset(&mut cfg, "REVIEW PR"));
+        assert!(cfg.launch_presets.is_empty());
+        assert!(!delete_launch_preset(&mut cfg, "nonexistent"));
+
+        // F-LOW-2 negative checks: invalid agent, sandbox_profile, env_policy, terminal_id, pass_env, allow_write, control chars
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-agent".into(),
+                agent: "evil-bin".into(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-profile".into(),
+                sandbox_profile: "unrestricted".into(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-env-pol".into(),
+                env_policy: "leak-all".into(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-term".into(),
+                terminal_id: "xterm-evil".into(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-pass-env".into(),
+                pass_env: vec!["123BAD".into()],
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-pass-env-nl".into(),
+                pass_env: vec!["GOOD_VAR\nEVIL".into()],
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-allow-write-secret".into(),
+                allow_write: vec![format!("/tmp/{fake_ant}")],
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad\nname".into(),
+                ..Default::default()
+            }
+        )
+        .is_err());
+
+        assert!(upsert_launch_preset(
+            &mut cfg,
+            LaunchPreset {
+                name: "bad-prefix-ctrl".into(),
+                prompt_prefix: "hello\0world".into(),
+                ..Default::default()
+            }
+        )
+        .is_err());
     }
 }

@@ -440,7 +440,7 @@ class TestTier1R3BillingQuotaExport(IsolatedE2ETestCase):
         self.assertAlmostEqual(report["total"]["no_cache_penalty_usd"], 7.2, places=4)
 
     def test_t1_f11_05_override_flows_into_status_and_active_5h_block(self):
-        now = datetime.now(timezone.utc) - timedelta(minutes=10)
+        now = datetime.now(timezone.utc)
         write_claude_usage(
             self.home,
             "/tmp/p-ov5",

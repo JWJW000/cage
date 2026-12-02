@@ -1,13 +1,22 @@
 use cage_core::attention::{AttentionEvent, AttentionKind};
 use cage_core::audit::{AuditReport, Severity};
-use cage_core::config::ModelPricingOverride;
+use cage_core::cleaner::{CleanResult, CleanerReport};
+use cage_core::config::{LaunchPreset, ModelPricingOverride};
 use cage_core::cost::CostReport;
-use cage_core::guard::{GuardDecision, GuardVerdict, HookInstallResult, HookStatus};
-use cage_core::mcp::{ManagedMcpServer, McpActionResult, McpSyncResult};
+use cage_core::guard::{
+    redact_secrets_in_text, GuardDecision, GuardVerdict, HookInstallResult, HookStatus,
+};
+use cage_core::mcp::{CageMcpStatusOverview, ManagedMcpServer, McpActionResult, McpSyncResult};
 use cage_core::mcp_security::{McpPinRecord, McpPinStatus, McpProbeResult, McpSecurityReport};
 use cage_core::orphans::{OrphanCleanupResult, OrphanProcess};
 use cage_core::ports::{KillResult, PortEntry};
 use cage_core::quota::SubscriptionQuota;
+use cage_core::sandbox::SandboxProfilePreview;
+use cage_core::sessions::{ResumePlan, SessionHandoffReport};
+use cage_core::system::TerminalLaunchResult;
+use cage_core::worktrees::{
+    WorktreeCommitResult, WorktreeCreateResult, WorktreeDiffReport, WorktreeDiscardResult,
+};
 use cage_core::StatusSnapshot;
 use colored::*;
 
@@ -899,6 +908,364 @@ pub fn print_orphan_cleanup(res: &OrphanCleanupResult) {
     }
     for s in &res.skipped {
         println!("    -- PID {:<7} {}", s.pid, s.reason.dimmed());
+    }
+    println!();
+}
+
+pub fn print_worktree_diff(report: &WorktreeDiffReport) {
+    println!(
+        "\n{} {} · {} (base: {})",
+        "Δ".bright_cyan().bold(),
+        format!("Worktree Diff — {}", report.branch).bold(),
+        report.worktree_path.dimmed(),
+        report.base_ref.cyan()
+    );
+    println!("{}", "─".repeat(92).dimmed());
+    println!(
+        "  Files: {} · +{} -{}{}",
+        report.total_files,
+        report.total_additions.to_string().green(),
+        report.total_deletions.to_string().red(),
+        if report.truncated_total { " (truncated)" } else { "" }
+    );
+    if report.secret_scan.findings.is_empty() {
+        println!("  Secret Scan: {}", "CLEAN".green().bold());
+    } else {
+        println!(
+            "  Secret Scan: {} ({} finding(s))",
+            "RISK".red().bold(),
+            report.secret_scan.findings.len()
+        );
+        for f in &report.secret_scan.findings {
+            println!(
+                "    [{:?}] {}:{} [{}] {} · {}",
+                f.severity, f.file, f.line, f.rule_id, f.label, f.masked_preview
+            );
+        }
+    }
+    if let Some(ref impact) = report.diff_impact {
+        println!(
+            "  Diff Impact: {} · blast radius {}",
+            impact.overall_risk_level.yellow(),
+            impact.total_blast_radius
+        );
+    }
+    if report.files.is_empty() {
+        println!("  {}", "Working tree is clean.".dimmed());
+    } else {
+        for file in &report.files {
+            let mut flags = Vec::new();
+            if file.is_binary {
+                flags.push("binary");
+            }
+            if file.truncated {
+                flags.push("truncated");
+            }
+            let flag_str = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join(", "))
+            };
+            println!(
+                "\n  [{}] {} (+{} -{}){}",
+                file.status.cyan().bold(),
+                redact_secrets_in_text(&file.path).bold(),
+                file.additions,
+                file.deletions,
+                flag_str.dimmed()
+            );
+            if !file.patch.is_empty() && !file.is_binary {
+                for line in file.patch.lines().take(60) {
+                    let safe = redact_secrets_in_text(line);
+                    if safe.starts_with('+') && !safe.starts_with("+++") {
+                        println!("    {}", safe.green());
+                    } else if safe.starts_with('-') && !safe.starts_with("---") {
+                        println!("    {}", safe.red());
+                    } else if safe.starts_with("@@") {
+                        println!("    {}", safe.cyan());
+                    } else {
+                        println!("    {}", safe.dimmed());
+                    }
+                }
+            }
+        }
+    }
+    println!();
+}
+
+pub fn print_worktree_commit(res: &WorktreeCommitResult) {
+    let badge = if res.ok {
+        "[OK]".green().bold()
+    } else {
+        "[BLOCKED]".red().bold()
+    };
+    println!("\n  {} {} ({})", badge, res.message, res.branch.cyan());
+    if let Some(ref sha) = res.commit_sha {
+        println!("  Commit: {}", sha.green());
+    }
+    for reason in &res.gate_report.blocked_reasons {
+        println!("    - {}", reason.red());
+    }
+    for f in &res.gate_report.secret_findings {
+        println!(
+            "    [{}] {}:{} · {} ({})",
+            f.rule_id, f.file, f.line, f.label, f.masked_preview
+        );
+    }
+    println!();
+}
+
+pub fn print_worktree_discard(res: &WorktreeDiscardResult) {
+    let badge = if res.dry_run {
+        "[DRY-RUN]".yellow().bold()
+    } else {
+        "[OK]".green().bold()
+    };
+    println!("\n  {} {}", badge, res.message);
+    for f in &res.discarded_files {
+        println!("    - {}", f.dimmed());
+    }
+    println!();
+}
+
+pub fn print_worktree_create(res: &WorktreeCreateResult, dry_run: bool) {
+    let badge = if dry_run {
+        "[DRY-RUN]".yellow().bold()
+    } else {
+        "[OK]".green().bold()
+    };
+    println!("\n  {} {}", badge, res.message);
+    println!("  Repo:      {}", res.repo_path.dimmed());
+    println!("  Worktree:  {}", res.worktree_path.cyan());
+    println!("  Branch:    {}", res.branch.bold());
+    if let Some(port) = res.allocated_port {
+        println!("  Port:      :{}", port.to_string().green().bold());
+    }
+    if !res.copied_env_files.is_empty() {
+        println!("  Env Files: {}", res.copied_env_files.join(", "));
+    }
+    if !res.linked_deps.is_empty() {
+        println!("  Linked:    {}", res.linked_deps.join(", "));
+    }
+    println!(
+        "  RepoTrust: {} ({}/100 · {} finding(s))",
+        res.repo_trust.trust_level, res.repo_trust.score, res.repo_trust.findings.len()
+    );
+    if let Some(ref term) = res.launched_terminal {
+        println!("  Terminal:  {}", term.cyan());
+    }
+    println!();
+}
+
+pub fn print_sandbox_preview(preview: &SandboxProfilePreview) {
+    println!(
+        "\n  Sandbox Profile: {} | Workspace: {} | Network: {} | Env: {} | OS Support: {}",
+        preview.profile.bold(),
+        preview.workspace.dimmed(),
+        preview.network_mode.cyan(),
+        preview.env_policy.yellow(),
+        preview.supported_on_os
+    );
+    if !preview.stripped_env_keys.is_empty() {
+        println!(
+            "  Stripped Env Keys ({}): {}",
+            preview.stripped_env_keys.len(),
+            preview.stripped_env_keys.join(", ").dimmed()
+        );
+    }
+    if !preview.allowed_write_paths.is_empty() {
+        println!(
+            "  Allowed Writes: {}",
+            preview.allowed_write_paths.join(", ").dimmed()
+        );
+    }
+    if !preview.denied_workspace_writes.is_empty() {
+        println!(
+            "  Denied Workspace Writes: {}",
+            preview.denied_workspace_writes.join(", ").red()
+        );
+    }
+    println!("\n{}", preview.seatbelt_sbpl);
+}
+
+pub fn print_session_handoff(report: &SessionHandoffReport) {
+    println!(
+        "\n{} Session Handoff ({} -> {}) · {} · {} chars (redacted={})",
+        "↪".bright_cyan().bold(),
+        report.source_agent.bold(),
+        report.target_agent.cyan().bold(),
+        report.project_name,
+        report.char_count,
+        report.redacted
+    );
+    if let Some(ref p) = report.written_path {
+        println!("  Written: {}", p.green());
+    }
+    println!("{}", "─".repeat(88).dimmed());
+    println!("{}", redact_secrets_in_text(&report.prompt_markdown));
+    println!();
+}
+
+pub fn print_resume_plan(plan: &ResumePlan, launch: Option<&TerminalLaunchResult>) {
+    let badge = if plan.supported {
+        "[READY]".green().bold()
+    } else {
+        "[UNSUPPORTED]".yellow().bold()
+    };
+    println!(
+        "\n  {} Session {} ({})",
+        badge,
+        plan.session_id.bold(),
+        plan.agent_id.cyan()
+    );
+    println!("  CWD:     {}", plan.cwd.dimmed());
+    if !plan.shell_command.is_empty() {
+        println!("  Command: {}", plan.shell_command.green());
+    }
+    println!("  Note:    {}", plan.note.dimmed());
+    if let Some(l) = launch {
+        println!("  Launch:  {} ({})", l.terminal_name.cyan(), l.message);
+    }
+    println!();
+}
+
+pub fn print_approval_resolution(
+    request_id: &str,
+    decision: &str,
+    ok: bool,
+    reason: Option<&str>,
+) {
+    if ok {
+        println!(
+            "\n  {} Approval {} -> {} (request_id={})",
+            "[OK]".green().bold(),
+            decision.to_ascii_uppercase().bold(),
+            request_id.cyan(),
+            request_id
+        );
+        if let Some(r) = reason {
+            println!("  Reason: {}", r.dimmed());
+        }
+    } else {
+        eprintln!(
+            "\n  {} Failed to resolve approval request_id={} ({})",
+            "[ERR]".red().bold(),
+            request_id,
+            decision
+        );
+    }
+    println!();
+}
+
+pub fn print_cleaner_report(report: &CleanerReport) {
+    println!(
+        "\n{} Cache Scanner · Total {} · Safe Default {}",
+        "🧹".bright_cyan(),
+        format_bytes(report.total_reclaimable_bytes).bold(),
+        format_bytes(report.safe_reclaimable_bytes).green().bold()
+    );
+    println!("{}", "─".repeat(92).dimmed());
+    if report.items.is_empty() {
+        println!("  {}", "No reclaimable caches discovered.".dimmed());
+        println!();
+        return;
+    }
+    for item in &report.items {
+        let safe_tag = if item.safe_default {
+            "SAFE".green()
+        } else {
+            "OPT ".yellow()
+        };
+        println!(
+            "  {} {:<20} {:>9}  {:<10} {}",
+            safe_tag,
+            truncate(&item.id, 20).bold(),
+            format_bytes(item.size_bytes),
+            truncate(&item.category, 10).dimmed(),
+            truncate(&item.name, 42)
+        );
+    }
+    println!(
+        "\n  {} Run `cage clean --all --dry-run` to preview safe cleanup.\n",
+        "Tip:".dimmed()
+    );
+}
+
+pub fn print_clean_result(res: &CleanResult) {
+    let badge = if res.dry_run {
+        "[DRY-RUN]".yellow().bold()
+    } else {
+        "[OK]".green().bold()
+    };
+    println!(
+        "\n  {} {} (freed {})",
+        badge,
+        res.message,
+        format_bytes(res.freed_bytes).green().bold()
+    );
+    if !res.cleaned_ids.is_empty() {
+        println!("  Cleaned: {}", res.cleaned_ids.join(", ").cyan());
+    }
+    for s in &res.skipped {
+        println!("  Skipped: {}", s.dimmed());
+    }
+    println!();
+}
+
+pub fn print_launch_presets(presets: &[LaunchPreset]) {
+    println!(
+        "\n{} {} · {}",
+        "⚡".bright_cyan(),
+        "Saved Launch Presets".bold(),
+        presets.len()
+    );
+    println!("{}", "─".repeat(88).dimmed());
+    if presets.is_empty() {
+        println!(
+            "  {}",
+            "No launch presets saved. Run `cage presets add <NAME>` to create one.".dimmed()
+        );
+        println!();
+        return;
+    }
+    for p in presets {
+        println!(
+            "  {:<18} agent={:<10} profile={:<10} env={:<8} term={}",
+            truncate(&p.name, 18).bold(),
+            p.agent.cyan(),
+            p.sandbox_profile.yellow(),
+            p.env_policy,
+            p.terminal_id.dimmed()
+        );
+    }
+    println!();
+}
+
+pub fn print_gateway_register_results(results: &[McpActionResult]) {
+    println!("\n{} MCP Gateway Registration", "🔌".bright_cyan());
+    println!("{}", "─".repeat(88).dimmed());
+    for r in results {
+        let badge = if r.dry_run {
+            "[DRY-RUN]".yellow().bold()
+        } else {
+            "[OK]".green().bold()
+        };
+        println!("  {} {}", badge, r.message);
+        println!("    Config: {}", r.config_path.dimmed());
+    }
+    println!();
+}
+
+pub fn print_gateway_clients_status(overview: &CageMcpStatusOverview) {
+    println!(
+        "\n  CLI binary: {} (found={})",
+        overview.cli_bin, overview.cli_found
+    );
+    for t in &overview.targets {
+        println!(
+            "  {:12} {:14} registered={:<5} enabled={:<5} {}",
+            t.agent_id, t.label, t.registered, t.enabled, t.config_path
+        );
     }
     println!();
 }

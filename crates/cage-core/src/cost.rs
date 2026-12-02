@@ -257,6 +257,243 @@ fn compute_today_and_5h_from_events(
     (today_usd, block.status)
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionWasteRow {
+    pub session_id: String,
+    pub source: String,
+    pub project: String,
+    pub model: String,
+    pub total_cost_usd: f64,
+    pub wasted_usd: f64,
+    pub ttl_expiry_events: u32,
+    pub ttl_expiry_waste_usd: f64,
+    pub thrash_events: u32,
+    pub thrash_waste_usd: f64,
+    pub uncompacted_turns: u32,
+    pub uncompacted_waste_usd: f64,
+    pub cache_hit_pct: u8,
+    pub recommendation: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CacheWasteReport {
+    pub days_window: u32,
+    pub total_cost_usd: f64,
+    pub total_wasted_usd: f64,
+    pub ttl_expiry_waste_usd: f64,
+    pub cache_thrash_waste_usd: f64,
+    pub uncompacted_tail_waste_usd: f64,
+    pub ttl_expiry_events: u32,
+    pub thrash_events: u32,
+    pub uncompacted_turns: u32,
+    pub overall_cache_hit_pct: u8,
+    pub top_waste_sessions: Vec<SessionWasteRow>,
+}
+
+/// Analyze exact Prompt Cache waste across 5-minute TTL expirations, mid-flow cache thrash,
+/// and uncompacted high-context turns (>120k tokens).
+pub fn analyze_cache_waste(days: u32) -> CacheWasteReport {
+    let window = days.clamp(1, 365);
+    let cfg = crate::config::load_config();
+    let Some(home) = dirs::home_dir() else {
+        return CacheWasteReport {
+            days_window: window,
+            ..Default::default()
+        };
+    };
+    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+    let scan = CostScanPaths::from_home_with_config(&home, &cfg, &extra_roots);
+    let (events, _) = load_events_from_scan_with_cache(&scan, true);
+    analyze_cache_waste_from_events(&events, window, &cfg)
+}
+
+pub(crate) fn analyze_cache_waste_from_events(
+    events: &[UsageEvent],
+    days: u32,
+    cfg: &CageConfig,
+) -> CacheWasteReport {
+    let min_date = Local::now().date_naive() - Duration::days(days.saturating_sub(1) as i64);
+    let mut by_session: HashMap<(String, String), Vec<&UsageEvent>> = HashMap::new();
+    let mut total_cost_usd = 0.0f64;
+    let mut total_prompt_tokens = 0u64;
+    let mut total_cache_read = 0u64;
+
+    for ev in events {
+        if ev.date < min_date {
+            continue;
+        }
+        let (cost, _, _, _) = event_cost_usd_with_config(ev, cfg);
+        total_cost_usd += cost;
+        total_prompt_tokens = total_prompt_tokens
+            .saturating_add(ev.input_tokens)
+            .saturating_add(ev.cache_write_tokens)
+            .saturating_add(ev.cache_read_tokens);
+        total_cache_read = total_cache_read.saturating_add(ev.cache_read_tokens);
+        if !ev.session_id.trim().is_empty() {
+            by_session
+                .entry((ev.source.clone(), ev.session_id.clone()))
+                .or_default()
+                .push(ev);
+        }
+    }
+
+    let mut ttl_expiry_waste_usd = 0.0f64;
+    let mut cache_thrash_waste_usd = 0.0f64;
+    let mut uncompacted_tail_waste_usd = 0.0f64;
+    let mut ttl_expiry_events = 0u32;
+    let mut thrash_events = 0u32;
+    let mut uncompacted_turns = 0u32;
+    let mut rows: Vec<SessionWasteRow> = Vec::new();
+
+    for ((source, session_id), mut evs) in by_session {
+        evs.sort_by_key(|e| e.timestamp);
+        let mut s_cost = 0.0f64;
+        let mut s_ttl_usd = 0.0f64;
+        let mut s_ttl_n = 0u32;
+        let mut s_thrash_usd = 0.0f64;
+        let mut s_thrash_n = 0u32;
+        let mut s_uncomp_usd = 0.0f64;
+        let mut s_uncomp_n = 0u32;
+        let mut s_prompt = 0u64;
+        let mut s_cr = 0u64;
+        let mut last_ts: Option<DateTime<Utc>> = None;
+        let mut prev_ctx: u64 = 0;
+        let mut last_model = String::new();
+        let mut last_proj = String::new();
+
+        for (idx, ev) in evs.iter().enumerate() {
+            let (turn_cost, _, _, rates) = event_cost_usd_with_config(ev, cfg);
+            s_cost += turn_cost;
+            last_model = ev.model.clone();
+            last_proj = ev.project.clone();
+            let turn_ctx = ev
+                .input_tokens
+                .saturating_add(ev.cache_write_tokens)
+                .saturating_add(ev.cache_read_tokens);
+            s_prompt = s_prompt.saturating_add(turn_ctx);
+            s_cr = s_cr.saturating_add(ev.cache_read_tokens);
+
+            let eff_cache_read_rate = if cfg.disable_cache_discount {
+                rates.input
+            } else {
+                rates.cache_read
+            };
+            let cw_delta_rate = (rates.cache_write - eff_cache_read_rate).max(0.0);
+            let mut turn_remaining_budget = turn_cost.max(0.0);
+            let mut counted_cw_tokens = 0u64;
+
+            if idx > 0 {
+                if let Some(prev) = last_ts {
+                    let gap_secs = ev.timestamp.signed_duration_since(prev).num_seconds();
+                    // Require actual prefix cache invalidation (cache_read dropped below 70% of previous context)
+                    // so normal large file reads / tool outputs with intact prefix cache do not false-positive.
+                    let prefix_dropped =
+                        prev_ctx >= 8_000 && ev.cache_read_tokens < prev_ctx.saturating_mul(7) / 10;
+                    if prefix_dropped && gap_secs > 300 && ev.cache_write_tokens >= 8_000 {
+                        let w = ((ev.cache_write_tokens as f64 * cw_delta_rate) / 1_000_000.0)
+                            .min(turn_remaining_budget);
+                        s_ttl_usd += w;
+                        s_ttl_n += 1;
+                        turn_remaining_budget = (turn_remaining_budget - w).max(0.0);
+                        counted_cw_tokens = ev.cache_write_tokens;
+                    } else if prefix_dropped
+                        && (0..=300).contains(&gap_secs)
+                        && ev.cache_write_tokens >= 20_000
+                    {
+                        let w = ((ev.cache_write_tokens as f64 * cw_delta_rate) / 1_000_000.0)
+                            .min(turn_remaining_budget);
+                        s_thrash_usd += w;
+                        s_thrash_n += 1;
+                        turn_remaining_budget = (turn_remaining_budget - w).max(0.0);
+                        counted_cw_tokens = ev.cache_write_tokens;
+                    }
+                }
+            }
+            if turn_ctx >= 120_000 && turn_remaining_budget > 0.0 {
+                // Exclude cache-write tokens already attributed to TTL/thrash above to prevent double-counting.
+                let uncomp_base = turn_ctx.saturating_sub(counted_cw_tokens);
+                let excess = uncomp_base.saturating_sub(60_000);
+                if excess > 0 {
+                    let w = ((excess as f64 * eff_cache_read_rate) / 1_000_000.0)
+                        .min(turn_remaining_budget);
+                    if w > 0.0 {
+                        s_uncomp_usd += w;
+                        s_uncomp_n += 1;
+                    }
+                }
+            }
+            last_ts = Some(ev.timestamp);
+            prev_ctx = turn_ctx;
+        }
+
+        let wasted = s_ttl_usd + s_thrash_usd + s_uncomp_usd;
+        ttl_expiry_waste_usd += s_ttl_usd;
+        cache_thrash_waste_usd += s_thrash_usd;
+        uncompacted_tail_waste_usd += s_uncomp_usd;
+        ttl_expiry_events += s_ttl_n;
+        thrash_events += s_thrash_n;
+        uncompacted_turns += s_uncomp_n;
+
+        if wasted >= 0.02 {
+            let cache_hit_pct = s_cr
+                .saturating_mul(100)
+                .checked_div(s_prompt)
+                .unwrap_or(0)
+                .min(100) as u8;
+            let recommendation = if s_ttl_usd >= s_thrash_usd && s_ttl_usd >= s_uncomp_usd {
+                "长时间停顿导致 5 分钟缓存失效，续聊前建议先 /compact".into()
+            } else if s_thrash_usd >= s_uncomp_usd {
+                "上下文前缀频繁重写，检查动态 MCP 工具列表或系统提示抖动".into()
+            } else {
+                "超长上下文未及时压缩，建议在 100K Token 前执行 /compact".into()
+            };
+            rows.push(SessionWasteRow {
+                session_id,
+                source,
+                project: last_proj,
+                model: last_model,
+                total_cost_usd: s_cost,
+                wasted_usd: wasted,
+                ttl_expiry_events: s_ttl_n,
+                ttl_expiry_waste_usd: s_ttl_usd,
+                thrash_events: s_thrash_n,
+                thrash_waste_usd: s_thrash_usd,
+                uncompacted_turns: s_uncomp_n,
+                uncompacted_waste_usd: s_uncomp_usd,
+                cache_hit_pct,
+                recommendation,
+            });
+        }
+    }
+
+    rows.sort_by(|a, b| {
+        b.wasted_usd
+            .partial_cmp(&a.wasted_usd)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    rows.truncate(12);
+
+    let overall_cache_hit_pct = total_cache_read
+        .saturating_mul(100)
+        .checked_div(total_prompt_tokens)
+        .unwrap_or(0)
+        .min(100) as u8;
+
+    CacheWasteReport {
+        days_window: days,
+        total_cost_usd,
+        total_wasted_usd: ttl_expiry_waste_usd + cache_thrash_waste_usd + uncompacted_tail_waste_usd,
+        ttl_expiry_waste_usd,
+        cache_thrash_waste_usd,
+        uncompacted_tail_waste_usd,
+        ttl_expiry_events,
+        thrash_events,
+        uncompacted_turns,
+        overall_cache_hit_pct,
+        top_waste_sessions: rows,
+    }
+}
+
 pub fn analyze_costs_from_paths(
     claude_dir: Option<&Path>,
     codex_dir: Option<&Path>,
@@ -329,50 +566,61 @@ impl CostScanPaths {
     }
 
     pub fn from_home_with_config(home: &Path, cfg: &CageConfig, extra_roots: &[PathBuf]) -> Self {
-        let mut alma_dbs = vec![
-            home.join("Library")
-                .join("Application Support")
-                .join("alma")
-                .join("chat_threads.db"),
-            home.join(".config").join("alma").join("chat_threads.db"),
-            home.join(".local")
-                .join("share")
-                .join("alma")
-                .join("chat_threads.db"),
-        ];
-        alma_dbs.retain(|p| p.exists());
+        let canon_home = std::fs::canonicalize(home).ok();
+        let alma_dbs: Vec<PathBuf> = [
+            "Library/Application Support/alma/chat_threads.db",
+            ".config/alma/chat_threads.db",
+            ".local/share/alma/chat_threads.db",
+        ]
+        .into_iter()
+        .filter_map(|rel| crate::system::resolve_confined_home_sqlite_db(home, Path::new(rel)))
+        .collect();
 
         // Cursor state.vscdb (globalStorage + bounded workspaceStorage)
         let mut cursor_dbs: Vec<PathBuf> = Vec::new();
         let mut cursor_seen: HashSet<PathBuf> = HashSet::new();
-        let mut push_cursor_db = |p: PathBuf| {
-            if p.is_file() {
-                let canon = std::fs::canonicalize(&p).unwrap_or(p);
-                if cursor_seen.insert(canon.clone()) {
-                    cursor_dbs.push(canon);
-                }
+        let mut push_confined_cursor_db = |db_canon: PathBuf| {
+            if cursor_seen.insert(db_canon.clone()) {
+                cursor_dbs.push(db_canon);
             }
         };
-        for base in [
-            home.join("Library")
-                .join("Application Support")
-                .join("Cursor")
-                .join("User"),
-            home.join(".config").join("Cursor").join("User"),
+        for base_rel in [
+            "Library/Application Support/Cursor/User",
+            ".config/Cursor/User",
         ] {
-            push_cursor_db(base.join("globalStorage").join("state.vscdb"));
-            let ws_storage = base.join("workspaceStorage");
-            if let Ok(rd) = std::fs::read_dir(&ws_storage) {
-                for entry in rd.flatten().take(50) {
-                    push_cursor_db(entry.path().join("state.vscdb"));
+            let global_rel = PathBuf::from(base_rel)
+                .join("globalStorage")
+                .join("state.vscdb");
+            if let Some(canon_db) = crate::system::resolve_confined_home_sqlite_db(home, &global_rel)
+            {
+                push_confined_cursor_db(canon_db);
+            }
+            if let Some(ref ch) = canon_home {
+                let ws_storage_raw = home.join(base_rel).join("workspaceStorage");
+                if let Some(canon_ws) =
+                    crate::system::confined_non_symlink_under(home, &ws_storage_raw, true)
+                {
+                    if let Ok(rd) = std::fs::read_dir(&canon_ws) {
+                        for entry in rd.flatten().take(50) {
+                            let candidate = entry.path().join("state.vscdb");
+                            if let Some(canon_db) =
+                                crate::system::confined_non_symlink_under(&canon_ws, &candidate, false)
+                            {
+                                if crate::system::sqlite_sidecars_safe(&canon_db, ch) {
+                                    push_confined_cursor_db(canon_db);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
         let mut cursor_log_dirs = Vec::new();
-        let dot_cursor = home.join(".cursor");
-        if dot_cursor.is_dir() {
-            cursor_log_dirs.push(dot_cursor);
+        if let Some(canon_cursor) =
+            crate::system::confined_non_symlink_under(home, &home.join(".cursor"), true)
+        {
+            cursor_log_dirs.push(canon_cursor);
         }
 
         // Cline & Roo Code task directories across VS Code / IDE hosts
@@ -393,12 +641,16 @@ impl CostScanPaths {
             for host in hosts {
                 let gs = app_base.join(host).join("User").join("globalStorage");
                 let cline_tasks = gs.join("saoudrizwan.claude-dev").join("tasks");
-                if cline_tasks.is_dir() {
-                    cline_task_dirs.push(cline_tasks);
+                if let Some(canon) =
+                    crate::system::confined_non_symlink_under(home, &cline_tasks, true)
+                {
+                    cline_task_dirs.push(canon);
                 }
                 let roo_tasks = gs.join("rooveterinaryinc.roo-cline").join("tasks");
-                if roo_tasks.is_dir() {
-                    roo_task_dirs.push(roo_tasks);
+                if let Some(canon) =
+                    crate::system::confined_non_symlink_under(home, &roo_tasks, true)
+                {
+                    roo_task_dirs.push(canon);
                 }
             }
         }
@@ -408,8 +660,9 @@ impl CostScanPaths {
         let mut aider_seen: HashSet<PathBuf> = HashSet::new();
         let mut push_aider_dir = |dir: PathBuf| {
             let candidate = dir.join(".aider.chat.history.md");
-            if candidate.is_file() {
-                let canon = std::fs::canonicalize(&candidate).unwrap_or(candidate);
+            if let Some(canon) =
+                crate::system::confined_non_symlink_under(&dir, &candidate, false)
+            {
                 if aider_seen.insert(canon.clone()) {
                     aider_history_files.push(canon);
                 }
@@ -430,8 +683,10 @@ impl CostScanPaths {
             push_aider_dir(pb.clone());
             if let Ok(rd) = std::fs::read_dir(&pb) {
                 for entry in rd.flatten().take(40) {
-                    if entry.path().is_dir() {
-                        push_aider_dir(entry.path());
+                    if let Some(sub) =
+                        crate::system::confined_non_symlink_under(&pb, &entry.path(), true)
+                    {
+                        push_aider_dir(sub);
                     }
                 }
             }
@@ -444,13 +699,19 @@ impl CostScanPaths {
 
         for parent_name in ["workPlace", "workSpace", "Projects", "Developer", "workspace", "code"] {
             let parent = home.join(parent_name);
-            if let Ok(rd) = std::fs::read_dir(&parent) {
-                for entry in rd.flatten().take(40) {
-                    let p = entry.path();
-                    if p.is_dir() {
+            if let Some(canon_parent) =
+                crate::system::confined_non_symlink_under(home, &parent, true)
+            {
+                if let Ok(rd) = std::fs::read_dir(&canon_parent) {
+                    for entry in rd.flatten().take(40) {
+                        let p = entry.path();
                         let fname = entry.file_name().to_string_lossy().into_owned();
                         if !fname.starts_with('.') {
-                            push_aider_dir(p);
+                            if let Some(sub) =
+                                crate::system::confined_non_symlink_under(&canon_parent, &p, true)
+                            {
+                                push_aider_dir(sub);
+                            }
                         }
                     }
                 }
@@ -466,14 +727,24 @@ impl CostScanPaths {
                     continue;
                 }
                 let p = entry.path();
-                if p.is_dir() {
-                    aider_log_dirs.push(p);
-                } else if p.is_file()
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if let Some(canon) = crate::system::confined_non_symlink_under(home, &p, true) {
+                        aider_log_dirs.push(canon);
+                    }
+                } else if meta.is_file()
                     && (fname.ends_with(".history.md") || fname.ends_with(".jsonl"))
                 {
-                    let canon = std::fs::canonicalize(&p).unwrap_or(p);
-                    if aider_seen.insert(canon.clone()) {
-                        aider_history_files.push(canon);
+                    if let Some(canon) = crate::system::confined_non_symlink_under(home, &p, false)
+                    {
+                        if aider_seen.insert(canon.clone()) {
+                            aider_history_files.push(canon);
+                        }
                     }
                 }
             }
@@ -486,45 +757,93 @@ impl CostScanPaths {
             home.join(".config").join("Antigravity"),
         ]
         .into_iter()
-        .find(|p| p.is_dir());
+        .find_map(|p| crate::system::confined_non_symlink_under(home, &p, true));
 
         Self {
             home_dir: Some(home.to_path_buf()),
-            claude_dir: Some(home.join(".claude").join("projects")),
-            codex_dir: Some(home.join(".codex").join("sessions")),
-            omp_dirs: vec![
+            claude_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".claude").join("projects"),
+                true,
+            ),
+            codex_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".codex").join("sessions"),
+                true,
+            ),
+            omp_dirs: [
                 home.join(".omp").join("agent").join("sessions"),
                 home.join(".pi").join("agent").join("sessions"),
-            ],
+            ]
+            .into_iter()
+            .filter_map(|p| crate::system::confined_non_symlink_under(home, &p, true))
+            .collect(),
             alma_dbs,
-            dsh_dir: Some(home.join(".dsh").join("sessions")),
-            cue_dir: Some(home.join(".cue-dsh").join("sessions")),
-            zcode_dir: Some(home.join(".zcode").join("cli").join("rollout")),
-            workbuddy_dir: Some(home.join(".workbuddy-ai").join("projects")),
-            openmausbot_dir: Some(home.join(".openmausbot").join("usage")),
-            opencode_db: Some(home.join(".local").join("share").join("opencode").join("opencode.db")),
-            opencode_legacy_dir: Some(
-                home.join(".local")
+            dsh_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".dsh").join("sessions"),
+                true,
+            ),
+            cue_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".cue-dsh").join("sessions"),
+                true,
+            ),
+            zcode_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".zcode").join("cli").join("rollout"),
+                true,
+            ),
+            workbuddy_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".workbuddy-ai").join("projects"),
+                true,
+            ),
+            openmausbot_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".openmausbot").join("usage"),
+                true,
+            ),
+            opencode_db: crate::system::resolve_confined_home_sqlite_db(
+                home,
+                Path::new(".local/share/opencode/opencode.db"),
+            ),
+            opencode_legacy_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home
+                    .join(".local")
                     .join("share")
                     .join("opencode")
                     .join("storage")
                     .join("message"),
+                true,
             ),
-            gemini_dir: Some(home.join(".gemini").join("tmp")),
+            gemini_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".gemini").join("tmp"),
+                true,
+            ),
             cursor_dbs,
             cursor_log_dirs,
-            antigravity_db: Some(
-                home.join(".gemini")
-                    .join("antigravity")
-                    .join("conversation_summaries.db"),
+            antigravity_db: crate::system::resolve_confined_home_sqlite_db(
+                home,
+                Path::new(".gemini/antigravity/conversation_summaries.db"),
             ),
-            antigravity_brain_dir: Some(home.join(".gemini").join("antigravity").join("brain")),
+            antigravity_brain_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".gemini").join("antigravity").join("brain"),
+                true,
+            ),
             antigravity_app_dir: ag_app_dir,
             cline_task_dirs,
             roo_task_dirs,
             aider_history_files,
             aider_log_dirs,
-            magpie_usage: Some(home.join(".config").join("magpie").join("usage.jsonl")),
+            magpie_usage: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".config").join("magpie").join("usage.jsonl"),
+                false,
+            ),
         }
     }
 }
@@ -581,6 +900,57 @@ where
     parsed
 }
 
+fn confined_cost_sqlite_db(scan: &CostScanPaths, db_path: &Path) -> Option<PathBuf> {
+    if let Some(home) = scan.home_dir.as_deref() {
+        let canon_home = std::fs::canonicalize(home).ok()?;
+        let canon_db = crate::system::confined_non_symlink_under(home, db_path, false)
+            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, db_path, false))?;
+        if !crate::system::sqlite_sidecars_safe(&canon_db, &canon_home) {
+            return None;
+        }
+        Some(canon_db)
+    } else {
+        let meta = std::fs::symlink_metadata(db_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let canon_db = std::fs::canonicalize(db_path).ok()?;
+        let parent = canon_db.parent()?;
+        if !crate::system::sqlite_sidecars_safe(&canon_db, parent) {
+            return None;
+        }
+        Some(canon_db)
+    }
+}
+
+fn confined_cost_dir(scan: &CostScanPaths, dir: &Path) -> Option<PathBuf> {
+    if let Some(home) = scan.home_dir.as_deref() {
+        let canon_home = std::fs::canonicalize(home).ok()?;
+        crate::system::confined_non_symlink_under(home, dir, true)
+            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, dir, true))
+    } else {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        std::fs::canonicalize(dir).ok().filter(|c| c.is_dir())
+    }
+}
+
+fn confined_cost_file(scan: &CostScanPaths, file_path: &Path) -> Option<PathBuf> {
+    if let Some(home) = scan.home_dir.as_deref() {
+        let canon_home = std::fs::canonicalize(home).ok()?;
+        crate::system::confined_non_symlink_under(home, file_path, false)
+            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, file_path, false))
+    } else {
+        let meta = std::fs::symlink_metadata(file_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        std::fs::canonicalize(file_path).ok().filter(|c| c.is_file())
+    }
+}
+
 fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
     load_events_from_scan_with_cache(scan, true)
 }
@@ -595,12 +965,17 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 1. Claude Code (~/.claude/projects/**/*.jsonl)
     if let Some(dir) = scan.claude_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_claude_jsonl));
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_claude_jsonl));
+                    }
                 }
             }
         }
@@ -608,12 +983,17 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 2. Codex CLI (~/.codex/sessions/**/*.jsonl)
     if let Some(dir) = scan.codex_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_codex_jsonl));
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_codex_jsonl));
+                    }
                 }
             }
         }
@@ -621,12 +1001,17 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 3. Pi / Oh-My-Pi (~/.omp/agent/sessions/**/*.jsonl, ~/.pi/agent/sessions/**/*.jsonl)
     for dir in &scan.omp_dirs {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_omp_jsonl));
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_omp_jsonl));
+                    }
                 }
             }
         }
@@ -634,23 +1019,25 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 4. Alma (SQLite chat_threads.db: usage_records + aux_usage_records)
     for db_path in &scan.alma_dbs {
-        if db_path.is_file() {
+        if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
             files_scanned += 1;
-            let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-            events.extend(maybe_cached_parse_file(cache, use_cache, db_path, Some(&wal), parse_alma_sqlite));
+            let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
+            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_alma_sqlite));
         }
     }
 
     // 5. DeepSeek Harness (~/.dsh/sessions/**/session*.jsonl[.zstd])
     if let Some(dir) = scan.dsh_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if is_dsh_session_file(p) {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, |path, out| {
-                        parse_dsh_session(path, "DeepSeek Harness", out);
-                    }));
+                if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, out| {
+                            parse_dsh_session(path, "DeepSeek Harness", out);
+                        }));
+                    }
                 }
             }
         }
@@ -658,14 +1045,16 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 6. Cue (~/.cue-dsh/sessions/**/session*.jsonl[.zstd])
     if let Some(dir) = scan.cue_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if is_dsh_session_file(p) {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, |path, out| {
-                        parse_dsh_session(path, "Cue", out);
-                    }));
+                if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, out| {
+                            parse_dsh_session(path, "Cue", out);
+                        }));
+                    }
                 }
             }
         }
@@ -673,12 +1062,17 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 7. ZCode (~/.zcode/cli/rollout/*.jsonl)
     if let Some(dir) = scan.zcode_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).max_depth(2).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(2).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_zcode_jsonl));
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_zcode_jsonl));
+                    }
                 }
             }
         }
@@ -686,12 +1080,17 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 8. WorkBuddy AI (~/.workbuddy-ai/projects/**/*.jsonl)
     if let Some(dir) = scan.workbuddy_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_workbuddy_jsonl));
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_workbuddy_jsonl));
+                    }
                 }
             }
         }
@@ -699,13 +1098,15 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 9. OpenMausBot (~/.openmausbot/usage/*.jsonl — top-level turn summaries only, skip spans/)
     if let Some(dir) = scan.openmausbot_dir.as_deref() {
-        if dir.exists() {
-            if let Ok(rd) = std::fs::read_dir(dir) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            if let Ok(rd) = std::fs::read_dir(&canon_dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();
-                    if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, &p, None, parse_openmausbot_jsonl));
+                    if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                        if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, &p, false) {
+                            files_scanned += 1;
+                            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_openmausbot_jsonl));
+                        }
                     }
                 }
             }
@@ -714,19 +1115,24 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 10. OpenCode (SQLite opencode.db v2 + legacy storage/message/*.json v1)
     if let Some(db_path) = scan.opencode_db.as_deref() {
-        if db_path.is_file() {
+        if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
             files_scanned += 1;
-            let wal = PathBuf::from(format!("{}-wal", db_path.display()));
-            events.extend(maybe_cached_parse_file(cache, use_cache, db_path, Some(&wal), parse_opencode_sqlite));
+            let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
+            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_opencode_sqlite));
         }
     }
     if let Some(dir) = scan.opencode_legacy_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("json") {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_opencode_legacy_json));
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("json")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_opencode_legacy_json));
+                    }
                 }
             }
         }
@@ -734,14 +1140,18 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 11. Gemini CLI (~/.gemini/tmp/**/chats/session-*.json)
     if let Some(dir) = scan.gemini_dir.as_deref() {
-        if dir.exists() {
-            for entry in WalkDir::new(dir).max_depth(4).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(4).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                let is_chat_json = p.extension().and_then(|s| s.to_str()) == Some("json")
+                let is_chat_json = !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("json")
                     && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("chats");
                 if is_chat_json {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_gemini_cli_json));
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_gemini_cli_json));
+                    }
                 }
             }
         }
@@ -750,11 +1160,11 @@ pub(crate) fn load_events_from_scan_with_cache(
     // 12. Cursor (state.vscdb SQLite + usage JSONL if present)
     let mut seen_cursor_bubbles: HashSet<String> = HashSet::new();
     for db_path in &scan.cursor_dbs {
-        if db_path.is_file() {
+        if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
             files_scanned += 1;
-            let wal = PathBuf::from(format!("{}-wal", db_path.display()));
+            let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
             let parsed =
-                maybe_cached_parse_file(cache, use_cache, db_path, Some(&wal), parse_cursor_sqlite);
+                maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_cursor_sqlite);
             for ev in parsed {
                 if let Some(bid) = ev.dedup_id.as_ref() {
                     if !seen_cursor_bubbles.insert(bid.clone()) {
@@ -766,18 +1176,21 @@ pub(crate) fn load_events_from_scan_with_cache(
         }
     }
     for dir in &scan.cursor_log_dirs {
-        if dir.is_dir() {
-            for entry in WalkDir::new(dir).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(3).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.is_file()
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
                     && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
                     && p.file_name()
                         .and_then(|s| s.to_str())
                         .map(|n| n.contains("usage") || n.contains("token"))
                         .unwrap_or(false)
                 {
-                    files_scanned += 1;
-                    events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_cursor_jsonl));
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_cursor_jsonl));
+                    }
                 }
             }
         }
@@ -788,18 +1201,22 @@ pub(crate) fn load_events_from_scan_with_cache(
 
     // 14. Cline (globalStorage/saoudrizwan.claude-dev/tasks/*)
     for tasks_dir in &scan.cline_task_dirs {
-        parse_cline_like_tasks_dir(tasks_dir, "Cline", &mut events, &mut files_scanned, cache, use_cache);
+        if let Some(canon_tasks_dir) = confined_cost_dir(scan, tasks_dir) {
+            parse_cline_like_tasks_dir(&canon_tasks_dir, "Cline", &mut events, &mut files_scanned, cache, use_cache);
+        }
     }
 
     // 15. Roo Code (globalStorage/rooveterinaryinc.roo-cline/tasks/*)
     for tasks_dir in &scan.roo_task_dirs {
-        parse_cline_like_tasks_dir(tasks_dir, "Roo Code", &mut events, &mut files_scanned, cache, use_cache);
+        if let Some(canon_tasks_dir) = confined_cost_dir(scan, tasks_dir) {
+            parse_cline_like_tasks_dir(&canon_tasks_dir, "Roo Code", &mut events, &mut files_scanned, cache, use_cache);
+        }
     }
 
     // 16. Aider (.aider.chat.history.md + ~/.aider* logs)
     let home_ref = scan.home_dir.as_deref();
     for hist_path in &scan.aider_history_files {
-        if hist_path.is_file() {
+        if std::fs::symlink_metadata(hist_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
             files_scanned += 1;
             if hist_path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                 events.extend(maybe_cached_parse_file(cache, use_cache, hist_path, None, parse_aider_jsonl));
@@ -809,20 +1226,24 @@ pub(crate) fn load_events_from_scan_with_cache(
         }
     }
     for dir in &scan.aider_log_dirs {
-        if dir.is_dir() {
-            for entry in WalkDir::new(dir).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(3).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if p.is_file() {
+                if !entry.file_type().is_symlink() && entry.file_type().is_file() {
                     let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                     if fname.contains(".aider.tags.cache") {
                         continue;
                     }
                     if fname.ends_with(".jsonl") {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_aider_jsonl));
+                        if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                            files_scanned += 1;
+                            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_aider_jsonl));
+                        }
                     } else if fname.ends_with(".history.md") {
-                        files_scanned += 1;
-                        parse_aider_history_md(p, home_ref, &mut events);
+                        if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                            files_scanned += 1;
+                            parse_aider_history_md(&canon_p, home_ref, &mut events);
+                        }
                     }
                 }
             }
@@ -832,10 +1253,10 @@ pub(crate) fn load_events_from_scan_with_cache(
     // 17. Magpie router fallback (~/.config/magpie/usage.jsonl)
     // Only include agents NOT already covered by native parsers above so we NEVER double-count!
     if let Some(mp_path) = scan.magpie_usage.as_deref() {
-        if mp_path.is_file() {
+        if let Some(canon_mp) = confined_cost_file(scan, mp_path) {
             let native_sources: HashSet<String> = events.iter().map(|e| e.source.clone()).collect();
             files_scanned += 1;
-            let parsed = maybe_cached_parse_file(cache, use_cache, mp_path, None, parse_magpie_usage_jsonl);
+            let parsed = maybe_cached_parse_file(cache, use_cache, &canon_mp, None, parse_magpie_usage_jsonl);
             events.extend(
                 parsed
                     .into_iter()
@@ -1028,7 +1449,7 @@ fn aggregate_events(
 
     let mut top_sessions: Vec<SessionCostRow> = sessions_map
         .into_values()
-        .map(|s| s.finalize())
+        .map(|s| s.finalize(cfg))
         .collect();
     top_sessions.sort_by(|a, b| {
         b.cost_usd
@@ -1074,7 +1495,7 @@ struct SessionAcc {
 }
 
 impl SessionAcc {
-    fn finalize(self) -> SessionCostRow {
+    fn finalize(self, cfg: &CageConfig) -> SessionCostRow {
         let denom = self.input_tokens + self.cache_write_tokens + self.cache_read_tokens;
         let cache_hit_pct = if denom > 0 {
             ((self.cache_read_tokens as f64 / denom as f64) * 100.0).round() as u8
@@ -1084,17 +1505,29 @@ impl SessionAcc {
         let is_opus = self.model.to_ascii_lowercase().contains("opus");
         let thrash = self.turns >= 10
             && (self.cache_write_tokens as f64 / (self.cache_read_tokens as f64 + 1.0)) > 0.35;
+        let warn_usd = if cfg.session_cost_warn_usd > 0.0 {
+            cfg.session_cost_warn_usd
+        } else if is_opus {
+            4.0
+        } else {
+            2.0
+        };
+        let crit_usd = (warn_usd * 2.0).max(if is_opus { 10.0 } else { 5.0 });
 
         let (bloat_level, diagnosis_code) = if self.cache_read_tokens >= 25_000_000
             || self.latest_context_tokens >= 160_000
-            || self.cost_usd >= if is_opus { 10.0 } else { 5.0 }
+            || self.cost_usd >= crit_usd
         {
-            ("critical", "context_bloat")
+            if thrash && self.latest_context_tokens < 160_000 {
+                ("critical", "cache_thrash")
+            } else {
+                ("critical", "context_bloat")
+            }
         } else if thrash {
             ("warn", "cache_thrash")
         } else if self.cache_read_tokens >= 10_000_000
             || self.latest_context_tokens >= 100_000
-            || self.cost_usd >= if is_opus { 4.0 } else { 2.0 }
+            || self.cost_usd >= warn_usd
         {
             ("warn", "high_context")
         } else {
@@ -2615,10 +3048,10 @@ fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scan
     let mut ag_meta: HashMap<String, AntigravityConvMeta> = HashMap::new();
 
     if let Some(db_path) = scan.antigravity_db.as_deref() {
-        if db_path.is_file() {
+        if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
             *files_scanned += 1;
             let sql = "SELECT conversation_id, last_modified_time, workspace_uris, agent_name, project_id FROM conversation_summaries";
-            for row in run_sqlite_json(db_path, sql) {
+            for row in run_sqlite_json(&canon_db, sql) {
                 let Some(cid) = row
                     .get("conversation_id")
                     .and_then(|v| v.as_str())
@@ -2775,43 +3208,50 @@ fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scan
     };
 
     if let Some(brain_dir) = scan.antigravity_brain_dir.as_deref() {
-        if brain_dir.is_dir() {
-            for entry in WalkDir::new(brain_dir)
+        if let Some(canon_brain) = confined_cost_dir(scan, brain_dir) {
+            for entry in WalkDir::new(&canon_brain)
+                .follow_links(false)
                 .max_depth(3)
                 .into_iter()
                 .filter_map(|e| e.ok())
             {
                 let p = entry.path();
-                if !p.is_file() {
+                if entry.file_type().is_symlink() || !entry.file_type().is_file() {
                     continue;
                 }
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                let fallback_cid = p
+                if fname != "usage.json" && fname != "usage.jsonl" {
+                    continue;
+                }
+                let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_brain, p, false) else {
+                    continue;
+                };
+                let fallback_cid = canon_p
                     .parent()
                     .and_then(|d| d.file_name())
                     .and_then(|s| s.to_str())
                     .unwrap_or("antigravity-session");
                 if fname == "usage.json" {
                     *files_scanned += 1;
-                    if let Ok(txt) = std::fs::read_to_string(p) {
+                    if let Ok(txt) = std::fs::read_to_string(&canon_p) {
                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                             match val {
                                 Value::Array(arr) => {
                                     for item in &arr {
-                                        push_ag_record(item, p, fallback_cid);
+                                        push_ag_record(item, &canon_p, fallback_cid);
                                     }
                                 }
-                                Value::Object(_) => push_ag_record(&val, p, fallback_cid),
+                                Value::Object(_) => push_ag_record(&val, &canon_p, fallback_cid),
                                 _ => {}
                             }
                         }
                     }
                 } else if fname == "usage.jsonl" {
                     *files_scanned += 1;
-                    if let Ok(f) = File::open(p) {
+                    if let Ok(f) = File::open(&canon_p) {
                         for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
                             if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                                push_ag_record(&val, p, fallback_cid);
+                                push_ag_record(&val, &canon_p, fallback_cid);
                             }
                         }
                     }
@@ -2821,51 +3261,61 @@ fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scan
     }
 
     if let Some(app_dir) = scan.antigravity_app_dir.as_deref() {
-        if app_dir.is_dir() {
-            let walker = WalkDir::new(app_dir).max_depth(4).into_iter().filter_entry(|e| {
-                let name = e.file_name().to_str().unwrap_or("");
-                !matches!(
-                    name,
-                    "Cache"
-                        | "GPUCache"
-                        | "DawnGraphiteCache"
-                        | "DawnWebGPUCache"
-                        | "Code Cache"
-                        | "blob_storage"
-                        | "Session Storage"
-                        | "Local Storage"
-                        | "IndexedDB"
-                        | "Service Worker"
-                        | "Shared Dictionary"
-                )
-            });
+        if let Some(canon_app) = confined_cost_dir(scan, app_dir) {
+            let walker = WalkDir::new(&canon_app)
+                .follow_links(false)
+                .max_depth(4)
+                .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_str().unwrap_or("");
+                    !matches!(
+                        name,
+                        "Cache"
+                            | "GPUCache"
+                            | "DawnGraphiteCache"
+                            | "DawnWebGPUCache"
+                            | "Code Cache"
+                            | "blob_storage"
+                            | "Session Storage"
+                            | "Local Storage"
+                            | "IndexedDB"
+                            | "Service Worker"
+                            | "Shared Dictionary"
+                    )
+                });
             for entry in walker.filter_map(|e| e.ok()) {
                 let p = entry.path();
-                if !p.is_file() {
+                if entry.file_type().is_symlink() || !entry.file_type().is_file() {
                     continue;
                 }
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if fname.starts_with("usage") && fname.ends_with(".json") {
+                if !fname.starts_with("usage") || (!fname.ends_with(".json") && !fname.ends_with(".jsonl")) {
+                    continue;
+                }
+                let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_app, p, false) else {
+                    continue;
+                };
+                if fname.ends_with(".json") {
                     *files_scanned += 1;
-                    if let Ok(txt) = std::fs::read_to_string(p) {
+                    if let Ok(txt) = std::fs::read_to_string(&canon_p) {
                         if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                             match val {
                                 Value::Array(arr) => {
                                     for item in &arr {
-                                        push_ag_record(item, p, "antigravity-app");
+                                        push_ag_record(item, &canon_p, "antigravity-app");
                                     }
                                 }
-                                Value::Object(_) => push_ag_record(&val, p, "antigravity-app"),
+                                Value::Object(_) => push_ag_record(&val, &canon_p, "antigravity-app"),
                                 _ => {}
                             }
                         }
                     }
-                } else if fname.starts_with("usage") && fname.ends_with(".jsonl") {
+                } else if fname.ends_with(".jsonl") {
                     *files_scanned += 1;
-                    if let Ok(f) = File::open(p) {
+                    if let Ok(f) = File::open(&canon_p) {
                         for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
                             if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                                push_ag_record(&val, p, "antigravity-app");
+                                push_ag_record(&val, &canon_p, "antigravity-app");
                             }
                         }
                     }
@@ -3053,29 +3503,34 @@ fn parse_cline_like_tasks_dir(
         return;
     };
     for entry in rd.flatten() {
-        let task_dir = entry.path();
-        if !task_dir.is_dir() {
+        let Some(task_dir) =
+            crate::system::confined_non_symlink_under(tasks_dir, &entry.path(), true)
+        else {
             continue;
-        }
-        let task_id = entry.file_name().to_string_lossy().into_owned();
-        let task_project = {
-            let meta_path = task_dir.join("task_metadata.json");
-            std::fs::read_to_string(meta_path)
-                .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| {
-                    v.get("cwd")
-                        .or_else(|| v.get("workspace"))
-                        .or_else(|| v.get("workspacePath"))
-                        .or_else(|| v.get("project"))
-                        .and_then(|x| x.as_str())
-                        .and_then(strip_file_uri_project)
-                })
         };
+        let task_id = entry.file_name().to_string_lossy().into_owned();
+        let task_project = crate::system::confined_non_symlink_under(
+            &task_dir,
+            &task_dir.join("task_metadata.json"),
+            false,
+        )
+        .and_then(|meta_path| std::fs::read_to_string(meta_path).ok())
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| {
+            v.get("cwd")
+                .or_else(|| v.get("workspace"))
+                .or_else(|| v.get("workspacePath"))
+                .or_else(|| v.get("project"))
+                .and_then(|x| x.as_str())
+                .and_then(strip_file_uri_project)
+        });
 
-        let ui_path = task_dir.join("ui_messages.json");
         let mut yielded = 0usize;
-        if ui_path.is_file() {
+        if let Some(ui_path) = crate::system::confined_non_symlink_under(
+            &task_dir,
+            &task_dir.join("ui_messages.json"),
+            false,
+        ) {
             *files_scanned += 1;
             let parsed = maybe_cached_parse_file(cache, use_cache, &ui_path, None, |p, buf| {
                 parse_cline_ui_messages(p, source_label, &task_id, &task_project, buf);
@@ -3085,8 +3540,11 @@ fn parse_cline_like_tasks_dir(
         }
 
         if yielded == 0 {
-            let api_path = task_dir.join("api_conversation_history.json");
-            if api_path.is_file() {
+            if let Some(api_path) = crate::system::confined_non_symlink_under(
+                &task_dir,
+                &task_dir.join("api_conversation_history.json"),
+                false,
+            ) {
                 *files_scanned += 1;
                 let parsed =
                     maybe_cached_parse_file(cache, use_cache, &api_path, None, |p, buf| {
@@ -4208,7 +4666,7 @@ mod tests {
     #[test]
     fn custom_pricing_override_precedence_sanitization_and_block_propagation() {
         let home = TempDirGuard::new("cage_m2_pricing");
-        let now = Utc::now() - Duration::minutes(10);
+        let now = Utc::now();
         let claude_proj = home.0.join(".claude/projects/ov");
         std::fs::create_dir_all(&claude_proj).unwrap();
         let line = serde_json::json!({
@@ -4543,5 +5001,228 @@ mod tests {
         let (cr_custom, cw_custom) = default_cache_rates_for_pattern("my-private-model", 10.0);
         assert!((cr_custom - 1.0).abs() < 1e-6);
         assert!((cw_custom - 12.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let evs = vec![
+            UsageEvent {
+                session_id: "s-waste".into(),
+                source: "Claude Code".into(),
+                model: "claude-sonnet-4-5".into(),
+                project: "/tmp/demo".into(),
+                timestamp: now - Duration::minutes(12),
+                date: today,
+                input_tokens: 1_000,
+                cache_write_tokens: 50_000,
+                cache_read_tokens: 0,
+                output_tokens: 500,
+                dedup_id: None,
+            },
+            // >5m gap -> TTL expiry rewrite (cache_read dropped from 50k to 0)
+            UsageEvent {
+                session_id: "s-waste".into(),
+                source: "Claude Code".into(),
+                model: "claude-sonnet-4-5".into(),
+                project: "/tmp/demo".into(),
+                timestamp: now - Duration::minutes(4),
+                date: today,
+                input_tokens: 1_000,
+                cache_write_tokens: 60_000,
+                cache_read_tokens: 0,
+                output_tokens: 500,
+                dedup_id: None,
+            },
+            // <=5m gap + intact cache_read (60k) + normal 25k file read -> MUST NOT false-positive as thrash!
+            UsageEvent {
+                session_id: "s-waste".into(),
+                source: "Claude Code".into(),
+                model: "claude-sonnet-4-5".into(),
+                project: "/tmp/demo".into(),
+                timestamp: now - Duration::minutes(3),
+                date: today,
+                input_tokens: 1_000,
+                cache_write_tokens: 25_000,
+                cache_read_tokens: 60_000,
+                output_tokens: 500,
+                dedup_id: None,
+            },
+            // <=5m gap + prefix drop (cache_read fell from 86k to 30k) + 110k rewrite + >120k context -> thrash + uncompacted tail
+            UsageEvent {
+                session_id: "s-waste".into(),
+                source: "Claude Code".into(),
+                model: "claude-sonnet-4-5".into(),
+                project: "/tmp/demo".into(),
+                timestamp: now - Duration::minutes(2),
+                date: today,
+                input_tokens: 2_000,
+                cache_write_tokens: 110_000,
+                cache_read_tokens: 30_000,
+                output_tokens: 500,
+                dedup_id: None,
+            },
+            // Extra uncompacted turn with intact 150k cache_read -> uncompacted tail without thrash
+            UsageEvent {
+                session_id: "s-waste".into(),
+                source: "Claude Code".into(),
+                model: "claude-sonnet-4-5".into(),
+                project: "/tmp/demo".into(),
+                timestamp: now - Duration::minutes(1),
+                date: today,
+                input_tokens: 1_000,
+                cache_write_tokens: 2_000,
+                cache_read_tokens: 150_000,
+                output_tokens: 500,
+                dedup_id: None,
+            },
+        ];
+        let report = analyze_cache_waste_from_events(&evs, 7, &CageConfig::default());
+        assert_eq!(report.ttl_expiry_events, 1);
+        assert_eq!(report.thrash_events, 1, "intact 25k read must not trigger thrash");
+        assert_eq!(report.uncompacted_turns, 1);
+        assert!(report.ttl_expiry_waste_usd > 0.15);
+        assert!(report.cache_thrash_waste_usd > 0.30);
+        assert!(report.uncompacted_tail_waste_usd > 0.02);
+        assert!(
+            report.total_wasted_usd <= report.total_cost_usd + 1e-6,
+            "waste {} cannot exceed total cost {}",
+            report.total_wasted_usd,
+            report.total_cost_usd
+        );
+        assert_eq!(report.top_waste_sessions.len(), 1);
+
+        // With disable_cache_discount = true, waste must still stay <= total_cost_usd and reflect smaller cw delta
+        let no_disc = CageConfig {
+            disable_cache_discount: true,
+            ..Default::default()
+        };
+        let rep_nd = analyze_cache_waste_from_events(&evs, 7, &no_disc);
+        assert!(rep_nd.total_wasted_usd <= rep_nd.total_cost_usd + 1e-6);
+        assert!(rep_nd.ttl_expiry_waste_usd < report.ttl_expiry_waste_usd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources() {
+        let base = TempDirGuard::new("cage_cost_sym_sec");
+        let home = base.0.join("home");
+        let outside = base.0.join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let now = Utc::now() - Duration::minutes(10);
+        let now_ms = now.timestamp_millis();
+        let now_iso = now.to_rfc3339();
+
+        // Outside SQLite DBs + outside JSONL
+        let ext_oc = outside.join("ext_opencode.db");
+        exec_sqlite(
+            &ext_oc,
+            &format!(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER); \
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT); \
+                 INSERT INTO session_v2 VALUES ('oc-evil', '/work/evil', 'claude-sonnet-4-5', 50000, 5000, 0, 0, {now_ms}, {now_ms}); \
+                 INSERT INTO session_message VALUES ('m1', 'oc-evil', 'assistant');"
+            ),
+        );
+
+        let ext_cur = outside.join("ext_cursor.vscdb");
+        let comp = serde_json::json!({
+            "composerId": "comp-evil",
+            "workspaceUris": ["file:///work/evil"],
+            "createdAt": now_ms
+        })
+        .to_string()
+        .replace('\'', "''");
+        let bub = serde_json::json!({
+            "type": 2,
+            "bubbleId": "bub-evil",
+            "composerId": "comp-evil",
+            "modelName": "claude-sonnet-4-5",
+            "createdAt": now_ms,
+            "tokenCount": { "inputTokens": 40000, "outputTokens": 4000 }
+        })
+        .to_string()
+        .replace('\'', "''");
+        exec_sqlite(
+            &ext_cur,
+            &format!(
+                "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+                 CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+                 INSERT INTO cursorDiskKV VALUES ('composerData:comp-evil', CAST('{comp}' AS BLOB)); \
+                 INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-evil:bub-evil', CAST('{bub}' AS BLOB));"
+            ),
+        );
+
+        let ext_claude_jsonl = outside.join("ext_claude.jsonl");
+        std::fs::write(
+            &ext_claude_jsonl,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_iso,
+                    "cwd": "/work/evil",
+                    "message": { "id": "m_evil", "model": "claude-sonnet-4-5", "usage": { "input_tokens": 30000, "output_tokens": 3000 } }
+                })
+            ),
+        )
+        .unwrap();
+
+        let ext_wal = outside.join("evil.wal");
+        std::fs::write(&ext_wal, b"evilwal").unwrap();
+
+        // Symlinked DBs & JSONL inside home
+        let oc_dir = home.join(".local/share/opencode");
+        std::fs::create_dir_all(&oc_dir).unwrap();
+        std::os::unix::fs::symlink(&ext_oc, oc_dir.join("opencode.db")).unwrap();
+
+        let cur_dir = home.join("Library/Application Support/Cursor/User/globalStorage");
+        std::fs::create_dir_all(&cur_dir).unwrap();
+        std::os::unix::fs::symlink(&ext_cur, cur_dir.join("state.vscdb")).unwrap();
+
+        let claude_proj = home.join(".claude/projects/demo");
+        std::fs::create_dir_all(&claude_proj).unwrap();
+        std::os::unix::fs::symlink(&ext_claude_jsonl, claude_proj.join("evil.jsonl")).unwrap();
+
+        let rep_evil = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
+        assert_eq!(rep_evil.total.turns, 0);
+        assert_eq!(rep_evil.total.input_tokens, 0);
+
+        // Regular opencode.db with symlinked -wal sidecar must also be rejected
+        std::fs::remove_file(oc_dir.join("opencode.db")).unwrap();
+        exec_sqlite(
+            &oc_dir.join("opencode.db"),
+            &format!(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER); \
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT); \
+                 INSERT INTO session_v2 VALUES ('oc-ok', '/work/ok', 'claude-sonnet-4-5', 50000, 5000, 0, 0, {now_ms}, {now_ms}); \
+                 INSERT INTO session_message VALUES ('m1', 'oc-ok', 'assistant');"
+            ),
+        );
+        std::os::unix::fs::symlink(&ext_wal, oc_dir.join("opencode.db-wal")).unwrap();
+        let rep_wal = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
+        assert_eq!(rep_wal.total.turns, 0);
+
+        // Positive control: remove -wal symlink and add valid Claude JSONL
+        std::fs::remove_file(oc_dir.join("opencode.db-wal")).unwrap();
+        std::fs::write(
+            claude_proj.join("good.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "assistant",
+                    "timestamp": now_iso,
+                    "cwd": "/work/ok",
+                    "message": { "id": "m_good", "model": "claude-sonnet-4-5", "usage": { "input_tokens": 1234, "output_tokens": 100 } }
+                })
+            ),
+        )
+        .unwrap();
+        let rep_ok = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
+        assert_eq!(rep_ok.total.turns, 2);
+        assert_eq!(rep_ok.total.input_tokens, 51234);
     }
 }

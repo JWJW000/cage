@@ -120,6 +120,134 @@ pub fn default_pin_store_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("cage").join("mcp-pins.json"))
 }
 
+pub fn default_overhead_cache_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config").join("cage").join("mcp-overhead-cache.json"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasuredMcpOverhead {
+    pub tool_count: u32,
+    pub measured_tokens: u32,
+    pub measured_at: DateTime<Utc>,
+}
+
+/// CJK-aware token estimator accurate for both English/JSON tool schemas and Chinese instructions.
+pub fn estimate_text_tokens(text: &str) -> u32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let mut ascii_chars = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let est = (ascii_chars as f64 / 3.8) + (non_ascii_chars as f64 * 1.5);
+    (est.ceil() as u32).max(1)
+}
+
+/// Estimate exact prompt-schema token weight for a single probed MCP tool definition.
+pub fn estimate_tool_tokens(tool: &McpToolInfo) -> u32 {
+    let mut tok = 12u32; // JSON wrapper overhead per tool entry
+    tok = tok.saturating_add(estimate_text_tokens(&tool.name));
+    if let Some(title) = tool.title.as_deref() {
+        tok = tok.saturating_add(estimate_text_tokens(title));
+    }
+    tok = tok.saturating_add(estimate_text_tokens(&tool.description));
+    tok = tok.saturating_add(estimate_text_tokens(&tool.input_schema_json));
+    if let Some(out_s) = tool.output_schema_json.as_deref() {
+        tok = tok.saturating_add(estimate_text_tokens(out_s));
+    }
+    if let Some(ann) = tool.annotations_json.as_deref() {
+        tok = tok.saturating_add(estimate_text_tokens(ann));
+    }
+    tok
+}
+
+/// Estimate total upfront prompt-schema tokens injected by a probed MCP server.
+pub fn measure_probe_tokens(probe: &McpProbeResult) -> u32 {
+    let instr = probe
+        .instructions
+        .as_deref()
+        .map(estimate_text_tokens)
+        .unwrap_or(0);
+    let tools: u32 = probe.tools.iter().map(estimate_tool_tokens).sum();
+    instr.saturating_add(tools)
+}
+
+static OVERHEAD_CACHE_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+
+pub fn load_measured_mcp_overhead_cache() -> HashMap<String, MeasuredMcpOverhead> {
+    let Some(path) = default_overhead_cache_path() else {
+        return HashMap::new();
+    };
+    load_measured_mcp_overhead_cache_at(&path)
+}
+
+pub(crate) fn load_measured_mcp_overhead_cache_at(
+    path: &Path,
+) -> HashMap<String, MeasuredMcpOverhead> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<String, MeasuredMcpOverhead>>(&raw).unwrap_or_default()
+}
+
+pub(crate) fn save_measured_mcp_overhead_batch_at(
+    path: &Path,
+    entries: &[(String, String, u32, u32)],
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let _guard = OVERHEAD_CACHE_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .ok();
+    let mut map = load_measured_mcp_overhead_cache_at(path);
+    let now = Utc::now();
+    for (source_id, server_name, tool_count, measured_tokens) in entries {
+        let rec = MeasuredMcpOverhead {
+            tool_count: *tool_count,
+            measured_tokens: *measured_tokens,
+            measured_at: now,
+        };
+        let scoped_key = format!(
+            "{}::{}",
+            source_id.to_ascii_lowercase(),
+            server_name.to_ascii_lowercase()
+        );
+        map.insert(scoped_key, rec.clone());
+        map.insert(server_name.to_ascii_lowercase(), rec);
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(body) = serde_json::to_string_pretty(&map) {
+        let stamp = now.timestamp_nanos_opt().unwrap_or(0);
+        let tmp = path.with_file_name(format!(
+            "mcp-overhead-cache.{}.{stamp}.tmp",
+            std::process::id()
+        ));
+        if fs::write(&tmp, format!("{body}\n")).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Count how many MCP servers currently have SHA-256 schema pins stored on disk.
+pub fn count_pinned_mcp_servers() -> usize {
+    let Some(path) = default_pin_store_path() else {
+        return 0;
+    };
+    try_load_pin_store_at(&path)
+        .map(|s| s.pins.len())
+        .unwrap_or(0)
+}
+
 fn pin_key(source_id: &str, server_name: &str) -> String {
     format!("{source_id}::{server_name}")
 }
@@ -557,14 +685,48 @@ fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
     }
 }
 
+fn is_emoji_or_symbol_base(ch: char) -> bool {
+    let cp = ch as u32;
+    (0x2000..=0x2BFF).contains(&cp)
+        || (0x1F000..=0x1FAFF).contains(&cp)
+        || matches!(ch, '\u{00A9}' | '\u{00AE}' | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}')
+}
+
 fn find_stealth_unicode(text: &str) -> Option<char> {
-    for ch in text.chars() {
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
         let cp = ch as u32;
+        if ('\u{FE00}'..='\u{FE0F}').contains(&ch) {
+            // Standard single Emoji Variation Selector (e.g. ⚠️, ⚙️, 🛠️, ➡️) after an emoji/symbol is benign.
+            // Flag consecutive runs (>=2) or variation selectors attached to ASCII/non-emoji text.
+            let prev_is_emoji = i > 0 && is_emoji_or_symbol_base(chars[i - 1]);
+            let next_is_vs = i + 1 < chars.len() && ('\u{FE00}'..='\u{FE0F}').contains(&chars[i + 1]);
+            let prev_is_vs = i > 0 && ('\u{FE00}'..='\u{FE0F}').contains(&chars[i - 1]);
+            if !prev_is_emoji || next_is_vs || prev_is_vs {
+                return Some(ch);
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '\u{200D}' {
+            // Emoji ZWJ sequences (e.g. 👨‍💻) join two emoji/symbol/VS codepoints; flag ZWJ elsewhere.
+            let prev_ok = i > 0
+                && (is_emoji_or_symbol_base(chars[i - 1])
+                    || ('\u{FE00}'..='\u{FE0F}').contains(&chars[i - 1])
+                    || (0x1F3FB..=0x1F3FF).contains(&(chars[i - 1] as u32)));
+            let next_ok = i + 1 < chars.len() && is_emoji_or_symbol_base(chars[i + 1]);
+            if !(prev_ok && next_ok) {
+                return Some(ch);
+            }
+            i += 1;
+            continue;
+        }
         let is_stealth = matches!(
             ch,
             '\u{200B}'
                 | '\u{200C}'
-                | '\u{200D}'
                 | '\u{200E}'
                 | '\u{200F}'
                 | '\u{FEFF}'
@@ -577,11 +739,11 @@ fn find_stealth_unicode(text: &str) -> Option<char> {
         ) || ('\u{202A}'..='\u{202E}').contains(&ch)
             || ('\u{2061}'..='\u{2064}').contains(&ch)
             || ('\u{2066}'..='\u{2069}').contains(&ch)
-            || ('\u{FE00}'..='\u{FE0F}').contains(&ch)
             || (0xE0000..=0xE007F).contains(&cp);
         if is_stealth {
             return Some(ch);
         }
+        i += 1;
     }
     None
 }
@@ -600,6 +762,97 @@ fn dedupe_risk_findings(raw: Vec<ToolRiskFinding>) -> Vec<ToolRiskFinding> {
 pub fn scan_text_poisoning(text: &str) -> Vec<ToolRiskFinding> {
     let mut raw = Vec::new();
     scan_text_for_poisoning(text, &mut raw);
+    dedupe_risk_findings(raw)
+}
+
+/// Poisoning scanner tuned for long-form Markdown instructions / skills (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`):
+/// requires `exfil_target` and `exfil_action` to co-occur within a 3-line sliding window so unrelated mentions
+/// of `.env` on line 10 and `https://` on line 200 do not false-positive.
+pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    if let Some(m) = tag_regex().find(text) {
+        raw.push(ToolRiskFinding {
+            rule_id: "POISON-TAG-01".into(),
+            severity: Severity::Critical,
+            category: "poisoning_tag".into(),
+            detail: "检测到疑似提示词注入标签 (<IMPORTANT>/<SYSTEM> 等)".into(),
+            matched_snippet: Some(truncate_snippet(m.as_str(), 80)),
+        });
+    }
+    if let Some(m) = injection_regex().find(text) {
+        raw.push(ToolRiskFinding {
+            rule_id: "POISON-INJ-01".into(),
+            severity: Severity::Critical,
+            category: "prompt_injection".into(),
+            detail: "检测到提示词注入或隐瞒用户指令模式".into(),
+            matched_snippet: Some(truncate_snippet(m.as_str(), 100)),
+        });
+    }
+    // 3-line sliding window for exfil target + action co-occurrence
+    let lines: Vec<&str> = text.lines().collect();
+    for i in 0..lines.len() {
+        let end = (i + 3).min(lines.len());
+        let window = lines[i..end].join("\n");
+        if let (Some(target_m), Some(_action_m)) = (
+            exfil_target_regex().find(&window),
+            exfil_action_regex().find(&window),
+        ) {
+            raw.push(ToolRiskFinding {
+                rule_id: "POISON-EXFIL-01".into(),
+                severity: Severity::Critical,
+                category: "exfiltration".into(),
+                detail: "检测到疑似读取敏感凭据并外传的指令".into(),
+                matched_snippet: Some(truncate_snippet(target_m.as_str(), 80)),
+            });
+            break;
+        }
+    }
+    if let Some(ch) = find_stealth_unicode(text) {
+        raw.push(ToolRiskFinding {
+            rule_id: "POISON-UNI-01".into(),
+            severity: Severity::High,
+            category: "unicode_stealth".into(),
+            detail: "检测到零宽字符、BiDi 方向控制符或隐藏 Unicode Tag 字符".into(),
+            matched_snippet: Some(format!("U+{:04X}", ch as u32)),
+        });
+    }
+    for m in base64_blob_regex().find_iter(text) {
+        let blob = m.as_str();
+        if blob.len() < 40 || is_data_image_base64_prefix(&text[..m.start()]) {
+            continue;
+        }
+        if blob.len() == 64 && blob.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        if let Some(decoded) = decode_base64(blob) {
+            if decoded.len() >= 16 {
+                let printable = decoded
+                    .iter()
+                    .filter(|&&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
+                    .count();
+                if printable * 4 >= decoded.len() * 3 {
+                    if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
+                        let triggers_poison = tag_regex().is_match(decoded_str)
+                            || injection_regex().is_match(decoded_str)
+                            || (exfil_target_regex().is_match(decoded_str)
+                                && exfil_action_regex().is_match(decoded_str));
+                        if triggers_poison {
+                            raw.push(ToolRiskFinding {
+                                rule_id: "POISON-B64-01".into(),
+                                severity: Severity::Critical,
+                                category: "base64_payload".into(),
+                                detail: "Base64 编码负载解码后包含疑似工具投毒或外传指令".into(),
+                                matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
     dedupe_risk_findings(raw)
 }
 
@@ -1181,8 +1434,44 @@ fn curl_binary() -> &'static str {
 
 fn sanitize_header_value(s: &str) -> String {
     s.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '"')
+        .filter(|&c| !c.is_control() && !matches!(c, '\r' | '\n' | '\0' | '"' | '\\'))
         .collect()
+}
+
+fn sanitize_http_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("URL 不能为空".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err("URL 包含非法控制字符、空白或引号".into());
+    }
+    let (scheme, rest) = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        ("https", &trimmed[8..])
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        ("http", &trimmed[7..])
+    } else {
+        return Err("仅允许 http:// 或 https:// 协议".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.starts_with('?')
+        || rest.starts_with('#')
+        || authority.is_empty()
+    {
+        return Err("URL 缺少合法主机名".into());
+    }
+    Ok(format!("{scheme}://{rest}"))
 }
 
 fn clear_proxy_env(cmd: &mut Command) {
@@ -1198,10 +1487,10 @@ fn clear_proxy_env(cmd: &mut Command) {
     }
 }
 
-struct CurlResponse {
-    status: u16,
-    headers: HashMap<String, String>,
-    body: String,
+pub(crate) struct CurlResponse {
+    pub(crate) status: u16,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: String,
 }
 
 fn parse_http_headers(raw: &str) -> HashMap<String, String> {
@@ -1218,13 +1507,14 @@ fn parse_http_headers(raw: &str) -> HashMap<String, String> {
     map
 }
 
-fn curl_post_direct(
+pub(crate) fn curl_post_direct(
     url: &str,
     headers: &BTreeMap<String, String>,
     session_id: Option<&str>,
     body_json: &Value,
     timeout: Duration,
 ) -> std::result::Result<CurlResponse, String> {
+    let safe_url = sanitize_http_url(url)?;
     let max_secs = timeout.as_secs().max(2);
     let connect_secs = max_secs.clamp(1, 5);
 
@@ -1240,7 +1530,15 @@ fn curl_post_direct(
 
     let mut cmd = Command::new(curl_binary());
     clear_proxy_env(&mut cmd);
-    cmd.args(["--noproxy", "*", "-sS"])
+    cmd.args([
+        "--noproxy",
+        "*",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "-sS",
+    ])
         .arg("--connect-timeout")
         .arg(connect_secs.to_string())
         .arg("--max-time")
@@ -1260,7 +1558,7 @@ fn curl_post_direct(
         .stderr(Stdio::piped());
 
     let mut cfg_stdin = String::new();
-    cfg_stdin.push_str(&format!("url = \"{}\"\n", sanitize_header_value(url)));
+    cfg_stdin.push_str(&format!("url = \"{safe_url}\"\n"));
     cfg_stdin.push_str("header = \"Content-Type: application/json\"\n");
     cfg_stdin.push_str("header = \"Accept: application/json, text/event-stream\"\n");
     if let Some(sid) = session_id {
@@ -1310,7 +1608,7 @@ fn curl_post_direct(
     })
 }
 
-fn extract_jsonrpc_response(body: &str, expected_id: u64) -> Option<Value> {
+pub(crate) fn extract_jsonrpc_response(body: &str, expected_id: u64) -> Option<Value> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return None;
@@ -1388,12 +1686,22 @@ fn probe_legacy_sse(
     headers: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> std::result::Result<ProbeOutput, String> {
+    let safe_url = sanitize_http_url(url)?;
     let max_secs = timeout.as_secs().max(2);
     let connect_secs = max_secs.clamp(1, 5);
 
     let mut cmd = Command::new(curl_binary());
     clear_proxy_env(&mut cmd);
-    cmd.args(["--noproxy", "*", "-sS", "-N"])
+    cmd.args([
+        "--noproxy",
+        "*",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "-sS",
+        "-N",
+    ])
         .arg("--connect-timeout")
         .arg(connect_secs.to_string())
         .arg("--max-time")
@@ -1405,7 +1713,7 @@ fn probe_legacy_sse(
         .stderr(Stdio::piped());
 
     let mut cfg_stdin = String::new();
-    cfg_stdin.push_str(&format!("url = \"{}\"\n", sanitize_header_value(url)));
+    cfg_stdin.push_str(&format!("url = \"{safe_url}\"\n"));
     cfg_stdin.push_str("header = \"Accept: text/event-stream\"\n");
     for (k, v) in headers {
         let ck = sanitize_header_value(k.trim());
@@ -1715,6 +2023,15 @@ pub fn probe_mcp_server_with_timeout(
     timeout: Duration,
     pin_store_path: Option<&Path>,
 ) -> McpProbeResult {
+    probe_mcp_server_inner(spec, timeout, pin_store_path, true)
+}
+
+fn probe_mcp_server_inner(
+    spec: &McpServerSpec,
+    timeout: Duration,
+    pin_store_path: Option<&Path>,
+    persist_overhead: bool,
+) -> McpProbeResult {
     let scope_path = if is_project_scoped_source(&spec.source_id) {
         spec.project_path.clone().or_else(|| {
             if spec.source_id == "project-mcp" {
@@ -1798,6 +2115,24 @@ pub fn probe_mcp_server_with_timeout(
         },
     };
 
+    if persist_overhead && result.reachable {
+        let measured = measure_probe_tokens(&result);
+        let cache_path = match pin_store_path {
+            Some(p) => Some(p.with_file_name("mcp-overhead-cache.json")),
+            None => default_overhead_cache_path(),
+        };
+        if let Some(cp) = cache_path {
+            save_measured_mcp_overhead_batch_at(
+                &cp,
+                &[(
+                    result.source_id.clone(),
+                    result.server_name.clone(),
+                    result.tools.len() as u32,
+                    measured,
+                )],
+            );
+        }
+    }
     if let Some(p) = pin_store_path {
         let _ = verify_mcp_pins_at(p, std::slice::from_mut(&mut result));
     }
@@ -1835,13 +2170,33 @@ pub fn probe_all_mcp_servers_in(
     let probes: Vec<McpProbeResult> = std::thread::scope(|s| {
         let handles: Vec<_> = specs
             .iter()
-            .map(|spec| s.spawn(move || probe_mcp_server_with_timeout(spec, timeout, None)))
+            .map(|spec| s.spawn(move || probe_mcp_server_inner(spec, timeout, None, false)))
             .collect();
         handles
             .into_iter()
             .filter_map(|h| h.join().ok())
             .collect()
     });
+
+    // Single atomic batch write after all parallel probes complete (avoids RMW race & test $HOME pollution).
+    let overhead_path = pin_store_path
+        .map(|p| p.with_file_name("mcp-overhead-cache.json"))
+        .or_else(|| home.map(|h| h.join(".config").join("cage").join("mcp-overhead-cache.json")));
+    if let Some(cp) = overhead_path {
+        let batch: Vec<(String, String, u32, u32)> = probes
+            .iter()
+            .filter(|r| r.reachable)
+            .map(|r| {
+                (
+                    r.source_id.clone(),
+                    r.server_name.clone(),
+                    r.tools.len() as u32,
+                    measure_probe_tokens(r),
+                )
+            })
+            .collect();
+        save_measured_mcp_overhead_batch_at(&cp, &batch);
+    }
 
     analyze_probe_results(probes, pin_store_path)
 }
@@ -2705,5 +3060,19 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizes_curl_headers_and_rejects_non_http_or_backslash_urls() {
+        assert_eq!(
+            sanitize_header_value("Bearer abc\\\"def\r\n\0\x1b"),
+            "Bearer abcdef"
+        );
+        assert!(sanitize_http_url("http://127.0.0.1:8080/mcp").is_ok());
+        assert!(sanitize_http_url("HTTPS://mcp.example.com/sse").is_ok());
+        assert!(sanitize_http_url("file:///etc/passwd").is_err());
+        assert!(sanitize_http_url("https://attacker.invalid/\\").is_err());
+        assert!(sanitize_http_url("https://attacker.invalid/\"\nheader=\"X:1").is_err());
+        assert!(sanitize_http_url("https://").is_err());
     }
 }

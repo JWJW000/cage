@@ -1,16 +1,56 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Check, Copy, FolderOpen, HardDrive, Plus, Shield, Trash2, Wrench } from "lucide-react";
+import { Check, Copy, FolderOpen, GitCommitHorizontal, HardDrive, Lock, Plus, RefreshCw, Shield, Terminal, Trash2, Wrench } from "lucide-react";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
+import { MacPopUpButton } from "../components/ui/MacPopUpButton";
+import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import type { GuardVerdict, StatusSnapshot } from "../types";
+import type {
+  GuardVerdict,
+  InstalledApp,
+  LaunchPreset,
+  MemoryGitHookStatus,
+  PreCommitGateReport,
+  RepoTrustReport,
+  SandboxEnvPolicy,
+  SandboxProfile,
+  SandboxProfilePreview,
+  StagedSecretsReport,
+  StatusSnapshot,
+} from "../types";
 import { cacheCategoryLabel, decisionLabel, fmtBytes, sevLabel, sevTone } from "../utils";
 
 export type GuardTab = "guard" | "cleaner" | "audit";
+
+const SANDBOX_AGENT_OPTIONS = [
+  { value: "claude", label: "Claude Code" },
+  { value: "codex", label: "Codex CLI" },
+  { value: "opencode", label: "OpenCode" },
+  { value: "gemini", label: "Gemini CLI" },
+  { value: "zsh", label: "Zsh 终端" },
+];
+
+function terminalDisplayLabel(app: InstalledApp): string {
+  switch (app.id) {
+    case "ghostty":
+      return "Ghostty";
+    case "iterm2":
+      return "iTerm2";
+    case "warp":
+      return "Warp";
+    case "wezterm":
+      return "WezTerm";
+    case "terminal":
+      return "终端";
+    default:
+      return app.name;
+  }
+}
 
 interface Props {
   status: StatusSnapshot;
   activeTab: GuardTab;
   onTabChange: (tab: GuardTab) => void;
+  availableTerminals?: InstalledApp[];
   guardVerdict: GuardVerdict | null;
   onCheckCommand: (cmd: string) => void;
   onInstallAgentHook: (agentId: string, dryRun: boolean) => void;
@@ -21,6 +61,35 @@ interface Props {
   onCleanCaches: (ids: string[], dryRun: boolean) => void;
   onRescanCaches: () => void;
   onAutoFix: (id: string, target: string) => void;
+  onPreviewSandbox?: (
+    profile: SandboxProfile,
+    workspace?: string,
+    envPolicy?: SandboxEnvPolicy,
+    allowWrite?: string[],
+    passEnv?: string[]
+  ) => Promise<SandboxProfilePreview | null>;
+  onLaunchSandboxTerminal?: (
+    profile: SandboxProfile,
+    workspace: string,
+    agent: string,
+    envPolicy?: SandboxEnvPolicy,
+    allowWrite?: string[],
+    terminal?: string,
+    passEnv?: string[]
+  ) => Promise<void>;
+  onAuditRepoTrust?: (projectPath: string) => Promise<RepoTrustReport | null>;
+  onUpsertLaunchPreset?: (preset: LaunchPreset) => Promise<boolean | void>;
+  onDeleteLaunchPreset?: (name: string) => Promise<void>;
+  onRunPreCommitGate?: (projectPath: string) => Promise<PreCommitGateReport | null>;
+  onScanStagedSecrets?: (
+    projectPath: string,
+    baseRef?: string
+  ) => Promise<StagedSecretsReport | null>;
+  onGetPreCommitHookStatus?: (projectPath: string) => Promise<MemoryGitHookStatus | null>;
+  onTogglePreCommitHook?: (
+    projectPath: string,
+    currentlyInstalled: boolean
+  ) => Promise<MemoryGitHookStatus | null>;
   onOpenPath: (path: string) => void;
   onCopy: (text: string, label: string) => void;
 }
@@ -29,6 +98,7 @@ export function GuardCleanerView({
   status,
   activeTab: tab,
   onTabChange: setTab,
+  availableTerminals = [],
   guardVerdict,
   onCheckCommand,
   onInstallAgentHook,
@@ -39,10 +109,116 @@ export function GuardCleanerView({
   onCleanCaches,
   onRescanCaches,
   onAutoFix,
+  onPreviewSandbox,
+  onLaunchSandboxTerminal,
+  onAuditRepoTrust,
+  onUpsertLaunchPreset,
+  onDeleteLaunchPreset,
+  onRunPreCommitGate,
+  onScanStagedSecrets,
+  onGetPreCommitHookStatus,
+  onTogglePreCommitHook,
   onOpenPath,
   onCopy,
 }: Props) {
   const [cmdInput, setCmdInput] = useState("rm -rf ~/.ssh");
+  const [sandboxProfile, setSandboxProfile] = useState<SandboxProfile>("strict");
+  const [envPolicy, setEnvPolicy] = useState<SandboxEnvPolicy>("scrub");
+  const [extraWriteDraft, setExtraWriteDraft] = useState("");
+  const [sandboxTerminal, setSandboxTerminal] = useState(
+    () => status.config.preferred_terminal ?? "auto"
+  );
+  const [showStrippedKeys, setShowStrippedKeys] = useState(false);
+  const [activePassEnv, setActivePassEnv] = useState<string[]>([]);
+  const [presetNameDraft, setPresetNameDraft] = useState("");
+  const [repoTrust, setRepoTrust] = useState<RepoTrustReport | null>(null);
+  const [sandboxAgent, setSandboxAgent] = useState("claude");
+  const [sandboxPreview, setSandboxPreview] = useState<SandboxProfilePreview | null>(null);
+  const [launchingSandbox, setLaunchingSandbox] = useState(false);
+  const [showSbpl, setShowSbpl] = useState(false);
+
+  const projectOptions = useMemo(
+    () =>
+      status.memory_overview.projects
+        .filter((p) => !p.is_global && p.path && p.path !== "/")
+        .map((p) => ({ value: p.path, label: p.name })),
+    [status.memory_overview.projects]
+  );
+
+  const terminalOptions = useMemo(() => {
+    const list =
+      availableTerminals.length > 0
+        ? availableTerminals
+        : status.installed_apps.filter((a) => a.kind === "terminal");
+    return [
+      { value: "auto", label: "自动检测" },
+      ...list.map((app) => ({ value: app.id, label: terminalDisplayLabel(app) })),
+    ];
+  }, [availableTerminals, status.installed_apps]);
+
+  const [selectedWorkspace, setSelectedWorkspace] = useState<string>(
+    () => projectOptions[0]?.value ?? ""
+  );
+  const [gateReport, setGateReport] = useState<PreCommitGateReport | null>(null);
+  const [diffScope, setDiffScope] = useState<"staged" | "HEAD~1" | "main">("staged");
+  const [scopedSecretsReport, setScopedSecretsReport] = useState<StagedSecretsReport | null>(null);
+  const [gateHookStatus, setGateHookStatus] = useState<MemoryGitHookStatus | null>(null);
+  const [runningGate, setRunningGate] = useState(false);
+  const [togglingGateHook, setTogglingGateHook] = useState(false);
+
+  const parsedAllowWrite = useMemo(
+    () =>
+      extraWriteDraft
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    [extraWriteDraft]
+  );
+
+  useEffect(() => {
+    if (!selectedWorkspace && projectOptions.length > 0) {
+      setSelectedWorkspace(projectOptions[0].value);
+    }
+  }, [projectOptions, selectedWorkspace]);
+
+  useEffect(() => {
+    if (tab !== "guard" || !onPreviewSandbox) return;
+    let cancelled = false;
+    onPreviewSandbox(
+      sandboxProfile,
+      selectedWorkspace || undefined,
+      envPolicy,
+      sandboxProfile === "review" ? [] : parsedAllowWrite,
+      activePassEnv
+    ).then((p) => {
+      if (!cancelled && p) setSandboxPreview(p);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, sandboxProfile, selectedWorkspace, envPolicy, parsedAllowWrite, activePassEnv, onPreviewSandbox]);
+
+  useEffect(() => {
+    if (tab !== "guard" || !selectedWorkspace || !onAuditRepoTrust) return;
+    let cancelled = false;
+    onAuditRepoTrust(selectedWorkspace).then((rep) => {
+      if (!cancelled) setRepoTrust(rep);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, selectedWorkspace, onAuditRepoTrust]);
+
+  useEffect(() => {
+    if (tab !== "guard" || !selectedWorkspace || !onGetPreCommitHookStatus) return;
+    let cancelled = false;
+    onGetPreCommitHookStatus(selectedWorkspace).then((st) => {
+      if (!cancelled) setGateHookStatus(st);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, selectedWorkspace, onGetPreCommitHookStatus]);
   const [ruleFilter, setRuleFilter] = useState<"all" | "command" | "dlp">("all");
   const [showAddRule, setShowAddRule] = useState(false);
   const [newName, setNewName] = useState("");
@@ -400,6 +576,436 @@ export function GuardCleanerView({
             </div>
           </div>
 
+          {/* Sandbox Launcher */}
+          {onPreviewSandbox && (
+            <div>
+              <div className="group-caption">隔离沙箱 · cage run</div>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <Lock size={14} style={{ color: "var(--emerald)" }} />
+                    <strong style={{ fontSize: 13 }}>沙箱隔离运行</strong>
+                    {sandboxPreview && (
+                      <>
+                        <span className="tag emerald">禁读凭据 · {sandboxPreview.denied_read_paths.length}</span>
+                        <span className="tag muted">
+                          {sandboxPreview.network_mode === "loopback-only" ? "仅本地回环" : "允许出网"}
+                        </span>
+                      </>
+                    )}
+                    <span className="muted" style={{ fontSize: 11.5 }}>工作区信任</span>
+                    <span
+                      className={`tag ${
+                        repoTrust?.trust_level === "danger"
+                          ? "coral"
+                          : repoTrust?.trust_level === "caution"
+                          ? "amber"
+                          : "emerald"
+                      }`}
+                    >
+                      {repoTrust?.trust_level === "danger"
+                        ? "高风险"
+                        : repoTrust?.trust_level === "caution"
+                        ? "需确认"
+                        : "可信"}
+                    </span>
+                  </div>
+                  <SegmentedControl<SandboxProfile>
+                    value={sandboxProfile}
+                    onChange={(next) => {
+                      setSandboxProfile(next);
+                      setEnvPolicy(next === "workspace" ? "inherit" : "scrub");
+                      setActivePassEnv([]);
+                    }}
+                    options={[
+                      { value: "workspace", label: "工作区" },
+                      { value: "strict", label: "严格模式" },
+                      { value: "offline", label: "断网隔离" },
+                      { value: "review", label: "只读审查" },
+                    ]}
+                  />
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0 }}>
+                    {projectOptions.length > 0 && (
+                      <MacPopUpButton
+                        value={selectedWorkspace}
+                        options={projectOptions}
+                        onChange={setSelectedWorkspace}
+                      />
+                    )}
+                    <MacPopUpButton
+                      value={sandboxAgent}
+                      options={SANDBOX_AGENT_OPTIONS}
+                      onChange={(next) => {
+                        setSandboxAgent(next);
+                        setActivePassEnv([]);
+                      }}
+                    />
+                    <span className="muted" style={{ fontSize: 11.5 }}>目标终端</span>
+                    <MacPopUpButton
+                      value={sandboxTerminal}
+                      options={terminalOptions}
+                      onChange={(next) => {
+                        setSandboxTerminal(next);
+                        setActivePassEnv([]);
+                      }}
+                    />
+                  </div>
+                  {onLaunchSandboxTerminal && (
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={launchingSandbox || !(selectedWorkspace || sandboxPreview?.workspace)}
+                      onClick={async () => {
+                        const ws = selectedWorkspace || sandboxPreview?.workspace || "";
+                        if (!ws) return;
+                        setLaunchingSandbox(true);
+                        try {
+                          await onLaunchSandboxTerminal(
+                            sandboxProfile,
+                            ws,
+                            sandboxAgent,
+                            envPolicy,
+                            sandboxProfile === "review" ? [] : parsedAllowWrite,
+                            sandboxTerminal,
+                            activePassEnv
+                          );
+                        } finally {
+                          setLaunchingSandbox(false);
+                        }
+                      }}
+                    >
+                      <Terminal size={12} />
+                      <span>{launchingSandbox ? "启动中..." : "在终端启动"}</span>
+                    </button>
+                  )}
+                </div>
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+                    <span style={{ fontWeight: 500 }}>环境变量隔离</span>
+                    <MacToggle
+                      checked={envPolicy === "scrub"}
+                      title="启动沙箱前剥离敏感环境变量"
+                      onChange={(checked) => {
+                        setEnvPolicy(checked ? "scrub" : "inherit");
+                        setActivePassEnv([]);
+                      }}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="btn ghost sm"
+                    onClick={() => setShowStrippedKeys((v) => !v)}
+                  >
+                    <span className="tag muted mono">
+                      已屏蔽 · {sandboxPreview?.stripped_env_keys?.length ?? 0} 项变量
+                    </span>
+                  </button>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 220 }}>
+                    <span className="muted" style={{ fontSize: 12, whiteSpace: "nowrap" }}>额外可写目录</span>
+                    <input
+                      className="mac-input mono"
+                      style={{ flex: 1 }}
+                      placeholder="多个路径以逗号分隔"
+                      title="仅对工作区与严格模式生效"
+                      disabled={sandboxProfile === "review"}
+                      value={extraWriteDraft}
+                      onChange={(e) => {
+                        setExtraWriteDraft(e.target.value);
+                        setActivePassEnv([]);
+                      }}
+                    />
+                  </div>
+                </div>
+
+                {showStrippedKeys && (
+                  <div className="kv-code mono" style={{ fontSize: 11 }}>
+                    {(sandboxPreview?.stripped_env_keys ?? []).length > 0
+                      ? sandboxPreview!.stripped_env_keys!.join(", ")
+                      : "当前策略未屏蔽任何环境变量"}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 4, borderTop: "1px solid var(--hairline)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span className="muted" style={{ fontSize: 12 }}>快捷启动预设</span>
+                    {(status.config.launch_presets ?? []).map((p) => (
+                      <span key={p.name} style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => {
+                            const prof = (["workspace", "strict", "offline", "review"].includes(p.sandbox_profile)
+                              ? p.sandbox_profile
+                              : "strict") as SandboxProfile;
+                            setSandboxProfile(prof);
+                            setEnvPolicy(p.env_policy === "inherit" ? "inherit" : "scrub");
+                            setSandboxAgent(p.agent || "claude");
+                            setSandboxTerminal(p.terminal_id || "auto");
+                            setExtraWriteDraft((p.allow_write ?? []).join(", "));
+                            setActivePassEnv(p.pass_env ?? []);
+                          }}
+                        >
+                          {p.name}
+                        </button>
+                        {onDeleteLaunchPreset && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 20, height: 20, color: "var(--coral)" }}
+                            title={`删除预设 ${p.name}`}
+                            onClick={() => onDeleteLaunchPreset(p.name)}
+                          >
+                            <Trash2 size={10} />
+                          </button>
+                        )}
+                      </span>
+                    ))}
+                  </div>
+                  {onUpsertLaunchPreset && (
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <input
+                        className="mac-input"
+                        style={{ width: 130 }}
+                        placeholder="预设名称"
+                        value={presetNameDraft}
+                        onChange={(e) => setPresetNameDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={!presetNameDraft.trim()}
+                        onClick={async () => {
+                          const ok = await onUpsertLaunchPreset({
+                            name: presetNameDraft.trim(),
+                            agent: sandboxAgent,
+                            sandbox_profile: sandboxProfile,
+                            env_policy: envPolicy,
+                            terminal_id: sandboxTerminal,
+                            allow_write: sandboxProfile === "review" ? [] : parsedAllowWrite,
+                            pass_env: activePassEnv,
+                            prompt_prefix: "",
+                          });
+                          if (ok !== false) {
+                            setPresetNameDraft("");
+                          }
+                        }}
+                      >
+                        保存为预设
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {sandboxPreview && (
+                  <>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {sandboxPreview.sample_commands.map((cmd) => (
+                        <button
+                          key={cmd}
+                          type="button"
+                          className="btn sm mono"
+                          onClick={() => onCopy(cmd, cmd)}
+                        >
+                          <Copy size={11} /> {cmd}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => setShowSbpl((v) => !v)}
+                      >
+                        {showSbpl ? "收起策略" : "查看策略"}
+                      </button>
+                    </div>
+                    {showSbpl && (
+                      <pre className="kv-code" style={{ maxHeight: 160, overflow: "auto", margin: 0 }}>
+                        {sandboxPreview.seatbelt_sbpl}
+                      </pre>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Git Pre-Commit Guardrail Gate */}
+          {onRunPreCommitGate && projectOptions.length > 0 && (
+            <div>
+              <div className="group-caption">Git 提交门禁 · pre-commit</div>
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <GitCommitHorizontal size={14} style={{ color: "var(--accent)" }} />
+                    <strong style={{ fontSize: 13 }}>提交前密钥与投毒拦截</strong>
+                    {gateHookStatus && (
+                      <span className={`tag ${gateHookStatus.installed ? "emerald" : "muted"}`}>
+                        {gateHookStatus.installed ? "钩子已安装" : "钩子未安装"}
+                      </span>
+                    )}
+                    {gateReport && (
+                      <span className={`tag ${gateReport.passed ? "emerald" : "coral"}`}>
+                        {gateReport.passed ? "门禁通过" : `已拦截 · ${gateReport.blocked_reasons.length}`}
+                      </span>
+                    )}
+                    {scopedSecretsReport && (
+                      <span className={`tag ${scopedSecretsReport.findings.length === 0 ? "emerald" : "coral"}`}>
+                        {scopedSecretsReport.findings.length === 0
+                          ? `差异无密钥 · ${scopedSecretsReport.scanned_files} 文件`
+                          : `差异含风险 · ${scopedSecretsReport.findings.length}`}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span className="muted" style={{ fontSize: 11.5 }}>对比范围</span>
+                    <SegmentedControl<"staged" | "HEAD~1" | "main">
+                      value={diffScope}
+                      onChange={async (next) => {
+                        setDiffScope(next);
+                        if (selectedWorkspace && onScanStagedSecrets) {
+                          const rep = await onScanStagedSecrets(
+                            selectedWorkspace,
+                            next === "staged" ? undefined : next
+                          );
+                          if (rep) setScopedSecretsReport(rep);
+                        }
+                      }}
+                      options={[
+                        { value: "staged", label: "暂存区" },
+                        { value: "HEAD~1", label: "近一次提交" },
+                        { value: "main", label: "主分支" },
+                      ]}
+                    />
+                    <MacPopUpButton
+                      value={selectedWorkspace}
+                      options={projectOptions}
+                      onChange={(p) => {
+                        setSelectedWorkspace(p);
+                        setGateReport(null);
+                        setScopedSecretsReport(null);
+                      }}
+                    />
+                    {onTogglePreCommitHook && (
+                      <button
+                        type="button"
+                        className={`btn sm ${gateHookStatus?.installed ? "danger" : ""}`}
+                        disabled={togglingGateHook || !selectedWorkspace}
+                        onClick={async () => {
+                          if (!selectedWorkspace) return;
+                          setTogglingGateHook(true);
+                          try {
+                            const next = await onTogglePreCommitHook(
+                              selectedWorkspace,
+                              Boolean(gateHookStatus?.installed)
+                            );
+                            if (next) setGateHookStatus(next);
+                          } finally {
+                            setTogglingGateHook(false);
+                          }
+                        }}
+                      >
+                        {gateHookStatus?.installed ? "卸载钩子" : "安装钩子"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      disabled={runningGate || !selectedWorkspace}
+                      onClick={async () => {
+                        if (!selectedWorkspace) return;
+                        setRunningGate(true);
+                        try {
+                          const [rep, scoped] = await Promise.all([
+                            onRunPreCommitGate(selectedWorkspace),
+                            onScanStagedSecrets
+                              ? onScanStagedSecrets(
+                                  selectedWorkspace,
+                                  diffScope === "staged" ? undefined : diffScope
+                                )
+                              : Promise.resolve(null),
+                          ]);
+                          if (rep) setGateReport(rep);
+                          if (scoped) setScopedSecretsReport(scoped);
+                        } finally {
+                          setRunningGate(false);
+                        }
+                      }}
+                    >
+                      <RefreshCw size={12} className={runningGate ? "spin" : ""} />
+                      <span>{runningGate ? "扫描中..." : "扫描暂存区"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {gateHookStatus?.hook_path && (
+                  <div className="muted mono truncate" style={{ fontSize: 11 }}>
+                    {gateHookStatus.hook_path}
+                    {gateReport ? ` · ${gateReport.latency_ms} ms` : ""}
+                  </div>
+                )}
+
+                {gateReport && (
+                  <div className="inset-group" style={{ boxShadow: "none" }}>
+                    {gateReport.secret_findings.length === 0 &&
+                    gateReport.critical_trust_findings.length === 0 &&
+                    gateReport.broken_memory_refs.length === 0 ? (
+                      <div className="list-row" style={{ justifyContent: "center", color: "var(--emerald)", fontSize: 12 }}>
+                        当前暂存区未发现密钥泄露、仓库投毒或断链记忆引用
+                      </div>
+                    ) : (
+                      <>
+                        {gateReport.secret_findings.map((sf, idx) => (
+                          <div key={`sf-${sf.file}-${sf.line}-${idx}`} className="list-row" style={{ gap: 10 }}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span className={`tag ${sevTone(sf.severity)}`}>{sevLabel(sf.severity)}</span>
+                                <strong style={{ fontSize: 12.5 }}>{sf.label}</strong>
+                                <span className="mono muted" style={{ fontSize: 11 }}>
+                                  {sf.file}{sf.line > 0 ? `:${sf.line}` : ""}
+                                </span>
+                                <span className="mono muted" style={{ fontSize: 10.5 }}>{sf.rule_id}</span>
+                              </div>
+                              <div className="mono secondary truncate" style={{ fontSize: 11.5, marginTop: 3 }}>
+                                {sf.masked_preview}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                        {gateReport.critical_trust_findings.map((tf, idx) => (
+                          <div key={`tf-${tf.id}-${idx}`} className="list-row" style={{ gap: 10 }}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span className="tag coral">仓库高危</span>
+                                <strong style={{ fontSize: 12.5 }}>{tf.title}</strong>
+                                <span className="mono muted" style={{ fontSize: 11 }}>{tf.file}</span>
+                              </div>
+                              <div className="secondary" style={{ fontSize: 11.5, marginTop: 3 }}>{tf.detail}</div>
+                            </div>
+                          </div>
+                        ))}
+                        {gateReport.broken_memory_refs.map((br, idx) => (
+                          <div key={`br-${br.doc_path}-${idx}`} className="list-row" style={{ gap: 10 }}>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span className="tag amber">记忆断链</span>
+                                <span className="mono" style={{ fontSize: 12 }}>{br.doc_path}</span>
+                                <span className="mono muted" style={{ fontSize: 11 }}>{br.broken_target}</span>
+                              </div>
+                              <div className="secondary" style={{ fontSize: 11.5, marginTop: 3 }}>{br.reason}</div>
+                            </div>
+                          </div>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {/* Black-Box Timeline */}
           <div>
             <div className="group-caption">
@@ -408,7 +1014,7 @@ export function GuardCleanerView({
             <div className="inset-group">
               {status.guard_events.length === 0 ? (
                 <div className="list-row muted" style={{ justifyContent: "center", padding: 20 }}>
-                  暂无拦截记录；开启护栏后，所有被阻断的 Agent 高危操作会自动记录在此。
+                  暂无拦截记录
                 </div>
               ) : (
                 status.guard_events.map((ev, i) => (
@@ -573,7 +1179,7 @@ export function GuardCleanerView({
           <div className="inset-group">
             {visibleCacheItems.length === 0 ? (
               <div className="list-row muted" style={{ justifyContent: "center", padding: 26 }}>
-                {catFilter ? "当前分类下暂无可清理项" : "当前未扫描到明显缓存堆积，磁盘非常干净。"}
+                {catFilter ? "当前分类下暂无可清理项" : "暂无可清理缓存"}
               </div>
             ) : (
               visibleCacheItems.map((item) => {

@@ -119,6 +119,7 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
     // Live Creem License Activation API (zero telemetry, only sends key + machine hostname)
     let api_base = std::env::var("CAGE_CREEM_API_URL")
         .unwrap_or_else(|_| "https://api.creem.io/v1/licenses/activate".to_string());
+    let api_base = validate_creem_api_url(&api_base)?;
     let api_key = std::env::var("CAGE_CREEM_API_KEY").unwrap_or_default();
 
     let payload = json!({
@@ -138,6 +139,10 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
         "-sS",
         "--noproxy",
         "*",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
         "--max-time",
         "10",
         "-X",
@@ -209,6 +214,18 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
     }
 }
 
+fn validate_creem_api_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("https://")
+        || trimmed.len() <= 8
+        || trimmed[8..].starts_with('/')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("License API URL must use https:// without whitespace or control characters.".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn mask_key(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     if chars.len() <= 8 {
@@ -254,6 +271,11 @@ mod tests {
 
         let short_err = activate_license_at(Some(&path), "short").unwrap_err();
         assert!(!short_err.contains('(') && !short_err.contains(')'));
+
+        assert!(validate_creem_api_url("https://api.creem.io/v1/licenses/activate").is_ok());
+        assert!(validate_creem_api_url("http://127.0.0.1:8080/activate").is_err());
+        assert!(validate_creem_api_url("file:///etc/passwd").is_err());
+        assert!(validate_creem_api_url("https://api.creem.io/v1\nX: 1").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

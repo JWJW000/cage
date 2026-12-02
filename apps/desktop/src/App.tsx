@@ -21,16 +21,31 @@ import { CommandPalette, type PaletteAction } from "./components/CommandPalette"
 import {
   buildDemoAgentUninstallPlan,
   DEMO_ATTENTION_EVENTS,
+  DEMO_CACHE_WASTE,
   DEMO_COST_ALL,
+  DEMO_DIFF_IMPACT,
+  DEMO_HARVEST_CANDIDATES,
   DEMO_LICENSE,
+  DEMO_LIVE_SESSIONS,
   DEMO_LLM_PRESETS,
   DEMO_LOCAL_IMPORT_SOURCES,
+  DEMO_MCP_GATEWAY_STATUS,
   DEMO_MCP_SECURITY_REPORT,
   DEMO_MEMORY_DETAIL,
   DEMO_ORPHANS,
+  DEMO_PENDING_APPROVALS,
+  DEMO_PRE_COMMIT_GATE,
+  DEMO_REPO_TRUST,
+  DEMO_SANDBOX_PREVIEW,
+  DEMO_SESSION_HANDOFF,
+  DEMO_SESSION_REPLAY,
+  DEMO_SESSION_SEARCH,
+  DEMO_SKILLS_SECURITY,
   DEMO_SNAPSHOT,
   DEMO_SUBSCRIPTION_QUOTAS,
   DEMO_UPDATE_INFO,
+  DEMO_WORKTREE_DIFF,
+  DEMO_WORKTREE_RADAR,
 } from "./demoData";
 import type {
   AgentUninstallPlan,
@@ -54,7 +69,9 @@ import type {
   HookInstallResult,
   GraphReportExportResult,
   ImpactReport,
+  InstalledApp,
   KillResult,
+  LaunchPreset,
   LicenseState,
   LlmFetchModelsResult,
   LlmPresetDef,
@@ -80,22 +97,51 @@ import type {
   ModelPricingOverrideInput,
   OrphanCleanupResult,
   OrphanProcess,
+  PendingApprovalRequest,
   ProjectMemoryDetail,
   RuleSyncPlan,
+  SandboxEnvPolicy,
+  SandboxProfile,
   SkillRuleItem,
   SkillUninstallResult,
+  StagedSecretsReport,
   StatusSnapshot,
   SubscriptionQuota,
+  TerminalLaunchResult,
   TrayPopoverState,
+  CacheWasteReport,
+  CandidateApproveResult,
+  CandidateHarvestResult,
+  GitDiffImpactReport,
+  LiveAgentSession,
+  LiveSessionsReport,
+  McpGatewayStatus,
+  PreCommitGateReport,
+  RepoTrustReport,
+  SandboxProfilePreview,
+  ScrubLocalSettingsResult,
+  SessionExportResult,
+  SessionHandoffReport,
+  SessionReplayReport,
+  SessionSearchReport,
+  SkillsSecurityReport,
+  SkillSyncResult,
+  WeeklyReportResult,
+  WorktreeCommitResult,
+  WorktreeCreateResult,
+  WorktreeDiffReport,
+  WorktreeDiscardResult,
+  WorktreePruneResult,
+  WorktreeRadarReport,
 } from "./types";
 import { fmtBytes, fmtMoney } from "./utils";
 import { BillingView } from "./views/BillingView";
 import { GuardCleanerView, type GuardTab } from "./views/GuardCleanerView";
-import { McpSkillsView } from "./views/McpSkillsView";
+import { McpSkillsView, type McpSubTab } from "./views/McpSkillsView";
 import { MemoryView } from "./views/MemoryView";
 import { MenuBarPopover } from "./views/MenuBarPopover";
 import { OverviewView } from "./views/OverviewView";
-import { RuntimeView } from "./views/RuntimeView";
+import { RuntimeView, type RuntimeTab } from "./views/RuntimeView";
 import { SettingsView, type SettingsTab, type ThemeMode } from "./views/SettingsView";
 
 type ViewId = "overview" | "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings";
@@ -117,6 +163,107 @@ const VIEW_TITLES: Record<ViewId, string> = {
 };
 
 const IS_TAURI = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+function isHighEntropyAlphaToken(s: string): boolean {
+  if (s.length < 20 || s.includes("_") || !/^[A-Za-z]+$/.test(s)) return false;
+  let upper = 0;
+  let lower = 0;
+  let transitions = 0;
+  const distinct = new Set<string>();
+  const counts = new Map<string, number>();
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const isUp = ch >= "A" && ch <= "Z";
+    if (isUp) upper++;
+    else lower++;
+    if (i > 0) {
+      const prevUp = s[i - 1] >= "A" && s[i - 1] <= "Z";
+      if (isUp !== prevUp) transitions++;
+    }
+    distinct.add(ch);
+    counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  }
+  if (upper < 6 || lower < 6 || transitions < 6 || distinct.size < 14) return false;
+  let entropy = 0;
+  for (const c of counts.values()) {
+    const p = c / s.length;
+    entropy += -p * Math.log2(p);
+  }
+  return entropy >= 3.8;
+}
+
+function alnumClassTransitions(s: string): number {
+  const classOf = (ch: string): number => {
+    if (ch >= "A" && ch <= "Z") return 1;
+    if (ch >= "a" && ch <= "z") return 2;
+    if (ch >= "0" && ch <= "9") return 3;
+    return 0;
+  };
+  let count = 0;
+  for (let i = 1; i < s.length; i++) {
+    const a = classOf(s[i - 1]);
+    const b = classOf(s[i]);
+    if (a !== 0 && b !== 0 && a !== b) count++;
+  }
+  return count;
+}
+
+function letterDigitTransitions(s: string): number {
+  const isAlpha = (ch: string) => (ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z");
+  const isDigit = (ch: string) => ch >= "0" && ch <= "9";
+  let count = 0;
+  for (let i = 1; i < s.length; i++) {
+    if ((isAlpha(s[i - 1]) && isDigit(s[i])) || (isDigit(s[i - 1]) && isAlpha(s[i]))) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function hasHyphenatedSkSecretSignal(rest: string): boolean {
+  const compact = rest.replace(/[-_]/g, "");
+  if (isHighEntropyAlphaToken(rest) || isHighEntropyAlphaToken(compact)) return true;
+  const segs = rest.split(/[-_]/);
+  for (const seg of segs) {
+    if (isHighEntropyAlphaToken(seg)) return true;
+    const hasUpper = /[A-Z]/.test(seg);
+    const hasLower = /[a-z]/.test(seg);
+    const hasDigit = /\d/.test(seg);
+    const hasAlpha = hasUpper || hasLower;
+    if (
+      (seg.length >= 8 && hasUpper && hasLower && hasDigit && alnumClassTransitions(seg) >= 3) ||
+      (seg.length >= 12 &&
+        hasAlpha &&
+        hasDigit &&
+        (seg.length >= 20 || /^[0-9A-Fa-f]+$/.test(seg) || letterDigitTransitions(seg) >= 2))
+    ) {
+      return true;
+    }
+  }
+  const compactHasAlpha = /[A-Za-z]/.test(compact);
+  const compactHasDigit = /\d/.test(compact);
+  if (compact.length >= 20 && compactHasAlpha && compactHasDigit && /^[0-9A-Fa-f]+$/.test(compact)) {
+    return true;
+  }
+  return segs.filter((seg) => letterDigitTransitions(seg) >= 2).length >= 2;
+}
+
+function findOpenAiGenericSecret(text: string): string | null {
+  const re = /(?:^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{13,})\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const full = m[0];
+    const tok = m[1];
+    if (/^sk-(?:ant|proj|svcacct|or-v\d+)-/i.test(tok)) continue;
+    const hyphenPrefixed = full.startsWith("-");
+    const rest = tok.slice(3);
+    if (hyphenPrefixed && rest.includes("-") && !hasHyphenatedSkSecretSignal(rest)) {
+      continue;
+    }
+    return tok;
+  }
+  return null;
+}
 const IS_DEMO =
   !IS_TAURI &&
   typeof window !== "undefined" &&
@@ -148,7 +295,7 @@ export default function App() {
     resolveEffectiveTheme(loadSavedTheme())
   );
 
-  // Theme application + OS media listener
+  // Theme application + OS media listener + cross-window storage sync
   useEffect(() => {
     const apply = () => {
       const eff = resolveEffectiveTheme(theme);
@@ -157,11 +304,22 @@ export default function App() {
     };
     apply();
     window.localStorage.setItem("cage.theme", theme);
-    if (theme !== "system" || !window.matchMedia) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === "cage.theme" && (e.newValue === "dark" || e.newValue === "light" || e.newValue === "system")) {
+        setTheme(e.newValue);
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    if (theme !== "system" || !window.matchMedia) {
+      return () => window.removeEventListener("storage", onStorage);
+    }
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const listener = () => apply();
     mq.addEventListener("change", listener);
-    return () => mq.removeEventListener("change", listener);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      mq.removeEventListener("change", listener);
+    };
   }, [theme]);
 
   if (IS_POPOVER) {
@@ -210,6 +368,23 @@ function MainApp({
   const [attentionEvents, setAttentionEvents] = useState<AttentionEvent[]>(() =>
     IS_DEMO ? DEMO_ATTENTION_EVENTS : []
   );
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalRequest[]>(() =>
+    IS_DEMO ? DEMO_PENDING_APPROVALS : []
+  );
+  const [availableTerminals, setAvailableTerminals] = useState<InstalledApp[]>(() =>
+    IS_DEMO ? DEMO_SNAPSHOT.installed_apps.filter((a) => a.kind === "terminal") : []
+  );
+  const [registeringGateway, setRegisteringGateway] = useState(false);
+  const [liveSessions, setLiveSessions] = useState<LiveSessionsReport | null>(() =>
+    IS_DEMO ? DEMO_LIVE_SESSIONS : null
+  );
+  const [cacheWaste, setCacheWaste] = useState<CacheWasteReport | null>(() =>
+    IS_DEMO ? DEMO_CACHE_WASTE : null
+  );
+  const [skillsSecurity, setSkillsSecurity] = useState<SkillsSecurityReport | null>(() =>
+    IS_DEMO ? DEMO_SKILLS_SECURITY : null
+  );
+  const [scanningSkills, setScanningSkills] = useState(false);
   const [mcpSecurity, setMcpSecurity] = useState<McpSecurityReport | null>(() =>
     IS_DEMO ? DEMO_MCP_SECURITY_REPORT : null
   );
@@ -219,7 +394,23 @@ function MainApp({
   const [allCostReport, setAllCostReport] = useState<CostReport | null>(null);
   const [guardVerdict, setGuardVerdict] = useState<GuardVerdict | null>(null);
   const [guardTab, setGuardTab] = useState<GuardTab>("guard");
+  const [mcpSubTab, setMcpSubTab] = useState<McpSubTab>("agents");
+  const [runtimeSubTab, setRuntimeSubTab] = useState<RuntimeTab>("all");
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("general");
+  const [worktreeRadar, setWorktreeRadar] = useState<WorktreeRadarReport | null>(() =>
+    IS_DEMO ? DEMO_WORKTREE_RADAR : null
+  );
+  const [loadingWorktrees, setLoadingWorktrees] = useState(false);
+  const [sessionSearch, setSessionSearch] = useState<SessionSearchReport | null>(() =>
+    IS_DEMO ? DEMO_SESSION_SEARCH : null
+  );
+  const [searchingSessions, setSearchingSessions] = useState(false);
+  const [activeReplay, setActiveReplay] = useState<SessionReplayReport | null>(null);
+  const [loadingReplay, setLoadingReplay] = useState(false);
+  const [mcpGateway, setMcpGateway] = useState<McpGatewayStatus | null>(() =>
+    IS_DEMO ? DEMO_MCP_GATEWAY_STATUS : null
+  );
+  const [refreshingGateway, setRefreshingGateway] = useState(false);
   const [llmPresets, setLlmPresets] = useState<LlmPresetDef[]>(() =>
     IS_DEMO ? DEMO_LLM_PRESETS : []
   );
@@ -320,6 +511,7 @@ function MainApp({
   const selectedProjectPathRef = useRef(selectedProjectPath);
   const costWindowRef = useRef(costWindow);
   const demoUndoSnapshotsRef = useRef<Record<string, ProjectMemoryDetail>>({});
+  const demoDiscardedDiffFilesRef = useRef<Record<string, Set<string>>>({});
 
   useEffect(() => {
     selectedProjectPathRef.current = selectedProjectPath;
@@ -380,7 +572,11 @@ function MainApp({
         setLicense(lic);
         if (pop) {
           setAttentionEvents(pop.attention_events);
+          setPendingApprovals(pop.pending_approvals ?? []);
           setOrphans(pop.orphans);
+          if (pop.live_sessions) {
+            setLiveSessions(pop.live_sessions);
+          }
         }
         if (qList) {
           setQuotas(qList);
@@ -402,11 +598,17 @@ function MainApp({
     [showToast]
   );
 
-  // Load built-in LLM presets once in Tauri runtime
+  // Load built-in LLM presets & terminals once in Tauri runtime
   useEffect(() => {
     if (!IS_TAURI) return;
     invoke<LlmPresetDef[]>("get_llm_presets")
       .then((list) => setLlmPresets(list))
+      .catch(() => {});
+    invoke<InstalledApp[]>("get_available_terminals_cmd")
+      .then((list) => setAvailableTerminals(list))
+      .catch(() => {});
+    invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", { sourceFilter: null })
+      .then((gw) => setMcpGateway(gw))
       .catch(() => {});
   }, []);
 
@@ -458,6 +660,21 @@ function MainApp({
             : prev
         );
       }),
+      listen<PendingApprovalRequest>("cage://approval-request", (ev) => {
+        setPendingApprovals((prev) =>
+          prev.some((x) => x.request_id === ev.payload.request_id)
+            ? prev
+            : [ev.payload, ...prev]
+        );
+        if (status?.config.notify_filter !== "off") {
+          showToast(`${ev.payload.agent} 请求审批 · ${ev.payload.tool_name}`, "info");
+        }
+      }),
+      listen<{ request_id: string }>("cage://approval-resolved", (ev) => {
+        setPendingApprovals((prev) =>
+          prev.filter((x) => x.request_id !== ev.payload.request_id)
+        );
+      }),
     ])
       .then((fns) => {
         if (cancelled) {
@@ -471,7 +688,7 @@ function MainApp({
       cancelled = true;
       unsubs.forEach((u) => u());
     };
-  }, [showToast]);
+  }, [showToast, status?.config.notify_filter]);
 
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
@@ -509,7 +726,7 @@ function MainApp({
       if (IS_DEMO) {
         showToast(
           dryRun
-            ? "预览：将下载并更新至 v0.5.0"
+            ? "预览：将下载并更新至 v0.6.0"
             : "已完成应用内更新",
           dryRun ? "info" : "ok"
         );
@@ -575,12 +792,35 @@ function MainApp({
     }
   }, [view, selectedProjectPath, loadProjectMemory]);
 
-  // Load Cage built-in MCP registration status & CLI binary path
+  // Load Cage built-in MCP registration status, live sessions, cache waste & CLI binary path
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
+    let timer: number | null = null;
+    if (view === "overview") {
+      const pollSessions = () => {
+        if (!document.hidden) {
+          invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
+            .then(setLiveSessions)
+            .catch(() => {});
+        }
+      };
+      pollSessions();
+      timer = window.setInterval(pollSessions, 8_000);
+    }
+    if (view === "billing") {
+      const days = costWindow === "7" ? 7 : costWindow === "all" ? 365 : 30;
+      invoke<CacheWasteReport>("get_cache_waste_report", { days })
+        .then(setCacheWaste)
+        .catch(() => {});
+    }
     if (view === "mcp" || view === "memory") {
       invoke<CageMcpStatusOverview>("get_cage_mcp_status")
         .then(setCageMcpStatus)
+        .catch(() => {});
+    }
+    if (view === "mcp") {
+      invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", { sourceFilter: null })
+        .then(setMcpGateway)
         .catch(() => {});
     }
     if (view === "settings") {
@@ -588,7 +828,29 @@ function MainApp({
         .then(setCageCliPath)
         .catch(() => {});
     }
-  }, [view]);
+    return () => {
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [view, costWindow]);
+
+  // Listen for popover deep-link navigation events
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    let unsub: (() => void) | null = null;
+    listen<string>("cage://navigate", (ev) => {
+      const target = ev.payload as ViewId;
+      if (["overview", "memory", "runtime", "billing", "mcp", "guard", "settings"].includes(target)) {
+        setView(target);
+      }
+    })
+      .then((fn) => {
+        unsub = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unsub?.();
+    };
+  }, []);
 
   // Global macOS keyboard shortcuts
   useEffect(() => {
@@ -2502,22 +2764,52 @@ function MainApp({
       if (IS_DEMO) {
         const maskToken = (raw: string) =>
           raw.length <= 8 ? "••••" : `${raw.slice(0, 4)}••••${raw.slice(-4)}`;
-        const keyMatch = command.match(/(sk-ant-[A-Za-z0-9_-]{6,}|sk-proj-[A-Za-z0-9_-]{6,}|gh[pous]_[A-Za-z0-9]{10,}|AKIA[0-9A-Z]{12,})/);
-        if (keyMatch) {
+        const keyMatch = command.match(
+          /(?:^|[^A-Za-z0-9])(sk-(?:ant|proj|svcacct|or-v\d+)-[A-Za-z0-9_-]{6,}|gh[pous]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,})\b/
+        );
+        const genericSk = keyMatch ? keyMatch[1] : findOpenAiGenericSecret(command);
+        if (genericSk) {
           setGuardVerdict({
             decision: "block",
             rule_id: "CAGE-010",
             reason: "检测到 AI 或云服务密钥，已触发密钥防泄露阻断。",
-            matched_excerpt: maskToken(keyMatch[1]),
+            matched_excerpt: maskToken(genericSk),
           });
           return;
         }
-        if (/-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(command) || /eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}/.test(command)) {
+        if (
+          /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(command) ||
+          /(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}/.test(command)
+        ) {
           setGuardVerdict({
             decision: "block",
             rule_id: "CAGE-011",
             reason: "检测到私钥块或完整令牌，已触发密钥防泄露阻断。",
             matched_excerpt: "-----BEGIN … PRIVATE KEY-----",
+          });
+          return;
+        }
+        const dbUriMatch = command.match(
+          /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/@"']+:([^@\s"']{4,})@/i
+        );
+        if (dbUriMatch) {
+          setGuardVerdict({
+            decision: "block",
+            rule_id: "CAGE-012",
+            reason: "检测到含明文密码的数据库连接串，已触发密钥防泄露阻断。",
+            matched_excerpt: maskToken(dbUriMatch[1]),
+          });
+          return;
+        }
+        const envPwdMatch = command.match(
+          /\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*["']?([^\s"';,}{)\]&()\\$]{6,})["']?/i
+        );
+        if (envPwdMatch) {
+          setGuardVerdict({
+            decision: "block",
+            rule_id: "CAGE-012",
+            reason: "检测到环境变量明文密码赋值，已触发密钥防泄露阻断。",
+            matched_excerpt: maskToken(envPwdMatch[1]),
           });
           return;
         }
@@ -2793,11 +3085,12 @@ function MainApp({
         });
         setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
         showToast(`已保存定价规则 · ${entry.model_pattern}`);
+        await refresh(true, true);
       } catch (e) {
         showToast(`保存定价失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [refresh, showToast]
   );
 
   const handleDeleteModelPricing = useCallback(
@@ -2824,11 +3117,12 @@ function MainApp({
         const cfg = await invoke<CageConfig>("delete_model_pricing_override", { modelPattern });
         setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
         showToast(`已删除定价规则 · ${modelPattern}`);
+        await refresh(true, true);
       } catch (e) {
         showToast(`删除定价失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [refresh, showToast]
   );
 
   const handleDiscoverLocalLlm = useCallback(async (): Promise<LocalImportSource[]> => {
@@ -3007,37 +3301,1269 @@ function MainApp({
     }
   }, [showToast]);
 
+  const handleAnalyzeDiffImpact = useCallback(
+    async (baseRef?: string | null, stagedOnly = false): Promise<GitDiffImpactReport | null> => {
+      if (!selectedProjectPath || selectedProjectPath === "__global__") return null;
+      if (IS_DEMO) {
+        return {
+          ...DEMO_DIFF_IMPACT,
+          base_ref: stagedOnly ? "staged" : baseRef ?? "working-tree",
+        };
+      }
+      try {
+        return await invoke<GitDiffImpactReport>("analyze_project_diff_impact", {
+          projectPath: selectedProjectPath,
+          baseRef: baseRef ?? null,
+          stagedOnly,
+        });
+      } catch (e) {
+        showToast(`未提交改动体检失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [selectedProjectPath, showToast]
+  );
+
+  const handleFocusSession = useCallback(
+    async (s: LiveAgentSession) => {
+      if (IS_DEMO) {
+        showToast(`已聚焦 ${s.agent_name} · ${s.project_name}`);
+        return;
+      }
+      try {
+        const msg = await invoke<string>("focus_live_session_cmd", {
+          agentName: s.agent_name,
+          projectPath: s.project_path,
+        });
+        showToast(msg);
+      } catch (e) {
+        showToast(`聚焦会话失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleKillSession = useCallback(
+    async (pid: number) => {
+      if (IS_DEMO) {
+        setLiveSessions((prev) =>
+          prev
+            ? {
+                ...prev,
+                sessions: prev.sessions.filter((s) => s.pid !== pid),
+                stalled_count: Math.max(0, prev.stalled_count - 1),
+                total_count: Math.max(0, prev.total_count - 1),
+              }
+            : prev
+        );
+        showToast(`已终止会话进程 PID ${pid}`);
+        return;
+      }
+      try {
+        const msg = await invoke<string>("terminate_live_session_cmd", { pid, force: false });
+        showToast(msg);
+        invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
+          .then(setLiveSessions)
+          .catch(() => {});
+      } catch (e) {
+        showToast(`终止会话失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleOpenProjectMemory = useCallback(
+    (projectPath: string) => {
+      if (!projectPath || projectPath === "unknown") return;
+      const match = status?.memory_overview.projects.find(
+        (p) =>
+          p.path === projectPath ||
+          projectPath.endsWith(`/${p.name}`) ||
+          p.name === projectPath
+      );
+      setSelectedProjectPath(match ? match.path : projectPath);
+      setView("memory");
+    },
+    [status]
+  );
+
+  const handleAuditRepoTrust = useCallback(async (): Promise<RepoTrustReport | null> => {
+    if (!selectedProjectPath || selectedProjectPath === "__global__") return null;
+    if (IS_DEMO) return DEMO_REPO_TRUST;
+    try {
+      return await invoke<RepoTrustReport>("audit_repo_trust_cmd", {
+        projectPath: selectedProjectPath,
+      });
+    } catch (e) {
+      showToast(`仓库信任体检失败：${String(e)}`, "err");
+      return null;
+    }
+  }, [selectedProjectPath, showToast]);
+
+  const handleScrubLocalSettings = useCallback(async (): Promise<boolean> => {
+    if (!selectedProjectPath || selectedProjectPath === "__global__") return false;
+    if (IS_DEMO) {
+      showToast("已清洗 settings.local.json 中 1 条含密白名单并备份原文件");
+      return true;
+    }
+    try {
+      const res = await invoke<ScrubLocalSettingsResult>("scrub_repo_local_settings_cmd", {
+        projectPath: selectedProjectPath,
+        dryRun: false,
+      });
+      showToast(res.message);
+      return true;
+    } catch (e) {
+      showToast(`清洗本地权限失败：${String(e)}`, "err");
+      return false;
+    }
+  }, [selectedProjectPath, showToast]);
+
+  const handleScanSkillsSecurity = useCallback(async () => {
+    if (IS_DEMO) {
+      setSkillsSecurity(DEMO_SKILLS_SECURITY);
+      showToast("技能供应链安全扫描已完成");
+      return;
+    }
+    setScanningSkills(true);
+    try {
+      const rep = await invoke<SkillsSecurityReport>("scan_skills_security_cmd");
+      setSkillsSecurity(rep);
+      showToast(
+        rep.findings.length === 0
+          ? `已扫描 ${rep.scanned_skills} 项技能，未发现投毒风险`
+          : `发现 ${rep.findings.length} 项技能安全风险`
+      );
+    } catch (e) {
+      showToast(`技能安全扫描失败：${String(e)}`, "err");
+    } finally {
+      setScanningSkills(false);
+    }
+  }, [showToast]);
+
+  const handleSyncSkill = useCallback(
+    async (skillName: string, targets?: string[]) => {
+      const targetList = targets && targets.length > 0
+        ? targets
+        : ["agents", "claude", "codex", "cursor", "antigravity", "opencode"];
+      if (IS_DEMO) {
+        showToast(`已将技能「${skillName}」同步至 ${targetList.length} 个目标`);
+        return;
+      }
+      try {
+        const res = await invoke<SkillSyncResult>("sync_skill_cross_agent", {
+          skillName,
+          targets: targetList,
+          dryRun: false,
+        });
+        showToast(res.message);
+        await refresh(true);
+      } catch (e) {
+        showToast(`技能同步失败：${String(e)}`, "err");
+      }
+    },
+    [refresh, showToast]
+  );
+
+  const handlePreviewSandbox = useCallback(
+    async (
+      profile: SandboxProfile,
+      workspace?: string,
+      envPolicy?: SandboxEnvPolicy,
+      allowWrite?: string[],
+      passEnv?: string[]
+    ): Promise<SandboxProfilePreview | null> => {
+      if (IS_DEMO) {
+        const base = DEMO_SANDBOX_PREVIEW[profile] ?? DEMO_SANDBOX_PREVIEW.strict;
+        const resolvedEnvPolicy =
+          envPolicy ?? (profile === "workspace" ? "inherit" : "scrub");
+        const passSet = new Set((passEnv ?? []).map((k) => k.trim()).filter(Boolean));
+        return {
+          ...base,
+          workspace: workspace || base.workspace,
+          env_policy: resolvedEnvPolicy,
+          stripped_env_keys:
+            resolvedEnvPolicy === "inherit"
+              ? []
+              : (base.stripped_env_keys ?? []).filter((k) => !passSet.has(k)),
+        };
+      }
+      const targetWs =
+        workspace && workspace !== "/" && workspace !== "__global__"
+          ? workspace
+          : selectedProjectPath && selectedProjectPath !== "__global__" && selectedProjectPath !== "/"
+          ? selectedProjectPath
+          : null;
+      try {
+        return await invoke<SandboxProfilePreview>("preview_sandbox_profile_cmd", {
+          profile,
+          workspace: targetWs,
+          envPolicy: envPolicy ?? null,
+          allowWrite: allowWrite ?? null,
+          passEnv: passEnv ?? null,
+        });
+      } catch (e) {
+        showToast(`生成沙箱策略失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [selectedProjectPath, showToast]
+  );
+
+  const handleLaunchSandboxTerminal = useCallback(
+    async (
+      profile: SandboxProfile,
+      workspace: string,
+      agent: string,
+      envPolicy?: SandboxEnvPolicy,
+      allowWrite?: string[],
+      terminal?: string,
+      passEnv?: string[]
+    ) => {
+      if (IS_DEMO) {
+        showToast(`已在终端启动隔离沙箱 · ${profile} · ${agent}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      try {
+        const msg = await invoke<string>("launch_sandbox_terminal", {
+          profile,
+          workspace,
+          agent,
+          envPolicy: envPolicy ?? null,
+          allowWrite: allowWrite ?? null,
+          terminal: terminal ?? null,
+          passEnv: passEnv ?? null,
+        });
+        showToast(msg);
+      } catch (e) {
+        showToast(`启动隔离沙箱失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleResolveApproval = useCallback(
+    async (requestId: string, allow: boolean, reason?: string) => {
+      const target = pendingApprovals.find((p) => p.request_id === requestId);
+      const agentLabel = target?.agent ?? "Agent";
+      if (IS_DEMO) {
+        setPendingApprovals((prev) => prev.filter((p) => p.request_id !== requestId));
+        showToast(allow ? `已放行 · ${agentLabel}` : `已拒绝 · ${agentLabel}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      try {
+        await invoke<boolean>("resolve_approval_request_cmd", {
+          requestId,
+          allow,
+          reason: reason ?? null,
+        });
+        setPendingApprovals((prev) => prev.filter((p) => p.request_id !== requestId));
+        showToast(allow ? `已放行 · ${agentLabel}` : `已拒绝 · ${agentLabel}`);
+      } catch (e) {
+        showToast(`审批处理失败：${String(e)}`, "err");
+      }
+    },
+    [pendingApprovals, showToast]
+  );
+
+  const handleFocusApprovalTarget = useCallback(
+    async (req: PendingApprovalRequest) => {
+      if (IS_DEMO) {
+        showToast(`已聚焦 ${req.agent} · ${req.project}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      try {
+        const msg = await invoke<string>("focus_live_session_cmd", {
+          agentName: req.agent,
+          projectPath: req.cwd ?? "",
+        });
+        showToast(msg);
+      } catch (e) {
+        showToast(`聚焦失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleAuditRepoTrustPath = useCallback(
+    async (projectPath: string): Promise<RepoTrustReport | null> => {
+      if (!projectPath || projectPath === "__global__") return null;
+      if (IS_DEMO) return { ...DEMO_REPO_TRUST, project_path: projectPath };
+      if (!IS_TAURI) return null;
+      try {
+        return await invoke<RepoTrustReport>("audit_repo_trust_cmd", { projectPath });
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const handleGenerateSessionHandoff = useCallback(
+    async (sessionRef: string, targetAgent: string): Promise<SessionHandoffReport | null> => {
+      if (IS_DEMO) {
+        return {
+          ...DEMO_SESSION_HANDOFF,
+          session_id: sessionRef || DEMO_SESSION_HANDOFF.session_id,
+          target_agent: targetAgent,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        return await invoke<SessionHandoffReport>("generate_session_handoff_cmd", {
+          sessionRef,
+          targetAgent,
+          maxChars: 6000,
+        });
+      } catch (e) {
+        showToast(`生成交接摘要失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleSaveSessionHandoff = useCallback(
+    async (sessionRef: string, targetAgent: string): Promise<SessionHandoffReport | null> => {
+      if (IS_DEMO) {
+        const outPath = `~/Downloads/cage-handoff-demo.md`;
+        showToast(`已写入 ${outPath}`);
+        return {
+          ...DEMO_SESSION_HANDOFF,
+          session_id: sessionRef,
+          target_agent: targetAgent,
+          written_path: outPath,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = await invoke<SessionHandoffReport>("save_session_handoff_cmd", {
+          sessionRef,
+          targetAgent,
+          outPath: null,
+        });
+        showToast(`已写入 ${res.written_path ?? "Downloads"}`);
+        return res;
+      } catch (e) {
+        showToast(`保存交接文件失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleResumeSession = useCallback(
+    async (sessionRef: string, terminal?: string) => {
+      if (IS_DEMO) {
+        showToast(`已在终端继续 ${sessionRef}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      try {
+        const res = await invoke<TerminalLaunchResult>("resume_session_in_terminal_cmd", {
+          sessionRef,
+          terminal: terminal ?? null,
+        });
+        showToast(`已在终端继续 ${res.terminal_name || sessionRef}`);
+      } catch (e) {
+        showToast(`继续会话失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleRegisterMcpGateway = useCallback(
+    async (agentId: string) => {
+      if (IS_DEMO) {
+        setMcpGateway((prev) =>
+          prev
+            ? {
+                ...prev,
+                targets: (prev.targets ?? []).map((t) =>
+                  agentId === "all" || t.agent_id === agentId
+                    ? { ...t, registered: true, enabled: true }
+                    : t
+                ),
+              }
+            : prev
+        );
+        showToast(agentId === "all" ? "已接入全部支持网关的客户端" : `已接入 ${agentId}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      setRegisteringGateway(true);
+      try {
+        await invoke<McpActionResult[]>("register_mcp_gateway_cmd", {
+          agentId,
+          dryRun: false,
+        });
+        const next = await invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", {
+          sourceFilter: null,
+        });
+        setMcpGateway(next);
+        showToast(agentId === "all" ? "已接入全部支持网关的客户端" : `已接入 ${agentId}`);
+      } catch (e) {
+        showToast(`接入 MCP 网关失败：${String(e)}`, "err");
+      } finally {
+        setRegisteringGateway(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleUpsertLaunchPreset = useCallback(
+    async (preset: LaunchPreset): Promise<boolean> => {
+      const cleanName = preset.name.trim();
+      if (!cleanName) {
+        showToast("预设名称不能为空", "err");
+        return false;
+      }
+      const secretPatterns = [
+        /(?:^|[^A-Za-z0-9])sk-(?:ant|proj|svcacct|or-v\d+)-[A-Za-z0-9_-]{6,}\b/i,
+        /(?:^|[^A-Za-z0-9])(?:gh[pous]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,})\b/i,
+        /(?:^|[^A-Za-z0-9])(?:AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,})\b/i,
+        /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/,
+        /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
+        /\b(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|secret|token|password)\s*[:=]\s*\S{8,}/i,
+        /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/@"']+:[^@\s"']{4,}@/i,
+        /\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*["']?[^\s"';,}{)\]&()\\$]{6,}["']?/i,
+      ];
+      if (
+        secretPatterns.some(
+          (re) => re.test(cleanName) || re.test(preset.prompt_prefix)
+        ) ||
+        findOpenAiGenericSecret(cleanName) !== null ||
+        findOpenAiGenericSecret(preset.prompt_prefix) !== null
+      ) {
+        showToast("预设不能包含敏感密钥", "err");
+        return false;
+      }
+      if (IS_DEMO) {
+        setStatus((prev) => {
+          if (!prev) return prev;
+          const existing = prev.config.launch_presets ?? [];
+          const next = existing.some(
+            (p) => p.name.toLowerCase() === cleanName.toLowerCase()
+          )
+            ? existing.map((p) =>
+                p.name.toLowerCase() === cleanName.toLowerCase()
+                  ? { ...preset, name: cleanName }
+                  : p
+              )
+            : [...existing, { ...preset, name: cleanName }];
+          return {
+            ...prev,
+            config: { ...prev.config, launch_presets: next },
+          };
+        });
+        showToast(`已保存预设 · ${cleanName}`);
+        return true;
+      }
+      if (!IS_TAURI) return false;
+      try {
+        const nextCfg = await invoke<CageConfig>("upsert_launch_preset_cmd", { preset });
+        setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+        showToast(`已保存预设 · ${cleanName}`);
+        return true;
+      } catch (e) {
+        showToast(`保存预设失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  const handleDeleteLaunchPreset = useCallback(
+    async (name: string) => {
+      if (IS_DEMO) {
+        setStatus((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            config: {
+              ...prev.config,
+              launch_presets: (prev.config.launch_presets ?? []).filter(
+                (p) => p.name.toLowerCase() !== name.toLowerCase()
+              ),
+            },
+          };
+        });
+        showToast(`已删除预设 · ${name}`);
+        return;
+      }
+      if (!IS_TAURI) return;
+      try {
+        const nextCfg = await invoke<CageConfig>("delete_launch_preset_cmd", { name });
+        setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+        showToast(`已删除预设 · ${name}`);
+      } catch (e) {
+        showToast(`删除预设失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleScanStagedSecrets = useCallback(
+    async (projectPath: string, baseRef?: string): Promise<StagedSecretsReport | null> => {
+      if (!projectPath) return null;
+      if (IS_DEMO) {
+        return {
+          repo_path: projectPath,
+          mode: baseRef || "staged",
+          scanned_files: 4,
+          skipped_ignored_files: 1,
+          findings: [],
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        return await invoke<StagedSecretsReport>("scan_staged_secrets_cmd", {
+          projectPath,
+          baseRef: baseRef ?? null,
+        });
+      } catch (e) {
+        showToast(`差异密钥扫描失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleRunPreCommitGate = useCallback(
+    async (projectPath: string): Promise<PreCommitGateReport | null> => {
+      if (!projectPath) return null;
+      if (IS_DEMO) {
+        const rep = { ...DEMO_PRE_COMMIT_GATE, repo_path: projectPath };
+        showToast(
+          rep.passed ? "提交门禁通过" : `提交门禁发现 ${rep.blocked_reasons.length} 项阻断风险`,
+          rep.passed ? "ok" : "err"
+        );
+        return rep;
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const rep = await invoke<PreCommitGateReport>("run_pre_commit_gate_cmd", {
+          projectPath,
+          failOnBrokenMemory: false,
+        });
+        showToast(
+          rep.passed ? "提交门禁扫描通过" : `提交门禁拦截 · ${rep.blocked_reasons.length} 项风险`,
+          rep.passed ? "ok" : "err"
+        );
+        return rep;
+      } catch (e) {
+        showToast(`提交门禁扫描失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleGetPreCommitHookStatus = useCallback(
+    async (projectPath: string): Promise<MemoryGitHookStatus | null> => {
+      if (!projectPath) return null;
+      if (IS_DEMO) {
+        return {
+          project_path: projectPath,
+          is_git_repo: true,
+          hook_path: `${projectPath}/.git/hooks/pre-commit`,
+          installed: true,
+          has_other_hooks: false,
+          cli_bin: "/usr/local/bin/cage",
+          graph_report_tracked: false,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        return await invoke<MemoryGitHookStatus>("get_pre_commit_hook_status_cmd", {
+          projectPath,
+        });
+      } catch {
+        return null;
+      }
+    },
+    []
+  );
+
+  const handleTogglePreCommitHook = useCallback(
+    async (projectPath: string, currentlyInstalled: boolean): Promise<MemoryGitHookStatus | null> => {
+      if (!projectPath) return null;
+      if (IS_DEMO) {
+        showToast(currentlyInstalled ? "已卸载 pre-commit 提交门禁钩子" : "已安装 pre-commit 提交门禁钩子");
+        return {
+          project_path: projectPath,
+          is_git_repo: true,
+          hook_path: `${projectPath}/.git/hooks/pre-commit`,
+          installed: !currentlyInstalled,
+          has_other_hooks: false,
+          cli_bin: "/usr/local/bin/cage",
+          graph_report_tracked: false,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = currentlyInstalled
+          ? await invoke<MemoryGitHookResult>("uninstall_pre_commit_hook_cmd", { projectPath })
+          : await invoke<MemoryGitHookResult>("install_pre_commit_hook_cmd", {
+              projectPath,
+              failOnBrokenMemory: false,
+              dryRun: false,
+            });
+        showToast(res.message);
+        return await invoke<MemoryGitHookStatus>("get_pre_commit_hook_status_cmd", { projectPath });
+      } catch (e) {
+        showToast(`更新提交门禁钩子失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast]
+  );
+
+  const handleRefreshWorktrees = useCallback(
+    async (includeBloat: boolean) => {
+      if (IS_DEMO) {
+        setWorktreeRadar(DEMO_WORKTREE_RADAR);
+        showToast(includeBloat ? "Worktree 缓存诊断已完成" : "Worktree 冲突雷达已刷新");
+        return;
+      }
+      if (!IS_TAURI) return;
+      setLoadingWorktrees(true);
+      try {
+        const rep = await invoke<WorktreeRadarReport>("scan_worktrees_radar_cmd", { includeBloat });
+        setWorktreeRadar(rep);
+        showToast(
+          rep.collision_count > 0
+            ? `扫描完成 · 发现 ${rep.collision_count} 处文件冲突`
+            : `扫描完成 · ${rep.total_worktrees} 个 Worktree 无冲突`
+        );
+      } catch (e) {
+        showToast(`Worktree 扫描失败：${String(e)}`, "err");
+      } finally {
+        setLoadingWorktrees(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handlePruneWorktree = useCallback(
+    async (worktreePath: string, dryRun: boolean): Promise<boolean> => {
+      if (IS_DEMO) {
+        if (dryRun) {
+          showToast(`演练：可安全移除 ${worktreePath}`, "info");
+          return false;
+        }
+        setWorktreeRadar((prev) =>
+          prev
+            ? {
+                ...prev,
+                total_worktrees: Math.max(0, prev.total_worktrees - 1),
+                prunable_count: Math.max(0, prev.prunable_count - 1),
+                repos: prev.repos.map((r) => ({
+                  ...r,
+                  worktrees: r.worktrees.filter((w) => w.path !== worktreePath),
+                })),
+              }
+            : prev
+        );
+        showToast(`已移除已合并的 Worktree · ${worktreePath.split("/").pop() ?? worktreePath}`);
+        return true;
+      }
+      if (!IS_TAURI) return false;
+      try {
+        const res = await invoke<WorktreePruneResult>("prune_worktree_cmd", {
+          worktreePath,
+          force: false,
+          dryRun,
+        });
+        showToast(res.message, dryRun ? "info" : "ok");
+        if (!dryRun && res.ok) {
+          await handleRefreshWorktrees(false);
+          return true;
+        }
+        return false;
+      } catch (e) {
+        showToast(`清理 Worktree 失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [handleRefreshWorktrees, showToast]
+  );
+
+  const handleInspectWorktreeDiff = useCallback(
+    async (worktreePath: string, baseRef?: string): Promise<WorktreeDiffReport | null> => {
+      if (IS_DEMO) {
+        const wt = worktreeRadar?.repos
+          .flatMap((r) => r.worktrees)
+          .find((w) => w.path === worktreePath);
+        const discarded = demoDiscardedDiffFilesRef.current[worktreePath];
+        const remainingFiles = discarded
+          ? DEMO_WORKTREE_DIFF.files.filter((f) => !discarded.has(f.path))
+          : DEMO_WORKTREE_DIFF.files;
+        const remainingPaths = new Set(remainingFiles.map((f) => f.path));
+        return {
+          ...DEMO_WORKTREE_DIFF,
+          worktree_path: worktreePath,
+          branch: wt?.branch || DEMO_WORKTREE_DIFF.branch,
+          total_files: remainingFiles.length,
+          total_additions: remainingFiles.reduce((acc, f) => acc + f.additions, 0),
+          total_deletions: remainingFiles.reduce((acc, f) => acc + f.deletions, 0),
+          files: remainingFiles,
+          secret_scan: {
+            ...DEMO_WORKTREE_DIFF.secret_scan,
+            repo_path: worktreePath,
+            scanned_files: remainingFiles.length,
+            findings: DEMO_WORKTREE_DIFF.secret_scan.findings.filter((item) =>
+              remainingPaths.has(item.file)
+            ),
+          },
+          diff_impact: remainingFiles.length > 0 ? DEMO_WORKTREE_DIFF.diff_impact : null,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        return await invoke<WorktreeDiffReport>("inspect_worktree_diff_cmd", {
+          worktreePath,
+          baseRef: baseRef ?? null,
+          includeUntracked: true,
+        });
+      } catch (e) {
+        showToast(`读取变更失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [showToast, worktreeRadar]
+  );
+
+  const handleCommitWorktree = useCallback(
+    async (
+      worktreePath: string,
+      message: string,
+      stageAll: boolean
+    ): Promise<WorktreeCommitResult | null> => {
+      if (IS_DEMO) {
+        const wt = worktreeRadar?.repos
+          .flatMap((r) => r.worktrees)
+          .find((w) => w.path === worktreePath);
+        const branch = wt?.branch || "feat/oauth";
+        showToast(`已提交 ${branch}`);
+        return {
+          ok: true,
+          worktree_path: worktreePath,
+          branch,
+          commit_sha: "demo9a2f",
+          gate_report: DEMO_PRE_COMMIT_GATE,
+          message: `已提交 ${branch}`,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = await invoke<WorktreeCommitResult>("commit_worktree_cmd", {
+          worktreePath,
+          message,
+          stageAll,
+          bypassGate: false,
+        });
+        if (res.ok) {
+          showToast(`已提交 ${res.branch}`);
+          await handleRefreshWorktrees(false);
+        } else {
+          showToast(res.message, "err");
+        }
+        return res;
+      } catch (e) {
+        showToast(`提交变更失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [handleRefreshWorktrees, showToast, worktreeRadar]
+  );
+
+  const handleDiscardWorktreeChanges = useCallback(
+    async (worktreePath: string, files: string[]): Promise<WorktreeDiscardResult | null> => {
+      if (IS_DEMO) {
+        const existingSet = new Set(demoDiscardedDiffFilesRef.current[worktreePath] ?? []);
+        const targetFiles =
+          files.length > 0
+            ? files.filter((f) => !existingSet.has(f))
+            : DEMO_WORKTREE_DIFF.files
+                .map((f) => f.path)
+                .filter((p) => !existingSet.has(p));
+        targetFiles.forEach((f) => existingSet.add(f));
+        demoDiscardedDiffFilesRef.current[worktreePath] = existingSet;
+        const count = targetFiles.length;
+        showToast(`已丢弃 ${count} 个文件变更`);
+        return {
+          ok: true,
+          worktree_path: worktreePath,
+          dry_run: false,
+          discarded_files: targetFiles,
+          message: `已丢弃 ${count} 个文件变更`,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = await invoke<WorktreeDiscardResult>("discard_worktree_changes_cmd", {
+          worktreePath,
+          files,
+          dryRun: false,
+        });
+        showToast(`已丢弃 ${res.discarded_files.length} 个文件变更`);
+        await handleRefreshWorktrees(false);
+        return res;
+      } catch (e) {
+        showToast(`丢弃变更失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [handleRefreshWorktrees, showToast]
+  );
+
+  const handleCreateWorktree = useCallback(
+    async (opts: {
+      repoPath: string;
+      branch: string;
+      baseRef?: string;
+      copyEnv: boolean;
+      allocatePort: boolean;
+      agent?: string;
+      profile?: SandboxProfile;
+      terminal?: string;
+    }): Promise<WorktreeCreateResult | null> => {
+      const branch = opts.branch.trim();
+      if (IS_DEMO) {
+        const isValidBranch =
+          branch.length > 0 &&
+          branch.length <= 120 &&
+          /^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch) &&
+          !branch.includes("..") &&
+          !branch.includes("//") &&
+          !branch.includes("@{") &&
+          !branch.endsWith(".lock") &&
+          !branch.endsWith("/") &&
+          !branch.endsWith(".");
+        if (!isValidBranch) {
+          showToast("分支名称格式无效", "err");
+          return null;
+        }
+        showToast(`已创建工作区 ${branch}`);
+        return {
+          ok: true,
+          repo_path: opts.repoPath,
+          worktree_path: `${opts.repoPath}/.worktrees/${branch.replace(/\//g, "-")}`,
+          branch,
+          copied_env_files: opts.copyEnv ? [".env"] : [],
+          linked_deps: [],
+          allocated_port: opts.allocatePort ? 3001 : null,
+          repo_trust: DEMO_REPO_TRUST,
+          launched_terminal: opts.agent ? "Ghostty" : null,
+          message: `已创建工作区 ${branch}`,
+        };
+      }
+      if (!IS_TAURI) return null;
+      try {
+        const res = await invoke<WorktreeCreateResult>("create_agent_worktree_cmd", {
+          repoPath: opts.repoPath,
+          branch,
+          baseRef: opts.baseRef ?? null,
+          copyEnv: opts.copyEnv,
+          allocatePort: opts.allocatePort,
+          agent: opts.agent ?? null,
+          profile: opts.profile ?? null,
+          terminal: opts.terminal ?? null,
+        });
+        if (res.ok) {
+          showToast(`已创建工作区 ${res.branch}`);
+          await handleRefreshWorktrees(false);
+        } else {
+          showToast(res.message || "创建工作区失败", "err");
+        }
+        return res;
+      } catch (e) {
+        showToast(`创建工作区失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [handleRefreshWorktrees, showToast]
+  );
+
+  const handleSearchSessions = useCallback(
+    async (query: string, agent?: string, days?: number) => {
+      if (IS_DEMO) {
+        const q = query.trim().toLowerCase();
+        const filtered = DEMO_SESSION_SEARCH.hits.filter((h) => {
+          if (agent && h.agent_id !== agent) return false;
+          if (!q) return true;
+          return (
+            h.project.toLowerCase().includes(q) ||
+            h.snippet.toLowerCase().includes(q) ||
+            h.agent_name.toLowerCase().includes(q)
+          );
+        });
+        setSessionSearch({
+          ...DEMO_SESSION_SEARCH,
+          query,
+          total_hits: filtered.length,
+          hits: filtered,
+        });
+        return;
+      }
+      if (!IS_TAURI) return;
+      setSearchingSessions(true);
+      try {
+        const rep = await invoke<SessionSearchReport>("search_session_transcripts_cmd", {
+          query,
+          agent: agent ?? null,
+          project: null,
+          days: days ?? null,
+          limit: 40,
+        });
+        setSessionSearch(rep);
+      } catch (e) {
+        showToast(`检索历史会话失败：${String(e)}`, "err");
+      } finally {
+        setSearchingSessions(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleReplaySession = useCallback(
+    async (sessionRef: string, redact = true, anonymizePaths = false) => {
+      if (!sessionRef) return;
+      if (IS_DEMO) {
+        setActiveReplay({
+          ...DEMO_SESSION_REPLAY,
+          session_id: sessionRef.includes("/") ? DEMO_SESSION_REPLAY.session_id : sessionRef,
+          redacted: redact,
+        });
+        return;
+      }
+      if (!IS_TAURI) return;
+      setLoadingReplay(true);
+      try {
+        const rep = await invoke<SessionReplayReport>("replay_session_transcript_cmd", {
+          sessionRef,
+          redact,
+          anonymizePaths,
+          limit: 150,
+        });
+        setActiveReplay(rep);
+      } catch (e) {
+        showToast(`加载会话回放失败：${String(e)}`, "err");
+      } finally {
+        setLoadingReplay(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleExportSession = useCallback(
+    async (
+      sessionRef: string,
+      format: "markdown" | "html",
+      redact: boolean,
+      anonymizePaths: boolean
+    ) => {
+      const ext = format === "html" ? "html" : "md";
+      const mime = format === "html" ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8";
+      const stamp = new Date().toISOString().slice(0, 10);
+      const filename = `cage-session-${stamp}.${ext}`;
+      if (IS_DEMO || !IS_TAURI) {
+        const content =
+          format === "html"
+            ? `<!doctype html><html><head><meta charset="utf-8"><title>Cage 会话导出</title></head><body><h1>会话回放导出</h1><p>脱敏：${redact ? "是" : "否"}</p></body></html>`
+            : `# Cage 会话回放导出\n\n- 脱敏：${redact ? "是" : "否"}\n- 路径匿名：${anonymizePaths ? "是" : "否"}\n`;
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast(`已导出 ${filename}`);
+        return;
+      }
+      try {
+        const res = await invoke<SessionExportResult>("export_session_transcript_cmd", {
+          sessionRef,
+          format,
+          redact,
+          anonymizePaths,
+          outPath: `~/Downloads/${filename}`,
+        });
+        showToast(`已导出至 ${res.written_path ?? filename}`);
+      } catch (e) {
+        showToast(`导出会话失败：${String(e)}`, "err");
+      }
+    },
+    [showToast]
+  );
+
+  const handleJumpToSessionReplay = useCallback(
+    (sessionId: string) => {
+      setRuntimeSubTab("sessions");
+      setView("runtime");
+      handleReplaySession(sessionId, true, false);
+    },
+    [handleReplaySession]
+  );
+
+  const handleRefreshMcpGateway = useCallback(async () => {
+    if (IS_DEMO) {
+      setMcpGateway(DEMO_MCP_GATEWAY_STATUS);
+      showToast("MCP 网关工具目录已刷新");
+      return;
+    }
+    if (!IS_TAURI) return;
+    setRefreshingGateway(true);
+    try {
+      const st = await invoke<McpGatewayStatus>("refresh_mcp_gateway_catalog_cmd", {
+        sourceFilter: null,
+      });
+      setMcpGateway(st);
+      showToast(`已刷新 ${st.upstream_server_count} 个上游 · 共 ${st.total_upstream_tools} 个工具`);
+    } catch (e) {
+      showToast(`刷新 MCP 网关目录失败：${String(e)}`, "err");
+    } finally {
+      setRefreshingGateway(false);
+    }
+  }, [showToast]);
+
+  const handleHarvestCandidates = useCallback(
+    async (useAi: boolean): Promise<CandidateHarvestResult | null> => {
+      if (!selectedProjectPath || selectedProjectPath === "__global__") return null;
+      if (IS_DEMO) {
+        return {
+          ...DEMO_HARVEST_CANDIDATES,
+          mode: useAi ? "ai" : "deterministic",
+        };
+      }
+      try {
+        return await invoke<CandidateHarvestResult>("harvest_project_memory_candidates", {
+          projectPath: selectedProjectPath,
+          useAi,
+        });
+      } catch (e) {
+        showToast(`会话记忆扫描失败：${String(e)}`, "err");
+        return null;
+      }
+    },
+    [selectedProjectPath, showToast]
+  );
+
+  const handleApproveCandidate = useCallback(
+    async (
+      candidateId: string,
+      targetRelPath: string,
+      contentLine: string,
+      alsoSyncAll: boolean
+    ): Promise<boolean> => {
+      if (!selectedProjectPath) return false;
+      if (IS_DEMO) {
+        showToast(`已写入 ${targetRelPath} 并同步至全 Agent`);
+        return true;
+      }
+      try {
+        const res = await invoke<CandidateApproveResult>("approve_project_memory_candidate", {
+          projectPath: selectedProjectPath,
+          candidateId,
+          targetRelPath,
+          contentLine,
+          alsoSyncAll,
+        });
+        showToast(res.message, "ok", res.undo_id ?? undefined);
+        await loadProjectMemory(selectedProjectPath);
+        await refresh(true);
+        return true;
+      } catch (e) {
+        showToast(`批准写入失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [loadProjectMemory, refresh, selectedProjectPath, showToast]
+  );
+
+  const handleDismissCandidate = useCallback(
+    async (candidateId: string): Promise<boolean> => {
+      if (IS_DEMO) {
+        showToast("已忽略该候选记忆", "info");
+        return true;
+      }
+      try {
+        const msg = await invoke<string>("dismiss_project_memory_candidate", { candidateId });
+        showToast(msg, "info");
+        return true;
+      } catch (e) {
+        showToast(`忽略失败：${String(e)}`, "err");
+        return false;
+      }
+    },
+    [showToast]
+  );
+
+  const handleExportWeeklyReport = useCallback(
+    async (format: "markdown" | "html") => {
+      const days = costWindow === "7" ? 7 : costWindow === "all" ? 90 : 30;
+      const ext = format === "html" ? "html" : "md";
+      const mime = format === "html" ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8";
+      const stamp = new Date().toISOString().slice(0, 10);
+      const filename = `cage-weekly-report-${days}d-${stamp}.${ext}`;
+      if (IS_DEMO || !IS_TAURI) {
+        const content =
+          format === "html"
+            ? `<!doctype html><html><head><meta charset="utf-8"><title>Cage 周报</title></head><body><h1>Cage 安全与 AI 成本周报 · 近 ${days} 天</h1><p>总消耗 ¥482.50 · 高危审计 1 · 记忆均分 92/100</p></body></html>`
+            : `# Cage 安全与 AI 成本周报 · 近 ${days} 天\n\n- 总消耗：**¥482.50**\n- 安全态势：高危 1 · 护栏拦截 4\n`;
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        showToast(`已导出 ${filename}`);
+        return;
+      }
+      try {
+        const res = await invoke<WeeklyReportResult>("export_weekly_report", {
+          days,
+          format,
+          outPath: `~/Downloads/${filename}`,
+        });
+        showToast(`已保存至 ${res.written_path ?? `~/Downloads/${filename}`} · ${res.summary}`);
+      } catch (e) {
+        showToast(`导出周报失败：${String(e)}`, "err");
+      }
+    },
+    [costWindow, showToast]
+  );
+
   const paletteActions = useMemo<PaletteAction[]>(() => {
     const items: PaletteAction[] = [
-      { id: "nav-overview", label: "前往总览", meta: "⌘1", run: () => setView("overview") },
-      { id: "nav-memory", label: "前往项目记忆可视化与防幻觉验真", meta: "⌘2", run: () => setView("memory") },
-      { id: "nav-runtime", label: "前往运行时", meta: "⌘3", run: () => setView("runtime") },
-      { id: "nav-billing", label: "前往 AI 账单与 5h 速率分析", meta: "⌘4", run: () => setView("billing") },
-      { id: "nav-mcp", label: "前往本机全量 Agent 与 MCP 中心", meta: "⌘5", run: () => setView("mcp") },
-      { id: "nav-guard", label: "前往主动护栏与空间清理", meta: "⌘6", run: () => setView("guard") },
-      { id: "nav-settings", label: "前往设置与授权", meta: "⌘,", run: () => setView("settings") },
+      { id: "nav-overview", label: "前往总览", meta: "⌘1", keywords: "overview home sessions", run: () => setView("overview") },
+      { id: "nav-memory", label: "前往项目记忆", meta: "⌘2", keywords: "memory graph diff harvest trust", run: () => setView("memory") },
+      { id: "nav-runtime", label: "前往运行时", meta: "⌘3", keywords: "runtime ports docker orphans", run: () => setView("runtime") },
+      { id: "nav-billing", label: "前往 AI 账单", meta: "⌘4", keywords: "billing cost quota cache waste report", run: () => setView("billing") },
+      { id: "nav-mcp", label: "前往 Agent 与 MCP", meta: "⌘5", keywords: "agent mcp skills scan pin", run: () => setView("mcp") },
+      { id: "nav-guard", label: "前往护栏与清理", meta: "⌘6", keywords: "guard sandbox seatbelt cleaner audit", run: () => setView("guard") },
+      { id: "nav-settings", label: "前往设置", meta: "⌘,", keywords: "settings config budget pricing", run: () => setView("settings") },
+      {
+        id: "nav-audit",
+        label: "前往安全体检",
+        meta: "安全",
+        keywords: "audit security env credentials",
+        run: () => {
+          setGuardTab("audit");
+          setView("guard");
+        },
+      },
       {
         id: "nav-llm-hub",
-        label: "管理 LLM 模型服务与本机一键导入",
+        label: "管理 LLM 模型服务",
         meta: "LLM",
+        keywords: "llm model provider import",
         run: () => {
           setSettingsTab("llm");
           setView("settings");
         },
       },
       {
+        id: "act-probe-mcp",
+        label: "立即探测全部 MCP 安全与 Token 税",
+        meta: "MCP",
+        keywords: "mcp probe scan pin security token",
+        run: () => {
+          setMcpSubTab("mcp");
+          setView("mcp");
+          handleProbeMcpServers();
+        },
+      },
+      {
+        id: "act-mcp-gateway",
+        label: "打开 MCP 按需代理网关",
+        meta: "网关",
+        keywords: "mcp gateway lazy proxy token savings",
+        run: () => {
+          setMcpSubTab("gateway");
+          setView("mcp");
+        },
+      },
+      {
+        id: "act-scan-skills",
+        label: "扫描本地 Skills 供应链投毒风险",
+        meta: "Skills",
+        keywords: "skills scan security poisoning audit",
+        run: () => {
+          setMcpSubTab("skills");
+          setView("mcp");
+          handleScanSkillsSecurity();
+        },
+      },
+      {
+        id: "act-worktrees",
+        label: "打开多 Worktree 冲突雷达",
+        meta: "Worktree",
+        keywords: "worktree git collision radar parallel",
+        run: () => {
+          setRuntimeSubTab("worktrees");
+          setView("runtime");
+        },
+      },
+      {
+        id: "act-sessions",
+        label: "检索与回放跨 Agent 历史会话",
+        meta: "会话",
+        keywords: "sessions transcript search replay export",
+        run: () => {
+          setRuntimeSubTab("sessions");
+          setView("runtime");
+        },
+      },
+      {
+        id: "act-git-gate",
+        label: "前往 Git 提交门禁与沙箱",
+        meta: "门禁",
+        keywords: "git pre-commit gate secrets sandbox",
+        run: () => {
+          setGuardTab("guard");
+          setView("guard");
+        },
+      },
+      {
+        id: "act-weekly-md",
+        label: "导出安全与成本周报 · Markdown",
+        meta: "周报",
+        keywords: "weekly report export markdown md",
+        run: () => handleExportWeeklyReport("markdown"),
+      },
+      {
+        id: "act-weekly-html",
+        label: "导出安全与成本周报 · HTML",
+        meta: "周报",
+        keywords: "weekly report export html",
+        run: () => handleExportWeeklyReport("html"),
+      },
+      {
         id: "toggle-theme",
-        label: effectiveTheme === "dark" ? "切换至浅色陶瓷主题" : "切换至深色石墨主题",
+        label: effectiveTheme === "dark" ? "切换至浅色主题" : "切换至深色主题",
         meta: "外观",
+        keywords: "theme dark light",
         run: () => setTheme(effectiveTheme === "dark" ? "light" : "dark"),
       },
-      { id: "refresh-now", label: "立即刷新全部本地状态", meta: "⌘R", run: () => refresh(false) },
+      { id: "refresh-now", label: "立即刷新全部本地状态", meta: "⌘R", keywords: "refresh reload", run: () => refresh(false) },
       {
         id: "check-update",
         label: updateInfo?.has_update
           ? `更新 Cage 至 v${updateInfo.latest_version}`
           : "检查 Cage 应用更新",
         meta: "更新",
+        keywords: "update version release",
         run: () => {
           setView("settings");
           handleCheckUpdate(false);
@@ -3045,12 +4571,35 @@ function MainApp({
       },
     ];
 
+    if (liveSessions?.sessions.length) {
+      liveSessions.sessions.slice(0, 4).forEach((s) => {
+        items.push({
+          id: `focus-sess-${s.id}`,
+          label: `聚焦会话 · ${s.agent_name} · ${s.project_name}`,
+          meta: `${s.context_pct}%`,
+          keywords: `session focus ${s.agent_name} ${s.project_name}`,
+          run: () => handleFocusSession(s),
+        });
+      });
+    }
+
+    if (orphans.length > 0) {
+      items.push({
+        id: "clean-orphans-now",
+        label: `清理孤儿进程 · ${orphans.length} 个`,
+        meta: "运行时",
+        keywords: "orphan cleanup kill process",
+        run: () => handleCleanupOrphans(false),
+      });
+    }
+
     if (status) {
       status.memory_overview.projects.slice(0, 5).forEach((p) => {
         items.push({
           id: `mem-proj-${p.id}`,
-          label: `检查「${p.name}」项目记忆与幻觉漂移`,
+          label: `打开「${p.name}」项目记忆`,
           meta: `${p.trust_score}分`,
+          keywords: `memory project ${p.name}`,
           run: () => {
             setSelectedProjectPath(p.path);
             setView("memory");
@@ -3064,8 +4613,9 @@ function MainApp({
         .forEach((p) => {
           items.push({
             id: `open-port-${p.port}`,
-            label: `在浏览器打开 :${p.port} · ${p.framework}`,
+            label: `打开 :${p.port} · ${p.framework}`,
             meta: p.git_repo ?? p.process_name,
+            keywords: `port localhost ${p.port} ${p.framework}`,
             run: () => handleOpenUrl(p.port),
           });
         });
@@ -3075,6 +4625,7 @@ function MainApp({
           id: "goto-cleaner",
           label: `清理本地缓存 · 可释放 ${fmtBytes(status.cleaner.safe_reclaimable_bytes)}`,
           meta: "空间清理",
+          keywords: "clean cache disk space",
           run: () => {
             setGuardTab("cleaner");
             setView("guard");
@@ -3084,7 +4635,21 @@ function MainApp({
     }
 
     return items;
-  }, [effectiveTheme, handleCheckUpdate, handleOpenUrl, refresh, status, updateInfo]);
+  }, [
+    effectiveTheme,
+    handleCheckUpdate,
+    handleCleanupOrphans,
+    handleExportWeeklyReport,
+    handleFocusSession,
+    handleOpenUrl,
+    handleProbeMcpServers,
+    handleScanSkillsSecurity,
+    liveSessions,
+    orphans.length,
+    refresh,
+    status,
+    updateInfo,
+  ]);
 
   const hasGuardAlert = Boolean(
     status &&
@@ -3094,9 +4659,16 @@ function MainApp({
   const memoryDriftCount = status
     ? status.memory_overview.total_hallucinations + status.memory_overview.total_conflicts
     : 0;
+  const overviewAttentionCount = liveSessions
+    ? liveSessions.waiting_count + liveSessions.stalled_count
+    : 0;
 
   const isSplitPaneView =
-    view === "memory" || view === "runtime" || view === "billing" || view === "mcp";
+    view === "overview" ||
+    view === "memory" ||
+    view === "runtime" ||
+    view === "billing" ||
+    view === "mcp";
 
   return (
     <div className="app-shell">
@@ -3113,7 +4685,7 @@ function MainApp({
           {license?.active ? (
             <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
           ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.5.0"}</span>
+            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.6.0"}</span>
           )}
         </div>
 
@@ -3126,7 +4698,13 @@ function MainApp({
               <Activity size={14} />
               <span>总览</span>
             </span>
-            {status && <span className="nav-badge">{status.audit.score}分</span>}
+            {overviewAttentionCount > 0 ? (
+              <span className="nav-badge" style={{ color: "var(--amber)" }}>
+                ⚠{overviewAttentionCount}
+              </span>
+            ) : (
+              status && <span className="nav-badge">{status.audit.score}分</span>
+            )}
           </button>
 
           <button
@@ -3305,11 +4883,27 @@ function MainApp({
                   <OverviewView
                     status={status}
                     attentionEvents={attentionEvents}
-                    onNavigate={setView}
+                    pendingApprovals={pendingApprovals}
+                    liveSessions={liveSessions}
+                    onNavigate={(targetView, subTab) => {
+                      if (targetView === "guard" && (subTab === "guard" || subTab === "cleaner" || subTab === "audit")) {
+                        setGuardTab(subTab);
+                      }
+                      setView(targetView);
+                    }}
                     onAutoFix={handleAutoFix}
                     onAckAttention={handleAckAttention}
                     onFocusAttention={handleFocusAttention}
                     onClearAttention={handleClearAttention}
+                    onResolveApproval={handleResolveApproval}
+                    onFocusApprovalTarget={handleFocusApprovalTarget}
+                    onFocusSession={handleFocusSession}
+                    onKillSession={handleKillSession}
+                    onOpenProjectMemory={handleOpenProjectMemory}
+                    onGenerateHandoff={handleGenerateSessionHandoff}
+                    onSaveHandoff={handleSaveSessionHandoff}
+                    onResumeSession={handleResumeSession}
+                    onCopy={handleCopy}
                   />
                 )}
 
@@ -3342,6 +4936,12 @@ function MainApp({
                     registeringCageMcp={registeringCageMcp}
                     onRegisterCageMcp={handleRegisterCageMcp}
                     onTraceImpact={handleTraceImpact}
+                    onAnalyzeDiffImpact={handleAnalyzeDiffImpact}
+                    onHarvestCandidates={handleHarvestCandidates}
+                    onApproveCandidate={handleApproveCandidate}
+                    onDismissCandidate={handleDismissCandidate}
+                    onAuditRepoTrust={handleAuditRepoTrust}
+                    onScrubLocalSettings={handleScrubLocalSettings}
                     onPreviewRuleSync={handlePreviewRuleSync}
                     onApplyRuleSync={handleApplyRuleSync}
                     gitHookStatus={gitHookStatus}
@@ -3359,6 +4959,29 @@ function MainApp({
                   <RuntimeView
                     status={status}
                     orphans={orphans}
+                    activeTab={runtimeSubTab}
+                    onTabChange={setRuntimeSubTab}
+                    availableTerminals={availableTerminals}
+                    worktreeRadar={worktreeRadar}
+                    loadingWorktrees={loadingWorktrees}
+                    onRefreshWorktrees={handleRefreshWorktrees}
+                    onPruneWorktree={handlePruneWorktree}
+                    onInspectWorktreeDiff={handleInspectWorktreeDiff}
+                    onCommitWorktree={handleCommitWorktree}
+                    onDiscardWorktreeChanges={handleDiscardWorktreeChanges}
+                    onCreateWorktree={handleCreateWorktree}
+                    onAuditRepoTrust={handleAuditRepoTrustPath}
+                    sessionSearch={sessionSearch}
+                    searchingSessions={searchingSessions}
+                    onSearchSessions={handleSearchSessions}
+                    activeReplay={activeReplay}
+                    loadingReplay={loadingReplay}
+                    onReplaySession={handleReplaySession}
+                    onCloseReplay={() => setActiveReplay(null)}
+                    onExportSession={handleExportSession}
+                    onGenerateHandoff={handleGenerateSessionHandoff}
+                    onSaveHandoff={handleSaveSessionHandoff}
+                    onResumeSession={handleResumeSession}
                     onKillPort={handleKillPort}
                     onDockerAction={handleDockerAction}
                     onDockerPrune={handleDockerPrune}
@@ -3377,9 +5000,13 @@ function MainApp({
                     costWindow={costWindow}
                     activeCost={activeCost}
                     quotas={quotas}
+                    cacheWaste={cacheWaste}
                     onWindowChange={handleWindowChange}
                     onUpdateConfig={handleSaveConfig}
                     onExportCost={IS_TAURI && !IS_DEMO ? handleExportCost : undefined}
+                    onExportWeeklyReport={handleExportWeeklyReport}
+                    onOpenProjectMemory={handleOpenProjectMemory}
+                    onReplaySession={handleJumpToSessionReplay}
                     onCopy={handleCopy}
                   />
                 )}
@@ -3387,6 +5014,8 @@ function MainApp({
                 {view === "mcp" && (
                   <McpSkillsView
                     status={status}
+                    activeSubTab={mcpSubTab}
+                    onSubTabChange={setMcpSubTab}
                     onToggleMcp={handleToggleMcp}
                     onUninstallMcp={handleUninstallMcp}
                     onSyncMcp={handleSyncMcp}
@@ -3403,7 +5032,17 @@ function MainApp({
                     onProbeMcpServers={handleProbeMcpServers}
                     onPinMcpServer={handlePinMcpServer}
                     onUnpinMcpServer={handleUnpinMcpServer}
+                    mcpGateway={mcpGateway}
+                    refreshingGateway={refreshingGateway}
+                    registeringGateway={registeringGateway}
+                    onRefreshGateway={handleRefreshMcpGateway}
+                    onRegisterMcpGateway={handleRegisterMcpGateway}
+                    skillsSecurity={skillsSecurity}
+                    scanningSkills={scanningSkills}
+                    onScanSkillsSecurity={handleScanSkillsSecurity}
+                    onSyncSkill={handleSyncSkill}
                     onOpenPath={handleOpenFolder}
+                    onCopy={handleCopy}
                   />
                 )}
 
@@ -3416,6 +5055,7 @@ function MainApp({
                       setScrolled(false);
                       scrollContentRef.current?.scrollTo({ top: 0 });
                     }}
+                    availableTerminals={availableTerminals}
                     guardVerdict={guardVerdict}
                     onCheckCommand={handleCheckCommand}
                     onInstallAgentHook={handleInstallAgentHook}
@@ -3426,6 +5066,15 @@ function MainApp({
                     onCleanCaches={handleCleanCaches}
                     onRescanCaches={handleRescanCaches}
                     onAutoFix={handleAutoFix}
+                    onPreviewSandbox={handlePreviewSandbox}
+                    onLaunchSandboxTerminal={handleLaunchSandboxTerminal}
+                    onAuditRepoTrust={handleAuditRepoTrustPath}
+                    onUpsertLaunchPreset={handleUpsertLaunchPreset}
+                    onDeleteLaunchPreset={handleDeleteLaunchPreset}
+                    onRunPreCommitGate={handleRunPreCommitGate}
+                    onScanStagedSecrets={handleScanStagedSecrets}
+                    onGetPreCommitHookStatus={handleGetPreCommitHookStatus}
+                    onTogglePreCommitHook={handleTogglePreCommitHook}
                     onOpenPath={handleOpenFolder}
                     onCopy={handleCopy}
                   />
@@ -3465,6 +5114,7 @@ function MainApp({
                     cageCliPath={cageCliPath}
                     installingCli={installingCli}
                     onInstallCli={handleInstallCli}
+                    availableTerminals={availableTerminals}
                   />
                 )}
               </>

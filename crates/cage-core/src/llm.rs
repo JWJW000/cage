@@ -495,8 +495,57 @@ struct HttpReply {
 
 fn sanitize_header_value(s: &str) -> String {
     s.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '"')
+        .filter(|&c| !c.is_control() && !matches!(c, '\r' | '\n' | '\0' | '"' | '\\'))
         .collect()
+}
+
+fn sanitize_http_url(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请求 URL 不能为空".into());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err("请求 URL 包含非法控制字符、空白或引号".into());
+    }
+    let (scheme, rest) = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        ("https", &trimmed[8..])
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        ("http", &trimmed[7..])
+    } else {
+        return Err("仅允许 http:// 或 https:// 协议".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if rest.is_empty()
+        || rest.starts_with('/')
+        || rest.starts_with('?')
+        || rest.starts_with('#')
+        || authority.is_empty()
+    {
+        return Err("请求 URL 缺少合法主机名".into());
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
+fn clear_proxy_env(cmd: &mut Command) {
+    for var in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
 }
 
 fn curl_request(
@@ -508,11 +557,12 @@ fn curl_request(
     connect_timeout_secs: u32,
     max_time_secs: u32,
 ) -> std::result::Result<HttpReply, String> {
+    let safe_url = sanitize_http_url(url)?;
     let start = Instant::now();
     let mut tmp_payload: Option<PathBuf> = None;
 
     let mut cmd = Command::new("/usr/bin/curl");
-    cmd.arg("-sS")
+    cmd.args(["-sS", "--proto", "=http,https", "--proto-redir", "=http,https"])
         .arg("--connect-timeout")
         .arg(connect_timeout_secs.max(1).to_string())
         .arg("--max-time")
@@ -525,6 +575,7 @@ fn curl_request(
         .arg("\n__CAGE_HTTP_STATUS__:%{http_code}");
 
     if !use_proxy {
+        clear_proxy_env(&mut cmd);
         cmd.args(["--noproxy", "*"]);
     }
 
@@ -545,7 +596,7 @@ fn curl_request(
         .stderr(Stdio::piped());
 
     let mut cfg_stdin = String::new();
-    cfg_stdin.push_str(&format!("url = \"{}\"\n", sanitize_header_value(url)));
+    cfg_stdin.push_str(&format!("url = \"{safe_url}\"\n"));
     if body_json.is_some() {
         cfg_stdin.push_str("header = \"Content-Type: application/json\"\n");
     }
@@ -2994,5 +3045,20 @@ X-Tenant = "team-a"
             cfg.llm_hub.default_model.as_ref().map(|m| m.model_id.as_str()),
             Some("deepseek-chat")
         );
+    }
+
+    #[test]
+    fn sanitizes_headers_and_rejects_unsafe_curl_urls() {
+        assert_eq!(
+            sanitize_header_value("sk-test\\\"abc\r\n\0\x07"),
+            "sk-testabc"
+        );
+        assert!(sanitize_http_url("http://127.0.0.1:11434/v1/models").is_ok());
+        assert!(sanitize_http_url("https://api.deepseek.com/v1").is_ok());
+        assert!(sanitize_http_url("file:///etc/passwd").is_err());
+        assert!(sanitize_http_url("https://attacker.invalid/\\").is_err());
+        assert!(sanitize_http_url("https://attacker.invalid/\"\nheader=\"X:1").is_err());
+        assert!(curl_request("GET", "file:///etc/passwd", &[], None, false, 1, 2).is_err());
+        assert!(curl_request("GET", "https://attacker.invalid/\\", &[], None, false, 1, 2).is_err());
     }
 }

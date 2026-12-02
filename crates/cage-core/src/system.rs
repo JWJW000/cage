@@ -1,12 +1,12 @@
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use sysinfo::{Disks, System};
+use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
 type TtlCache<T> = OnceLock<Mutex<Option<(Instant, T)>>>;
 
@@ -132,6 +132,7 @@ pub fn detect_installed_apps() -> Vec<InstalledApp> {
         ("iterm2", "iTerm2", "terminal", "com.googlecode.iterm2", "iTerm.app"),
         ("warp", "Warp", "terminal", "dev.warp.Warp-Stable", "Warp.app"),
         ("ghostty", "Ghostty", "terminal", "com.mitchellh.ghostty", "Ghostty.app"),
+        ("wezterm", "WezTerm", "terminal", "com.github.wez.wezterm", "WezTerm.app"),
         ("terminal", "终端", "terminal", "com.apple.Terminal", "Terminal.app"),
     ];
 
@@ -171,6 +172,8 @@ pub fn open_dir_in_app(bundle_id: &str, dir: &str) -> Result<String> {
     if !pb.exists() {
         return Err(CageError::NotFound(format!("目录不存在: {dir}")));
     }
+    let canon = fs::canonicalize(&pb)?;
+    let canon_str = canon.to_string_lossy().into_owned();
 
     // Strict allowlist of bundle IDs
     let allowed = [
@@ -182,6 +185,7 @@ pub fn open_dir_in_app(bundle_id: &str, dir: &str) -> Result<String> {
         "com.googlecode.iterm2",
         "dev.warp.Warp-Stable",
         "com.mitchellh.ghostty",
+        "com.github.wez.wezterm",
         "com.apple.Terminal",
     ];
     if !allowed.contains(&bundle_id) {
@@ -191,20 +195,20 @@ pub fn open_dir_in_app(bundle_id: &str, dir: &str) -> Result<String> {
     }
 
     if bundle_id == "dev.warp.Warp-Stable" {
-        let encoded = percent_encode_path(dir);
+        let encoded = percent_encode_path(&canon_str);
         let uri = format!("warp://action/new_tab?path={encoded}");
         Command::new("/usr/bin/open")
             .arg(&uri)
             .spawn()
             .map_err(|e| CageError::Command(format!("打开 Warp 失败: {e}")))?;
-        return Ok(format!("已在 Warp 中打开 {dir}"));
+        return Ok(format!("已在 Warp 中打开 {canon_str}"));
     }
 
     Command::new("/usr/bin/open")
-        .args(["-b", bundle_id, dir])
+        .args(["-b", bundle_id, &canon_str])
         .spawn()
         .map_err(|e| CageError::Command(format!("打开应用失败: {e}")))?;
-    Ok(format!("已打开目录 {dir}"))
+    Ok(format!("已打开目录 {canon_str}"))
 }
 
 fn percent_encode_path(input: &str) -> String {
@@ -337,14 +341,34 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
 
 /// Safe macOS desktop notification via `osascript` using `on run argv` (immune to script injection).
 pub fn send_macos_notification(title: &str, subtitle: &str, body: &str) -> Result<()> {
-    let script = r#"
+    send_macos_notification_with_sound(title, subtitle, body, true)
+}
+
+pub fn send_macos_notification_with_sound(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    play_sound: bool,
+) -> Result<()> {
+    let script = if play_sound {
+        r#"
 on run argv
     set t to item 1 of argv
     set s to item 2 of argv
     set b to item 3 of argv
     display notification b with title t subtitle s sound name "Glass"
 end run
-"#;
+"#
+    } else {
+        r#"
+on run argv
+    set t to item 1 of argv
+    set s to item 2 of argv
+    set b to item 3 of argv
+    display notification b with title t subtitle s
+end run
+"#
+    };
     let out = Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg(script)
@@ -360,4 +384,1460 @@ end run
         return Err(CageError::Command(stderr.trim().to_string()));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// W4-S0: Safe Export Path Validation & Managed Process Termination
+// ---------------------------------------------------------------------------
+
+fn is_forbidden_export_target(canon_path: &Path) -> bool {
+    let mut norm = canon_path.to_string_lossy().to_ascii_lowercase();
+    if !norm.ends_with('/') {
+        norm.push('/');
+    }
+
+    for sys_root in [
+        "/system/",
+        "/library/",
+        "/applications/",
+        "/etc/",
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/private/etc/",
+        "/volumes/",
+    ] {
+        if norm.starts_with(sys_root) {
+            return true;
+        }
+    }
+
+    for seg in [
+        "/.ssh/",
+        "/.aws/",
+        "/.gnupg/",
+        "/.kube/",
+        "/.docker/",
+        "/.config/",
+        "/.claude/",
+        "/.codex/",
+        "/.cursor/",
+        "/.gemini/",
+        "/.local/",
+        "/library/",
+        "/.git/",
+    ] {
+        if norm.contains(seg) {
+            return true;
+        }
+    }
+
+    if let Some(fname) = canon_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+    {
+        if fname == ".env"
+            || fname.starts_with(".env.")
+            || matches!(
+                fname.as_str(),
+                ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+                    | ".git-credentials"
+                    | ".zshrc"
+                    | ".zshenv"
+                    | ".zprofile"
+                    | ".bashrc"
+                    | ".bash_profile"
+                    | ".profile"
+            )
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn is_in_allowed_export_roots(
+    p: &Path,
+    canon_home: Option<&Path>,
+    canon_temp: &Path,
+    canon_sys_tmp: Option<&Path>,
+) -> bool {
+    canon_home.is_some_and(|h| p.starts_with(h))
+        || p.starts_with(canon_temp)
+        || canon_sys_tmp.is_some_and(|t| p.starts_with(t))
+}
+
+pub fn validate_safe_export_path(path: &Path, allowed_exts: &[&str]) -> Result<PathBuf> {
+    let home = dirs::home_dir();
+    let temp = std::env::temp_dir();
+    validate_safe_export_path_in(path, allowed_exts, home.as_deref(), &temp)
+}
+
+pub(crate) fn validate_safe_export_path_in(
+    path: &Path,
+    allowed_exts: &[&str],
+    home: Option<&Path>,
+    temp_dir: &Path,
+) -> Result<PathBuf> {
+    let raw_str = path.as_os_str().to_string_lossy();
+    if raw_str.trim().is_empty()
+        || raw_str.ends_with('/')
+        || raw_str.ends_with('\\')
+        || raw_str.ends_with("/.")
+        || raw_str.ends_with("\\.")
+        || raw_str == "."
+        || raw_str.contains('\0')
+        || raw_str.contains('\r')
+        || raw_str.contains('\n')
+    {
+        return Err(CageError::SafetyBlocked(
+            "导出路径包含非法控制字符、末尾斜杠或为空".into(),
+        ));
+    }
+
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || raw_str.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+    {
+        return Err(CageError::SafetyBlocked(
+            "导出路径禁止包含 `.` 或 `..` 目录跳转".into(),
+        ));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(&ext))
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "导出路径仅支持 {} 后缀",
+            allowed_exts.join(" / ")
+        )));
+    }
+
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    if let Ok(meta) = fs::symlink_metadata(&abs_path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(CageError::SafetyBlocked(
+                "拒绝写入符号链接或目录目标路径".into(),
+            ));
+        }
+    }
+
+    let canon_home = home.and_then(|h| fs::canonicalize(h).ok());
+    let canon_temp = fs::canonicalize(temp_dir).unwrap_or_else(|_| temp_dir.to_path_buf());
+    let canon_sys_tmp = fs::canonicalize("/tmp").ok();
+
+    // Walk upward from parent until the nearest existing ancestor directory (including dangling symlinks)
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(fname) = abs_path.file_name() {
+        tail.push(fname.to_os_string());
+    } else {
+        return Err(CageError::SafetyBlocked("导出路径缺少文件名".into()));
+    }
+
+    let mut cur = abs_path.parent().map(|p| p.to_path_buf());
+    let ancestor = loop {
+        match cur {
+            Some(p) if p.exists() || fs::symlink_metadata(&p).is_ok() => break p,
+            Some(p) => {
+                if let Some(name) = p.file_name() {
+                    tail.push(name.to_os_string());
+                    cur = p.parent().map(|pp| pp.to_path_buf());
+                } else {
+                    break p;
+                }
+            }
+            None => {
+                return Err(CageError::SafetyBlocked(
+                    "无法解析导出路径的祖先目录".into(),
+                ))
+            }
+        }
+    };
+
+    // Check intermediate existing directory components for symlink escapes
+    let mut prefix = PathBuf::new();
+    for comp in ancestor.components() {
+        prefix.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() {
+                let resolved = fs::canonicalize(&prefix).map_err(|_| {
+                    CageError::SafetyBlocked("拒绝通过悬空符号链接导出文件".into())
+                })?;
+                // Allow macOS top-level /var -> /private/var (when home/temp_dir traverses /var) or /tmp -> /private/tmp ONLY
+                let is_temp_prefix_symlink = (prefix == Path::new("/var")
+                    && resolved == Path::new("/private/var")
+                    && (canon_temp.starts_with(&resolved)
+                        || canon_home.as_deref().is_some_and(|h| h.starts_with(&resolved))))
+                    || (prefix == Path::new("/tmp")
+                        && canon_sys_tmp.as_deref() == Some(resolved.as_path()));
+                if !is_temp_prefix_symlink
+                    && (!is_in_allowed_export_roots(
+                        &resolved,
+                        canon_home.as_deref(),
+                        &canon_temp,
+                        canon_sys_tmp.as_deref(),
+                    ) || is_forbidden_export_target(&resolved))
+                {
+                    return Err(CageError::SafetyBlocked(
+                        "导出路径的父级符号链接越界或指向受限目录".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut canon_path = fs::canonicalize(&ancestor)?;
+    for seg in tail.into_iter().rev() {
+        canon_path.push(seg);
+    }
+
+    if !is_in_allowed_export_roots(
+        &canon_path,
+        canon_home.as_deref(),
+        &canon_temp,
+        canon_sys_tmp.as_deref(),
+    ) {
+        return Err(CageError::SafetyBlocked(
+            "导出路径必须位于用户主目录或临时目录内".into(),
+        ));
+    }
+
+    if is_forbidden_export_target(&canon_path) {
+        return Err(CageError::SafetyBlocked(
+            "拒绝导出至敏感系统、凭据或版本库目录".into(),
+        ));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&canon_path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(CageError::SafetyBlocked(
+                "拒绝写入符号链接或目录目标路径".into(),
+            ));
+        }
+    }
+
+    Ok(canon_path)
+}
+
+fn is_forbidden_cli_export_path(
+    canon_path: &Path,
+    canon_temp: &Path,
+    canon_sys_tmp: Option<&Path>,
+) -> bool {
+    if is_forbidden_export_target(canon_path) {
+        return true;
+    }
+
+    let sys_env_tmp = fs::canonicalize(std::env::temp_dir()).ok();
+    let is_temp = canon_path.starts_with(canon_temp)
+        || canon_sys_tmp.is_some_and(|t| canon_path.starts_with(t))
+        || sys_env_tmp.as_ref().is_some_and(|t| canon_path.starts_with(t));
+    let mut norm = canon_path.to_string_lossy().to_ascii_lowercase();
+    if !norm.ends_with('/') {
+        norm.push('/');
+    }
+    if !is_temp && (norm.starts_with("/var/") || norm.starts_with("/private/var/")) {
+        return true;
+    }
+    for sys_root in ["/dev/", "/cores/", "/net/"] {
+        if norm.starts_with(sys_root) {
+            return true;
+        }
+    }
+
+    if let Some(fname) = canon_path.file_name().and_then(|s| s.to_str()) {
+        if fname.starts_with('.') {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub fn validate_safe_cli_export_path(path: &Path, allowed_exts: &[&str]) -> Result<PathBuf> {
+    let home = dirs::home_dir();
+    let temp = std::env::temp_dir();
+    validate_safe_cli_export_path_in(path, allowed_exts, home.as_deref(), &temp, false)
+}
+
+pub(crate) fn validate_safe_cli_export_path_in(
+    path: &Path,
+    allowed_exts: &[&str],
+    home: Option<&Path>,
+    temp_dir: &Path,
+    allow_cage_handoffs_dir: bool,
+) -> Result<PathBuf> {
+    let raw_str = path.as_os_str().to_string_lossy();
+    if raw_str.trim().is_empty()
+        || raw_str.ends_with('/')
+        || raw_str.ends_with('\\')
+        || raw_str.ends_with("/.")
+        || raw_str.ends_with("\\.")
+        || raw_str == "."
+        || raw_str.contains('\0')
+        || raw_str.contains('\r')
+        || raw_str.contains('\n')
+    {
+        return Err(CageError::SafetyBlocked(
+            "导出路径包含非法控制字符、末尾斜杠或为空".into(),
+        ));
+    }
+
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        || raw_str.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+    {
+        return Err(CageError::SafetyBlocked(
+            "导出路径禁止包含 `.` 或 `..` 目录跳转".into(),
+        ));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(&ext))
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "导出路径仅支持 {} 后缀",
+            allowed_exts.join(" / ")
+        )));
+    }
+
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+
+    if let Ok(meta) = fs::symlink_metadata(&abs_path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(CageError::SafetyBlocked(
+                "拒绝写入符号链接或目录目标路径".into(),
+            ));
+        }
+    }
+
+    let canon_home = home.and_then(|h| fs::canonicalize(h).ok());
+    let canon_temp = fs::canonicalize(temp_dir).unwrap_or_else(|_| temp_dir.to_path_buf());
+    let canon_sys_tmp = fs::canonicalize("/tmp").ok();
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    if let Some(fname) = abs_path.file_name() {
+        tail.push(fname.to_os_string());
+    } else {
+        return Err(CageError::SafetyBlocked("导出路径缺少文件名".into()));
+    }
+
+    let mut cur = abs_path.parent().map(|p| p.to_path_buf());
+    let ancestor = loop {
+        match cur {
+            Some(p) if p.exists() || fs::symlink_metadata(&p).is_ok() => break p,
+            Some(p) => {
+                if let Some(name) = p.file_name() {
+                    tail.push(name.to_os_string());
+                    cur = p.parent().map(|pp| pp.to_path_buf());
+                } else {
+                    break p;
+                }
+            }
+            None => {
+                return Err(CageError::SafetyBlocked(
+                    "无法解析导出路径的祖先目录".into(),
+                ))
+            }
+        }
+    };
+
+    let mut prefix = PathBuf::new();
+    for comp in ancestor.components() {
+        prefix.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_)) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&prefix) {
+            if meta.file_type().is_symlink() {
+                let resolved = fs::canonicalize(&prefix).map_err(|_| {
+                    CageError::SafetyBlocked("拒绝通过悬空符号链接导出文件".into())
+                })?;
+                let is_temp_prefix_symlink = (prefix == Path::new("/var")
+                    && resolved == Path::new("/private/var")
+                    && (canon_temp.starts_with(&resolved)
+                        || canon_home.as_deref().is_some_and(|h| h.starts_with(&resolved))))
+                    || (prefix == Path::new("/tmp")
+                        && canon_sys_tmp.as_deref() == Some(resolved.as_path()));
+                if !is_temp_prefix_symlink {
+                    return Err(CageError::SafetyBlocked(
+                        "拒绝通过符号链接目录导出文件".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut canon_path = fs::canonicalize(&ancestor)?;
+    for seg in tail.into_iter().rev() {
+        canon_path.push(seg);
+    }
+
+    let in_cage_handoffs = allow_cage_handoffs_dir
+        && canon_home
+            .as_ref()
+            .is_some_and(|h| canon_path.parent() == Some(&h.join(".config/cage/handoffs")))
+        && canon_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| !n.starts_with('.'));
+
+    if !in_cage_handoffs && is_forbidden_cli_export_path(&canon_path, &canon_temp, canon_sys_tmp.as_deref()) {
+        return Err(CageError::SafetyBlocked(
+            "拒绝导出至敏感系统、凭据、配置或版本库目录".into(),
+        ));
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&canon_path) {
+        if meta.file_type().is_symlink() || meta.is_dir() {
+            return Err(CageError::SafetyBlocked(
+                "拒绝写入符号链接或目录目标路径".into(),
+            ));
+        }
+    }
+
+    Ok(canon_path)
+}
+
+pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止受保护的系统关键进程或自身进程 (PID {pid})"
+        )));
+    }
+
+    let sys_pid = Pid::from_u32(pid);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[sys_pid]),
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+
+    let proc_info = sys
+        .process(sys_pid)
+        .ok_or_else(|| CageError::NotFound(format!("未找到运行中的进程 PID {pid}")))?;
+
+    let name = proc_info.name().to_string_lossy().to_string();
+    let name_lower = name.trim().to_ascii_lowercase();
+    let cmd = proc_info
+        .cmd()
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cmd_lower = cmd.trim().to_ascii_lowercase();
+    let exe_lower = proc_info
+        .exe()
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
+
+    if crate::ports::is_protected_system_process(&name)
+        || matches!(name_lower.as_str(), "finder" | "dock")
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止 macOS 核心系统进程 `{name}` (PID {pid})"
+        )));
+    }
+
+    for sys_prefix in ["/system/", "/usr/libexec/", "/usr/sbin/", "/sbin/"] {
+        if cmd_lower.starts_with(sys_prefix) || exe_lower.starts_with(sys_prefix) {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝终止系统目录进程 `{name}` (PID {pid})"
+            )));
+        }
+    }
+
+    if matches!(name_lower.as_str(), "cage" | "cage-desktop") {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止 Cage 控制平面进程 `{name}` (PID {pid})"
+        )));
+    }
+
+    if matches!(
+        name_lower.as_str(),
+        "zsh" | "-zsh" | "bash" | "-bash" | "sh" | "-sh" | "fish" | "-fish" | "dash" | "tcsh"
+    ) {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止交互式登录 Shell `{name}` (PID {pid})"
+        )));
+    }
+
+    let is_agent_or_ai = crate::sessions::classify_running_agent(&name, &cmd).is_some()
+        || crate::audit::classify_ai_process(&name, &cmd).is_some();
+
+    if (cmd_lower.contains(".app/contents/macos/") || exe_lower.contains(".app/contents/macos/"))
+        && !name_lower.contains("helper")
+        && !is_agent_or_ai
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止非 AI 受管桌面应用 `{name}` (PID {pid})"
+        )));
+    }
+
+    let is_managed = is_agent_or_ai
+        || crate::orphans::is_orphan_process_candidate(pid, ppid, &name, &cmd).is_some()
+        || crate::ports::scan_ports(true)
+            .unwrap_or_default()
+            .iter()
+            .any(|p| p.pid == pid && p.is_dev);
+
+    if !is_managed {
+        return Err(CageError::SafetyBlocked(format!(
+            "PID {pid} (`{name}`) 不属于受管开发服务、AI 会话或孤儿进程，已拒绝终止"
+        )));
+    }
+
+    let killed = proc_info.kill_with(Signal::Term).unwrap_or(false);
+    if killed {
+        Ok(format!("已向受管进程 {name} (PID {pid}) 发送 SIGTERM"))
+    } else {
+        Err(CageError::Command(format!(
+            "无法向进程 {name} (PID {pid}) 发送 SIGTERM"
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// W4-F2: Multi-Terminal Discovery & Safe Command Dispatch
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalLaunchResult {
+    pub terminal_id: String,
+    pub terminal_name: String,
+    pub bundle_id: String,
+    pub cwd: String,
+    pub command: String,
+    pub launched: bool,
+    pub message: String,
+}
+
+pub fn list_available_terminals() -> Vec<InstalledApp> {
+    detect_installed_apps()
+        .into_iter()
+        .filter(|app| app.kind == "terminal")
+        .collect()
+}
+
+pub fn resolve_preferred_terminal(preferred_id: &str) -> Option<InstalledApp> {
+    let terminals = list_available_terminals();
+    resolve_preferred_terminal_from(&terminals, preferred_id)
+}
+
+pub(crate) fn resolve_preferred_terminal_from(
+    terminals: &[InstalledApp],
+    preferred_id: &str,
+) -> Option<InstalledApp> {
+    let pref = preferred_id.trim().to_ascii_lowercase();
+    if pref.is_empty() || pref == "auto" {
+        for id in ["ghostty", "iterm2", "warp", "wezterm", "terminal"] {
+            if let Some(found) = terminals
+                .iter()
+                .find(|t| t.kind == "terminal" && t.id.eq_ignore_ascii_case(id))
+            {
+                return Some(found.clone());
+            }
+        }
+        return terminals
+            .iter()
+            .find(|t| t.kind == "terminal")
+            .cloned();
+    }
+
+    terminals
+        .iter()
+        .find(|t| t.kind == "terminal" && t.id.eq_ignore_ascii_case(&pref))
+        .cloned()
+}
+
+pub(crate) fn validate_terminal_launch_inputs(cwd: &Path, command: &str) -> Result<(PathBuf, String)> {
+    if !cwd.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "工作目录不存在或不是目录: {}",
+            cwd.display()
+        )));
+    }
+    let cwd_canon = fs::canonicalize(cwd)?;
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return Err(CageError::SafetyBlocked("启动命令不能为空".into()));
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '\0' | '\r' | '\n'))
+    {
+        return Err(CageError::SafetyBlocked(
+            "启动命令包含非法换行或空字符".into(),
+        ));
+    }
+    Ok((cwd_canon, trimmed.to_string()))
+}
+
+#[cfg(target_os = "macos")]
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+pub fn launch_command_in_terminal(
+    terminal_id: &str,
+    cwd: &Path,
+    command: &str,
+) -> Result<TerminalLaunchResult> {
+    let (cwd_canon, clean_cmd) = validate_terminal_launch_inputs(cwd, command)?;
+    let cwd_str = cwd_canon.display().to_string();
+
+    let app = resolve_preferred_terminal(terminal_id).ok_or_else(|| {
+        let label = if terminal_id.trim().is_empty() {
+            "auto"
+        } else {
+            terminal_id.trim()
+        };
+        CageError::NotFound(format!("未检测到可用的终端应用（{label}）"))
+    })?;
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (&cwd_str, &clean_cmd);
+        return Err(CageError::Command(format!(
+            "当前操作系统不支持通过 macOS 终端启动 `{}`",
+            app.name
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        match app.id.as_str() {
+            "ghostty" => {
+                let status = Command::new("/usr/bin/open")
+                    .args([
+                        "-na",
+                        &app.app_path,
+                        "--args",
+                        &format!("--working-directory={cwd_str}"),
+                        "-e",
+                        "/bin/zsh",
+                        "-lc",
+                        &clean_cmd,
+                    ])
+                    .status()
+                    .map_err(|e| CageError::Command(format!("启动 Ghostty 失败: {e}")))?;
+                if !status.success() {
+                    return Err(CageError::Command("Ghostty 启动命令返回非零状态".into()));
+                }
+            }
+            "wezterm" => {
+                let status = Command::new("/usr/bin/open")
+                    .args([
+                        "-na",
+                        &app.app_path,
+                        "--args",
+                        "start",
+                        "--cwd",
+                        &cwd_str,
+                        "--",
+                        "/bin/zsh",
+                        "-lc",
+                        &clean_cmd,
+                    ])
+                    .status()
+                    .map_err(|e| CageError::Command(format!("启动 WezTerm 失败: {e}")))?;
+                if !status.success() {
+                    return Err(CageError::Command("WezTerm 启动命令返回非零状态".into()));
+                }
+            }
+            "iterm2" => {
+                let full_cmd = format!("cd {} && {}", shell_single_quote(&cwd_str), clean_cmd);
+                let script = r#"
+on run argv
+    set cmdText to item 1 of argv
+    tell application "iTerm"
+        activate
+        try
+            create window with default profile
+            tell current session of current window
+                write text cmdText
+            end tell
+        on error
+            tell current window
+                create tab with default profile
+                tell current session
+                    write text cmdText
+                end tell
+            end tell
+        end try
+    end tell
+end run
+"#;
+                let out = Command::new("/usr/bin/osascript")
+                    .arg("-e")
+                    .arg(script)
+                    .arg("--")
+                    .arg(&full_cmd)
+                    .output()
+                    .map_err(|e| CageError::Command(format!("启动 iTerm2 失败: {e}")))?;
+                if !out.status.success() {
+                    return Err(CageError::Command(
+                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    ));
+                }
+            }
+            "terminal" => {
+                let full_cmd = format!("cd {} && {}", shell_single_quote(&cwd_str), clean_cmd);
+                let script = r#"
+on run argv
+    set cmdText to item 1 of argv
+    tell application "Terminal"
+        activate
+        do script cmdText
+    end tell
+end run
+"#;
+                let out = Command::new("/usr/bin/osascript")
+                    .arg("-e")
+                    .arg(script)
+                    .arg("--")
+                    .arg(&full_cmd)
+                    .output()
+                    .map_err(|e| CageError::Command(format!("启动 Terminal.app 失败: {e}")))?;
+                if !out.status.success() {
+                    return Err(CageError::Command(
+                        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                    ));
+                }
+            }
+            "warp" => {
+                let home = dirs::home_dir()
+                    .ok_or_else(|| CageError::NotFound("无法定位用户主目录".into()))?;
+                let launch_dir = home.join(".config/cage/launch");
+                fs::create_dir_all(&launch_dir)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&launch_dir, fs::Permissions::from_mode(0o700));
+                }
+                let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                let script_path =
+                    launch_dir.join(format!("launch-{stamp}-{}.command", std::process::id()));
+                let script_body = format!(
+                    "#!/bin/zsh\ncd {} || exit 1\n{}\n",
+                    shell_single_quote(&cwd_str),
+                    clean_cmd
+                );
+                {
+                    use std::io::Write;
+                    #[cfg(unix)]
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut opts = fs::OpenOptions::new();
+                    opts.create(true).write(true).truncate(true);
+                    #[cfg(unix)]
+                    opts.mode(0o700);
+                    let mut f = opts.open(&script_path)?;
+                    f.write_all(script_body.as_bytes())?;
+                }
+                let status = Command::new("/usr/bin/open")
+                    .args(["-a", &app.app_path])
+                    .arg(&script_path)
+                    .status()
+                    .map_err(|e| CageError::Command(format!("启动 Warp 失败: {e}")))?;
+                if !status.success() {
+                    return Err(CageError::Command("Warp 启动命令返回非零状态".into()));
+                }
+            }
+            other => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "不支持的目标终端: {other}"
+                )));
+            }
+        }
+
+        Ok(TerminalLaunchResult {
+            terminal_id: app.id.clone(),
+            terminal_name: app.name.clone(),
+            bundle_id: app.bundle_id.clone(),
+            cwd: cwd_str.clone(),
+            command: clean_cmd,
+            launched: true,
+            message: format!("已在 {} 中启动命令（{}）", app.name, cwd_str),
+        })
+    }
+}
+
+/// Verify `target` lies strictly inside `root` (or equals `root`) with zero symlinks on any
+/// path component strictly below `root`. `root` itself is allowed to be (or traverse) a symlink
+/// such as macOS `/var -> /private/var` or a user-symlinked `$HOME`.
+pub(crate) fn confined_non_symlink_under(
+    root: &Path,
+    target: &Path,
+    expect_dir: bool,
+) -> Option<PathBuf> {
+    let canon_root = fs::canonicalize(root).ok()?;
+    let rel = target.strip_prefix(root).ok()?;
+
+    let mut cur = root.to_path_buf();
+    let mut saw_component = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                saw_component = true;
+                cur.push(seg);
+                let meta = fs::symlink_metadata(&cur).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if !saw_component {
+        let ok_type = if expect_dir {
+            canon_root.is_dir()
+        } else {
+            canon_root.is_file()
+        };
+        return ok_type.then_some(canon_root);
+    }
+
+    let target_meta = fs::symlink_metadata(&cur).ok()?;
+    if target_meta.file_type().is_symlink() {
+        return None;
+    }
+    if expect_dir && !target_meta.is_dir() {
+        return None;
+    }
+    if !expect_dir && !target_meta.is_file() {
+        return None;
+    }
+
+    let canon_target = fs::canonicalize(&cur).ok()?;
+    let canon_type_ok = if expect_dir {
+        canon_target.is_dir()
+    } else {
+        canon_target.is_file()
+    };
+    if !canon_type_ok || !canon_target.starts_with(&canon_root) {
+        return None;
+    }
+    Some(canon_target)
+}
+
+/// Verify SQLite WAL/SHM/journal sidecar files alongside `db_path` are non-symlink regular files
+/// residing inside `canon_root` (when present).
+pub(crate) fn sqlite_sidecars_safe(db_path: &Path, canon_root: &Path) -> bool {
+    let base = db_path.as_os_str();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar_os = base.to_os_string();
+        sidecar_os.push(suffix);
+        let sidecar = PathBuf::from(sidecar_os);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return false;
+                }
+                let Ok(canon_sidecar) = fs::canonicalize(&sidecar) else {
+                    return false;
+                };
+                if !canon_sidecar.starts_with(canon_root) {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Resolve a home-relative SQLite database path ensuring no symlinked ancestor directories,
+/// no symlinked DB file, no symlinked `-wal`/`-shm`/`-journal` sidecars, and canonical confinement
+/// within `canon_home`.
+pub(crate) fn resolve_confined_home_sqlite_db(home: &Path, rel: &Path) -> Option<PathBuf> {
+    if rel.is_absolute()
+        || !rel
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return None;
+    }
+    let canon_home = fs::canonicalize(home).ok()?;
+    let canon_db = confined_non_symlink_under(home, &home.join(rel), false)?;
+    if !sqlite_sidecars_safe(&canon_db, &canon_home) {
+        return None;
+    }
+    Some(canon_db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_safe_export_path_blocks_traversal_symlinks_and_sensitive_dirs() {
+        let base = std::env::temp_dir().join(format!("cage_sys_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let downloads = fake_home.join("Downloads");
+        let ssh_dir = fake_home.join(".ssh");
+        let git_dir = fake_home.join("proj/.git");
+        let temp_dir = base.join("tmp");
+        fs::create_dir_all(&downloads).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        let ok_file = downloads.join("report.md");
+        let resolved =
+            validate_safe_export_path_in(&ok_file, &["md", "csv"], Some(&fake_home), &temp_dir)
+                .unwrap();
+        assert!(resolved.ends_with("Downloads/report.md"));
+
+        let nested_new = downloads.join("sub/2026/cost.csv");
+        assert!(
+            validate_safe_export_path_in(&nested_new, &["csv"], Some(&fake_home), &temp_dir)
+                .is_ok()
+        );
+
+        // Traversal, wrong ext, control chars
+        assert!(validate_safe_export_path_in(
+            &downloads.join("../.ssh/out.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+        assert!(validate_safe_export_path_in(
+            &downloads.join("bad.exe"),
+            &["md", "csv"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+        assert!(validate_safe_export_path_in(
+            Path::new("/tmp/bad\nname.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+
+        // Sensitive directories & dotfiles
+        assert!(validate_safe_export_path_in(
+            &ssh_dir.join("leak.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+        assert!(validate_safe_export_path_in(
+            &git_dir.join("config.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+        assert!(validate_safe_export_path_in(
+            &fake_home.join("Library/Preferences/x.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+        assert!(validate_safe_export_path_in(
+            &downloads.join(".env.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+        assert!(validate_safe_export_path_in(
+            Path::new("/etc/passwd.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir
+        )
+        .is_err());
+
+        // Symlinked parent escape to ~/.ssh and symlink file
+        #[cfg(unix)]
+        {
+            let link_parent = downloads.join("to_ssh");
+            std::os::unix::fs::symlink(&ssh_dir, &link_parent).unwrap();
+            assert!(validate_safe_export_path_in(
+                &link_parent.join("out.md"),
+                &["md"],
+                Some(&fake_home),
+                &temp_dir
+            )
+            .is_err());
+
+            let target_real = downloads.join("real.md");
+            fs::write(&target_real, "ok").unwrap();
+            let link_file = downloads.join("sym.md");
+            std::os::unix::fs::symlink(&target_real, &link_file).unwrap();
+            assert!(validate_safe_export_path_in(
+                &link_file,
+                &["md"],
+                Some(&fake_home),
+                &temp_dir
+            )
+            .is_err());
+
+            // SEC-01 regression: trailing `/.` on symlink-to-file must be rejected and leave target untouched
+            let dot_link = PathBuf::from(format!("{}/.", link_file.display()));
+            assert!(
+                validate_safe_export_path_in(&dot_link, &["md"], Some(&fake_home), &temp_dir)
+                    .is_err()
+            );
+            assert!(validate_safe_export_path_in(
+                &downloads.join("./sub.md"),
+                &["md"],
+                Some(&fake_home),
+                &temp_dir
+            )
+            .is_err());
+            assert_eq!(fs::read_to_string(&target_real).unwrap(), "ok");
+
+            // Trailing slash / backslash explicitly rejected
+            assert!(validate_safe_export_path_in(
+                Path::new("/tmp/test_out.md/"),
+                &["md"],
+                Some(&fake_home),
+                &temp_dir
+            )
+            .is_err());
+            assert!(validate_safe_export_path_in(
+                Path::new("/tmp/test_out.md\\"),
+                &["md"],
+                Some(&fake_home),
+                &temp_dir
+            )
+            .is_err());
+
+            // macOS /tmp & /private/tmp succeed even when temp_dir is /var/folders/...
+            if Path::new("/tmp").exists() {
+                let tmp_out = validate_safe_export_path_in(
+                    Path::new("/tmp/cage_test_out.md"),
+                    &["md"],
+                    Some(&fake_home),
+                    &temp_dir,
+                )
+                .unwrap();
+                assert!(tmp_out.ends_with("cage_test_out.md"));
+
+                let priv_tmp_out = validate_safe_export_path_in(
+                    Path::new("/private/tmp/cage_test_out.md"),
+                    &["md"],
+                    Some(&fake_home),
+                    &temp_dir,
+                );
+                if Path::new("/private/tmp").exists() {
+                    assert!(priv_tmp_out.is_ok());
+                }
+
+                // Symlink escape inside /tmp -> ~/.ssh must still be blocked
+                let tmp_escape_dir =
+                    PathBuf::from(format!("/tmp/cage_to_ssh_{}", std::process::id()));
+                let _ = fs::remove_file(&tmp_escape_dir);
+                if std::os::unix::fs::symlink(&ssh_dir, &tmp_escape_dir).is_ok() {
+                    let esc_res = validate_safe_export_path_in(
+                        &tmp_escape_dir.join("out.md"),
+                        &["md"],
+                        Some(&fake_home),
+                        &temp_dir,
+                    );
+                    let _ = fs::remove_file(&tmp_escape_dir);
+                    assert!(esc_res.is_err());
+                }
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn safe_kill_managed_pid_rejects_pid_zero_one_and_self() {
+        assert!(safe_kill_managed_pid(0).is_err());
+        assert!(safe_kill_managed_pid(1).is_err());
+        assert!(safe_kill_managed_pid(std::process::id()).is_err());
+    }
+
+    #[test]
+    fn terminal_preference_and_launch_input_validation() {
+        let apps = vec![
+            InstalledApp {
+                id: "terminal".into(),
+                name: "终端".into(),
+                kind: "terminal".into(),
+                bundle_id: "com.apple.Terminal".into(),
+                app_path: "/System/Applications/Utilities/Terminal.app".into(),
+            },
+            InstalledApp {
+                id: "wezterm".into(),
+                name: "WezTerm".into(),
+                kind: "terminal".into(),
+                bundle_id: "com.github.wez.wezterm".into(),
+                app_path: "/Applications/WezTerm.app".into(),
+            },
+            InstalledApp {
+                id: "ghostty".into(),
+                name: "Ghostty".into(),
+                kind: "terminal".into(),
+                bundle_id: "com.mitchellh.ghostty".into(),
+                app_path: "/Applications/Ghostty.app".into(),
+            },
+        ];
+
+        assert_eq!(
+            resolve_preferred_terminal_from(&apps, "auto").map(|a| a.id),
+            Some("ghostty".to_string())
+        );
+        assert_eq!(
+            resolve_preferred_terminal_from(&apps[..2], "auto").map(|a| a.id),
+            Some("wezterm".to_string())
+        );
+        assert_eq!(
+            resolve_preferred_terminal_from(&apps, "wezterm").map(|a| a.id),
+            Some("wezterm".to_string())
+        );
+        assert!(resolve_preferred_terminal_from(&apps, "warp").is_none());
+
+        let tmp = std::env::temp_dir();
+        assert!(validate_terminal_launch_inputs(&tmp, "claude").is_ok());
+        assert!(validate_terminal_launch_inputs(&tmp.join("missing_dir_xyz"), "claude").is_err());
+        assert!(validate_terminal_launch_inputs(&tmp, "").is_err());
+        assert!(validate_terminal_launch_inputs(&tmp, "echo hi\nrm -rf /").is_err());
+        assert!(validate_terminal_launch_inputs(&tmp, "echo hi\0bad").is_err());
+    }
+
+    #[test]
+    fn validate_safe_export_path_without_home_does_not_fallback_to_root() {
+        let temp_dir = std::env::temp_dir().join(format!("cage_sys_nohome_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // When home is None, paths outside temp_dir (e.g., /etc or /Users/someone/foo.md) are rejected,
+        // while paths inside temp_dir remain allowed.
+        assert!(validate_safe_export_path_in(
+            Path::new("/var/log/cage_outside.md"),
+            &["md"],
+            None,
+            &temp_dir
+        )
+        .is_err());
+        assert!(validate_safe_export_path_in(
+            &temp_dir.join("inside.md"),
+            &["md"],
+            None,
+            &temp_dir
+        )
+        .is_ok());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn validate_safe_cli_export_path_blocks_symlinks_and_sensitive_targets() {
+        let base = std::env::temp_dir().join(format!("cage_cli_export_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws = base.join("ws");
+        let ssh_dir = fake_home.join(".ssh");
+        let git_dir = ws.join(".git");
+        let handoffs_dir = fake_home.join(".config/cage/handoffs");
+        let temp_dir = base.join("tmp");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::create_dir_all(&handoffs_dir).unwrap();
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Workspace .cage/handoff.md and sandbox billing.json are allowed
+        assert!(validate_safe_cli_export_path_in(
+            &ws.join(".cage/handoff.md"),
+            &["md", "markdown"],
+            Some(&fake_home),
+            &temp_dir,
+            true,
+        )
+        .is_ok());
+        assert!(validate_safe_cli_export_path_in(
+            &base.join("billing.json"),
+            &["json"],
+            Some(&fake_home),
+            &temp_dir,
+            false,
+        )
+        .is_ok());
+
+        // ~/.config/cage/handoffs/*.md allowed only when allow_cage_handoffs_dir == true
+        assert!(validate_safe_cli_export_path_in(
+            &handoffs_dir.join("s1.md"),
+            &["md", "markdown"],
+            Some(&fake_home),
+            &temp_dir,
+            true,
+        )
+        .is_ok());
+        assert!(validate_safe_cli_export_path_in(
+            &handoffs_dir.join("s1.md"),
+            &["md", "markdown"],
+            Some(&fake_home),
+            &temp_dir,
+            false,
+        )
+        .is_err());
+
+        // Sensitive dotfiles, .ssh, .git, /var/log rejected
+        assert!(validate_safe_cli_export_path_in(
+            &fake_home.join(".zshrc"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir,
+            true,
+        )
+        .is_err());
+        assert!(validate_safe_cli_export_path_in(
+            &ssh_dir.join("authorized_keys"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir,
+            true,
+        )
+        .is_err());
+        assert!(validate_safe_cli_export_path_in(
+            &git_dir.join("out.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir,
+            true,
+        )
+        .is_err());
+        assert!(validate_safe_cli_export_path_in(
+            Path::new("/var/log/cage_cli_outside.md"),
+            &["md"],
+            Some(&fake_home),
+            &temp_dir,
+            false,
+        )
+        .is_err());
+
+        #[cfg(unix)]
+        {
+            let victim = base.join("victim.md");
+            fs::write(&victim, "KEEP\n").unwrap();
+            let sym_file = base.join("sym.md");
+            std::os::unix::fs::symlink(&victim, &sym_file).unwrap();
+            assert!(validate_safe_cli_export_path_in(
+                &sym_file,
+                &["md"],
+                Some(&fake_home),
+                &temp_dir,
+                true,
+            )
+            .is_err());
+
+            let sym_dir = base.join("sym_dir");
+            std::os::unix::fs::symlink(&ws, &sym_dir).unwrap();
+            assert!(validate_safe_cli_export_path_in(
+                &sym_dir.join("out.md"),
+                &["md"],
+                Some(&fake_home),
+                &temp_dir,
+                false,
+            )
+            .is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP\n");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_safe_export_rejects_root_and_private_var_intermediate_symlinks() {
+        #[cfg(unix)]
+        {
+            let sys_temp = std::env::temp_dir();
+            let base = sys_temp.join(format!("cage_sys_pvar_sec_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let fake_home = base.join("home");
+            let ws = base.join("ws");
+            fs::create_dir_all(&fake_home).unwrap();
+            fs::create_dir_all(&ws).unwrap();
+
+            // Normal macOS $TMPDIR (/var/folders/...) path must continue to pass
+            assert!(validate_safe_export_path_in(
+                &base.join("normal_ok.md"),
+                &["md"],
+                Some(&fake_home),
+                &sys_temp,
+            )
+            .is_ok());
+            assert!(validate_safe_cli_export_path_in(
+                &ws.join("cli_ok.csv"),
+                &["csv"],
+                Some(&fake_home),
+                &sys_temp,
+                false,
+            )
+            .is_ok());
+
+            let sym_root = ws.join("sym_root");
+            std::os::unix::fs::symlink("/", &sym_root).unwrap();
+            let rel_ws_from_root = fs::canonicalize(&ws)
+                .unwrap()
+                .to_string_lossy()
+                .trim_start_matches('/')
+                .to_string();
+            let via_root = sym_root.join(&rel_ws_from_root).join("out.md");
+            assert!(validate_safe_export_path_in(&via_root, &["md"], Some(&fake_home), &sys_temp).is_err());
+            assert!(
+                validate_safe_cli_export_path_in(&via_root, &["md"], Some(&fake_home), &sys_temp, true)
+                    .is_err()
+            );
+
+            let pvar_target = if Path::new("/private/var").exists() {
+                Path::new("/private/var")
+            } else {
+                Path::new("/var")
+            };
+            let sym_pvar = ws.join("sym_pvar");
+            std::os::unix::fs::symlink(pvar_target, &sym_pvar).unwrap();
+            let canon_ws = fs::canonicalize(&ws).unwrap();
+            let via_pvar = if let Ok(rel) = canon_ws.strip_prefix(pvar_target) {
+                sym_pvar.join(rel).join("out.md")
+            } else {
+                sym_pvar.join("tmp/out.md")
+            };
+            assert!(validate_safe_export_path_in(&via_pvar, &["md"], Some(&fake_home), &sys_temp).is_err());
+            assert!(
+                validate_safe_cli_export_path_in(&via_pvar, &["md"], Some(&fake_home), &sys_temp, true)
+                    .is_err()
+            );
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn confined_non_symlink_and_sqlite_sidecar_guards_enforce_boundaries() {
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!("cage_sys_confine_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let real_home = base.join("real_home");
+            let sym_home = base.join("sym_home");
+            let outside = base.join("outside");
+            fs::create_dir_all(real_home.join(".codex")).unwrap();
+            fs::create_dir_all(real_home.join(".local/share/opencode")).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+
+            let good_db = real_home.join(".codex/state_5.sqlite");
+            fs::write(&good_db, b"SQLite format 3\0").unwrap();
+            fs::write(real_home.join(".codex/state_5.sqlite-wal"), b"wal").unwrap();
+            let outside_db = outside.join("evil.sqlite");
+            fs::write(&outside_db, b"SQLite format 3\0").unwrap();
+            let outside_wal = outside.join("evil.wal");
+            fs::write(&outside_wal, b"evilwal").unwrap();
+
+            // Root itself may be a symlink (sym_home -> real_home) and macOS /var -> /private/var
+            let resolved_dir =
+                confined_non_symlink_under(&sym_home, &sym_home.join(".codex"), true).unwrap();
+            assert_eq!(resolved_dir, fs::canonicalize(&real_home).unwrap().join(".codex"));
+
+            let resolved_db =
+                resolve_confined_home_sqlite_db(&sym_home, Path::new(".codex/state_5.sqlite"))
+                    .unwrap();
+            assert_eq!(
+                resolved_db,
+                fs::canonicalize(&real_home)
+                    .unwrap()
+                    .join(".codex/state_5.sqlite")
+            );
+
+            // Wrong expect_dir rejected
+            assert!(confined_non_symlink_under(&sym_home, &sym_home.join(".codex"), false).is_none());
+            assert!(
+                confined_non_symlink_under(&sym_home, &sym_home.join(".codex/state_5.sqlite"), true)
+                    .is_none()
+            );
+
+            // Traversal / outside target rejected
+            assert!(confined_non_symlink_under(
+                &sym_home,
+                &sym_home.join("../outside/evil.sqlite"),
+                false
+            )
+            .is_none());
+            assert!(confined_non_symlink_under(&sym_home, &outside_db, false).is_none());
+            assert!(resolve_confined_home_sqlite_db(&sym_home, Path::new("../outside/evil.sqlite")).is_none());
+
+            // Symlinked leaf DB rejected
+            std::os::unix::fs::symlink(&outside_db, real_home.join(".codex/sym.sqlite")).unwrap();
+            assert!(
+                resolve_confined_home_sqlite_db(&sym_home, Path::new(".codex/sym.sqlite"))
+                    .is_none()
+            );
+
+            // Symlinked intermediate dir rejected
+            std::os::unix::fs::symlink(&outside, real_home.join(".sym_dir")).unwrap();
+            assert!(
+                resolve_confined_home_sqlite_db(&sym_home, Path::new(".sym_dir/evil.sqlite"))
+                    .is_none()
+            );
+            assert!(confined_non_symlink_under(
+                &sym_home,
+                &sym_home.join(".sym_dir"),
+                true
+            )
+            .is_none());
+
+            // Regular DB with symlinked -wal sidecar rejected
+            let wal_target_db = real_home.join(".local/share/opencode/opencode.db");
+            fs::write(&wal_target_db, b"SQLite format 3\0").unwrap();
+            std::os::unix::fs::symlink(
+                &outside_wal,
+                real_home.join(".local/share/opencode/opencode.db-wal"),
+            )
+            .unwrap();
+            assert!(resolve_confined_home_sqlite_db(
+                &sym_home,
+                Path::new(".local/share/opencode/opencode.db")
+            )
+            .is_none());
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
 }

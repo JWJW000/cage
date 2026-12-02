@@ -567,7 +567,7 @@ fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
     freed
 }
 
-fn dir_size(path: &Path) -> (u64, usize) {
+pub(crate) fn dir_size(path: &Path) -> (u64, usize) {
     let mut bytes = 0u64;
     let mut count = 0usize;
     for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {

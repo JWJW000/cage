@@ -321,11 +321,43 @@ class IsolatedE2ETestCase(unittest.TestCase):
         self.home = self._sandbox / "home"
         self.home.mkdir(parents=True, exist_ok=True)
         self._tracked_orphans = []
+        self._tracked_sock_dirs = []
 
     def tearDown(self):
         for pid, nonce in self._tracked_orphans:
             kill_test_pid_safely(pid, nonce)
+        for sock_dir in self._tracked_sock_dirs:
+            shutil.rmtree(sock_dir, ignore_errors=True)
         shutil.rmtree(self._sandbox, ignore_errors=True)
+        tmp_parent = E2E_ROOT / ".tmp"
+        if tmp_parent.is_dir():
+            try:
+                tmp_parent.rmdir()
+            except OSError:
+                pass
+
+    def make_short_approval_sock(self, name: str = "a.sock") -> Path:
+        """Create a 0700 parent dir under e2e/.tmp yielding a socket path <= 65 bytes (<= 103 macOS sun_path)."""
+        base = E2E_ROOT / ".tmp"
+        base.mkdir(parents=True, exist_ok=True)
+        sock_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="d_", dir=str(base))))
+        os.chmod(sock_dir, 0o700)
+        self._tracked_sock_dirs.append(sock_dir)
+        # Keep suffix ultra-short if prefix is already long
+        short_dir = base / f"s_{uuid.uuid4().hex[:4]}"
+        if len(os.fsencode(str(sock_dir / name))) > 65:
+            shutil.rmtree(sock_dir, ignore_errors=True)
+            self._tracked_sock_dirs.pop()
+            short_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(short_dir, 0o700)
+            self._tracked_sock_dirs.append(short_dir)
+            sock_path = short_dir / name
+        else:
+            sock_path = sock_dir / name
+        sock_len = len(os.fsencode(str(sock_path)))
+        if sock_len > 103:
+            raise RuntimeError(f"Short approval socket path exceeded macOS sun_path limit ({sock_len} > 103): {sock_path}")
+        return sock_path
 
     def make_extra_home(self, name: str = "home2") -> Path:
         p = Path(os.path.realpath(str(self._sandbox / name)))

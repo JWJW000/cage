@@ -1,30 +1,104 @@
-import { ArrowRight, Bell, Check, ShieldCheck, Wrench } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Activity, ArrowRight, Bell, Check, Copy, ExternalLink, ShieldAlert, ShieldCheck, Square, Wrench } from "lucide-react";
 import { InlineMeter } from "../components/charts/InlineMeter";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
-import type { AttentionEvent, StatusSnapshot } from "../types";
-import { fmtBytes, fmtMoney, sevLabel, sevTone } from "../utils";
+import { InspectorDrawer } from "../components/ui/InspectorDrawer";
+import { MacPopUpButton } from "../components/ui/MacPopUpButton";
+import type {
+  AttentionEvent,
+  LiveAgentSession,
+  LiveSessionsReport,
+  PendingApprovalRequest,
+  SessionHandoffReport,
+  StatusSnapshot,
+} from "../types";
+import { fmtBytes, fmtMoney, fmtTokens, sevLabel, sevTone } from "../utils";
+
+const HANDOFF_TARGET_OPTIONS = [
+  { value: "codex", label: "Codex CLI" },
+  { value: "claude", label: "Claude Code" },
+  { value: "opencode", label: "OpenCode" },
+  { value: "gemini", label: "Gemini CLI" },
+  { value: "generic", label: "通用 Markdown" },
+];
 
 interface Props {
   status: StatusSnapshot;
   attentionEvents?: AttentionEvent[];
-  onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings") => void;
+  pendingApprovals?: PendingApprovalRequest[];
+  liveSessions?: LiveSessionsReport | null;
+  onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings", subTab?: string) => void;
   onAutoFix: (id: string, target: string) => void;
   onAckAttention?: (id: string) => void;
   onFocusAttention?: (ev: AttentionEvent) => void;
   onClearAttention?: (acknowledgedOnly?: boolean) => void;
+  onResolveApproval?: (requestId: string, allow: boolean, reason?: string) => Promise<void> | void;
+  onFocusApprovalTarget?: (req: PendingApprovalRequest) => void;
+  onFocusSession?: (s: LiveAgentSession) => void;
+  onKillSession?: (pid: number) => void;
+  onOpenProjectMemory?: (projectPath: string) => void;
+  onGenerateHandoff?: (sessionRef: string, targetAgent: string) => Promise<SessionHandoffReport | null>;
+  onSaveHandoff?: (sessionRef: string, targetAgent: string) => Promise<SessionHandoffReport | null>;
+  onResumeSession?: (sessionRef: string, terminal?: string) => Promise<void>;
+  onCopy?: (text: string, label: string) => void;
+}
+
+function fmtIdle(secs: number): string {
+  if (secs < 60) return `${secs}s`;
+  const m = Math.floor(secs / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h${m % 60}m`;
 }
 
 export function OverviewView({
   status,
   attentionEvents = [],
+  pendingApprovals = [],
+  liveSessions = null,
   onNavigate,
   onAutoFix,
   onAckAttention,
   onFocusAttention,
   onClearAttention,
+  onResolveApproval,
+  onFocusApprovalTarget,
+  onFocusSession,
+  onKillSession,
+  onOpenProjectMemory,
+  onGenerateHandoff,
+  onSaveHandoff,
+  onResumeSession,
+  onCopy,
 }: Props) {
+  const [confirmKillPid, setConfirmKillPid] = useState<number | null>(null);
+  const [sessionsExpanded, setSessionsExpanded] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [activeHandoff, setActiveHandoff] = useState<SessionHandoffReport | null>(null);
+  const [handoffTarget, setHandoffTarget] = useState("codex");
+  const [loadingHandoff, setLoadingHandoff] = useState(false);
+
+  useEffect(() => {
+    if (pendingApprovals.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [pendingApprovals.length]);
+
+  const openHandoffDrawer = async (sessionRef: string, preferredTarget = handoffTarget) => {
+    if (!onGenerateHandoff) return;
+    setLoadingHandoff(true);
+    try {
+      const rep = await onGenerateHandoff(sessionRef, preferredTarget);
+      if (rep) {
+        setActiveHandoff(rep);
+        setHandoffTarget(rep.target_agent);
+      }
+    } finally {
+      setLoadingHandoff(false);
+    }
+  };
   const score = status.audit.score;
   const healthColor =
     score >= 85 ? "var(--emerald)" : score >= 70 ? "var(--amber)" : "var(--coral)";
@@ -51,11 +125,111 @@ export function OverviewView({
   );
 
   const pendingAttention = attentionEvents.filter((e) => !e.acknowledged);
+  const coveredApprovals = new Set(
+    (liveSessions?.sessions ?? [])
+      .filter((s) => s.state === "waiting_approval")
+      .map((s) => `${s.agent_id.toLowerCase()}::${s.project_name.toLowerCase()}`)
+  );
+  // Deduplicate approval alerts already shown inline on matching Live Sessions
+  const standaloneAttention = pendingAttention.filter((ev) => {
+    if (ev.event_type !== "approval_wait") return true;
+    const key = `${ev.agent.toLowerCase()}::${ev.project.toLowerCase()}`;
+    return ![...coveredApprovals].some(
+      (k) => k === key || k.includes(ev.project.toLowerCase())
+    );
+  });
   const memRatio = status.system.memory_percent / 100;
 
   return (
-    <>
-      {pendingAttention.length > 0 && (
+    <div className="split-pane">
+      <div className="split-main" style={{ gap: 14 }}>
+        {pendingApprovals.length > 0 && (
+          <section
+            className="card"
+            style={{
+              borderColor: "var(--amber-border)",
+              background: "var(--amber-soft)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              padding: "11px 14px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 12.5 }}>
+                <ShieldAlert size={13} style={{ color: "var(--amber)" }} />
+                <span>实时审批 · {pendingApprovals.length}</span>
+              </div>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {pendingApprovals.map((req) => {
+                const secs = Math.max(
+                  0,
+                  Math.ceil((new Date(req.expires_at).getTime() - nowMs) / 1000)
+                );
+                return (
+                  <div
+                    key={req.request_id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      padding: "7px 9px",
+                      borderRadius: 8,
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      flexWrap: "wrap",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+                      <span className="tag amber" style={{ flexShrink: 0 }}>实时审批</span>
+                      <strong className="truncate" style={{ fontSize: 12 }}>
+                        {req.agent} · {req.project}
+                      </strong>
+                      <span className="secondary mono truncate" style={{ fontSize: 11.5 }}>
+                        {req.tool_name} · {req.summary}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <span className="muted mono" style={{ fontSize: 11 }}>
+                        剩余 {secs}s
+                      </span>
+                      {onResolveApproval && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn success sm"
+                            onClick={() => onResolveApproval(req.request_id, true)}
+                          >
+                            放行
+                          </button>
+                          <button
+                            type="button"
+                            className="btn danger sm"
+                            onClick={() => onResolveApproval(req.request_id, false)}
+                          >
+                            拒绝
+                          </button>
+                        </>
+                      )}
+                      {onFocusApprovalTarget && (
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() => onFocusApprovalTarget(req)}
+                        >
+                          聚焦
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+        {standaloneAttention.length > 0 && (
         <section
           className="card"
           style={{
@@ -70,7 +244,7 @@ export function OverviewView({
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 12.5 }}>
               <Bell size={13} style={{ color: "var(--amber)" }} />
-              <span>Agent 待处理提醒 · {pendingAttention.length}</span>
+              <span>Agent 待处理提醒 · {standaloneAttention.length}</span>
             </div>
             {onClearAttention && (
               <button className="btn ghost sm" onClick={() => onClearAttention(false)}>
@@ -79,7 +253,7 @@ export function OverviewView({
             )}
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {pendingAttention.slice(0, 3).map((ev) => (
+            {standaloneAttention.slice(0, 3).map((ev) => (
               <div
                 key={ev.id}
                 style={{
@@ -118,6 +292,178 @@ export function OverviewView({
           </div>
         </section>
       )}
+      {/* Live Coding-Agent Session Command Center */}
+      {liveSessions && liveSessions.sessions.length > 0 && (
+        <section className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 13 }}>
+              <Activity size={14} style={{ color: "var(--accent)" }} />
+              <span>实时会话指挥台 · {liveSessions.total_count}</span>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              {liveSessions.waiting_count > 0 && (
+                <span className="tag amber">审批等待 · {liveSessions.waiting_count}</span>
+              )}
+              {liveSessions.working_count > 0 && (
+                <span className="tag emerald">运行中 · {liveSessions.working_count}</span>
+              )}
+              {liveSessions.stalled_count > 0 && (
+                <span className="tag coral">疑似卡住 · {liveSessions.stalled_count}</span>
+              )}
+              {liveSessions.sessions.length > 2 && (
+                <button
+                  className="btn ghost sm"
+                  onClick={() => setSessionsExpanded((v) => !v)}
+                >
+                  {sessionsExpanded ? "收起" : `展开全部 · ${liveSessions.sessions.length}`}
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="inset-group" style={{ boxShadow: "none" }}>
+            {(sessionsExpanded ? liveSessions.sessions : liveSessions.sessions.slice(0, 2)).map((s) => {
+              const stTone =
+                s.state === "waiting_approval"
+                  ? "amber"
+                  : s.state === "working"
+                  ? "emerald"
+                  : s.state === "stalled"
+                  ? "coral"
+                  : "muted";
+              const stLabel =
+                s.state === "waiting_approval"
+                  ? "审批等待"
+                  : s.state === "working"
+                  ? "运行中"
+                  : s.state === "stalled"
+                  ? "疑似卡住"
+                  : "空闲";
+              const sessCost = s.session_cost_usd ?? 0;
+              const cachePct = s.cache_hit_pct ?? 0;
+              const telemetryLine = `${s.model ?? "—"} · ${s.turns} 轮 · 上下文 ${fmtTokens(s.context_tokens)}${cachePct > 0 ? ` · 缓存命中 ${cachePct}%` : ""} · 距上次 ${fmtIdle(s.idle_secs)}`;
+              return (
+                <div key={s.id} className="list-row" style={{ gap: 10 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                      <span className={`tag ${stTone}`}>{stLabel}</span>
+                      <strong style={{ fontSize: 12.5 }}>{s.agent_name}</strong>
+                      <span className="mono truncate" style={{ fontSize: 12 }}>
+                        {s.project_name}
+                      </span>
+                      {s.git_branch && (
+                        <span className="tag muted mono">{s.git_branch}</span>
+                      )}
+                      {s.last_tool && (
+                        <span className="muted mono" style={{ fontSize: 11 }}>
+                          {s.last_tool}
+                        </span>
+                      )}
+                      {sessCost >= 0.01 && (
+                        <span className="muted mono" style={{ fontSize: 11 }}>
+                          {fmtMoney(sessCost, status.config)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="muted mono truncate" style={{ fontSize: 11, marginTop: 3 }}>
+                      {s.attention_message ? `${s.attention_message} · ${telemetryLine}` : telemetryLine}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
+                    {onGenerateHandoff && (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        disabled={loadingHandoff}
+                        title="生成跨 Agent 会话交接摘要"
+                        onClick={() => openHandoffDrawer(s.id)}
+                      >
+                        交接
+                      </button>
+                    )}
+                    {onResumeSession && (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        title="在新终端继续此会话"
+                        onClick={() => onResumeSession(s.id)}
+                      >
+                        继续
+                      </button>
+                    )}
+                    {onFocusSession && (
+                      <button
+                        className="btn ghost sm"
+                        title="聚焦终端或编辑器窗口"
+                        onClick={() => onFocusSession(s)}
+                      >
+                        <ExternalLink size={11} /> 聚焦
+                      </button>
+                    )}
+                    {onOpenProjectMemory && s.project_path && s.project_path !== "unknown" && (
+                      <button
+                        className="btn ghost sm"
+                        title="查看该项目记忆与图谱"
+                        onClick={() => onOpenProjectMemory(s.project_path)}
+                      >
+                        记忆
+                      </button>
+                    )}
+                    {s.context_pct >= 80 && onCopy && (
+                      <button
+                        className="btn ghost sm"
+                        title="复制压缩上下文指令"
+                        onClick={() => onCopy("/compact", "/compact")}
+                      >
+                        <Copy size={11} /> /compact
+                      </button>
+                    )}
+                    {s.pid && onKillSession && (
+                      confirmKillPid === s.pid ? (
+                        <>
+                          <button
+                            className="btn ghost sm"
+                            onClick={() => setConfirmKillPid(null)}
+                          >
+                            取消
+                          </button>
+                          <button
+                            className="btn danger sm"
+                            onClick={() => {
+                              onKillSession(s.pid!);
+                              setConfirmKillPid(null);
+                            }}
+                          >
+                            确认终止
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          className="btn ghost sm"
+                          title={`终止进程 PID ${s.pid}`}
+                          onClick={() => setConfirmKillPid(s.pid)}
+                        >
+                          <Square size={10} /> 终止
+                        </button>
+                      )
+                    )}
+                    <div style={{ width: 82, flexShrink: 0, display: "flex", flexDirection: "column", gap: 3 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10.5 }}>
+                        <span className="muted">上下文</span>
+                        <span className="mono" style={{ fontWeight: 600 }}>
+                          {s.context_pct}%
+                        </span>
+                      </div>
+                      <InlineMeter ratio={s.context_pct / 100} width={82} />
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Asymmetric Bento Hero HUD */}
       <section className="bento-hero">
         {/* Hero A: System Health & Guardrail Core */}
@@ -322,7 +668,7 @@ export function OverviewView({
         <div className="card" style={{ display: "flex", flexDirection: "column", minWidth: 0 }}>
           <div className="section-head">
             <span className="section-label">待处理安全审计</span>
-            <button className="btn ghost sm" onClick={() => onNavigate("guard")}>
+            <button className="btn ghost sm" onClick={() => onNavigate("guard", "audit")}>
               全部 {status.audit.findings.length} 项 <ArrowRight size={12} />
             </button>
           </div>
@@ -341,9 +687,6 @@ export function OverviewView({
             >
               <span className="dot emerald pulse" />
               <div style={{ fontWeight: 500 }}>各项检查全部通过</div>
-              <div className="muted" style={{ fontSize: 12 }}>
-                凭据权限、MCP 与代码库均处于健康状态
-              </div>
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column" }}>
@@ -431,6 +774,74 @@ export function OverviewView({
         </div>
         <ArrowRight size={14} className="muted" style={{ flexShrink: 0 }} />
       </div>
-    </>
+      </div>
+
+      {activeHandoff && (
+        <InspectorDrawer
+          title={`会话交接 · ${activeHandoff.project_name}`}
+          onClose={() => setActiveHandoff(null)}
+        >
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <span className="tag emerald">已脱敏 · {activeHandoff.char_count} 字符</span>
+            <span className="tag indigo">{activeHandoff.source_agent}</span>
+            {activeHandoff.branch && (
+              <span className="tag muted mono">{activeHandoff.branch}</span>
+            )}
+          </div>
+
+          <div className="kv-block">
+            <span className="kv-label">目标 Agent</span>
+            <MacPopUpButton
+              value={handoffTarget}
+              options={HANDOFF_TARGET_OPTIONS}
+              onChange={(next) => {
+                setHandoffTarget(next);
+                openHandoffDrawer(activeHandoff.session_id, next);
+              }}
+            />
+          </div>
+
+          <div className="kv-block">
+            <span className="kv-label">交接提示词预览</span>
+            <pre
+              className="kv-code"
+              style={{ maxHeight: 320, overflow: "auto", margin: 0, whiteSpace: "pre-wrap" }}
+            >
+              {activeHandoff.prompt_markdown}
+            </pre>
+          </div>
+
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", paddingTop: 4 }}>
+            {onCopy && (
+              <button
+                type="button"
+                className="btn primary sm"
+                onClick={() => onCopy(activeHandoff.prompt_markdown, "交接摘要")}
+              >
+                <Copy size={12} /> 复制提示词
+              </button>
+            )}
+            {onSaveHandoff && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => onSaveHandoff(activeHandoff.session_id, handoffTarget)}
+              >
+                保存交接文件
+              </button>
+            )}
+            {onResumeSession && (
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => onResumeSession(activeHandoff.session_id)}
+              >
+                在新终端继续
+              </button>
+            )}
+          </div>
+        </InspectorDrawer>
+      )}
+    </div>
   );
 }

@@ -5,6 +5,7 @@ export interface PaletteAction {
   id: string;
   label: string;
   meta?: string;
+  keywords?: string;
   run: () => void;
 }
 
@@ -28,7 +29,8 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
     return actions.filter(
       (a) =>
         a.label.toLowerCase().includes(q) ||
-        (a.meta ?? "").toLowerCase().includes(q)
+        (a.meta ?? "").toLowerCase().includes(q) ||
+        (a.keywords ?? "").toLowerCase().includes(q)
     );
   }, [actions, query]);
 

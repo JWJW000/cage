@@ -77,15 +77,25 @@ fn compute_burn_rate_status(used_pct: f64, window_minutes: u64, reset_in_secs: u
 }
 
 fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQuota> {
-    let sessions_dir = home.join(".codex").join("sessions");
-    if !sessions_dir.is_dir() {
+    let Some(sessions_dir) = crate::system::confined_non_symlink_under(
+        home,
+        &home.join(".codex").join("sessions"),
+        true,
+    ) else {
         return Vec::new();
-    }
+    };
 
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = WalkDir::new(&sessions_dir)
+        .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .filter(|e| {
+            !e.file_type().is_symlink()
+                && e.file_type().is_file()
+                && e.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
+                && crate::system::confined_non_symlink_under(&sessions_dir, e.path(), false)
+                    .is_some()
+        })
         .map(|e| {
             let mtime = e
                 .metadata()
@@ -232,11 +242,41 @@ fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQ
     out
 }
 
-fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQuota> {
-    let creds_path = home.join(".claude").join(".credentials.json");
-    if !creds_path.is_file() {
-        return Vec::new();
+pub(crate) fn sanitize_claude_oauth_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
+    if trimmed.is_empty() {
+        return None;
     }
+    if trimmed.chars().any(|c| {
+        !c.is_ascii()
+            || c.is_ascii_control()
+            || c.is_ascii_whitespace()
+            || matches!(c, '"' | '\\')
+    }) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub(crate) fn build_claude_oauth_curl_config(raw_token: &str) -> Option<String> {
+    let safe_token = sanitize_claude_oauth_token(raw_token)?;
+    let mut cfg = String::new();
+    cfg.push_str("url = \"https://api.anthropic.com/api/oauth/usage\"\n");
+    cfg.push_str("header = \"Accept: application/json\"\n");
+    cfg.push_str("header = \"User-Agent: cage-cli\"\n");
+    cfg.push_str("header = \"anthropic-beta: oauth-2025-04-20\"\n");
+    cfg.push_str(&format!("header = \"Authorization: Bearer {safe_token}\"\n"));
+    Some(cfg)
+}
+
+fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQuota> {
+    let Some(creds_path) = crate::system::confined_non_symlink_under(
+        home,
+        &home.join(".claude").join(".credentials.json"),
+        false,
+    ) else {
+        return Vec::new();
+    };
     let Ok(txt) = std::fs::read_to_string(&creds_path) else {
         return Vec::new();
     };
@@ -246,12 +286,7 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
     let Some(oauth) = val.get("claudeAiOauth").and_then(|v| v.as_object()) else {
         return Vec::new();
     };
-    let Some(token) = oauth
-        .get("accessToken")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(raw_token) = oauth.get("accessToken").and_then(|v| v.as_str()) else {
         return Vec::new();
     };
     if let Some(exp_ms) = oauth.get("expiresAt").and_then(|v| v.as_i64()) {
@@ -259,23 +294,17 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
             return Vec::new();
         }
     }
-
-    let curl_bin = if Path::new("/usr/bin/curl").is_file() {
-        "/usr/bin/curl"
-    } else {
-        "curl"
+    let Some(cfg_stdin) = build_claude_oauth_curl_config(raw_token) else {
+        return Vec::new();
     };
 
-    let mut cfg_stdin = String::new();
-    cfg_stdin.push_str("url = \"https://api.anthropic.com/api/oauth/usage\"\n");
-    cfg_stdin.push_str("header = \"Accept: application/json\"\n");
-    cfg_stdin.push_str("header = \"User-Agent: cage-cli\"\n");
-    cfg_stdin.push_str("header = \"anthropic-beta: oauth-2025-04-20\"\n");
-    cfg_stdin.push_str(&format!("header = \"Authorization: Bearer {token}\"\n"));
-
-    let Ok(mut child) = Command::new(curl_bin)
+    let Ok(mut child) = Command::new("/usr/bin/curl")
         .arg("--noproxy")
         .arg("*")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("-sS")
         .arg("--connect-timeout")
         .arg("2")
@@ -409,7 +438,8 @@ fn collect_local_window_quotas(
 
     if !has_live_claude_5h && (block.active || has_claude_events) {
         let limit = cfg.block_limit_usd.max(1.0);
-        let used_pct = sanitize_pct((block.cost_usd / limit) * 100.0);
+        let effective_block_cost = if block.active { block.cost_usd } else { 0.0 };
+        let used_pct = sanitize_pct((effective_block_cost / limit) * 100.0);
         let remaining_pct = sanitize_pct(100.0 - used_pct);
         let reset_at = block.block_end.unwrap_or(now);
         let reset_in_secs = if block.active {
@@ -417,7 +447,9 @@ fn collect_local_window_quotas(
         } else {
             0
         };
-        let burn_rate_status = if block.active && block.usd_per_hour > 0.0 && block.cost_usd < limit {
+        let burn_rate_status = if !block.active {
+            "idle".to_string()
+        } else if block.usd_per_hour > 0.0 && block.cost_usd < limit {
             let eta_mins = (((limit - block.cost_usd) / block.usd_per_hour) * 60.0).round() as u64;
             let eta_mins = eta_mins.max(1);
             if block.status == "exceeds" {
@@ -485,11 +517,12 @@ fn collect_cursor_local_quota(
     cfg: &CageConfig,
     now: DateTime<Utc>,
 ) -> Option<SubscriptionQuota> {
-    let db_candidates = [
-        home.join("Library/Application Support/Cursor/User/globalStorage/state.vscdb"),
-        home.join(".config/Cursor/User/globalStorage/state.vscdb"),
-    ];
-    let db_path = db_candidates.into_iter().find(|p| p.is_file())?;
+    let db_path = [
+        "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
+        ".config/Cursor/User/globalStorage/state.vscdb",
+    ]
+    .into_iter()
+    .find_map(|rel| crate::system::resolve_confined_home_sqlite_db(home, Path::new(rel)))?;
     let rows = run_sqlite_json(
         &db_path,
         "SELECT CAST(value AS TEXT) AS val FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType' LIMIT 1",
@@ -559,7 +592,7 @@ pub fn collect_subscription_quotas_in(
 
     // 3. Local 5h & 7d rolling windows + Cursor local metadata
     let scan = CostScanPaths::from_home_with_config(home, cfg, extra_roots);
-    let (events, _) = load_events_from_scan_with_cache(&scan, false);
+    let (events, _) = load_events_from_scan_with_cache(&scan, true);
     quotas.extend(collect_local_window_quotas(
         &events,
         cfg,
@@ -968,5 +1001,67 @@ mod tests {
             .unwrap();
         assert!(secondary.reset_in_secs > 0);
         assert!(!secondary.reset_at_iso.is_empty());
+    }
+
+    #[test]
+    fn sanitize_and_build_claude_oauth_curl_config_fail_closed_on_malformed_tokens() {
+        let valid_tok = format!("{}{}", "sk-ant-oat01-", "ValidToken1234567890_abc-XYZ");
+        let cfg = build_claude_oauth_curl_config(&format!("  {valid_tok}  ")).unwrap();
+        assert_eq!(
+            cfg,
+            format!(
+                "url = \"https://api.anthropic.com/api/oauth/usage\"\n\
+                 header = \"Accept: application/json\"\n\
+                 header = \"User-Agent: cage-cli\"\n\
+                 header = \"anthropic-beta: oauth-2025-04-20\"\n\
+                 header = \"Authorization: Bearer {valid_tok}\"\n"
+            )
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "tok\r\nheader = Evil: 1",
+            "tok\nurl = https://evil.test",
+            "tok\0rest",
+            "tok\"quote",
+            "tok\\slash",
+            "tok\x1b[31m",
+            "tok url = https://evil.test",
+            "tok\u{2028}line",
+            "tok\u{00A0}nbsp",
+            "tok_非ASCII",
+        ] {
+            assert!(
+                sanitize_claude_oauth_token(bad).is_none(),
+                "expected None for malformed token: {bad:?}"
+            );
+            assert!(
+                build_claude_oauth_curl_config(bad).is_none(),
+                "expected None curl config for malformed token: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_claude_oauth_direct_skips_expired_token_offline() {
+        let home = TempHome::new("expired_oauth");
+        let claude_dir = home.path.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let expired_ms = (now - Duration::minutes(5)).timestamp_millis();
+        let creds = serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": format!("{}{}", "sk-ant-oat01-", "ExpiredToken1234567890"),
+                "expiresAt": expired_ms,
+                "subscriptionType": "pro"
+            }
+        });
+        std::fs::write(claude_dir.join(".credentials.json"), creds.to_string()).unwrap();
+
+        let quotas = probe_claude_oauth_direct(&home.path, now);
+        assert!(quotas.is_empty());
     }
 }

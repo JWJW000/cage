@@ -1,0 +1,483 @@
+use crate::audit::{run_audit_multi, Severity};
+use crate::config::{load_config, CageConfig};
+use crate::cost::{analyze_costs, CostReport};
+use crate::guard::{read_guard_events, GuardDecision};
+use crate::memory::get_memory_overview_cached;
+use crate::orphans::scan_orphan_processes;
+use crate::Result;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeeklyReportResult {
+    pub format: String,
+    pub days: u32,
+    pub generated_at: String,
+    pub content: String,
+    pub written_path: Option<String>,
+    pub summary: String,
+}
+
+fn fmt_money(usd: f64, cfg: &CageConfig) -> String {
+    let val = cfg.effective_amount(usd);
+    if cfg.currency.eq_ignore_ascii_case("CNY") {
+        format!("¥{val:.2}")
+    } else {
+        format!("${val:.2}")
+    }
+}
+
+pub(crate) fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn escape_md_cell(raw: &str) -> String {
+    raw.replace('|', "\\|")
+        .replace(['\r', '\n'], " ")
+        .replace('`', "'")
+}
+
+/// Generate a standalone offline Markdown or self-contained HTML security & AI cost report.
+pub fn generate_weekly_report(
+    days: u32,
+    format: &str,
+    out_path: Option<&Path>,
+) -> Result<WeeklyReportResult> {
+    let safe_out = if let Some(path) = out_path {
+        Some(crate::system::validate_safe_cli_export_path(
+            path,
+            &["md", "markdown", "html", "htm"],
+        )?)
+    } else {
+        None
+    };
+    let window_days = days.clamp(1, 365);
+    let cfg = load_config();
+    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let cutoff = Utc::now() - chrono::Duration::days(window_days as i64);
+
+    // Collect independent report data in parallel (offline-only quotas, cached events, full guard log)
+    let (cost, quotas, memory, guard_events, orphans) = std::thread::scope(|s| {
+        let cfg_ref = &cfg;
+        let home_ref = &home;
+        let h_cost = s.spawn(move || analyze_costs(Some(window_days)));
+        let h_quotas = s.spawn(move || {
+            crate::quota::collect_subscription_quotas_in(home_ref, cfg_ref, &[], Utc::now(), false)
+        });
+        let h_mem = s.spawn(|| get_memory_overview_cached(&[], Duration::from_secs(30)));
+        let h_guard = s.spawn(move || {
+            read_guard_events(0)
+                .into_iter()
+                .filter(|e| e.timestamp >= cutoff)
+                .collect::<Vec<_>>()
+        });
+        let h_orphans = s.spawn(scan_orphan_processes);
+        (
+            h_cost.join().unwrap_or_else(|_| analyze_costs(Some(window_days))),
+            h_quotas.join().unwrap_or_default(),
+            h_mem.join().unwrap_or_else(|_| crate::memory::MemoryOverview {
+                projects: vec![],
+                total_projects: 0,
+                total_sources: 0,
+                total_hallucinations: 0,
+                total_conflicts: 0,
+            }),
+            h_guard.join().unwrap_or_default(),
+            h_orphans.join().unwrap_or_default(),
+        )
+    });
+
+    let project_paths: Vec<std::path::PathBuf> = memory
+        .projects
+        .iter()
+        .filter(|p| !p.is_global)
+        .map(|p| std::path::PathBuf::from(&p.path))
+        .filter(|p| p.is_dir())
+        .take(8)
+        .collect();
+    let audit = run_audit_multi(&project_paths);
+
+    let norm_fmt = if format.eq_ignore_ascii_case("html") {
+        "html"
+    } else {
+        "markdown"
+    };
+    let generated_at = Utc::now().to_rfc3339();
+    let blocked_count = guard_events
+        .iter()
+        .filter(|e| e.decision == GuardDecision::Block)
+        .count();
+    let high_audit = audit
+        .findings
+        .iter()
+        .filter(|f| matches!(f.severity, Severity::Critical | Severity::High))
+        .count();
+    let med_audit = audit
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Medium)
+        .count();
+    let real_projects: Vec<_> = memory.projects.iter().filter(|p| !p.is_global).collect();
+    let avg_trust = if real_projects.is_empty() {
+        100
+    } else {
+        real_projects
+            .iter()
+            .map(|p| p.trust_score as usize)
+            .sum::<usize>()
+            / real_projects.len()
+    };
+
+    let top_findings: Vec<(String, String, String)> = audit
+        .findings
+        .iter()
+        .filter(|f| matches!(f.severity, Severity::Critical | Severity::High | Severity::Medium))
+        .take(10)
+        .map(|f| (format!("{:?}", f.severity), f.title.clone(), f.target.clone()))
+        .collect();
+
+    let content = if norm_fmt == "html" {
+        render_html_report(
+            window_days,
+            &generated_at,
+            &cfg,
+            &cost,
+            high_audit,
+            med_audit,
+            blocked_count,
+            avg_trust,
+            memory.total_projects,
+            memory.total_hallucinations + memory.total_conflicts,
+            orphans.len(),
+            quotas.len(),
+            &top_findings,
+        )
+    } else {
+        render_markdown_report(
+            window_days,
+            &generated_at,
+            &cfg,
+            &cost,
+            high_audit,
+            med_audit,
+            blocked_count,
+            avg_trust,
+            memory.total_projects,
+            memory.total_hallucinations + memory.total_conflicts,
+            orphans.len(),
+            quotas.len(),
+            &top_findings,
+        )
+    };
+
+    let written_path = if let Some(path) = safe_out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(&path, &content)?;
+        Some(path.display().to_string())
+    } else {
+        None
+    };
+
+    let summary = format!(
+        "近 {window_days} 天 AI 消耗 {} · 缓存省 {} · 高危审计 {high_audit} · 护栏拦截 {blocked_count} · 记忆均分 {avg_trust}",
+        fmt_money(cost.total.cost_usd, &cfg),
+        fmt_money(cost.total.cache_savings_usd, &cfg)
+    );
+
+    Ok(WeeklyReportResult {
+        format: norm_fmt.into(),
+        days: window_days,
+        generated_at,
+        content,
+        written_path,
+        summary,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_markdown_report(
+    days: u32,
+    generated_at: &str,
+    cfg: &CageConfig,
+    cost: &CostReport,
+    high_audit: usize,
+    med_audit: usize,
+    blocked_count: usize,
+    avg_trust: usize,
+    total_projects: usize,
+    total_memory_issues: usize,
+    orphan_count: usize,
+    quota_count: usize,
+    top_findings: &[(String, String, String)],
+) -> String {
+    let mut md = format!(
+        "# Cage 安全与 AI 成本周报 · 近 {days} 天\n\n- 生成时间：`{generated_at}`\n- 总消耗：**{}** · Prompt Cache 节省 **{}** · {} 轮对话\n- 安全态势：高危/严重审计 **{}** · 中危 **{}** · 护栏拦截 **{}** · 孤儿进程 **{}**\n- 项目记忆：**{}** 个项目 · 平均可信度 **{} / 100** · 待处理漂移/冲突 **{}**\n- 已追踪订阅配额：**{}** 项\n\n",
+        fmt_money(cost.total.cost_usd, cfg),
+        fmt_money(cost.total.cache_savings_usd, cfg),
+        cost.total.turns,
+        high_audit,
+        med_audit,
+        blocked_count,
+        orphan_count,
+        total_projects,
+        avg_trust,
+        total_memory_issues,
+        quota_count,
+    );
+
+    if !cost.by_source.is_empty() {
+        md.push_str("## 按 Agent 消耗分布\n\n| Agent | 消耗 | 会话数 | 对话轮数 |\n| --- | ---: | ---: | ---: |\n");
+        for s in &cost.by_source {
+            md.push_str(&format!(
+                "| {} | {} | {} | {} |\n",
+                escape_md_cell(&s.source),
+                fmt_money(s.usage.cost_usd, cfg),
+                s.sessions,
+                s.usage.turns
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !cost.by_project.is_empty() {
+        md.push_str("## Top 项目消耗\n\n| 项目 | 消耗 | 轮数 | 缓存节省 |\n| --- | ---: | ---: | ---: |\n");
+        for p in cost.by_project.iter().take(10) {
+            md.push_str(&format!(
+                "| `{}` | {} | {} | {} |\n",
+                escape_md_cell(&p.project),
+                fmt_money(p.usage.cost_usd, cfg),
+                p.usage.turns,
+                fmt_money(p.usage.cache_savings_usd, cfg)
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !cost.top_sessions.is_empty() {
+        md.push_str("## 高耗能会话诊断\n\n| 项目 | Agent | 模型 | 消耗 | 轮数 | 诊断 |\n| --- | --- | --- | ---: | ---: | --- |\n");
+        for s in cost.top_sessions.iter().take(10) {
+            md.push_str(&format!(
+                "| `{}` | {} | `{}` | {} | {} | {} |\n",
+                escape_md_cell(&s.project),
+                escape_md_cell(&s.source),
+                escape_md_cell(&s.model),
+                fmt_money(s.cost_usd, cfg),
+                s.turns,
+                escape_md_cell(&s.diagnosis_code)
+            ));
+        }
+        md.push('\n');
+    }
+
+    if !top_findings.is_empty() {
+        md.push_str("## 重点安全体检项\n\n| 级别 | 标题 | 目标 |\n| --- | --- | --- |\n");
+        for (sev, title, target) in top_findings {
+            md.push_str(&format!(
+                "| {} | {} | `{}` |\n",
+                escape_md_cell(sev),
+                escape_md_cell(title),
+                escape_md_cell(target)
+            ));
+        }
+        md.push('\n');
+    }
+
+    md
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_html_report(
+    days: u32,
+    generated_at: &str,
+    cfg: &CageConfig,
+    cost: &CostReport,
+    high_audit: usize,
+    med_audit: usize,
+    blocked_count: usize,
+    avg_trust: usize,
+    total_projects: usize,
+    total_memory_issues: usize,
+    orphan_count: usize,
+    quota_count: usize,
+    top_findings: &[(String, String, String)],
+) -> String {
+    let mut source_rows = String::new();
+    for s in &cost.by_source {
+        source_rows.push_str(&format!(
+            "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+            escape_html(&s.source),
+            escape_html(&fmt_money(s.usage.cost_usd, cfg)),
+            s.sessions,
+            s.usage.turns
+        ));
+    }
+    let mut proj_rows = String::new();
+    for p in cost.by_project.iter().take(10) {
+        proj_rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+            escape_html(&p.project),
+            escape_html(&fmt_money(p.usage.cost_usd, cfg)),
+            p.usage.turns,
+            escape_html(&fmt_money(p.usage.cache_savings_usd, cfg))
+        ));
+    }
+    let mut session_rows = String::new();
+    for s in cost.top_sessions.iter().take(10) {
+        session_rows.push_str(&format!(
+            "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
+            escape_html(&s.project),
+            escape_html(&s.source),
+            escape_html(&s.model),
+            escape_html(&fmt_money(s.cost_usd, cfg)),
+            s.turns,
+            escape_html(&s.diagnosis_code)
+        ));
+    }
+    let mut finding_rows = String::new();
+    for (sev, title, target) in top_findings {
+        finding_rows.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
+            escape_html(sev),
+            escape_html(title),
+            escape_html(target)
+        ));
+    }
+    let source_section = if source_rows.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>按 Agent 消耗分布</h2><table><thead><tr><th>Agent</th><th class=\"num\">消耗</th><th class=\"num\">会话</th><th class=\"num\">轮数</th></tr></thead><tbody>{source_rows}</tbody></table>")
+    };
+    let proj_section = if proj_rows.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>Top 项目消耗</h2><table><thead><tr><th>项目</th><th class=\"num\">消耗</th><th class=\"num\">轮数</th><th class=\"num\">缓存节省</th></tr></thead><tbody>{proj_rows}</tbody></table>")
+    };
+    let sessions_section = if session_rows.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>高耗能会话诊断</h2><table><thead><tr><th>项目</th><th>Agent</th><th>模型</th><th class=\"num\">消耗</th><th class=\"num\">轮数</th><th>诊断</th></tr></thead><tbody>{session_rows}</tbody></table>")
+    };
+    let findings_section = if finding_rows.is_empty() {
+        String::new()
+    } else {
+        format!("<h2>重点安全体检项</h2><table><thead><tr><th>级别</th><th>问题</th><th>目标</th></tr></thead><tbody>{finding_rows}</tbody></table>")
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Cage 安全与 AI 成本周报</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; color: #1d1d1f; background: #f5f5f7; margin: 0; padding: 32px; }}
+  .wrap {{ max-width: 920px; margin: 0 auto; background: #fff; border-radius: 14px; padding: 28px 32px; box-shadow: 0 2px 12px rgba(0,0,0,0.06); }}
+  h1 {{ font-size: 22px; margin: 0 0 6px; }}
+  .meta {{ color: #6e6e73; font-size: 13px; margin-bottom: 22px; }}
+  .grid {{ display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 24px; }}
+  .kpi {{ background: #f5f5f7; border-radius: 10px; padding: 14px; }}
+  .kpi .k {{ font-size: 12px; color: #6e6e73; }}
+  .kpi .v {{ font-size: 20px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }}
+  h2 {{ font-size: 15px; margin: 22px 0 10px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+  th, td {{ text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e5ea; }}
+  th {{ color: #6e6e73; font-weight: 600; }}
+  .num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Cage 安全与 AI 成本周报 · 近 {days} 天</h1>
+  <div class="meta">生成时间 {} · 订阅配额追踪 {quota_count} 项 · 孤儿进程 {orphan_count}</div>
+  <div class="grid">
+    <div class="kpi"><div class="k">总消耗</div><div class="v">{}</div></div>
+    <div class="kpi"><div class="k">缓存节省</div><div class="v">{}</div></div>
+    <div class="kpi"><div class="k">高危审计 / 拦截</div><div class="v">{high_audit} / {blocked_count}</div></div>
+    <div class="kpi"><div class="k">记忆均分 · {total_projects} 项目</div><div class="v">{avg_trust} / 100</div></div>
+  </div>
+  <div class="meta">中危审计 {med_audit} · 记忆漂移/冲突 {total_memory_issues} · 累计对话 {} 轮</div>
+  {source_section}
+  {proj_section}
+  {sessions_section}
+  {findings_section}
+</div>
+</body>
+</html>
+"#,
+        escape_html(generated_at),
+        escape_html(&fmt_money(cost.total.cost_usd, cfg)),
+        escape_html(&fmt_money(cost.total.cache_savings_usd, cfg)),
+        cost.total.turns
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_markdown_and_escaped_html_reports() {
+        let cfg = CageConfig::default();
+        let cost = CostReport {
+            days_window: Some(7),
+            files_scanned: 1,
+            total: Default::default(),
+            by_day: vec![],
+            by_model: vec![],
+            by_project: vec![crate::cost::ProjectCostRow {
+                project: "<script>alert(1)</script>".into(),
+                usage: Default::default(),
+            }],
+            by_source: vec![],
+            top_sessions: vec![],
+            notes: vec![],
+        };
+        let findings = vec![(
+            "Critical".to_string(),
+            "未忽略 .env".to_string(),
+            "/repo/.env".to_string(),
+        )];
+        let md = render_markdown_report(7, "2026-12-01T00:00:00Z", &cfg, &cost, 1, 2, 3, 94, 4, 0, 1, 2, &findings);
+        assert!(md.contains("Cage 安全与 AI 成本周报"));
+        assert!(md.contains("94 / 100"));
+        assert!(md.contains("重点安全体检项"));
+
+        let html = render_html_report(7, "2026-12-01T00:00:00Z", &cfg, &cost, 1, 2, 3, 94, 4, 0, 1, 2, &findings);
+        assert!(html.contains("<!doctype html>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("重点安全体检项"));
+    }
+
+    #[test]
+    fn generate_weekly_report_rejects_symlinks_and_sensitive_targets() {
+        let base = std::env::temp_dir().join(format!("cage_rep_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let victim = base.join("victim.md");
+        fs::write(&victim, "KEEP\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let sym = base.join("sym_report.md");
+            std::os::unix::fs::symlink(&victim, &sym).unwrap();
+            assert!(generate_weekly_report(7, "md", Some(&sym)).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP\n");
+        }
+
+        assert!(generate_weekly_report(7, "md", Some(&base.join(".zshrc"))).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+}

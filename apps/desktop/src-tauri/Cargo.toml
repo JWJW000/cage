@@ -1,6 +1,6 @@
 [package]
 name = "cage-desktop"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Cage — Native Menubar Runtime Guardian & Dev Control Plane"
 authors = ["cage contributors"]
@@ -23,6 +23,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0
 
 [profile.release]
 opt-level = "z"

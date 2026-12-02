@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   ArrowUpCircle,
   Bell,
@@ -12,11 +12,13 @@ import {
   Trash2,
 } from "lucide-react";
 import { LlmHubPanel } from "../components/LlmHubPanel";
+import { MacPopUpButton } from "../components/ui/MacPopUpButton";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
   AppUpdateInfo,
   CageConfig,
+  InstalledApp,
   LicenseState,
   LlmFetchModelsResult,
   LlmPresetDef,
@@ -30,7 +32,7 @@ import type {
 import { fmtBytes } from "../utils";
 
 export type ThemeMode = "system" | "dark" | "light";
-export type SettingsTab = "general" | "llm";
+export type SettingsTab = "general" | "billing" | "llm";
 
 interface Props {
   activeTab: SettingsTab;
@@ -61,6 +63,24 @@ interface Props {
   cageCliPath: string | null;
   installingCli: boolean;
   onInstallCli: () => void;
+  availableTerminals?: InstalledApp[];
+}
+
+function terminalDisplayLabel(app: InstalledApp): string {
+  switch (app.id) {
+    case "ghostty":
+      return "Ghostty";
+    case "iterm2":
+      return "iTerm2";
+    case "warp":
+      return "Warp";
+    case "wezterm":
+      return "WezTerm";
+    case "terminal":
+      return "终端";
+    default:
+      return app.name;
+  }
 }
 
 export function SettingsView({
@@ -92,8 +112,10 @@ export function SettingsView({
   cageCliPath,
   installingCli,
   onInstallCli,
+  availableTerminals = [],
 }: Props) {
   const [keyInput, setKeyInput] = useState("");
+  const [rootsDraft, setRootsDraft] = useState(config.memory_watch_roots.join(", "));
   const [showPricingForm, setShowPricingForm] = useState(false);
   const [pricingPattern, setPricingPattern] = useState("");
   const [pricingInput, setPricingInput] = useState("");
@@ -102,12 +124,28 @@ export function SettingsView({
   const [pricingCacheWrite, setPricingCacheWrite] = useState("");
   const pricingOverrides = config.custom_model_pricing ?? [];
   const effFx = config.fx_rate * config.group_multiplier;
+  const isCny = config.currency !== "USD";
   const hub = config.llm_hub;
   const enabledProviderCount = hub?.providers.filter((p) => p.enabled).length ?? 0;
   const activeDef = hub?.default_model;
   const activeDefProvider = activeDef
     ? hub?.providers.find((p) => p.id === activeDef.provider_id)
     : null;
+
+  const syncedRootsKey = config.memory_watch_roots.join(", ");
+  useEffect(() => {
+    setRootsDraft(syncedRootsKey);
+  }, [syncedRootsKey]);
+
+  const commitWatchRoots = () => {
+    const nextRoots = rootsDraft
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (nextRoots.join(", ") !== syncedRootsKey) {
+      onSaveConfig({ ...config, memory_watch_roots: nextRoots });
+    }
+  };
 
   return (
     <div className="settings-shell">
@@ -116,14 +154,18 @@ export function SettingsView({
           value={activeTab}
           onChange={onTabChange}
           options={[
-            { value: "general", label: "通用" },
+            { value: "general", label: "通用与通知" },
+            {
+              value: "billing",
+              label: pricingOverrides.length ? `预算与定价 · ${pricingOverrides.length}` : "预算与定价",
+            },
             {
               value: "llm",
               label: hub?.providers.length ? `模型服务 · ${hub.providers.length}` : "模型服务",
             },
           ]}
         />
-        {activeTab === "general" && activeDef && activeDefProvider && (
+        {activeTab !== "llm" && activeDef && activeDefProvider && (
           <button className="btn ghost sm" onClick={() => onTabChange("llm")}>
             <Sparkles size={12} style={{ color: "var(--accent)" }} />
             <span className="mono" style={{ fontSize: 11.5 }}>
@@ -144,33 +186,9 @@ export function SettingsView({
           onTestProvider={onTestLlmProvider}
           onOpenExternalUrl={onOpenExternalUrl}
         />
-      ) : (
+      ) : activeTab === "billing" ? (
         <div className="settings-stack">
-          {/* Group 1: General */}
-          <div>
-            <div className="group-caption">外观与启动</div>
-            <div className="inset-group">
-              <div className="list-row">
-                <div style={{ fontWeight: 500 }}>外观</div>
-                <SegmentedControl<ThemeMode>
-                  value={theme}
-                  onChange={onThemeChange}
-                  options={[
-                    { value: "system", label: "跟随系统" },
-                    { value: "dark", label: "深色" },
-                    { value: "light", label: "浅色" },
-                  ]}
-                />
-              </div>
-
-              <div className="list-row">
-                <div style={{ fontWeight: 500 }}>开机自启</div>
-                <MacToggle checked={autostart} onChange={onToggleAutostart} />
-              </div>
-            </div>
-          </div>
-
-          {/* Group 2: Billing & Budget */}
+          {/* Billing & Budget */}
           <div>
             <div className="group-caption">账单与预算</div>
             <div className="inset-group">
@@ -241,7 +259,14 @@ export function SettingsView({
               </div>
 
               <div className="list-row">
-                <div style={{ fontWeight: 500 }}>每月预算</div>
+                <div>
+                  <div style={{ fontWeight: 500 }}>每月预算</div>
+                  {isCny && (
+                    <div className="muted mono" style={{ fontSize: 11.5 }}>
+                      ≈ ¥{(config.monthly_budget_usd * effFx).toFixed(0)}
+                    </div>
+                  )}
+                </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <span className="muted mono">$</span>
                   <input
@@ -260,7 +285,14 @@ export function SettingsView({
               </div>
 
               <div className="list-row">
-                <div style={{ fontWeight: 500 }}>5 小时窗口上限</div>
+                <div>
+                  <div style={{ fontWeight: 500 }}>5 小时窗口上限</div>
+                  {isCny && (
+                    <div className="muted mono" style={{ fontSize: 11.5 }}>
+                      ≈ ¥{(config.block_limit_usd * effFx).toFixed(0)}
+                    </div>
+                  )}
+                </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <span className="muted mono">$</span>
                   <input
@@ -278,10 +310,50 @@ export function SettingsView({
                   />
                 </div>
               </div>
+
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>预算超限熔断</div>
+                <SegmentedControl
+                  value={config.budget_guard_mode ?? "off"}
+                  onChange={(mode) => onSaveConfig({ ...config, budget_guard_mode: mode })}
+                  options={[
+                    { value: "off", label: "关闭" },
+                    { value: "warn", label: "软提醒" },
+                    { value: "block", label: "阻断" },
+                  ]}
+                />
+              </div>
+
+              <div className="list-row">
+                <div>
+                  <div style={{ fontWeight: 500 }}>单会话提醒阈值</div>
+                  {isCny && (
+                    <div className="muted mono" style={{ fontSize: 11.5 }}>
+                      ≈ ¥{((config.session_cost_warn_usd ?? 5) * effFx).toFixed(1)}
+                    </div>
+                  )}
+                </div>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span className="muted mono">$</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    className="mac-input mono"
+                    style={{ width: 84, textAlign: "right" }}
+                    value={config.session_cost_warn_usd ?? 5}
+                    onChange={(e) => {
+                      const v = parseFloat(e.target.value);
+                      if (!Number.isNaN(v) && v >= 0) {
+                        onSaveConfig({ ...config, session_cost_warn_usd: v });
+                      }
+                    }}
+                  />
+                </div>
+              </div>
             </div>
           </div>
 
-          {/* Group 2b: Custom Model Pricing Overrides */}
+          {/* Custom Model Pricing Overrides */}
           <div>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
               <span className="group-caption" style={{ paddingBottom: 0 }}>
@@ -419,10 +491,36 @@ export function SettingsView({
               )}
             </div>
           </div>
-
-          {/* Group 3: Models & Memory */}
+        </div>
+      ) : (
+        <div className="settings-stack">
+          {/* Group 1: Appearance & Startup */}
           <div>
-            <div className="group-caption">模型与记忆</div>
+            <div className="group-caption">外观与启动</div>
+            <div className="inset-group">
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>外观</div>
+                <SegmentedControl<ThemeMode>
+                  value={theme}
+                  onChange={onThemeChange}
+                  options={[
+                    { value: "system", label: "跟随系统" },
+                    { value: "dark", label: "深色" },
+                    { value: "light", label: "浅色" },
+                  ]}
+                />
+              </div>
+
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>开机自启</div>
+                <MacToggle checked={autostart} onChange={onToggleAutostart} />
+              </div>
+            </div>
+          </div>
+
+          {/* Group 2: Models & Watch Roots */}
+          <div>
+            <div className="group-caption">模型与扫描目录</div>
             <div className="inset-group">
               <div className="list-row clickable" onClick={() => onTabChange("llm")}>
                 <div>
@@ -442,31 +540,71 @@ export function SettingsView({
                 <ChevronRight size={14} className="muted" />
               </div>
 
-              <div className="list-row">
+              <div className="list-row" style={{ gap: 10 }}>
                 <div style={{ fontWeight: 500 }}>额外扫描目录</div>
                 <input
                   className="mac-input mono"
-                  style={{ width: "min(240px, 100%)" }}
-                  placeholder="~/my-repos, ~/lab"
-                  value={config.memory_watch_roots.join(", ")}
-                  onChange={(e) =>
-                    onSaveConfig({
-                      ...config,
-                      memory_watch_roots: e.target.value
-                        .split(",")
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    })
-                  }
+                  style={{ width: "min(280px, 100%)" }}
+                  placeholder="多个目录以逗号分隔，例如 ~/my-repos, ~/lab"
+                  title="失焦或按回车保存"
+                  value={rootsDraft}
+                  onChange={(e) => setRootsDraft(e.target.value)}
+                  onBlur={commitWatchRoots}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      commitWatchRoots();
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
                 />
               </div>
             </div>
           </div>
 
-          {/* Group 4: Notifications & CLI */}
+          {/* Group 3: Notifications & CLI */}
           <div>
             <div className="group-caption">通知与命令行</div>
             <div className="inset-group">
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>默认终端</div>
+                <MacPopUpButton
+                  value={config.preferred_terminal ?? "auto"}
+                  options={[
+                    { value: "auto", label: "自动检测" },
+                    ...availableTerminals.map((t) => ({
+                      value: t.id,
+                      label: terminalDisplayLabel(t),
+                    })),
+                  ]}
+                  onChange={(v) => onSaveConfig({ ...config, preferred_terminal: v })}
+                />
+              </div>
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>桌面端实时审批</div>
+                <MacToggle
+                  checked={config.interactive_approval ?? true}
+                  onChange={(v) => onSaveConfig({ ...config, interactive_approval: v })}
+                />
+              </div>
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>通知过滤</div>
+                <SegmentedControl
+                  value={config.notify_filter ?? "all"}
+                  onChange={(v) => onSaveConfig({ ...config, notify_filter: v })}
+                  options={[
+                    { value: "all", label: "全部" },
+                    { value: "approvals", label: "仅审批" },
+                    { value: "off", label: "静音" },
+                  ]}
+                />
+              </div>
+              <div className="list-row">
+                <div style={{ fontWeight: 500 }}>提示音</div>
+                <MacToggle
+                  checked={config.notify_sound ?? true}
+                  onChange={(v) => onSaveConfig({ ...config, notify_sound: v })}
+                />
+              </div>
               <div className="list-row">
                 <div style={{ fontWeight: 500 }}>高危命令拦截通知</div>
                 <MacToggle
@@ -506,7 +644,7 @@ export function SettingsView({
             </div>
           </div>
 
-          {/* Group 5: Software Update */}
+          {/* Group 4: Software Update */}
           <div>
             <div className="group-caption">软件更新</div>
             <div className="inset-group">
@@ -515,7 +653,7 @@ export function SettingsView({
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 500 }}>当前版本</span>
                     <span className="mono" style={{ fontWeight: 600 }}>
-                      v{updateInfo?.current_version ?? "0.5.0"}
+                      v{updateInfo?.current_version ?? "0.6.0"}
                     </span>
                     {updateInfo &&
                       (updateInfo.has_update ? (
@@ -598,7 +736,7 @@ export function SettingsView({
             </div>
           </div>
 
-          {/* Group 6: License */}
+          {/* Group 5: License */}
           <div>
             <div className="group-caption">授权</div>
             <div className="inset-group">

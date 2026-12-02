@@ -1,5 +1,7 @@
 use crate::memory::{get_memory_overview_cached, inspect_project_memory};
-use crate::memory_graph::{render_graph_report_markdown, trace_code_impact};
+use crate::memory_graph::{
+    analyze_git_diff_impact, render_graph_report_markdown, trace_code_impact,
+};
 use crate::memory_qa::query_project_memory;
 use crate::{CageError, Result};
 use serde_json::{json, Value};
@@ -19,6 +21,14 @@ pub fn serve_stdio() -> Result<()> {
 }
 
 pub fn serve_reader_writer<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<()> {
+    serve_jsonrpc_loop(reader, writer, handle_jsonrpc_message)
+}
+
+pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Option<Value>>(
+    reader: &mut R,
+    writer: &mut W,
+    mut handler: F,
+) -> Result<()> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -32,7 +42,10 @@ pub fn serve_reader_writer<R: BufRead, W: Write>(reader: &mut R, writer: &mut W)
         }
 
         // Support optional Content-Length framed transport as well as standard newline-delimited JSON
-        let payload = if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+        let payload = if let Some(rest) = trimmed
+            .strip_prefix("Content-Length:")
+            .or_else(|| trimmed.strip_prefix("content-length:"))
+        {
             let len: usize = rest.trim().parse().unwrap_or(0);
             loop {
                 line.clear();
@@ -60,7 +73,7 @@ pub fn serve_reader_writer<R: BufRead, W: Write>(reader: &mut R, writer: &mut W)
             }
         };
 
-        if let Some(resp) = handle_jsonrpc_message(&req) {
+        if let Some(resp) = handler(&req) {
             write_json_line(writer, &resp)?;
         }
     }
@@ -75,7 +88,7 @@ fn write_json_line<W: Write>(writer: &mut W, val: &Value) -> Result<()> {
     Ok(())
 }
 
-fn jsonrpc_ok(id: Value, result: Value) -> Value {
+pub(crate) fn jsonrpc_ok(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -83,7 +96,7 @@ fn jsonrpc_ok(id: Value, result: Value) -> Value {
     })
 }
 
-fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+pub(crate) fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
     json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -267,6 +280,74 @@ pub fn mcp_tool_definitions() -> Value {
                 "required": ["project_path"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "analyze_git_diff_impact",
+            "description": "Analyze the aggregated 1-3 hop blast radius, touched God Nodes, related verified memory rules, and potentially stale docs for uncommitted working-tree changes or commits since an optional base_ref.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local Git repository root."
+                    },
+                    "base_ref": {
+                        "type": "string",
+                        "description": "Optional git base ref (e.g. 'main' or 'HEAD~3'). Omit to analyze uncommitted working-tree changes."
+                    }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_worktree_collisions",
+            "description": "Scan parallel Git worktrees across local repositories (or a specific project_path) to detect active multi-agent file collisions, 1-hop dependency overlaps, and missing .env files before editing contested files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional absolute path to a specific Git repository or worktree."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "search_past_sessions",
+            "description": "Cross-agent episodic memory search across past Claude Code, Codex CLI, OpenCode, Gemini CLI, and Cursor session transcripts. Returns DLP-redacted excerpts showing how a problem or module was previously handled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords, error messages, file names, or concepts to search across past sessions."
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional agent filter: claude | codex | opencode | gemini | cursor."
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "Optional substring filter on project path."
+                    },
+                    "days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 365,
+                        "description": "Optional lookback window in days (default 30)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "description": "Maximum number of matching sessions to return (default 8)."
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -279,7 +360,7 @@ fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| CageError::Command(format!("Missing required string argument: {key}")))
 }
 
-fn execute_tool(name: &str, args: &Value) -> Result<String> {
+pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
     match name {
         "list_projects" => {
             let overview = get_memory_overview_cached(&[], Duration::from_secs(45));
@@ -525,6 +606,162 @@ fn execute_tool(name: &str, args: &Value) -> Result<String> {
             }
             Ok(out)
         }
+        "analyze_git_diff_impact" => {
+            let project_path = require_str(args, "project_path")?;
+            let base_ref = args.get("base_ref").and_then(|v| v.as_str());
+            let report = analyze_git_diff_impact(project_path, base_ref)?;
+            let mut out = format!(
+                "# Git Diff Blast Radius · `{}`\n\n- Overall Risk: **{}** ({})\n- Changed Files: **{}** · God Nodes Touched: **{}** · Blast Radius: **{}** ({} direct · {} transitive)\n",
+                report.base_ref,
+                report.overall_risk_level.to_ascii_uppercase(),
+                report.risk_summary,
+                report.changed_files.len(),
+                report.god_nodes_touched,
+                report.total_blast_radius,
+                report.direct_dependents.len(),
+                report.transitive_dependents.len()
+            );
+            if !report.changed_files.is_empty() {
+                out.push_str("\n## Changed Files\n");
+                for c in report.changed_files.iter().take(25) {
+                    out.push_str(&format!(
+                        "- `[{}]` `{}` (`{}`{} · {} direct dependents)\n",
+                        c.git_status,
+                        c.path,
+                        c.community_label,
+                        if c.is_god_node { " · GOD NODE" } else { "" },
+                        c.direct_dependents_count
+                    ));
+                }
+            }
+            if !report.direct_dependents.is_empty() {
+                out.push_str("\n## Direct Dependents (Hop 1)\n");
+                for n in report.direct_dependents.iter().take(20) {
+                    out.push_str(&format!(
+                        "- `{}` (`{}` · via `{}`)\n",
+                        n.path, n.community_label, n.via
+                    ));
+                }
+            }
+            if !report.stale_doc_hints.is_empty() {
+                out.push_str("\n## Documentation Review Hints\n");
+                for h in &report.stale_doc_hints {
+                    out.push_str(&format!("- `{}`: {}\n", h.doc_path, h.reason));
+                }
+            }
+            if !report.related_facts.is_empty() {
+                out.push_str("\n## Related Verified Constraints\n");
+                for f in &report.related_facts {
+                    let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
+                    out.push_str(&format!(
+                        "- `[{}]` {} (`{}{}`)\n",
+                        f.status, f.title, f.source_label, ln
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        "get_worktree_collisions" => {
+            let extra: Vec<std::path::PathBuf> = args
+                .get("project_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| vec![std::path::PathBuf::from(s)])
+                .unwrap_or_default();
+            let report = crate::worktrees::scan_worktrees(&extra, false);
+            let mut out = format!(
+                "# Worktree Collision Radar\n\n- Repos: **{}** ({} multi-worktree) · Total worktrees: **{}** · Collisions: **{}** ({} critical) · Missing `.env`: **{}**\n",
+                report.total_repos,
+                report.multi_worktree_repos,
+                report.total_worktrees,
+                report.collision_count,
+                report.critical_collisions,
+                report.missing_env_count
+            );
+            if report.collisions.is_empty() {
+                out.push_str("\nNo active cross-worktree file collisions detected.\n");
+            } else {
+                out.push_str("\n## Active Collisions\n");
+                for c in report.collisions.iter().take(20) {
+                    out.push_str(&format!(
+                        "- **[{} · {}]** `{}` ({}) — {}\n",
+                        c.severity.to_ascii_uppercase(),
+                        c.repo_name,
+                        c.file_path,
+                        c.worktrees.join(" vs "),
+                        c.detail
+                    ));
+                }
+            }
+            for repo in report.repos.iter().filter(|r| r.worktrees.len() >= 2).take(10) {
+                out.push_str(&format!("\n## {} ({} worktrees)\n", repo.repo_name, repo.worktrees.len()));
+                for wt in &repo.worktrees {
+                    let agents: Vec<&str> = wt
+                        .active_sessions
+                        .iter()
+                        .map(|s| s.agent_name.as_str())
+                        .collect();
+                    let env_note = if wt.missing_env_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · missing {}", wt.missing_env_files.join(", "))
+                    };
+                    out.push_str(&format!(
+                        "- `{}` (`{}`) · {} dirty · agents: {}{env_note}\n",
+                        wt.name,
+                        wt.branch,
+                        wt.dirty_count,
+                        if agents.is_empty() {
+                            "none".into()
+                        } else {
+                            agents.join(", ")
+                        }
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        "search_past_sessions" => {
+            let query = require_str(args, "query")?;
+            let agent = args.get("agent").and_then(|v| v.as_str());
+            let project = args.get("project").and_then(|v| v.as_str());
+            let days = args
+                .get("days")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 365) as u32)
+                .or(Some(30));
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 20))
+                .unwrap_or(8);
+            let res = crate::transcripts::search_session_transcripts(
+                query, agent, project, days, limit,
+            );
+            let mut out = format!(
+                "# Past Session Search · `{}`\n\n- Scanned {} transcript files in {} ms · {} matching sessions\n",
+                res.query, res.total_files_scanned, res.latency_ms, res.total_hits
+            );
+            if res.hits.is_empty() {
+                out.push_str("\nNo matching past sessions found.\n");
+            } else {
+                for (idx, h) in res.hits.iter().enumerate() {
+                    out.push_str(&format!(
+                        "\n## {}. {} · `{}` (`{}` · {})\n- Session ID: `{}` · Matched turns: {}\n> {}\n",
+                        idx + 1,
+                        h.agent_name,
+                        h.project,
+                        h.model.as_deref().unwrap_or("—"),
+                        h.timestamp,
+                        h.session_id,
+                        h.matched_turns,
+                        h.snippet
+                    ));
+                }
+            }
+            Ok(out)
+        }
         other => Err(CageError::NotFound(format!("Unknown MCP tool: {other}"))),
     }
 }
@@ -580,7 +817,7 @@ mod tests {
         // Notification produced no response -> 5 responses total
         assert_eq!(responses.len(), 5);
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "cage");
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 9);
 
         let impact_txt = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(impact_txt.contains("src/core.rs"));

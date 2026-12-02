@@ -258,6 +258,9 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
 
     let allowed_exact = [
         home.join(".claude.json"),
+        home.join(".claude").join(".credentials.json"),
+        home.join(".config").join("cage").join("config.json"),
+        home.join(".local").join("share").join("opencode").join("auth.json"),
         home.join(".aws").join("credentials"),
         home.join(".npmrc"),
         home.join(".pypirc"),
@@ -456,6 +459,9 @@ fn compute_security_score(findings: &[AuditFinding]) -> u8 {
 pub fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
     let sensitive_files = [
         (home.join(".claude.json"), "Claude Code 会话与配置", Severity::Medium),
+        (home.join(".claude").join(".credentials.json"), "Claude Code OAuth 凭据", Severity::High),
+        (home.join(".config").join("cage").join("config.json"), "Cage 配置与模型密钥", Severity::High),
+        (home.join(".local").join("share").join("opencode").join("auth.json"), "OpenCode 认证凭据", Severity::High),
         (home.join(".aws").join("credentials"), "AWS 凭据文件", Severity::Medium),
         (home.join(".npmrc"), "npm 认证配置", Severity::Medium),
         (home.join(".pypirc"), "PyPI 认证配置", Severity::Medium),
@@ -930,6 +936,10 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             }
         }
 
+        if is_env && in_git_repo && is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
+            continue;
+        }
+
         let mut file_hits = 0usize;
         for (idx, line) in content.lines().enumerate() {
             for hit in scan_secret_dlp_hits(line) {
@@ -1029,6 +1039,11 @@ pub fn discover_and_audit_mcp_in(
         if let Ok(val) = text.parse::<toml::Value>() {
             if let Some(map) = val.get("mcp_servers").and_then(|v| v.as_table()) {
                 for (name, cfg) in map {
+                    if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                        || cfg.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        continue;
+                    }
                     let cmd = cfg
                         .get("command")
                         .and_then(|v| v.as_str())
@@ -1123,6 +1138,11 @@ fn collect_audit_json_mcp(
     };
     if let Some(map) = val.get(active_key).and_then(|v| v.as_object()) {
         for (name, cfg) in map {
+            if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+                || cfg.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+            {
+                continue;
+            }
             servers.push(analyze_json_mcp_entry(source, name, cfg, findings));
         }
     }
@@ -1197,10 +1217,26 @@ fn analyze_json_mcp_entry(
         ("stdio".to_string(), format!("{cmd} {}", args.join(" ")))
     };
 
-    let env_map = cfg
+    let mut merged_env = serde_json::Map::new();
+    if let Some(env) = cfg
         .get("env")
         .or_else(|| cfg.get("environment"))
-        .and_then(|v| v.as_object());
+        .and_then(|v| v.as_object())
+    {
+        for (k, v) in env {
+            merged_env.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(headers) = cfg.get("headers").and_then(|v| v.as_object()) {
+        for (k, v) in headers {
+            merged_env.insert(format!("header:{k}"), v.clone());
+        }
+    }
+    let env_map = if merged_env.is_empty() {
+        None
+    } else {
+        Some(&merged_env)
+    };
     let mut risk_flags = Vec::new();
     evaluate_mcp_risks(
         source,
@@ -1506,7 +1542,7 @@ fn audit_agent_telemetry_configs(ai_procs: &[LiveAiProcess], findings: &mut Vec<
     }
 }
 
-fn classify_ai_process(name: &str, cmd: &str) -> Option<String> {
+pub fn classify_ai_process(name: &str, cmd: &str) -> Option<String> {
     let n = name.to_ascii_lowercase();
     let c = cmd.to_ascii_lowercase();
 

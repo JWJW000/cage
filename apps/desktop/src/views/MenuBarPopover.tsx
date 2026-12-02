@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  Activity,
   Bell,
   Check,
   ExternalLink,
@@ -12,10 +13,16 @@ import {
   Trash2,
 } from "lucide-react";
 import { Sparkline } from "../components/charts/Sparkline";
-import { DEMO_SUBSCRIPTION_QUOTAS, DEMO_TRAY_POPOVER_STATE } from "../demoData";
+import {
+  DEMO_LIVE_SESSIONS,
+  DEMO_SUBSCRIPTION_QUOTAS,
+  DEMO_TRAY_POPOVER_STATE,
+} from "../demoData";
 import type {
   AttentionEvent,
+  LiveSessionsReport,
   OrphanCleanupResult,
+  PendingApprovalRequest,
   SubscriptionQuota,
   TrayPopoverState,
 } from "../types";
@@ -57,9 +64,13 @@ export function MenuBarPopover({
   const [quotas, setQuotas] = useState<SubscriptionQuota[]>(() =>
     isDemo ? DEMO_SUBSCRIPTION_QUOTAS : []
   );
+  const [liveSessions, setLiveSessions] = useState<LiveSessionsReport | null>(() =>
+    isDemo ? DEMO_LIVE_SESSIONS : null
+  );
   const [refreshing, setRefreshing] = useState(false);
   const [cleaningOrphans, setCleaningOrphans] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const flashNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -83,6 +94,7 @@ export function MenuBarPopover({
         ]);
         setState(pop);
         setQuotas(q);
+        setLiveSessions(pop.live_sessions ?? null);
       } catch (e) {
         if (!quiet) flashNotice(`刷新失败 · ${String(e)}`);
       } finally {
@@ -113,8 +125,34 @@ export function MenuBarPopover({
           };
         });
       }),
-      listen<number>("cage://attention-changed", () => loadPopover(true)),
-      listen("cage://guard-event", () => loadPopover(true)),
+      listen<number>("cage://attention-changed", () => {
+        if (document.visibilityState === "visible") loadPopover(true);
+      }),
+      listen("cage://guard-event", () => {
+        if (document.visibilityState === "visible") loadPopover(true);
+      }),
+      listen<PendingApprovalRequest>("cage://approval-request", (ev) => {
+        setState((prev) => {
+          if (!prev) return prev;
+          const existing = prev.pending_approvals ?? [];
+          if (existing.some((x) => x.request_id === ev.payload.request_id)) return prev;
+          return {
+            ...prev,
+            pending_approvals: [ev.payload, ...existing],
+          };
+        });
+      }),
+      listen<{ request_id: string }>("cage://approval-resolved", (ev) => {
+        setState((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            pending_approvals: (prev.pending_approvals ?? []).filter(
+              (x) => x.request_id !== ev.payload.request_id
+            ),
+          };
+        });
+      }),
     ])
       .then((fns) => {
         if (cancelled) {
@@ -124,22 +162,89 @@ export function MenuBarPopover({
         }
       })
       .catch(() => {});
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") loadPopover(true);
+    }, 8000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
       unsubs.forEach((u) => u());
     };
   }, [isDemo, isTauri, loadPopover]);
 
-  const handleOpenMainWindow = async () => {
+  const pendingApprovalCount = state?.pending_approvals?.length ?? 0;
+
+  useEffect(() => {
+    if (pendingApprovalCount === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [pendingApprovalCount]);
+
+  const handleResolveApproval = async (req: PendingApprovalRequest, allow: boolean) => {
+    if (isDemo) {
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              pending_approvals: (prev.pending_approvals ?? []).filter(
+                (x) => x.request_id !== req.request_id
+              ),
+            }
+          : prev
+      );
+      flashNotice(allow ? `已放行 · ${req.agent}` : `已拒绝 · ${req.agent}`);
+      return;
+    }
+    try {
+      await invoke<boolean>("resolve_approval_request_cmd", {
+        requestId: req.request_id,
+        allow,
+        reason: null,
+      });
+      setState((prev) =>
+        prev
+          ? {
+              ...prev,
+              pending_approvals: (prev.pending_approvals ?? []).filter(
+                (x) => x.request_id !== req.request_id
+              ),
+            }
+          : prev
+      );
+      flashNotice(allow ? `已放行 · ${req.agent}` : `已拒绝 · ${req.agent}`);
+      await loadPopover(true);
+    } catch (e) {
+      flashNotice(`审批处理失败 · ${String(e)}`);
+    }
+  };
+
+  const handleOpenMainWindow = async (view?: string) => {
     if (isDemo) {
       flashNotice("主窗口已准备就绪");
       return;
     }
     if (!isTauri) return;
     try {
-      await invoke("open_main_window");
+      await invoke("open_main_window", { view: view ?? null });
     } catch (e) {
       flashNotice(`打开主窗口失败 · ${String(e)}`);
+    }
+  };
+
+  const handleFocusLiveSession = async (agentName: string, projectPath: string) => {
+    if (isDemo) {
+      flashNotice(`已聚焦 ${agentName}`);
+      return;
+    }
+    try {
+      const msg = await invoke<string>("focus_live_session_cmd", {
+        agentName,
+        projectPath,
+      });
+      flashNotice(msg);
+    } catch (e) {
+      flashNotice(`聚焦失败 · ${String(e)}`);
     }
   };
 
@@ -261,21 +366,31 @@ export function MenuBarPopover({
 
   const cfg = state?.config;
   const block5h = state?.active_block_5h;
+  const pendingApprovals = state?.pending_approvals ?? [];
   const pendingEvents = (state?.attention_events ?? []).filter((e) => !e.acknowledged);
+  const pendingApprovalProjects = new Set(
+    pendingEvents
+      .filter((e) => e.event_type === "approval_wait")
+      .map((e) => e.project.toLowerCase())
+  );
+  const popoverLiveSessions = (liveSessions?.sessions ?? []).filter(
+    (s) =>
+      !(
+        s.state === "waiting_approval" &&
+        pendingApprovalProjects.has(s.project_name.toLowerCase())
+      )
+  );
   const topQuotas = quotas.slice(0, 2);
 
   return (
     <div className="popover-shell">
-      <header className="popover-header" data-tauri-drag-region>
-        <div className="popover-brand" data-tauri-drag-region>
+      <header className="popover-header">
+        <div className="popover-brand">
           <div className="brand-icon" style={{ width: 20, height: 20, borderRadius: 5 }}>
             <Shield size={11} strokeWidth={2.4} />
           </div>
           <span className="brand-name" style={{ fontSize: 13 }}>
             Cage
-          </span>
-          <span className="muted mono" style={{ fontSize: 10 }}>
-            v0.5.0
           </span>
         </div>
 
@@ -303,7 +418,7 @@ export function MenuBarPopover({
             type="button"
             className="btn primary sm"
             style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-            onClick={handleOpenMainWindow}
+            onClick={() => handleOpenMainWindow()}
           >
             打开主窗口
           </button>
@@ -319,7 +434,12 @@ export function MenuBarPopover({
 
       {/* Spend & 5h Quota Card */}
       <section className="popover-card">
-        <div className="popover-spend-top">
+        <div
+          className="popover-spend-top"
+          style={{ cursor: "pointer" }}
+          title="打开账单与额度"
+          onClick={() => handleOpenMainWindow("billing")}
+        >
           <div style={{ minWidth: 0 }}>
             <div className="muted" style={{ fontSize: 11 }}>
               今日消耗
@@ -374,12 +494,20 @@ export function MenuBarPopover({
         )}
       </section>
 
-      {/* Attention Alerts */}
+      {/* Attention Alerts & Interactive Approvals */}
       <section className="popover-card">
         <div className="popover-section-head">
           <span className="popover-section-title">
-            <Bell size={11} style={{ color: pendingEvents.length > 0 ? "var(--amber)" : "var(--ink-tertiary)" }} />
-            <span>待处理 · {state?.unacknowledged_attention_count ?? 0}</span>
+            <Bell
+              size={11}
+              style={{
+                color:
+                  pendingApprovals.length > 0 || pendingEvents.length > 0
+                    ? "var(--amber)"
+                    : "var(--ink-tertiary)",
+              }}
+            />
+            <span>待处理 · {(state?.unacknowledged_attention_count ?? 0) + pendingApprovals.length}</span>
           </span>
           {(state?.attention_events.length ?? 0) > 0 && (
             <button
@@ -393,12 +521,72 @@ export function MenuBarPopover({
           )}
         </div>
 
-        {pendingEvents.length === 0 ? (
+        {pendingApprovals.length === 0 && pendingEvents.length === 0 ? (
           <div className="muted" style={{ fontSize: 11.5, padding: "4px 0" }}>
             暂无待审批或完成提醒
           </div>
         ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
+            {pendingApprovals.slice(0, 3).map((req) => {
+              const secs = Math.max(
+                0,
+                Math.ceil((new Date(req.expires_at).getTime() - nowMs) / 1000)
+              );
+              return (
+                <div key={req.request_id} className="popover-approval-card">
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      minWidth: 0,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
+                      <span className="tag amber" style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}>
+                        实时审批
+                      </span>
+                      <span className="truncate" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                        {req.agent} · {req.project}
+                      </span>
+                    </div>
+                    <span className="mono muted" style={{ fontSize: 10.5, flexShrink: 0 }}>
+                      剩余 {secs}s
+                    </span>
+                  </div>
+                  <div className="muted mono truncate" style={{ fontSize: 10.5 }}>
+                    {req.tool_name} · {req.summary}
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="btn success sm"
+                      style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                      onClick={() => handleResolveApproval(req, true)}
+                    >
+                      放行
+                    </button>
+                    <button
+                      type="button"
+                      className="btn danger sm"
+                      style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                      onClick={() => handleResolveApproval(req, false)}
+                    >
+                      拒绝
+                    </button>
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                      onClick={() => handleFocusLiveSession(req.agent, req.cwd ?? "")}
+                    >
+                      聚焦
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
             {pendingEvents.slice(0, 3).map((ev) => (
               <div key={ev.id} className="popover-row">
                 <div style={{ minWidth: 0, flex: 1 }}>
@@ -442,10 +630,77 @@ export function MenuBarPopover({
         )}
       </section>
 
+      {/* Live Agent Sessions */}
+      {liveSessions && popoverLiveSessions.length > 0 && (
+        <section className="popover-card">
+          <div className="popover-section-head">
+            <span
+              className="popover-section-title"
+              style={{ cursor: "pointer" }}
+              onClick={() => handleOpenMainWindow("overview")}
+            >
+              <Activity size={11} style={{ color: "var(--accent)" }} />
+              <span>实时会话 · {liveSessions.total_count}</span>
+            </span>
+            <span className="muted mono" style={{ fontSize: 10 }}>
+              {liveSessions.working_count} 活跃 · {liveSessions.stalled_count} 卡住
+            </span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+            {popoverLiveSessions.slice(0, 3).map((s) => {
+              const stTone =
+                s.state === "waiting_approval"
+                  ? "amber"
+                  : s.state === "working"
+                  ? "emerald"
+                  : s.state === "stalled"
+                  ? "coral"
+                  : "muted";
+              const stLabel =
+                s.state === "waiting_approval"
+                  ? "审批"
+                  : s.state === "working"
+                  ? "活跃"
+                  : s.state === "stalled"
+                  ? "卡住"
+                  : "空闲";
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  className="popover-row"
+                  style={{ width: "100%", border: "none", textAlign: "left", cursor: "pointer", color: "inherit" }}
+                  title="点击聚焦终端或编辑器窗口"
+                  onClick={() => handleFocusLiveSession(s.agent_name, s.project_path)}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                      <span className={`tag ${stTone}`} style={{ fontSize: 10, padding: "0 5px" }}>
+                        {stLabel}
+                      </span>
+                      <span className="truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
+                        {s.agent_name} · {s.project_name}
+                      </span>
+                    </div>
+                    <div className="muted mono truncate" style={{ fontSize: 10, marginTop: 2 }}>
+                      {s.last_tool ? `${s.last_tool} · ` : ""}上下文 {s.context_pct}%
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Dev Ports */}
       <section className="popover-card">
         <div className="popover-section-head">
-          <span className="popover-section-title">
+          <span
+            className="popover-section-title"
+            style={{ cursor: "pointer" }}
+            onClick={() => handleOpenMainWindow("runtime")}
+          >
             开发端口 · {state?.dev_port_count ?? 0}
           </span>
         </div>

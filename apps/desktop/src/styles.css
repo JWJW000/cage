@@ -1701,8 +1701,8 @@ html, body, #root {
   min-width: 0;
 }
 
-.llm-routing-grid .mac-popup-trigger,
-.llm-routing-grid .mac-popup-wrap {
+.llm-routing-grid .popup-trigger,
+.llm-routing-grid .popup-wrap {
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -1775,8 +1775,8 @@ html, body, #root {
 .llm-endpoint-preview {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: var(--text-secondary);
-  background: var(--bg-input);
+  color: var(--ink-secondary);
+  background: var(--bg-well);
   border: 1px solid var(--hairline);
   border-radius: 7px;
   padding: 6px 9px;
@@ -2019,16 +2019,21 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 10px 12px 12px;
+  padding: 0 12px 10px;
   background: var(--bg-window);
 }
 
 .popover-header {
+  position: sticky;
+  top: 0;
+  z-index: 10;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 28px;
+  min-height: 36px;
+  padding: 8px 0 4px;
+  background: var(--bg-window);
   flex-shrink: 0;
 }
 
@@ -2105,6 +2110,7 @@ html, body, #root {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
 }
 
 .popover-section-title {
@@ -2113,6 +2119,34 @@ html, body, #root {
   gap: 5px;
   font-size: 11.5px;
   font-weight: 600;
+  min-width: 0;
+}
+
+.popover-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 8px;
+  background: var(--amber-soft);
+  border: 1px solid var(--amber-border);
+  min-width: 0;
+}
+
+.diff-file-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  background: var(--bg-well);
+  overflow: hidden;
+}
+
+.diff-file-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
 }
 
 .popover-row {
@@ -2124,6 +2158,11 @@ html, body, #root {
   border-radius: 7px;
   background: var(--bg-well);
   min-width: 0;
+  transition: background 120ms ease;
+}
+
+.popover-row:hover {
+  background: var(--row-hover);
 }
 
 .popover-port-btn {
@@ -2147,7 +2186,19 @@ html, body, #root {
 }
 
 .popover-footer-card {
+  position: sticky;
+  bottom: 0;
+  z-index: 10;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
+  box-shadow: 0 -4px 12px rgba(0, 0, 0, 0.08);
+}
+
+.btn:focus-visible,
+.icon-btn:focus-visible,
+.nav-item:focus-visible,
+.mac-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }

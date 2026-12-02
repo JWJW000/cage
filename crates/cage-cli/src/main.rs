@@ -2,20 +2,27 @@ mod format;
 mod tui;
 
 use cage_core::agents::{discover_local_agents, uninstall_agent};
+use cage_core::approval::{send_approval_resolution, ApprovalDecision};
 use cage_core::attention::{
     acknowledge_attention_event, clear_attention_events, read_attention_events,
 };
 use cage_core::audit::{fix_audit_finding, run_audit};
+use cage_core::cleaner::{clean_caches, scan_caches};
 use cage_core::collect_status;
 use cage_core::config::{
-    delete_model_pricing_override, load_config, upsert_model_pricing_override, ModelPricingOverride,
+    delete_launch_preset, delete_model_pricing_override, load_config, save_config,
+    upsert_launch_preset, upsert_model_pricing_override, LaunchPreset, ModelPricingOverride,
 };
-use cage_core::cost::{analyze_costs, default_cache_rates_for_pattern, export_cost_csv, export_cost_json};
+use cage_core::cost::{
+    analyze_cache_waste, analyze_costs, default_cache_rates_for_pattern, export_cost_csv,
+    export_cost_json,
+};
+use cage_core::git_gate::{run_pre_commit_gate, scan_git_diff_secrets};
 use cage_core::guard::{
     claude_hook_status, evaluate_claude_hook_payload, evaluate_command,
-    evaluate_hook_payload_with_event, install_agent_hook, install_claude_hook, list_agent_hooks,
-    list_guard_rules, read_guard_events, uninstall_agent_hook, uninstall_claude_hook,
-    GuardDecision,
+    evaluate_hook_payload_with_event, evaluate_permission_request_hook, install_agent_hook,
+    install_claude_hook, list_agent_hooks, list_guard_rules, read_guard_events,
+    redact_secrets_in_text, uninstall_agent_hook, uninstall_claude_hook, GuardDecision,
 };
 use cage_core::orphans::{cleanup_orphan_processes, scan_orphan_processes};
 use cage_core::quota::collect_subscription_quotas;
@@ -28,6 +35,10 @@ use cage_core::mcp::{
     register_cage_mcp_multi, sync_mcp_servers, toggle_mcp_server, uninstall_mcp_server,
     uninstall_skill_or_rule,
 };
+use cage_core::mcp_gateway::{
+    get_mcp_gateway_clients_status, get_mcp_gateway_status, refresh_gateway_catalog,
+    register_gateway_multi, serve_gateway_stdio, GatewaySecurityPolicy,
+};
 use cage_core::mcp_security::{
     default_pin_store_path, pin_mcp_server_with_options, probe_all_mcp_servers_with_options,
     probe_mcp_server_with_timeout, unpin_mcp_server_with_options,
@@ -37,14 +48,41 @@ use cage_core::memory::{
     export_project_graph_report, get_memory_overview, inspect_project_memory,
     refresh_project_memory_cache,
 };
+use cage_core::memory_distill::{
+    approve_memory_candidate, dismiss_memory_candidate, harvest_session_memory_candidates,
+    lookup_cached_candidate_line,
+};
 use cage_core::memory_fix::{batch_apply_memory_fixes, undo_memory_edit, BatchFixItem};
-use cage_core::memory_graph::trace_code_impact;
+use cage_core::memory_graph::{
+    analyze_git_diff_impact_with_options, render_diff_impact_markdown, trace_code_impact,
+};
 use cage_core::memory_qa::query_project_memory;
 use cage_core::memory_sync::{
-    apply_canonical_rule_sync, get_memory_git_hook_status, install_memory_git_hook,
-    preview_canonical_rule_sync, uninstall_memory_git_hook,
+    apply_canonical_rule_sync, get_memory_git_hook_status, get_pre_commit_git_hook_status,
+    install_memory_git_hook, install_pre_commit_git_hook, preview_canonical_rule_sync,
+    uninstall_memory_git_hook, uninstall_pre_commit_git_hook,
 };
 use cage_core::ports::{kill_port, scan_ports};
+use cage_core::report::generate_weekly_report;
+use cage_core::sandbox::{
+    preview_sandbox_profile_with_options, run_sandboxed_command_with_options, SandboxEnvPolicy,
+    SandboxProfileKind,
+};
+use cage_core::sessions::{
+    build_resume_command, default_handoff_path, generate_session_handoff, scan_live_sessions,
+    terminate_live_session,
+};
+use cage_core::skills_guard::{
+    audit_repo_trust, scan_skills_security, scrub_repo_local_settings, sync_skill_to_agents,
+};
+use cage_core::system::{launch_command_in_terminal, resolve_preferred_terminal};
+use cage_core::transcripts::{
+    export_session_transcript, replay_session_transcript, search_session_transcripts,
+};
+use cage_core::worktrees::{
+    commit_worktree, create_agent_worktree, discard_worktree_changes, inspect_worktree_diff,
+    prune_worktree, scan_worktrees, WorktreeCreateOptions, WorktreeCreateResult,
+};
 use cage_core::updater::{check_for_updates, install_latest_cli_update};
 use clap::{Parser, Subcommand};
 use std::io::{self, IsTerminal, Read};
@@ -104,6 +142,9 @@ enum Commands {
         /// Show live subscription quotas and reset countdowns
         #[arg(long)]
         quota: bool,
+        /// Forensic audit of Prompt Cache waste (5m TTL expiry, thrash, uncompacted tail)
+        #[arg(long)]
+        cache_audit: bool,
         /// Export billing data in csv or json format
         #[arg(long, value_name = "FORMAT")]
         export: Option<String>,
@@ -122,15 +163,30 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Audit credentials, MCP configs, live AI telemetry connections, and Docker
+    /// Audit credentials, MCP configs, live AI telemetry connections, repo-trust, staged secrets, and Docker
     Audit {
-        /// Workspace directory to inspect for unignored .env files (defaults to current dir)
+        /// Workspace directory to inspect (defaults to current dir)
         #[arg(long)]
         cwd: Option<PathBuf>,
+        /// Pre-trust security audit on a repository (.claude/settings hooks, base URLs, stealth rules, local secrets)
+        #[arg(long)]
+        repo_trust: bool,
+        /// Scrub leaked plaintext secrets from .claude/settings.local.json permissions.allow
+        #[arg(long)]
+        scrub_local_settings: bool,
+        /// Scan staged Git index diff (or --base <ref>) for API keys, PEM keys, DB URIs, and forbidden credential files
+        #[arg(long)]
+        staged_secrets: bool,
+        /// Optional Git base ref for --staged-secrets (scans <base>...HEAD)
+        #[arg(long)]
+        base: Option<String>,
+        /// Exit with non-zero code (2) if --staged-secrets finds leaks
+        #[arg(long)]
+        fail: bool,
         /// Automatically apply deterministic fixes for supported findings
         #[arg(long)]
         fix: bool,
-        /// Preview auto-fixes without modifying files (used with --fix)
+        /// Preview auto-fixes without modifying files (used with --fix or --scrub-local-settings)
         #[arg(long)]
         dry_run: bool,
         /// Output machine-readable JSON
@@ -170,6 +226,33 @@ enum Commands {
         /// Trace multi-hop blast radius for a relative file path or exported symbol name
         #[arg(long)]
         impact: Option<String>,
+        /// Analyze blast radius of uncommitted git diff (or diff since --base)
+        #[arg(long)]
+        diff_impact: bool,
+        /// Optional git base ref for --diff-impact (e.g. main or HEAD~3)
+        #[arg(long)]
+        base: Option<String>,
+        /// Analyze staged git changes only (for pre-commit hooks, used with --diff-impact)
+        #[arg(long)]
+        staged: bool,
+        /// Fail with exit code 2 when diff risk reaches threshold: medium | high | critical
+        #[arg(long)]
+        fail_on: Option<String>,
+        /// Render diff-impact output as PR-ready Markdown
+        #[arg(long)]
+        markdown: bool,
+        /// Harvest pending project memory candidates from recent Claude/Codex/OpenCode sessions
+        #[arg(long)]
+        harvest: bool,
+        /// Approve a harvested candidate ID into --target (defaults to AGENTS.md)
+        #[arg(long)]
+        approve: Option<String>,
+        /// Dismiss a harvested candidate ID so it won't reappear
+        #[arg(long)]
+        dismiss: Option<String>,
+        /// Target doc relative path for --approve (default: AGENTS.md)
+        #[arg(long, default_value = "AGENTS.md")]
+        target: String,
         /// Sync canonical instruction rules (e.g. AGENTS.md) to CLAUDE.md, GEMINI.md, Cursor, Copilot
         #[arg(long)]
         sync_rules: bool,
@@ -245,8 +328,156 @@ enum Commands {
         /// Hook event name hint (e.g. PreToolUse, PermissionRequest, Notification, Stop, stop, AfterAgent)
         event: String,
     },
+    /// Show live, waiting, stalled, and recent local coding-agent sessions — or search, replay, and export redacted transcripts
+    Sessions {
+        /// Lookback window in minutes (default: 90)
+        #[arg(long, default_value_t = 90)]
+        minutes: u64,
+        /// Safely terminate a runaway/stalled coding-agent session by PID
+        #[arg(long)]
+        kill: Option<u32>,
+        /// Escalate to SIGKILL when terminating a session PID
+        #[arg(long)]
+        force: bool,
+        /// Preview termination without sending signals
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<SessionCommands>,
+    },
+    /// Git pre-commit guardrail gate: block staged secrets, PEM keys, forbidden files, and critical repo-trust poisoning
+    Gate {
+        #[command(subcommand)]
+        action: GateCommands,
+    },
+    /// Parallel Git worktree & multi-agent file-collision radar (list, doctor bloat check, safe prune)
+    Worktrees {
+        /// Also measure heavy build/dependency cache bloat (target/, node_modules/, .venv/)
+        #[arg(long)]
+        doctor: bool,
+        /// Optional repository or worktree path to include
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<WorktreeCommands>,
+    },
+    /// Run any coding agent or command inside macOS native Seatbelt kernel sandbox
+    Run {
+        /// Sandbox profile: workspace | strict | offline | review (default: workspace)
+        #[arg(long)]
+        profile: Option<String>,
+        /// Environment scrubbing policy: scrub | inherit (defaults to scrub for strict/offline/review)
+        #[arg(long, value_name = "POLICY")]
+        env_policy: Option<String>,
+        /// Allow a specific environment variable through env scrubbing (repeatable)
+        #[arg(long = "pass-env", value_name = "VAR", action = clap::ArgAction::Append)]
+        pass_env: Vec<String>,
+        /// Extra directory allowed for file writes (repeatable)
+        #[arg(long = "allow-write", value_name = "DIR", action = clap::ArgAction::Append)]
+        allow_write: Vec<PathBuf>,
+        /// Apply a saved launch preset (`cage presets list`)
+        #[arg(long, value_name = "NAME")]
+        preset: Option<String>,
+        /// Print the generated Seatbelt SBPL profile instead of executing
+        #[arg(long)]
+        dry_run: bool,
+        /// Output JSON preview (used with --dry-run)
+        #[arg(long)]
+        json: bool,
+        /// Command and arguments to execute inside sandbox (pass after `--`)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Scan and safely clean regenerable AI, IDE, and package manager caches
+    Clean {
+        /// Clean all safe-default cache items
+        #[arg(long)]
+        all: bool,
+        /// Clean specific cache item ID(s) (repeatable)
+        #[arg(long = "id", value_name = "ID", action = clap::ArgAction::Append)]
+        id: Vec<String>,
+        /// Preview cache cleanup without deleting any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage saved quick launch presets (secrets/API keys prohibited)
+    Presets {
+        #[command(subcommand)]
+        action: PresetCommands,
+    },
+    /// Generate an offline shareable security & AI cost weekly report (Markdown or standalone HTML)
+    Report {
+        /// Lookback window in days (default: 7)
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        /// Output format: md | html (default: md)
+        #[arg(long, default_value = "md")]
+        format: String,
+        /// Optional file path to write the report
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Launch interactive multi-tab terminal dashboard
     Tui,
+}
+
+#[derive(Subcommand)]
+enum PresetCommands {
+    /// List saved launch presets
+    List {
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or update a launch preset
+    Add {
+        /// Preset name
+        name: String,
+        /// Target agent: claude | codex | opencode | gemini | aider | zsh
+        #[arg(long, default_value = "claude")]
+        agent: String,
+        /// Sandbox profile: workspace | strict | offline | review
+        #[arg(long, default_value = "strict")]
+        profile: String,
+        /// Environment policy: scrub | inherit
+        #[arg(long)]
+        env_policy: Option<String>,
+        /// Preferred terminal: auto | ghostty | iterm2 | warp | wezterm | terminal
+        #[arg(long, default_value = "auto")]
+        terminal: String,
+        /// Extra directory allowed for file writes (repeatable)
+        #[arg(long = "allow-write", value_name = "DIR", action = clap::ArgAction::Append)]
+        allow_write: Vec<String>,
+        /// Environment variable name to allow through scrubbing (repeatable)
+        #[arg(long = "pass-env", value_name = "VAR", action = clap::ArgAction::Append)]
+        pass_env: Vec<String>,
+        /// Optional prompt prefix (secrets/API keys rejected)
+        #[arg(long, default_value = "")]
+        prompt_prefix: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a saved launch preset
+    Remove {
+        /// Preset name to remove
+        name: String,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -276,6 +507,28 @@ enum AttentionCommands {
         /// Only clear acknowledged events
         #[arg(long)]
         acknowledged: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Approve a live PermissionRequest waiting on the desktop approval socket
+    Approve {
+        /// Single-use approval request ID
+        request_id: String,
+        /// Optional approval reason note
+        #[arg(long)]
+        reason: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deny a live PermissionRequest waiting on the desktop approval socket
+    Deny {
+        /// Single-use approval request ID
+        request_id: String,
+        /// Optional denial reason note
+        #[arg(long)]
+        reason: Option<String>,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -487,6 +740,308 @@ enum McpCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Run the local Lazy MCP Gateway over stdio (3 meta-tools, 85-95% token savings, runtime SHA-256 pin & DLP enforcement)
+    Gateway {
+        /// Optional upstream config source filter (e.g. claude, codex, cursor)
+        #[arg(long)]
+        source: Option<String>,
+        /// Security enforcement policy on outbound DLP / schema poisoning: block | warn (default: block)
+        #[arg(long, default_value = "block")]
+        policy: String,
+        /// Show current gateway catalog status and token-compression metrics instead of serving stdio
+        #[arg(long)]
+        status: bool,
+        /// Probe all enabled upstream MCP servers in parallel to refresh the cold catalog cache
+        #[arg(long)]
+        refresh_catalog: bool,
+        /// Probe timeout in seconds when refreshing catalog (default: 6)
+        #[arg(long, default_value_t = 6)]
+        timeout: u64,
+        /// Output machine-readable JSON (with --status or --refresh-catalog)
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<GatewayCommands>,
+    },
+}
+
+#[derive(Subcommand)]
+enum GatewayCommands {
+    /// Register Cage Lazy MCP Gateway (`cage mcp gateway`) into AI client configs
+    Register {
+        /// Target client: claude | codex | cursor | opencode | gemini | antigravity | all
+        #[arg(default_value = "all")]
+        agent: String,
+        /// Preview without modifying config
+        #[arg(long)]
+        dry_run: bool,
+        /// Show registration status across clients without modifying config
+        #[arg(long)]
+        status: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GateCommands {
+    /// Run fast pre-commit secret/trust/broken-memory check on staged Git changes (exit 2 on block)
+    PreCommit {
+        /// Repository path (default: current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Hard-block commit if deleted/renamed files break AGENTS.md / CLAUDE.md references
+        #[arg(long)]
+        fail_on_broken_memory: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install non-destructive Cage pre-commit guardrail hook (preserves Husky/existing hooks, supports worktrees)
+    Install {
+        /// Repository path (default: current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Also fail commits on broken memory-doc references
+        #[arg(long)]
+        fail_on_broken_memory: bool,
+        /// Preview hook installation without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove Cage pre-commit guardrail hook block (preserving user hooks)
+    Uninstall {
+        /// Repository path (default: current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect pre-commit hook installation status for a Git repository
+    Status {
+        /// Repository path (default: current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum WorktreeCommands {
+    /// List parallel Git worktrees, active agents, listening ports, and live file collisions
+    List {
+        /// Also measure build/dependency cache bloat (target/, node_modules/, .venv/)
+        #[arg(long)]
+        doctor: bool,
+        /// Optional repository or worktree path to include
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run full worktree doctor (including cache bloat sizing and missing .env audit)
+    Doctor {
+        /// Optional repository or worktree path to include
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely remove a clean/merged linked worktree (refuses main, dirty, locked, active-agent, or live-port worktrees)
+    Prune {
+        /// Path of the linked Git worktree to remove
+        path: String,
+        /// Force removal of dirty/locked worktree (still refuses main worktree)
+        #[arg(long)]
+        force: bool,
+        /// Preview removal without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect unified diff, secret scan, and diff impact for a Git worktree
+    Diff {
+        /// Worktree directory path
+        path: String,
+        /// Optional Git base ref (e.g. HEAD~1 or main)
+        #[arg(long)]
+        base: Option<String>,
+        /// Exclude untracked files from diff and secret scan
+        #[arg(long)]
+        no_untracked: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run git_gate pre-commit check and commit changes inside a Git worktree (exit 2 on block)
+    Commit {
+        /// Worktree directory path
+        path: String,
+        /// Commit message
+        #[arg(short = 'm', long = "message", value_name = "MSG")]
+        message: String,
+        /// Stage all modified and untracked files before committing
+        #[arg(long)]
+        all: bool,
+        /// Bypass pre-commit secret/trust gate
+        #[arg(long)]
+        bypass_gate: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Safely discard modified or untracked files inside a Git worktree
+    Discard {
+        /// Worktree directory path
+        path: String,
+        /// Specific relative file path(s) to discard (defaults to all modified + untracked)
+        #[arg(long = "file", value_name = "FILE", action = clap::ArgAction::Append)]
+        files: Vec<String>,
+        /// Preview files that would be discarded without modifying disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Provision an isolated Git worktree (.worktrees/<slug>) with optional .env copy, port allocation, and terminal launch
+    Create {
+        /// Branch name to create or attach
+        branch: String,
+        /// Repository path (defaults to current directory)
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// Base Git ref for new branch creation
+        #[arg(long)]
+        base: Option<String>,
+        /// Copy .worktreeinclude / .env* files without overwriting existing files
+        #[arg(long)]
+        copy_env: bool,
+        /// Allocate a free ephemeral localhost PORT into .env.cage.local
+        #[arg(long)]
+        allocate_port: bool,
+        /// Symlink node_modules/.venv/target from main repo (opt-in only)
+        #[arg(long)]
+        link_deps: bool,
+        /// Coding agent command to launch in the new worktree (e.g. claude, codex)
+        #[arg(long)]
+        agent: Option<String>,
+        /// Sandbox profile to wrap launched agent: workspace | strict | offline | review
+        #[arg(long)]
+        profile: Option<String>,
+        /// Target terminal: auto | ghostty | iterm2 | warp | wezterm | terminal
+        #[arg(long)]
+        terminal: Option<String>,
+        /// Preview worktree creation plan without writing to disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCommands {
+    /// Full-text search across Claude Code, Codex CLI, OpenCode, Gemini CLI, and Cursor transcripts
+    Search {
+        /// Search query (keywords, error messages, file names, Chinese or English)
+        query: String,
+        /// Optional agent filter: claude | codex | opencode | gemini | cursor
+        #[arg(long)]
+        agent: Option<String>,
+        /// Optional project path substring filter
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional lookback window in days (default: 30)
+        #[arg(long)]
+        days: Option<u32>,
+        /// Maximum hits to display (default: 15)
+        #[arg(long, default_value_t = 15)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Replay a session turn-by-turn with cost & prompt-cache waste forensics
+    Replay {
+        /// Session ID (e.g. claude:<id>, codex:<id>, opencode:<id>) or transcript file path
+        session_id: String,
+        /// Disable DLP secret redaction (redaction is ON by default)
+        #[arg(long)]
+        no_redact: bool,
+        /// Anonymize local home directory paths to `~`
+        #[arg(long)]
+        anonymize_paths: bool,
+        /// Maximum turns to return (default: 100)
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a session transcript as DLP-redacted Markdown or standalone HTML
+    Export {
+        /// Session ID or transcript file path
+        session_id: String,
+        /// Output format: md | html (default: md)
+        #[arg(long, default_value = "md")]
+        format: String,
+        /// Disable DLP secret redaction (redaction is ON by default)
+        #[arg(long)]
+        no_redact: bool,
+        /// Anonymize local home directory paths to `~`
+        #[arg(long)]
+        anonymize_paths: bool,
+        /// Optional output file path
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate a DLP-redacted cross-agent session handoff brief
+    Handoff {
+        /// Session reference (e.g. claude:<id>, codex:<id>, opencode:<id>)
+        session_ref: String,
+        /// Target agent format: claude | codex | gemini | opencode | generic
+        #[arg(long, default_value = "generic")]
+        target: String,
+        /// Maximum output character budget (default: 6000)
+        #[arg(long, default_value_t = 6000)]
+        max_chars: usize,
+        /// Write handoff brief to ~/.config/cage/handoffs/<id>.md (0600) or specified PATH
+        #[arg(long, num_args = 0..=1, value_name = "PATH")]
+        write: Option<Option<PathBuf>>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build and optionally launch a native CLI resume command for a previous session
+    Resume {
+        /// Session reference (e.g. claude:<id>, codex:<id>, opencode:<id>)
+        session_ref: String,
+        /// Target terminal: auto | ghostty | iterm2 | warp | wezterm | terminal
+        #[arg(long)]
+        terminal: Option<String>,
+        /// Print resume plan without launching a terminal
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -515,6 +1070,24 @@ enum AgentCommands {
 enum SkillCommands {
     /// List all discovered local Agent skills and rules
     List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Scan all installed global Skills and rules for prompt poisoning, stealth Unicode, bytecode, and dangerous scripts
+    Scan {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Symlink an installed skill across coding agents (claude, codex, cursor, antigravity, opencode, agents)
+    Sync {
+        /// Skill folder name
+        name: String,
+        /// Comma-separated target agents (default: agents,claude,codex,cursor,antigravity,opencode)
+        #[arg(long)]
+        targets: Option<String>,
+        /// Preview symlinks without creating them
+        #[arg(long)]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },
@@ -696,11 +1269,42 @@ fn main() {
             all,
             by_project,
             quota,
+            cache_audit,
             export,
             output,
             json,
             action,
         } => {
+            if cache_audit {
+                let rpt = analyze_cache_waste(days);
+                if json {
+                    print_json(&rpt);
+                } else {
+                    println!(
+                        "Prompt Cache Waste ({}d) | Total=${:.2} | Wasted=${:.2} | Hit={}%",
+                        rpt.days_window,
+                        rpt.total_cost_usd,
+                        rpt.total_wasted_usd,
+                        rpt.overall_cache_hit_pct
+                    );
+                    println!(
+                        "  5m TTL expiry: ${:.2} ({} events) | Thrash: ${:.2} ({} events) | Uncompacted (>120k): ${:.2} ({} turns)",
+                        rpt.ttl_expiry_waste_usd,
+                        rpt.ttl_expiry_events,
+                        rpt.cache_thrash_waste_usd,
+                        rpt.thrash_events,
+                        rpt.uncompacted_tail_waste_usd,
+                        rpt.uncompacted_turns
+                    );
+                    for s in rpt.top_waste_sessions.iter().take(8) {
+                        println!(
+                            "  - {} [{}] wasted=${:.2} (hit={}%): {}",
+                            s.project, s.source, s.wasted_usd, s.cache_hit_pct, s.recommendation
+                        );
+                    }
+                }
+                return;
+            }
             if let Some(CostCommands::Pricing { action }) = action {
                 match action {
                     PricingCommands::List { json } => {
@@ -808,19 +1412,30 @@ fn main() {
                     }
                 };
                 if let Some(out_path) = output {
-                    if let Err(err) = std::fs::write(&out_path, payload.as_bytes()) {
-                        eprintln!("Error writing {}: {err}", out_path.display());
+                    let fmt_norm = fmt.trim().to_ascii_lowercase();
+                    let safe_out = match cage_core::system::validate_safe_cli_export_path(
+                        &out_path,
+                        &[fmt_norm.as_str()],
+                    ) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    };
+                    if let Err(err) = std::fs::write(&safe_out, payload.as_bytes()) {
+                        eprintln!("Error writing {}: {err}", safe_out.display());
                         process::exit(1);
                     }
                     if json {
                         print_json(&serde_json::json!({
                             "ok": true,
-                            "format": fmt.to_ascii_lowercase(),
-                            "path": out_path.display().to_string(),
+                            "format": fmt_norm,
+                            "path": safe_out.display().to_string(),
                             "bytes": payload.len(),
                         }));
                     } else {
-                        println!("Exported {} bytes to {}", payload.len(), out_path.display());
+                        println!("Exported {} bytes to {}", payload.len(), safe_out.display());
                     }
                 } else {
                     print!("{payload}");
@@ -845,11 +1460,108 @@ fn main() {
         }
         Commands::Audit {
             cwd: target_cwd,
+            repo_trust,
+            scrub_local_settings,
+            staged_secrets,
+            base,
+            fail,
             fix,
             dry_run,
             json,
         } => {
             let effective = target_cwd.or(cwd);
+            if staged_secrets {
+                let dir = effective
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".".into());
+                match scan_git_diff_secrets(&dir, true, base.as_deref()) {
+                    Ok(report) => {
+                        if json {
+                            print_json(&report);
+                        } else if report.findings.is_empty() {
+                            println!(
+                                "Staged secret scan CLEAN ({} files scanned · mode: {})",
+                                report.scanned_files, report.mode
+                            );
+                        } else {
+                            println!(
+                                "Staged secret scan FOUND {} issue(s) across {} files (mode: {}):",
+                                report.findings.len(),
+                                report.scanned_files,
+                                report.mode
+                            );
+                            for f in &report.findings {
+                                println!(
+                                    "  [{:?}] {}:{} [{}] {} · {}",
+                                    f.severity, f.file, f.line, f.rule_id, f.label, f.masked_preview
+                                );
+                            }
+                        }
+                        if fail && !report.findings.is_empty() {
+                            process::exit(2);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            if scrub_local_settings {
+                let dir = effective
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".".into());
+                match scrub_repo_local_settings(&dir, dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!("{}", res.message);
+                            for p in &res.removed_previews {
+                                println!("  - {p}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            if repo_trust {
+                let dir = effective
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".".into());
+                match audit_repo_trust(&dir) {
+                    Ok(report) => {
+                        if json {
+                            print_json(&report);
+                        } else {
+                            println!(
+                                "Repo Trust: {} ({}/100) | Checked: {} files | Findings: {} | Local Secrets: {}",
+                                report.trust_level,
+                                report.score,
+                                report.checked_files,
+                                report.findings.len(),
+                                report.scrubbable_local_secrets
+                            );
+                            for f in &report.findings {
+                                println!("  [{:?}] {} · {} — {}", f.severity, f.file, f.title, f.detail);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
             let report = run_audit(effective.as_deref());
             if fix {
                 let mut results: Vec<serde_json::Value> = Vec::new();
@@ -937,8 +1649,10 @@ fn main() {
                     process::exit(0);
                 }
                 match evaluate_claude_hook_payload(&buf) {
-                    Ok((true, Some(out_json), _)) => {
+                    Ok((true, Some(out_json), verdict)) => {
                         println!("{out_json}");
+                        let rid = verdict.rule_id.as_deref().unwrap_or("CAGE");
+                        eprintln!("[{rid}] {}", verdict.reason);
                         process::exit(2);
                     }
                     Ok((_, Some(out_json), _)) => {
@@ -1344,6 +2058,114 @@ fn main() {
                     }
                 }
             }
+            McpCommands::Gateway {
+                source,
+                policy,
+                status,
+                refresh_catalog,
+                timeout,
+                json,
+                action,
+            } => {
+                if let Some(GatewayCommands::Register {
+                    agent,
+                    dry_run,
+                    status: reg_status,
+                    json: sub_json,
+                }) = action
+                {
+                    let eff_json = sub_json || json;
+                    if reg_status {
+                        let overview = get_mcp_gateway_clients_status();
+                        if eff_json {
+                            print_json(&overview);
+                        } else {
+                            format::print_gateway_clients_status(&overview);
+                        }
+                    } else {
+                        match register_gateway_multi(&agent, dry_run) {
+                            Ok(results) => {
+                                if eff_json {
+                                    print_json(&results);
+                                } else {
+                                    format::print_gateway_register_results(&results);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    return;
+                }
+                if refresh_catalog {
+                    match refresh_gateway_catalog(
+                        source.as_deref(),
+                        Duration::from_secs(timeout.max(1)),
+                    ) {
+                        Ok(st) => {
+                            if json {
+                                print_json(&st);
+                            } else {
+                                println!(
+                                    "MCP Gateway catalog refreshed: {} servers ({} cached) · {} tools · ~{} → {} tokens (-{}%)",
+                                    st.upstream_server_count,
+                                    st.cached_server_count,
+                                    st.total_upstream_tools,
+                                    st.raw_upfront_tokens,
+                                    st.gateway_meta_tokens,
+                                    st.token_savings_pct
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Error refreshing gateway catalog: {err}");
+                            process::exit(1);
+                        }
+                    }
+                    return;
+                }
+                if status {
+                    let st = get_mcp_gateway_status(source.as_deref());
+                    if json {
+                        print_json(&st);
+                    } else {
+                        println!(
+                            "Cage Lazy MCP Gateway: {} upstreams ({} cached) · {} tools · ~{} → {} tokens (-{}%)",
+                            st.upstream_server_count,
+                            st.cached_server_count,
+                            st.total_upstream_tools,
+                            st.raw_upfront_tokens,
+                            st.gateway_meta_tokens,
+                            st.token_savings_pct
+                        );
+                        for srv in &st.servers {
+                            println!(
+                                "  - {:18} {:10} {:10} {} tools (~{} tok){}",
+                                srv.server_name,
+                                srv.source_id,
+                                srv.transport,
+                                srv.tool_count,
+                                srv.estimated_tokens,
+                                if srv.builtin {
+                                    " [built-in]"
+                                } else if srv.cached {
+                                    " [cached]"
+                                } else {
+                                    " [lazy]"
+                                }
+                            );
+                        }
+                    }
+                    return;
+                }
+                let pol = GatewaySecurityPolicy::parse(&policy);
+                if let Err(err) = serve_gateway_stdio(source.as_deref(), pol) {
+                    eprintln!("cage mcp gateway error: {err}");
+                    process::exit(1);
+                }
+            }
         },
         Commands::Agents { action } => match action {
             AgentCommands::List { json } => {
@@ -1401,6 +2223,58 @@ fn main() {
                     }
                 }
             }
+            SkillCommands::Scan { json } => {
+                let report = scan_skills_security();
+                if json {
+                    print_json(&report);
+                } else {
+                    println!(
+                        "Skills Security Scan: skills={} · rules={} · critical={} · high={} · medium={}",
+                        report.scanned_skills,
+                        report.scanned_rules,
+                        report.critical_count,
+                        report.high_count,
+                        report.medium_count
+                    );
+                    for f in &report.findings {
+                        println!(
+                            "  [{:?}] {} ({}) · {}: {}",
+                            f.severity, f.skill_name, f.source, f.category, f.detail
+                        );
+                    }
+                }
+            }
+            SkillCommands::Sync {
+                name,
+                targets,
+                dry_run,
+                json,
+            } => {
+                let target_list: Vec<String> = targets
+                    .map(|t| {
+                        t.split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                match sync_skill_to_agents(&name, &target_list, dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!("{}", res.message);
+                            if !res.skipped_targets.is_empty() {
+                                println!("  Skipped: {}", res.skipped_targets.join(", "));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
             SkillCommands::Uninstall {
                 path,
                 dry_run,
@@ -1424,6 +2298,15 @@ fn main() {
             ask,
             ai,
             impact,
+            diff_impact,
+            base,
+            staged,
+            fail_on,
+            markdown,
+            harvest,
+            approve,
+            dismiss,
+            target,
             sync_rules,
             from,
             hook,
@@ -1442,6 +2325,140 @@ fn main() {
                         .unwrap_or_else(|| ".".into())
                 })
             };
+            if let Some(cid) = dismiss {
+                match dismiss_memory_candidate(&cid) {
+                    Ok(msg) => {
+                        if json {
+                            print_json(&serde_json::json!({ "ok": true, "candidate_id": cid, "message": msg }));
+                        } else {
+                            println!("{msg}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            if let Some(cid) = approve {
+                let proj = resolve_target(&path);
+                let suggested_line = if let Some(cached) = lookup_cached_candidate_line(&cid) {
+                    cached
+                } else {
+                    let harvested = match harvest_session_memory_candidates(&proj, false) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    };
+                    let Some(cand) = harvested.candidates.iter().find(|c| c.id == cid) else {
+                        eprintln!("Candidate ID not found in pending harvest list: {cid}");
+                        process::exit(1);
+                    };
+                    cand.suggested_line.clone()
+                };
+                match approve_memory_candidate(&proj, &cid, &target, &suggested_line, true) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!("{}", res.message);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            if diff_impact {
+                let target_proj = resolve_target(&path);
+                match analyze_git_diff_impact_with_options(&target_proj, base.as_deref(), staged) {
+                    Ok(report) => {
+                        if json {
+                            print_json(&report);
+                        } else if markdown {
+                            println!("{}", render_diff_impact_markdown(&report));
+                        } else {
+                            println!(
+                                "Diff: {} | Risk: {} | Changed: {} | GodNodes: {} | Blast radius: {} (direct={} transitive={})",
+                                report.base_ref,
+                                report.overall_risk_level,
+                                report.changed_files.len(),
+                                report.god_nodes_touched,
+                                report.total_blast_radius,
+                                report.direct_dependents.len(),
+                                report.transitive_dependents.len()
+                            );
+                            println!("Summary: {}", report.risk_summary);
+                            for c in &report.changed_files {
+                                println!(
+                                    "  [{}] {}{} ({} direct deps)",
+                                    c.git_status,
+                                    c.path,
+                                    if c.is_god_node { " [GOD]" } else { "" },
+                                    c.direct_dependents_count
+                                );
+                            }
+                            for h in &report.stale_doc_hints {
+                                println!("  [doc-hint] {}: {}", h.doc_path, h.reason);
+                            }
+                        }
+                        if let Some(thresh) = fail_on {
+                            let rank = |lvl: &str| match lvl.to_ascii_lowercase().as_str() {
+                                "critical" => 3,
+                                "high" => 2,
+                                "medium" => 1,
+                                _ => 0,
+                            };
+                            if rank(&report.overall_risk_level) >= rank(&thresh) {
+                                process::exit(2);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            if harvest {
+                let target_proj = resolve_target(&path);
+                match harvest_session_memory_candidates(&target_proj, ai) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!(
+                                "mode={} | sessions={} | candidates={} | {}ms",
+                                res.mode,
+                                res.sessions_scanned,
+                                res.candidates.len(),
+                                res.latency_ms
+                            );
+                            for (i, c) in res.candidates.iter().enumerate() {
+                                println!(
+                                    "[{}] ({} · {} · {}) {}",
+                                    i + 1,
+                                    c.id,
+                                    c.category,
+                                    c.source_agent,
+                                    c.suggested_line
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
             if refresh_cache {
                 let target = resolve_target(&path);
                 match refresh_project_memory_cache(&target) {
@@ -2073,6 +3090,32 @@ fn main() {
                     }
                 }
             }
+            AttentionCommands::Approve {
+                request_id,
+                reason,
+                json,
+            } => {
+                handle_attention_resolution(
+                    &request_id,
+                    ApprovalDecision::Allow,
+                    "allow",
+                    reason.as_deref(),
+                    json,
+                );
+            }
+            AttentionCommands::Deny {
+                request_id,
+                reason,
+                json,
+            } => {
+                handle_attention_resolution(
+                    &request_id,
+                    ApprovalDecision::Deny,
+                    "deny",
+                    reason.as_deref(),
+                    json,
+                );
+            }
         },
         Commands::Orphans {
             cleanup,
@@ -2150,9 +3193,16 @@ fn main() {
                 eprintln!("cage hook stdin error: {err}");
                 process::exit(0);
             }
-            match evaluate_hook_payload_with_event(&buf, Some(&event), true) {
-                Ok((true, Some(out_json), _)) => {
+            let res = if event.trim().eq_ignore_ascii_case("PermissionRequest") {
+                evaluate_permission_request_hook(&buf, true)
+            } else {
+                evaluate_hook_payload_with_event(&buf, Some(&event), true)
+            };
+            match res {
+                Ok((true, Some(out_json), verdict)) => {
                     println!("{out_json}");
+                    let rid = verdict.rule_id.as_deref().unwrap_or("CAGE");
+                    eprintln!("[{rid}] {}", verdict.reason);
                     process::exit(2);
                 }
                 Ok((_, Some(out_json), _)) => {
@@ -2166,11 +3216,1260 @@ fn main() {
                 }
             }
         }
+        Commands::Sessions {
+            minutes,
+            kill,
+            force,
+            dry_run,
+            json,
+            action,
+        } => {
+            if let Some(sub) = action {
+                match sub {
+                    SessionCommands::Search {
+                        query,
+                        agent,
+                        project,
+                        days,
+                        limit,
+                        json: sub_json,
+                    } => {
+                        let rep = search_session_transcripts(
+                            &query,
+                            agent.as_deref(),
+                            project.as_deref(),
+                            days.or(Some(30)),
+                            limit,
+                        );
+                        if sub_json || json {
+                            print_json(&rep);
+                        } else if rep.hits.is_empty() {
+                            println!(
+                                "No matching sessions for `{}` ({} files scanned in {} ms).",
+                                rep.query, rep.total_files_scanned, rep.latency_ms
+                            );
+                        } else {
+                            println!(
+                                "Session Search `{}`: {} hit(s) across {} files ({} ms)",
+                                rep.query, rep.total_hits, rep.total_files_scanned, rep.latency_ms
+                            );
+                            for h in &rep.hits {
+                                println!(
+                                    "  [{}] {} · {} ({} matches) -> {}",
+                                    h.session_id, h.agent_name, h.project, h.matched_turns, h.snippet
+                                );
+                            }
+                        }
+                    }
+                    SessionCommands::Replay {
+                        session_id,
+                        no_redact,
+                        anonymize_paths,
+                        limit,
+                        json: sub_json,
+                    } => match replay_session_transcript(
+                        &session_id,
+                        !no_redact,
+                        anonymize_paths,
+                        limit,
+                    ) {
+                        Ok(rep) => {
+                            if sub_json || json {
+                                print_json(&rep);
+                            } else {
+                                println!(
+                                    "Session Replay {} ({}) · {} · {} turns · ${:.4} (cache hit {}% · waste ${:.4})",
+                                    rep.session_id,
+                                    rep.agent_name,
+                                    rep.project,
+                                    rep.total_turns,
+                                    rep.total_cost_usd,
+                                    rep.cache_hit_pct,
+                                    rep.total_wasted_usd
+                                );
+                                for t in &rep.turns {
+                                    let waste = t
+                                        .cache_waste_hint
+                                        .as_deref()
+                                        .map(|h| format!(" [WASTE +${:.4}: {h}]", t.cache_waste_usd))
+                                        .unwrap_or_default();
+                                    let preview: String = t
+                                        .text
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(120)
+                                        .collect();
+                                    println!(
+                                        "  #{:<3} {:9} ${:.4}{waste} | {preview}",
+                                        t.turn_index, t.role, t.turn_cost_usd
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    },
+                    SessionCommands::Export {
+                        session_id,
+                        format: fmt,
+                        no_redact,
+                        anonymize_paths,
+                        out,
+                        json: sub_json,
+                    } => match export_session_transcript(
+                        &session_id,
+                        &fmt,
+                        !no_redact,
+                        anonymize_paths,
+                        out.as_deref(),
+                    ) {
+                        Ok(res) => {
+                            if sub_json || json {
+                                print_json(&res);
+                            } else if let Some(ref p) = res.written_path {
+                                println!("Exported {} transcript to {p} ({})", res.format, res.summary);
+                            } else {
+                                println!("{}", res.content);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    },
+                    SessionCommands::Handoff {
+                        session_ref,
+                        target,
+                        max_chars,
+                        write,
+                        json: sub_json,
+                    } => {
+                        let write_path: Option<PathBuf> = match write {
+                            Some(Some(p)) if !p.as_os_str().is_empty() => Some(p),
+                            Some(_) => match default_handoff_path(&session_ref) {
+                                Some(p) => Some(p),
+                                None => {
+                                    eprintln!("Error: unable to determine default handoff path");
+                                    process::exit(1);
+                                }
+                            },
+                            None => None,
+                        };
+                        match generate_session_handoff(
+                            &session_ref,
+                            &target,
+                            max_chars,
+                            write_path.as_deref(),
+                        ) {
+                            Ok(rep) => {
+                                if sub_json || json {
+                                    print_json(&rep);
+                                } else {
+                                    format::print_session_handoff(&rep);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    SessionCommands::Resume {
+                        session_ref,
+                        terminal,
+                        dry_run,
+                        json: sub_json,
+                    } => {
+                        let eff_term = match terminal {
+                            Some(ref t) => match validate_terminal_id(t) {
+                                Ok(valid) => Some(valid),
+                                Err(err) => {
+                                    eprintln!("Error: {err}");
+                                    process::exit(1);
+                                }
+                            },
+                            None => None,
+                        };
+                        let plan = match build_resume_command(&session_ref) {
+                            Ok(p) => p,
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        };
+                        let eff_json = sub_json || json;
+                        if dry_run {
+                            if eff_json {
+                                print_json(&plan);
+                            } else {
+                                format::print_resume_plan(&plan, None);
+                            }
+                            return;
+                        }
+                        if !plan.supported {
+                            if eff_json {
+                                print_json(&plan);
+                            } else {
+                                eprintln!("Error: {}", plan.note);
+                            }
+                            process::exit(1);
+                        }
+                        let term_id = eff_term.unwrap_or_else(|| load_config().preferred_terminal);
+                        let launch_cwd = if PathBuf::from(&plan.cwd).is_dir() {
+                            PathBuf::from(&plan.cwd)
+                        } else {
+                            cwd.clone().unwrap_or_else(|| PathBuf::from("."))
+                        };
+                        match launch_command_in_terminal(&term_id, &launch_cwd, &plan.shell_command) {
+                            Ok(launch_res) => {
+                                if eff_json {
+                                    print_json(&serde_json::json!({
+                                        "plan": plan,
+                                        "launch": launch_res,
+                                    }));
+                                } else {
+                                    format::print_resume_plan(&plan, Some(&launch_res));
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            if let Some(pid) = kill {
+                match terminate_live_session(pid, force, dry_run) {
+                    Ok(msg) => {
+                        if json {
+                            print_json(&serde_json::json!({ "ok": true, "pid": pid, "dry_run": dry_run, "message": msg }));
+                        } else {
+                            println!("{msg}");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            let report = scan_live_sessions(minutes);
+            if json {
+                print_json(&report);
+            } else if report.sessions.is_empty() {
+                println!("No active or recent coding-agent sessions in the last {minutes}m.");
+            } else {
+                println!(
+                    "Live Sessions: total={} · working={} · waiting={} · stalled={}",
+                    report.total_count,
+                    report.working_count,
+                    report.waiting_count,
+                    report.stalled_count
+                );
+                for s in &report.sessions {
+                    println!(
+                        "  [{:16}] {:12} {:18} ctx={:>3}% cost=${:.2} tool={} idle={}s",
+                        s.state,
+                        s.agent_name,
+                        s.project_name,
+                        s.context_pct,
+                        s.session_cost_usd,
+                        s.last_tool.as_deref().unwrap_or("-"),
+                        s.idle_secs
+                    );
+                }
+            }
+        }
+        Commands::Gate { action } => {
+            let resolve_repo = |p: Option<PathBuf>| -> String {
+                p.or_else(|| cwd.clone())
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_else(|| ".".into())
+            };
+            match action {
+                GateCommands::PreCommit {
+                    path,
+                    fail_on_broken_memory,
+                    json,
+                } => {
+                    let repo = resolve_repo(path);
+                    match run_pre_commit_gate(&repo, fail_on_broken_memory) {
+                        Ok(rep) => {
+                            if json {
+                                print_json(&rep);
+                            } else if rep.passed {
+                                println!("Cage pre-commit gate PASSED ({} ms)", rep.latency_ms);
+                                for w in &rep.warnings {
+                                    println!("  [WARN] {w}");
+                                }
+                            } else {
+                                eprintln!("Cage pre-commit gate BLOCKED ({} ms):", rep.latency_ms);
+                                for r in &rep.blocked_reasons {
+                                    eprintln!("  - {r}");
+                                }
+                                for f in &rep.secret_findings {
+                                    eprintln!(
+                                        "    [{}] {}:{} · {} ({})",
+                                        f.rule_id, f.file, f.line, f.label, f.masked_preview
+                                    );
+                                }
+                                for t in &rep.critical_trust_findings {
+                                    eprintln!("    [{}] {} · {}", t.id, t.file, t.title);
+                                }
+                                for b in &rep.broken_memory_refs {
+                                    eprintln!("    [BROKEN-MEM] {}", b.reason);
+                                }
+                                eprintln!("  (Use `CAGE_SKIP_HOOK=1 git commit` or inline `cage-allow-secret` to override intentionally.)");
+                            }
+                            if !rep.passed {
+                                process::exit(2);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Gate error: {err}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                GateCommands::Install {
+                    path,
+                    fail_on_broken_memory,
+                    dry_run,
+                    json,
+                } => {
+                    let repo = resolve_repo(path);
+                    match install_pre_commit_git_hook(&repo, fail_on_broken_memory, dry_run) {
+                        Ok(res) => {
+                            if json {
+                                print_json(&res);
+                            } else {
+                                println!("{} ({})", res.message, res.hook_path);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                GateCommands::Uninstall { path, json } => {
+                    let repo = resolve_repo(path);
+                    match uninstall_pre_commit_git_hook(&repo) {
+                        Ok(res) => {
+                            if json {
+                                print_json(&res);
+                            } else {
+                                println!("{} ({})", res.message, res.hook_path);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                GateCommands::Status { path, json } => {
+                    let repo = resolve_repo(path);
+                    match get_pre_commit_git_hook_status(&repo) {
+                        Ok(st) => {
+                            if json {
+                                print_json(&st);
+                            } else {
+                                println!(
+                                    "Pre-commit gate: {} · hook={} · other_hooks={}",
+                                    if st.installed { "INSTALLED" } else { "not installed" },
+                                    st.hook_path,
+                                    st.has_other_hooks
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+        Commands::Worktrees {
+            doctor,
+            path,
+            json,
+            action,
+        } => {
+            if let Some(sub) = action {
+                match sub {
+                    WorktreeCommands::Prune {
+                        path: wt_path,
+                        force,
+                        dry_run,
+                        json: sub_json,
+                    } => {
+                        match prune_worktree(&wt_path, force, dry_run) {
+                            Ok(res) => {
+                                if sub_json || json {
+                                    print_json(&res);
+                                } else {
+                                    println!("{}", res.message);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                        return;
+                    }
+                    WorktreeCommands::Diff {
+                        path: wt_path,
+                        base,
+                        no_untracked,
+                        json: sub_json,
+                    } => {
+                        match inspect_worktree_diff(&wt_path, base.as_deref(), !no_untracked) {
+                            Ok(mut rep) => {
+                                rep.worktree_path = redact_secrets_in_text(&rep.worktree_path);
+                                rep.branch = redact_secrets_in_text(&rep.branch);
+                                for f in &mut rep.files {
+                                    f.path = redact_secrets_in_text(&f.path);
+                                    f.patch = redact_secrets_in_text(&f.patch);
+                                }
+                                for finding in &mut rep.secret_scan.findings {
+                                    finding.file = redact_secrets_in_text(&finding.file);
+                                    finding.masked_preview =
+                                        redact_secrets_in_text(&finding.masked_preview);
+                                }
+                                if let Some(ref mut impact) = rep.diff_impact {
+                                    impact.project_path =
+                                        redact_secrets_in_text(&impact.project_path);
+                                    for cf in &mut impact.changed_files {
+                                        cf.path = redact_secrets_in_text(&cf.path);
+                                    }
+                                    for n in &mut impact.direct_dependents {
+                                        n.path = redact_secrets_in_text(&n.path);
+                                    }
+                                    for n in &mut impact.transitive_dependents {
+                                        n.path = redact_secrets_in_text(&n.path);
+                                    }
+                                }
+                                if sub_json || json {
+                                    print_json(&rep);
+                                } else {
+                                    format::print_worktree_diff(&rep);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                        return;
+                    }
+                    WorktreeCommands::Commit {
+                        path: wt_path,
+                        message,
+                        all,
+                        bypass_gate,
+                        json: sub_json,
+                    } => {
+                        match commit_worktree(&wt_path, &message, all, bypass_gate) {
+                            Ok(res) => {
+                                if sub_json || json {
+                                    print_json(&res);
+                                } else {
+                                    format::print_worktree_commit(&res);
+                                }
+                                if !res.ok {
+                                    process::exit(2);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                        return;
+                    }
+                    WorktreeCommands::Discard {
+                        path: wt_path,
+                        files,
+                        dry_run,
+                        json: sub_json,
+                    } => {
+                        match discard_worktree_changes(&wt_path, &files, dry_run) {
+                            Ok(res) => {
+                                if sub_json || json {
+                                    print_json(&res);
+                                } else {
+                                    format::print_worktree_discard(&res);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                        return;
+                    }
+                    WorktreeCommands::Create {
+                        branch,
+                        repo,
+                        base,
+                        copy_env,
+                        allocate_port,
+                        link_deps,
+                        agent,
+                        profile,
+                        terminal,
+                        dry_run,
+                        json: sub_json,
+                    } => {
+                        let eff_terminal = match terminal {
+                            Some(ref t) => match validate_terminal_id(t) {
+                                Ok(valid) => Some(valid),
+                                Err(err) => {
+                                    eprintln!("Error: {err}");
+                                    process::exit(1);
+                                }
+                            },
+                            None => None,
+                        };
+                        let eff_profile = match profile {
+                            Some(ref p) => match SandboxProfileKind::parse(p) {
+                                Ok(kind) => Some(kind),
+                                Err(err) => {
+                                    eprintln!("Error: {err}");
+                                    process::exit(1);
+                                }
+                            },
+                            None => None,
+                        };
+                        let eff_agent = match agent {
+                            Some(ref a) => {
+                                let trimmed = a.trim();
+                                if trimmed.is_empty()
+                                    || trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
+                                {
+                                    eprintln!("Error: invalid --agent command");
+                                    process::exit(1);
+                                }
+                                Some(trimmed.to_string())
+                            }
+                            None => None,
+                        };
+                        let repo_dir = repo
+                            .or_else(|| path.clone())
+                            .or_else(|| cwd.clone())
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let eff_json = sub_json || json;
+
+                        if dry_run {
+                            match dry_run_worktree_create(
+                                &repo_dir,
+                                &branch,
+                                base.as_deref(),
+                                copy_env,
+                                allocate_port,
+                                link_deps,
+                                eff_agent.as_deref(),
+                                eff_terminal.as_deref(),
+                            ) {
+                                Ok(res) => {
+                                    if eff_json {
+                                        let mut val = serde_json::to_value(&res).unwrap_or_else(|e| {
+                                            eprintln!("JSON serialization error: {e}");
+                                            process::exit(1);
+                                        });
+                                        if let Some(obj) = val.as_object_mut() {
+                                            obj.insert("dry_run".into(), serde_json::json!(true));
+                                        }
+                                        print_json(&val);
+                                    } else {
+                                        format::print_worktree_create(&res, true);
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!("Error: {err}");
+                                    process::exit(1);
+                                }
+                            }
+                            return;
+                        }
+
+                        let opts = WorktreeCreateOptions {
+                            repo_path: repo_dir.display().to_string(),
+                            branch,
+                            base_ref: base,
+                            copy_env,
+                            allocate_port,
+                            link_deps,
+                        };
+                        match create_agent_worktree(&opts) {
+                            Ok(mut res) => {
+                                if let Some(ref agent_cmd) = eff_agent {
+                                    let launch_cmd = if let Some(prof_kind) = eff_profile {
+                                        let cage_bin = std::env::current_exe()
+                                            .ok()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_else(|| "cage".to_string());
+                                        format!(
+                                            "{} run --profile {} -- {}",
+                                            shell_quote_cli_arg(&cage_bin),
+                                            prof_kind.as_str(),
+                                            agent_cmd
+                                        )
+                                    } else {
+                                        agent_cmd.clone()
+                                    };
+                                    let term_id = eff_terminal
+                                        .unwrap_or_else(|| load_config().preferred_terminal);
+                                    match launch_command_in_terminal(
+                                        &term_id,
+                                        std::path::Path::new(&res.worktree_path),
+                                        &launch_cmd,
+                                    ) {
+                                        Ok(launch_res) => {
+                                            res.launched_terminal = Some(launch_res.terminal_name);
+                                        }
+                                        Err(err) => {
+                                            eprintln!("Error launching terminal: {err}");
+                                            process::exit(1);
+                                        }
+                                    }
+                                }
+                                if eff_json {
+                                    print_json(&res);
+                                } else {
+                                    format::print_worktree_create(&res, false);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                        return;
+                    }
+                    WorktreeCommands::List {
+                        doctor: d,
+                        path: p,
+                        json: j,
+                    } => {
+                        let extra: Vec<PathBuf> = p.or(path).or(cwd).into_iter().collect();
+                        let rep = scan_worktrees(&extra, d || doctor);
+                        print_worktree_radar(&rep, d || doctor, j || json);
+                        return;
+                    }
+                    WorktreeCommands::Doctor { path: p, json: j } => {
+                        let extra: Vec<PathBuf> = p.or(path).or(cwd).into_iter().collect();
+                        let rep = scan_worktrees(&extra, true);
+                        print_worktree_radar(&rep, true, j || json);
+                        return;
+                    }
+                }
+            }
+            let extra: Vec<PathBuf> = path.or(cwd).into_iter().collect();
+            let rep = scan_worktrees(&extra, doctor);
+            print_worktree_radar(&rep, doctor, json);
+        }
+        Commands::Run {
+            profile,
+            env_policy,
+            pass_env,
+            allow_write,
+            preset,
+            dry_run,
+            json,
+            command,
+        } => {
+            let loaded_preset: Option<LaunchPreset> = if let Some(ref pname) = preset {
+                let cfg = load_config();
+                match cfg
+                    .launch_presets
+                    .iter()
+                    .find(|p| p.name.trim().eq_ignore_ascii_case(pname.trim()))
+                    .cloned()
+                {
+                    Some(found) => Some(found),
+                    None => {
+                        eprintln!("Error: launch preset '{pname}' not found");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                None
+            };
+
+            let eff_profile_str = profile
+                .or_else(|| loaded_preset.as_ref().map(|p| p.sandbox_profile.clone()))
+                .unwrap_or_else(|| "workspace".to_string());
+            let kind = match SandboxProfileKind::parse(&eff_profile_str) {
+                Ok(k) => k,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            };
+
+            let eff_env_policy = if let Some(ref pol) = env_policy {
+                match SandboxEnvPolicy::parse(pol) {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            } else if let Some(ref p) = loaded_preset {
+                if p.env_policy.trim().is_empty() {
+                    None
+                } else {
+                    match SandboxEnvPolicy::parse(&p.env_policy) {
+                        Ok(pol) => Some(pol),
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut eff_allow_write: Vec<PathBuf> = loaded_preset
+                .as_ref()
+                .map(|p| {
+                    p.allow_write
+                        .iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for p in allow_write {
+                if !eff_allow_write.contains(&p) {
+                    eff_allow_write.push(p);
+                }
+            }
+
+            let mut eff_pass_env: Vec<String> = loaded_preset
+                .as_ref()
+                .map(|p| p.pass_env.clone())
+                .unwrap_or_default();
+            for v in pass_env {
+                if !eff_pass_env.contains(&v) {
+                    eff_pass_env.push(v);
+                }
+            }
+
+            let ws = cwd.unwrap_or_else(|| PathBuf::from("."));
+            if dry_run || command.is_empty() {
+                let preview = preview_sandbox_profile_with_options(
+                    kind,
+                    &ws,
+                    &eff_allow_write,
+                    eff_env_policy,
+                    &eff_pass_env,
+                );
+                if json {
+                    print_json(&preview);
+                } else {
+                    format::print_sandbox_preview(&preview);
+                }
+                return;
+            }
+            match run_sandboxed_command_with_options(
+                kind,
+                &ws,
+                &eff_allow_write,
+                eff_env_policy,
+                &eff_pass_env,
+                &command,
+            ) {
+                Ok(code) => process::exit(code),
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            }
+        }
+        Commands::Clean {
+            all,
+            id,
+            dry_run,
+            json,
+        } => {
+            if !id.is_empty() {
+                match clean_caches(&id, dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            format::print_clean_result(&res);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            } else if all || dry_run {
+                let rep = scan_caches();
+                let ids: Vec<String> = rep
+                    .items
+                    .iter()
+                    .filter(|i| i.safe_default)
+                    .map(|i| i.id.clone())
+                    .collect();
+                match clean_caches(&ids, dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            format::print_clean_result(&res);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            } else {
+                let rep = scan_caches();
+                if json {
+                    print_json(&rep);
+                } else {
+                    format::print_cleaner_report(&rep);
+                }
+            }
+        }
+        Commands::Presets { action } => match action {
+            PresetCommands::List { json } => {
+                let cfg = load_config();
+                if json {
+                    print_json(&cfg.launch_presets);
+                } else {
+                    format::print_launch_presets(&cfg.launch_presets);
+                }
+            }
+            PresetCommands::Add {
+                name,
+                agent,
+                profile,
+                env_policy,
+                terminal,
+                allow_write,
+                pass_env,
+                prompt_prefix,
+                json,
+            } => {
+                let prof_kind = match SandboxProfileKind::parse(&profile) {
+                    Ok(k) => k,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                };
+                let eff_env = match env_policy {
+                    Some(ref pol) => match SandboxEnvPolicy::parse(pol) {
+                        Ok(p) => p.as_str().to_string(),
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    },
+                    None => SandboxEnvPolicy::default_for_profile(prof_kind)
+                        .as_str()
+                        .to_string(),
+                };
+                let eff_term = match validate_terminal_id(&terminal) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                };
+                let eff_agent = agent.trim().to_ascii_lowercase();
+                if !matches!(
+                    eff_agent.as_str(),
+                    "claude" | "codex" | "opencode" | "gemini" | "aider" | "zsh"
+                ) {
+                    eprintln!(
+                        "Error: unsupported agent '{agent}' (expected: claude | codex | opencode | gemini | aider | zsh)"
+                    );
+                    process::exit(1);
+                }
+                let preset = LaunchPreset {
+                    name,
+                    agent: eff_agent,
+                    sandbox_profile: prof_kind.as_str().to_string(),
+                    env_policy: eff_env,
+                    terminal_id: eff_term,
+                    allow_write,
+                    pass_env,
+                    prompt_prefix,
+                };
+                let mut cfg = load_config();
+                if let Err(err) = upsert_launch_preset(&mut cfg, preset.clone()) {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+                if let Err(err) = save_config(&cfg) {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+                if json {
+                    let saved = cfg
+                        .launch_presets
+                        .iter()
+                        .find(|p| p.name.trim().eq_ignore_ascii_case(preset.name.trim()))
+                        .unwrap_or(&preset);
+                    print_json(saved);
+                } else {
+                    println!("Saved launch preset '{}'.", preset.name.trim());
+                }
+            }
+            PresetCommands::Remove { name, json } => {
+                let mut cfg = load_config();
+                let removed = delete_launch_preset(&mut cfg, &name);
+                if removed {
+                    if let Err(err) = save_config(&cfg) {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                    if json {
+                        print_json(&serde_json::json!({
+                            "name": name,
+                            "removed": true,
+                        }));
+                    } else {
+                        println!("Removed launch preset '{name}'.");
+                    }
+                } else {
+                    if json {
+                        print_json(&serde_json::json!({
+                            "name": name,
+                            "removed": false,
+                            "error": "launch preset not found",
+                        }));
+                    } else {
+                        eprintln!("Error: launch preset '{name}' not found");
+                    }
+                    process::exit(1);
+                }
+            }
+        },
+        Commands::Report {
+            days,
+            format,
+            out,
+            json,
+        } => match generate_weekly_report(days, &format, out.as_deref()) {
+            Ok(res) => {
+                if json {
+                    print_json(&res);
+                } else if let Some(ref p) = res.written_path {
+                    println!("Saved {} report to {p} ({})", res.format, res.summary);
+                } else {
+                    println!("{}", res.content);
+                }
+            }
+            Err(err) => {
+                eprintln!("Error: {err}");
+                process::exit(1);
+            }
+        },
         Commands::Tui => {
             if let Err(err) = tui::run_tui(cwd) {
                 eprintln!("TUI error: {err}");
                 process::exit(1);
             }
+        }
+    }
+}
+
+fn handle_attention_resolution(
+    request_id: &str,
+    decision: ApprovalDecision,
+    decision_str: &str,
+    reason: Option<&str>,
+    json: bool,
+) {
+    match send_approval_resolution(request_id, decision, reason) {
+        Ok(true) => {
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": true,
+                    "request_id": request_id,
+                    "decision": decision_str,
+                    "reason": reason,
+                }));
+            } else {
+                format::print_approval_resolution(request_id, decision_str, true, reason);
+            }
+        }
+        Ok(false) => {
+            if json {
+                print_json(&serde_json::json!({
+                    "ok": false,
+                    "request_id": request_id,
+                    "decision": decision_str,
+                    "error": "approval request not found, already resolved, or listener offline",
+                }));
+            } else {
+                format::print_approval_resolution(request_id, decision_str, false, reason);
+            }
+            process::exit(1);
+        }
+        Err(err) => {
+            eprintln!("Error: {err}");
+            process::exit(1);
+        }
+    }
+}
+
+fn validate_terminal_id(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "auto" | "ghostty" | "iterm2" | "warp" | "wezterm" | "terminal" => Ok(norm),
+        _ => Err(format!(
+            "unsupported terminal '{raw}' (expected: auto | ghostty | iterm2 | warp | wezterm | terminal)"
+        )),
+    }
+}
+
+fn shell_quote_cli_arg(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-' | '/'))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn validate_branch_slug_cli(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return Err("branch name must be 1..=120 characters".into());
+    }
+    let valid_chars = trimmed.chars().enumerate().all(|(i, c)| {
+        if i == 0 {
+            c.is_ascii_alphanumeric()
+        } else {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-')
+        }
+    });
+    if !valid_chars
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.ends_with(".lock")
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+    {
+        return Err(format!("invalid branch name: '{trimmed}'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_git_ref_cli(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("base ref cannot be empty".into());
+    }
+    if trimmed.starts_with('-')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(format!("invalid git ref: '{trimmed}'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dry_run_worktree_create(
+    repo_dir: &std::path::Path,
+    branch: &str,
+    base: Option<&str>,
+    copy_env: bool,
+    allocate_port: bool,
+    link_deps: bool,
+    agent: Option<&str>,
+    terminal: Option<&str>,
+) -> Result<WorktreeCreateResult, String> {
+    let valid_branch = validate_branch_slug_cli(branch)?;
+    if let Some(b) = base.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_git_ref_cli(b)?;
+    }
+    if !repo_dir.is_dir() {
+        return Err(format!("repository directory not found: {}", repo_dir.display()));
+    }
+    let repo_canon = std::fs::canonicalize(repo_dir).map_err(|e| e.to_string())?;
+    let is_git = std::process::Command::new("git")
+        .current_dir(&repo_canon)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
+        .unwrap_or(false);
+    if !is_git {
+        return Err(format!("not a git worktree: {}", repo_canon.display()));
+    }
+
+    let main_repo = std::process::Command::new("git")
+        .current_dir(&repo_canon)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("worktree ").map(PathBuf::from))
+        })
+        .and_then(|p| std::fs::canonicalize(&p).ok())
+        .unwrap_or_else(|| repo_canon.clone());
+
+    let slug = valid_branch.replace('/', "-");
+    let wt_path = main_repo.join(".worktrees").join(&slug);
+    if let Ok(meta) = std::fs::symlink_metadata(&wt_path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "target worktree path already exists and is not an empty directory: {}",
+                wt_path.display()
+            ));
+        }
+        let non_empty = std::fs::read_dir(&wt_path)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(true);
+        if non_empty {
+            return Err(format!(
+                "target worktree directory is non-empty: {}",
+                wt_path.display()
+            ));
+        }
+    }
+
+    let copied_env_files = if copy_env {
+        [".env", ".env.local", ".envrc"]
+            .into_iter()
+            .filter(|f| main_repo.join(f).is_file())
+            .map(|f| f.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let linked_deps = if link_deps {
+        ["node_modules", ".venv", "target"]
+            .into_iter()
+            .filter(|d| main_repo.join(d).is_dir())
+            .map(|d| d.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let allocated_port = if allocate_port {
+        let used: std::collections::HashSet<u16> = scan_ports(false)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.port)
+            .collect();
+        (3001..=3999)
+            .chain(8001..=8999)
+            .find(|port| {
+                !used.contains(port)
+                    && std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok()
+            })
+    } else {
+        None
+    };
+
+    let repo_trust = audit_repo_trust(&main_repo.display().to_string()).map_err(|e| e.to_string())?;
+    let launched_terminal = if agent.is_some() {
+        let pref = terminal
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| load_config().preferred_terminal);
+        resolve_preferred_terminal(&pref)
+            .map(|app| app.name)
+            .or(Some(pref))
+    } else {
+        None
+    };
+
+    let wt_str = wt_path.display().to_string();
+    Ok(WorktreeCreateResult {
+        ok: true,
+        repo_path: main_repo.display().to_string(),
+        worktree_path: wt_str.clone(),
+        branch: valid_branch.clone(),
+        copied_env_files,
+        linked_deps,
+        allocated_port,
+        repo_trust,
+        launched_terminal,
+        message: format!("[dry-run] Would create isolated worktree `{valid_branch}` at {wt_str}"),
+    })
+}
+
+fn print_worktree_radar(rep: &cage_core::worktrees::WorktreeRadarReport, eff_doctor: bool, eff_json: bool) {
+    if eff_json {
+        print_json(rep);
+        return;
+    }
+    println!(
+        "Worktrees Radar: {} repos ({} multi-worktree) · {} worktrees · {} collisions ({} critical) · {} missing .env · {} prunable",
+        rep.total_repos,
+        rep.multi_worktree_repos,
+        rep.total_worktrees,
+        rep.collision_count,
+        rep.critical_collisions,
+        rep.missing_env_count,
+        rep.prunable_count
+    );
+    for c in &rep.collisions {
+        println!(
+            "  [COLLISION:{}] {} · {} ({})",
+            c.severity.to_ascii_uppercase(),
+            c.repo_name,
+            c.file_path,
+            c.detail
+        );
+    }
+    for repo in &rep.repos {
+        if repo.worktrees.len() < 2 && !eff_doctor {
+            continue;
+        }
+        println!("  Repo {} ({} worktrees):", repo.repo_name, repo.worktrees.len());
+        for wt in &repo.worktrees {
+            let bloat_mb = wt.bloat_bytes / (1024 * 1024);
+            println!(
+                "    - {:20} {:22} dirty={:<2} agents={} ports={} env_miss={}{}",
+                wt.name,
+                wt.branch,
+                wt.dirty_count,
+                wt.active_sessions.len(),
+                wt.active_ports.len(),
+                wt.missing_env_files.len(),
+                if bloat_mb > 0 {
+                    format!(" bloat={}MB", bloat_mb)
+                } else {
+                    String::new()
+                }
+            );
         }
     }
 }
@@ -2182,5 +4481,202 @@ fn print_json<T: serde::Serialize>(val: &T) {
             eprintln!("JSON serialization error: {err}");
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sessions_handoff_write_with_and_without_path() {
+        let cli_no_path = Cli::try_parse_from([
+            "cage",
+            "sessions",
+            "handoff",
+            "claude:sess-1",
+            "--target",
+            "codex",
+            "--write",
+            "--json",
+        ])
+        .unwrap();
+        match cli_no_path.command {
+            Some(Commands::Sessions {
+                action:
+                    Some(SessionCommands::Handoff {
+                        session_ref,
+                        target,
+                        write,
+                        json,
+                        ..
+                    }),
+                ..
+            }) => {
+                assert_eq!(session_ref, "claude:sess-1");
+                assert_eq!(target, "codex");
+                assert_eq!(write, Some(None));
+                assert!(json);
+            }
+            _ => panic!("unexpected parse result for --write --json"),
+        }
+
+        let cli_with_path = Cli::try_parse_from([
+            "cage",
+            "sessions",
+            "handoff",
+            "claude:sess-1",
+            "--write",
+            "/tmp/handoff.md",
+            "--json",
+        ])
+        .unwrap();
+        match cli_with_path.command {
+            Some(Commands::Sessions {
+                action:
+                    Some(SessionCommands::Handoff {
+                        write,
+                        json,
+                        ..
+                    }),
+                ..
+            }) => {
+                assert_eq!(write, Some(Some(PathBuf::from("/tmp/handoff.md"))));
+                assert!(json);
+            }
+            _ => panic!("unexpected parse result for --write <PATH> --json"),
+        }
+    }
+
+    #[test]
+    fn parses_wave4_run_worktrees_presets_clean_attention_and_gateway_register() {
+        let run_cli = Cli::try_parse_from([
+            "cage",
+            "run",
+            "--preset",
+            "audit-pr",
+            "--pass-env",
+            "BUILD_TAG",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match run_cli.command {
+            Some(Commands::Run {
+                profile,
+                preset,
+                pass_env,
+                dry_run,
+                json,
+                ..
+            }) => {
+                assert_eq!(profile, None);
+                assert_eq!(preset.as_deref(), Some("audit-pr"));
+                assert_eq!(pass_env, vec!["BUILD_TAG"]);
+                assert!(dry_run && json);
+            }
+            _ => panic!("unexpected parse result for cage run"),
+        }
+
+        let disc_cli = Cli::try_parse_from([
+            "cage",
+            "worktrees",
+            "discard",
+            "/tmp/wt",
+            "--file",
+            "a.rs",
+            "--file",
+            "b.rs",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match disc_cli.command {
+            Some(Commands::Worktrees {
+                action:
+                    Some(WorktreeCommands::Discard {
+                        files,
+                        dry_run,
+                        json,
+                        ..
+                    }),
+                ..
+            }) => {
+                assert_eq!(files, vec!["a.rs", "b.rs"]);
+                assert!(dry_run && json);
+            }
+            _ => panic!("unexpected parse result for cage worktrees discard"),
+        }
+
+        let gw_reg = Cli::try_parse_from([
+            "cage",
+            "mcp",
+            "gateway",
+            "register",
+            "claude",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match gw_reg.command {
+            Some(Commands::Mcp {
+                action:
+                    McpCommands::Gateway {
+                        action:
+                            Some(GatewayCommands::Register {
+                                agent,
+                                dry_run,
+                                json,
+                                ..
+                            }),
+                        ..
+                    },
+            }) => {
+                assert_eq!(agent, "claude");
+                assert!(dry_run && json);
+            }
+            _ => panic!("unexpected parse result for cage mcp gateway register"),
+        }
+
+        let gw_status =
+            Cli::try_parse_from(["cage", "mcp", "gateway", "--status", "--json"]).unwrap();
+        match gw_status.command {
+            Some(Commands::Mcp {
+                action:
+                    McpCommands::Gateway {
+                        status,
+                        json,
+                        action: None,
+                        ..
+                    },
+            }) => {
+                assert!(status && json);
+            }
+            _ => panic!("unexpected parse result for cage mcp gateway --status"),
+        }
+
+        assert!(Cli::try_parse_from(["cage", "clean", "--dry-run", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cage",
+            "presets",
+            "add",
+            "audit-pr",
+            "--profile",
+            "review",
+            "--env-policy",
+            "scrub",
+            "--json",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "cage",
+            "attention",
+            "deny",
+            "req123",
+            "--reason",
+            "no",
+            "--json",
+        ])
+        .is_ok());
     }
 }

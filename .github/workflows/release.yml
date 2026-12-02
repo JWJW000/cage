@@ -112,3 +112,64 @@ jobs:
             Cage-*-macos-arm64.dmg.sha256
             Cage-*-macos-arm64.app.tar.gz
             Cage-*-macos-arm64.app.tar.gz.sha256
+
+  update-homebrew-sha256:
+    name: Update Homebrew Formula & Cask SHA256
+    needs: [build-cli, build-desktop-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Download release SHA256 checksums and update Homebrew files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          VER="${TAG#v}"
+          mkdir -p /tmp/release-sha
+          gh release download "$TAG" -p '*.sha256' -D /tmp/release-sha
+          python3 - "$VER" /tmp/release-sha <<'PY'
+          import pathlib, re, sys
+          ver, d = sys.argv[1], pathlib.Path(sys.argv[2])
+          def read_sha(name):
+              p = d / name
+              return p.read_text().strip().split()[0] if p.exists() else None
+          arm_cli = read_sha("cage-aarch64-apple-darwin.tar.gz.sha256")
+          x64_cli = read_sha("cage-x86_64-apple-darwin.tar.gz.sha256")
+          lin_cli = read_sha("cage-x86_64-unknown-linux-gnu.tar.gz.sha256")
+          dmg_sha = read_sha(f"Cage-v{ver}-macos-arm64.dmg.sha256")
+          formula = pathlib.Path("packaging/homebrew/cage.rb")
+          ftxt = formula.read_text()
+          ftxt = re.sub(r'version\s+"[^"]+"', f'version "{ver}"', ftxt, count=1)
+          ftxt = re.sub(r'assert_match\s+"[^"]+",\s*shell_output\("#\{bin\}/cage --version"\)', f'assert_match "{ver}", shell_output("#{{bin}}/cage --version")', ftxt)
+          for target_url, sha in [
+              ("cage-aarch64-apple-darwin.tar.gz", arm_cli),
+              ("cage-x86_64-apple-darwin.tar.gz", x64_cli),
+              ("cage-x86_64-unknown-linux-gnu.tar.gz", lin_cli),
+          ]:
+              if sha:
+                  ftxt = re.sub(
+                      rf'(url\s+"[^"]*{re.escape(target_url)}"\n\s*sha256\s+)"[^"]+"',
+                      rf'\1"{sha}"',
+                      ftxt,
+                  )
+          formula.write_text(ftxt)
+          cask = pathlib.Path("packaging/homebrew/Casks/cage.rb")
+          ctxt = cask.read_text()
+          ctxt = re.sub(r'version\s+"[^"]+"', f'version "{ver}"', ctxt, count=1)
+          if dmg_sha:
+              ctxt = re.sub(r'sha256\s+"[^"]+"', f'sha256 "{dmg_sha}"', ctxt, count=1)
+          cask.write_text(ctxt)
+          PY
+          ruby -c packaging/homebrew/cage.rb
+          ruby -c packaging/homebrew/Casks/cage.rb
+      - name: Commit updated Homebrew SHA256 to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet packaging/homebrew/; then
+            git add packaging/homebrew/cage.rb packaging/homebrew/Casks/cage.rb
+            git commit -m "chore(homebrew): sync ${GITHUB_REF_NAME} SHA256 checksums [skip ci]"
+            git push origin HEAD:main
+          fi

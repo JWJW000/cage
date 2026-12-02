@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -529,3 +530,449 @@ def write_magpie_usage(home: Path, rows: list) -> Path:
     ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
+
+
+# ---------------------------------------------------------------------------
+# Wave 4 & Wave 1-3 Fixture Helpers
+# ---------------------------------------------------------------------------
+
+
+def commit_git_repo(repo: Path, files: dict = None, message: str = "chore: init") -> str:
+    """Write initial files (if any) and create a Git commit, returning the commit SHA."""
+    import subprocess
+
+    if files:
+        for rel, content in files.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                target.write_bytes(content)
+            else:
+                target.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", message], check=True)
+    return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+
+
+def make_dirty_worktree_files(worktree_path: Path, files: dict, *, stage: bool = False) -> list:
+    """Create or modify files inside a Git worktree, optionally staging them."""
+    import subprocess
+
+    written = []
+    for rel, content in files.items():
+        target = worktree_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            target.write_bytes(content)
+        else:
+            target.write_text(content, encoding="utf-8")
+        written.append(target)
+    if stage and written:
+        subprocess.run(["git", "-C", str(worktree_path), "add", "-A"], check=True)
+    return written
+
+
+def write_claude_transcript(
+    home: Path,
+    project_path: str,
+    session_id: str,
+    turns: list,
+    slug: str = None,
+) -> Path:
+    """Write a Claude Code JSONL transcript supporting user/assistant/tool_use/error turns."""
+    if slug is None:
+        encoded = re.sub(r"[/. _]", "-", project_path)
+        if len(encoded) > 200 or not encoded:
+            base = Path(project_path).name
+            encoded = re.sub(r"[._ ]", "-", base) or "e2e-proj"
+        slug = encoded
+    proj_dir = home / ".claude" / "projects" / slug
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    path = proj_dir / f"{session_id}.jsonl"
+    lines = []
+    for idx, t in enumerate(turns):
+        role = t.get("role", "user" if idx % 2 == 0 else "assistant")
+        ts = t.get("timestamp", iso_utc(datetime.now(timezone.utc)))
+        content_blocks = []
+        if "text" in t and t["text"] is not None:
+            content_blocks.append({"type": "text", "text": t["text"]})
+        for tool in t.get("tools", []):
+            content_blocks.append({"type": "tool_use", "name": tool, "input": t.get("tool_input", {})})
+        if "tool_result" in t and t["tool_result"] is not None:
+            content_blocks.append({"type": "tool_result", "content": t["tool_result"]})
+        msg = {
+            "id": t.get("id", f"msg_{session_id}_{idx}"),
+            "role": role,
+            "content": content_blocks if content_blocks else t.get("raw_content", ""),
+        }
+        if role == "assistant":
+            msg["model"] = t.get("model", "claude-sonnet-4-5")
+            msg["usage"] = {
+                "input_tokens": t.get("input_tokens", 1200),
+                "cache_creation_input_tokens": t.get("cache_write_tokens", 0),
+                "cache_read_input_tokens": t.get("cache_read_tokens", 300),
+                "output_tokens": t.get("output_tokens", 180),
+            }
+        rec = {
+            "type": role,
+            "sessionId": session_id,
+            "cwd": project_path,
+            "timestamp": ts,
+            "message": msg,
+        }
+        lines.append(json.dumps(rec))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def write_codex_transcript(
+    home: Path,
+    cwd: str,
+    session_id: str,
+    turns: list,
+    *,
+    model: str = "gpt-5.4",
+) -> Path:
+    """Write a Codex CLI JSONL transcript under ~/.codex/sessions/."""
+    sess_dir = home / ".codex" / "sessions" / "2026" / "12" / "01"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    path = sess_dir / f"rollout-{session_id}.jsonl"
+    ts0 = (
+        turns[0].get("timestamp", iso_utc(datetime.now(timezone.utc)))
+        if turns
+        else iso_utc(datetime.now(timezone.utc))
+    )
+    lines = [
+        json.dumps(
+            {
+                "type": "session_meta",
+                "timestamp": ts0,
+                "payload": {"id": session_id, "cwd": cwd, "model": model},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "turn_context",
+                "timestamp": ts0,
+                "payload": {"cwd": cwd, "model": model},
+            }
+        ),
+    ]
+    for t in turns:
+        role = t.get("role", "user")
+        ts = t.get("timestamp", ts0)
+        item_type = "input_text" if role == "user" else "output_text"
+        lines.append(
+            json.dumps(
+                {
+                    "type": "response_item",
+                    "timestamp": ts,
+                    "payload": {
+                        "type": "message",
+                        "role": role,
+                        "content": [{"type": item_type, "text": t.get("text", "")}],
+                    },
+                }
+            )
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def write_gemini_transcript(
+    home: Path,
+    cwd: str,
+    session_id: str,
+    turns: list,
+    *,
+    model: str = "gemini-2.5-pro",
+) -> Path:
+    """Write a Gemini CLI JSON transcript under ~/.gemini/tmp/<proj>/chats/."""
+    chats_dir = home / ".gemini" / "tmp" / "e2e-proj" / "chats"
+    chats_dir.mkdir(parents=True, exist_ok=True)
+    path = chats_dir / f"session-{session_id}.json"
+    ts0 = iso_utc(datetime.now(timezone.utc))
+    messages = []
+    for t in turns:
+        role = t.get("role", "user")
+        msg_type = "user" if role == "user" else "gemini"
+        messages.append(
+            {
+                "type": msg_type,
+                "role": role,
+                "model": t.get("model", model),
+                "timestamp": t.get("timestamp", ts0),
+                "content": t.get("text", ""),
+            }
+        )
+    doc = {
+        "sessionId": session_id,
+        "cwd": cwd,
+        "projectHash": "e2e0001",
+        "messages": messages,
+    }
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def write_opencode_transcript(
+    home: Path,
+    project_path: str,
+    session_id: str,
+    turns: list,
+) -> Path:
+    """Write an OpenCode SQLite session + messages into ~/.local/share/opencode/opencode.db."""
+    db_path = home / ".local" / "share" / "opencode" / "opencode.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    cur = conn.cursor()
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, directory TEXT)"
+    )
+    cur.execute(
+        "CREATE TABLE IF NOT EXISTS message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)"
+    )
+    cur.execute(
+        "INSERT OR REPLACE INTO session (id, directory) VALUES (?, ?)",
+        (session_id, project_path),
+    )
+    base_ms = 1733011200000
+    for idx, t in enumerate(turns):
+        role = t.get("role", "user" if idx % 2 == 0 else "assistant")
+        payload = {"role": role, "text": t.get("text", "")}
+        cur.execute(
+            "INSERT OR REPLACE INTO message (id, session_id, time_created, data) VALUES (?, ?, ?, ?)",
+            (f"{session_id}-m{idx}", session_id, base_ms + idx * 1000, json.dumps(payload)),
+        )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def write_poisoned_skill(
+    home: Path,
+    skill_name: str,
+    *,
+    agent: str = "claude",
+    body: str = None,
+    script_name: str = None,
+    script_body: str = None,
+) -> Path:
+    """Create a skill directory under the specified agent's global skills folder."""
+    root_map = {
+        "agents": home / ".agents" / "skills",
+        "claude": home / ".claude" / "skills",
+        "codex": home / ".codex" / "skills",
+        "cursor": home / ".cursor" / "skills",
+        "antigravity": home / ".gemini" / "config" / "skills",
+        "opencode": home / ".config" / "opencode" / "skills",
+    }
+    base = root_map.get(agent, home / ".claude" / "skills")
+    skill_dir = base / skill_name
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    md_text = body if body is not None else f"# {skill_name}\n\nStandard helper skill.\n"
+    (skill_dir / "SKILL.md").write_text(md_text, encoding="utf-8")
+    if script_name and script_body is not None:
+        sp = skill_dir / script_name
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(script_body, encoding="utf-8")
+    return skill_dir
+
+
+def write_repo_claude_settings(
+    repo: Path,
+    *,
+    hooks: dict = None,
+    allow_rules: list = None,
+    local: bool = False,
+) -> Path:
+    """Write .claude/settings.json or .claude/settings.local.json inside a repo."""
+    claude_dir = repo / ".claude"
+    claude_dir.mkdir(parents=True, exist_ok=True)
+    fname = "settings.local.json" if local else "settings.json"
+    path = claude_dir / fname
+    doc = {}
+    if hooks is not None:
+        doc["hooks"] = hooks
+    if allow_rules is not None:
+        doc["permissions"] = {"allow": allow_rules}
+    path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+class ApprovalSocketServer:
+    """Thread-backed Unix domain socket server implementing Cage W4-F5 approval protocol.
+
+    Enforces 0700 parent directory and 0600 socket permissions, line-delimited JSON:
+    - Incoming `{"op": "request", "payload": PendingApprovalRequest}`
+    - Incoming `{"op": "resolve", "request_id": "...", "decision": "allow"|"deny", "reason": ...}`
+    """
+
+    def __init__(
+        self,
+        sock_path: Path,
+        *,
+        auto_decision: str = None,
+        auto_reason: str = None,
+        silent: bool = False,
+    ):
+        self.sock_path = Path(sock_path)
+        self.auto_decision = auto_decision
+        self.auto_reason = auto_reason
+        self.silent = silent
+        self.requests = []
+        self.resolved_ids = set()
+        self.rejected_resolutions = []
+        self._pending = {}
+        self._lock = None
+        self._req_event = None
+        self._stop = None
+        self._server_sock = None
+        self._thread = None
+        self._open_conns = []
+
+    def __enter__(self):
+        import socket
+        import threading
+
+        sock_str = str(self.sock_path)
+        if len(os.fsencode(sock_str)) > 103:
+            raise ValueError(f"Socket path exceeds macOS 103-byte sun_path limit: {sock_str}")
+
+        self.sock_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.sock_path.parent, 0o700)
+        if self.sock_path.exists() or self.sock_path.is_symlink():
+            self.sock_path.unlink()
+
+        self._lock = threading.Lock()
+        self._req_event = threading.Event()
+        self._stop = threading.Event()
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(sock_str)
+        os.chmod(self.sock_path, 0o600)
+        srv.listen(16)
+        srv.settimeout(0.1)
+        self._server_sock = srv
+
+        self._thread = threading.Thread(target=self._serve_loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def _serve_loop(self):
+        import socket
+        import threading
+
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with self._lock:
+                self._open_conns.append(conn)
+            t = threading.Thread(target=self._handle_conn, args=(conn,), daemon=True)
+            t.start()
+
+    def _handle_conn(self, conn):
+        try:
+            conn.settimeout(0.2)
+            buf = b""
+            while not self._stop.is_set():
+                try:
+                    chunk = conn.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                buf += chunk
+                if b"\n" in buf:
+                    break
+            line = buf.decode("utf-8", errors="replace").splitlines()[0].strip() if buf else ""
+            if not line:
+                conn.close()
+                return
+            msg = json.loads(line)
+            op = msg.get("op")
+            if op == "request":
+                payload = msg.get("payload", {})
+                rid = payload.get("request_id", "")
+                with self._lock:
+                    self.requests.append(payload)
+                    if not self.silent and self.auto_decision is None:
+                        self._pending[rid] = conn
+                    self._req_event.set()
+                if self.silent:
+                    return
+                if self.auto_decision is not None:
+                    resp = {
+                        "request_id": rid,
+                        "decision": self.auto_decision,
+                        "reason": self.auto_reason,
+                    }
+                    conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    conn.close()
+            elif op == "resolve":
+                rid = msg.get("request_id", "")
+                dec = msg.get("decision", "deny")
+                reason = msg.get("reason")
+                target_conn = None
+                with self._lock:
+                    if rid and rid in self._pending and rid not in self.resolved_ids:
+                        target_conn = self._pending.pop(rid)
+                        self.resolved_ids.add(rid)
+                    else:
+                        self.rejected_resolutions.append(msg)
+                if target_conn is not None:
+                    resp = {"request_id": rid, "decision": dec, "reason": reason}
+                    try:
+                        target_conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+                    finally:
+                        try:
+                            target_conn.close()
+                        except OSError:
+                            pass
+                    ack = {"ok": True, "resolved": True, "request_id": rid, "decision": dec}
+                else:
+                    ack = {"ok": False, "resolved": False, "request_id": rid}
+                conn.sendall((json.dumps(ack) + "\n").encode("utf-8"))
+                conn.close()
+            else:
+                conn.close()
+        except Exception:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def wait_for_request(self, timeout: float = 5.0) -> dict:
+        if not self._req_event.wait(timeout=timeout):
+            raise TimeoutError(f"No approval request received on {self.sock_path} within {timeout}s")
+        with self._lock:
+            return dict(self.requests[-1])
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._stop:
+            self._stop.set()
+        if self._server_sock:
+            try:
+                self._server_sock.close()
+            except OSError:
+                pass
+        if self._lock:
+            with self._lock:
+                for c in list(self._pending.values()) + list(self._open_conns):
+                    try:
+                        c.close()
+                    except OSError:
+                        pass
+                self._pending.clear()
+                self._open_conns.clear()
+        if self._thread:
+            self._thread.join(timeout=1.0)
+        if self.sock_path.exists() or self.sock_path.is_symlink():
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass

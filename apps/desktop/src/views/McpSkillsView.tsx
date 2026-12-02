@@ -4,9 +4,11 @@ import {
   ArrowRight,
   Check,
   ChevronRight,
+  Copy,
   Cpu,
   FileCode2,
   FolderOpen,
+  Layers,
   Link2,
   Lock,
   Radar,
@@ -27,12 +29,41 @@ import type {
   CageMcpStatusOverview,
   DetectedAgent,
   ManagedMcpServer,
+  McpGatewayStatus,
   McpProbeResult,
   McpSecurityReport,
   SkillRuleItem,
+  SkillsSecurityReport,
   StatusSnapshot,
 } from "../types";
-import { fmtBytes, fmtTokens, sevLabel, sevTone } from "../utils";
+import { fmtBytes, fmtMoney, fmtTokens, sevLabel, sevTone } from "../utils";
+
+export type McpSubTab = "agents" | "mcp" | "gateway" | "skills";
+
+function skillCategoryLabel(cat: string): string {
+  switch (cat) {
+    case "hidden_binary":
+      return "编译态二进制";
+    case "dangerous_script":
+      return "高危脚本";
+    case "whitespace_inflation":
+      return "空白填充";
+    case "symlink_escape":
+      return "符号链接越界";
+    case "unicode_stealth":
+      return "隐形字符";
+    case "prompt_injection":
+      return "提示词注入";
+    case "poisoning_tag":
+      return "投毒标签";
+    case "exfiltration":
+      return "凭据外传";
+    case "base64_payload":
+      return "编码负载";
+    default:
+      return cat;
+  }
+}
 
 const SYNC_OPTIONS = [
   { value: "claude", label: "Claude Code" },
@@ -47,6 +78,15 @@ const SYNC_OPTIONS = [
   { value: "claude-desktop", label: "Claude Desktop" },
   { value: "windsurf", label: "Windsurf" },
   { value: "trae", label: "Trae" },
+];
+
+const SKILL_SYNC_TARGET_CHIPS = [
+  { id: "agents", label: "通用池" },
+  { id: "claude", label: "Claude Code" },
+  { id: "codex", label: "Codex CLI" },
+  { id: "cursor", label: "Cursor" },
+  { id: "antigravity", label: "Antigravity" },
+  { id: "opencode", label: "OpenCode" },
 ];
 
 const AGENT_CAT_LABELS: Record<string, string> = {
@@ -72,6 +112,8 @@ type SelectedItem =
 
 interface Props {
   status: StatusSnapshot;
+  activeSubTab?: McpSubTab;
+  onSubTabChange?: (tab: McpSubTab) => void;
   onToggleMcp: (srv: ManagedMcpServer, dryRun: boolean) => void;
   onUninstallMcp: (srv: ManagedMcpServer, dryRun: boolean) => Promise<boolean>;
   onSyncMcp: (fromId: string, toId: string, dryRun: boolean) => void;
@@ -92,11 +134,23 @@ interface Props {
   onProbeMcpServers: () => Promise<void>;
   onPinMcpServer: (srv: ManagedMcpServer) => Promise<void>;
   onUnpinMcpServer: (srv: ManagedMcpServer) => Promise<void>;
+  mcpGateway?: McpGatewayStatus | null;
+  refreshingGateway?: boolean;
+  registeringGateway?: boolean;
+  onRefreshGateway?: () => Promise<void>;
+  onRegisterMcpGateway?: (agentId: string) => Promise<void>;
+  skillsSecurity?: SkillsSecurityReport | null;
+  scanningSkills?: boolean;
+  onScanSkillsSecurity?: () => Promise<void>;
+  onSyncSkill?: (skillName: string, targets?: string[]) => Promise<void>;
   onOpenPath: (path: string) => void;
+  onCopy?: (text: string, label: string) => void;
 }
 
 export function McpSkillsView({
   status,
+  activeSubTab: controlledSubTab,
+  onSubTabChange,
   onToggleMcp,
   onUninstallMcp,
   onSyncMcp,
@@ -113,13 +167,46 @@ export function McpSkillsView({
   onProbeMcpServers,
   onPinMcpServer,
   onUnpinMcpServer,
+  mcpGateway = null,
+  refreshingGateway = false,
+  registeringGateway = false,
+  onRefreshGateway,
+  onRegisterMcpGateway,
+  skillsSecurity = null,
+  scanningSkills = false,
+  onScanSkillsSecurity,
+  onSyncSkill,
   onOpenPath,
+  onCopy,
 }: Props) {
-  const [subTab, setSubTab] = useState<"agents" | "mcp" | "skills">("agents");
+  const [internalSubTab, setInternalSubTab] = useState<McpSubTab>("agents");
+  const subTab = controlledSubTab ?? internalSubTab;
+  const setSubTab = (next: McpSubTab) => {
+    setInternalSubTab(next);
+    onSubTabChange?.(next);
+  };
   const [agentFilter, setAgentFilter] = useState<string>("all");
+  const [mcpFilter, setMcpFilter] = useState<"all" | "idle" | "risk">("all");
   const [syncFrom, setSyncFrom] = useState("claude");
   const [syncTo, setSyncTo] = useState("antigravity");
   const [hoverMcp, setHoverMcp] = useState<string | null>(null);
+  const [skillSyncTargets, setSkillSyncTargets] = useState<string[]>([
+    "agents",
+    "claude",
+    "codex",
+    "cursor",
+    "antigravity",
+    "opencode",
+  ]);
+  const toggleSkillSyncTarget = (id: string) => {
+    setSkillSyncTargets((prev) =>
+      prev.includes(id)
+        ? prev.length > 1
+          ? prev.filter((x) => x !== id)
+          : prev
+        : [...prev, id]
+    );
+  };
 
   const [selected, setSelected] = useState<SelectedItem | null>(null);
   const [confirmInlineMcp, setConfirmInlineMcp] = useState<string | null>(null);
@@ -161,7 +248,9 @@ export function McpSkillsView({
     );
 
   const activeMcpProbe = activeMcp ? findProbeForServer(activeMcp) : undefined;
-  const pinnedCount = mcpSecurity?.probes.filter((p) => p.pin_status.status === "pinned").length ?? 0;
+  const pinnedCount = mcpSecurity
+    ? mcpSecurity.probes.filter((p) => p.pin_status.status === "pinned").length
+    : hub.pinned_count ?? 0;
   const tamperedCount =
     mcpSecurity?.probes.filter((p) => p.pin_status.status === "tampered").length ?? 0;
   const hasPinStoreError = Boolean(
@@ -260,7 +349,7 @@ export function McpSkillsView({
             flexWrap: "wrap",
           }}
         >
-          <SegmentedControl
+          <SegmentedControl<McpSubTab>
             value={subTab}
             onChange={(t) => {
               setSubTab(t);
@@ -269,6 +358,7 @@ export function McpSkillsView({
             options={[
               { value: "agents", label: `本机 Agent · ${agents.length}` },
               { value: "mcp", label: `MCP 服务 · ${hub.servers.length}` },
+              { value: "gateway", label: "MCP 网关" },
               { value: "skills", label: `规则与技能 · ${hub.skills.length}` },
             ]}
           />
@@ -393,18 +483,27 @@ export function McpSkillsView({
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
                 <div>
-                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                    MCP 上下文 Token 占用估算
+                  <div style={{ fontWeight: 600, fontSize: 13.5, display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <span>MCP 上下文 Token 占用</span>
+                    {(hub.measured_server_count ?? 0) > 0 && (
+                      <span className="tag emerald">实测 · {hub.measured_server_count}</span>
+                    )}
+                    {(hub.idle_bloat_count ?? 0) > 0 && (
+                      <span className="tag amber">闲置高耗 · {hub.idle_bloat_count}</span>
+                    )}
                   </div>
                   <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                    已启用 <strong className="mono">{hub.enabled_count}</strong> 项 · 实际每轮预占约{" "}
+                    已启用 <strong className="mono">{hub.enabled_count}</strong> 项 · 每轮预占{" "}
                     <strong className="mono" style={{ color: ctxPct > 12 ? "var(--amber)" : "var(--ink-primary)" }}>
                       {fmtTokens(hub.effective_tokens)}
                     </strong>{" "}
                     / 200K · {ctxPct.toFixed(1)}%
+                    {(hub.monthly_overhead_usd ?? 0) >= 0.01 && (
+                      <span> · 预估月开销 <strong className="mono">{fmtMoney(hub.monthly_overhead_usd ?? 0, status.config)}</strong></span>
+                    )}
                     {hub.tool_search_enabled && (
                       <span className="tag emerald" style={{ marginLeft: 8 }}>
-                        已开启按需加载 · 省约 85%
+                        按需加载已开启 · 省约 85%
                       </span>
                     )}
                   </div>
@@ -483,7 +582,7 @@ export function McpSkillsView({
                     <strong style={{ fontSize: 13 }}>Cage 本地记忆 MCP</strong>
                     <span className="muted mono" style={{ fontSize: 11.5 }}>
                       {cageMcpStatus.targets.filter((t) => t.registered).length} /{" "}
-                      {cageMcpStatus.targets.length} 已接入 · 6 个图谱与记忆工具
+                      {cageMcpStatus.targets.length} 已接入 · 9 个图谱、冲突与检索工具
                     </span>
                   </div>
                   <button
@@ -563,7 +662,9 @@ export function McpSkillsView({
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <Radar size={14} style={{ color: "var(--accent)" }} />
                   <strong style={{ fontSize: 13 }}>MCP 工具安全探测与定义锁定</strong>
-                  <span className="tag emerald">已锁定 · {pinnedCount}</span>
+                  <span className={`tag ${pinnedCount > 0 ? "emerald" : "muted"}`}>
+                    {pinnedCount > 0 || mcpSecurity ? `已锁定 · ${pinnedCount}` : "尚未探测"}
+                  </span>
                   {hasPinStoreError && (
                     <span className="tag coral">锁定文件异常</span>
                   )}
@@ -611,67 +712,143 @@ export function McpSkillsView({
 
               {mcpSecurity && mcpSecurity.shadowing_conflicts.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {mcpSecurity.shadowing_conflicts.map((sc, idx) => (
-                    <div
-                      key={`${sc.tool_name}-${idx}`}
-                      className="kv-code"
-                      style={{
-                        fontFamily: "var(--font-sans)",
-                        borderColor: "var(--amber-border)",
-                        background: "var(--amber-soft)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 3,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                        <span className={`tag ${sevTone(sc.severity)}`}>{sevLabel(sc.severity)}</span>
-                        <strong>工具遮蔽冲突 · {sc.tool_name}</strong>
-                        <span className="muted mono" style={{ fontSize: 11 }}>{sc.servers.join(" · ")}</span>
+                  {mcpSecurity.shadowing_conflicts.map((sc, idx) => {
+                    const firstSrv = hub.servers.find((s) =>
+                      sc.servers.some((label) => label === s.name || label.startsWith(`${s.name} `))
+                    );
+                    return (
+                      <div
+                        key={`${sc.tool_name}-${idx}`}
+                        className={`kv-code ${firstSrv ? "clickable" : ""}`}
+                        style={{
+                          fontFamily: "var(--font-sans)",
+                          borderColor: "var(--amber-border)",
+                          background: "var(--amber-soft)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                          cursor: firstSrv ? "pointer" : "default",
+                        }}
+                        onClick={() => {
+                          if (firstSrv) {
+                            setSelected({ kind: "mcp", key: `${firstSrv.source_id}::${firstSrv.name}` });
+                          }
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                          <span className={`tag ${sevTone(sc.severity)}`}>{sevLabel(sc.severity)}</span>
+                          <strong>工具遮蔽冲突 · {sc.tool_name}</strong>
+                          <span className="muted mono" style={{ fontSize: 11 }}>{sc.servers.join(" · ")}</span>
+                        </div>
+                        <div className="secondary" style={{ fontSize: 11.5 }}>{sc.detail}</div>
                       </div>
-                      <div className="secondary" style={{ fontSize: 11.5 }}>{sc.detail}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
               {mcpSecurity && mcpSecurity.poisoning_findings.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  {mcpSecurity.poisoning_findings.map((pf, idx) => (
-                    <div
-                      key={`${pf.server_name}-${pf.tool_name}-${idx}`}
-                      className="kv-code"
-                      style={{
-                        fontFamily: "var(--font-sans)",
-                        borderColor: "var(--coral-border)",
-                        background: "var(--coral-soft)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 3,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                        <span className={`tag ${sevTone(pf.finding.severity)}`}>{sevLabel(pf.finding.severity)}</span>
-                        <strong>工具投毒告警 · {pf.server_name} / {pf.tool_name}</strong>
-                        <span className="muted mono" style={{ fontSize: 11 }}>{pf.finding.rule_id}</span>
+                  {mcpSecurity.poisoning_findings.map((pf, idx) => {
+                    const matchedSrv = hub.servers.find((s) => s.name === pf.server_name);
+                    return (
+                      <div
+                        key={`${pf.server_name}-${pf.tool_name}-${idx}`}
+                        className={`kv-code ${matchedSrv ? "clickable" : ""}`}
+                        style={{
+                          fontFamily: "var(--font-sans)",
+                          borderColor: "var(--coral-border)",
+                          background: "var(--coral-soft)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                          cursor: matchedSrv ? "pointer" : "default",
+                        }}
+                        onClick={() => {
+                          if (matchedSrv) {
+                            setSelected({ kind: "mcp", key: `${matchedSrv.source_id}::${matchedSrv.name}` });
+                          }
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                          <span className={`tag ${sevTone(pf.finding.severity)}`}>{sevLabel(pf.finding.severity)}</span>
+                          <strong>工具投毒告警 · {pf.server_name} / {pf.tool_name}</strong>
+                          <span className="muted mono" style={{ fontSize: 11 }}>{pf.finding.rule_id}</span>
+                        </div>
+                        <div className="secondary" style={{ fontSize: 11.5 }}>{pf.finding.detail}</div>
                       </div>
-                      <div className="secondary" style={{ fontSize: 11.5 }}>{pf.finding.detail}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
 
             {/* MCP Grouped List */}
             <div>
-              <div className="group-caption">本地 MCP 服务</div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
+                <div className="group-caption" style={{ paddingBottom: 0 }}>本地 MCP 服务</div>
+                <div style={{ display: "flex", gap: 5 }}>
+                  {(
+                    [
+                      ["all", "全部"],
+                      ["idle", "闲置高耗"],
+                      ["risk", "有风险"],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`btn sm ${mcpFilter === val ? "primary" : "ghost"}`}
+                      onClick={() => setMcpFilter(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div className="inset-group">
-                {hub.servers.length === 0 ? (
+                {hub.servers.filter((srv) => {
+                  if (mcpFilter === "idle") return Boolean(srv.idle_bloat);
+                  if (mcpFilter === "risk") {
+                    const pr = findProbeForServer(srv);
+                    const pCount = pr
+                      ? pr.tools.reduce((acc, t) => acc + t.risk_findings.length, 0) +
+                        (pr.instructions_risk_findings?.length ?? 0)
+                      : 0;
+                    return (
+                      srv.risk_flags.length > 0 ||
+                      pCount > 0 ||
+                      pr?.pin_status.status === "tampered" ||
+                      pr?.pin_status.status === "pin_store_corrupted"
+                    );
+                  }
+                  return true;
+                }).length === 0 ? (
                   <div className="list-row muted" style={{ justifyContent: "center", padding: 26 }}>
-                    暂未在 Claude Code、Codex、Antigravity、OpenCode、Cursor 或 Gemini 配置中发现 MCP 服务
+                    {mcpFilter === "all"
+                      ? "暂未在 Claude Code、Codex、Antigravity、OpenCode、Cursor 或 Gemini 配置中发现 MCP 服务"
+                      : "当前筛选条件下无匹配服务"}
                   </div>
                 ) : (
-                  hub.servers.map((srv) => {
+                  hub.servers
+                    .filter((srv) => {
+                      if (mcpFilter === "idle") return Boolean(srv.idle_bloat);
+                      if (mcpFilter === "risk") {
+                        const pr = findProbeForServer(srv);
+                        const pCount = pr
+                          ? pr.tools.reduce((acc, t) => acc + t.risk_findings.length, 0) +
+                            (pr.instructions_risk_findings?.length ?? 0)
+                          : 0;
+                        return (
+                          srv.risk_flags.length > 0 ||
+                          pCount > 0 ||
+                          pr?.pin_status.status === "tampered" ||
+                          pr?.pin_status.status === "pin_store_corrupted"
+                        );
+                      }
+                      return true;
+                    })
+                    .map((srv) => {
                     const rowKey = `${srv.source_id}::${srv.name}`;
                     const nameKey = srv.name.toLowerCase();
                     const isSel = activeMcp && `${activeMcp.source_id}::${activeMcp.name}` === rowKey;
@@ -762,8 +939,13 @@ export function McpSkillsView({
                           onClick={(e) => e.stopPropagation()}
                         >
                           {!hasDrawer && (
-                            <span className="muted mono" style={{ fontSize: 11.5 }}>
-                              ~{fmtTokens(srv.estimated_tokens)} tok
+                            <span className="muted mono" style={{ fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 5 }}>
+                              {srv.idle_bloat && <span className="tag amber">闲置高耗</span>}
+                              {srv.tokens_measured ? "" : "~"}
+                              {fmtTokens(srv.estimated_tokens)} tok
+                              {(srv.monthly_usd_est ?? 0) >= 0.05
+                                ? ` · ${fmtMoney(srv.monthly_usd_est ?? 0, status.config)}/月`
+                                : ""}
                             </span>
                           )}
                           {confirmInlineMcp === rowKey ? (
@@ -799,7 +981,7 @@ export function McpSkillsView({
                                 <button
                                   className="icon-btn"
                                   style={{ color: "var(--coral)" }}
-                                  title={`从 ${srv.source} 卸载 ${srv.name}（自动备份）`}
+                                  title={`从 ${srv.source} 卸载 ${srv.name} · 自动备份`}
                                   onClick={() => setConfirmInlineMcp(rowKey)}
                                 >
                                   <Trash2 size={13} />
@@ -823,11 +1005,265 @@ export function McpSkillsView({
           </>
         )}
 
-        {/* TAB 3: Rules & Skills */}
+        {/* TAB 3: Local Lazy MCP Gateway */}
+        {subTab === "gateway" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <Layers size={14} style={{ color: "var(--accent)" }} />
+                  <strong style={{ fontSize: 13 }}>MCP 按需代理网关</strong>
+                  {mcpGateway && (
+                    <>
+                      <span className="tag emerald mono">
+                        节省 {mcpGateway.token_savings_pct}% Token
+                      </span>
+                      <span className="tag muted mono">
+                        {mcpGateway.upstream_server_count} 上游 · {mcpGateway.total_upstream_tools} 工具
+                      </span>
+                    </>
+                  )}
+                </div>
+                {onRefreshGateway && (
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    disabled={refreshingGateway}
+                    onClick={onRefreshGateway}
+                  >
+                    <RefreshCw size={12} className={refreshingGateway ? "spin" : ""} />
+                    <span>{refreshingGateway ? "刷新中..." : "刷新工具目录"}</span>
+                  </button>
+                )}
+              </div>
+
+              {mcpGateway ? (
+                <>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
+                    <div style={{ padding: "10px 12px", borderRadius: 9, background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}>
+                      <div className="muted" style={{ fontSize: 11 }}>直连预载上下文</div>
+                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, marginTop: 3 }}>
+                        {fmtTokens(mcpGateway.raw_upfront_tokens)}
+                      </div>
+                    </div>
+                    <div style={{ padding: "10px 12px", borderRadius: 9, background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}>
+                      <div className="muted" style={{ fontSize: 11 }}>网关元工具占用</div>
+                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, marginTop: 3, color: "var(--emerald)" }}>
+                        {fmtTokens(mcpGateway.gateway_meta_tokens)}
+                      </div>
+                    </div>
+                    <div style={{ padding: "10px 12px", borderRadius: 9, background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}>
+                      <div className="muted" style={{ fontSize: 11 }}>上下文压缩率</div>
+                      <div className="mono" style={{ fontSize: 16, fontWeight: 700, marginTop: 3, color: "var(--accent)" }}>
+                        -{mcpGateway.token_savings_pct}%
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="muted mono truncate" style={{ fontSize: 11 }}>
+                    {mcpGateway.cli_command}
+                    {mcpGateway.catalog_updated_at ? ` · 目录更新于 ${new Date(mcpGateway.catalog_updated_at).toLocaleString()}` : ""}
+                  </div>
+                </>
+              ) : (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  正在加载 MCP 网关目录...
+                </div>
+              )}
+            </div>
+
+            {mcpGateway && (
+              <>
+                {onRegisterMcpGateway && (
+                  <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <Zap size={14} style={{ color: "var(--accent)" }} />
+                        <strong style={{ fontSize: 13 }}>一键接入网关</strong>
+                        {mcpGateway.targets && (
+                          <span className="tag muted mono">
+                            {mcpGateway.targets.filter((t) => t.registered).length} / {mcpGateway.targets.length} 已接入
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn primary sm"
+                        disabled={registeringGateway}
+                        onClick={() => onRegisterMcpGateway("all")}
+                      >
+                        一键接入全部
+                      </button>
+                    </div>
+                    {mcpGateway.targets && mcpGateway.targets.length > 0 && (
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        {mcpGateway.targets.map((t) => (
+                          <button
+                            key={t.agent_id}
+                            type="button"
+                            className={`btn sm ${t.registered ? "" : "ghost"}`}
+                            style={{ border: "1px solid var(--border-subtle)" }}
+                            disabled={registeringGateway}
+                            title={t.config_path}
+                            onClick={() => onRegisterMcpGateway(t.agent_id)}
+                          >
+                            <span className={`dot ${t.registered ? "emerald" : "hollow"}`} />
+                            <span>{t.label}</span>
+                            <span className={`tag ${t.registered ? "emerald" : "muted"}`} style={{ fontSize: 10 }}>
+                              {t.registered ? "已接入" : "未接入"}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <div className="group-caption">上游 MCP 目录 · {mcpGateway.servers.length}</div>
+                  <div className="inset-group">
+                    {mcpGateway.servers.map((srv) => (
+                      <div key={`${srv.source_id}-${srv.server_name}`} className="list-row">
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, flexWrap: "wrap" }}>
+                          <span className={`dot ${srv.builtin ? "accent" : srv.cached ? "emerald" : "hollow"}`} />
+                          <strong>{srv.server_name}</strong>
+                          <span className="tag muted">{srv.source_id}</span>
+                          <span className="tag muted mono">{srv.transport}</span>
+                          {srv.builtin && <span className="tag indigo">内置</span>}
+                          {!srv.builtin && srv.cached && <span className="tag emerald">已缓存</span>}
+                        </div>
+                        <span className="muted mono" style={{ fontSize: 11.5, flexShrink: 0 }}>
+                          {srv.tool_count} 工具 · {fmtTokens(srv.estimated_tokens)} tok
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="bento-two">
+                  <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <strong style={{ fontSize: 12.5 }}>Claude Code 接入片段</strong>
+                      {onCopy && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => onCopy(mcpGateway.claude_mcp_snippet, "Claude 网关配置")}
+                        >
+                          <Copy size={11} /> 复制
+                        </button>
+                      )}
+                    </div>
+                    <pre className="kv-code" style={{ margin: 0, maxHeight: 150, overflow: "auto" }}>
+                      {mcpGateway.claude_mcp_snippet}
+                    </pre>
+                  </div>
+
+                  <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8, minWidth: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <strong style={{ fontSize: 12.5 }}>Codex CLI 接入片段</strong>
+                      {onCopy && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          onClick={() => onCopy(mcpGateway.codex_toml_snippet, "Codex 网关配置")}
+                        >
+                          <Copy size={11} /> 复制
+                        </button>
+                      )}
+                    </div>
+                    <pre className="kv-code" style={{ margin: 0, maxHeight: 150, overflow: "auto" }}>
+                      {mcpGateway.codex_toml_snippet}
+                    </pre>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 4: Rules & Skills */}
         {subTab === "skills" && (
-          <div>
-            <div className="group-caption">
-              规则与技能
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {onScanSkillsSecurity && (
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <ShieldAlert size={14} style={{ color: "var(--amber)" }} />
+                    <strong style={{ fontSize: 13 }}>Skills 供应链投毒体检</strong>
+                    {skillsSecurity && (
+                      <>
+                        <span className="tag muted">
+                          已扫 {skillsSecurity.scanned_skills} 技能 · {skillsSecurity.scanned_rules} 规则
+                        </span>
+                        {skillsSecurity.critical_count + skillsSecurity.high_count > 0 ? (
+                          <span className="tag coral">
+                            高危 · {skillsSecurity.critical_count + skillsSecurity.high_count}
+                          </span>
+                        ) : (
+                          <span className="tag emerald">全部安全</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                  <button
+                    className="btn primary sm"
+                    disabled={scanningSkills}
+                    onClick={onScanSkillsSecurity}
+                  >
+                    <RefreshCw size={12} className={scanningSkills ? "spin" : ""} />
+                    <span>{scanningSkills ? "扫描中..." : "扫描投毒与脚本"}</span>
+                  </button>
+                </div>
+                {skillsSecurity && skillsSecurity.findings.length > 0 && (
+                  <div className="inset-group" style={{ boxShadow: "none" }}>
+                    {skillsSecurity.findings.slice(0, 8).map((f, idx) => (
+                      <div key={`${f.skill_name}-${f.rule_id}-${idx}`} className="list-row" style={{ gap: 10 }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className={`tag ${sevTone(f.severity)}`}>{sevLabel(f.severity)}</span>
+                            <strong style={{ fontSize: 12.5 }}>{f.skill_name}</strong>
+                            <span className="tag muted">{f.source}</span>
+                            <span className="muted mono" style={{ fontSize: 11 }}>{skillCategoryLabel(f.category)}</span>
+                          </div>
+                          <div className="secondary" style={{ fontSize: 11.5, marginTop: 3 }}>
+                            {f.detail}
+                          </div>
+                        </div>
+                        <button
+                          className="btn ghost sm"
+                          onClick={() => onOpenPath(f.path)}
+                        >
+                          定位
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            <div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+              <div className="group-caption" style={{ paddingBottom: 0 }}>
+                规则与技能 · {hub.skills.length}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                <span className="muted" style={{ fontSize: 11.5 }}>同步目标</span>
+                {SKILL_SYNC_TARGET_CHIPS.map((t) => {
+                  const active = skillSyncTargets.includes(t.id);
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`btn sm ${active ? "primary" : "ghost"}`}
+                      style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                      onClick={() => toggleSkillSyncTarget(t.id)}
+                    >
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
             {hub.skills.length === 0 ? (
               <div className="card muted" style={{ textAlign: "center", padding: 28 }}>
@@ -853,6 +1289,20 @@ export function McpSkillsView({
                           <span className="truncate">{item.name}</span>
                         </span>
                         <span style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+                          {item.kind === "skill" && onSyncSkill && (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              style={{ padding: "1px 6px", fontSize: 10.5 }}
+                              title="软链同步至所选 Agent"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onSyncSkill(item.name, skillSyncTargets);
+                              }}
+                            >
+                              同步
+                            </button>
+                          )}
                           {item.is_symlink && (
                             <span className="tag muted" title={`软链指向 ${item.symlink_target ?? ""}`}>
                               <Link2 size={10} /> 软链
@@ -911,6 +1361,7 @@ export function McpSkillsView({
                 })}
               </div>
             )}
+            </div>
           </div>
         )}
       </div>
@@ -1174,11 +1625,50 @@ export function McpSkillsView({
           </div>
 
           <div className="kv-block">
-            <span className="kv-label">上下文开销估算</span>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span className="kv-label">
+                {activeMcp.tokens_measured ? "实测上下文开销" : "估算上下文开销"}
+              </span>
+              {activeMcp.idle_bloat && <span className="tag amber">闲置高耗</span>}
+            </div>
             <div className="kv-code">
-              约 {fmtTokens(activeMcp.estimated_tokens)} Tokens · 约 {activeMcp.tool_count_est} 个工具
+              {activeMcp.tokens_measured ? "" : "约 "}
+              {fmtTokens(activeMcp.estimated_tokens)} Tokens · {activeMcp.tool_count_est} 个工具
+              {(activeMcp.monthly_usd_est ?? 0) >= 0.01
+                ? `\n预估月开销：${fmtMoney(activeMcp.monthly_usd_est ?? 0, status.config)}`
+                : ""}
+              {activeMcp.recent_calls_14d !== undefined
+                ? `\n近 14 天调用：${activeMcp.recent_calls_14d} 次`
+                : ""}
             </div>
           </div>
+
+          {activeMcpProbe && (activeMcpProbe.instructions_risk_findings?.length ?? 0) > 0 && (
+            <div className="kv-block">
+              <span className="kv-label">服务端说明指令风险 · {activeMcpProbe.instructions_risk_findings!.length}</span>
+              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                {activeMcpProbe.instructions_risk_findings!.map((rf, idx) => (
+                  <div
+                    key={`${rf.rule_id}-${idx}`}
+                    className="kv-code"
+                    style={{
+                      fontFamily: "var(--font-sans)",
+                      color: "var(--coral)",
+                      borderColor: "var(--coral-border)",
+                      background: "var(--coral-soft)",
+                    }}
+                  >
+                    <span className="mono">{rf.rule_id}</span> · {rf.detail}
+                    {rf.matched_snippet && (
+                      <div className="mono muted" style={{ fontSize: 10.5, marginTop: 2 }}>
+                        {rf.matched_snippet}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {activeMcp.risk_flags.length > 0 && (
             <div className="kv-block">
@@ -1398,11 +1888,10 @@ export function McpSkillsView({
               }}
             >
               <div style={{ fontWeight: 600, color: "var(--accent)", fontSize: 12 }}>
-                软链接安全保护
+                软链接指向
               </div>
-              <div style={{ fontSize: 11.5 }}>
-                卸载仅解除当前 Agent 下的软链接，不会删除源目录：
-                <span className="mono"> {activeSkill.symlink_target ?? "-"}</span>
+              <div className="mono" style={{ fontSize: 11.5 }}>
+                {activeSkill.symlink_target ?? "-"}
               </div>
             </div>
           ) : (
@@ -1411,13 +1900,13 @@ export function McpSkillsView({
               style={{
                 fontFamily: "var(--font-sans)",
                 display: "flex",
-                alignItems: "flex-start",
+                alignItems: "center",
                 gap: 7,
               }}
             >
-              <ShieldAlert size={13} style={{ color: "var(--emerald)", flexShrink: 0, marginTop: 2 }} />
+              <ShieldAlert size={13} style={{ color: "var(--emerald)", flexShrink: 0 }} />
               <span className="secondary" style={{ fontSize: 11.5 }}>
-                卸载时将移入回收站，可手动恢复。
+                卸载移入系统废纸篓
               </span>
             </div>
           )}
@@ -1428,6 +1917,35 @@ export function McpSkillsView({
               {fmtBytes(activeSkill.size_bytes)} · 约 {fmtTokens(activeSkill.estimated_tokens)} Tokens
             </div>
           </div>
+
+          {activeSkill.kind === "skill" && onSyncSkill && (
+            <div className="kv-block">
+              <span className="kv-label">同步目标</span>
+              <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                {SKILL_SYNC_TARGET_CHIPS.map((t) => {
+                  const active = skillSyncTargets.includes(t.id);
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      className={`btn sm ${active ? "primary" : "ghost"}`}
+                      onClick={() => toggleSkillSyncTarget(t.id)}
+                    >
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="btn primary sm"
+                style={{ alignSelf: "flex-start", marginTop: 6 }}
+                onClick={() => onSyncSkill(activeSkill.name, skillSyncTargets)}
+              >
+                同步至所选
+              </button>
+            </div>
+          )}
 
           {confirmDrawerUninstall && (
             <div

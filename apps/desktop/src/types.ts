@@ -169,6 +169,20 @@ export interface ModelPricingOverrideInput {
   cache_write_per_m: number | null;
 }
 
+export type SandboxProfile = "workspace" | "strict" | "offline" | "review";
+export type SandboxEnvPolicy = "scrub" | "inherit";
+
+export interface LaunchPreset {
+  name: string;
+  agent: string;
+  sandbox_profile: SandboxProfile | string;
+  env_policy: SandboxEnvPolicy | string;
+  terminal_id: string;
+  allow_write: string[];
+  pass_env: string[];
+  prompt_prefix: string;
+}
+
 export interface CageConfig {
   currency: "CNY" | "USD" | string;
   fx_rate: number;
@@ -178,6 +192,8 @@ export interface CageConfig {
   block_limit_usd: number;
   notify_on_guard_block: boolean;
   notify_on_budget_alert: boolean;
+  budget_guard_mode?: "off" | "warn" | "block" | string;
+  session_cost_warn_usd?: number;
   rule_overrides: Record<string, string>;
   custom_rules: CustomGuardRule[];
   trusted_dirs: string[];
@@ -185,6 +201,12 @@ export interface CageConfig {
   custom_model_pricing?: ModelPricingOverride[];
   llm: LlmConfig;
   llm_hub: LlmHubConfig;
+  preferred_terminal?: string;
+  interactive_approval?: boolean;
+  approval_timeout_secs?: number;
+  notify_filter?: "all" | "approvals" | "off" | string;
+  notify_sound?: boolean;
+  launch_presets?: LaunchPreset[];
 }
 
 export interface PortEntry {
@@ -335,6 +357,10 @@ export interface ManagedMcpServer {
   estimated_tokens: number;
   tool_count_est: number;
   health: "online" | "offline" | "disabled" | "unknown" | string;
+  tokens_measured?: boolean;
+  monthly_usd_est?: number;
+  recent_calls_14d?: number | null;
+  idle_bloat?: boolean;
 }
 
 export interface SkillRuleItem {
@@ -424,6 +450,10 @@ export interface McpOverview {
   tool_search_enabled: boolean;
   duplicate_browser_warning: boolean;
   skills: SkillRuleItem[];
+  measured_server_count?: number;
+  monthly_overhead_usd?: number;
+  idle_bloat_count?: number;
+  pinned_count?: number;
 }
 
 export interface McpActionResult {
@@ -1197,6 +1227,20 @@ export interface OrphanCleanupResult {
   message: string;
 }
 
+export type ApprovalDecision = "allow" | "deny" | "timeout";
+
+export interface PendingApprovalRequest {
+  request_id: string;
+  agent: string;
+  project: string;
+  cwd: string | null;
+  tool_name: string;
+  summary: string;
+  rule_verdict: string | null;
+  created_at: string;
+  expires_at: string;
+}
+
 export interface TrayPopoverState {
   today_cost_usd: number;
   active_block_5h: ActiveBlock5h;
@@ -1207,5 +1251,507 @@ export interface TrayPopoverState {
   orphans: OrphanProcess[];
   orphan_count: number;
   orphan_memory_kb: number;
+  live_sessions?: LiveSessionsReport | null;
+  pending_approvals?: PendingApprovalRequest[];
   config: CageConfig;
+}
+
+export interface LiveAgentSession {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  project_name: string;
+  project_path: string;
+  state: "waiting_approval" | "working" | "stalled" | "idle" | string;
+  model: string | null;
+  last_tool: string | null;
+  git_branch: string | null;
+  attention_message: string | null;
+  last_activity_at: string;
+  active_duration_secs: number;
+  idle_secs: number;
+  turns: number;
+  context_tokens: number;
+  context_limit_tokens: number;
+  context_pct: number;
+  pid: number | null;
+  memory_bytes: number;
+  session_cost_usd?: number;
+  cache_hit_pct?: number;
+  transcript_path?: string | null;
+}
+
+export interface LiveSessionsReport {
+  generated_at: string;
+  working_count: number;
+  waiting_count: number;
+  stalled_count: number;
+  total_count: number;
+  sessions: LiveAgentSession[];
+}
+
+export interface ChangedFileImpact {
+  path: string;
+  git_status: string;
+  community_label: string;
+  is_god_node: boolean;
+  direct_dependents_count: number;
+}
+
+export interface DocGapHint {
+  doc_path: string;
+  reason: string;
+}
+
+export interface GitDiffImpactReport {
+  project_path: string;
+  base_ref: string;
+  changed_files: ChangedFileImpact[];
+  direct_dependents: ImpactNode[];
+  transitive_dependents: ImpactNode[];
+  affected_communities: string[];
+  total_blast_radius: number;
+  god_nodes_touched: number;
+  overall_risk_level: "low" | "medium" | "high" | "critical" | string;
+  risk_summary: string;
+  related_facts: ImpactFactRef[];
+  stale_doc_hints: DocGapHint[];
+}
+
+export interface MemoryCandidate {
+  id: string;
+  category: string;
+  title: string;
+  suggested_line: string;
+  source_agent: string;
+  source_session: string;
+  source_timestamp: string | null;
+  evidence_excerpt: string;
+  confidence: string;
+}
+
+export interface CandidateHarvestResult {
+  project_path: string;
+  mode: "deterministic" | "ai" | string;
+  sessions_scanned: number;
+  candidates: MemoryCandidate[];
+  model_used: string | null;
+  latency_ms: number;
+}
+
+export interface CandidateApproveResult {
+  ok: boolean;
+  candidate_id: string;
+  target_rel_path: string;
+  synced_files: string[];
+  undo_id: string | null;
+  message: string;
+}
+
+export interface WeeklyReportResult {
+  format: string;
+  days: number;
+  generated_at: string;
+  content: string;
+  written_path: string | null;
+  summary: string;
+}
+
+export interface SessionWasteRow {
+  session_id: string;
+  source: string;
+  project: string;
+  model: string;
+  total_cost_usd: number;
+  wasted_usd: number;
+  ttl_expiry_events: number;
+  ttl_expiry_waste_usd: number;
+  thrash_events: number;
+  thrash_waste_usd: number;
+  uncompacted_turns: number;
+  uncompacted_waste_usd: number;
+  cache_hit_pct: number;
+  recommendation: string;
+}
+
+export interface CacheWasteReport {
+  days_window: number;
+  total_cost_usd: number;
+  total_wasted_usd: number;
+  ttl_expiry_waste_usd: number;
+  cache_thrash_waste_usd: number;
+  uncompacted_tail_waste_usd: number;
+  ttl_expiry_events: number;
+  thrash_events: number;
+  uncompacted_turns: number;
+  overall_cache_hit_pct: number;
+  top_waste_sessions: SessionWasteRow[];
+}
+
+export interface RepoTrustFinding {
+  id: string;
+  severity: Severity;
+  category: string;
+  file: string;
+  title: string;
+  detail: string;
+  remediation: string;
+  auto_fixable?: boolean;
+}
+
+export interface RepoTrustReport {
+  project_path: string;
+  trust_level: "safe" | "caution" | "danger" | string;
+  score: number;
+  checked_files: number;
+  scrubbable_local_secrets: number;
+  findings: RepoTrustFinding[];
+}
+
+export interface ScrubLocalSettingsResult {
+  file_path: string;
+  dry_run: boolean;
+  removed_count: number;
+  backup_path: string | null;
+  removed_previews: string[];
+  message: string;
+}
+
+export interface SkillSecurityFinding {
+  skill_name: string;
+  source: string;
+  path: string;
+  severity: Severity;
+  rule_id: string;
+  category: string;
+  detail: string;
+}
+
+export interface SkillsSecurityReport {
+  scanned_skills: number;
+  scanned_rules: number;
+  critical_count: number;
+  high_count: number;
+  medium_count: number;
+  findings: SkillSecurityFinding[];
+}
+
+export interface SkillSyncResult {
+  skill_name: string;
+  source_path: string;
+  dry_run: boolean;
+  linked_targets: string[];
+  skipped_targets: string[];
+  message: string;
+}
+
+export interface SandboxProfilePreview {
+  profile: SandboxProfile | string;
+  workspace: string;
+  supported_on_os: boolean;
+  denied_read_paths: string[];
+  allowed_write_paths: string[];
+  denied_workspace_writes: string[];
+  network_mode: string;
+  seatbelt_sbpl: string;
+  sample_commands: string[];
+  env_policy?: SandboxEnvPolicy | string;
+  stripped_env_keys?: string[];
+}
+
+export interface StagedSecretFinding {
+  file: string;
+  line: number;
+  rule_id: string;
+  label: string;
+  severity: Severity;
+  masked_preview: string;
+  kind: "secret_diff" | "forbidden_file" | "pem_block" | string;
+}
+
+export interface StagedSecretsReport {
+  repo_path: string;
+  mode: string;
+  scanned_files: number;
+  skipped_ignored_files: number;
+  findings: StagedSecretFinding[];
+}
+
+export interface BrokenMemoryRef {
+  doc_path: string;
+  broken_target: string;
+  reason: string;
+}
+
+export interface PreCommitGateReport {
+  repo_path: string;
+  passed: boolean;
+  blocked_reasons: string[];
+  warnings: string[];
+  secret_findings: StagedSecretFinding[];
+  critical_trust_findings: RepoTrustFinding[];
+  broken_memory_refs: BrokenMemoryRef[];
+  latency_ms: number;
+}
+
+export interface WorktreeSessionBadge {
+  id: string;
+  agent_id: string;
+  agent_name: string;
+  state: string;
+  pid: number | null;
+  last_tool: string | null;
+  session_cost_usd: number;
+}
+
+export interface WorktreePortBadge {
+  port: number;
+  framework: string;
+  pid: number;
+  memory_bytes: number;
+}
+
+export interface WorktreeItem {
+  path: string;
+  name: string;
+  branch: string;
+  head_short: string;
+  is_main: boolean;
+  is_detached: boolean;
+  is_locked: boolean;
+  is_prunable: boolean;
+  is_merged: boolean;
+  is_stale_clean: boolean;
+  dirty_files: string[];
+  dirty_count: number;
+  missing_env_files: string[];
+  bloat_bytes: number;
+  last_commit_at: string | null;
+  active_sessions: WorktreeSessionBadge[];
+  active_ports: WorktreePortBadge[];
+  safe_to_prune: boolean;
+  prune_block_reason: string | null;
+}
+
+export interface WorktreeCollision {
+  repo_name: string;
+  repo_common_dir: string;
+  severity: "critical" | "high" | "medium" | string;
+  kind: "same_file" | "semantic_dependency" | string;
+  file_path: string;
+  related_file_path: string | null;
+  worktrees: string[];
+  agents: string[];
+  detail: string;
+}
+
+export interface WorktreeRepoGroup {
+  repo_name: string;
+  common_dir: string;
+  main_worktree_path: string;
+  worktrees: WorktreeItem[];
+  collisions: WorktreeCollision[];
+  total_bloat_bytes: number;
+}
+
+export interface WorktreeRadarReport {
+  generated_at: string;
+  total_repos: number;
+  multi_worktree_repos: number;
+  total_worktrees: number;
+  collision_count: number;
+  critical_collisions: number;
+  missing_env_count: number;
+  prunable_count: number;
+  total_bloat_bytes: number;
+  repos: WorktreeRepoGroup[];
+  collisions: WorktreeCollision[];
+}
+
+export interface WorktreePruneResult {
+  ok: boolean;
+  path: string;
+  dry_run: boolean;
+  message: string;
+}
+
+export interface WorktreeDiffFile {
+  path: string;
+  status: "M" | "A" | "D" | "R" | "U" | string;
+  additions: number;
+  deletions: number;
+  is_binary: boolean;
+  truncated: boolean;
+  patch: string;
+}
+
+export interface WorktreeDiffReport {
+  worktree_path: string;
+  branch: string;
+  base_ref: string;
+  total_files: number;
+  total_additions: number;
+  total_deletions: number;
+  truncated_total: boolean;
+  files: WorktreeDiffFile[];
+  secret_scan: StagedSecretsReport;
+  diff_impact: GitDiffImpactReport | null;
+}
+
+export interface WorktreeCommitResult {
+  ok: boolean;
+  worktree_path: string;
+  branch: string;
+  commit_sha: string | null;
+  gate_report: PreCommitGateReport;
+  message: string;
+}
+
+export interface WorktreeDiscardResult {
+  ok: boolean;
+  worktree_path: string;
+  dry_run: boolean;
+  discarded_files: string[];
+  message: string;
+}
+
+export interface WorktreeCreateResult {
+  ok: boolean;
+  repo_path: string;
+  worktree_path: string;
+  branch: string;
+  copied_env_files: string[];
+  linked_deps: string[];
+  allocated_port: number | null;
+  repo_trust: RepoTrustReport;
+  launched_terminal?: string | null;
+  message: string;
+}
+
+export interface TerminalLaunchResult {
+  terminal_id: string;
+  terminal_name: string;
+  bundle_id: string;
+  cwd: string;
+  command: string;
+  launched: boolean;
+  message: string;
+}
+
+export interface SessionSearchHit {
+  session_id: string;
+  agent_id: string;
+  agent_name: string;
+  project: string;
+  model: string | null;
+  timestamp: string;
+  matched_turns: number;
+  score: number;
+  snippet: string;
+  source_path: string;
+}
+
+export interface SessionSearchReport {
+  query: string;
+  total_files_scanned: number;
+  total_hits: number;
+  latency_ms: number;
+  hits: SessionSearchHit[];
+}
+
+export interface ReplayTurn {
+  turn_index: number;
+  role: "user" | "assistant" | "tool" | string;
+  timestamp: string | null;
+  model: string | null;
+  text: string;
+  tools_called: string[];
+  input_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  output_tokens: number;
+  turn_cost_usd: number;
+  cache_waste_tag: "ttl_expiry" | "thrash" | "uncompacted_tail" | string | null;
+  cache_waste_usd: number;
+  cache_waste_hint: string | null;
+}
+
+export interface SessionReplayReport {
+  session_id: string;
+  agent_id: string;
+  agent_name: string;
+  project: string;
+  model: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  total_turns: number;
+  total_cost_usd: number;
+  total_wasted_usd: number;
+  cache_hit_pct: number;
+  redacted: boolean;
+  source_path: string;
+  turns: ReplayTurn[];
+}
+
+export interface SessionExportResult {
+  session_id: string;
+  format: string;
+  redacted: boolean;
+  anonymized_paths: boolean;
+  written_path: string | null;
+  content: string;
+  summary: string;
+}
+
+export interface SessionHandoffReport {
+  session_id: string;
+  source_agent: string;
+  target_agent: string;
+  project_name: string;
+  project_path: string;
+  branch: string | null;
+  goal_summary: string;
+  touched_files: string[];
+  recent_errors: string[];
+  git_status_short: string[];
+  prompt_markdown: string;
+  char_count: number;
+  written_path: string | null;
+  redacted: boolean;
+}
+
+export interface ResumePlan {
+  session_id: string;
+  agent_id: string;
+  cwd: string;
+  argv: string[];
+  shell_command: string;
+  supported: boolean;
+  note: string;
+}
+
+export interface GatewayServerSummary {
+  server_name: string;
+  source_id: string;
+  transport: string;
+  tool_count: number;
+  estimated_tokens: number;
+  cached: boolean;
+  builtin: boolean;
+}
+
+export interface McpGatewayStatus {
+  catalog_path: string;
+  catalog_updated_at: string | null;
+  upstream_server_count: number;
+  cached_server_count: number;
+  total_upstream_tools: number;
+  raw_upfront_tokens: number;
+  gateway_meta_tokens: number;
+  token_savings_pct: number;
+  cli_command: string;
+  claude_mcp_snippet: string;
+  codex_toml_snippet: string;
+  servers: GatewayServerSummary[];
+  targets?: CageMcpTargetStatus[];
 }

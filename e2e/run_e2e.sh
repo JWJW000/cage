@@ -209,27 +209,35 @@ for t in "${UNIQUE_TIERS[@]}"; do
         "e2e.tests.test_tier1_r2_dlp_audit"
         "e2e.tests.test_tier1_r3_billing_quota_export"
         "e2e.tests.test_tier1_r4_r5_packaging_ui_copy"
+        "e2e.tests.test_tier1_w4_w1_3_parity"
+        "e2e.tests.test_tier1_w4_security_worktrees_sandbox"
+        "e2e.tests.test_tier1_w4_handoff_approval_tui_presets"
       )
       ;;
     2)
       TEST_MODULES+=(
         "e2e.tests.test_tier2_r1_r2_boundaries"
         "e2e.tests.test_tier2_r3_r4_r5_boundaries"
+        "e2e.tests.test_tier2_w4_w1_3_boundaries"
+        "e2e.tests.test_tier2_w4_boundaries_security"
       )
       ;;
     3)
       TEST_MODULES+=(
         "e2e.tests.test_tier3_pairwise"
+        "e2e.tests.test_tier3_w4_pairwise"
       )
       ;;
     4)
       TEST_MODULES+=(
         "e2e.tests.test_tier4_scenarios"
+        "e2e.tests.test_tier4_w4_scenarios"
       )
       ;;
     5)
       TEST_MODULES+=(
         "e2e.tests.test_tier5_adversarial"
+        "e2e.tests.test_tier5_w4_adversarial"
       )
       ;;
   esac

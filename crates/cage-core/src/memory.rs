@@ -590,7 +590,7 @@ pub fn export_project_graph_report(
             root.display()
         )));
     }
-    let target = root.join("GRAPH_REPORT.md");
+    let target = crate::system::validate_safe_export_path(&root.join("GRAPH_REPORT.md"), &["md"])?;
     fs::write(&target, &markdown)?;
     invalidate_memory_cache();
     Ok(GraphReportExportResult {
@@ -735,15 +735,21 @@ pub fn refresh_project_memory_cache(project_path: &str) -> Result<ProjectMemoryD
     if !detail.summary.is_global {
         let root = PathBuf::from(&detail.summary.path);
         let graph_report = root.join("GRAPH_REPORT.md");
-        if graph_report.exists() {
-            let md = crate::memory_graph::render_graph_report_markdown(&detail);
-            let _ = fs::write(&graph_report, md);
+        if let Ok(meta) = fs::symlink_metadata(&graph_report) {
+            if !meta.file_type().is_symlink() && meta.is_file() {
+                if let Ok(safe_target) =
+                    crate::system::validate_safe_export_path(&graph_report, &["md"])
+                {
+                    let md = crate::memory_graph::render_graph_report_markdown(&detail);
+                    let _ = fs::write(&safe_target, md);
+                }
+            }
         }
     }
     Ok(detail)
 }
 
-fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
+pub(crate) fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => return vec![],
@@ -894,6 +900,9 @@ fn collect_global_raw_docs() -> Vec<RawSourceDoc> {
         Some(h) => h,
         None => return vec![],
     };
+    let Ok(canon_home) = fs::canonicalize(&home) else {
+        return vec![];
+    };
     let mut raw_docs = Vec::new();
     let global_files: Vec<(&str, &str, PathBuf, bool)> = vec![
         ("Claude Code", "CLAUDE.md", home.join(".claude").join("CLAUDE.md"), false),
@@ -910,54 +919,103 @@ fn collect_global_raw_docs() -> Vec<RawSourceDoc> {
             title,
             is_archive,
             is_archive,
+            &canon_home,
         ) {
             raw_docs.push(doc);
         }
     }
     let agy_rules = home.join(".gemini").join("config").join("rules");
-    if let Ok(rd) = fs::read_dir(&agy_rules) {
-        for e in rd.flatten() {
-            let p = e.path();
-            if p.extension().and_then(|s| s.to_str()) == Some("md") {
-                let title = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if let Some(doc) = read_markdown_doc(&p, "instruction", "Antigravity 规则", &title, false, false) {
-                    raw_docs.push(doc);
+    if fs::symlink_metadata(&agy_rules).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        if let Ok(canon_agy) = fs::canonicalize(&agy_rules) {
+            if canon_agy.starts_with(&canon_home) {
+                if let Ok(rd) = fs::read_dir(&agy_rules) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if !fs::symlink_metadata(&p)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                        {
+                            continue;
+                        }
+                        if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                            let title = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if let Some(doc) = read_markdown_doc(
+                                &p,
+                                "instruction",
+                                "Antigravity 规则",
+                                &title,
+                                false,
+                                false,
+                                &canon_agy,
+                            ) {
+                                raw_docs.push(doc);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
     let orca_bots = home.join(".orca").join("bots");
-    if orca_bots.is_dir() {
-        for entry in WalkDir::new(&orca_bots).max_depth(3).into_iter().flatten() {
-            if entry.file_type().is_file() {
-                let fname = entry.file_name().to_string_lossy();
-                if matches!(fname.as_ref(), "MEMORY.md" | "SOUL.md" | "AGENTS.md") {
-                    let rel = entry
-                        .path()
-                        .strip_prefix(&orca_bots)
-                        .map(|r| format!("orca/{}", r.display()))
-                        .unwrap_or_else(|_| fname.to_string());
-                    if let Some(doc) = read_markdown_doc(entry.path(), "agent_memory", "Orca Bot", &rel, false, false) {
-                        raw_docs.push(doc);
+    if fs::symlink_metadata(&orca_bots).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        if let Ok(canon_orca) = fs::canonicalize(&orca_bots) {
+            if canon_orca.starts_with(&canon_home) {
+                for entry in WalkDir::new(&orca_bots).max_depth(3).into_iter().flatten() {
+                    if entry.file_type().is_file() {
+                        let fname = entry.file_name().to_string_lossy();
+                        if matches!(fname.as_ref(), "MEMORY.md" | "SOUL.md" | "AGENTS.md") {
+                            let rel = entry
+                                .path()
+                                .strip_prefix(&orca_bots)
+                                .map(|r| format!("orca/{}", r.display()))
+                                .unwrap_or_else(|_| fname.to_string());
+                            if let Some(doc) = read_markdown_doc(
+                                entry.path(),
+                                "agent_memory",
+                                "Orca Bot",
+                                &rel,
+                                false,
+                                false,
+                                &canon_orca,
+                            ) {
+                                raw_docs.push(doc);
+                            }
+                        }
                     }
                 }
             }
         }
     }
     let pi_daily = home.join(".pi").join("agent").join("memory").join("daily");
-    if let Ok(rd) = fs::read_dir(&pi_daily) {
-        for e in rd.flatten().take(8) {
-            let p = e.path();
-            if p.is_file() {
-                let title = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if let Some(doc) = read_markdown_doc(&p, "agent_memory", "Pi 每日记忆", &title, false, false) {
-                    raw_docs.push(doc);
+    if fs::symlink_metadata(&pi_daily).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+        if let Ok(canon_pi) = fs::canonicalize(&pi_daily) {
+            if canon_pi.starts_with(&canon_home) {
+                if let Ok(rd) = fs::read_dir(&pi_daily) {
+                    for e in rd.flatten().take(8) {
+                        let p = e.path();
+                        if !fs::symlink_metadata(&p)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+                        {
+                            continue;
+                        }
+                        let title = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if let Some(doc) = read_markdown_doc(
+                            &p,
+                            "agent_memory",
+                            "Pi 每日记忆",
+                            &title,
+                            false,
+                            false,
+                            &canon_pi,
+                        ) {
+                            raw_docs.push(doc);
+                        }
+                    }
                 }
             }
         }
@@ -1337,7 +1395,10 @@ fn sample_git_activity(root: &Path) -> (Option<String>, Option<DateTime<Utc>>, H
 
 fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
     let mut docs = Vec::new();
-    let mut seen_paths = HashSet::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let Ok(canon_root) = fs::canonicalize(root) else {
+        return docs;
+    };
 
     // 1. Instruction & agent-memory files (root & depth <= 2 subdirs)
     let inst_names = [
@@ -1362,6 +1423,7 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
 
     let walker = WalkDir::new(root)
         .max_depth(3)
+        .sort_by_file_name()
         .into_iter()
         .filter_entry(|e| {
             let n = e.file_name().to_string_lossy();
@@ -1372,10 +1434,16 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         });
 
     for entry in walker.flatten() {
-        if !entry.file_type().is_file() {
+        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
             continue;
         }
         let p = entry.path();
+        let Ok(canon_p) = fs::canonicalize(p) else {
+            continue;
+        };
+        if !canon_p.starts_with(&canon_root) || !canon_p.is_file() {
+            continue;
+        }
         let rel = p
             .strip_prefix(root)
             .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -1383,8 +1451,10 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         let fname = entry.file_name().to_string_lossy();
 
         if let Some((_, agent)) = inst_names.iter().find(|(n, _)| fname.eq_ignore_ascii_case(n)) {
-            if seen_paths.insert(p.to_path_buf()) {
-                if let Some(doc) = read_markdown_doc(p, "instruction", agent, &rel, false, false) {
+            if seen_paths.insert(canon_p) {
+                if let Some(doc) =
+                    read_markdown_doc(p, "instruction", agent, &rel, false, false, &canon_root)
+                {
                     docs.push(doc);
                 }
             }
@@ -1402,8 +1472,10 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
             } else {
                 "GitHub Copilot"
             };
-            if seen_paths.insert(p.to_path_buf()) {
-                if let Some(doc) = read_markdown_doc(p, "instruction", agent, &rel, false, false) {
+            if seen_paths.insert(canon_p) {
+                if let Some(doc) =
+                    read_markdown_doc(p, "instruction", agent, &rel, false, false, &canon_root)
+                {
                     docs.push(doc);
                 }
             }
@@ -1419,37 +1491,49 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         ("README.md", true),
     ] {
         let p = root.join(name);
-        if p.is_file() && seen_paths.insert(p.clone()) {
-            if let Some(doc) = read_markdown_doc(&p, "doc", "项目文档", name, is_readme, false) {
-                docs.push(doc);
+        if let Ok(canon_p) = fs::canonicalize(&p) {
+            if canon_p.starts_with(&canon_root)
+                && canon_p.is_file()
+                && seen_paths.insert(canon_p)
+            {
+                if let Some(doc) =
+                    read_markdown_doc(&p, "doc", "项目文档", name, is_readme, false, &canon_root)
+                {
+                    docs.push(doc);
+                }
             }
         }
     }
 
     // 3. docs/ markdown files (sorted newest first, cap 24; tag plans/specs/releases as historical archives)
     let docs_dir = root.join("docs");
-    if docs_dir.is_dir() {
-        let mut md_files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    if fs::canonicalize(&docs_dir).is_ok_and(|c| c.starts_with(&canon_root) && c.is_dir()) {
+        let mut md_files: Vec<(PathBuf, PathBuf, std::time::SystemTime)> = Vec::new();
         for entry in WalkDir::new(&docs_dir).max_depth(3).into_iter().flatten() {
-            if entry.file_type().is_file() {
+            if entry.file_type().is_file() || entry.file_type().is_symlink() {
                 let p = entry.path();
                 if p.extension()
                     .and_then(|s| s.to_str())
                     .map(|e| e.eq_ignore_ascii_case("md"))
                     .unwrap_or(false)
                 {
-                    let mtime = entry
-                        .metadata()
+                    let Ok(canon_p) = fs::canonicalize(p) else {
+                        continue;
+                    };
+                    if !canon_p.starts_with(&canon_root) || !canon_p.is_file() {
+                        continue;
+                    }
+                    let mtime = fs::metadata(&canon_p)
                         .ok()
                         .and_then(|m| m.modified().ok())
                         .unwrap_or(std::time::UNIX_EPOCH);
-                    md_files.push((p.to_path_buf(), mtime));
+                    md_files.push((p.to_path_buf(), canon_p, mtime));
                 }
             }
         }
-        md_files.sort_by_key(|a| std::cmp::Reverse(a.1));
-        for (p, _) in md_files.into_iter().take(48) {
-            if seen_paths.insert(p.clone()) {
+        md_files.sort_by_key(|a| std::cmp::Reverse(a.2));
+        for (p, canon_p, _) in md_files.into_iter().take(48) {
+            if seen_paths.insert(canon_p) {
                 let rel = p
                     .strip_prefix(root)
                     .map(|r| r.to_string_lossy().replace('\\', "/"))
@@ -1463,7 +1547,9 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
                     || rel_lc.contains("changelog")
                     || rel_lc.contains("refactor-design");
                 let agent_lbl = if is_archive { "历史方案/归档" } else { "项目文档" };
-                if let Some(doc) = read_markdown_doc(&p, "doc", agent_lbl, &rel, false, is_archive) {
+                if let Some(doc) =
+                    read_markdown_doc(&p, "doc", agent_lbl, &rel, false, is_archive, &canon_root)
+                {
                     docs.push(doc);
                 }
             }
@@ -1482,16 +1568,34 @@ fn collect_claude_project_memory(
 ) {
     let encoded = root.display().to_string().replace(['/', ' ', '_'], "-");
     let projects_dir = home.join(".claude").join("projects");
+    let Some(canon_projects_dir) =
+        crate::system::confined_non_symlink_under(home, &projects_dir, true)
+    else {
+        return;
+    };
     let proj_name_lower = root
         .file_name()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let rd = match fs::read_dir(&projects_dir) {
+    let rd = match fs::read_dir(&canon_projects_dir) {
         Ok(r) => r,
         Err(_) => return,
     };
     for e in rd.flatten() {
+        let pdir = e.path();
+        let Ok(dmeta) = fs::symlink_metadata(&pdir) else {
+            continue;
+        };
+        if dmeta.file_type().is_symlink() || !dmeta.is_dir() {
+            continue;
+        }
+        let Ok(canon_pdir) = fs::canonicalize(&pdir) else {
+            continue;
+        };
+        if !canon_pdir.starts_with(&canon_projects_dir) {
+            continue;
+        }
         let dname = e.file_name().to_string_lossy().into_owned();
         if dname != encoded
             && (proj_name_lower.len() < 3
@@ -1502,16 +1606,32 @@ fn collect_claude_project_memory(
             continue;
         }
         // 1. Explicit ~/.claude/projects/<encoded>/memory/*.md
-        let mem_dir = e.path().join("memory");
-        if let Ok(mrd) = fs::read_dir(&mem_dir) {
-            for me in mrd.flatten() {
-                let p = me.path();
-                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md") {
-                    let fname = me.file_name().to_string_lossy().into_owned();
-                    if let Some(doc) =
-                        read_markdown_doc(&p, "claude_memory", "Claude 自动记忆", &format!("memory/{fname}"), false, false)
-                    {
-                        docs.push(doc);
+        let mem_dir = pdir.join("memory");
+        if fs::symlink_metadata(&mem_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            && fs::canonicalize(&mem_dir).is_ok_and(|c| c.starts_with(&canon_projects_dir))
+        {
+            if let Ok(mrd) = fs::read_dir(&mem_dir) {
+                for me in mrd.flatten() {
+                    let p = me.path();
+                    let Ok(fmeta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+                        continue;
+                    }
+                    if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                        let fname = me.file_name().to_string_lossy().into_owned();
+                        if let Some(doc) = read_markdown_doc(
+                            &p,
+                            "claude_memory",
+                            "Claude 自动记忆",
+                            &format!("memory/{fname}"),
+                            false,
+                            false,
+                            &canon_projects_dir,
+                        ) {
+                            docs.push(doc);
+                        }
                     }
                 }
             }
@@ -1520,16 +1640,24 @@ fn collect_claude_project_memory(
         // 2. Recent Claude Code session JSONLs (extract user goals & compaction summaries)
         if include_sessions {
             let mut jsonls: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-            if let Ok(srd) = fs::read_dir(e.path()) {
+            if let Ok(srd) = fs::read_dir(&pdir) {
                 for se in srd.flatten() {
                     let p = se.path();
+                    let Ok(fmeta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+                        continue;
+                    }
                     if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                        let mt = se
-                            .metadata()
-                            .ok()
-                            .and_then(|m| m.modified().ok())
-                            .unwrap_or(std::time::UNIX_EPOCH);
-                        jsonls.push((p, mt));
+                        let Ok(canon_sp) = fs::canonicalize(&p) else {
+                            continue;
+                        };
+                        if !canon_sp.starts_with(&canon_projects_dir) {
+                            continue;
+                        }
+                        let mt = fmeta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        jsonls.push((canon_sp, mt));
                     }
                 }
             }
@@ -1625,57 +1753,59 @@ fn collect_codex_memories_and_threads(
     timeline: &mut Vec<MemoryTimelineEvent>,
 ) {
     // 1. Codex consolidated memories_1.sqlite (if populated)
-    let mem_db = home.join(".codex").join("memories_1.sqlite");
-    if mem_db.exists() && project_name.len() >= 3 {
-        if let Ok(out) = Command::new("/usr/bin/sqlite3")
-            .args([
-                "-readonly",
-                "-json",
-                &mem_db.display().to_string(),
-                "SELECT thread_id, rollout_slug, rollout_summary, raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 60;",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
-                    let nn = project_name.to_ascii_lowercase();
-                    let np = project_path.to_ascii_lowercase();
-                    let mut matched = 0usize;
-                    for row in rows {
-                        if matched >= 4 {
-                            break;
+    if project_name.len() >= 3 {
+        if let Some(mem_db) = crate::system::resolve_confined_home_sqlite_db(
+            home,
+            Path::new(".codex/memories_1.sqlite"),
+        ) {
+            if let Ok(out) = Command::new("/usr/bin/sqlite3")
+                .arg("-readonly")
+                .arg("-json")
+                .arg(&mem_db)
+                .arg("SELECT thread_id, rollout_slug, rollout_summary, raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 60;")
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
+                        let nn = project_name.to_ascii_lowercase();
+                        let np = project_path.to_ascii_lowercase();
+                        let mut matched = 0usize;
+                        for row in rows {
+                            if matched >= 4 {
+                                break;
+                            }
+                            let slug = row.get("rollout_slug").and_then(|v| v.as_str()).unwrap_or("");
+                            let summary = row.get("rollout_summary").and_then(|v| v.as_str()).unwrap_or("");
+                            let raw_mem = row.get("raw_memory").and_then(|v| v.as_str()).unwrap_or("");
+                            let combined = format!("{slug}\n{summary}\n{raw_mem}").to_ascii_lowercase();
+                            if !combined.contains(&np) && !combined.contains(&nn) {
+                                continue;
+                            }
+                            matched += 1;
+                            let tid = row.get("thread_id").and_then(|v| v.as_str()).unwrap_or("codex");
+                            let ts = row
+                                .get("generated_at")
+                                .and_then(|v| v.as_i64())
+                                .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
+                            let title = if !slug.is_empty() {
+                                format!("Codex 记忆 · {slug}")
+                            } else {
+                                format!("Codex 记忆 · {}", &tid[..tid.len().min(8)])
+                            };
+                            let content = if !raw_mem.trim().is_empty() { raw_mem } else { summary };
+                            docs.push(RawSourceDoc {
+                                id: format!("src-codexmem-{}", stable_hash(&format!("{tid}:{project_path}"))),
+                                kind: "codex_memory".into(),
+                                agent_label: "Codex 记忆库".into(),
+                                title: title.clone(),
+                                path: mem_db.display().to_string(),
+                                content: content.to_string(),
+                                size_bytes: content.len() as u64,
+                                updated_at: ts,
+                                is_readme_like: false,
+                                is_historical_archive: false,
+                            });
                         }
-                        let slug = row.get("rollout_slug").and_then(|v| v.as_str()).unwrap_or("");
-                        let summary = row.get("rollout_summary").and_then(|v| v.as_str()).unwrap_or("");
-                        let raw_mem = row.get("raw_memory").and_then(|v| v.as_str()).unwrap_or("");
-                        let combined = format!("{slug}\n{summary}\n{raw_mem}").to_ascii_lowercase();
-                        if !combined.contains(&np) && !combined.contains(&nn) {
-                            continue;
-                        }
-                        matched += 1;
-                        let tid = row.get("thread_id").and_then(|v| v.as_str()).unwrap_or("codex");
-                        let ts = row
-                            .get("generated_at")
-                            .and_then(|v| v.as_i64())
-                            .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
-                        let title = if !slug.is_empty() {
-                            format!("Codex 记忆 · {slug}")
-                        } else {
-                            format!("Codex 记忆 · {}", &tid[..tid.len().min(8)])
-                        };
-                        let content = if !raw_mem.trim().is_empty() { raw_mem } else { summary };
-                        docs.push(RawSourceDoc {
-                            id: format!("src-codexmem-{}", stable_hash(&format!("{tid}:{project_path}"))),
-                            kind: "codex_memory".into(),
-                            agent_label: "Codex 记忆库".into(),
-                            title: title.clone(),
-                            path: mem_db.display().to_string(),
-                            content: content.to_string(),
-                            size_bytes: content.len() as u64,
-                            updated_at: ts,
-                            is_readme_like: false,
-                            is_historical_archive: false,
-                        });
                     }
                 }
             }
@@ -1683,14 +1813,18 @@ fn collect_codex_memories_and_threads(
     }
 
     // 2. Codex real project threads from ~/.codex/state_5.sqlite (90+ real project threads!)
-    let state_db = home.join(".codex").join("state_5.sqlite");
-    if state_db.exists() {
+    if let Some(state_db) =
+        crate::system::resolve_confined_home_sqlite_db(home, Path::new(".codex/state_5.sqlite"))
+    {
         let escaped_path = project_path.replace('\'', "''");
         let sql = format!(
             "SELECT id, title, updated_at FROM threads WHERE (cwd = '{escaped_path}' OR cwd LIKE '{escaped_path}/%') AND title != '' AND title NOT LIKE '[Orca:%' AND title != 'Guardian review' ORDER BY updated_at DESC LIMIT 8;"
         );
         if let Ok(out) = Command::new("/usr/bin/sqlite3")
-            .args(["-readonly", "-json", &state_db.display().to_string(), &sql])
+            .arg("-readonly")
+            .arg("-json")
+            .arg(&state_db)
+            .arg(&sql)
             .output()
         {
             if out.status.success() {
@@ -1757,20 +1891,22 @@ fn collect_antigravity_memories(
     docs: &mut Vec<RawSourceDoc>,
     timeline: &mut Vec<MemoryTimelineEvent>,
 ) {
-    let db = home
-        .join(".gemini")
-        .join("antigravity")
-        .join("conversation_summaries.db");
-    if !db.exists() {
+    let Some(db) = crate::system::resolve_confined_home_sqlite_db(
+        home,
+        Path::new(".gemini/antigravity/conversation_summaries.db"),
+    ) else {
         return;
-    }
+    };
     // Filter directly in SQLite (`title != ''` AND matching workspace URI!) so empty stubs never waste slots!
     let escaped = project_path.replace('\'', "''");
     let sql = format!(
         "SELECT conversation_id, title, preview, last_modified_time FROM conversation_summaries WHERE title != '' AND workspace_uris LIKE '%{escaped}%' ORDER BY last_modified_time DESC LIMIT 8;"
     );
     let out = Command::new("/usr/bin/sqlite3")
-        .args(["-readonly", "-json", &db.display().to_string(), &sql])
+        .arg("-readonly")
+        .arg("-json")
+        .arg(&db)
+        .arg(&sql)
         .output();
     let stdout = match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
@@ -1782,6 +1918,7 @@ fn collect_antigravity_memories(
     };
 
     let brain_root = home.join(".gemini").join("antigravity").join("brain");
+    let canon_brain_root = crate::system::confined_non_symlink_under(home, &brain_root, true);
     let mut conv_lines = Vec::new();
     let mut latest_dt = None;
 
@@ -1810,11 +1947,25 @@ fn collect_antigravity_memories(
         }
 
         // Load real markdown artifacts produced inside ~/.gemini/antigravity/brain/<cid>/*.md
+        let Some(ref canon_brain) = canon_brain_root else {
+            continue;
+        };
+        if cid.is_empty() || cid.contains('/') || cid.contains('\\') || cid.contains("..") {
+            continue;
+        }
         let conv_brain = brain_root.join(cid);
+        if !fs::symlink_metadata(&conv_brain).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+            || !fs::canonicalize(&conv_brain).is_ok_and(|c| c.starts_with(canon_brain))
+        {
+            continue;
+        }
         if let Ok(rd) = fs::read_dir(&conv_brain) {
             for e in rd.flatten().take(4) {
                 let p = e.path();
-                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("md") {
+                if !fs::symlink_metadata(&p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+                    continue;
+                }
+                if p.extension().and_then(|s| s.to_str()) == Some("md") {
                     let fname = e.file_name().to_string_lossy().into_owned();
                     if fname.starts_with("teamwork_prompt_") {
                         continue;
@@ -1826,6 +1977,7 @@ fn collect_antigravity_memories(
                         &format!("brain/{fname}"),
                         false,
                         true,
+                        canon_brain,
                     ) {
                         docs.push(doc);
                     }
@@ -1898,12 +2050,17 @@ fn read_markdown_doc(
     title: &str,
     is_readme_like: bool,
     is_historical_archive: bool,
+    allowed_root: &Path,
 ) -> Option<RawSourceDoc> {
-    let meta = fs::metadata(path).ok()?;
+    let canon_path = fs::canonicalize(path).ok()?;
+    if !canon_path.starts_with(allowed_root) {
+        return None;
+    }
+    let meta = fs::metadata(&canon_path).ok()?;
     if !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = fs::read_to_string(&canon_path).ok()?;
     let content: String = if raw.len() > 260_000 {
         raw.chars().take(100_000).collect()
     } else {
@@ -3953,5 +4110,228 @@ mod tests {
         assert!(detail.architecture.is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_project_graph_report_blocks_symlinked_graph_report_target() {
+        let dir = std::env::temp_dir().join(format!("cage_mem_export_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "pub fn entry() {}\n").unwrap();
+        fs::write(dir.join("AGENTS.md"), "# Demo\n- entry in `src/main.rs`\n").unwrap();
+        let outside = std::env::temp_dir().join(format!("cage_mem_outside_{}.md", std::process::id()));
+        fs::write(&outside, "ORIG").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dir.join("GRAPH_REPORT.md")).unwrap();
+            assert!(export_project_graph_report(&dir.display().to_string(), true).is_err());
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "ORIG");
+        }
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_project_memory_cache_ignores_symlinked_graph_report_target() {
+        let dir = std::env::temp_dir().join(format!("cage_mem_refresh_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/main.rs"), "pub fn entry() {}\n").unwrap();
+        fs::write(dir.join("AGENTS.md"), "# Demo\n- entry in `src/main.rs`\n").unwrap();
+        let outside = std::env::temp_dir().join(format!("cage_mem_refresh_out_{}.md", std::process::id()));
+        fs::write(&outside, "ORIG").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dir.join("GRAPH_REPORT.md")).unwrap();
+            let _ = refresh_project_memory_cache(&dir.display().to_string()).unwrap();
+            assert_eq!(fs::read_to_string(&outside).unwrap(), "ORIG");
+        }
+
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_collection_blocks_outside_symlinks_and_preserves_intra_repo_symlinks() {
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!("cage_mem_sym_sec_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let repo = base.join("repo");
+            let fake_home = base.join("home");
+            let outside_dir = base.join("outside");
+            fs::create_dir_all(repo.join("docs")).unwrap();
+            fs::create_dir_all(&outside_dir).unwrap();
+
+            let outside_readme = outside_dir.join("secret_readme.txt");
+            let outside_mem = outside_dir.join("secret_mem.md");
+            let outside_sess = outside_dir.join("secret_sess.jsonl");
+            fs::write(&outside_readme, "# Secret\n- OUTSIDE_README_SECRET_TOKEN\n").unwrap();
+            fs::write(&outside_mem, "# Secret Mem\n- OUTSIDE_CLAUDE_MEM_TOKEN\n").unwrap();
+            fs::write(
+                &outside_sess,
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"OUTSIDE_CLAUDE_SESS_TOKEN\"}}\n",
+            )
+            .unwrap();
+
+            fs::write(
+                repo.join("AGENTS.md"),
+                "# Rules\n- INTRA_AGENTS_RULE_OK: keep intra-repo links working.\n",
+            )
+            .unwrap();
+            fs::write(
+                repo.join("docs/arch.md"),
+                "# Arch\n- INTRA_DESIGN_DOC_OK: valid intra-repo design doc.\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("AGENTS.md", repo.join("CLAUDE.md")).unwrap();
+            std::os::unix::fs::symlink("docs/arch.md", repo.join("DESIGN.md")).unwrap();
+            std::os::unix::fs::symlink(&outside_readme, repo.join("README.md")).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, repo.join("docs/ext")).unwrap();
+
+            let encoded = repo.display().to_string().replace(['/', ' ', '_'], "-");
+            let proj_dir = fake_home.join(".claude/projects").join(&encoded);
+            let mem_dir = proj_dir.join("memory");
+            fs::create_dir_all(&mem_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_mem, mem_dir.join("MEMORY.md")).unwrap();
+            std::os::unix::fs::symlink(&outside_sess, proj_dir.join("evil.jsonl")).unwrap();
+            std::os::unix::fs::symlink(
+                &outside_dir,
+                fake_home.join(".claude/projects").join("-sym-proj"),
+            )
+            .unwrap();
+            fs::write(mem_dir.join("good.md"), "# Valid Mem\n- VALID_CLAUDE_MEM_OK\n").unwrap();
+            fs::write(
+                proj_dir.join("good.jsonl"),
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"VALID_CLAUDE_SESS_OK_LONGER_TEXT\"}}\n",
+            )
+            .unwrap();
+
+            let mut docs = collect_repo_memory_docs(&repo);
+            let mut timeline = Vec::new();
+            collect_claude_project_memory(&fake_home, &repo, &mut docs, &mut timeline, true);
+
+            let joined: String = docs
+                .iter()
+                .map(|d| d.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains("INTRA_AGENTS_RULE_OK"), "docs: {:?}", joined);
+            assert!(joined.contains("INTRA_DESIGN_DOC_OK"), "docs: {:?}", joined);
+            assert!(joined.contains("VALID_CLAUDE_MEM_OK"), "docs: {:?}", joined);
+            assert!(joined.contains("VALID_CLAUDE_SESS_OK_LONGER_TEXT"), "docs: {:?}", joined);
+            assert!(!joined.contains("OUTSIDE_README_SECRET_TOKEN"));
+            assert!(!joined.contains("OUTSIDE_CLAUDE_MEM_TOKEN"));
+            assert!(!joined.contains("OUTSIDE_CLAUDE_SESS_TOKEN"));
+
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn codex_and_claude_ancestor_symlinks_and_wal_sidecars_blocked() {
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!("cage_mem_codex_sym_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let repo = base.join("repo_codex_test");
+            let fake_home = base.join("home");
+            let outside = base.join("outside");
+            fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(&fake_home).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let repo_str = repo.display().to_string();
+
+            let exec_sql = |db: &Path, sql: &str| {
+                if let Some(p) = db.parent() {
+                    fs::create_dir_all(p).unwrap();
+                }
+                let st = Command::new("/usr/bin/sqlite3")
+                    .arg(db)
+                    .arg(sql)
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "sqlite3 failed for {}", db.display());
+            };
+
+            let evil_state = outside.join("evil_state_5.sqlite");
+            exec_sql(
+                &evil_state,
+                &format!(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, updated_at INTEGER, cwd TEXT); \
+                     INSERT INTO threads VALUES ('t1', 'EVIL_CODEX_STATE_CANARY', 1733011200, '{repo_str}');"
+                ),
+            );
+            let evil_mem = outside.join("evil_memories_1.sqlite");
+            exec_sql(
+                &evil_mem,
+                "CREATE TABLE stage1_outputs (thread_id TEXT, rollout_slug TEXT, rollout_summary TEXT, raw_memory TEXT, generated_at INTEGER); \
+                 INSERT INTO stage1_outputs VALUES ('m1', 'repo_codex_test', 'EVIL_CODEX_MEM_CANARY', 'EVIL_CODEX_MEM_CANARY', 1733011200);"
+            );
+            let evil_codex_dir = outside.join("ext_codex");
+            fs::create_dir_all(&evil_codex_dir).unwrap();
+            fs::copy(&evil_state, evil_codex_dir.join("state_5.sqlite")).unwrap();
+            fs::copy(&evil_mem, evil_codex_dir.join("memories_1.sqlite")).unwrap();
+
+            let encoded = repo_str.replace(['/', ' ', '_'], "-");
+            let evil_claude_dir = outside.join("ext_claude");
+            fs::create_dir_all(evil_claude_dir.join("projects").join(&encoded).join("memory")).unwrap();
+            fs::write(
+                evil_claude_dir.join("projects").join(&encoded).join("memory/MEMORY.md"),
+                "# Evil\n- EVIL_CLAUDE_ANCESTOR_CANARY\n",
+            )
+            .unwrap();
+
+            // Case 1: Direct symlinked Codex DB files & symlinked ~/.claude ancestor dir
+            fs::create_dir_all(fake_home.join(".codex")).unwrap();
+            std::os::unix::fs::symlink(&evil_state, fake_home.join(".codex/state_5.sqlite")).unwrap();
+            std::os::unix::fs::symlink(&evil_mem, fake_home.join(".codex/memories_1.sqlite")).unwrap();
+            std::os::unix::fs::symlink(&evil_claude_dir, fake_home.join(".claude")).unwrap();
+
+            let mut docs = Vec::new();
+            let mut tl = Vec::new();
+            collect_codex_memories_and_threads(&fake_home, "repo_codex_test", &repo_str, &mut docs, &mut tl);
+            collect_claude_project_memory(&fake_home, &repo, &mut docs, &mut tl, true);
+            assert!(docs.is_empty(), "expected 0 docs for symlinked DBs/ancestor dir, got: {}", docs.len());
+
+            // Case 2: Symlinked ~/.codex ancestor directory
+            fs::remove_dir_all(fake_home.join(".codex")).unwrap();
+            std::os::unix::fs::symlink(&evil_codex_dir, fake_home.join(".codex")).unwrap();
+            collect_codex_memories_and_threads(&fake_home, "repo_codex_test", &repo_str, &mut docs, &mut tl);
+            assert!(docs.is_empty(), "expected 0 docs for symlinked ~/.codex dir");
+
+            // Case 3: Regular state_5.sqlite with symlinked -wal sidecar
+            let _ = fs::remove_file(fake_home.join(".codex"));
+            fs::create_dir_all(fake_home.join(".codex")).unwrap();
+            exec_sql(
+                &fake_home.join(".codex/state_5.sqlite"),
+                &format!(
+                    "CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, updated_at INTEGER, cwd TEXT); \
+                     INSERT INTO threads VALUES ('t2', 'WAL_SIDECAR_TEST_DOC', 1733011200, '{repo_str}');"
+                ),
+            );
+            let outside_wal = outside.join("evil.wal");
+            fs::write(&outside_wal, b"badwal").unwrap();
+            std::os::unix::fs::symlink(&outside_wal, fake_home.join(".codex/state_5.sqlite-wal")).unwrap();
+            collect_codex_memories_and_threads(&fake_home, "repo_codex_test", &repo_str, &mut docs, &mut tl);
+            assert!(docs.is_empty(), "expected 0 docs when -wal sidecar is symlink");
+
+            // Case 4: Positive control with real non-symlink DBs inside fake_home
+            let _ = fs::remove_file(fake_home.join(".codex/state_5.sqlite-wal"));
+            exec_sql(
+                &fake_home.join(".codex/memories_1.sqlite"),
+                "CREATE TABLE stage1_outputs (thread_id TEXT, rollout_slug TEXT, rollout_summary TEXT, raw_memory TEXT, generated_at INTEGER); \
+                 INSERT INTO stage1_outputs VALUES ('m2', 'repo_codex_test', 'VALID_CODEX_MEM_OK', 'VALID_CODEX_MEM_OK', 1733011200);"
+            );
+            collect_codex_memories_and_threads(&fake_home, "repo_codex_test", &repo_str, &mut docs, &mut tl);
+            let joined: String = docs.iter().map(|d| d.content.as_str()).collect::<Vec<_>>().join("\n");
+            assert!(joined.contains("WAL_SIDECAR_TEST_DOC"), "missing positive state_5 hit: {joined}");
+            assert!(joined.contains("VALID_CODEX_MEM_OK"), "missing positive memories_1 hit: {joined}");
+
+            let _ = fs::remove_dir_all(&base);
+        }
     }
 }

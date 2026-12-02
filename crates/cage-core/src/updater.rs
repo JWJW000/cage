@@ -134,6 +134,76 @@ fn resolve_github_token() -> Option<String> {
     None
 }
 
+pub(crate) fn sanitize_curl_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CageError::SafetyBlocked("更新 URL 不能为空".into()));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+    {
+        return Err(CageError::SafetyBlocked(
+            "更新 URL 包含非法控制字符、空白或引号".into(),
+        ));
+    }
+    let prefix = trimmed.get(..8).unwrap_or("");
+    if !prefix.eq_ignore_ascii_case("https://") {
+        return Err(CageError::SafetyBlocked(
+            "更新请求仅允许使用 https:// 协议".into(),
+        ));
+    }
+    let rest = &trimmed[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if rest.is_empty() || rest.starts_with('/') || authority.is_empty() || authority.contains('@') {
+        return Err(CageError::SafetyBlocked("更新 URL 缺少合法主机名或包含凭据".into()));
+    }
+    Ok(format!("https://{rest}"))
+}
+
+pub(crate) fn validate_safe_release_component(raw: &str, label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control())
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "Release {label} 包含非法路径字符"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn sanitize_curl_header_value(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\r' | '\n' | '\0' | '"' | '\\'))
+    {
+        return Err(CageError::SafetyBlocked(
+            "请求头包含非法控制字符或引号".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn clear_proxy_env(cmd: &mut Command) {
+    for var in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
+}
+
 fn curl_get_direct(
     url: &str,
     accept: &str,
@@ -141,18 +211,30 @@ fn curl_get_direct(
     out_file: Option<&Path>,
     timeout_secs: u32,
 ) -> Result<(u16, String)> {
+    let safe_url = sanitize_curl_url(url)?;
+    let safe_accept = sanitize_curl_header_value(accept)?;
+    let safe_token = match token {
+        Some(t) => Some(sanitize_curl_header_value(t)?),
+        None => None,
+    };
+
     let mut cfg = String::new();
-    cfg.push_str(&format!("url = \"{url}\"\n"));
-    cfg.push_str(&format!("header = \"Accept: {accept}\"\n"));
+    cfg.push_str(&format!("url = \"{safe_url}\"\n"));
+    cfg.push_str(&format!("header = \"Accept: {safe_accept}\"\n"));
     cfg.push_str("header = \"User-Agent: Cage-Desktop-Updater\"\n");
     cfg.push_str("header = \"X-GitHub-Api-Version: 2022-11-28\"\n");
-    if let Some(tok) = token {
+    if let Some(tok) = safe_token {
         cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
     }
 
     let mut cmd = Command::new("/usr/bin/curl");
+    clear_proxy_env(&mut cmd);
     cmd.arg("--noproxy")
         .arg("*")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("-sS")
         .arg("-L")
         .arg("--connect-timeout")
@@ -212,19 +294,31 @@ fn curl_download_asset_direct(
     dest: &Path,
     timeout_secs: u32,
 ) -> Result<u16> {
+    let safe_url = sanitize_curl_url(url)?;
+    let safe_token = match token {
+        Some(t) => Some(sanitize_curl_header_value(t)?),
+        None => None,
+    };
+
     let mut cfg = String::new();
-    cfg.push_str(&format!("url = \"{url}\"\n"));
+    cfg.push_str(&format!("url = \"{safe_url}\"\n"));
     cfg.push_str("header = \"Accept: application/octet-stream\"\n");
     cfg.push_str("header = \"User-Agent: Cage-Desktop-Updater\"\n");
     cfg.push_str("header = \"X-GitHub-Api-Version: 2022-11-28\"\n");
-    if let Some(tok) = token {
+    if let Some(tok) = safe_token {
         cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
     }
 
     // Step 1: resolve redirect without `-L` so Authorization is only sent to api.github.com.
-    let mut child = Command::new("/usr/bin/curl")
+    let mut cmd = Command::new("/usr/bin/curl");
+    clear_proxy_env(&mut cmd);
+    let mut child = cmd
         .arg("--noproxy")
         .arg("*")
+        .arg("--proto")
+        .arg("=https")
+        .arg("--proto-redir")
+        .arg("=https")
         .arg("-sS")
         .arg("--connect-timeout")
         .arg("8")
@@ -264,9 +358,10 @@ fn curl_download_asset_direct(
     let redirect_url = lines.next().unwrap_or("").trim();
 
     if matches!(code, 301 | 302 | 303 | 307 | 308) && !redirect_url.is_empty() {
+        let safe_redirect = sanitize_curl_url(redirect_url)?;
         let _ = fs::remove_file(dest);
         let (final_code, _) = curl_get_direct(
-            redirect_url,
+            &safe_redirect,
             "application/octet-stream",
             None, // Never send GitHub Bearer token to S3/CDN pre-signed URL
             Some(dest),
@@ -291,7 +386,8 @@ pub(crate) fn parse_release_payload(
         .get("tag_name")
         .and_then(|x| x.as_str())
         .ok_or_else(|| CageError::NotFound("未在 Release 响应中找到 tag_name".into()))?;
-    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+    let latest_version =
+        validate_safe_release_component(tag.trim_start_matches(['v', 'V']), "版本号")?;
     let has_update = is_newer_version(current_version, tag);
 
     let release_name = v
@@ -345,10 +441,13 @@ pub(crate) fn parse_release_payload(
     });
 
     let primary = app_tar.or(dmg_asset);
-    let asset_name = primary
+    let asset_name = match primary
         .and_then(|a| a.get("name"))
         .and_then(|x| x.as_str())
-        .map(|s| s.to_string());
+    {
+        Some(n) => Some(validate_safe_release_component(n, "安装包文件名")?),
+        None => None,
+    };
     let asset_api_url = primary
         .and_then(|a| a.get("url"))
         .and_then(|x| x.as_str())
@@ -494,13 +593,15 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         .or_else(|| info.asset_browser_url.clone())
         .ok_or_else(|| CageError::NotFound("缺少更新包下载地址".into()))?;
 
+    let safe_version = validate_safe_release_component(&info.latest_version, "版本号")?;
+    let safe_asset_name = validate_safe_release_component(&asset_name, "安装包文件名")?;
     let home = dirs::home_dir()
         .ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
     let update_dir = home
         .join(".config")
         .join("cage")
         .join("updates")
-        .join(format!("v{}", info.latest_version));
+        .join(format!("v{safe_version}"));
 
     if dry_run {
         let target = info
@@ -509,7 +610,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             .unwrap_or_else(|| update_dir.display().to_string());
         return Ok(AppUpdateInstallResult {
             dry_run: true,
-            installed_version: info.latest_version.clone(),
+            installed_version: safe_version.clone(),
             replaced_in_place: info.can_auto_replace,
             target_path: target,
             backup_path: None,
@@ -517,12 +618,11 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             should_relaunch: false,
             message: if info.can_auto_replace {
                 format!(
-                    "演练预览：将下载 {asset_name}，执行 SHA256 校验，备份旧版后原地更新至 v{} 并重启。",
-                    info.latest_version
+                    "演练预览：将下载 {safe_asset_name}，执行 SHA256 校验，备份旧版后原地更新至 v{safe_version} 并重启。"
                 )
             } else {
                 format!(
-                    "演练预览：将下载并校验 {asset_name} 至 {} 并在访达打开（开发模式不替换运行中二进制）。",
+                    "演练预览：将下载并校验 {safe_asset_name} 至 {} 并在访达打开（开发模式不替换运行中二进制）。",
                     update_dir.display()
                 )
             },
@@ -530,7 +630,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
     }
 
     fs::create_dir_all(&update_dir)?;
-    let archive_path = update_dir.join(&asset_name);
+    let archive_path = update_dir.join(&safe_asset_name);
     let token = resolve_github_token();
 
     // 1. Download archive (two-step redirect without leaking Bearer token to S3)
@@ -549,7 +649,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             "该版本发布页缺少 .sha256 校验文件，为确保完整性已拒绝自动安装".into(),
         )
     })?;
-    let sha_path = update_dir.join(format!("{asset_name}.sha256"));
+    let sha_path = update_dir.join(format!("{safe_asset_name}.sha256"));
     let scode = curl_download_asset_direct(sha_url, token.as_deref(), &sha_path, 30)?;
     if !(200..300).contains(&scode) {
         let _ = fs::remove_file(&archive_path);
@@ -706,7 +806,8 @@ pub fn install_latest_cli_update(
         .get("tag_name")
         .and_then(|x| x.as_str())
         .unwrap_or("v0.0.0");
-    let latest_version = tag.trim_start_matches('v').to_string();
+    let latest_version =
+        validate_safe_release_component(tag.trim_start_matches(['v', 'V']), "版本号")?;
     if !is_newer_version(current_version, &latest_version) {
         return Ok(AppUpdateInstallResult {
             dry_run,
@@ -932,5 +1033,38 @@ mod tests {
             detect_app_bundle_from_exe(Path::new("/Users/dev/workPlace/moves/target/debug/cage-desktop")),
             None
         );
+    }
+
+    #[test]
+    fn sanitizes_curl_urls_and_headers_against_injection() {
+        assert_eq!(
+            sanitize_curl_url("HTTPS://api.github.com/repos/a/b").unwrap(),
+            "https://api.github.com/repos/a/b"
+        );
+        assert!(sanitize_curl_url("").is_err());
+        assert!(sanitize_curl_url("http://example.com/file").is_err());
+        assert!(sanitize_curl_url("file:///etc/passwd").is_err());
+        assert!(sanitize_curl_url("https://example.com\"\nheader = \"X: 1").is_err());
+        assert!(sanitize_curl_url("https://example.com/a b").is_err());
+        assert!(sanitize_curl_url("https://example.com/\\bad").is_err());
+        assert!(sanitize_curl_url("https://example.com/'bad").is_err());
+        assert!(sanitize_curl_url("https://user:pass@github.com/repos/a/b").is_err());
+        assert!(sanitize_curl_url("https://tok@api.github.com/repos/a/b").is_err());
+
+        assert!(validate_safe_release_component("0.5.0", "版本号").is_ok());
+        assert!(validate_safe_release_component("Cage-v0.5.0-macos-arm64.dmg", "文件名").is_ok());
+        assert!(validate_safe_release_component("../../evil", "版本号").is_err());
+        assert!(validate_safe_release_component("dir/asset.dmg", "文件名").is_err());
+        assert!(validate_safe_release_component("dir\\asset.dmg", "文件名").is_err());
+        assert!(validate_safe_release_component("bad\0name.dmg", "文件名").is_err());
+
+        assert_eq!(
+            sanitize_curl_header_value("application/vnd.github+json").unwrap(),
+            "application/vnd.github+json"
+        );
+        assert!(sanitize_curl_header_value("tok\"\nurl = \"https://evil").is_err());
+        assert!(sanitize_curl_header_value("tok\r\nX: y").is_err());
+        assert!(sanitize_curl_header_value("tok\\bad").is_err());
+        assert!(sanitize_curl_header_value("tok\0null").is_err());
     }
 }

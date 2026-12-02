@@ -1,0 +1,591 @@
+use crate::{CageError, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
+
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+
+static FALLBACK_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalDecision {
+    Allow,
+    Deny,
+    Timeout,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalRequest {
+    pub request_id: String,
+    pub agent: String,
+    pub project: String,
+    pub cwd: Option<String>,
+    pub tool_name: String,
+    pub summary: String,
+    pub rule_verdict: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalDecisionMessage {
+    pub request_id: String,
+    pub decision: ApprovalDecision,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase")]
+pub enum ApprovalWireMessage {
+    Request {
+        payload: PendingApprovalRequest,
+    },
+    Resolve {
+        request_id: String,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    },
+}
+
+pub fn default_approval_socket_path() -> Option<PathBuf> {
+    if let Some(override_val) = std::env::var_os("CAGE_APPROVAL_SOCK") {
+        let trimmed = override_val.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".config/cage/approval.sock"))
+}
+
+pub fn generate_request_id() -> String {
+    let mut bytes = [0u8; 16];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            let mut out = String::with_capacity(32);
+            for b in bytes {
+                out.push_str(&format!("{b:02x}"));
+            }
+            return out;
+        }
+    }
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
+    let pid = std::process::id() as u64;
+    let seq = FALLBACK_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{nanos:016x}{pid:08x}{seq:08x}")
+}
+
+fn validate_socket_path(sock_path: &Path) -> Result<()> {
+    let raw = sock_path.as_os_str();
+    if raw.is_empty() {
+        return Err(CageError::SafetyBlocked("审批 Socket 路径不能为空".into()));
+    }
+    if sock_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(CageError::SafetyBlocked(
+            "审批 Socket 路径禁止包含 `..` 跳转".into(),
+        ));
+    }
+    #[cfg(unix)]
+    let byte_len = raw.as_bytes().len();
+    #[cfg(not(unix))]
+    let byte_len = raw.to_string_lossy().len();
+
+    if byte_len > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(CageError::Command(format!(
+            "Unix Socket 路径超过 {MAX_UNIX_SOCKET_PATH_BYTES} 字节限制（当前 {byte_len} 字节）：{}",
+            sock_path.display()
+        )));
+    }
+    Ok(())
+}
+
+pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let fd = stream.as_raw_fd();
+        let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERCRED,
+                (&mut cred as *mut libc::xucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(CageError::Io(std::io::Error::last_os_error()));
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        if cred.cr_version != libc::XUCRED_VERSION || cred.cr_uid != my_uid {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝非同用户的审批 Socket 连接（peer uid={}, expected={my_uid}）",
+                cred.cr_uid
+            )));
+        }
+        Ok(cred.cr_uid)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let fd = stream.as_raw_fd();
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(CageError::Io(std::io::Error::last_os_error()));
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        if cred.uid != my_uid {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝非同用户的审批 Socket 连接（peer uid={}, expected={my_uid}）",
+                cred.uid
+            )));
+        }
+        Ok(cred.uid)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stream;
+        Err(CageError::Command(
+            "当前平台不支持审批 Socket 对端 UID 校验".into(),
+        ))
+    }
+}
+
+pub fn bind_approval_listener_at(sock_path: &Path) -> Result<UnixListener> {
+    validate_socket_path(sock_path)?;
+
+    if let Some(parent) = sock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(sock_path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(
+                "拒绝在符号链接目标上绑定审批 Socket".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            if !meta.file_type().is_socket() {
+                return Err(CageError::SafetyBlocked(
+                    "审批 Socket 路径被非 Socket 文件占用".into(),
+                ));
+            }
+        }
+        if UnixStream::connect(sock_path).is_ok() {
+            return Err(CageError::Command(
+                "审批 Socket 已被另一个运行中的监听实例占用".into(),
+            ));
+        }
+        fs::remove_file(sock_path)?;
+    }
+
+    let listener = UnixListener::bind(sock_path)?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(listener)
+}
+
+pub fn request_interactive_approval(
+    req: &PendingApprovalRequest,
+    timeout: Duration,
+) -> Result<Option<ApprovalDecisionMessage>> {
+    let Some(sock) = default_approval_socket_path() else {
+        return Ok(None);
+    };
+    request_interactive_approval_at(&sock, req, timeout)
+}
+
+pub fn request_interactive_approval_at(
+    sock_path: &Path,
+    req: &PendingApprovalRequest,
+    timeout: Duration,
+) -> Result<Option<ApprovalDecisionMessage>> {
+    validate_socket_path(sock_path)?;
+
+    let Ok(meta) = fs::symlink_metadata(sock_path) else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CageError::SafetyBlocked(
+            "拒绝连接符号链接形式的审批 Socket".into(),
+        ));
+    }
+
+    let mut stream = match UnixStream::connect(sock_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(None),
+    };
+    verify_peer_uid(&stream)?;
+
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_read_timeout(Some(timeout));
+
+    let mut sanitized_req = req.clone();
+    sanitized_req.agent = crate::guard::redact_secrets_in_text(&sanitized_req.agent);
+    sanitized_req.project = crate::guard::redact_secrets_in_text(&sanitized_req.project);
+    sanitized_req.cwd = sanitized_req
+        .cwd
+        .map(|c| crate::guard::redact_secrets_in_text(&c));
+    sanitized_req.tool_name = crate::guard::redact_secrets_in_text(&sanitized_req.tool_name);
+    sanitized_req.summary = crate::guard::redact_secrets_in_text(&sanitized_req.summary);
+    sanitized_req.rule_verdict = sanitized_req
+        .rule_verdict
+        .map(|v| crate::guard::redact_secrets_in_text(&v));
+
+    let wire = ApprovalWireMessage::Request {
+        payload: sanitized_req,
+    };
+    let line = format!("{}\n", serde_json::to_string(&wire)?);
+    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+        return Ok(None);
+    }
+
+    let mut reader = BufReader::new(&stream);
+    let mut resp_line = String::new();
+    match reader.read_line(&mut resp_line) {
+        Ok(0) => Ok(None),
+        Ok(_) => {
+            let trimmed = resp_line.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let msg: ApprovalDecisionMessage = serde_json::from_str(trimmed)?;
+            if msg.request_id != req.request_id {
+                return Err(CageError::SafetyBlocked(
+                    "审批响应 request_id 与当前请求不匹配".into(),
+                ));
+            }
+            Ok(Some(msg))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            Ok(Some(ApprovalDecisionMessage {
+                request_id: req.request_id.clone(),
+                decision: ApprovalDecision::Timeout,
+                reason: Some("桌面端审批超时".into()),
+            }))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+pub fn send_approval_resolution(
+    request_id: &str,
+    decision: ApprovalDecision,
+    reason: Option<&str>,
+) -> Result<bool> {
+    let Some(sock) = default_approval_socket_path() else {
+        return Ok(false);
+    };
+    send_approval_resolution_at(&sock, request_id, decision, reason)
+}
+
+pub fn send_approval_resolution_at(
+    sock_path: &Path,
+    request_id: &str,
+    decision: ApprovalDecision,
+    reason: Option<&str>,
+) -> Result<bool> {
+    validate_socket_path(sock_path)?;
+    let clean_id = request_id.trim();
+    if clean_id.is_empty()
+        || clean_id.len() > 128
+        || !clean_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(CageError::SafetyBlocked("非法的审批 request_id".into()));
+    }
+
+    let Ok(meta) = fs::symlink_metadata(sock_path) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CageError::SafetyBlocked(
+            "拒绝连接符号链接形式的审批 Socket".into(),
+        ));
+    }
+
+    let mut stream = match UnixStream::connect(sock_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    verify_peer_uid(&stream)?;
+
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+
+    let wire = ApprovalWireMessage::Resolve {
+        request_id: clean_id.to_string(),
+        decision,
+        reason: reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
+    };
+    let line = format!("{}\n", serde_json::to_string(&wire)?);
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(&stream);
+    let mut ack = String::new();
+    match reader.read_line(&mut ack) {
+        Ok(0) => Ok(true),
+        Ok(_) => {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(ack.trim()) {
+                if let Some(ok) = v.get("ok").and_then(|b| b.as_bool()) {
+                    return Ok(ok);
+                }
+            }
+            Ok(true)
+        }
+        Err(_) => Ok(true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn short_test_sock_path(tag: &str) -> PathBuf {
+        let dir = PathBuf::from(format!("/tmp/cg_ap_{}_{}", std::process::id(), tag));
+        let _ = fs::remove_dir_all(&dir);
+        dir.join("a.sock")
+    }
+
+    fn make_req(id: &str, summary: &str) -> PendingApprovalRequest {
+        let now = Utc::now();
+        PendingApprovalRequest {
+            request_id: id.into(),
+            agent: "Claude Code".into(),
+            project: "moves".into(),
+            cwd: Some("/tmp/moves".into()),
+            tool_name: "Bash".into(),
+            summary: summary.into(),
+            rule_verdict: None,
+            created_at: now,
+            expires_at: now + chrono::Duration::seconds(55),
+        }
+    }
+
+    #[test]
+    fn generates_128bit_hex_request_id_and_enforces_sun_path_limit() {
+        let id1 = generate_request_id();
+        let id2 = generate_request_id();
+        assert_eq!(id1.len(), 32);
+        assert!(id1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(id1, id2);
+
+        let too_long = PathBuf::from(format!("/tmp/{}.sock", "a".repeat(105)));
+        assert!(bind_approval_listener_at(&too_long).is_err());
+        assert!(request_interactive_approval_at(
+            &too_long,
+            &make_req(&id1, "echo ok"),
+            Duration::from_secs(1)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn fails_fast_under_50ms_when_socket_offline() {
+        let sock = short_test_sock_path("offline");
+        let req = make_req(&generate_request_id(), "git status");
+        let start = Instant::now();
+        let res = request_interactive_approval_at(&sock, &req, Duration::from_secs(5)).unwrap();
+        assert!(res.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "offline connect took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn rejects_symlink_socket_and_enforces_0700_0600_perms() {
+        let sock = short_test_sock_path("perms");
+        let parent = sock.parent().unwrap().to_path_buf();
+        let listener = bind_approval_listener_at(&sock).unwrap();
+
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+            let sock_mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+            assert_eq!(sock_mode, 0o600);
+        }
+        drop(listener);
+
+        #[cfg(unix)]
+        {
+            let _ = fs::remove_file(&sock);
+            std::os::unix::fs::symlink("/tmp/nonexistent_target", &sock).unwrap();
+            assert!(bind_approval_listener_at(&sock).is_err());
+            let req = make_req(&generate_request_id(), "ls");
+            assert!(request_interactive_approval_at(&sock, &req, Duration::from_secs(1)).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn roundtrips_allow_deny_timeout_and_rejects_mismatched_request_id() {
+        let sock = short_test_sock_path("rt");
+        let parent = sock.parent().unwrap().to_path_buf();
+        let listener = bind_approval_listener_at(&sock).unwrap();
+
+        let id_ok = generate_request_id();
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+        let mut req_ok = make_req(&id_ok, &format!("curl -H {fake_ant}"));
+        req_ok.agent = format!("Agent-{fake_ant}");
+        req_ok.project = format!("Proj-{fake_ant}");
+        req_ok.cwd = Some(format!("/tmp/proj-{fake_ant}"));
+        req_ok.tool_name = format!("Tool-{fake_ant}");
+        req_ok.rule_verdict = Some(format!("Warn-{fake_ant}"));
+
+        // Server thread handles 3 connections: 1) Allow + verify peer UID + full-field redaction, 2) Mismatched ID, 3) Timeout
+        let id_ok_srv = id_ok.clone();
+        let handle = std::thread::spawn(move || {
+            // 1. Allow
+            let (mut s1, _) = listener.accept().unwrap();
+            verify_peer_uid(&s1).unwrap();
+            let mut line = String::new();
+            BufReader::new(&s1).read_line(&mut line).unwrap();
+            let wire: ApprovalWireMessage = serde_json::from_str(line.trim()).unwrap();
+            match wire {
+                ApprovalWireMessage::Request { payload } => {
+                    assert_eq!(payload.request_id, id_ok_srv);
+                    assert!(!payload.agent.contains("sk-ant-api03-"));
+                    assert!(!payload.project.contains("sk-ant-api03-"));
+                    assert!(!payload.cwd.as_deref().unwrap_or("").contains("sk-ant-api03-"));
+                    assert!(!payload.tool_name.contains("sk-ant-api03-"));
+                    assert!(!payload.summary.contains("sk-ant-api03-"));
+                    assert!(!payload.rule_verdict.as_deref().unwrap_or("").contains("sk-ant-api03-"));
+                }
+                _ => panic!("expected request"),
+            }
+            let reply = serde_json::to_string(&ApprovalDecisionMessage {
+                request_id: id_ok_srv.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: None,
+            })
+            .unwrap();
+            writeln!(s1, "{reply}").unwrap();
+            s1.flush().unwrap();
+
+            // 2. Mismatched request_id -> client must reject
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut l2 = String::new();
+            BufReader::new(&s2).read_line(&mut l2).unwrap();
+            let bad_reply = serde_json::to_string(&ApprovalDecisionMessage {
+                request_id: "wrong-id".into(),
+                decision: ApprovalDecision::Allow,
+                reason: None,
+            })
+            .unwrap();
+            writeln!(s2, "{bad_reply}").unwrap();
+            s2.flush().unwrap();
+
+            // 3. Timeout: hold stream open past client read timeout
+            let (s3, _) = listener.accept().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            drop(s3);
+        });
+
+        let got1 =
+            request_interactive_approval_at(&sock, &req_ok, Duration::from_secs(2))
+                .unwrap()
+                .unwrap();
+        assert_eq!(got1.decision, ApprovalDecision::Allow);
+        assert_eq!(got1.request_id, id_ok);
+
+        let req_mismatch = make_req(&generate_request_id(), "git push");
+        assert!(request_interactive_approval_at(&sock, &req_mismatch, Duration::from_secs(2)).is_err());
+
+        let req_timeout = make_req(&generate_request_id(), "npm publish");
+        let got3 =
+            request_interactive_approval_at(&sock, &req_timeout, Duration::from_millis(80))
+                .unwrap()
+                .unwrap();
+        assert_eq!(got3.decision, ApprovalDecision::Timeout);
+
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn send_approval_resolution_at_writes_resolve_wire_message() {
+        let sock = short_test_sock_path("res");
+        let parent = sock.parent().unwrap().to_path_buf();
+        let listener = bind_approval_listener_at(&sock).unwrap();
+        let id = generate_request_id();
+        let id_srv = id.clone();
+
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let msg: ApprovalWireMessage = serde_json::from_str(line.trim()).unwrap();
+            match msg {
+                ApprovalWireMessage::Resolve {
+                    request_id,
+                    decision,
+                    reason,
+                } => {
+                    assert_eq!(request_id, id_srv);
+                    assert_eq!(decision, ApprovalDecision::Deny);
+                    assert_eq!(reason.as_deref(), Some("blocked by operator"));
+                }
+                _ => panic!("expected resolve"),
+            }
+            writeln!(s, r#"{{"ok":true}}"#).unwrap();
+        });
+
+        let ok = send_approval_resolution_at(
+            &sock,
+            &id,
+            ApprovalDecision::Deny,
+            Some("blocked by operator"),
+        )
+        .unwrap();
+        assert!(ok);
+        h.join().unwrap();
+
+        let _ = fs::remove_dir_all(&parent);
+    }
+}

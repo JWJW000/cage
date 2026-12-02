@@ -263,7 +263,7 @@ class TestTier1R4R5PackagingUiCopy(IsolatedE2ETestCase):
 
         direct_res = self.cage(["--version"], cage_bin=str(bundled_cli), isolated_path=True)
         self.assertEqual(direct_res.returncode, 0, f"Bundled Resources/cage --version failed: {direct_res.stderr}")
-        self.assertIn("0.5.0", direct_res.stdout)
+        self.assertIn("0.6.0", direct_res.stdout)
 
         local_bin = self.home / ".local" / "bin"
         local_bin.mkdir(parents=True, exist_ok=True)
@@ -271,7 +271,7 @@ class TestTier1R4R5PackagingUiCopy(IsolatedE2ETestCase):
         link_path.symlink_to(bundled_cli)
         res = self.cage(["--version"], cage_bin=str(link_path), path_dirs=[str(local_bin)], isolated_path=True)
         self.assertEqual(res.returncode, 0, f"PATH-linked cage --version failed: {res.stderr}")
-        self.assertIn("0.5.0", res.stdout)
+        self.assertIn("0.6.0", res.stdout)
 
     def test_t1_f13_05_guard_install_embeds_resolved_cage_path(self):
         bin_dir = self._sandbox / "custom_bin"
@@ -307,42 +307,43 @@ class TestTier1R4R5PackagingUiCopy(IsolatedE2ETestCase):
                 ctx.close()
 
     # ------------------------------------------------------------------
-    # Feature 14: Version 0.5.0, Homebrew Formula/Cask & README.md (6 tests)
+    # Feature 14: Version 0.6.0, Homebrew Formula/Cask & README.md (6 tests)
     # ------------------------------------------------------------------
 
-    def test_t1_f14_01_all_manifests_declare_version_0_5_0(self):
+    def test_t1_f14_01_all_manifests_declare_version_0_6_0(self):
         cargo_root = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
         pkg_json = json.loads((REPO_ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8"))
         tauri_cargo = (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
         tauri_conf = json.loads(
             (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
         )
-        self.assertRegex(cargo_root, r'version\s*=\s*"0\.5\.0"')
-        self.assertEqual(pkg_json.get("version"), "0.5.0")
-        self.assertRegex(tauri_cargo, r'version\s*=\s*"0\.5\.0"')
-        self.assertEqual(tauri_conf.get("version"), "0.5.0")
+        self.assertRegex(cargo_root, r'version\s*=\s*"0\.6\.0"')
+        self.assertEqual(pkg_json.get("version"), "0.6.0")
+        self.assertRegex(tauri_cargo, r'version\s*=\s*"0\.6\.0"')
+        self.assertEqual(tauri_conf.get("version"), "0.6.0")
 
-    def test_t1_f14_02_ui_fallback_and_demo_versions_are_0_5_0(self):
+    def test_t1_f14_02_ui_fallback_and_demo_versions_are_0_6_0(self):
         for rel in (
             "apps/desktop/src/App.tsx",
             "apps/desktop/src/views/SettingsView.tsx",
             "apps/desktop/src/demoData.ts",
         ):
             content = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn('"0.5.0"', content, f"Stale 0.5.0 version literal in {rel}")
             self.assertNotIn('"0.4.1"', content, f"Stale 0.4.1 version literal in {rel}")
             self.assertNotIn('"0.4.0"', content, f"Stale 0.4.0 version literal in {rel}")
-            self.assertIn("0.5.0", content, f"Expected 0.5.0 version string in {rel}")
+            self.assertIn("0.6.0", content, f"Expected 0.6.0 version string in {rel}")
 
-    def test_t1_f14_03_homebrew_formula_updated_to_0_5_0_and_ruby_valid(self):
+    def test_t1_f14_03_homebrew_formula_updated_to_0_6_0_and_ruby_valid(self):
         formula = REPO_ROOT / "packaging" / "homebrew" / "cage.rb"
         self.assertTrue(formula.is_file())
         rc = subprocess.run(["ruby", "-c", str(formula)], capture_output=True, text=True)
         self.assertEqual(rc.returncode, 0, f"ruby -c failed: {rc.stderr}")
         txt = formula.read_text(encoding="utf-8")
-        self.assertIn('version "0.5.0"', txt)
+        self.assertIn('version "0.6.0"', txt)
         self.assertNotIn('version "0.1.0"', txt)
 
-    def test_t1_f14_04_homebrew_cask_exists_valid_ruby_0_5_0(self):
+    def test_t1_f14_04_homebrew_cask_exists_valid_ruby_0_6_0(self):
         hb_dir = REPO_ROOT / "packaging" / "homebrew"
         casks = [
             p
@@ -354,14 +355,14 @@ class TestTier1R4R5PackagingUiCopy(IsolatedE2ETestCase):
         rc = subprocess.run(["ruby", "-c", str(cask_path)], capture_output=True, text=True)
         self.assertEqual(rc.returncode, 0, f"Cask ruby -c failed: {rc.stderr}")
         txt = cask_path.read_text(encoding="utf-8")
-        self.assertIn("0.5.0", txt)
+        self.assertIn("0.6.0", txt)
         self.assertIn("Cage.app", txt)
 
-    def test_t1_f14_05_readme_documents_v050_r1_to_r4_capabilities(self):
+    def test_t1_f14_05_readme_documents_v060_r1_to_r4_capabilities(self):
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         lower = readme.lower()
         for keyword in (
-            "0.5.0",
+            "0.6.0",
             "popover",
             "orphan",
             "tools/list",
@@ -378,12 +379,12 @@ class TestTier1R4R5PackagingUiCopy(IsolatedE2ETestCase):
             "export",
             "cage.app",
         ):
-            self.assertIn(keyword, lower, f"README.md missing v0.5.0 capability keyword: {keyword}")
+            self.assertIn(keyword, lower, f"README.md missing v0.6.0 capability keyword: {keyword}")
 
-    def test_t1_f14_06_cli_version_reports_0_5_0(self):
+    def test_t1_f14_06_cli_version_reports_0_6_0(self):
         res = self.cage(["--version"])
         self.assertEqual(res.returncode, 0)
-        self.assertIn("0.5.0", res.stdout)
+        self.assertIn("0.6.0", res.stdout)
 
     # ------------------------------------------------------------------
     # Feature 15: clean-ui-copy.md sweep & ?demo=1 completeness (6 tests)

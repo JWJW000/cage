@@ -1,15 +1,19 @@
 pub mod agents;
+pub mod approval;
 pub mod attention;
 pub mod audit;
 pub mod cleaner;
 pub mod config;
 pub mod cost;
+pub mod git_gate;
 pub mod guard;
 pub mod llm;
 pub mod mcp;
+pub mod mcp_gateway;
 pub mod mcp_security;
 pub mod mcp_server;
 pub mod memory;
+pub mod memory_distill;
 pub mod memory_fix;
 pub mod memory_graph;
 pub mod memory_qa;
@@ -17,8 +21,14 @@ pub mod memory_sync;
 pub mod orphans;
 pub mod ports;
 pub mod quota;
+pub mod report;
+pub mod sandbox;
+pub mod sessions;
+pub mod skills_guard;
 pub mod system;
+pub mod transcripts;
 pub mod updater;
+pub mod worktrees;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -141,12 +151,11 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
         system::invalidate_autostart_cache();
     }
 
-    // Stage 1: Run all independent scans in parallel across CPU cores
+    // Stage 1: Run all independent scans in parallel across CPU cores (single 17-tool cost scan!)
     let (
         sys_metrics,
         all_ports,
         cost_tuple,
-        mcp_overview,
         cleaner_report,
         agent_hooks,
         guard_rules,
@@ -158,7 +167,6 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
         let h_ports = s.spawn(|| ports::scan_ports(false).unwrap_or_default());
         let cfg_ref = &cfg;
         let h_cost = s.spawn(move || cost::analyze_cost_windows(cfg_ref));
-        let h_mcp = s.spawn(mcp::get_mcp_overview);
         let h_cleaner = s.spawn(|| {
             if force_fresh {
                 cleaner::scan_caches()
@@ -176,7 +184,6 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
             h_sys.join().unwrap_or_else(|_| system::sample_system_metrics()),
             h_ports.join().unwrap_or_default(),
             h_cost.join().unwrap_or_else(|_| cost::analyze_cost_windows(cfg_ref)),
-            h_mcp.join().unwrap_or_else(|_| mcp::get_mcp_overview()),
             h_cleaner.join().unwrap_or_else(|_| cleaner::CleanerReport {
                 total_reclaimable_bytes: 0,
                 safe_reclaimable_bytes: 0,
@@ -192,6 +199,17 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
     });
 
     let (cost_today, cost_7d, cost_30d, active_block_5h) = cost_tuple;
+    // Keep budget-cache.json perpetually warm for sub-ms PreToolUse hook circuit breaker checks.
+    guard::write_budget_cache_snapshot(
+        if active_block_5h.active {
+            active_block_5h.cost_usd
+        } else {
+            0.0
+        },
+        cost_30d.total.cost_usd,
+    );
+    // Reuse 30d turn count so MCP overview never triggers a duplicate 17-tool disk scan.
+    let mcp_overview = mcp::get_mcp_overview_with_turns(Some(cost_30d.total.turns), Some(&cfg));
     let dev_ports: Vec<&ports::PortEntry> = all_ports.iter().filter(|p| p.is_dev).collect();
     let dev_port_count = dev_ports.len();
 

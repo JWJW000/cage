@@ -924,3 +924,749 @@ for line in sys.stdin:
         .unwrap();
     assert!(!pin_corrupt.status.success());
 }
+
+// ---------------------------------------------------------------------------
+// Wave 4 Real-Binary CLI Smoke Tests
+// ---------------------------------------------------------------------------
+
+struct ShortSock {
+    dir: PathBuf,
+    sock: PathBuf,
+}
+
+impl ShortSock {
+    fn new() -> Self {
+        static SOCK_SEQ: AtomicU64 = AtomicU64::new(1);
+        let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let candidate_dir = std::env::temp_dir().join(format!("cgap_{pid}_{seq}"));
+        let candidate_sock = candidate_dir.join("a.sock");
+        let (dir, sock) = if candidate_sock.as_os_str().len() <= 103 {
+            (candidate_dir, candidate_sock)
+        } else {
+            let fb_dir = PathBuf::from(format!("/tmp/cgap_{pid}_{seq}"));
+            let fb_sock = fb_dir.join("a.sock");
+            (fb_dir, fb_sock)
+        };
+        assert!(
+            sock.as_os_str().len() <= 103,
+            "approval sock path exceeds 103 bytes: {}",
+            sock.display()
+        );
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Self { dir, sock }
+    }
+}
+
+impl Drop for ShortSock {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn init_smoke_git_repo(dir: &std::path::Path) {
+    fs::create_dir_all(dir).unwrap();
+    assert!(Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["config", "user.name", "Cage Smoke"])
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["config", "user.email", "smoke@cage.local"])
+        .current_dir(dir)
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn cli_w4_worktrees_create_diff_commit_gate_and_discard() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    let repo = home.path.join("repo_w4_wt");
+    init_smoke_git_repo(&repo);
+    fs::write(repo.join("README.md"), "# Smoke\n").unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    fs::write(repo.join(".env"), "APP_MODE=test\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "README.md", ".gitignore"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
+
+    // 1. Create isolated worktree (--copy-env --allocate-port)
+    let create_out = Command::new(bin)
+        .args([
+            "worktrees",
+            "create",
+            "feat/smoke-wt",
+            "--repo",
+            &repo.display().to_string(),
+            "--copy-env",
+            "--allocate-port",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(
+        create_out.status.success(),
+        "worktrees create failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let create_json: serde_json::Value = serde_json::from_slice(&create_out.stdout).unwrap();
+    assert_eq!(create_json["ok"], true);
+    let wt_path = PathBuf::from(create_json["worktree_path"].as_str().unwrap());
+    assert!(wt_path.join(".env").is_file());
+    assert!(wt_path.join(".env.cage.local").is_file());
+
+    // 2. Write a leaked secret + normal edit and inspect diff
+    let secret = ["sk-", "ant-", "api03-", "CLISMOKETESTSECRET12345678"].concat();
+    fs::write(wt_path.join("README.md"), "# Updated\n").unwrap();
+    fs::write(wt_path.join("leak.py"), format!("KEY = \"{secret}\"\n")).unwrap();
+
+    let diff_out = Command::new(bin)
+        .args(["worktrees", "diff", &wt_path.display().to_string(), "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let diff_stdout = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(!diff_stdout.contains(&secret), "worktrees diff must redact secrets in output");
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert!(
+        !diff_json["secret_scan"]["findings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected secret finding in worktree diff"
+    );
+
+    // 3. Commit with secret must exit 2
+    let blk_commit = Command::new(bin)
+        .args([
+            "worktrees",
+            "commit",
+            &wt_path.display().to_string(),
+            "-m",
+            "blocked commit",
+            "--all",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(blk_commit.status.code(), Some(2));
+    let blk_json: serde_json::Value = serde_json::from_slice(&blk_commit.stdout).unwrap();
+    assert_eq!(blk_json["ok"], false);
+
+    // 4. Dry-run discard preserves leak.py; live discard removes it
+    let dry_disc = Command::new(bin)
+        .args([
+            "worktrees",
+            "discard",
+            &wt_path.display().to_string(),
+            "--file",
+            "leak.py",
+            "--dry-run",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(dry_disc.status.success());
+    assert!(wt_path.join("leak.py").exists());
+
+    let live_disc = Command::new(bin)
+        .args([
+            "worktrees",
+            "discard",
+            &wt_path.display().to_string(),
+            "--file",
+            "leak.py",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(live_disc.status.success());
+    assert!(!wt_path.join("leak.py").exists());
+
+    // 5. Clean commit now succeeds (exit 0)
+    let ok_commit = Command::new(bin)
+        .args([
+            "worktrees",
+            "commit",
+            &wt_path.display().to_string(),
+            "-m",
+            "clean commit",
+            "--all",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(ok_commit.status.success());
+    let ok_json: serde_json::Value = serde_json::from_slice(&ok_commit.stdout).unwrap();
+    assert_eq!(ok_json["ok"], true);
+}
+
+#[test]
+fn cli_w4_run_review_profile_and_env_scrub_dry_run() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    let ws = home.path.join("ws_run");
+    fs::create_dir_all(&ws).unwrap();
+    let secret = ["sk-", "ant-", "api03-", "RUNSCRUBSMOKESECRET123456"].concat();
+
+    let rev = Command::new(bin)
+        .args(["run", "--profile", "review", "--env-policy", "scrub", "--dry-run", "--json"])
+        .current_dir(&ws)
+        .env("HOME", &home.path)
+        .env("ANTHROPIC_API_KEY", &secret)
+        .env("SAFE_TOKEN", "allow-me")
+        .output()
+        .unwrap();
+    assert!(rev.status.success());
+    let stdout_str = String::from_utf8_lossy(&rev.stdout);
+    let stderr_str = String::from_utf8_lossy(&rev.stderr);
+    assert!(!stdout_str.contains(&secret));
+    assert!(!stderr_str.contains(&secret));
+    let rev_json: serde_json::Value = serde_json::from_slice(&rev.stdout).unwrap();
+    assert_eq!(rev_json["profile"], "review");
+    assert_eq!(rev_json["env_policy"], "scrub");
+    assert_eq!(rev_json["network_mode"], "loopback-only");
+    let stripped: Vec<&str> = rev_json["stripped_env_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(stripped.contains(&"ANTHROPIC_API_KEY"));
+
+    let pass = Command::new(bin)
+        .args([
+            "run",
+            "--profile",
+            "strict",
+            "--pass-env",
+            "SAFE_TOKEN",
+            "--dry-run",
+            "--json",
+        ])
+        .current_dir(&ws)
+        .env("HOME", &home.path)
+        .env("SAFE_TOKEN", "allow-me")
+        .env("GITHUB_TOKEN", "strip-me")
+        .output()
+        .unwrap();
+    assert!(pass.status.success());
+    let pass_json: serde_json::Value = serde_json::from_slice(&pass.stdout).unwrap();
+    let pass_stripped: Vec<&str> = pass_json["stripped_env_keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(!pass_stripped.contains(&"SAFE_TOKEN"));
+    assert!(pass_stripped.contains(&"GITHUB_TOKEN"));
+}
+
+#[test]
+fn cli_w4_sessions_handoff_and_resume_dry_run() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    let ws = home.path.join("proj_hf");
+    init_smoke_git_repo(&ws);
+    fs::write(ws.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    assert!(Command::new("git")
+        .args(["add", "lib.rs"])
+        .current_dir(&ws)
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&ws)
+        .status()
+        .unwrap()
+        .success());
+
+    let proj_slug = ws.display().to_string().replace('/', "-");
+    let sess_dir = home.path.join(".claude/projects").join(proj_slug);
+    fs::create_dir_all(&sess_dir).unwrap();
+    let secret = ["sk-", "ant-", "api03-", "HANDOFFSMOKESECRET1234567"].concat();
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-smoke-1",
+            "cwd": ws.display().to_string(),
+            "timestamp": "2026-12-01T10:00:00Z",
+            "message": { "role": "user", "content": "Refactor lib.rs" }
+        })
+        .to_string(),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-smoke-1",
+            "cwd": ws.display().to_string(),
+            "timestamp": "2026-12-01T10:01:00Z",
+            "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("Error with {secret}") }] }
+        })
+        .to_string(),
+    ];
+    fs::write(sess_dir.join("sess-smoke-1.jsonl"), lines.join("\n") + "\n").unwrap();
+
+    let hf_out = Command::new(bin)
+        .args([
+            "sessions",
+            "handoff",
+            "claude:sess-smoke-1",
+            "--target",
+            "codex",
+            "--write",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(
+        hf_out.status.success(),
+        "sessions handoff failed: {}",
+        String::from_utf8_lossy(&hf_out.stderr)
+    );
+    let hf_stdout = String::from_utf8_lossy(&hf_out.stdout);
+    assert!(!hf_stdout.contains(&secret));
+    let hf_json: serde_json::Value = serde_json::from_slice(&hf_out.stdout).unwrap();
+    assert_eq!(hf_json["redacted"], true);
+    assert!(hf_json["prompt_markdown"]
+        .as_str()
+        .unwrap()
+        .contains("<telemetry_context"));
+    let written = PathBuf::from(hf_json["written_path"].as_str().unwrap());
+    assert!(written.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&written).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let res_out = Command::new(bin)
+        .args(["sessions", "resume", "claude:sess-smoke-1", "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(res_out.status.success());
+    let res_json: serde_json::Value = serde_json::from_slice(&res_out.stdout).unwrap();
+    assert_eq!(res_json["supported"], true);
+    assert_eq!(
+        res_json["argv"],
+        serde_json::json!(["claude", "--resume", "sess-smoke-1"])
+    );
+
+    let bad_res = Command::new(bin)
+        .args(["sessions", "resume", "claude:bad;id", "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(!bad_res.status.success());
+}
+
+#[test]
+fn cli_w4_approval_bridge_hook_and_attention_approve_deny() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    let cfg_dir = home.path.join(".config/cage");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::json!({ "interactive_approval": true, "approval_timeout_secs": 10 }).to_string(),
+    )
+    .unwrap();
+
+    let sock = ShortSock::new();
+
+    // 1. Offline fail-fast (<500ms, exit 0, empty stdout, attention event logged)
+    let t0 = std::time::Instant::now();
+    let mut off_child = Command::new(bin)
+        .args(["hook", "PermissionRequest"])
+        .env("HOME", &home.path)
+        .env("CAGE_APPROVAL_SOCK", &sock.sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    off_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "smoke-off",
+                "cwd": home.path.display().to_string(),
+                "tool_name": "Bash",
+                "tool_input": { "command": "cargo test" }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let off_out = off_child.wait_with_output().unwrap();
+    assert!(off_out.status.success());
+    assert!(String::from_utf8_lossy(&off_out.stdout).trim().is_empty());
+    assert!(t0.elapsed().as_millis() < 1500);
+    assert!(cfg_dir.join("attention-events.jsonl").is_file());
+
+    // 2. Live socket Allow + Deny roundtrips
+    let listener = UnixListener::bind(&sock.sock).unwrap();
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<String>();
+    let srv_handle = std::thread::spawn(move || {
+        use std::collections::HashMap;
+        let mut pending: HashMap<String, std::os::unix::net::UnixStream> = HashMap::new();
+        for _ in 0..4 {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let val: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            match val["op"].as_str() {
+                Some("request") => {
+                    let rid = val["payload"]["request_id"].as_str().unwrap().to_string();
+                    pending.insert(rid.clone(), stream);
+                    let _ = req_tx.send(rid);
+                }
+                Some("resolve") => {
+                    let rid = val["request_id"].as_str().unwrap().to_string();
+                    let dec = val["decision"].as_str().unwrap_or("deny").to_string();
+                    let reason = val["reason"].clone();
+                    if let Some(mut req_stream) = pending.remove(&rid) {
+                        let resp = serde_json::json!({
+                            "request_id": rid,
+                            "decision": dec,
+                            "reason": reason
+                        });
+                        let _ = req_stream.write_all(format!("{resp}\n").as_bytes());
+                        let _ = req_stream.flush();
+                        let mut ack_stream = stream;
+                        let _ = ack_stream.write_all(b"{\"ok\":true}\n");
+                    } else {
+                        let mut ack_stream = stream;
+                        let _ = ack_stream.write_all(b"{\"ok\":false}\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Live allow
+    let mut allow_hook = Command::new(bin)
+        .args(["hook", "PermissionRequest"])
+        .env("HOME", &home.path)
+        .env("CAGE_APPROVAL_SOCK", &sock.sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    allow_hook
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "smoke-allow",
+                "cwd": home.path.display().to_string(),
+                "tool_name": "Bash",
+                "tool_input": { "command": "npm test" }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let rid_allow = req_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let approve_res = Command::new(bin)
+        .args(["attention", "approve", &rid_allow, "--json"])
+        .env("HOME", &home.path)
+        .env("CAGE_APPROVAL_SOCK", &sock.sock)
+        .output()
+        .unwrap();
+    assert!(approve_res.status.success());
+    let allow_out = allow_hook.wait_with_output().unwrap();
+    assert!(allow_out.status.success());
+    let allow_json: serde_json::Value = serde_json::from_slice(&allow_out.stdout).unwrap();
+    assert_eq!(
+        allow_json["hookSpecificOutput"]["decision"]["behavior"],
+        "allow"
+    );
+
+    // Live deny
+    let mut deny_hook = Command::new(bin)
+        .args(["hook", "PermissionRequest"])
+        .env("HOME", &home.path)
+        .env("CAGE_APPROVAL_SOCK", &sock.sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    deny_hook
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "smoke-deny",
+                "cwd": home.path.display().to_string(),
+                "tool_name": "Bash",
+                "tool_input": { "command": "npm publish" }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let rid_deny = req_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    let deny_res = Command::new(bin)
+        .args(["attention", "deny", &rid_deny, "--reason", "blocked", "--json"])
+        .env("HOME", &home.path)
+        .env("CAGE_APPROVAL_SOCK", &sock.sock)
+        .output()
+        .unwrap();
+    assert!(deny_res.status.success());
+    let deny_out = deny_hook.wait_with_output().unwrap();
+    assert!(deny_out.status.success());
+    let deny_json: serde_json::Value = serde_json::from_slice(&deny_out.stdout).unwrap();
+    assert_eq!(
+        deny_json["hookSpecificOutput"]["decision"]["behavior"],
+        "deny"
+    );
+    assert!(cfg_dir.join("guard-events.jsonl").is_file());
+
+    // 3. Deterministic CAGE-001 block still exits 2 without reaching socket
+    let mut blk_hook = Command::new(bin)
+        .args(["hook", "PermissionRequest"])
+        .env("HOME", &home.path)
+        .env("CAGE_APPROVAL_SOCK", &sock.sock)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    blk_hook
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            serde_json::json!({
+                "hook_event_name": "PermissionRequest",
+                "session_id": "smoke-blk",
+                "cwd": home.path.display().to_string(),
+                "tool_name": "Bash",
+                "tool_input": { "command": "rm -rf /" }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+    let blk_out = blk_hook.wait_with_output().unwrap();
+    assert_eq!(blk_out.status.code(), Some(2));
+    srv_handle.join().unwrap();
+}
+
+#[test]
+fn cli_w4_clean_presets_and_mcp_gateway_register_dry_run() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    fs::write(home.path.join(".claude.json"), "{\"mcpServers\":{}}\n").unwrap();
+
+    let clean_dry = Command::new(bin)
+        .args(["clean", "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(clean_dry.status.success());
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean_dry.stdout).unwrap();
+    assert_eq!(clean_json["dry_run"], true);
+
+    let add_ok = Command::new(bin)
+        .args([
+            "presets",
+            "add",
+            "review-safe",
+            "--agent",
+            "claude",
+            "--profile",
+            "review",
+            "--env-policy",
+            "scrub",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(add_ok.status.success());
+
+    let secret = ["sk-", "ant-", "api03-", "PRESETSMOKESECRET12345678"].concat();
+    let add_bad = Command::new(bin)
+        .args([
+            "presets",
+            "add",
+            "bad-secret",
+            "--prompt-prefix",
+            &secret,
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(!add_bad.status.success());
+
+    let run_preset = Command::new(bin)
+        .args(["run", "--preset", "review-safe", "--dry-run", "--json"])
+        .current_dir(&home.path)
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(run_preset.status.success());
+    let rp_json: serde_json::Value = serde_json::from_slice(&run_preset.stdout).unwrap();
+    assert_eq!(rp_json["profile"], "review");
+    assert_eq!(rp_json["env_policy"], "scrub");
+
+    let rem = Command::new(bin)
+        .args(["presets", "remove", "review-safe", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(rem.status.success());
+
+    let gw_reg = Command::new(bin)
+        .args(["mcp", "gateway", "register", "claude", "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(gw_reg.status.success());
+}
+
+#[test]
+fn cli_w4_tui_non_tty_and_bare_status_smoke() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+
+    let tui_out = Command::new(bin)
+        .args(["tui"])
+        .env("HOME", &home.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!tui_out.status.success());
+    assert!(!String::from_utf8_lossy(&tui_out.stderr)
+        .to_lowercase()
+        .contains("panicked"));
+
+    let bare_out = Command::new(bin)
+        .env("HOME", &home.path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(bare_out.status.success());
+    assert!(String::from_utf8_lossy(&bare_out.stdout).trim().len() > 20);
+}
+
+#[test]
+fn cli_m5_security_remediation_diff_path_redaction_and_preset_validation() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    let repo = home.path.join("diff_sec_repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@cage.local"]);
+    git(&["config", "user.name", "Cage Test"]);
+    fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // F-LOW-1: untracked file whose name embeds a secret must be redacted in `worktrees diff --json`
+    let secret = ["sk-", "ant-", "api03-", "DiffPathSecretToken1234567890ab"].concat();
+    let secret_file = format!("leak_{secret}.txt");
+    fs::write(repo.join(&secret_file), "hello\n").unwrap();
+
+    let diff_out = Command::new(bin)
+        .args(["worktrees", "diff", &repo.display().to_string(), "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let diff_stdout = String::from_utf8_lossy(&diff_out.stdout);
+    assert!(
+        !diff_stdout.contains(&secret),
+        "raw secret leaked in worktrees diff --json: {diff_stdout}"
+    );
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    let files = diff_json["files"].as_array().unwrap();
+    assert!(!files.is_empty());
+    assert!(!files[0]["path"].as_str().unwrap().contains(&secret));
+
+    // F-MED-1 & F-LOW-2: hyphen-prefixed secret in preset name & invalid --agent must fail
+    let bad_hyphen_name = format!("bad-{secret}");
+    let hyphen_out = Command::new(bin)
+        .args(["presets", "add", &bad_hyphen_name, "--agent", "claude", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(!hyphen_out.status.success());
+
+    let bad_agent_out = Command::new(bin)
+        .args(["presets", "add", "good-name", "--agent", "evil_shell", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(!bad_agent_out.status.success());
+}

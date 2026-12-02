@@ -18,6 +18,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldAlert,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -34,8 +35,10 @@ import type {
   BatchFixItem,
   CageConfig,
   CageMcpStatusOverview,
+  CandidateHarvestResult,
   CrossFileSyncCandidate,
   CrossFileSyncItem,
+  GitDiffImpactReport,
   GraphReportExportResult,
   ImpactReport,
   MemoryFact,
@@ -46,6 +49,7 @@ import type {
   MemoryQueryAnswer,
   MemoryRewriteDraft,
   ProjectMemoryDetail,
+  RepoTrustReport,
   RuleSyncPlan,
   StatusSnapshot,
 } from "../types";
@@ -113,6 +117,17 @@ interface Props {
   registeringCageMcp: boolean;
   onRegisterCageMcp: (agentId: string) => Promise<void>;
   onTraceImpact: (target: string) => Promise<ImpactReport | null>;
+  onAnalyzeDiffImpact?: (baseRef?: string | null, stagedOnly?: boolean) => Promise<GitDiffImpactReport | null>;
+  onHarvestCandidates?: (useAi: boolean) => Promise<CandidateHarvestResult | null>;
+  onApproveCandidate?: (
+    candidateId: string,
+    targetRelPath: string,
+    contentLine: string,
+    alsoSyncAll: boolean
+  ) => Promise<boolean>;
+  onDismissCandidate?: (candidateId: string) => Promise<boolean>;
+  onAuditRepoTrust?: () => Promise<RepoTrustReport | null>;
+  onScrubLocalSettings?: () => Promise<boolean>;
   onPreviewRuleSync: (canonicalRelPath: string | null) => Promise<RuleSyncPlan | null>;
   onApplyRuleSync: (
     canonicalRelPath: string | null,
@@ -224,6 +239,12 @@ export function MemoryView({
   registeringCageMcp,
   onRegisterCageMcp,
   onTraceImpact,
+  onAnalyzeDiffImpact,
+  onHarvestCandidates,
+  onApproveCandidate,
+  onDismissCandidate,
+  onAuditRepoTrust,
+  onScrubLocalSettings,
   onPreviewRuleSync,
   onApplyRuleSync,
   gitHookStatus,
@@ -283,10 +304,23 @@ export function MemoryView({
   const [undoModalOpen, setUndoModalOpen] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
 
-  // Blast-Radius Impact Tracer & Canonical Rule Sync states
+  // Blast-Radius Impact Tracer, Git Diff Guard, Session Distiller & Canonical Rule Sync states
   const [impactInput, setImpactInput] = useState("");
   const [impactLoading, setImpactLoading] = useState(false);
   const [impactReport, setImpactReport] = useState<ImpactReport | null>(null);
+  const [diffImpactLoading, setDiffImpactLoading] = useState(false);
+  const [diffMode, setDiffMode] = useState<"working" | "staged" | "head1">("working");
+  const [diffImpact, setDiffImpact] = useState<GitDiffImpactReport | null>(null);
+  const [harvestLoading, setHarvestLoading] = useState(false);
+  const [harvestResult, setHarvestResult] = useState<CandidateHarvestResult | null>(null);
+  const [candidateBusyId, setCandidateBusyId] = useState<string | null>(null);
+  const [candTargetDoc, setCandTargetDoc] = useState<"AGENTS.md" | "CLAUDE.md">("AGENTS.md");
+  const [editingCandId, setEditingCandId] = useState<string | null>(null);
+  const [editingCandText, setEditingCandText] = useState<string>("");
+  const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null);
+  const [repoTrustLoading, setRepoTrustLoading] = useState(false);
+  const [repoTrust, setRepoTrust] = useState<RepoTrustReport | null>(null);
+  const [scrubbingSecrets, setScrubbingSecrets] = useState(false);
   const [ruleSyncPlan, setRuleSyncPlan] = useState<RuleSyncPlan | null>(null);
   const [ruleSyncCanonical, setRuleSyncCanonical] = useState<string>("AGENTS.md");
   const [ruleSyncTargets, setRuleSyncTargets] = useState<Set<string>>(new Set());
@@ -297,6 +331,11 @@ export function MemoryView({
   useEffect(() => {
     setImpactInput("");
     setImpactReport(null);
+    setDiffImpact(null);
+    setHarvestResult(null);
+    setRepoTrust(null);
+    setEditingCandId(null);
+    setExpandedEvidenceId(null);
     setRuleSyncPlan(null);
   }, [selectedProjectPath]);
 
@@ -332,6 +371,95 @@ export function MemoryView({
       if (res) setImpactReport(res);
     } finally {
       setImpactLoading(false);
+    }
+  };
+
+  const handleRunDiffImpact = async (modeOverride?: "working" | "staged" | "head1") => {
+    if (!onAnalyzeDiffImpact || diffImpactLoading) return;
+    const mode = modeOverride ?? diffMode;
+    setDiffImpactLoading(true);
+    try {
+      const baseRef = mode === "head1" ? "HEAD~1" : null;
+      const stagedOnly = mode === "staged";
+      const res = await onAnalyzeDiffImpact(baseRef, stagedOnly);
+      if (res) setDiffImpact(res);
+    } finally {
+      setDiffImpactLoading(false);
+    }
+  };
+
+  const handleRunRepoTrust = async () => {
+    if (!onAuditRepoTrust || repoTrustLoading) return;
+    setRepoTrustLoading(true);
+    try {
+      const res = await onAuditRepoTrust();
+      if (res) setRepoTrust(res);
+    } finally {
+      setRepoTrustLoading(false);
+    }
+  };
+
+  const handleScrubLocal = async () => {
+    if (!onScrubLocalSettings || scrubbingSecrets) return;
+    setScrubbingSecrets(true);
+    try {
+      const ok = await onScrubLocalSettings();
+      if (ok && onAuditRepoTrust) {
+        const res = await onAuditRepoTrust();
+        if (res) setRepoTrust(res);
+      }
+    } finally {
+      setScrubbingSecrets(false);
+    }
+  };
+
+  const handleRunHarvest = async (useAi: boolean) => {
+    if (!onHarvestCandidates || harvestLoading) return;
+    setHarvestLoading(true);
+    try {
+      const res = await onHarvestCandidates(useAi);
+      if (res) setHarvestResult(res);
+    } finally {
+      setHarvestLoading(false);
+    }
+  };
+
+  const handleApproveCand = async (
+    id: string,
+    line: string,
+    alsoSync: boolean
+  ) => {
+    if (!onApproveCandidate || candidateBusyId) return;
+    setCandidateBusyId(id);
+    try {
+      const ok = await onApproveCandidate(id, candTargetDoc, line, alsoSync);
+      if (ok) {
+        setHarvestResult((prev) =>
+          prev
+            ? { ...prev, candidates: prev.candidates.filter((c) => c.id !== id) }
+            : prev
+        );
+        if (editingCandId === id) setEditingCandId(null);
+      }
+    } finally {
+      setCandidateBusyId(null);
+    }
+  };
+
+  const handleDismissCand = async (id: string) => {
+    if (!onDismissCandidate || candidateBusyId) return;
+    setCandidateBusyId(id);
+    try {
+      const ok = await onDismissCandidate(id);
+      if (ok) {
+        setHarvestResult((prev) =>
+          prev
+            ? { ...prev, candidates: prev.candidates.filter((c) => c.id !== id) }
+            : prev
+        );
+      }
+    } finally {
+      setCandidateBusyId(null);
     }
   };
 
@@ -1801,10 +1929,10 @@ export function MemoryView({
                           )}
                         </div>
 
-                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                           <input
                             className="mac-input mono"
-                            style={{ flex: 1 }}
+                            style={{ flex: 1, minWidth: 180 }}
                             placeholder="输入相对路径或符号名，例如 memory.rs 或 MemoryOverview"
                             value={impactInput}
                             onChange={(e) => setImpactInput(e.target.value)}
@@ -1820,7 +1948,188 @@ export function MemoryView({
                             <Radar size={12} className={impactLoading ? "spin" : ""} />
                             <span>{impactLoading ? "追踪中..." : "追踪影响"}</span>
                           </button>
+                          {onAnalyzeDiffImpact && (
+                            <>
+                              <SegmentedControl
+                                value={diffMode}
+                                onChange={(m) => {
+                                  setDiffMode(m);
+                                  handleRunDiffImpact(m);
+                                }}
+                                options={[
+                                  { value: "working", label: "未提交" },
+                                  { value: "staged", label: "暂存区" },
+                                  { value: "head1", label: "HEAD~1" },
+                                ]}
+                              />
+                              <button
+                                className="btn sm"
+                                disabled={diffImpactLoading}
+                                onClick={() => handleRunDiffImpact()}
+                              >
+                                <GitCommitHorizontal size={12} className={diffImpactLoading ? "spin" : ""} />
+                                <span>{diffImpactLoading ? "体检中..." : "扫描未提交改动"}</span>
+                              </button>
+                            </>
+                          )}
                         </div>
+
+                        {diffImpact && (
+                          <div
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                              padding: "10px 12px",
+                              borderRadius: 10,
+                              background: "var(--bg-well)",
+                              border: "1px solid var(--border-subtle)",
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                              <strong style={{ fontSize: 12 }}>
+                                改动体检 ·{" "}
+                                {diffImpact.base_ref === "working-tree"
+                                  ? "工作区"
+                                  : diffImpact.base_ref === "staged"
+                                  ? "暂存区"
+                                  : diffImpact.base_ref}{" "}
+                                · {diffImpact.changed_files.length} 文件
+                              </strong>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span
+                                  className={`tag ${
+                                    diffImpact.overall_risk_level === "critical" ||
+                                    diffImpact.overall_risk_level === "high"
+                                      ? "coral"
+                                      : diffImpact.overall_risk_level === "medium"
+                                      ? "amber"
+                                      : "emerald"
+                                  }`}
+                                >
+                                  {diffImpact.overall_risk_level === "critical"
+                                    ? "高危"
+                                    : diffImpact.overall_risk_level === "high"
+                                    ? "高风险"
+                                    : diffImpact.overall_risk_level === "medium"
+                                    ? "中风险"
+                                    : "低风险"} · 波及 {diffImpact.total_blast_radius} 文件
+                                </span>
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  onClick={() => {
+                                    const md = [
+                                      `### 改动影响体检 · ${diffImpact.base_ref}`,
+                                      `- 风险评级：${diffImpact.overall_risk_level} · 波及 ${diffImpact.total_blast_radius} 文件`,
+                                      `- 摘要：${diffImpact.risk_summary}`,
+                                      `- 改动文件：${diffImpact.changed_files.map((c) => c.path).join(", ")}`,
+                                      diffImpact.direct_dependents.length > 0
+                                        ? `- 直接波及：${diffImpact.direct_dependents.map((d) => d.path).join(", ")}`
+                                        : "",
+                                    ]
+                                      .filter(Boolean)
+                                      .join("\n");
+                                    onCopy(md, "改动体检报告");
+                                  }}
+                                >
+                                  <Copy size={11} /> 复制报告
+                                </button>
+                              </div>
+                            </div>
+                            <div className="secondary" style={{ fontSize: 12 }}>
+                              {diffImpact.risk_summary}
+                            </div>
+                            {diffImpact.changed_files.length > 0 && (
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                {diffImpact.changed_files.slice(0, 12).map((cf) => (
+                                  <button
+                                    key={cf.path}
+                                    type="button"
+                                    className={`tag mono ${cf.is_god_node ? "coral" : "muted"}`}
+                                    style={{ border: "none", cursor: "pointer" }}
+                                    title="点击追踪该文件的 1–3 跳依赖影响"
+                                    onClick={() => handleRunImpact(cf.path)}
+                                  >
+                                    {cf.git_status} · {cf.path}
+                                    {cf.is_god_node ? " · 枢纽" : ""}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {diffImpact.direct_dependents.length > 0 && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                <div className="muted" style={{ fontSize: 11 }}>
+                                  直接波及 · {diffImpact.direct_dependents.length}
+                                </div>
+                                <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                                  {diffImpact.direct_dependents.slice(0, 10).map((d) => (
+                                    <button
+                                      key={d.path}
+                                      type="button"
+                                      className="tag muted mono"
+                                      style={{ border: "none", cursor: "pointer" }}
+                                      title={`经由 ${d.via} 引用，点击追踪影响`}
+                                      onClick={() => handleRunImpact(d.path)}
+                                    >
+                                      {d.path}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            )}
+                            {diffImpact.related_facts.length > 0 && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                                <div className="muted" style={{ fontSize: 11 }}>
+                                  关联项目规则 · {diffImpact.related_facts.length}
+                                </div>
+                                {diffImpact.related_facts.slice(0, 4).map((rf) => (
+                                  <button
+                                    key={rf.id}
+                                    type="button"
+                                    className="secondary truncate"
+                                    style={{
+                                      fontSize: 11.5,
+                                      background: "transparent",
+                                      border: "none",
+                                      padding: "2px 0",
+                                      textAlign: "left",
+                                      cursor: "pointer",
+                                      color: "inherit",
+                                    }}
+                                    title="点击定位到该记忆规则"
+                                    onClick={() => handleSelectFactById(rf.id)}
+                                  >
+                                    <span className="mono muted">{rf.source_label}</span> · {rf.title}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            {diffImpact.stale_doc_hints.length > 0 && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                                {diffImpact.stale_doc_hints.map((h) => (
+                                  <button
+                                    key={`${h.doc_path}-${h.reason}`}
+                                    type="button"
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--amber)",
+                                      background: "transparent",
+                                      border: "none",
+                                      padding: 0,
+                                      textAlign: "left",
+                                      cursor: "pointer",
+                                    }}
+                                    title="点击打开文档所在位置"
+                                    onClick={() => onOpenPath(`${detail.summary.path}/${h.doc_path}`)}
+                                  >
+                                    {h.doc_path} · {h.reason}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
 
                         {impactReport && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -1840,7 +2149,7 @@ export function MemoryView({
                               <div className="inset-group" style={{ boxShadow: "none" }}>
                                 <div className="list-row" style={{ fontSize: 11.5, fontWeight: 600 }}>
                                   <span>直接依赖方 · {impactReport.direct_dependents.length}</span>
-                                  <span className="muted mono">Hop 1</span>
+                                  <span className="muted">直接波及</span>
                                 </div>
                                 {impactReport.direct_dependents.slice(0, 6).map((n) => (
                                   <div key={n.path} className="list-row">
@@ -1871,7 +2180,7 @@ export function MemoryView({
                                 <div className="list-row" style={{ fontSize: 11.5, fontWeight: 600 }}>
                                   <span>间接波及与关联约束</span>
                                   <span className="muted mono">
-                                    Hop 2–3 · {impactReport.transitive_dependents.length}
+                                    传递波及 · {impactReport.transitive_dependents.length}
                                   </span>
                                 </div>
                                 {impactReport.transitive_dependents.slice(0, 4).map((n) => (
@@ -1881,7 +2190,7 @@ export function MemoryView({
                                         {n.path}
                                       </div>
                                       <div className="muted mono truncate" style={{ fontSize: 10.5 }}>
-                                        Hop {n.hop} · via {n.via}
+                                        第 {n.hop} 层 · 经由 {n.via}
                                       </div>
                                     </div>
                                   </div>
@@ -2048,9 +2357,274 @@ export function MemoryView({
               </div>
             )}
 
-            {/* SUB-TAB 4: Memory Sources, Cross-Agent Rule Sync & Evolution Timeline */}
+            {/* SUB-TAB 4: Memory Sources, Session Distiller, Cross-Agent Rule Sync & Evolution Timeline */}
             {subTab === "sources" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                {!detail.summary.is_global && onHarvestCandidates && (
+                  <div>
+                    <div className="group-caption">会话记忆沉淀</div>
+                    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <Sparkles size={14} style={{ color: "var(--indigo)" }} />
+                          <strong style={{ fontSize: 13 }}>近期会话规则提炼</strong>
+                          {harvestResult && (
+                            <span className="muted mono" style={{ fontSize: 11.5 }}>
+                              已扫描 {harvestResult.sessions_scanned} 会话 · 待审 {harvestResult.candidates.length}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <SegmentedControl
+                            value={candTargetDoc}
+                            onChange={setCandTargetDoc}
+                            options={[
+                              { value: "AGENTS.md", label: "AGENTS.md" },
+                              { value: "CLAUDE.md", label: "CLAUDE.md" },
+                            ]}
+                          />
+                          <button
+                            className="btn sm"
+                            disabled={harvestLoading}
+                            onClick={() => handleRunHarvest(false)}
+                          >
+                            <Search size={12} />
+                            <span>{harvestLoading ? "扫描中..." : "快速扫描"}</span>
+                          </button>
+                          {hasReadyLlm && (
+                            <button
+                              className="btn primary sm"
+                              disabled={harvestLoading}
+                              onClick={() => handleRunHarvest(true)}
+                            >
+                              <Sparkles size={12} className={harvestLoading ? "spin" : ""} />
+                              <span>AI 提炼</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {harvestResult && (
+                        <div className="inset-group" style={{ boxShadow: "none" }}>
+                          {harvestResult.candidates.length === 0 ? (
+                            <div className="list-row muted" style={{ justifyContent: "center", fontSize: 12 }}>
+                              近期会话暂无未收录的新规则
+                            </div>
+                          ) : (
+                            harvestResult.candidates.map((cand) => {
+                              const cat = CAT_META[cand.category] ?? { label: cand.category, tone: "muted" };
+                              const busy = candidateBusyId === cand.id;
+                              const isEditing = editingCandId === cand.id;
+                              const showEvidence = expandedEvidenceId === cand.id;
+                              return (
+                                <div
+                                  key={cand.id}
+                                  className="list-row"
+                                  style={{ alignItems: "flex-start", gap: 10, padding: "10px 12px" }}
+                                >
+                                  <div style={{ minWidth: 0, flex: 1 }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                      <span className={`tag ${cat.tone}`}>{cat.label}</span>
+                                      <span className="tag muted">{cand.source_agent}</span>
+                                      <span className="muted mono" style={{ fontSize: 10.5 }}>
+                                        {cand.source_session}
+                                      </span>
+                                      <strong style={{ fontSize: 12.5 }}>{cand.title}</strong>
+                                    </div>
+                                    {isEditing ? (
+                                      <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                                        <input
+                                          className="mac-input"
+                                          style={{ flex: 1, fontSize: 12 }}
+                                          value={editingCandText}
+                                          onChange={(e) => setEditingCandText(e.target.value)}
+                                        />
+                                        <button
+                                          className="btn primary sm"
+                                          disabled={busy || !editingCandText.trim()}
+                                          onClick={() => handleApproveCand(cand.id, editingCandText.trim(), true)}
+                                        >
+                                          保存并同步
+                                        </button>
+                                        <button
+                                          className="btn ghost sm"
+                                          onClick={() => setEditingCandId(null)}
+                                        >
+                                          取消
+                                        </button>
+                                      </div>
+                                    ) : (
+                                      <div className="secondary" style={{ fontSize: 12, marginTop: 4, lineHeight: 1.45 }}>
+                                        {cand.suggested_line}
+                                      </div>
+                                    )}
+                                    {showEvidence && cand.evidence_excerpt && (
+                                      <div
+                                        className="muted mono"
+                                        style={{
+                                          fontSize: 11,
+                                          marginTop: 6,
+                                          padding: "6px 8px",
+                                          borderRadius: 6,
+                                          background: "var(--bg-well)",
+                                        }}
+                                      >
+                                        {cand.evidence_excerpt}
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div style={{ display: "flex", gap: 5, flexShrink: 0, flexWrap: "wrap" }}>
+                                    <button
+                                      className="btn ghost sm"
+                                      onClick={() =>
+                                        setExpandedEvidenceId(showEvidence ? null : cand.id)
+                                      }
+                                    >
+                                      {showEvidence ? "收起依据" : "依据"}
+                                    </button>
+                                    {!isEditing && (
+                                      <button
+                                        className="btn ghost sm"
+                                        onClick={() => {
+                                          setEditingCandId(cand.id);
+                                          setEditingCandText(cand.suggested_line);
+                                        }}
+                                      >
+                                        编辑
+                                      </button>
+                                    )}
+                                    <button
+                                      className="btn primary sm"
+                                      disabled={busy}
+                                      onClick={() =>
+                                        handleApproveCand(
+                                          cand.id,
+                                          isEditing ? editingCandText.trim() : cand.suggested_line,
+                                          true
+                                        )
+                                      }
+                                    >
+                                      <Check size={11} /> 批准并同步
+                                    </button>
+                                    <button
+                                      className="btn ghost sm"
+                                      disabled={busy}
+                                      onClick={() => handleDismissCand(cand.id)}
+                                    >
+                                      忽略
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {!detail.summary.is_global && onAuditRepoTrust && (
+                  <div>
+                    <div className="group-caption">仓库信任前体检</div>
+                    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <ShieldAlert size={14} style={{ color: "var(--amber)" }} />
+                          <strong style={{ fontSize: 13 }}>仓库配置与投毒体检</strong>
+                          {repoTrust && (
+                            <span
+                              className={`tag ${
+                                repoTrust.trust_level === "danger"
+                                  ? "coral"
+                                  : repoTrust.trust_level === "caution"
+                                  ? "amber"
+                                  : "emerald"
+                              }`}
+                            >
+                              {repoTrust.score} 分 · {repoTrust.findings.length} 项风险
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          {repoTrust && repoTrust.scrubbable_local_secrets > 0 && onScrubLocalSettings && (
+                            <button
+                              className="btn danger sm"
+                              disabled={scrubbingSecrets}
+                              onClick={handleScrubLocal}
+                            >
+                              {scrubbingSecrets ? "清洗中..." : `一键清洗密钥 · ${repoTrust.scrubbable_local_secrets}`}
+                            </button>
+                          )}
+                          <button
+                            className="btn sm"
+                            disabled={repoTrustLoading}
+                            onClick={handleRunRepoTrust}
+                          >
+                            {repoTrustLoading ? "体检中..." : "信任前体检"}
+                          </button>
+                        </div>
+                      </div>
+                      {repoTrust && (
+                        <div className="inset-group" style={{ boxShadow: "none" }}>
+                          {repoTrust.findings.length === 0 ? (
+                            <div className="list-row muted" style={{ justifyContent: "center", fontSize: 12 }}>
+                              已扫描 {repoTrust.checked_files} 份配置文件，未发现恶意 Hook 或规则投毒
+                            </div>
+                          ) : (
+                            repoTrust.findings.map((rf, idx) => (
+                              <div key={`${rf.id}-${idx}`} className="list-row" style={{ gap: 10 }}>
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                    <span
+                                      className={`tag ${
+                                        rf.severity === "critical" || rf.severity === "high"
+                                          ? "coral"
+                                          : "amber"
+                                      }`}
+                                    >
+                                      {rf.category}
+                                    </span>
+                                    <strong style={{ fontSize: 12.5 }}>{rf.title}</strong>
+                                    <span className="muted mono" style={{ fontSize: 11 }}>{rf.file}</span>
+                                  </div>
+                                  <div className="secondary" style={{ fontSize: 11.5, marginTop: 3 }}>
+                                    {rf.detail}
+                                  </div>
+                                  {rf.remediation && (
+                                    <div className="muted" style={{ fontSize: 11, marginTop: 3, color: "var(--emerald)" }}>
+                                      建议：{rf.remediation}
+                                    </div>
+                                  )}
+                                </div>
+                                {rf.file && (
+                                  <button
+                                    type="button"
+                                    className="btn ghost sm"
+                                    style={{ flexShrink: 0 }}
+                                    title="在访达中定位该文件"
+                                    onClick={() => onOpenPath(`${detail.summary.path}/${rf.file}`)}
+                                  >
+                                    <FolderOpen size={11} />
+                                  </button>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {!detail.summary.is_global && (
                   <div>
                     <div className="group-caption">跨 Agent 规则同步</div>

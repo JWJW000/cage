@@ -12,6 +12,8 @@ const SYNC_START_PREFIX: &str = "<!-- CAGE:SYNC:START";
 const SYNC_END_MARKER: &str = "<!-- CAGE:SYNC:END -->";
 const HOOK_START_MARKER: &str = "# CAGE-MEMORY-HOOK-START";
 const HOOK_END_MARKER: &str = "# CAGE-MEMORY-HOOK-END";
+const PRE_COMMIT_START_MARKER: &str = "# CAGE-PRE-COMMIT-HOOK-START";
+const PRE_COMMIT_END_MARKER: &str = "# CAGE-PRE-COMMIT-HOOK-END";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuleSyncTargetPreview {
@@ -464,16 +466,36 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
-fn strip_cage_hook_block(raw: &str) -> String {
+/// Resolve the effective Git hooks directory for `root`, handling both linked Git worktrees
+/// (which execute hooks from `<commondir>/hooks`, not `.git/worktrees/<name>/hooks`)
+/// and custom `core.hooksPath` (Husky / Lefthook / global hooks).
+pub(crate) fn resolve_git_hooks_dir(root: &Path) -> Option<PathBuf> {
+    if let Ok(out) = std::process::Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--git-path", "hooks"])
+        .output()
+    {
+        if out.status.success() {
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !raw.is_empty() {
+                let p = PathBuf::from(&raw);
+                return Some(if p.is_absolute() { p } else { root.join(p) });
+            }
+        }
+    }
+    resolve_git_dir(root).map(|d| d.join("hooks"))
+}
+
+fn strip_marker_block(raw: &str, start_marker: &str, end_marker: &str) -> String {
     let mut out: Vec<&str> = Vec::new();
     let mut inside = false;
     for line in raw.lines() {
         let t = line.trim();
-        if t == HOOK_START_MARKER {
+        if t == start_marker {
             inside = true;
             continue;
         }
-        if t == HOOK_END_MARKER {
+        if t == end_marker {
             inside = false;
             continue;
         }
@@ -482,6 +504,10 @@ fn strip_cage_hook_block(raw: &str) -> String {
         }
     }
     out.join("\n")
+}
+
+fn strip_cage_hook_block(raw: &str) -> String {
+    strip_marker_block(raw, HOOK_START_MARKER, HOOK_END_MARKER)
 }
 
 fn shell_quote_single(s: &str) -> String {
@@ -500,7 +526,7 @@ pub fn get_memory_git_hook_status(project_path: &str) -> Result<MemoryGitHookSta
         .unwrap_or_else(|| "cage".to_string());
     let graph_report_tracked = root.join("GRAPH_REPORT.md").is_file();
 
-    let Some(git_dir) = resolve_git_dir(&root) else {
+    let Some(hooks_dir) = resolve_git_hooks_dir(&root) else {
         return Ok(MemoryGitHookStatus {
             project_path: project_path.into(),
             is_git_repo: false,
@@ -512,16 +538,14 @@ pub fn get_memory_git_hook_status(project_path: &str) -> Result<MemoryGitHookSta
         });
     };
 
-    let hook_path = git_dir.join("hooks").join("post-commit");
+    let hook_path = hooks_dir.join("post-commit");
     let content = fs::read_to_string(&hook_path).unwrap_or_default();
     let installed = content.contains(HOOK_START_MARKER) && content.contains(HOOK_END_MARKER);
     let stripped = strip_cage_hook_block(&content);
-    let has_other_hooks = stripped
-        .lines()
-        .any(|l| {
-            let t = l.trim();
-            !t.is_empty() && !t.starts_with('#')
-        });
+    let has_other_hooks = stripped.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
 
     Ok(MemoryGitHookStatus {
         project_path: project_path.into(),
@@ -544,18 +568,13 @@ pub fn install_memory_git_hook(
             "项目目录不存在：{project_path}"
         )));
     }
-    let git_dir = resolve_git_dir(&root).ok_or_else(|| {
+    let hooks_dir = resolve_git_hooks_dir(&root).ok_or_else(|| {
         CageError::SafetyBlocked("当前项目不是 Git 仓库，无法安装 post-commit 钩子".into())
     })?;
-    let hooks_dir = git_dir.join("hooks");
     let hook_path = hooks_dir.join("post-commit");
     let cli_bin = crate::guard::resolve_cage_cli_bin()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "cage".to_string());
-    let canon_root = fs::canonicalize(&root)
-        .unwrap_or(root)
-        .display()
-        .to_string();
 
     if dry_run {
         return Ok(MemoryGitHookResult {
@@ -580,9 +599,10 @@ pub fn install_memory_git_hook(
     };
 
     let q_bin = shell_quote_single(&cli_bin);
-    let q_repo = shell_quote_single(&canon_root);
+    // Resolve REPO_ROOT dynamically at hook runtime so shared hooks across linked Git worktrees
+    // always target the active worktree rather than hardcoding the main repo path.
     let block = format!(
-        "{HOOK_START_MARKER}\nif [ -x {q_bin} ]; then\n  {q_bin} memory {q_repo} --refresh-cache >/dev/null 2>&1 &\nelif command -v cage >/dev/null 2>&1; then\n  cage memory {q_repo} --refresh-cache >/dev/null 2>&1 &\nfi\n{HOOK_END_MARKER}"
+        "{HOOK_START_MARKER}\nREPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\nif [ -x {q_bin} ]; then\n  {q_bin} memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nelif command -v cage >/dev/null 2>&1; then\n  cage memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nfi\n{HOOK_END_MARKER}"
     );
     let next = format!("{base}\n\n{block}\n");
     atomic_write_text(&hook_path, &next)?;
@@ -598,16 +618,16 @@ pub fn install_memory_git_hook(
         installed: true,
         dry_run: false,
         hook_path: hook_path.display().to_string(),
-        message: "已安装 Git post-commit 自动刷新钩子（每次提交后后台刷新架构拓扑）".into(),
+        message: "已安装 Git post-commit 自动刷新钩子".into(),
     })
 }
 
 pub fn uninstall_memory_git_hook(project_path: &str) -> Result<MemoryGitHookResult> {
     let root = PathBuf::from(project_path);
-    let git_dir = resolve_git_dir(&root).ok_or_else(|| {
+    let hooks_dir = resolve_git_hooks_dir(&root).ok_or_else(|| {
         CageError::SafetyBlocked("当前项目不是 Git 仓库".into())
     })?;
-    let hook_path = git_dir.join("hooks").join("post-commit");
+    let hook_path = hooks_dir.join("post-commit");
     if !hook_path.is_file() {
         return Ok(MemoryGitHookResult {
             ok: true,
@@ -646,6 +666,162 @@ pub fn uninstall_memory_git_hook(project_path: &str) -> Result<MemoryGitHookResu
         dry_run: false,
         hook_path: hook_path.display().to_string(),
         message: "已移除 Cage post-commit 钩子（保留了仓库原有自定义钩子）".into(),
+    })
+}
+
+/// Inspect status of Cage's non-destructive `pre-commit` secret/trust guardrail gate hook.
+pub fn get_pre_commit_git_hook_status(project_path: &str) -> Result<MemoryGitHookStatus> {
+    let root = PathBuf::from(project_path);
+    if !root.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "项目目录不存在：{project_path}"
+        )));
+    }
+    let cli_bin = crate::guard::resolve_cage_cli_bin()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "cage".to_string());
+    let Some(hooks_dir) = resolve_git_hooks_dir(&root) else {
+        return Ok(MemoryGitHookStatus {
+            project_path: project_path.into(),
+            is_git_repo: false,
+            hook_path: String::new(),
+            installed: false,
+            has_other_hooks: false,
+            cli_bin,
+            graph_report_tracked: false,
+        });
+    };
+    let hook_path = hooks_dir.join("pre-commit");
+    let content = fs::read_to_string(&hook_path).unwrap_or_default();
+    let installed =
+        content.contains(PRE_COMMIT_START_MARKER) && content.contains(PRE_COMMIT_END_MARKER);
+    let stripped = strip_marker_block(&content, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER);
+    let has_other_hooks = stripped.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    Ok(MemoryGitHookStatus {
+        project_path: project_path.into(),
+        is_git_repo: true,
+        hook_path: hook_path.display().to_string(),
+        installed,
+        has_other_hooks,
+        cli_bin,
+        graph_report_tracked: false,
+    })
+}
+
+/// Install a non-destructive `pre-commit` guardrail gate (staged secrets + PEM + forbidden files + repo-trust).
+/// Preserves existing user hooks and respects `CAGE_SKIP_HOOK=1`.
+pub fn install_pre_commit_git_hook(
+    project_path: &str,
+    fail_on_broken_memory: bool,
+    dry_run: bool,
+) -> Result<MemoryGitHookResult> {
+    let root = PathBuf::from(project_path);
+    if !root.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "项目目录不存在：{project_path}"
+        )));
+    }
+    let hooks_dir = resolve_git_hooks_dir(&root).ok_or_else(|| {
+        CageError::SafetyBlocked("当前项目不是 Git 仓库，无法安装 pre-commit 门禁".into())
+    })?;
+    let hook_path = hooks_dir.join("pre-commit");
+    let cli_bin = crate::guard::resolve_cage_cli_bin()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "cage".to_string());
+
+    if dry_run {
+        return Ok(MemoryGitHookResult {
+            ok: true,
+            installed: true,
+            dry_run: true,
+            hook_path: hook_path.display().to_string(),
+            message: format!(
+                "演练预览：将在 {} 写入非破坏性 pre-commit 密钥与门禁钩子",
+                hook_path.display()
+            ),
+        });
+    }
+
+    fs::create_dir_all(&hooks_dir)?;
+    let existing = fs::read_to_string(&hook_path).unwrap_or_default();
+    let cleaned = strip_marker_block(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER);
+    let base = if cleaned.trim().is_empty() {
+        "#!/bin/sh".to_string()
+    } else {
+        cleaned.trim_end().to_string()
+    };
+
+    let q_bin = shell_quote_single(&cli_bin);
+    let mem_flag = if fail_on_broken_memory {
+        " --fail-on-broken-memory"
+    } else {
+        ""
+    };
+    let block = format!(
+        "{PRE_COMMIT_START_MARKER}\nif [ \"${{CAGE_SKIP_HOOK:-0}}\" != \"1\" ]; then\n  REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n  if [ -x {q_bin} ]; then\n    {q_bin} gate pre-commit --path \"$REPO_ROOT\"{mem_flag} || exit $?\n  elif command -v cage >/dev/null 2>&1; then\n    cage gate pre-commit --path \"$REPO_ROOT\"{mem_flag} || exit $?\n  fi\nfi\n{PRE_COMMIT_END_MARKER}"
+    );
+    let next = format!("{base}\n\n{block}\n");
+    atomic_write_text(&hook_path, &next)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755));
+    }
+
+    Ok(MemoryGitHookResult {
+        ok: true,
+        installed: true,
+        dry_run: false,
+        hook_path: hook_path.display().to_string(),
+        message: "已安装 Git pre-commit 密钥与安全门禁钩子".into(),
+    })
+}
+
+pub fn uninstall_pre_commit_git_hook(project_path: &str) -> Result<MemoryGitHookResult> {
+    let root = PathBuf::from(project_path);
+    let hooks_dir = resolve_git_hooks_dir(&root).ok_or_else(|| {
+        CageError::SafetyBlocked("当前项目不是 Git 仓库".into())
+    })?;
+    let hook_path = hooks_dir.join("pre-commit");
+    if !hook_path.is_file() {
+        return Ok(MemoryGitHookResult {
+            ok: true,
+            installed: false,
+            dry_run: false,
+            hook_path: hook_path.display().to_string(),
+            message: "未检测到已安装的 pre-commit 门禁钩子".into(),
+        });
+    }
+    let existing = fs::read_to_string(&hook_path)?;
+    if !existing.contains(PRE_COMMIT_START_MARKER) {
+        return Ok(MemoryGitHookResult {
+            ok: true,
+            installed: false,
+            dry_run: false,
+            hook_path: hook_path.display().to_string(),
+            message: "当前 pre-commit 钩子不包含 Cage 托管区块，未做改动".into(),
+        });
+    }
+    let cleaned = strip_marker_block(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER);
+    let has_remaining_code = cleaned.lines().any(|l| {
+        let t = l.trim();
+        !t.is_empty() && !t.starts_with('#')
+    });
+    if !has_remaining_code {
+        fs::remove_file(&hook_path)?;
+    } else {
+        atomic_write_text(&hook_path, &format!("{}\n", cleaned.trim_end()))?;
+    }
+    Ok(MemoryGitHookResult {
+        ok: true,
+        installed: false,
+        dry_run: false,
+        hook_path: hook_path.display().to_string(),
+        message: "已移除 Cage pre-commit 门禁钩子".into(),
     })
 }
 

@@ -22,6 +22,14 @@ pub struct ManagedMcpServer {
     pub estimated_tokens: u32,
     pub tool_count_est: u32,
     pub health: String, // "online" | "offline" | "disabled" | "unknown"
+    #[serde(default)]
+    pub tokens_measured: bool,
+    #[serde(default)]
+    pub monthly_usd_est: f64,
+    #[serde(default)]
+    pub recent_calls_14d: Option<u32>,
+    #[serde(default)]
+    pub idle_bloat: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +100,14 @@ pub struct McpOverview {
     pub tool_search_enabled: bool,
     pub duplicate_browser_warning: bool,
     pub skills: Vec<SkillRuleItem>,
+    #[serde(default)]
+    pub measured_server_count: usize,
+    #[serde(default)]
+    pub monthly_overhead_usd: f64,
+    #[serde(default)]
+    pub idle_bloat_count: usize,
+    #[serde(default)]
+    pub pinned_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,8 +248,15 @@ fn resolve_source(id: &str) -> Result<SourceSpec> {
 
 /// List all enabled and cage-disabled MCP servers across installed AI coding tools.
 pub fn list_mcp_servers() -> Vec<ManagedMcpServer> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    list_mcp_servers_in(&home)
+}
+
+pub(crate) fn list_mcp_servers_in(home: &Path) -> Vec<ManagedMcpServer> {
     let mut out = Vec::new();
-    for spec in default_sources() {
+    for spec in default_sources_in(home) {
         if !spec.path.exists() {
             continue;
         }
@@ -719,6 +742,10 @@ fn json_entry_to_managed(
         estimated_tokens,
         tool_count_est,
         health,
+        tokens_measured: false,
+        monthly_usd_est: 0.0,
+        recent_calls_14d: None,
+        idle_bloat: false,
     }
 }
 
@@ -784,6 +811,10 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
                 estimated_tokens,
                 tool_count_est,
                 health,
+                tokens_measured: false,
+                monthly_usd_est: 0.0,
+                recent_calls_14d: None,
+                idle_bloat: false,
             });
         }
     }
@@ -1721,14 +1752,32 @@ fn append_toml_mcp_section_preserving_comments(
 /// Register Cage's built-in local Code-Graph & Verified-Memory MCP Server (`cage mcp serve`)
 /// into a target coding agent (`claude` | `codex` | `cursor` | `opencode` | `gemini`).
 pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActionResult> {
-    let spec = default_sources()
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位用户主目录".into()))?;
+    register_named_mcp_server_in(
+        &home,
+        agent_id,
+        "cage",
+        &["mcp", "serve"],
+        "Cage 本地代码图谱与记忆 MCP 服务",
+        dry_run,
+    )
+}
+
+pub(crate) fn register_named_mcp_server_in(
+    home: &Path,
+    agent_id: &str,
+    server_name: &str,
+    args: &[&str],
+    desc_label: &str,
+    dry_run: bool,
+) -> Result<McpActionResult> {
+    let spec = default_sources_in(home)
         .into_iter()
         .find(|s| s.id == agent_id)
         .ok_or_else(|| CageError::NotFound(format!("不支持的 MCP 目标：{agent_id}")))?;
     let cage_bin = crate::guard::resolve_cage_cli_bin()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "cage".to_string());
-    let server_name = "cage";
 
     if dry_run {
         return Ok(McpActionResult {
@@ -1739,8 +1788,9 @@ pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActi
             config_path: spec.path.display().to_string(),
             backup_path: None,
             message: format!(
-                "演练预览：将本地代码图谱与项目记忆 MCP 写入 {} · `{cage_bin} mcp serve`",
-                spec.path.display()
+                "演练预览：将 {desc_label} 写入 {} · `{cage_bin} {}`",
+                spec.path.display(),
+                args.join(" ")
             ),
         });
     }
@@ -1765,7 +1815,7 @@ pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActi
             &cleaned,
             server_name,
             &cage_bin,
-            &["mcp", "serve"],
+            args,
         );
         atomic_write_text(&spec.path, &updated)?;
     } else {
@@ -1783,6 +1833,11 @@ pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActi
             .as_object_mut()
             .ok_or_else(|| CageError::Command("目标 MCP 配置不是合法 JSON 对象".into()))?;
         if spec.id == "opencode" {
+            let mut cmd_vec = Vec::with_capacity(1 + args.len());
+            cmd_vec.push(cage_bin.clone());
+            for a in args {
+                cmd_vec.push((*a).to_string());
+            }
             let map = root_obj
                 .entry("mcp")
                 .or_insert_with(|| json!({}))
@@ -1792,7 +1847,7 @@ pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActi
                 server_name.into(),
                 json!({
                     "type": "local",
-                    "command": [cage_bin, "mcp", "serve"],
+                    "command": cmd_vec,
                     "enabled": true
                 }),
             );
@@ -1811,7 +1866,7 @@ pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActi
                 server_name.into(),
                 json!({
                     "command": cage_bin,
-                    "args": ["mcp", "serve"],
+                    "args": args,
                     "enabled": true
                 }),
             );
@@ -1825,7 +1880,7 @@ pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActi
                 server_name.into(),
                 json!({
                     "command": cage_bin,
-                    "args": ["mcp", "serve"]
+                    "args": args
                 }),
             );
         }
@@ -1840,7 +1895,7 @@ pub fn register_cage_mcp_server(agent_id: &str, dry_run: bool) -> Result<McpActi
         dry_run: false,
         config_path: spec.path.display().to_string(),
         backup_path: backup,
-        message: format!("已向 {} 注册 Cage 本地代码图谱与记忆 MCP 服务。", spec.label),
+        message: format!("已向 {} 注册 {desc_label}。", spec.label),
     })
 }
 
@@ -1863,21 +1918,36 @@ pub struct CageMcpStatusOverview {
 
 /// Inspect which local coding agents already have Cage's built-in stdio MCP server (`cage mcp serve`) registered.
 pub fn get_cage_mcp_status() -> CageMcpStatusOverview {
+    let home = dirs::home_dir();
+    get_named_mcp_status_in(home.as_deref(), "cage")
+}
+
+pub(crate) fn get_named_mcp_status_in(
+    home: Option<&Path>,
+    server_name: &str,
+) -> CageMcpStatusOverview {
     let resolved = crate::guard::resolve_cage_cli_bin();
     let cli_found = resolved.is_some();
     let cli_bin = resolved
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "cage".to_string());
-    let servers = list_mcp_servers();
+    let Some(home_dir) = home else {
+        return CageMcpStatusOverview {
+            cli_bin,
+            cli_found,
+            targets: Vec::new(),
+        };
+    };
+    let servers = list_mcp_servers_in(home_dir);
     let priority_ids = ["claude", "codex", "cursor", "opencode", "gemini", "antigravity"];
     let mut targets = Vec::new();
-    for spec in default_sources() {
+    for spec in default_sources_in(home_dir) {
         if !priority_ids.contains(&spec.id) {
             continue;
         }
         let existing = servers
             .iter()
-            .find(|s| s.source == spec.label && s.name == "cage");
+            .find(|s| s.source == spec.label && s.name == server_name);
         let config_exists = spec.path.is_file()
             || spec
                 .path
@@ -1902,12 +1972,38 @@ pub fn get_cage_mcp_status() -> CageMcpStatusOverview {
 
 /// Register Cage's built-in stdio MCP server (`cage mcp serve`) into one agent or `"all"` detected agents.
 pub fn register_cage_mcp_multi(agent_id: &str, dry_run: bool) -> Result<Vec<McpActionResult>> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位用户主目录".into()))?;
+    register_named_mcp_multi_in(
+        &home,
+        agent_id,
+        "cage",
+        &["mcp", "serve"],
+        "Cage 本地代码图谱与记忆 MCP 服务",
+        dry_run,
+    )
+}
+
+pub(crate) fn register_named_mcp_multi_in(
+    home: &Path,
+    agent_id: &str,
+    server_name: &str,
+    args: &[&str],
+    desc_label: &str,
+    dry_run: bool,
+) -> Result<Vec<McpActionResult>> {
     if agent_id == "all" {
-        let overview = get_cage_mcp_status();
+        let overview = get_named_mcp_status_in(Some(home), server_name);
         let mut results = Vec::new();
         for t in overview.targets {
             if t.config_exists {
-                results.push(register_cage_mcp_server(&t.agent_id, dry_run)?);
+                results.push(register_named_mcp_server_in(
+                    home,
+                    &t.agent_id,
+                    server_name,
+                    args,
+                    desc_label,
+                    dry_run,
+                )?);
             }
         }
         if results.is_empty() {
@@ -1917,7 +2013,14 @@ pub fn register_cage_mcp_multi(agent_id: &str, dry_run: bool) -> Result<Vec<McpA
         }
         return Ok(results);
     }
-    Ok(vec![register_cage_mcp_server(agent_id, dry_run)?])
+    Ok(vec![register_named_mcp_server_in(
+        home,
+        agent_id,
+        server_name,
+        args,
+        desc_label,
+        dry_run,
+    )?])
 }
 
 fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
@@ -2288,7 +2391,7 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                         kind: "rule".into(),
                         path: path_str.clone(),
                         size_bytes: sz,
-                        estimated_tokens: (sz / 4).max(1) as u32,
+                        estimated_tokens: crate::mcp_security::estimate_text_tokens(&text).max(1),
                         summary,
                         is_symlink,
                         symlink_target,
@@ -2332,7 +2435,7 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                         kind: "rule".into(),
                         path: path_str.clone(),
                         size_bytes: sz,
-                        estimated_tokens: (sz / 4).max(1) as u32,
+                        estimated_tokens: crate::mcp_security::estimate_text_tokens(&text).max(1),
                         summary: first_meaningful_line(&text),
                         is_symlink,
                         symlink_target,
@@ -2380,7 +2483,7 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                     kind: "skill".into(),
                     path: skill_md.display().to_string(),
                     size_bytes: sz,
-                    estimated_tokens: (sz / 4).max(1) as u32,
+                    estimated_tokens: crate::mcp_security::estimate_text_tokens(&text).max(1),
                     summary: extract_skill_description(&text),
                     is_symlink,
                     symlink_target,
@@ -2624,9 +2727,167 @@ fn extract_skill_description(text: &str) -> String {
     first_meaningful_line(text)
 }
 
-/// Complete MCP overview with token tax, ENABLE_TOOL_SEARCH detection, duplicate browser check, and Skills.
+type McpUsage14dCacheEntry = (
+    std::time::Instant,
+    Option<std::collections::HashMap<String, u32>>,
+);
+
+static MCP_USAGE_14D_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<McpUsage14dCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn scan_recent_mcp_tool_usage_14d_cached() -> Option<std::collections::HashMap<String, u32>> {
+    let lock = MCP_USAGE_14D_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, ref cached)) = *g {
+            if ts.elapsed() < Duration::from_secs(60) {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = scan_recent_mcp_tool_usage_14d();
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((std::time::Instant::now(), fresh.clone()));
+    }
+    fresh
+}
+
+fn scan_recent_mcp_tool_usage_14d() -> Option<std::collections::HashMap<String, u32>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let home = dirs::home_dir()?;
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(Duration::from_secs(14 * 86_400))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    for root in [home.join(".claude/projects"), home.join(".codex/sessions")] {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut stack = vec![(root, 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_dir() && depth < 4 {
+                    stack.push((p, depth + 1));
+                } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                    if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
+                        if mt >= cutoff {
+                            files.push((p, mt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.1));
+    let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    for (fp, _) in files.into_iter().take(30) {
+        let Ok(mut f) = fs::File::open(&fp) else {
+            continue;
+        };
+        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > 180_000 {
+            let _ = f.seek(SeekFrom::End(-180_000));
+        }
+        let mut buf = Vec::new();
+        if f.read_to_end(&mut buf).is_err() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&buf);
+        // Count actual JSON tool_use/function_call invocations (`"name":"mcp__<srv>__..."`)
+        for needle in ["\"name\":\"mcp__", "\"name\": \"mcp__", "\"tool_name\":\"mcp__"] {
+            for chunk in text.split(needle).skip(1) {
+                if let Some(srv) = chunk.split("__").next() {
+                    if !srv.is_empty() && srv.len() <= 64 {
+                        let norm = srv.to_ascii_lowercase().replace('-', "_");
+                        *counts.entry(norm).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+    Some(counts)
+}
+
+/// Complete MCP overview with measured schema token tax, monthly USD cost, idle-MCP detection,
+/// ENABLE_TOOL_SEARCH detection, duplicate browser check, persisted pin count, and Skills.
 pub fn get_mcp_overview() -> McpOverview {
-    let servers = list_mcp_servers();
+    get_mcp_overview_with_turns(None, None)
+}
+
+pub fn get_mcp_overview_with_turns(
+    monthly_turns_opt: Option<u64>,
+    cfg_opt: Option<&crate::config::CageConfig>,
+) -> McpOverview {
+    let mut servers = list_mcp_servers();
+    let measured_cache = crate::mcp_security::load_measured_mcp_overhead_cache();
+    let usage_14d = scan_recent_mcp_tool_usage_14d_cached();
+    let owned_cfg;
+    let cfg = match cfg_opt {
+        Some(c) => c,
+        None => {
+            owned_cfg = crate::config::load_config();
+            &owned_cfg
+        }
+    };
+    let monthly_turns = match monthly_turns_opt {
+        Some(t) if t >= 20 => t as f64,
+        Some(_) => 400.0,
+        None => {
+            let rpt = crate::cost::analyze_costs(Some(30));
+            if rpt.total.turns >= 20 {
+                rpt.total.turns as f64
+            } else {
+                400.0
+            }
+        }
+    };
+    let tool_search_enabled = claude_tool_search_enabled();
+    let eff_factor = if tool_search_enabled { 0.30 } else { 1.0 };
+    // Weighted blended rate: ~85% cache-read ($0.30/M) + ~15% cache-write/uncached ($3.75/M) ≈ $0.82/M;
+    // when cache discount is disabled, full input rate ($3.00/M).
+    let per_million_usd = if cfg.disable_cache_discount { 3.0 } else { 0.82 };
+
+    let mut measured_server_count = 0usize;
+    let mut idle_bloat_count = 0usize;
+
+    for s in &mut servers {
+        let key = s.name.to_ascii_lowercase();
+        let scoped_key = format!("{}::{key}", s.source_id.to_ascii_lowercase());
+        let norm_key = key.replace('-', "_");
+        if let Some(m) = measured_cache
+            .get(&scoped_key)
+            .or_else(|| measured_cache.get(&key))
+        {
+            s.tool_count_est = m.tool_count;
+            s.estimated_tokens = m.measured_tokens;
+            s.tokens_measured = true;
+            measured_server_count += 1;
+        }
+        // Only attribute 14d call counts / idle_bloat for sources whose JSONL transcripts we actually scan.
+        let usage_supported = s.source_id.starts_with("claude") || s.source_id == "codex";
+        if usage_supported {
+            if let Some(ref map) = usage_14d {
+                let c = map.get(&norm_key).copied().unwrap_or(0);
+                s.recent_calls_14d = Some(c);
+                s.idle_bloat = s.enabled && c == 0 && s.estimated_tokens >= 1_500;
+                if s.idle_bloat {
+                    idle_bloat_count += 1;
+                }
+            }
+        }
+        if s.enabled {
+            s.monthly_usd_est =
+                ((s.estimated_tokens as f64 * eff_factor) * monthly_turns / 1_000_000.0)
+                    * per_million_usd;
+        }
+    }
+
     let enabled_servers: Vec<&ManagedMcpServer> = servers.iter().filter(|s| s.enabled).collect();
     let enabled_count = enabled_servers.len();
 
@@ -2650,12 +2911,14 @@ pub fn get_mcp_overview() -> McpOverview {
         }
     }
 
-    let tool_search_enabled = claude_tool_search_enabled();
     let effective_tokens = if tool_search_enabled {
         ((total_raw_tokens as f64) * 0.30).round() as u32
     } else {
         total_raw_tokens
     };
+    let monthly_overhead_usd =
+        ((effective_tokens as f64) * monthly_turns / 1_000_000.0) * per_million_usd;
+    let pinned_count = crate::mcp_security::count_pinned_mcp_servers();
 
     let skills = discover_skills_and_rules();
 
@@ -2667,6 +2930,10 @@ pub fn get_mcp_overview() -> McpOverview {
         tool_search_enabled,
         duplicate_browser_warning: has_playwright && has_chrome_dt,
         skills,
+        measured_server_count,
+        monthly_overhead_usd,
+        idle_bloat_count,
+        pinned_count,
     }
 }
 

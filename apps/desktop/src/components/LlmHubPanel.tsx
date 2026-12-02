@@ -735,7 +735,7 @@ export function LlmHubPanel({
                     className="list-row"
                     style={{
                       padding: "9px 14px",
-                      background: activeTest.ok ? "rgba(48, 209, 88, 0.08)" : "rgba(255, 69, 58, 0.08)",
+                      background: activeTest.ok ? "var(--emerald-soft)" : "var(--coral-soft)",
                       flexDirection: "column",
                       alignItems: "stretch",
                       gap: 3,
@@ -1111,7 +1111,7 @@ export function LlmHubPanel({
 
                     <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontWeight: 500 }}>Temperature</span>
+                        <span style={{ fontWeight: 500 }}>采样温度</span>
                         <input
                           type="number"
                           step="0.1"
@@ -1129,7 +1129,7 @@ export function LlmHubPanel({
                         />
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontWeight: 500 }}>Max Tokens</span>
+                        <span style={{ fontWeight: 500 }}>最大输出</span>
                         <input
                           type="number"
                           step="256"

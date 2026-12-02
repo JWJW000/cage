@@ -1,12 +1,19 @@
 import { useMemo, useState } from "react";
-import { ChevronRight, Copy, Download } from "lucide-react";
+import { ChevronRight, Copy, Download, Flame } from "lucide-react";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
 import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
-import type { CageConfig, CostReport, SessionCostRow, StatusSnapshot, SubscriptionQuota } from "../types";
+import type {
+  CacheWasteReport,
+  CageConfig,
+  CostReport,
+  SessionCostRow,
+  StatusSnapshot,
+  SubscriptionQuota,
+} from "../types";
 import { fmtMoney, fmtTokens, sessionDiagnosisLabel } from "../utils";
 
 interface Props {
@@ -14,10 +21,31 @@ interface Props {
   costWindow: string; // "7" | "30" | "all"
   activeCost: CostReport;
   quotas: SubscriptionQuota[];
+  cacheWaste?: CacheWasteReport | null;
   onWindowChange: (win: string) => void;
   onUpdateConfig: (next: CageConfig) => void;
   onExportCost?: (format: "csv" | "json") => void;
+  onExportWeeklyReport?: (format: "markdown" | "html") => void;
+  onOpenProjectMemory?: (projectPath: string) => void;
+  onReplaySession?: (sessionId: string) => void;
   onCopy: (text: string, label: string) => void;
+}
+
+function burnRateLabel(status: string): string {
+  switch (status) {
+    case "on_track":
+      return "正常";
+    case "elevated":
+    case "warning":
+      return "偏快";
+    case "exceeds":
+    case "critical":
+      return "超速";
+    case "idle":
+      return "空闲";
+    default:
+      return status;
+  }
 }
 
 function fmtQuotaCountdown(secs: number): string {
@@ -47,9 +75,13 @@ export function BillingView({
   costWindow,
   activeCost,
   quotas,
+  cacheWaste = null,
   onWindowChange,
   onUpdateConfig,
   onExportCost,
+  onExportWeeklyReport,
+  onOpenProjectMemory,
+  onReplaySession,
   onCopy,
 }: Props) {
   const [groupTab, setGroupTab] = useState<"agent" | "project" | "model">("agent");
@@ -155,6 +187,24 @@ export function BillingView({
             >
               <Download size={12} /> JSON
             </button>
+            {onExportWeeklyReport && (
+              <>
+                <button
+                  className="btn ghost sm"
+                  title="导出安全与成本周报 Markdown"
+                  onClick={() => onExportWeeklyReport("markdown")}
+                >
+                  <Download size={12} /> 周报 MD
+                </button>
+                <button
+                  className="btn ghost sm"
+                  title="导出安全与成本周报 HTML"
+                  onClick={() => onExportWeeklyReport("html")}
+                >
+                  <Download size={12} /> 周报 HTML
+                </button>
+              </>
+            )}
             <span className="muted mono" style={{ fontSize: 11.5 }}>
               {bySource.length > 0 ? `${bySource.length} Agent · ` : ""}
               {activeCost.files_scanned} 日志 · {activeCost.total.turns} 轮
@@ -245,9 +295,6 @@ export function BillingView({
           <section className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className="section-head" style={{ marginBottom: 0 }}>
               <span className="section-label">订阅额度 · {quotas.length}</span>
-              <span className="muted mono" style={{ fontSize: 11.5 }}>
-                实时配额与重置倒计时
-              </span>
             </div>
             <div className="skills-grid">
               {quotas.map((q) => {
@@ -274,7 +321,7 @@ export function BillingView({
                         <strong className="truncate" style={{ fontSize: 12.5 }}>{q.provider}</strong>
                         <span className="tag muted">{q.plan}</span>
                       </div>
-                      <span className={`tag ${tone}`}>{q.burn_rate_status}</span>
+                      <span className={`tag ${tone}`}>{burnRateLabel(q.burn_rate_status)}</span>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 11.5 }}>
                       <span className="secondary">{q.window_label}</span>
@@ -292,6 +339,102 @@ export function BillingView({
                 );
               })}
             </div>
+          </section>
+        )}
+
+        {/* Prompt Cache Waste Forensics */}
+        {cacheWaste && (
+          <section className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div className="section-head" style={{ marginBottom: 0 }}>
+              <span className="section-label" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Flame size={13} style={{ color: "var(--amber)" }} />
+                <span>缓存浪费取证 · 近 {cacheWaste.days_window} 天</span>
+              </span>
+              <span className="muted mono" style={{ fontSize: 11.5 }}>
+                命中率 {cacheWaste.overall_cache_hit_pct}% · 可省约 {fmtMoney(cacheWaste.total_wasted_usd, cfg)}
+              </span>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
+              <div style={{ padding: "10px 12px", borderRadius: 9, background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}>
+                <div className="muted" style={{ fontSize: 11 }}>5 分钟缓存过期</div>
+                <div className="mono" style={{ fontSize: 15, fontWeight: 600, marginTop: 3 }}>
+                  {fmtMoney(cacheWaste.ttl_expiry_waste_usd, cfg)}
+                </div>
+                <div className="muted mono" style={{ fontSize: 10.5, marginTop: 2 }}>
+                  {cacheWaste.ttl_expiry_events} 次重算
+                </div>
+              </div>
+              <div style={{ padding: "10px 12px", borderRadius: 9, background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}>
+                <div className="muted" style={{ fontSize: 11 }}>前缀缓存抖动</div>
+                <div className="mono" style={{ fontSize: 15, fontWeight: 600, marginTop: 3 }}>
+                  {fmtMoney(cacheWaste.cache_thrash_waste_usd, cfg)}
+                </div>
+                <div className="muted mono" style={{ fontSize: 10.5, marginTop: 2 }}>
+                  {cacheWaste.thrash_events} 次失效
+                </div>
+              </div>
+              <div style={{ padding: "10px 12px", borderRadius: 9, background: "var(--bg-well)", border: "1px solid var(--border-subtle)" }}>
+                <div className="muted" style={{ fontSize: 11 }}>超长上下文未压缩</div>
+                <div className="mono" style={{ fontSize: 15, fontWeight: 600, marginTop: 3 }}>
+                  {fmtMoney(cacheWaste.uncompacted_tail_waste_usd, cfg)}
+                </div>
+                <div className="muted mono" style={{ fontSize: 10.5, marginTop: 2 }}>
+                  {cacheWaste.uncompacted_turns} 轮超过 120K
+                </div>
+              </div>
+            </div>
+            {cacheWaste.top_waste_sessions.length > 0 && (
+              <div className="inset-group" style={{ boxShadow: "none" }}>
+                {cacheWaste.top_waste_sessions.slice(0, 3).map((ws) => (
+                  <div
+                    key={`${ws.source}-${ws.session_id}`}
+                    className={`list-row ${onReplaySession ? "clickable" : ""}`}
+                    style={{ gap: 10 }}
+                    onClick={() => onReplaySession?.(ws.session_id)}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span className="tag amber">{ws.source}</span>
+                        <span className="mono truncate" style={{ fontSize: 12, fontWeight: 500 }}>
+                          {ws.project}
+                        </span>
+                        <span className="muted mono" style={{ fontSize: 11 }}>
+                          命中 {ws.cache_hit_pct}%
+                        </span>
+                      </div>
+                      <div className="secondary truncate" style={{ fontSize: 11.5, marginTop: 3 }}>
+                        {ws.recommendation}
+                      </div>
+                    </div>
+                    <div
+                      style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => onCopy("/compact", "压缩指令")}
+                      >
+                        <Copy size={11} /> /compact
+                      </button>
+                      <span className="mono" style={{ fontWeight: 600, color: "var(--coral)" }}>
+                        -{fmtMoney(ws.wasted_usd, cfg)}
+                      </span>
+                      {onReplaySession && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="回放该会话记录"
+                          onClick={() => onReplaySession(ws.session_id)}
+                        >
+                          <ChevronRight size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
         )}
 
@@ -321,8 +464,26 @@ export function BillingView({
                   const maxUsd = Math.max(0.0001, ...bySource.map((x) => x.usage.cost_usd));
                   const pct = Math.max(3, (s.usage.cost_usd / maxUsd) * 100);
                   const share = Math.round((s.usage.cost_usd / totalUsd) * 100);
-                  return (
-                    <div key={s.source} style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                    const activeFilter = sessionAgentFilter === s.source;
+                    return (
+                    <button
+                      key={s.source}
+                      type="button"
+                      onClick={() => setSessionAgentFilter(activeFilter ? "all" : s.source)}
+                      title="点击按此 Agent 筛选右侧高耗能会话"
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                        background: activeFilter ? "var(--row-selected)" : "transparent",
+                        border: "none",
+                        borderRadius: 7,
+                        padding: "4px 6px",
+                        cursor: "pointer",
+                        textAlign: "left",
+                        color: "inherit",
+                      }}
+                    >
                       <div style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12.5 }}>
                         <span className="truncate" style={{ fontWeight: 500, minWidth: 0 }}>
                           {s.source}
@@ -337,7 +498,7 @@ export function BillingView({
                       <div style={{ height: 5, borderRadius: 999, background: "var(--bar-track)", overflow: "hidden" }}>
                         <div style={{ width: `${pct}%`, height: "100%", borderRadius: 999, background: "var(--indigo)" }} />
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
                 {bySource.length === 0 && <div className="muted">暂无 Agent 消耗记录</div>}
@@ -350,7 +511,24 @@ export function BillingView({
                   const pct = Math.max(3, (p.usage.cost_usd / maxUsd) * 100);
                   const share = Math.round((p.usage.cost_usd / totalUsd) * 100);
                   return (
-                    <div key={p.project} style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                    <button
+                      key={p.project}
+                      type="button"
+                      onClick={() => onOpenProjectMemory?.(p.project)}
+                      title="点击查看该项目记忆与图谱"
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                        background: "transparent",
+                        border: "none",
+                        borderRadius: 7,
+                        padding: "4px 6px",
+                        cursor: onOpenProjectMemory ? "pointer" : "default",
+                        textAlign: "left",
+                        color: "inherit",
+                      }}
+                    >
                       <div style={{ display: "flex", justifyContent: "space-between", gap: 10, fontSize: 12.5 }}>
                         <span className="mono truncate" style={{ fontWeight: 500, minWidth: 0 }}>{p.project}</span>
                         <span className="mono" style={{ flexShrink: 0 }}>
@@ -361,7 +539,7 @@ export function BillingView({
                       <div style={{ height: 5, borderRadius: 999, background: "var(--bar-track)", overflow: "hidden" }}>
                         <div style={{ width: `${pct}%`, height: "100%", borderRadius: 999, background: "var(--accent)" }} />
                       </div>
-                    </div>
+                    </button>
                   );
                 })}
                 {activeCost.by_project.length === 0 && <div className="muted">暂无项目记录</div>}
@@ -504,9 +682,17 @@ export function BillingView({
           </div>
 
           <div className="kv-block">
-            <span className="kv-label">快速瘦身指令</span>
-            <div style={{ display: "flex", gap: 6 }}>
-              <button className="btn sm primary" onClick={() => onCopy("/compact", "压缩指令")}>
+            <span className="kv-label">快捷操作</span>
+            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+              {onReplaySession && (
+                <button
+                  className="btn sm primary"
+                  onClick={() => onReplaySession(selectedSession.session_id)}
+                >
+                  回放对话
+                </button>
+              )}
+              <button className="btn sm" onClick={() => onCopy("/compact", "压缩指令")}>
                 <Copy size={12} /> 复制 /compact
               </button>
               <button className="btn sm" onClick={() => onCopy("/clear", "重置指令")}>

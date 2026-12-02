@@ -223,7 +223,7 @@ fn is_pid_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-fn is_protected_system_process(name: &str) -> bool {
+pub fn is_protected_system_process(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     matches!(
         lower.as_str(),

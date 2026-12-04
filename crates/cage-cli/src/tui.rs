@@ -2208,7 +2208,11 @@ fn draw_diff_modal(f: &mut Frame, modal: &mut DiffModalState) {
     let title = if let Some(ref rep) = modal.report {
         lines.push(Line::from(vec![
             Span::styled(
-                format!("Branch: {} · Base: {} · ", rep.branch, rep.base_ref),
+                format!(
+                    "Branch: {} · Base: {} · ",
+                    redact_secrets_in_text(&rep.branch),
+                    redact_secrets_in_text(&rep.base_ref)
+                ),
                 Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
             ),
             Span::raw(format!(
@@ -3747,8 +3751,8 @@ mod tests {
             worktree_path: "/tmp/moves".into(),
             report: Some(WorktreeDiffReport {
                 worktree_path: "/tmp/moves".into(),
-                branch: "feat/test".into(),
-                base_ref: "HEAD".into(),
+                branch: format!("feat/{secret}"),
+                base_ref: format!("origin/{secret}"),
                 total_files: 1,
                 total_additions: 1,
                 total_deletions: 0,

@@ -5,10 +5,10 @@
 ## Repository Layout
 
 - `Cargo.toml` — Rust workspace root (`crates/cage-core`, `crates/cage-cli`; excludes `apps/desktop/src-tauri`).
-- `crates/cage-core/src/` — Pure Rust core engine (no UI dependencies): ports, sessions, worktrees, seatbelt sandbox, guard/DLP, git gate, MCP security & lazy gateway, skills guard, offline billing/quotas, project memory & graph, trace, checkpoint, doctor, diet, policy, ci.
-- `crates/cage-cli/src/` — Single-binary CLI (`main.rs`), formatters (`format.rs`), and `ratatui` interactive TUI (`tui.rs`).
-- `apps/desktop/src/` — React 19 + TypeScript + Vite desktop UI (`App.tsx`, `MainApp.tsx`, `views/`, `components/`, `demoData.ts`).
-- `apps/desktop/src-tauri/src/` — Tauri 2 backend (`lib.rs`, `license.rs`) importing `cage-core` directly.
+- `crates/cage-core/src/` — Pure Rust core engine (no UI dependencies): ports, sessions, worktrees, seatbelt sandbox, modular `guard/` (`dlp`, `rules`, `files`, `hook_eval`, `budget`, `install`), git gate, MCP security & lazy gateway, skills guard, offline billing/quotas, project memory & graph, trace, checkpoint, doctor, diet, policy, ci.
+- `crates/cage-cli/src/` — Single-binary CLI (`main.rs`, `cli.rs`, `commands/`), formatters (`format.rs`), and `ratatui` interactive TUI (`tui.rs`).
+- `apps/desktop/src/` — React 19 + TypeScript + Vite desktop UI (`App.tsx`, `MainApp.tsx`, `hooks/`, `lib/`, `views/`, `components/`, `demoData.ts`).
+- `apps/desktop/src-tauri/src/` — Tauri 2 backend (`lib.rs`, `tray.rs`, `approval_bridge.rs`, `commands/`, `license.rs`) importing `cage-core` directly.
 - `e2e/` — Opaque-box 5-tier E2E suite driven by `e2e/run_e2e.sh`.
 - `packaging/` — Homebrew Formula (`packaging/homebrew/cage.rb`), Cask (`packaging/homebrew/Casks/cage.rb`), and direct-first installer (`packaging/install.sh`).
 - `docs/` — Architecture and design docs (`docs/ARCHITECTURE.md`, `docs/WAVE4_DESIGN.md`).

@@ -1,0 +1,595 @@
+use crate::tray::should_send_notification;
+use cage_core::approval::{bind_approval_listener_at, constant_time_eq, default_approval_admin_socket_path, default_approval_admin_token_path, default_approval_socket_path, verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage, ApprovalListResponse, ApprovalWireMessage, PendingApprovalRequest};
+use cage_core::config::load_config;
+use cage_core::guard::{redact_secrets_in_text, GuardEvent};
+use cage_core::system::send_macos_notification_with_sound;
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+
+pub(crate) static APPROVAL_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+
+pub(crate) static APPROVAL_ADMIN_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+
+pub(crate) static ACTIVE_APPROVAL_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+
+pub(crate) const MAX_APPROVAL_WORKERS: usize = 64;
+
+
+pub(crate) static APPROVAL_LISTENER_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalBridgeHealth {
+    pub online: bool,
+    pub socket_path: Option<String>,
+    pub last_error: Option<String>,
+}
+
+
+pub(crate) fn remove_if_unix_socket(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_socket() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+
+pub(crate) fn cleanup_approval_socket_on_exit() {
+    if APPROVAL_LISTENER_ONLINE.swap(false, Ordering::SeqCst) {
+        if let Some(p) = default_approval_socket_path() {
+            remove_if_unix_socket(&p);
+        }
+    }
+    if APPROVAL_ADMIN_LISTENER_ONLINE.swap(false, Ordering::SeqCst) {
+        if let Some(p) = default_approval_admin_socket_path() {
+            remove_if_unix_socket(&p);
+        }
+        if let Some(tok_path) = default_approval_admin_token_path() {
+            if let Ok(meta) = fs::symlink_metadata(&tok_path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    let _ = fs::remove_file(&tok_path);
+                }
+            }
+        }
+    }
+}
+
+
+pub(crate) fn is_valid_approval_request_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ApprovalResolvedEvent {
+    pub(crate) request_id: String,
+    pub(crate) decision: ApprovalDecision,
+    pub(crate) reason: Option<String>,
+}
+
+
+pub(crate) struct PendingApprovalEntry {
+    request: PendingApprovalRequest,
+    responder: mpsc::Sender<ApprovalDecisionMessage>,
+}
+
+
+pub(crate) struct ApprovalBroker {
+    pending: Mutex<HashMap<String, PendingApprovalEntry>>,
+}
+
+
+impl ApprovalBroker {
+    pub(crate) fn new() -> Self {
+        Self {
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub(crate) fn prune_expired_locked(map: &mut HashMap<String, PendingApprovalEntry>) {
+        let now = Utc::now();
+        let expired: Vec<String> = map
+            .iter()
+            .filter(|(_, entry)| entry.request.expires_at <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in expired {
+            if let Some(entry) = map.remove(&id) {
+                let _ = entry.responder.send(ApprovalDecisionMessage {
+                    request_id: id,
+                    decision: ApprovalDecision::Timeout,
+                    reason: Some("桌面端审批超时".into()),
+                });
+            }
+        }
+    }
+
+    pub(crate) fn register(
+        &self,
+        mut req: PendingApprovalRequest,
+    ) -> Result<(PendingApprovalRequest, mpsc::Receiver<ApprovalDecisionMessage>), String> {
+        let clean_id = req.request_id.trim().to_string();
+        if !is_valid_approval_request_id(&clean_id) {
+            return Err("非法的审批 request_id".into());
+        }
+        if req.expires_at <= Utc::now() {
+            return Err("审批请求已过期".into());
+        }
+        req.request_id = clean_id;
+        req.agent = redact_secrets_in_text(&req.agent);
+        req.project = redact_secrets_in_text(&req.project);
+        req.cwd = req.cwd.map(|c| redact_secrets_in_text(&c));
+        req.tool_name = redact_secrets_in_text(&req.tool_name);
+        req.summary = redact_secrets_in_text(&req.summary);
+        req.rule_verdict = req.rule_verdict.map(|v| redact_secrets_in_text(&v));
+
+        let mut map = self
+            .pending
+            .lock()
+            .map_err(|_| "审批状态锁已损坏".to_string())?;
+        Self::prune_expired_locked(&mut map);
+        if map.contains_key(&req.request_id) {
+            return Err("重复的审批 request_id".into());
+        }
+        if map.len() >= 64 {
+            return Err("待审批队列已满".into());
+        }
+        let (tx, rx) = mpsc::channel();
+        map.insert(
+            req.request_id.clone(),
+            PendingApprovalEntry {
+                request: req.clone(),
+                responder: tx,
+            },
+        );
+        Ok((req, rx))
+    }
+
+    pub(crate) fn list_pending(&self) -> Vec<PendingApprovalRequest> {
+        let Ok(mut map) = self.pending.lock() else {
+            return Vec::new();
+        };
+        Self::prune_expired_locked(&mut map);
+        let mut out: Vec<PendingApprovalRequest> =
+            map.values().map(|e| e.request.clone()).collect();
+        out.sort_by_key(|a| a.created_at);
+        out
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        request_id: &str,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+    ) -> bool {
+        let clean_id = request_id.trim();
+        if !is_valid_approval_request_id(clean_id) {
+            return false;
+        }
+        let entry = {
+            let Ok(mut map) = self.pending.lock() else {
+                return false;
+            };
+            Self::prune_expired_locked(&mut map);
+            map.remove(clean_id)
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        entry
+            .responder
+            .send(ApprovalDecisionMessage {
+                request_id: clean_id.to_string(),
+                decision,
+                reason: reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn remove_if_present(&self, request_id: &str) -> bool {
+        let Ok(mut map) = self.pending.lock() else {
+            return false;
+        };
+        map.remove(request_id.trim()).is_some()
+    }
+}
+
+
+pub(crate) fn resolve_approval_stream_message(
+    broker: &ApprovalBroker,
+    request_id: &str,
+    decision: ApprovalDecision,
+    reason: Option<String>,
+) -> (bool, Option<ApprovalResolvedEvent>) {
+    let clean_id = request_id.trim().to_string();
+    let ok = is_valid_approval_request_id(&clean_id)
+        && broker.resolve(&clean_id, decision, reason.clone());
+    let event = if ok {
+        Some(ApprovalResolvedEvent {
+            request_id: clean_id,
+            decision,
+            reason,
+        })
+    } else {
+        None
+    };
+    (ok, event)
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalSocketRole {
+    /// Hook-facing `approval.sock`: strictly Request + telemetry relay only (NEVER List/Resolve).
+    HookRequestOnly,
+    /// Operator-facing `approval-admin.sock`: requires per-launch 256-bit bearer token for List/Resolve.
+    OperatorAdmin,
+}
+
+
+pub(crate) struct ApprovalWorkerGuard;
+
+
+impl Drop for ApprovalWorkerGuard {
+    fn drop(&mut self) {
+        ACTIVE_APPROVAL_WORKERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+
+pub(crate) fn handle_approval_stream(
+    mut stream: UnixStream,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+    role: ApprovalSocketRole,
+    admin_token: Option<Arc<String>>,
+) {
+    if verify_peer_uid(&stream).is_err() {
+        return;
+    }
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let mut line = String::new();
+    let read_res = {
+        let mut reader = BufReader::new(&stream).take(64 * 1024);
+        reader.read_line(&mut line)
+    };
+    let Ok(n) = read_res else {
+        return;
+    };
+    if n == 0 || line.trim().is_empty() {
+        return;
+    }
+
+    let Ok(msg) = serde_json::from_str::<ApprovalWireMessage>(line.trim()) else {
+        return;
+    };
+
+    match msg {
+        ApprovalWireMessage::Request { payload } => {
+            if role != ApprovalSocketRole::HookRequestOnly {
+                let ack = serde_json::json!({ "ok": false, "error": "request not accepted on admin socket" });
+                let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+            let wait_ms = (payload.expires_at - Utc::now())
+                .num_milliseconds()
+                .clamp(250, 125_000) as u64;
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
+            let Ok((sanitized_req, rx)) = broker.register(payload) else {
+                return;
+            };
+            let req_id = sanitized_req.request_id.clone();
+
+            if let Some(ref handle) = app {
+                let _ = handle.emit("cage://approval-request", &sanitized_req);
+                let cfg = load_config();
+                if should_send_notification(&cfg.notify_filter, true) {
+                    let title = format!("{} 请求权限审批", sanitized_req.agent);
+                    let subtitle = sanitized_req.project.clone();
+                    let body = format!("{} · {}", sanitized_req.tool_name, sanitized_req.summary);
+                    let play_sound = cfg.notify_sound;
+                    thread::spawn(move || {
+                        let _ = send_macos_notification_with_sound(
+                            &title,
+                            &subtitle,
+                            &body,
+                            play_sound,
+                        );
+                    });
+                }
+            }
+
+            let mut peer_closed = false;
+            let _ = stream.set_nonblocking(true);
+            let decision_msg = loop {
+                let now = Instant::now();
+                if now >= deadline {
+                    broker.remove_if_present(&req_id);
+                    if let Some(ref handle) = app {
+                        let _ = handle.emit(
+                            "cage://approval-resolved",
+                            ApprovalResolvedEvent {
+                                request_id: req_id.clone(),
+                                decision: ApprovalDecision::Timeout,
+                                reason: Some("桌面端审批超时".into()),
+                            },
+                        );
+                    }
+                    break ApprovalDecisionMessage {
+                        request_id: req_id,
+                        decision: ApprovalDecision::Timeout,
+                        reason: Some("桌面端审批超时".into()),
+                    };
+                }
+                let slice = (deadline - now).min(Duration::from_millis(200));
+                match rx.recv_timeout(slice) {
+                    Ok(m) => {
+                        if m.decision == ApprovalDecision::Timeout {
+                            if let Some(ref handle) = app {
+                                let _ = handle.emit(
+                                    "cage://approval-resolved",
+                                    ApprovalResolvedEvent {
+                                        request_id: m.request_id.clone(),
+                                        decision: ApprovalDecision::Timeout,
+                                        reason: m.reason.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        break m;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let mut probe = [0u8; 1];
+                        match stream.read(&mut probe) {
+                            Ok(0) => {
+                                // CLI peer disconnected / cancelled before approval finished
+                                peer_closed = true;
+                                broker.remove_if_present(&req_id);
+                                if let Some(ref handle) = app {
+                                    let _ = handle.emit(
+                                        "cage://approval-resolved",
+                                        ApprovalResolvedEvent {
+                                            request_id: req_id.clone(),
+                                            decision: ApprovalDecision::Timeout,
+                                            reason: Some("调用方已取消请求".into()),
+                                        },
+                                    );
+                                }
+                                break ApprovalDecisionMessage {
+                                    request_id: req_id,
+                                    decision: ApprovalDecision::Timeout,
+                                    reason: Some("调用方已取消请求".into()),
+                                };
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => {
+                                peer_closed = true;
+                                broker.remove_if_present(&req_id);
+                                break ApprovalDecisionMessage {
+                                    request_id: req_id,
+                                    decision: ApprovalDecision::Timeout,
+                                    reason: Some("审批连接已断开".into()),
+                                };
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        broker.remove_if_present(&req_id);
+                        break ApprovalDecisionMessage {
+                            request_id: req_id,
+                            decision: ApprovalDecision::Timeout,
+                            reason: Some("桌面端审批通道已关闭".into()),
+                        };
+                    }
+                }
+            };
+            let _ = stream.set_nonblocking(false);
+
+            if !peer_closed {
+                if let Ok(resp_json) = serde_json::to_string(&decision_msg) {
+                    let _ = stream.write_all(format!("{resp_json}\n").as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        }
+        ApprovalWireMessage::Resolve {
+            request_id,
+            decision,
+            reason,
+            token,
+        } => {
+            let authorized = role == ApprovalSocketRole::OperatorAdmin
+                && admin_token
+                    .as_deref()
+                    .zip(token.as_deref())
+                    .is_some_and(|(expected, got)| constant_time_eq(expected, got));
+            if !authorized {
+                let ack = serde_json::json!({ "ok": false, "error": "unauthorized" });
+                let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+            let (ok, resolved_ev) =
+                resolve_approval_stream_message(&broker, &request_id, decision, reason);
+            let ack = serde_json::json!({ "ok": ok });
+            let _ = stream.write_all(format!("{ack}\n").as_bytes());
+            let _ = stream.flush();
+            if let Some(ev) = resolved_ev {
+                if let Some(ref handle) = app {
+                    let _ = handle.emit("cage://approval-resolved", ev);
+                }
+            }
+        }
+        ApprovalWireMessage::List { token } => {
+            let authorized = role == ApprovalSocketRole::OperatorAdmin
+                && admin_token
+                    .as_deref()
+                    .zip(token.as_deref())
+                    .is_some_and(|(expected, got)| constant_time_eq(expected, got));
+            if !authorized {
+                let ack = serde_json::json!({ "ok": false, "error": "unauthorized" });
+                let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+            let resp = ApprovalListResponse {
+                pending: broker.list_pending(),
+            };
+            if let Ok(json_line) = serde_json::to_string(&resp) {
+                let _ = stream.write_all(format!("{json_line}\n").as_bytes());
+                let _ = stream.flush();
+            }
+        }
+        ApprovalWireMessage::RecordGuardEvent { event } => {
+            if role != ApprovalSocketRole::HookRequestOnly {
+                return;
+            }
+            let ok = if let Ok(ev) = serde_json::from_value::<GuardEvent>(event) {
+                cage_core::guard::append_guard_event(&ev).is_ok()
+            } else {
+                false
+            };
+            let ack = serde_json::json!({ "ok": ok });
+            let _ = stream.write_all(format!("{ack}\n").as_bytes());
+            let _ = stream.flush();
+        }
+        ApprovalWireMessage::RecordTraceEvent { event } => {
+            if role != ApprovalSocketRole::HookRequestOnly {
+                return;
+            }
+            let ok = if let Ok(mut ev) =
+                serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
+            {
+                // Never let untrusted hook/sandbox clients forge operator-only `reset` barriers
+                // or future-dated timestamps to disable CAGE-LOOP-BREAK.
+                if ev.status.trim().eq_ignore_ascii_case("reset") {
+                    false
+                } else {
+                    let now = chrono::Utc::now();
+                    if ev.timestamp > now + chrono::Duration::seconds(5) {
+                        ev.timestamp = now;
+                    }
+                    cage_core::trace::append_tool_trace(&ev).is_ok()
+                }
+            } else {
+                false
+            };
+            let ack = serde_json::json!({ "ok": ok });
+            let _ = stream.write_all(format!("{ack}\n").as_bytes());
+            let _ = stream.flush();
+        }
+    }
+}
+
+
+pub(crate) fn spawn_approval_listener_with_role_at(
+    sock_path: PathBuf,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+    role: ApprovalSocketRole,
+    admin_token: Option<Arc<String>>,
+) -> cage_core::Result<thread::JoinHandle<()>> {
+    let listener = bind_approval_listener_at(&sock_path)?;
+    Ok(thread::spawn(move || {
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(stream) => {
+                    let prev = ACTIVE_APPROVAL_WORKERS.fetch_add(1, Ordering::SeqCst);
+                    if prev >= MAX_APPROVAL_WORKERS {
+                        ACTIVE_APPROVAL_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
+                    let b = Arc::clone(&broker);
+                    let h = app.clone();
+                    let tok = admin_token.clone();
+                    thread::spawn(move || {
+                        let _guard = ApprovalWorkerGuard;
+                        handle_approval_stream(stream, b, h, role, tok);
+                    });
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }))
+}
+
+
+pub(crate) fn spawn_approval_listener_at(
+    sock_path: PathBuf,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+) -> cage_core::Result<thread::JoinHandle<()>> {
+    spawn_approval_listener_with_role_at(
+        sock_path,
+        broker,
+        app,
+        ApprovalSocketRole::HookRequestOnly,
+        None,
+    )
+}
+
+
+pub(crate) fn spawn_approval_admin_listener_at(
+    sock_path: PathBuf,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+    admin_token: Arc<String>,
+) -> cage_core::Result<thread::JoinHandle<()>> {
+    spawn_approval_listener_with_role_at(
+        sock_path,
+        broker,
+        app,
+        ApprovalSocketRole::OperatorAdmin,
+        Some(admin_token),
+    )
+}
+
+
+pub(crate) fn current_approval_bridge_health() -> ApprovalBridgeHealth {
+    ApprovalBridgeHealth {
+        online: APPROVAL_LISTENER_ONLINE.load(Ordering::Relaxed),
+        socket_path: default_approval_socket_path().map(|p| p.display().to_string()),
+        last_error: APPROVAL_LISTENER_ERROR
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+    }
+}
+

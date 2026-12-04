@@ -7,13 +7,9 @@ on:
     branches: [main]
 
 jobs:
-  rust-cli:
-    name: Rust Core & CLI (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest]
+  rust-cli-linux:
+    name: Rust Core & CLI (ubuntu-latest)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -47,7 +43,7 @@ jobs:
       - run: pnpm run build
 
   desktop-tauri:
-    name: Desktop Tauri Clippy, Tests & Packaging Lint
+    name: macOS Workspace, Tauri Clippy, Tests & Packaging Lint
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -67,15 +63,22 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - name: Run macOS workspace tests & Clippy
+        run: |
+          cargo test --workspace
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo build -p cage-cli
       - name: Build desktop frontend dist
         working-directory: apps/desktop
         run: |
           pnpm install --frozen-lockfile || pnpm install
           pnpm run build
-      - name: Run Desktop Tauri Clippy
-        run: cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol --all-targets -- -D warnings
-      - name: Run Desktop Tauri Tests
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+      - name: Run Desktop Tauri Clippy & Tests
+        env:
+          CAGE_CLI_BIN: ${{ github.workspace }}/target/debug/cage
+        run: |
+          cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --features custom-protocol --all-targets -- -D warnings
+          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
       - name: Validate Homebrew & install script syntax
         run: |
           ruby -c packaging/homebrew/cage.rb

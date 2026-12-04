@@ -62,8 +62,8 @@ def _collect_ui_copy_violations() -> list:
             if not line or line.startswith("//") or line.startswith("/*") or line.startswith("*"):
                 continue
 
-            # Exclude non-UI Markdown knowledge-base Q&A fixture in App.tsx
-            if path.name == "App.tsx":
+            # Exclude non-UI Markdown knowledge-base Q&A fixture in App.tsx / MainApp.tsx
+            if path.name in ("App.tsx", "MainApp.tsx"):
                 if "const demoHits = [" in line:
                     in_demo_qa_fixture = True
                     continue

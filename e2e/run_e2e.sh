@@ -212,6 +212,8 @@ for t in "${UNIQUE_TIERS[@]}"; do
         "e2e.tests.test_tier1_w4_w1_3_parity"
         "e2e.tests.test_tier1_w4_security_worktrees_sandbox"
         "e2e.tests.test_tier1_w4_handoff_approval_tui_presets"
+        "e2e.tests.test_tier1_w5_desktop_and_cli"
+        "e2e.tests.test_tier1_w7_features"
       )
       ;;
     2)
@@ -238,6 +240,8 @@ for t in "${UNIQUE_TIERS[@]}"; do
       TEST_MODULES+=(
         "e2e.tests.test_tier5_adversarial"
         "e2e.tests.test_tier5_w4_adversarial"
+        "e2e.tests.test_tier5_w5_adversarial"
+        "e2e.tests.test_tier5_w7_adversarial"
       )
       ;;
   esac

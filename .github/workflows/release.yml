@@ -28,12 +28,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            asset: cage-aarch64-apple-darwin.tar.gz
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            asset: cage-x86_64-apple-darwin.tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             asset: cage-x86_64-unknown-linux-gnu.tar.gz
@@ -59,15 +53,19 @@ jobs:
             ${{ matrix.asset }}.sha256
 
   build-desktop-macos:
-    name: Build & Publish macOS Desktop App (Apple Silicon)
+    name: Build & Publish macOS CLI (arm64/x64) & Desktop App
     needs: create-release
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: apps/desktop/src-tauri -> target
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
       - uses: pnpm/action-setup@v4
         with:
           version: 12
@@ -79,14 +77,23 @@ jobs:
       - name: Install frontend dependencies
         working-directory: apps/desktop
         run: pnpm install --frozen-lockfile || pnpm install
-      - name: Build cage-cli sidecar
+      - name: Build macOS arm64 & x86_64 cage-cli binaries
         run: |
-          cargo build --release -p cage-cli
-          test -x target/release/cage
+          cargo build --release -p cage-cli --target aarch64-apple-darwin
+          cargo build --release -p cage-cli --target x86_64-apple-darwin
+          test -x target/aarch64-apple-darwin/release/cage
+          test -x target/x86_64-apple-darwin/release/cage
+          mkdir -p dist-arm64 dist-x64
+          cp target/aarch64-apple-darwin/release/cage dist-arm64/cage
+          cp target/x86_64-apple-darwin/release/cage dist-x64/cage
+          tar -czf cage-aarch64-apple-darwin.tar.gz -C dist-arm64 cage
+          tar -czf cage-x86_64-apple-darwin.tar.gz -C dist-x64 cage
+          shasum -a 256 cage-aarch64-apple-darwin.tar.gz > cage-aarch64-apple-darwin.tar.gz.sha256
+          shasum -a 256 cage-x86_64-apple-darwin.tar.gz > cage-x86_64-apple-darwin.tar.gz.sha256
       - name: Build Tauri macOS .app bundle
         working-directory: apps/desktop
         env:
-          CAGE_CLI_BIN: ${{ github.workspace }}/target/release/cage
+          CAGE_CLI_BIN: ${{ github.workspace }}/target/aarch64-apple-darwin/release/cage
         run: pnpm tauri build --bundles app
       - name: Package macOS .dmg & .app.tar.gz
         run: |
@@ -104,10 +111,14 @@ jobs:
           tar -czf "$TAR" -C "apps/desktop/src-tauri/target/release/bundle/macos" Cage.app
           shasum -a 256 "$DMG" > "${DMG}.sha256"
           shasum -a 256 "$TAR" > "${TAR}.sha256"
-      - name: Upload macOS Desktop assets to GitHub Release
+      - name: Upload macOS CLI & Desktop assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            cage-aarch64-apple-darwin.tar.gz
+            cage-aarch64-apple-darwin.tar.gz.sha256
+            cage-x86_64-apple-darwin.tar.gz
+            cage-x86_64-apple-darwin.tar.gz.sha256
             Cage-*-macos-arm64.dmg
             Cage-*-macos-arm64.dmg.sha256
             Cage-*-macos-arm64.app.tar.gz

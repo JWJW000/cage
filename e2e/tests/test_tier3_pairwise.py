@@ -256,7 +256,11 @@ class TestTier3Pairwise(IsolatedE2ETestCase):
                 ctx.close()
 
     def test_t3_12_f14_homebrew_and_readme_plus_f13_cli_path_candidates(self):
-        guard_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "guard.rs").read_text(encoding="utf-8")
+        guard_rs = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((REPO_ROOT / "crates" / "cage-core" / "src" / "guard").glob("*.rs"))
+            if p.name != "tests.rs"
+        )
         readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         for cand in ("/opt/homebrew/bin/cage", "/usr/local/bin/cage", ".local/bin"):
             self.assertIn(cand, guard_rs)

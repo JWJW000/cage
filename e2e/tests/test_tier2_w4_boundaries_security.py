@@ -23,7 +23,7 @@ from e2e.lib.fixtures import (
 )
 from e2e.tests.test_tier1_r4_r5_packaging_ui_copy import _collect_ui_copy_violations
 from e2e.tests.test_tier1_w4_handoff_approval_tui_presets import _run_tui_pty
-from e2e.tests.test_tier1_w4_security_worktrees_sandbox import _extract_rust_fn_body
+from e2e.tests.test_tier1_w4_security_worktrees_sandbox import _extract_rust_fn_body, _read_tauri_src
 
 
 def _tok(*parts) -> str:
@@ -38,7 +38,7 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
     # ------------------------------------------------------------------
 
     def test_t2_w4_s0_01_sec01_validate_safe_export_path_blocks_traversal_symlinks_and_dotfiles(self):
-        lib_rs = (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        lib_rs = _read_tauri_src()
         system_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "system.rs").read_text(encoding="utf-8")
         fn_body = _extract_rust_fn_body(lib_rs, "validate_safe_export_path")
         self.assertTrue(fn_body, "Missing fn validate_safe_export_path( in lib.rs")
@@ -74,7 +74,7 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
             )
 
     def test_t2_w4_s0_02_sec02_export_cost_report_enforces_safe_path_and_cli_rejects_bad_format(self):
-        lib_rs = (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        lib_rs = _read_tauri_src()
         fn_body = _extract_rust_fn_body(lib_rs, "export_cost_report")
         self.assertTrue(fn_body, "Missing fn export_cost_report( in lib.rs")
         val_pos = fn_body.find("validate_safe_export_path")
@@ -88,7 +88,7 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
         self.assertNotEqual(bad.returncode, 0)
 
     def test_t2_w4_s0_03_sec03_all_exporters_and_graph_report_enforce_canonical_path(self):
-        lib_rs = (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        lib_rs = _read_tauri_src()
         memory_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "memory.rs").read_text(encoding="utf-8")
         system_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "system.rs").read_text(encoding="utf-8")
         for fn_name in (

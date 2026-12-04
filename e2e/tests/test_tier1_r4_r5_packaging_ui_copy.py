@@ -24,7 +24,7 @@ def _collect_ui_copy_violations() -> list:
     """Scan frontend TSX/demoData and Rust user-facing UI strings against clean-ui-copy.md."""
     violations = []
     src_dir = REPO_ROOT / "apps" / "desktop" / "src"
-    tsx_files = sorted(src_dir.rglob("*.tsx"))
+    tsx_files = sorted(src_dir.rglob("*.tsx")) + sorted((src_dir / "hooks").glob("*.ts"))
 
     banned_tokens = (
         "0600",
@@ -62,8 +62,8 @@ def _collect_ui_copy_violations() -> list:
             if not line or line.startswith("//") or line.startswith("/*") or line.startswith("*"):
                 continue
 
-            # Exclude non-UI Markdown knowledge-base Q&A fixture in App.tsx / MainApp.tsx
-            if path.name in ("App.tsx", "MainApp.tsx"):
+            # Exclude non-UI Markdown knowledge-base Q&A fixture in App.tsx / MainApp.tsx / useMemoryActions.ts
+            if path.name in ("App.tsx", "MainApp.tsx", "useMemoryActions.ts"):
                 if "const demoHits = [" in line:
                     in_demo_qa_fixture = True
                     continue
@@ -157,22 +157,24 @@ def _collect_ui_copy_violations() -> list:
             if tok in line:
                 violations.append(f"{demo_rel}:{lineno}: banned tech/slogan token '{tok}' -> {line[:120]}")
 
-    # Check guard.rs user-facing toasts/messages and license.rs default text
-    guard_path = REPO_ROOT / "crates" / "cage-core" / "src" / "guard.rs"
-    guard_rel = str(guard_path.relative_to(REPO_ROOT))
-    in_guard_tests = False
-    for lineno, raw_line in enumerate(guard_path.read_text(encoding="utf-8").splitlines(), 1):
-        line = raw_line.strip()
-        if line == "mod tests {":
-            in_guard_tests = True
-        if in_guard_tests or not line or line.startswith("//"):
-            continue
-        if '"' in line:
-            for tok in ("0600", "LaunchAgent", "SHA256", "标准输入传递", "零内核扩展"):
-                if tok in line:
-                    violations.append(f"{guard_rel}:{lineno}: banned UI detail '{tok}' in Rust message")
-            if "CLI 链接至" in line and "（源：" in line:
-                violations.append(f"{guard_rel}:{lineno}: parenthetical source in CLI install toast -> {line[:100]}")
+    # Check guard module user-facing toasts/messages and license.rs default text
+    guard_dir = REPO_ROOT / "crates" / "cage-core" / "src" / "guard"
+    guard_files = [p for p in sorted(guard_dir.glob("*.rs")) if p.name != "tests.rs"]
+    for guard_path in guard_files:
+        guard_rel = str(guard_path.relative_to(REPO_ROOT))
+        in_guard_tests = False
+        for lineno, raw_line in enumerate(guard_path.read_text(encoding="utf-8").splitlines(), 1):
+            line = raw_line.strip()
+            if line == "mod tests {":
+                in_guard_tests = True
+            if in_guard_tests or not line or line.startswith("//"):
+                continue
+            if '"' in line:
+                for tok in ("0600", "LaunchAgent", "SHA256", "标准输入传递", "零内核扩展"):
+                    if tok in line:
+                        violations.append(f"{guard_rel}:{lineno}: banned UI detail '{tok}' in Rust message")
+                if "CLI 链接至" in line and "（源：" in line:
+                    violations.append(f"{guard_rel}:{lineno}: parenthetical source in CLI install toast -> {line[:100]}")
 
     lic_path = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "license.rs"
     lic_rel = str(lic_path.relative_to(REPO_ROOT))
@@ -235,8 +237,15 @@ class TestTier1R4R5PackagingUiCopy(IsolatedE2ETestCase):
 
     def test_t1_f13_04_simulated_cage_app_bundle_resolves_cli_and_installs_to_path(self):
         # Verify bundled CLI candidate resolution & PATH install logic in desktop + core + packaging
-        guard_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "guard.rs").read_text(encoding="utf-8")
-        lib_rs = (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        guard_rs = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((REPO_ROOT / "crates" / "cage-core" / "src" / "guard").glob("*.rs"))
+            if p.name != "tests.rs"
+        )
+        lib_rs = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src").rglob("*.rs"))
+        )
         conf = json.loads(
             (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
         )

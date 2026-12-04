@@ -19,6 +19,13 @@ def _tok(*parts) -> str:
     return "".join(parts)
 
 
+def _read_tauri_src() -> str:
+    return "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src").rglob("*.rs"))
+    )
+
+
 def _extract_rust_fn_body(src: str, fn_name: str) -> str:
     idx = src.find(f"fn {fn_name}(")
     if idx == -1:
@@ -100,7 +107,7 @@ class TestTier1W4SecurityWorktreesSandbox(IsolatedE2ETestCase):
         self.assertNotIn("unsafe-inline", script_part)
 
     def test_t1_w4_s0_02_validate_safe_export_path_wired_all_exporters(self):
-        lib_rs = (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        lib_rs = _read_tauri_src()
         memory_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "memory.rs").read_text(encoding="utf-8")
         system_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "system.rs").read_text(encoding="utf-8")
 
@@ -152,7 +159,7 @@ class TestTier1W4SecurityWorktreesSandbox(IsolatedE2ETestCase):
         )
 
     def test_t1_w4_s0_03_kill_process_pid_uses_safe_kill_managed_pid(self):
-        lib_rs = (REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src" / "lib.rs").read_text(encoding="utf-8")
+        lib_rs = _read_tauri_src()
         system_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "system.rs").read_text(encoding="utf-8")
         self.assertIn("pub fn safe_kill_managed_pid(", system_rs)
         kill_idx = lib_rs.find("fn kill_process_pid(")

@@ -1,4 +1,4 @@
-import { type ComponentType, lazy } from "react";
+import { type ComponentType, createElement, lazy } from "react";
 
 export type ViewId = "overview" | "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings";
 
@@ -18,53 +18,48 @@ export const VIEW_TITLES: Record<ViewId, string> = {
   settings: "设置与授权",
 };
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function createPrefetchableView<T extends ComponentType<any>>(
-  loader: () => Promise<{ default: T }>
-) {
-  let resolved: T | null = null;
-  let promise: Promise<{ default: T }> | null = null;
+function createPrefetchableView<P extends object>(loader: () => Promise<ComponentType<P>>) {
+  let resolved: ComponentType<P> | null = null;
+  let promise: Promise<{ default: ComponentType<P> }> | null = null;
   const prefetch = () => {
     if (!promise) {
-      promise = loader().then((mod) => {
-        resolved = mod.default;
-        return mod;
+      promise = loader().then((comp) => {
+        resolved = comp;
+        return { default: comp };
       });
     }
     return promise;
   };
   const LazyComp = lazy(prefetch);
-  const Component = (props: React.ComponentProps<T>) => {
+  const Component = (props: P) => {
     if (resolved) {
-      const SyncComp = resolved;
-      return <SyncComp {...props} />;
+      return createElement(resolved, props);
     }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    return <LazyComp {...(props as any)} />;
+    return createElement(LazyComp, props);
   };
   return { Component, prefetch };
 }
 
 const billingViewChunk = createPrefetchableView(() =>
-  import("../views/BillingView").then((m) => ({ default: m.BillingView }))
+  import("../views/BillingView").then((m) => m.BillingView)
 );
 const guardCleanerViewChunk = createPrefetchableView(() =>
-  import("../views/GuardCleanerView").then((m) => ({ default: m.GuardCleanerView }))
+  import("../views/GuardCleanerView").then((m) => m.GuardCleanerView)
 );
 const mcpSkillsViewChunk = createPrefetchableView(() =>
-  import("../views/McpSkillsView").then((m) => ({ default: m.McpSkillsView }))
+  import("../views/McpSkillsView").then((m) => m.McpSkillsView)
 );
 const memoryViewChunk = createPrefetchableView(() =>
-  import("../views/MemoryView").then((m) => ({ default: m.MemoryView }))
+  import("../views/MemoryView").then((m) => m.MemoryView)
 );
 const overviewViewChunk = createPrefetchableView(() =>
-  import("../views/OverviewView").then((m) => ({ default: m.OverviewView }))
+  import("../views/OverviewView").then((m) => m.OverviewView)
 );
 const runtimeViewChunk = createPrefetchableView(() =>
-  import("../views/RuntimeView").then((m) => ({ default: m.RuntimeView }))
+  import("../views/RuntimeView").then((m) => m.RuntimeView)
 );
 const settingsViewChunk = createPrefetchableView(() =>
-  import("../views/SettingsView").then((m) => ({ default: m.SettingsView }))
+  import("../views/SettingsView").then((m) => m.SettingsView)
 );
 
 

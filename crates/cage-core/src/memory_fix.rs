@@ -1405,7 +1405,7 @@ pub fn replace_memory_line_checked(
     )
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 fn replace_memory_line_in(
     bak_dir: &Path,
     project_path: &str,

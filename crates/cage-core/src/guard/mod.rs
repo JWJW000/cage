@@ -12,22 +12,14 @@ pub use budget::{
     evaluate_budget_circuit_breaker, evaluate_budget_circuit_breaker_with_session,
     write_budget_cache_snapshot, write_budget_cache_snapshot_full,
 };
-#[allow(unused_imports)]
-pub(crate) use dlp::{has_potential_secret_dlp_hit, is_placeholder_or_benign};
+pub(crate) use dlp::has_potential_secret_dlp_hit;
 pub use dlp::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
-#[allow(unused_imports)]
 pub(crate) use files::{check_repo_protected_write_for_policy, evaluate_file_access_in_cwd};
 pub use files::evaluate_file_access;
-#[allow(unused_imports)]
-pub(crate) use hook_eval::{
-    evaluate_hook_payload_with_event_in, evaluate_permission_request_hook_in,
-};
 pub use hook_eval::{
     evaluate_claude_hook_payload, evaluate_hook_payload_with_event,
     evaluate_hook_payload_with_options, evaluate_permission_request_hook,
 };
-#[allow(unused_imports)]
-pub(crate) use install::{install_agent_hook_in, list_agent_hooks_in, uninstall_agent_hook_in};
 pub use install::{
     claude_hook_status, install_agent_hook, install_cage_cli_to_path, install_cage_cli_to_path_in,
     install_claude_hook, list_agent_hooks, resolve_cage_cli_bin, resolve_cage_cli_bin_in,
@@ -200,8 +192,6 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
     writeln!(file, "{line}")?;
     drop(file);
 
-    // Keep log bounded with rotation hysteresis (2000 -> 1500) + private 0o600 atomic rename inside flock
-    // so watchers never observe a half-written file or stall permanently at count == 2000.
     const KEEP_AFTER_ROTATE: usize = 1500;
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() > 512 * 1024 {

@@ -883,6 +883,24 @@ impl CostScanPaths {
     }
 }
 
+fn insert_cached_jsonl_entry(
+    guard: &mut HashMap<PathBuf, CachedJsonlFile>,
+    path: PathBuf,
+    entry: CachedJsonlFile,
+) {
+    const MAX_JSONL_CACHE_ENTRIES: usize = 2048;
+    if guard.len() >= MAX_JSONL_CACHE_ENTRIES && !guard.contains_key(&path) {
+        if let Some(evict_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.mtime)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&evict_key);
+        }
+    }
+    guard.insert(path, entry);
+}
+
 fn maybe_cached_parse_batch(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
     use_cache: bool,
@@ -968,46 +986,30 @@ fn maybe_cached_parse_batch(
                 .collect()
         });
 
-        let mut parsed_by_slot: Vec<(usize, Vec<UsageEvent>)> =
-            Vec::with_capacity(misses.len());
+        let mut parsed_by_miss: Vec<(usize, Vec<UsageEvent>)> = Vec::with_capacity(misses.len());
         for batch in parsed_batches {
-            parsed_by_slot.extend(batch);
+            parsed_by_miss.extend(batch);
         }
 
         if use_cache {
             if let Ok(mut guard) = cache.lock() {
-                const MAX_JSONL_CACHE_ENTRIES: usize = 2048;
-                let miss_meta: HashMap<usize, (&PathBuf, Option<SystemTime>, u64)> = misses
-                    .iter()
-                    .map(|&(idx, p, mtime, len)| (idx, (p, mtime, len)))
-                    .collect();
-                for (idx, evs) in &parsed_by_slot {
-                    if let Some(&(p, mtime, len)) = miss_meta.get(idx) {
-                        if guard.len() >= MAX_JSONL_CACHE_ENTRIES && !guard.contains_key(p) {
-                            if let Some(evict_key) = guard
-                                .iter()
-                                .min_by_key(|(_, v)| v.mtime)
-                                .map(|(k, _)| k.clone())
-                            {
-                                guard.remove(&evict_key);
-                            }
-                        }
-                        guard.insert(
-                            p.clone(),
-                            CachedJsonlFile {
-                                mtime,
-                                len,
-                                extra_mtime: None,
-                                extra_len: 0,
-                                events: evs.clone(),
-                            },
-                        );
-                    }
+                for ((_, p, mtime, len), (_, evs)) in misses.iter().zip(parsed_by_miss.iter()) {
+                    insert_cached_jsonl_entry(
+                        &mut guard,
+                        (*p).clone(),
+                        CachedJsonlFile {
+                            mtime: *mtime,
+                            len: *len,
+                            extra_mtime: None,
+                            extra_len: 0,
+                            events: evs.clone(),
+                        },
+                    );
                 }
             }
         }
 
-        for (idx, evs) in parsed_by_slot {
+        for (idx, evs) in parsed_by_miss {
             slots[idx] = Some(evs);
         }
     }
@@ -1057,17 +1059,8 @@ where
     let mut parsed = Vec::new();
     parser(p, &mut parsed);
     if let Ok(mut guard) = cache.lock() {
-        const MAX_JSONL_CACHE_ENTRIES: usize = 2048;
-        if guard.len() >= MAX_JSONL_CACHE_ENTRIES && !guard.contains_key(p) {
-            if let Some(evict_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.mtime)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&evict_key);
-            }
-        }
-        guard.insert(
+        insert_cached_jsonl_entry(
+            &mut guard,
             p.to_path_buf(),
             CachedJsonlFile {
                 mtime,

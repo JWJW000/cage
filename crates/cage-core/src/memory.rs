@@ -1165,7 +1165,6 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     let mut pkg_json_paths: Vec<PathBuf> = Vec::new();
     let mut used_git_index = false;
 
-    // Run all independent Git queries concurrently (ls-files + branch/activity + renames)
     let (ls_files_out, git_activity, renamed_paths) = if is_git {
         std::thread::scope(|s| {
             let h_ls = s.spawn(|| {
@@ -1189,7 +1188,6 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     };
     let (git_branch, last_commit_dt, hot_dirs) = git_activity;
 
-    // Fast, depth-unlimited real file index via `git ls-files` for Git repos!
     if let Some(out) = ls_files_out {
         used_git_index = true;
         for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -1569,7 +1567,6 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         }
     }
 
-    // 3. docs/ markdown files (sorted newest first, cap 24; tag plans/specs/releases as historical archives)
     let docs_dir = root.join("docs");
     if fs::canonicalize(&docs_dir).is_ok_and(|c| c.starts_with(&canon_root) && c.is_dir()) {
         let mut md_files: Vec<(PathBuf, PathBuf, std::time::SystemTime)> = Vec::new();

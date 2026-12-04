@@ -272,7 +272,6 @@ pub(super) fn has_residual_real_secret_material(trimmed: &str, structured: bool)
         if distinct.len() < 6 {
             return false;
         }
-        // Require either mixed case, letters+digits, or strong length/distinctness
         (has_upper && has_lower)
             || ((has_upper || has_lower) && has_digit)
             || (rem.len() >= 16 && distinct.len() >= 10)
@@ -283,7 +282,7 @@ pub(super) fn has_residual_real_secret_material(trimmed: &str, structured: bool)
     }
 }
 
-pub(crate) fn is_placeholder_or_benign(token: &str, require_complexity: bool) -> bool {
+pub(super) fn is_placeholder_or_benign(token: &str, require_complexity: bool) -> bool {
     let trimmed = token.trim();
     if trimmed.len() < 8 {
         return true;
@@ -425,10 +424,9 @@ fn preceded_by_non_alnum(text: &str, start: usize) -> bool {
     start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric()
 }
 
-/// Compute the minimal slice end after an assignment separator (`:` or `=`) covering the
-/// full possible value token + closing quote + 1 lookahead byte, without scanning megabytes
-/// of a minified single-line JSON file.
 fn assign_window_end(text: &str, sep_end: usize) -> usize {
+    const MAX_ESCAPED_QUOTE_BYTES: usize = 2;
+    const CALL_LOOKAHEAD_BYTES: usize = 1;
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = sep_end;
@@ -444,7 +442,6 @@ fn assign_window_end(text: &str, sep_end: usize) -> usize {
     while i < len && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
-    // Skip optional `Bearer ` / `Basic ` prefix
     if i + 6 <= len && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer") {
         i += 6;
         while i < len && bytes[i].is_ascii_whitespace() {
@@ -468,16 +465,13 @@ fn assign_window_end(text: &str, sep_end: usize) -> usize {
         }
         i += 1;
     }
-    // Include optional escaped closing quote + 1 lookahead byte for `(` / `[` check
-    let mut end = (i + 3).min(len);
+    let mut end = (i + MAX_ESCAPED_QUOTE_BYTES + CALL_LOOKAHEAD_BYTES).min(len);
     while end < len && !text.is_char_boundary(end) {
         end += 1;
     }
     end
 }
 
-/// Fast SIMD pure-literal prefilter: mathematically sound superset of `scan_secret_dlp_hits`.
-/// If this returns `false` on a multi-line file, no line in the file can yield a DLP match.
 pub(crate) fn has_potential_secret_dlp_hit(text: &str) -> bool {
     !text.trim().is_empty()
         && (dlp_exact_prefilter().is_match(text) || dlp_ci_prefilter().is_match(text))

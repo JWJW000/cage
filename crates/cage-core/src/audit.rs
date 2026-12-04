@@ -194,7 +194,6 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
     findings.extend(ai_findings);
     findings.extend(docker_findings);
 
-    // Sort highest severity first
     findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
 
     let score = compute_security_score(&findings);
@@ -811,11 +810,6 @@ fn is_example_env_file(file_name: &str) -> bool {
         || lower.ends_with(".dist")
 }
 
-#[allow(dead_code)]
-fn audit_workspace_env(cwd: &Path, findings: &mut Vec<AuditFinding>) {
-    audit_workspace_files(cwd, findings);
-}
-
 pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
     if !cwd.is_dir() {
         return;
@@ -1036,15 +1030,6 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             findings.extend(batch);
         }
     }
-}
-
-#[allow(dead_code)]
-fn discover_and_audit_mcp(findings: &mut Vec<AuditFinding>) -> Vec<McpServerInfo> {
-    let home = match dirs::home_dir() {
-        Some(h) => h,
-        None => return Vec::new(),
-    };
-    discover_and_audit_mcp_in(&home, &[], findings)
 }
 
 pub fn discover_and_audit_mcp_in(
@@ -1850,7 +1835,7 @@ mod tests {
         fs::write(dir.join(".gitignore"), "target/\n").unwrap();
 
         let mut findings = Vec::new();
-        audit_workspace_env(&dir, &mut findings);
+        audit_workspace_files(&dir, &mut findings);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Critical);
         let _ = fs::remove_dir_all(&dir);

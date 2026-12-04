@@ -1641,31 +1641,6 @@ fn trace_impact_from_index(
     }
 }
 
-/// Fast read-only lookup checking whether `path_a` and `path_b` have a 1-hop dependency edge
-/// in the cached project code graph (zero disk I/O, zero full-graph clones).
-#[allow(dead_code)]
-pub(crate) fn has_direct_dependency_edge(root: &Path, path_a: &str, path_b: &str) -> bool {
-    let key = cache_key_for_root(root);
-    let Ok(guard) = CODE_GRAPH_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    else {
-        return false;
-    };
-    let Some(index) = guard.get(&key) else {
-        return false;
-    };
-    let a_dep_b = index
-        .reverse_edges
-        .get(path_a)
-        .is_some_and(|v| v.iter().any(|x| x == path_b));
-    let b_dep_a = index
-        .reverse_edges
-        .get(path_b)
-        .is_some_and(|v| v.iter().any(|x| x == path_a));
-    a_dep_b || b_dep_a
-}
-
 /// Batch lookup acquiring the code-graph cache lock ONCE per worktree pair with zero index clones.
 pub(crate) fn find_direct_dependency_pair(
     root: &Path,

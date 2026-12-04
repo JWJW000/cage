@@ -1,0 +1,680 @@
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DlpMatch {
+    pub rule_id: String,
+    pub label: String,
+    pub start: usize,
+    pub end: usize,
+    pub masked_preview: String,
+}
+
+pub fn mask_secret_preview(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("-----BEGIN") {
+        return "-----BEGIN … PRIVATE KEY-----".to_string(); // cage-allow-secret
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 12 {
+        return "••••".to_string();
+    }
+    let prefix_len = if chars.len() >= 22 {
+        6
+    } else if chars.len() >= 16 {
+        4
+    } else {
+        3
+    };
+    let prefix: String = chars.iter().take(prefix_len).collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}••••{suffix}")
+}
+
+pub(super) fn is_dotted_identifier(s: &str) -> bool {
+    let normalized = s.replace("?.", ".");
+    if !normalized.contains('.') {
+        return false;
+    }
+    let mut count = 0usize;
+    for seg in normalized.split('.') {
+        if seg.is_empty() {
+            return false;
+        }
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == '_') {
+            return false;
+        }
+        if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
+}
+
+pub(super) fn is_pure_alpha_identifier(s: &str) -> bool {
+    !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic() || c == '_')
+}
+
+pub(super) fn is_high_entropy_alpha_token(s: &str) -> bool {
+    if s.len() < 20 || s.contains('_') || !s.chars().all(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let upper = s.chars().filter(|c| c.is_ascii_uppercase()).count();
+    let lower = s.chars().filter(|c| c.is_ascii_lowercase()).count();
+    if upper < 6 || lower < 6 {
+        return false;
+    }
+    let mut transitions = 0usize;
+    let bytes = s.as_bytes();
+    for w in bytes.windows(2) {
+        if w[0].is_ascii_uppercase() != w[1].is_ascii_uppercase() {
+            transitions += 1;
+        }
+    }
+    if transitions < 6 {
+        return false;
+    }
+    let mut counts = [0usize; 128];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let distinct = counts.iter().filter(|&&c| c > 0).count();
+    if distinct < 14 {
+        return false;
+    }
+    let len_f = bytes.len() as f64;
+    let entropy: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / len_f;
+            -p * p.log2()
+        })
+        .sum();
+    entropy >= 3.8
+}
+
+pub(super) fn alnum_class_transitions(s: &str) -> usize {
+    let class_of = |b: u8| -> u8 {
+        if b.is_ascii_uppercase() {
+            1
+        } else if b.is_ascii_lowercase() {
+            2
+        } else if b.is_ascii_digit() {
+            3
+        } else {
+            0
+        }
+    };
+    s.as_bytes()
+        .windows(2)
+        .filter(|w| {
+            let (a, b) = (class_of(w[0]), class_of(w[1]));
+            a != 0 && b != 0 && a != b
+        })
+        .count()
+}
+
+pub(super) fn letter_digit_transitions(s: &str) -> usize {
+    s.as_bytes()
+        .windows(2)
+        .filter(|w| {
+            (w[0].is_ascii_alphabetic() && w[1].is_ascii_digit())
+                || (w[0].is_ascii_digit() && w[1].is_ascii_alphabetic())
+        })
+        .count()
+}
+
+pub(super) fn has_hyphenated_sk_secret_signal(rest: &str) -> bool {
+    let compact: String = rest.chars().filter(|&c| c != '-' && c != '_').collect();
+    if is_high_entropy_alpha_token(rest) || is_high_entropy_alpha_token(&compact) {
+        return true;
+    }
+    if rest.split(['-', '_']).any(|seg| {
+        if is_high_entropy_alpha_token(seg) {
+            return true;
+        }
+        let has_upper = seg.chars().any(|c| c.is_ascii_uppercase());
+        let has_lower = seg.chars().any(|c| c.is_ascii_lowercase());
+        let has_digit = seg.chars().any(|c| c.is_ascii_digit());
+        let has_alpha = has_upper || has_lower;
+        (seg.len() >= 8
+            && has_upper
+            && has_lower
+            && has_digit
+            && alnum_class_transitions(seg) >= 3)
+            || (seg.len() >= 12
+                && has_alpha
+                && has_digit
+                && (seg.len() >= 20
+                    || seg.chars().all(|c| c.is_ascii_hexdigit())
+                    || letter_digit_transitions(seg) >= 2))
+    }) {
+        return true;
+    }
+    let compact_has_alpha = compact.chars().any(|c| c.is_ascii_alphabetic());
+    let compact_has_digit = compact.chars().any(|c| c.is_ascii_digit());
+    (compact.len() >= 20
+        && compact_has_alpha
+        && compact_has_digit
+        && compact.chars().all(|c| c.is_ascii_hexdigit()))
+        || rest
+            .split(['-', '_'])
+            .filter(|seg| letter_digit_transitions(seg) >= 2)
+            .count()
+            >= 2
+}
+
+pub(super) fn strip_known_secret_prefix(trimmed: &str) -> (&str, bool) {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "sk-ant-api03-",
+        "sk-ant-admin01-",
+        "sk-ant-sid01-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-svcacct-",
+        "sk-or-v1-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "glpat-",
+        "npm_",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxs-",
+        "sk_live_",
+        "rk_live_",
+        "akia",
+        "asia",
+    ] {
+        if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
+            return (&trimmed[prefix.len()..], true);
+        }
+    }
+    if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
+        return (trimmed, true);
+    }
+    (trimmed, false)
+}
+
+/// Remove placeholder marker substrings (case-insensitively) and check if high-entropy
+/// secret material remains — defeating bypasses like `<real_secret>_dummy` or `example_<real_secret>`.
+pub(super) fn has_residual_real_secret_material(trimmed: &str, structured: bool) -> bool {
+    let (body, detected_structured) = strip_known_secret_prefix(trimmed);
+    let is_structured = structured || detected_structured;
+
+    // Strip placeholder words case-insensitively while preserving original casing of remaining chars
+    let lower_chars: Vec<char> = body.to_ascii_lowercase().chars().collect();
+    let orig_chars: Vec<char> = body.chars().collect();
+    let mut masked = vec![false; orig_chars.len()];
+    const PLACEHOLDER_TOKENS: &[&str] = &[
+        "placeholder",
+        "secret_here",
+        "replace_me",
+        "token_here",
+        "change_me",
+        "changeme",
+        "redacted",
+        "key_here",
+        "example",
+        "insert_",
+        "masked",
+        "sample",
+        "dummy",
+        "your_",
+        "your-",
+        "fake",
+        "...",
+        "***",
+        "•••",
+    ];
+    for pat in PLACEHOLDER_TOKENS {
+        let pchars: Vec<char> = pat.chars().collect();
+        if pchars.is_empty() || pchars.len() > lower_chars.len() {
+            continue;
+        }
+        for i in 0..=(lower_chars.len() - pchars.len()) {
+            if lower_chars[i..i + pchars.len()] == pchars[..] {
+                for m in &mut masked[i..i + pchars.len()] {
+                    *m = true;
+                }
+            }
+        }
+    }
+    let rem: String = orig_chars
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| !masked[*i] && !matches!(c, '-' | '_' | '.' | '*' | '•'))
+        .map(|(_, c)| *c)
+        .collect();
+
+    if rem.len() < 12 {
+        return false;
+    }
+    let distinct: HashSet<char> = rem.chars().collect();
+    let has_upper = rem.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = rem.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = rem.chars().any(|c| c.is_ascii_digit());
+
+    if is_structured {
+        if distinct.len() < 6 {
+            return false;
+        }
+        // Require either mixed case, letters+digits, or strong length/distinctness
+        (has_upper && has_lower)
+            || ((has_upper || has_lower) && has_digit)
+            || (rem.len() >= 16 && distinct.len() >= 10)
+    } else {
+        rem.len() >= 14
+            && distinct.len() >= 8
+            && ((has_upper && has_lower && has_digit) || is_high_entropy_alpha_token(&rem))
+    }
+}
+
+pub(crate) fn is_placeholder_or_benign(token: &str, require_complexity: bool) -> bool {
+    let trimmed = token.trim();
+    if trimmed.len() < 8 {
+        return true;
+    }
+    if trimmed.starts_with("-----BEGIN") {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+        || lower.contains("://")
+        || lower.contains("process.env")
+        || lower.contains("os.environ")
+        || lower.contains("env::var")
+        || lower.starts_with('$')
+        || lower.contains("${")
+        || lower.contains("{{")
+        || trimmed.starts_with('<')
+        || lower.starts_with("arn:")
+    {
+        return true;
+    }
+
+    let mut has_residual_secret = false;
+    let (_, is_structured) = strip_known_secret_prefix(trimmed);
+    for needle in [
+        "your_",
+        "your-",
+        "example",
+        "placeholder",
+        "replace_me",
+        "changeme",
+        "change_me",
+        "insert_",
+        "dummy",
+        "sample",
+        "redacted",
+        "masked",
+        "secret_here",
+        "token_here",
+        "key_here",
+        "...",
+        "***",
+        "•••",
+    ] {
+        if lower.contains(needle) {
+            // Do NOT blindly suppress if genuine high-entropy secret material remains after removing
+            // the placeholder token (prevents appending `dummy`/`example` to bypass DLP).
+            if has_residual_real_secret_material(trimmed, is_structured) {
+                has_residual_secret = true;
+                break;
+            }
+            return true;
+        }
+    }
+
+    if has_residual_secret {
+        return false;
+    }
+
+    let distinct: HashSet<char> = trimmed.chars().collect();
+    if distinct.len() < 5 {
+        return true;
+    }
+
+    if require_complexity {
+        if trimmed.contains('(') || trimmed.contains(')') {
+            return true;
+        }
+        let digits = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+        if is_dotted_identifier(trimmed) && digits < 3 {
+            return true;
+        }
+        if is_pure_alpha_identifier(trimmed) {
+            return true;
+        }
+        let has_upper = trimmed.chars().any(|c| c.is_ascii_uppercase());
+        let has_lower = trimmed.chars().any(|c| c.is_ascii_lowercase());
+        if !(has_upper && has_lower) && digits < 3 {
+            return true;
+        }
+    }
+
+    false
+}
+
+pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+
+    static RE_ANTHROPIC: OnceLock<Regex> = OnceLock::new();
+    static RE_OPENAI_EXPLICIT: OnceLock<Regex> = OnceLock::new();
+    static RE_OPENAI_GENERIC: OnceLock<Regex> = OnceLock::new();
+    static RE_GITHUB: OnceLock<Regex> = OnceLock::new();
+    static RE_GITLAB: OnceLock<Regex> = OnceLock::new();
+    static RE_NPM: OnceLock<Regex> = OnceLock::new();
+    static RE_AWS: OnceLock<Regex> = OnceLock::new();
+    static RE_GOOGLE: OnceLock<Regex> = OnceLock::new();
+    static RE_SLACK: OnceLock<Regex> = OnceLock::new();
+    static RE_STRIPE: OnceLock<Regex> = OnceLock::new();
+    static RE_PEM_FULL: OnceLock<Regex> = OnceLock::new();
+    static RE_PEM: OnceLock<Regex> = OnceLock::new();
+    static RE_JWT: OnceLock<Regex> = OnceLock::new();
+    static RE_BEARER: OnceLock<Regex> = OnceLock::new();
+    static RE_DB_URI: OnceLock<Regex> = OnceLock::new();
+    static RE_ENV_PWD: OnceLock<Regex> = OnceLock::new();
+    static RE_ASSIGN: OnceLock<Regex> = OnceLock::new();
+
+    let re_anthropic = RE_ANTHROPIC.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])(sk-ant-(?:api\d{2}-|admin\d{2}-|sid\d{2}-)?[A-Za-z0-9_-]{16,})\b")
+            .unwrap()
+    });
+    let re_openai_explicit = RE_OPENAI_EXPLICIT.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^A-Za-z0-9])(sk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|or-v\d+-[0-9a-fA-F]{24,}))\b",
+        )
+        .unwrap()
+    });
+    let re_openai_generic = RE_OPENAI_GENERIC
+        .get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{20,})\b").unwrap());
+    let re_github = RE_GITHUB.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^A-Za-z0-9])((?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}))\b",
+        )
+        .unwrap()
+    });
+    let re_gitlab = RE_GITLAB.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_-]{20,})\b").unwrap()
+    });
+    let re_npm = RE_NPM
+        .get_or_init(|| Regex::new(r"(?:^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{30,})\b").unwrap());
+    let re_aws = RE_AWS.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})\b").unwrap()
+    });
+    let re_google = RE_GOOGLE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])(AIza[0-9A-Za-z_-]{35})\b").unwrap()
+    });
+    let re_slack = RE_SLACK.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])(xox[bpas]-[0-9A-Za-z-]{10,})\b").unwrap()
+    });
+    let re_stripe = RE_STRIPE.get_or_init(|| {
+        Regex::new(r"(?:^|[^A-Za-z0-9])((?:sk|rk)_live_[0-9A-Za-z]{16,})\b").unwrap()
+    });
+    let re_pem_full = RE_PEM_FULL.get_or_init(|| {
+        Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----") // cage-allow-secret
+            .unwrap()
+    });
+    let re_pem = RE_PEM.get_or_init(|| {
+        Regex::new(
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\n|\r?\n|\s)+[A-Za-z0-9+/=]{16,})*", // cage-allow-secret
+        )
+        .unwrap()
+    });
+    let re_jwt = RE_JWT.get_or_init(|| {
+        Regex::new(
+            r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
+        )
+        .unwrap()
+    });
+    let re_bearer = RE_BEARER.get_or_init(|| {
+        Regex::new(r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#)
+            .unwrap()
+    });
+    let re_db_uri = RE_DB_URI.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#)
+            .unwrap()
+    });
+    let re_env_pwd = RE_ENV_PWD.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,}{)\]&()\[\\$]{6,})(?:\\?["'])?"#)
+            .unwrap()
+    });
+    let re_assign = RE_ASSIGN.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|[^A-Za-z0-9])(?:(?:[A-Za-z0-9_-]*[_-])?(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?)|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,}{)\]&()\[\\]{16,})((?:\\?["'])?)"#)
+            .unwrap()
+    });
+
+    let mut raw_hits: Vec<DlpMatch> = Vec::new();
+    let mut push_hit = |rule_id: &'static str, label: &'static str, start: usize, end: usize, tok: &str| {
+        let masked_preview = if label == "PEM Private Key" {
+            "[REDACTED:PEM_PRIVATE_KEY]".to_string()
+        } else {
+            mask_secret_preview(tok)
+        };
+        raw_hits.push(DlpMatch {
+            rule_id: rule_id.to_string(),
+            label: label.to_string(),
+            start,
+            end,
+            masked_preview,
+        });
+    };
+
+    for caps in re_anthropic.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "Anthropic API Key", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_openai_explicit.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "OpenAI API Key", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_openai_generic.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let s = m.as_str();
+            if s.starts_with("sk-ant-")
+                || s.starts_with("sk-proj-")
+                || s.starts_with("sk-svcacct-")
+                || re_openai_explicit.is_match(s)
+            {
+                continue;
+            }
+            let hyphen_prefixed = caps.get(0).is_some_and(|full| full.as_str().starts_with('-'));
+            let rest = s.strip_prefix("sk-").unwrap_or(s);
+            if hyphen_prefixed && rest.contains('-') && !has_hyphenated_sk_secret_signal(rest) {
+                continue;
+            }
+            let require_cx = rest.contains('-');
+            if !is_placeholder_or_benign(s, require_cx) {
+                push_hit("CAGE-010", "OpenAI API Key", m.start(), m.end(), s);
+            }
+        }
+    }
+    for caps in re_github.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "GitHub Token", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_gitlab.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "GitLab Token", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_npm.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "npm Access Token", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_aws.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let s = m.as_str();
+            if s == "AKIAIOSFODNN7EXAMPLE" || s == "AKIAI44QH8DHBEXAMPLE" {
+                continue;
+            }
+            if !is_placeholder_or_benign(s, false) {
+                push_hit("CAGE-010", "AWS Access Key", m.start(), m.end(), s);
+            }
+        }
+    }
+    for caps in re_google.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "Google API Key", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_slack.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "Slack Token", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_stripe.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-010", "Stripe Live Key", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for m in re_pem_full.find_iter(text) {
+        push_hit("CAGE-011", "PEM Private Key", m.start(), m.end(), m.as_str());
+    }
+    for m in re_pem.find_iter(text) {
+        push_hit("CAGE-011", "PEM Private Key", m.start(), m.end(), m.as_str());
+    }
+    for caps in re_jwt.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            if !is_placeholder_or_benign(m.as_str(), false) {
+                push_hit("CAGE-011", "JWT Token", m.start(), m.end(), m.as_str());
+            }
+        }
+    }
+    for caps in re_db_uri.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let pwd = m.as_str();
+            if !is_placeholder_or_benign(pwd, false) && !pwd.starts_with('$') {
+                push_hit("CAGE-012", "Database URI Credentials", m.start(), m.end(), pwd);
+            }
+        }
+    }
+    for caps in re_env_pwd.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let pwd = m.as_str();
+            if !is_placeholder_or_benign(pwd, false) {
+                push_hit("CAGE-012", "Database Password", m.start(), m.end(), pwd);
+            }
+        }
+    }
+    for caps in re_bearer.captures_iter(text) {
+        if let Some(m) = caps.get(1) {
+            let tok = m.as_str();
+            let flagged = !is_placeholder_or_benign(tok, true)
+                || (!is_placeholder_or_benign(tok, false) && is_high_entropy_alpha_token(tok));
+            if flagged {
+                push_hit("CAGE-012", "Bearer Token", m.start(), m.end(), tok);
+            }
+        }
+    }
+    for caps in re_assign.captures_iter(text) {
+        if let Some(m) = caps.get(2) {
+            let open_q = caps.get(1).map(|q| q.as_str()).unwrap_or("");
+            let close_q = caps.get(3).map(|q| q.as_str()).unwrap_or("");
+            let clean = m.as_str();
+            let is_quoted = !open_q.is_empty() && open_q == close_q;
+            if !is_quoted {
+                let after = &text[m.end()..];
+                if after.starts_with('(') || after.starts_with('[') {
+                    continue;
+                }
+            }
+            let flagged = !is_placeholder_or_benign(clean, true)
+                || (is_quoted
+                    && !is_placeholder_or_benign(clean, false)
+                    && is_high_entropy_alpha_token(clean));
+            if flagged {
+                push_hit("CAGE-012", "Inline Secret Assignment", m.start(), m.end(), clean);
+            }
+        }
+    }
+
+    // Prioritize specific rules (CAGE-010/011) over generic CAGE-012 on overlapping spans
+    let prio = |id: &str| match id {
+        "CAGE-010" => 0u8,
+        "CAGE-011" => 1u8,
+        _ => 2u8,
+    };
+    raw_hits.sort_by(|a, b| {
+        a.start
+            .cmp(&b.start)
+            .then(prio(&a.rule_id).cmp(&prio(&b.rule_id)))
+            .then(b.end.cmp(&a.end))
+    });
+
+    let mut out: Vec<DlpMatch> = Vec::new();
+    for hit in raw_hits {
+        if let Some(prev) = out.last_mut() {
+            if hit.start < prev.end {
+                if prio(&hit.rule_id) < prio(&prev.rule_id) && hit.start == prev.start {
+                    *prev = hit;
+                }
+                continue;
+            }
+        }
+        out.push(hit);
+    }
+    out
+}
+
+pub fn redact_secrets_in_text(text: &str) -> String {
+    let hits = scan_secret_dlp_hits(text);
+    if hits.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for h in hits {
+        if h.start > cursor && h.start <= text.len() {
+            out.push_str(&text[cursor..h.start]);
+        }
+        if h.start >= cursor && h.end <= text.len() {
+            out.push_str(&h.masked_preview);
+            cursor = h.end;
+        }
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
+    }
+    out
+}

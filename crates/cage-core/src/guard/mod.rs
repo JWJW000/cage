@@ -1,0 +1,267 @@
+mod budget;
+mod dlp;
+mod files;
+mod hook_eval;
+mod install;
+mod rules;
+
+#[cfg(test)]
+mod tests;
+
+pub use budget::{
+    evaluate_budget_circuit_breaker, evaluate_budget_circuit_breaker_with_session,
+    write_budget_cache_snapshot, write_budget_cache_snapshot_full,
+};
+#[allow(unused_imports)]
+pub(crate) use dlp::is_placeholder_or_benign;
+pub use dlp::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
+#[allow(unused_imports)]
+pub(crate) use files::{check_repo_protected_write_for_policy, evaluate_file_access_in_cwd};
+pub use files::evaluate_file_access;
+#[allow(unused_imports)]
+pub(crate) use hook_eval::{
+    evaluate_hook_payload_with_event_in, evaluate_permission_request_hook_in,
+};
+pub use hook_eval::{
+    evaluate_claude_hook_payload, evaluate_hook_payload_with_event,
+    evaluate_hook_payload_with_options, evaluate_permission_request_hook,
+};
+#[allow(unused_imports)]
+pub(crate) use install::{install_agent_hook_in, list_agent_hooks_in, uninstall_agent_hook_in};
+pub use install::{
+    claude_hook_status, install_agent_hook, install_cage_cli_to_path, install_cage_cli_to_path_in,
+    install_claude_hook, list_agent_hooks, resolve_cage_cli_bin, resolve_cage_cli_bin_in,
+    resolve_cage_cli_command, uninstall_agent_hook, uninstall_claude_hook,
+};
+pub use rules::{
+    add_custom_rule, delete_custom_rule, evaluate_command, evaluate_command_in_cwd,
+    list_guard_rules, set_rule_mode,
+};
+
+use crate::{CageError, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GuardDecision {
+    Allow,
+    Warn,
+    Block,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardVerdict {
+    pub decision: GuardDecision,
+    pub rule_id: Option<String>,
+    pub reason: String,
+    pub matched_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookStatus {
+    pub settings_path: String,
+    pub installed: bool,
+    pub hook_command: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentHookInfo {
+    pub agent_id: String, // "claude" | "cursor" | "gemini" | "codex"
+    pub agent_name: String,
+    pub config_path: String,
+    pub config_exists: bool,
+    pub installed: bool,
+    pub hook_command: Option<String>,
+    #[serde(default)]
+    pub hook_complete: bool,
+    #[serde(default)]
+    pub missing_events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookInstallResult {
+    pub settings_path: String,
+    pub dry_run: bool,
+    pub already_installed: bool,
+    pub backup_path: Option<String>,
+    pub hook_command: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardEvent {
+    pub timestamp: DateTime<Utc>,
+    pub tool_name: String,
+    pub decision: GuardDecision,
+    pub rule_id: Option<String>,
+    pub reason: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardRuleInfo {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub pattern: String,
+    pub default_mode: String, // "block" | "warn"
+    pub current_mode: String, // "block" | "warn" | "off"
+    pub is_custom: bool,
+}
+
+pub fn guard_events_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config").join("cage").join("guard-events.jsonl"))
+}
+
+pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
+    let path = match guard_events_path() {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    match append_guard_event_at(&path, event) {
+        Ok(()) => Ok(()),
+        Err(CageError::Io(ref io_err))
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            // Inside Seatbelt sandbox `~/.config/cage` is write-denied; relay via Desktop's
+            // hook-only `approval.sock` so security blocks are never lost.
+            let mut sanitized = event.clone();
+            sanitized.reason = redact_secrets_in_text(&event.reason);
+            sanitized.excerpt = redact_secrets_in_text(&event.excerpt);
+            if let Ok(val) = serde_json::to_value(&sanitized) {
+                if crate::approval::relay_guard_event(&val) {
+                    return Ok(());
+                }
+            }
+            Err(CageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                io_err.to_string(),
+            )))
+        }
+        Err(other) => Err(other),
+    }
+}
+
+pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<()> {
+    const MAX_GUARD_LOG_LINES: usize = 2000;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝写入符号链接护栏日志：{}",
+                path.display()
+            )));
+        }
+    }
+
+    #[cfg(unix)]
+    let _lock_file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = path.with_file_name("guard-events.jsonl.lock");
+        let lf = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?;
+        let fd = lf.as_raw_fd();
+        loop {
+            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+        lf
+    };
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(path)?;
+    let mut sanitized_event = event.clone();
+    sanitized_event.reason = redact_secrets_in_text(&event.reason);
+    sanitized_event.excerpt = redact_secrets_in_text(&event.excerpt);
+    let line = serde_json::to_string(&sanitized_event)?;
+    writeln!(file, "{line}")?;
+    drop(file);
+
+    // Keep log bounded with rotation hysteresis (2000 -> 1500) + private 0o600 atomic rename inside flock
+    // so watchers never observe a half-written file or stall permanently at count == 2000.
+    const KEEP_AFTER_ROTATE: usize = 1500;
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() > 512 * 1024 {
+            if let Ok(text) = fs::read_to_string(path) {
+                let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                if lines.len() > MAX_GUARD_LOG_LINES {
+                    let keep = &lines[lines.len() - KEEP_AFTER_ROTATE..];
+                    let rotated = format!("{}\n", keep.join("\n"));
+                    let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn count_guard_events() -> usize {
+    let path = match guard_events_path() {
+        Some(p) if p.exists() => p,
+        _ => return 0,
+    };
+    fs::read_to_string(&path)
+        .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0)
+}
+
+pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
+    if limit == 0 {
+        return vec![];
+    }
+    let path = match guard_events_path() {
+        Some(p) if p.exists() => p,
+        _ => return vec![],
+    };
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(_) => return vec![],
+    };
+    let mut events: Vec<GuardEvent> = Vec::with_capacity(limit.min(64));
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<GuardEvent>(trimmed) {
+            events.push(ev);
+            if events.len() >= limit {
+                break;
+            }
+        }
+    }
+    events
+}
+
+fn truncate_excerpt(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}

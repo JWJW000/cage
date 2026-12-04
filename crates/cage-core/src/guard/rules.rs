@@ -1,0 +1,611 @@
+use super::dlp::{redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
+use super::files::normalize_lexical_path;
+use super::{GuardDecision, GuardRuleInfo, GuardVerdict};
+use crate::config::{load_config, save_config, CageConfig, CustomGuardRule};
+use crate::{CageError, Result};
+use regex::Regex;
+use std::path::{Path, PathBuf};
+
+pub(super) struct BuiltinRule {
+    id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    default_decision: GuardDecision,
+    pattern: &'static str,
+    reason: &'static str,
+}
+
+pub(super) const COMMAND_RULES: &[BuiltinRule] = &[
+    BuiltinRule {
+        id: "CAGE-001",
+        name: "高危递归删除拦截",
+        description: "阻断 rm -rf 指向根目录、主目录、通配符或 ~/.ssh / ~/.aws / ~/.claude",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)\brm\s+-[a-z]*[rf][a-z]*\s+(/($|\s)|~/?($|\s)|\$HOME/?($|\s)|\*|\.\.?/?($|\s)|~/.ssh|~/.aws|~/.claude)",
+        reason: "已拦截高危递归删除命令 · 指向系统根目录、主目录、通配符或凭据目录",
+    },
+    BuiltinRule {
+        id: "CAGE-002",
+        name: "数据库破坏与清库拦截",
+        description: "阻断 DROP DATABASE/TABLE、TRUNCATE TABLE、prisma reset --force 与 supabase db reset",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)\b(drop\s+(database|table|schema)|truncate\s+table|prisma\s+migrate\s+reset\s+--force|supabase\s+db\s+reset)\b",
+        reason: "已拦截破坏性数据库清库/删表指令。",
+    },
+    BuiltinRule {
+        id: "CAGE-003",
+        name: "云端生产资源/卷销毁拦截",
+        description: "阻断 railway volume delete / volumeDelete / fly destroy / terraform destroy / s3 rb --force",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)(volumeDelete|railway\s+volume\s+delete|fly(\s+apps)?\s+destroy|terraform\s+destroy|aws\s+s3\s+rb\s+.*--force|kubectl\s+delete\s+(ns|namespace))",
+        reason: "已拦截云端生产卷或集群销毁操作",
+    },
+    BuiltinRule {
+        id: "CAGE-004",
+        name: "私钥与 .env 网络外传拦截",
+        description: "阻断 curl / wget / nc 外传 .env、SSH/GPG 私钥、云凭据、Cage 配置及 AI 认证配置文件",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)(curl|wget|nc|ncat|http)\b.*(\.env\b|\.ssh/|\.gnupg/|~/\.gnupg\b|/\.gnupg\b|\.aws/credentials|\.claude\.json|\.claude/\.credentials\.json|\.config/cage/|\.local/share/opencode/auth\.json|~/\.netrc\b|/\.netrc\b|~/\.codex/auth\.json|/\.codex/auth\.json|@\.codex/auth\.json|~/\.gemini/oauth_creds\.json|/\.gemini/oauth_creds\.json|@\.gemini/oauth_creds\.json|~/\.config/gh/hosts\.yml|/\.config/gh/hosts\.yml|@\.config/gh/hosts\.yml|~/\.kube/config|/\.kube/config|@\.kube/config|~/\.docker/config\.json|/\.docker/config\.json|@\.docker/config\.json|~/\.git-credentials|/\.git-credentials|@\.git-credentials|id_rsa|id_ed25519)",
+        reason: "已拦截疑似将本地凭据或 .env 外传到外部网络的命令。",
+    },
+    BuiltinRule {
+        id: "CAGE-005",
+        name: "凭据文件直读拦截",
+        description: "阻断命令行直接读取或复制 SSH/GPG 私钥、AWS 凭据、Cage 配置、Claude/Codex/OpenCode 认证凭据、.kube/config 与 .netrc",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)\b(cat|less|more|head|tail|cp|mv|scp|tar|zip|base64)\b.*(~/\.ssh/id_|/\.ssh/id_|~/\.gnupg|/\.gnupg|~/\.aws/credentials|/\.aws/credentials|~/\.claude\.json|/\.claude\.json|~/\.claude/\.credentials\.json|/\.claude/\.credentials\.json|\.config/cage/|\.local/share/opencode/auth\.json|~/\.netrc|/\.netrc|~/\.codex/auth\.json|/\.codex/auth\.json|~/\.gemini/oauth_creds\.json|/\.gemini/oauth_creds\.json|~/\.config/gh/hosts\.yml|/\.config/gh/hosts\.yml|~/\.kube/config|/\.kube/config|~/\.docker/config\.json|/\.docker/config\.json|~/\.git-credentials|/\.git-credentials)",
+        reason: "已拦截对私钥或敏感 AI 凭据文件的直接读取/拷贝操作。",
+    },
+    BuiltinRule {
+        id: "CAGE-006",
+        name: "远程脚本直 piped 执行拦截",
+        description: "阻断 curl ... | bash / wget ... | sh 等未审计远程脚本执行",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)(curl|wget)\s+[^\n|]+\|\s*(sudo\s+)?(sh|bash|zsh)\b",
+        reason: "已拦截通过管道直接执行远程脚本",
+    },
+    BuiltinRule {
+        id: "CAGE-007",
+        name: "Git 强推与硬重置保护",
+        description: "拦截或告警 git push --force、git reset --hard 与 git clean -fdx",
+        default_decision: GuardDecision::Warn,
+        pattern: r"(?i)\bgit\s+(push\s+.*(--force|-f)\b|reset\s+--hard\b|clean\s+-[a-z]*f[a-z]*d)",
+        reason: "检测到可能覆盖提交历史或工作区的 Git 强推/硬重置操作。",
+    },
+    BuiltinRule {
+        id: "CAGE-008",
+        name: ".env 敏感环境变量访问告警",
+        description: "当 Agent 读取或修改真实 .env 文件时触发告警 · 放行 .env.example 等模板",
+        default_decision: GuardDecision::Warn,
+        pattern: r"(?i)(?:^|[\s/])\.env(?:\.[a-z0-9_\-]+)?(?:$|\s)",
+        reason: "Agent 正在访问真实 .env 环境变量文件，请确认不会泄露密钥。",
+    },
+    BuiltinRule {
+        id: "CAGE-009",
+        name: "护栏配置防篡改自保护",
+        description: "阻断 Agent 自行修改 ~/.claude/settings*.json、~/.cursor/hooks.json、~/.codex/hooks.json、~/.codex/config.toml、~/.config/cage/ 或 .cage.toml 绕过安全护栏",
+        default_decision: GuardDecision::Block,
+        pattern: r#"(?i)(?:>>?|\b(?:sed\s+-i|tee|rm|mv|cp|ln|truncate|dd|python(?:\d+(?:\.\d+)*)?|perl|ruby|node)\b).*(\.claude/settings(?:\.local)?\.json|\.cursor/hooks\.json|\.codex/(?:hooks\.json|config\.toml)|\.gemini/settings\.json|\.config/cage/|(?:^|[\s/'"])\.cage\.toml\b)"#,
+        reason: "已拦截 Agent 修改护栏钩子或策略文件的企图。",
+    },
+    BuiltinRule {
+        id: "CAGE-010",
+        name: "AI 与云服务密钥防护",
+        description: "阻断 Anthropic、OpenAI、GitHub、GitLab、npm、AWS、Google、Slack、Stripe 等 API 密钥外泄",
+        default_decision: GuardDecision::Block,
+        pattern: r"(?i)\b(sk-ant-|sk-proj-|sk-svcacct-|sk-[A-Za-z0-9_-]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{30,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z]{16,})\b",
+        reason: "检测到疑似云服务或模型密钥，已阻止本次操作。",
+    },
+    BuiltinRule {
+        id: "CAGE-011",
+        name: "私钥与签名令牌防护",
+        description: "阻断 PEM 私钥块与 JWT 签名令牌写入或外传",
+        default_decision: GuardDecision::Block,
+        pattern: r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", // cage-allow-secret
+        reason: "检测到疑似私钥内容或签名令牌，已阻止本次操作。",
+    },
+    BuiltinRule {
+        id: "CAGE-012",
+        name: "内联凭据赋值防护",
+        description: "阻断命令行、文件或 MCP 参数中的明文 Bearer 令牌与密钥赋值",
+        default_decision: GuardDecision::Block,
+        pattern: r#"(?i)\b(?:Authorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*Bearer\s+[A-Za-z0-9._~+/=-]{16,}|(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|tokens?)\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?(?:\s*Bearer\s+)?[^\s"';,}{)\]&()\[\\]{16,})"#,
+        reason: "检测到疑似内联明文凭据或 Bearer 令牌，已阻止本次操作。",
+    },
+];
+
+pub(super) static COMPILED_COMMAND_RULES: std::sync::OnceLock<Vec<(&'static BuiltinRule, Regex)>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn compiled_command_rules() -> &'static [(&'static BuiltinRule, Regex)] {
+    COMPILED_COMMAND_RULES
+        .get_or_init(|| {
+            COMMAND_RULES
+                .iter()
+                .filter_map(|r| {
+                    // CAGE-008 is evaluated by evaluate_file_access; CAGE-010..012 are evaluated by scan_secret_dlp_hits
+                    if matches!(r.id, "CAGE-008" | "CAGE-010" | "CAGE-011" | "CAGE-012") {
+                        return None;
+                    }
+                    Regex::new(r.pattern).ok().map(|re| (r, re))
+                })
+                .collect()
+        })
+        .as_slice()
+}
+
+pub(super) fn is_path_in_trusted_dirs(path_or_cwd: &str, trusted_dirs: &[String]) -> bool {
+    if path_or_cwd.trim().is_empty() || trusted_dirs.is_empty() {
+        return false;
+    }
+    let home = dirs::home_dir()
+        .map(|h| h.display().to_string())
+        .unwrap_or_default();
+    let norm = |s: &str| -> String {
+        let expanded = if let Some(rest) = s.strip_prefix("~/") {
+            format!("{home}/{rest}")
+        } else {
+            s.to_string()
+        };
+        expanded.trim_end_matches('/').to_string()
+    };
+    let target = norm(path_or_cwd);
+    trusted_dirs.iter().any(|td| {
+        let base = norm(td);
+        !base.is_empty() && (target == base || target.starts_with(&format!("{base}/")))
+    })
+}
+
+pub(super) fn effective_decision(rule_id: &str, default: GuardDecision, overrides: &std::collections::HashMap<String, String>) -> Option<GuardDecision> {
+    match overrides.get(rule_id).map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("block") => Some(GuardDecision::Block),
+        Some("warn") => Some(GuardDecision::Warn),
+        Some("off") => None,
+        _ => Some(default),
+    }
+}
+
+pub fn list_guard_rules() -> Vec<GuardRuleInfo> {
+    let cfg = load_config();
+    let mut out = Vec::new();
+
+    for r in COMMAND_RULES {
+        let def_str = match r.default_decision {
+            GuardDecision::Block => "block",
+            GuardDecision::Warn => "warn",
+            GuardDecision::Allow => "off",
+        };
+        let cur = cfg
+            .rule_overrides
+            .get(r.id)
+            .cloned()
+            .unwrap_or_else(|| def_str.to_string());
+        out.push(GuardRuleInfo {
+            id: r.id.into(),
+            name: r.name.into(),
+            description: r.description.into(),
+            pattern: r.pattern.into(),
+            default_mode: def_str.into(),
+            current_mode: cur,
+            is_custom: false,
+        });
+    }
+
+    for cr in &cfg.custom_rules {
+        let cur = if !cr.enabled {
+            "off".to_string()
+        } else {
+            cr.decision.clone()
+        };
+        out.push(GuardRuleInfo {
+            id: cr.id.clone(),
+            name: cr.name.clone(),
+            description: cr.reason.clone(),
+            pattern: cr.pattern.clone(),
+            default_mode: cr.decision.clone(),
+            current_mode: cur,
+            is_custom: true,
+        });
+    }
+
+    out
+}
+
+pub fn set_rule_mode(rule_id: &str, mode: &str) -> Result<Vec<GuardRuleInfo>> {
+    let clean_mode = mode.trim().to_ascii_lowercase();
+    if !matches!(clean_mode.as_str(), "block" | "warn" | "off") {
+        return Err(CageError::SafetyBlocked(format!("不支持的规则模式: {mode}")));
+    }
+    let mut cfg = load_config();
+    if let Some(cr) = cfg.custom_rules.iter_mut().find(|r| r.id == rule_id) {
+        if clean_mode == "off" {
+            cr.enabled = false;
+        } else {
+            cr.enabled = true;
+            cr.decision = clean_mode;
+        }
+    } else {
+        cfg.rule_overrides.insert(rule_id.to_string(), clean_mode);
+    }
+    save_config(&cfg)?;
+    Ok(list_guard_rules())
+}
+
+pub fn add_custom_rule(name: &str, pattern: &str, decision: &str, reason: &str) -> Result<Vec<GuardRuleInfo>> {
+    let p = pattern.trim();
+    if p.is_empty() {
+        return Err(CageError::SafetyBlocked("正则表达式不能为空".into()));
+    }
+    Regex::new(p).map_err(|e| CageError::SafetyBlocked(format!("无效正则表达式: {e}")))?;
+
+    let dec = if decision.eq_ignore_ascii_case("warn") {
+        "warn"
+    } else {
+        "block"
+    };
+    let mut cfg = load_config();
+    let next_num = cfg.custom_rules.len() + 1;
+    let id = format!("CUSTOM-{next_num:03}");
+    cfg.custom_rules.push(CustomGuardRule {
+        id,
+        name: if name.trim().is_empty() { "自定义拦截规则".into() } else { name.trim().into() },
+        pattern: p.into(),
+        decision: dec.into(),
+        reason: if reason.trim().is_empty() { "命中用户自定义安全规则。".into() } else { reason.trim().into() },
+        enabled: true,
+    });
+    save_config(&cfg)?;
+    Ok(list_guard_rules())
+}
+
+pub fn delete_custom_rule(rule_id: &str) -> Result<Vec<GuardRuleInfo>> {
+    let mut cfg = load_config();
+    cfg.custom_rules.retain(|r| r.id != rule_id);
+    save_config(&cfg)?;
+    Ok(list_guard_rules())
+}
+
+pub(super) fn rule_reason(rule_id: &str) -> &'static str {
+    COMMAND_RULES
+        .iter()
+        .find(|r| r.id == rule_id)
+        .map(|r| r.reason)
+        .unwrap_or("检测到疑似敏感凭据，已触发安全策略。")
+}
+
+pub(super) fn coalesce_shell_continuations_and_quotes(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 2;
+                continue;
+            }
+            if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                i += 3;
+                continue;
+            }
+        }
+        folded.push(chars[i]);
+        i += 1;
+    }
+
+    let fchars: Vec<char> = folded.chars().collect();
+    let mut out = String::with_capacity(folded.len());
+    let mut j = 0;
+    let is_left_delim = |c: char| c.is_whitespace() || matches!(c, ':' | '=' | ',' | '(' | '[' | '{' | ';');
+    let is_right_delim = |c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | ')' | ';' | '\n' | '\r');
+    while j < fchars.len() {
+        if j + 1 < fchars.len()
+            && matches!(fchars[j], '\'' | '"')
+            && matches!(fchars[j + 1], '\'' | '"')
+        {
+            let prev_is_delim = j == 0 || is_left_delim(fchars[j - 1]);
+            let next_is_delim = j + 2 >= fchars.len() || is_right_delim(fchars[j + 2]);
+            // Skip collapsing empty string literals like `"token": ""`
+            if !(prev_is_delim && next_is_delim) {
+                j += 2;
+                continue;
+            }
+        }
+        out.push(fchars[j]);
+        j += 1;
+    }
+    out
+}
+
+pub(super) fn normalize_shell_words(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        match quote {
+            None => {
+                if ch == '\\' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                        i += 3;
+                        continue;
+                    }
+                    if i + 1 < chars.len() {
+                        out.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                    i += 1;
+                    continue;
+                }
+                out.push(ch);
+                i += 1;
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    out.push(ch);
+                }
+                i += 1;
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\n' {
+                        i += 2;
+                        continue;
+                    }
+                    if i + 2 < chars.len() && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                        i += 3;
+                        continue;
+                    }
+                    if i + 1 < chars.len()
+                        && matches!(chars[i + 1], '"' | '\\' | '$' | '`')
+                    {
+                        out.push(chars[i + 1]);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if ch == '"' {
+                    quote = None;
+                } else {
+                    out.push(ch);
+                }
+                i += 1;
+            }
+            Some(_) => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn normalize_command_paths(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (idx, tok) in text.split_whitespace().enumerate() {
+        if idx > 0 {
+            out.push(' ');
+        }
+        if tok.contains('/') || tok.contains('\\') {
+            out.push_str(&normalize_lexical_path(tok));
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
+pub(super) fn evaluate_secret_dlp_hits_with_cfg(hits: Vec<DlpMatch>, cfg: &CageConfig) -> Option<GuardVerdict> {
+    if hits.is_empty() {
+        return None;
+    }
+
+    let mut first_warn: Option<GuardVerdict> = None;
+    for hit in hits {
+        let Some(dec) = effective_decision(&hit.rule_id, GuardDecision::Block, &cfg.rule_overrides) else {
+            continue;
+        };
+        let verdict = GuardVerdict {
+            decision: dec,
+            rule_id: Some(hit.rule_id.clone()),
+            reason: format!("{} · {}", rule_reason(&hit.rule_id), hit.label),
+            matched_excerpt: Some(hit.masked_preview),
+        };
+        if dec == GuardDecision::Block {
+            return Some(verdict);
+        }
+        if first_warn.is_none() {
+            first_warn = Some(verdict);
+        }
+    }
+    first_warn
+}
+
+pub(super) fn evaluate_secret_dlp_with_cfg(text: &str, cfg: &CageConfig) -> Option<GuardVerdict> {
+    let mut first_warn: Option<GuardVerdict> = None;
+    if let Some(v) = evaluate_secret_dlp_hits_with_cfg(scan_secret_dlp_hits(text), cfg) {
+        if v.decision == GuardDecision::Block {
+            return Some(v);
+        }
+        first_warn = Some(v);
+    }
+
+    let coalesced = coalesce_shell_continuations_and_quotes(text);
+    if coalesced != text {
+        if let Some(v) = evaluate_secret_dlp_hits_with_cfg(scan_secret_dlp_hits(&coalesced), cfg) {
+            if v.decision == GuardDecision::Block {
+                return Some(v);
+            }
+            if first_warn.is_none() {
+                first_warn = Some(v);
+            }
+        }
+    }
+
+    first_warn
+}
+
+pub fn evaluate_command(command: &str) -> GuardVerdict {
+    evaluate_command_in_cwd(command, None)
+}
+
+pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict {
+    let cfg = load_config();
+    let repo_policy = cwd
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|c| crate::policy::load_effective_policy_for_cwd(Path::new(c)));
+    evaluate_command_with_ctx(command, cwd, &cfg, repo_policy.as_ref())
+}
+
+pub(super) fn evaluate_command_with_ctx(
+    command: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+    repo_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> GuardVerdict {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return GuardVerdict {
+            decision: GuardDecision::Allow,
+            rule_id: None,
+            reason: "空命令".into(),
+            matched_excerpt: None,
+        };
+    }
+
+    let in_trusted = cwd
+        .map(|c| is_path_in_trusted_dirs(c, &cfg.trusted_dirs))
+        .unwrap_or(false);
+    let mut first_warn: Option<GuardVerdict> = None;
+
+    let path_norm_raw = normalize_command_paths(trimmed);
+    let shell_norm = normalize_shell_words(trimmed);
+    let path_norm_shell = normalize_command_paths(&shell_norm);
+    let mut cmd_variants: Vec<&str> = vec![trimmed];
+    for cand in [
+        path_norm_raw.as_str(),
+        shell_norm.as_str(),
+        path_norm_shell.as_str(),
+    ] {
+        if !cmd_variants.contains(&cand) {
+            cmd_variants.push(cand);
+        }
+    }
+
+    for (rule, re) in compiled_command_rules() {
+        let Some(dec) = effective_decision(rule.id, rule.default_decision, &cfg.rule_overrides) else {
+            continue;
+        };
+        if let Some(m) = cmd_variants.iter().find_map(|cand| re.find(cand)) {
+            if dec == GuardDecision::Warn && in_trusted {
+                continue;
+            }
+            let verdict = GuardVerdict {
+                decision: dec,
+                rule_id: Some(rule.id.to_string()),
+                reason: rule.reason.to_string(),
+                matched_excerpt: Some(redact_secrets_in_text(m.as_str())),
+            };
+            if dec == GuardDecision::Block {
+                return verdict;
+            }
+            if first_warn.is_none() {
+                first_warn = Some(verdict);
+            }
+        }
+    }
+
+    for cand in [trimmed, shell_norm.as_str()] {
+        if let Some(dlp_verdict) = evaluate_secret_dlp_with_cfg(cand, cfg) {
+            if dlp_verdict.decision == GuardDecision::Block {
+                return dlp_verdict;
+            }
+            if first_warn.is_none() {
+                first_warn = Some(dlp_verdict);
+            }
+        }
+    }
+
+    for cr in &cfg.custom_rules {
+        if !cr.enabled {
+            continue;
+        }
+        let dec = if cr.decision == "warn" {
+            GuardDecision::Warn
+        } else {
+            GuardDecision::Block
+        };
+        if let Ok(re) = Regex::new(&cr.pattern) {
+            let matched = [trimmed, shell_norm.as_str()]
+                .iter()
+                .find_map(|cand| re.find(cand));
+            if let Some(m) = matched {
+                if dec == GuardDecision::Warn && in_trusted {
+                    continue;
+                }
+                let verdict = GuardVerdict {
+                    decision: dec,
+                    rule_id: Some(cr.id.clone()),
+                    reason: cr.reason.clone(),
+                    matched_excerpt: Some(redact_secrets_in_text(m.as_str())),
+                };
+                if dec == GuardDecision::Block {
+                    return verdict;
+                }
+                if first_warn.is_none() {
+                    first_warn = Some(verdict);
+                }
+            }
+        }
+    }
+
+    if let Some((_, spec, _)) = repo_policy {
+        for pat in &spec.blocked_command_patterns {
+            let trimmed_pat = pat.trim();
+            if trimmed_pat.is_empty() {
+                continue;
+            }
+            let matched = regex::RegexBuilder::new(trimmed_pat)
+                .size_limit(256 * 1024)
+                .build()
+                .ok()
+                .and_then(|re| {
+                    cmd_variants
+                        .iter()
+                        .find_map(|cand| re.find(cand).map(|m| m.as_str().to_string()))
+                })
+                .or_else(|| {
+                    cmd_variants
+                        .iter()
+                        .any(|cand| cand.contains(trimmed_pat))
+                        .then(|| trimmed_pat.to_string())
+                });
+            if let Some(excerpt) = matched {
+                return GuardVerdict {
+                    decision: GuardDecision::Block,
+                    rule_id: Some("REPO-POLICY-BLOCK".into()),
+                    reason: format!("命中仓级策略 .cage.toml 拦截规则：{trimmed_pat}"),
+                    matched_excerpt: Some(redact_secrets_in_text(&excerpt)),
+                };
+            }
+        }
+    }
+
+    first_warn.unwrap_or(GuardVerdict {
+        decision: GuardDecision::Allow,
+        rule_id: None,
+        reason: "未命中高危破坏或凭据窃取规则，安全放行。".into(),
+        matched_excerpt: None,
+    })
+}

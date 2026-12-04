@@ -1,0 +1,1166 @@
+use super::budget::{
+    cached_budget_spend_snapshot_full, estimate_transcript_cost_usd,
+    evaluate_budget_circuit_breaker_with_session,
+};
+use super::dlp::redact_secrets_in_text;
+use super::files::{
+    check_repo_allowed_mcp, check_target_repo_protected_write, evaluate_file_access_with_cfg,
+    extract_mcp_server_and_tool, normalize_lexical_path,
+};
+use super::rules::{
+    evaluate_command_with_ctx, evaluate_secret_dlp_with_cfg, normalize_shell_words,
+};
+use super::{
+    append_guard_event, append_guard_event_at, truncate_excerpt, GuardDecision, GuardEvent,
+    GuardVerdict,
+};
+use crate::config::{load_config, CageConfig};
+use crate::Result;
+use chrono::Utc;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+pub(super) fn evaluate_apply_patch(
+    patch_text: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+    repo_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> (GuardVerdict, String) {
+    let mut first_warn: Option<(GuardVerdict, String)> = None;
+    let mut added_lines: Vec<&str> = Vec::new();
+    let mut in_add_file = false;
+
+    for line in patch_text.lines() {
+        let trimmed = line.trim();
+        let target = trimmed
+            .strip_prefix("*** Update File:")
+            .or_else(|| trimmed.strip_prefix("*** Add File:"))
+            .or_else(|| trimmed.strip_prefix("*** Delete File:"))
+            .or_else(|| trimmed.strip_prefix("*** Move to:"))
+            .map(|s| s.trim());
+        if let Some(path) = target {
+            in_add_file = trimmed.starts_with("*** Add File:");
+            if path.is_empty() {
+                continue;
+            }
+            let norm_path = normalize_lexical_path(path);
+            let v = evaluate_file_access_with_cfg(&norm_path, cwd, cfg);
+            if v.decision == GuardDecision::Block {
+                return (v, truncate_excerpt(&norm_path, 120));
+            }
+            if let Some(pv) = check_target_repo_protected_write(&norm_path, cwd, repo_policy) {
+                return (pv, truncate_excerpt(&norm_path, 120));
+            }
+            if v.decision == GuardDecision::Warn && first_warn.is_none() {
+                first_warn = Some((v, truncate_excerpt(&norm_path, 120)));
+            }
+            continue;
+        }
+        if trimmed.starts_with("*** ") {
+            in_add_file = false;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            if !line.starts_with("+++") {
+                added_lines.push(rest);
+            }
+        } else if in_add_file && !trimmed.starts_with("@@") && !line.starts_with('-') {
+            added_lines.push(line);
+        }
+    }
+
+    if !added_lines.is_empty() {
+        let joined = added_lines.join("\n");
+        if let Some(v) = evaluate_secret_dlp_with_cfg(&joined, cfg) {
+            let ex = v
+                .matched_excerpt
+                .clone()
+                .unwrap_or_else(|| "apply_patch".into());
+            if v.decision == GuardDecision::Block {
+                return (v, ex);
+            }
+            if first_warn.is_none() {
+                first_warn = Some((v, ex));
+            }
+        }
+    }
+
+    if let Some(w) = first_warn {
+        return w;
+    }
+    (
+        GuardVerdict {
+            decision: GuardDecision::Allow,
+            rule_id: None,
+            reason: "补丁目标位于安全工作区内。".into(),
+            matched_excerpt: None,
+        },
+        String::new(),
+    )
+}
+
+pub(super) fn collect_json_dlp_inputs_depth(
+    val: &Value,
+    parent_key: Option<&str>,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !s.is_empty() {
+                out.push(s.clone());
+                if let Some(k) = parent_key {
+                    let k_trimmed = k.trim();
+                    let s_trimmed = s.trim();
+                    if !k_trimmed.is_empty() && !s_trimmed.is_empty() {
+                        out.push(format!("\"{k_trimmed}\": \"{s_trimmed}\""));
+                    }
+                }
+                let st = s.trim();
+                if (st.starts_with('{') && st.ends_with('}'))
+                    || (st.starts_with('[') && st.ends_with(']'))
+                {
+                    if let Ok(nested) = serde_json::from_str::<Value>(st) {
+                        collect_json_dlp_inputs_depth(&nested, parent_key, depth + 1, out);
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_json_dlp_inputs_depth(item, parent_key, depth + 1, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                collect_json_dlp_inputs_depth(v, Some(k.as_str()), depth + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn collect_json_dlp_inputs(val: &Value, parent_key: Option<&str>, out: &mut Vec<String>) {
+    collect_json_dlp_inputs_depth(val, parent_key, 0, out);
+}
+
+pub(super) fn evaluate_file_tool_with_dlp(
+    tool_name: &str,
+    input: &Value,
+    path: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+    repo_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> (GuardVerdict, String) {
+    let path_verdict = evaluate_file_access_with_cfg(path, cwd, cfg);
+    if path_verdict.decision == GuardDecision::Block {
+        return (path_verdict, truncate_excerpt(path, 120));
+    }
+
+    let is_write_tool = !matches!(tool_name, "Read" | "read_file");
+    if is_write_tool {
+        if let Some(pv) = check_target_repo_protected_write(path, cwd, repo_policy) {
+            return (pv, truncate_excerpt(path, 120));
+        }
+    }
+
+    let mut texts: Vec<&str> = Vec::new();
+    match tool_name {
+        "Write" | "write_file" | "create_file" | "write_to_file" => {
+            if let Some(c) = input
+                .get("content")
+                .or_else(|| input.get("CodeContent"))
+                .or_else(|| input.get("code_content"))
+                .and_then(|v| v.as_str())
+            {
+                texts.push(c);
+            }
+        }
+        "NotebookEdit" | "notebook_edit" => {
+            if let Some(n) = input
+                .get("new_source")
+                .or_else(|| input.get("content"))
+                .and_then(|v| v.as_str())
+            {
+                texts.push(n);
+            }
+        }
+        "Edit" | "edit_file" | "replace" | "replace_file_content" => {
+            if let Some(n) = input
+                .get("new_string")
+                .or_else(|| input.get("new_text"))
+                .or_else(|| input.get("newText"))
+                .or_else(|| input.get("replacement"))
+                .or_else(|| input.get("ReplacementContent"))
+                .or_else(|| input.get("replacement_content"))
+                .and_then(|v| v.as_str())
+            {
+                texts.push(n);
+            }
+        }
+        "MultiEdit" => {
+            if let Some(arr) = input.get("edits").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(n) = item
+                        .get("new_string")
+                        .or_else(|| item.get("new_text"))
+                        .or_else(|| item.get("newText"))
+                        .or_else(|| item.get("replacement"))
+                        .or_else(|| item.get("ReplacementContent"))
+                        .or_else(|| item.get("replacement_content"))
+                        .and_then(|v| v.as_str())
+                    {
+                        texts.push(n);
+                    }
+                }
+            }
+        }
+        "multi_replace_file_content" => {
+            if let Some(arr) = input
+                .get("ReplacementChunks")
+                .or_else(|| input.get("replacement_chunks"))
+                .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(n) = item
+                        .get("ReplacementContent")
+                        .or_else(|| item.get("replacement_content"))
+                        .or_else(|| item.get("new_string"))
+                        .or_else(|| item.get("replacement"))
+                        .and_then(|v| v.as_str())
+                    {
+                        texts.push(n);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    if !texts.is_empty() {
+        let mut first_warn = if path_verdict.decision == GuardDecision::Warn {
+            Some((path_verdict.clone(), truncate_excerpt(path, 120)))
+        } else {
+            None
+        };
+        for txt in texts {
+            if let Some(v) = evaluate_secret_dlp_with_cfg(txt, cfg) {
+                let ex = v
+                    .matched_excerpt
+                    .clone()
+                    .unwrap_or_else(|| truncate_excerpt(path, 120));
+                if v.decision == GuardDecision::Block {
+                    return (v, ex);
+                }
+                if first_warn.is_none() {
+                    first_warn = Some((v, ex));
+                }
+            }
+            let trimmed = txt.trim();
+            if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                    let mut json_candidates = Vec::new();
+                    collect_json_dlp_inputs(&parsed, None, &mut json_candidates);
+                    for candidate in &json_candidates {
+                        if let Some(v) = evaluate_secret_dlp_with_cfg(candidate, cfg) {
+                            let ex = v
+                                .matched_excerpt
+                                .clone()
+                                .unwrap_or_else(|| truncate_excerpt(path, 120));
+                            if v.decision == GuardDecision::Block {
+                                return (v, ex);
+                            }
+                            if first_warn.is_none() {
+                                first_warn = Some((v, ex));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(w) = first_warn {
+            return w;
+        }
+    }
+
+    (path_verdict, truncate_excerpt(path, 120))
+}
+
+pub(super) fn evaluate_mcp_tool_args_with_dlp(
+    tool_name: &str,
+    args_val: &Value,
+    cfg: &CageConfig,
+) -> (GuardVerdict, String) {
+    let mut candidates = Vec::new();
+    collect_json_dlp_inputs(args_val, None, &mut candidates);
+    let mut first_warn: Option<(GuardVerdict, String)> = None;
+
+    for candidate in &candidates {
+        if let Some(v) = evaluate_secret_dlp_with_cfg(candidate, cfg) {
+            let ex = v.matched_excerpt.clone().unwrap_or_default();
+            if v.decision == GuardDecision::Block {
+                return (v, ex);
+            }
+            if first_warn.is_none() {
+                first_warn = Some((v, ex));
+            }
+        }
+    }
+
+    if let Some(w) = first_warn {
+        return w;
+    }
+
+    (
+        GuardVerdict {
+            decision: GuardDecision::Allow,
+            rule_id: None,
+            reason: format!("工具 '{tool_name}' 放行。"),
+            matched_excerpt: None,
+        },
+        String::new(),
+    )
+}
+
+pub fn evaluate_claude_hook_payload(raw_stdin: &str) -> Result<(bool, Option<String>, GuardVerdict)> {
+    evaluate_hook_payload_with_options(raw_stdin, true)
+}
+
+pub fn evaluate_hook_payload_with_options(
+    raw_stdin: &str,
+    log_events: bool,
+) -> Result<(bool, Option<String>, GuardVerdict)> {
+    evaluate_hook_payload_with_event(raw_stdin, None, log_events)
+}
+
+pub fn evaluate_hook_payload_with_event(
+    raw_stdin: &str,
+    event_hint: Option<&str>,
+    log_events: bool,
+) -> Result<(bool, Option<String>, GuardVerdict)> {
+    evaluate_hook_payload_with_event_in(raw_stdin, event_hint, log_events, None)
+}
+
+pub(super) struct HookRuleEval {
+    payload: Value,
+    effective_tool: String,
+    is_cursor_hook: bool,
+    effective_event_name: String,
+    pub(super) verdict: GuardVerdict,
+    raw_excerpt: String,
+}
+
+pub(super) fn evaluate_hook_rules_core(
+    raw_stdin: &str,
+    event_hint: Option<&str>,
+    cfg: &CageConfig,
+) -> Result<HookRuleEval> {
+    let payload: Value = if raw_stdin.trim().is_empty() && event_hint.is_some() {
+        json!({})
+    } else {
+        serde_json::from_str(raw_stdin)?
+    };
+    let cwd_owned: Option<String> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .get("workspace_roots")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find_map(|x| x.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.display().to_string())
+        });
+    let cwd = cwd_owned.as_deref();
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("tool"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let hook_event_name = payload
+        .get("hook_event_name")
+        .and_then(|v| v.as_str())
+        .or(event_hint);
+    let is_cursor_shell = tool_name.is_empty()
+        && payload.get("command").and_then(|v| v.as_str()).is_some();
+    let is_cursor_hook = is_cursor_shell
+        || payload.get("conversation_id").is_some()
+        || matches!(
+            hook_event_name,
+            Some("beforeShellExecution" | "beforeMCPExecution" | "stop")
+        );
+    let effective_event_name = hook_event_name.unwrap_or("PreToolUse").to_string();
+    let repo_policy = cwd.and_then(|c| crate::policy::load_effective_policy_for_cwd(Path::new(c)));
+
+    let (effective_tool, mut verdict, raw_excerpt) = if is_cursor_shell {
+        let cmd = payload.get("command").and_then(|v| v.as_str()).unwrap_or("");
+        (
+            "Cursor:beforeShellExecution".to_string(),
+            evaluate_command_with_ctx(cmd, cwd, cfg, repo_policy.as_ref()),
+            cmd.to_string(),
+        )
+    } else {
+        let input = payload
+            .get("tool_input")
+            .or_else(|| payload.get("arguments"))
+            .or_else(|| payload.get("input"))
+            .unwrap_or(&Value::Null);
+        let (v, ex) = match tool_name {
+            "Bash" | "bash" | "shell" | "run_command" | "run_shell_command" => {
+                let cmd = input
+                    .get("command")
+                    .or_else(|| input.get("cmd"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                (
+                    evaluate_command_with_ctx(cmd, cwd, cfg, repo_policy.as_ref()),
+                    cmd.to_string(),
+                )
+            }
+            "Read"
+            | "read_file"
+            | "Write"
+            | "write_file"
+            | "create_file"
+            | "write_to_file"
+            | "Edit"
+            | "edit_file"
+            | "MultiEdit"
+            | "replace"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "NotebookEdit"
+            | "notebook_edit" => {
+                let path = input
+                    .get("file_path")
+                    .or_else(|| input.get("path"))
+                    .or_else(|| input.get("notebook_path"))
+                    .or_else(|| input.get("TargetFile"))
+                    .or_else(|| input.get("target_file"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                evaluate_file_tool_with_dlp(tool_name, input, path, cwd, cfg, repo_policy.as_ref())
+            }
+            "apply_patch" | "ApplyPatch" => {
+                let patch = input
+                    .as_str()
+                    .or_else(|| input.get("input").and_then(|v| v.as_str()))
+                    .or_else(|| input.get("patch").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                evaluate_apply_patch(patch, cwd, cfg, repo_policy.as_ref())
+            }
+            _ if tool_name.starts_with("mcp__")
+                || tool_name.starts_with("mcp_")
+                || tool_name.eq_ignore_ascii_case("use_mcp_tool")
+                || tool_name.eq_ignore_ascii_case("call_mcp_tool")
+                || payload.get("arguments").is_some()
+                || input.get("arguments").is_some()
+                || input.get("tool_arguments").is_some()
+                || input.get("params").is_some() =>
+            {
+                let eff = if tool_name.is_empty() {
+                    "Cursor:beforeMCPExecution"
+                } else {
+                    tool_name
+                };
+                let (srv_opt, mcp_tool_opt) = extract_mcp_server_and_tool(eff, &payload, input);
+                let mut blocked_mcp: Option<(GuardVerdict, String)> = None;
+
+                if let Some((_, ref spec, _)) = repo_policy {
+                    if !spec.allowed_mcp_servers.is_empty() {
+                        let allows_wildcard = spec
+                            .allowed_mcp_servers
+                            .iter()
+                            .any(|a| a.trim() == "*");
+                        if let Some(ref srv) = srv_opt {
+                            if let Some(mv) =
+                                check_repo_allowed_mcp(srv, eff, &spec.allowed_mcp_servers)
+                            {
+                                blocked_mcp = Some((mv, truncate_excerpt(eff, 120)));
+                            }
+                        } else if !allows_wildcard {
+                            blocked_mcp = Some((
+                                GuardVerdict {
+                                    decision: GuardDecision::Block,
+                                    rule_id: Some("REPO-POLICY-MCP".into()),
+                                    reason: "仓级策略 .cage.toml 限制了 MCP 白名单，但无法识别目标 MCP 服务名"
+                                        .into(),
+                                    matched_excerpt: Some(truncate_excerpt(eff, 120)),
+                                },
+                                truncate_excerpt(eff, 120),
+                            ));
+                        }
+                    }
+                }
+
+                // Also enforce per-tool MCP ACL `deny` and `approve` rules directly at PreToolUse
+                if blocked_mcp.is_none() {
+                    if let Some(ref srv) = srv_opt {
+                        let tool_label = mcp_tool_opt.as_deref().unwrap_or(eff);
+                        let repo_rules: &[String] = repo_policy
+                            .as_ref()
+                            .map(|(_, s, _)| s.mcp_tool_rules.as_slice())
+                            .unwrap_or(&[]);
+                        if !cfg.mcp_tool_rules.is_empty() || !repo_rules.is_empty() {
+                            let m = crate::policy::evaluate_mcp_tool_rule(
+                                srv,
+                                tool_label,
+                                &cfg.mcp_tool_rules,
+                                repo_rules,
+                            );
+                            if m.action == crate::policy::McpToolRuleAction::Deny {
+                                let target = format!("{srv}::{tool_label}");
+                                blocked_mcp = Some((
+                                    GuardVerdict {
+                                        decision: GuardDecision::Block,
+                                        rule_id: Some("CAGE-GW-TOOL-DENY".into()),
+                                        reason: format!(
+                                            "命中 MCP 工具级防火墙拦截规则 · {}",
+                                            m.matched_rule.as_deref().unwrap_or(&target)
+                                        ),
+                                        matched_excerpt: Some(truncate_excerpt(&target, 120)),
+                                    },
+                                    truncate_excerpt(&target, 120),
+                                ));
+                            } else if m.action == crate::policy::McpToolRuleAction::Approve {
+                                let target = format!("{srv}::{tool_label}");
+                                let rule_desc = m.matched_rule.as_deref().unwrap_or(&target);
+                                if effective_event_name.eq_ignore_ascii_case("PermissionRequest") {
+                                    blocked_mcp = Some((
+                                        GuardVerdict {
+                                            decision: GuardDecision::Warn,
+                                            rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
+                                            reason: format!(
+                                                "命中 MCP 工具审批规则 · {rule_desc} · 需人工审批确认"
+                                            ),
+                                            matched_excerpt: Some(truncate_excerpt(&target, 120)),
+                                        },
+                                        truncate_excerpt(&target, 120),
+                                    ));
+                                } else {
+                                    let approved = if cfg.interactive_approval {
+                                        let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
+                                        let now = Utc::now();
+                                        let project = cwd
+                                            .and_then(|c| {
+                                                Path::new(c)
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                            })
+                                            .unwrap_or("Workspace")
+                                            .to_string();
+                                        let req = crate::approval::PendingApprovalRequest {
+                                            request_id: crate::approval::generate_request_id(),
+                                            agent: if is_cursor_hook {
+                                                "Cursor"
+                                            } else {
+                                                "Claude Code"
+                                            }
+                                            .into(),
+                                            project,
+                                            cwd: cwd.map(redact_secrets_in_text),
+                                            tool_name: target.clone(),
+                                            summary: format!("请求调用 MCP 工具 `{target}`"),
+                                            rule_verdict: Some(format!(
+                                                "命中 MCP 工具审批规则 · {rule_desc}"
+                                            )),
+                                            created_at: now,
+                                            expires_at: now
+                                                + chrono::Duration::seconds(timeout_secs as i64),
+                                        };
+                                        matches!(
+                                            crate::approval::request_interactive_approval(
+                                                &req,
+                                                std::time::Duration::from_secs(timeout_secs),
+                                            ),
+                                            Ok(Some(r))
+                                                if r.decision
+                                                    == crate::approval::ApprovalDecision::Allow
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if !approved {
+                                        blocked_mcp = Some((
+                                            GuardVerdict {
+                                                decision: GuardDecision::Block,
+                                                rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
+                                                reason: format!(
+                                                    "命中 MCP 工具审批规则 · {rule_desc} · 未获桌面端审批已拒绝"
+                                                ),
+                                                matched_excerpt: Some(truncate_excerpt(
+                                                    &target, 120,
+                                                )),
+                                            },
+                                            truncate_excerpt(&target, 120),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(b) = blocked_mcp {
+                    b
+                } else {
+                    evaluate_mcp_tool_args_with_dlp(eff, input, cfg)
+                }
+            }
+            _ => (
+                GuardVerdict {
+                    decision: GuardDecision::Allow,
+                    rule_id: None,
+                    reason: format!("工具 '{tool_name}' 放行。"),
+                    matched_excerpt: None,
+                },
+                String::new(),
+            ),
+        };
+        let eff_name = if tool_name.is_empty() {
+            "Cursor:beforeMCPExecution".to_string()
+        } else {
+            tool_name.to_string()
+        };
+        (eff_name, v, ex)
+    };
+
+    let has_repo_budget = repo_policy
+        .as_ref()
+        .map(|(_, spec, _)| {
+            spec.daily_budget_usd.is_some_and(|v| v > 0.0)
+                || spec.monthly_budget_usd.is_some_and(|v| v > 0.0)
+        })
+        .unwrap_or(false);
+    let global_budget_active = !cfg.budget_guard_mode.eq_ignore_ascii_case("off");
+
+    if verdict.decision == GuardDecision::Allow && (global_budget_active || has_repo_budget) {
+        let (today_usd, block_usd, month_usd) = cached_budget_spend_snapshot_full(cfg);
+        if global_budget_active {
+            let session_usd = if cfg.session_cost_warn_usd > 0.0 {
+                payload
+                    .get("transcript_path")
+                    .and_then(|v| v.as_str())
+                    .and_then(|tp| estimate_transcript_cost_usd(Path::new(tp), cfg))
+            } else {
+                None
+            };
+            if let Some(bv) = evaluate_budget_circuit_breaker_with_session(
+                cfg,
+                block_usd,
+                month_usd,
+                session_usd,
+            ) {
+                verdict = bv;
+            }
+        }
+        if verdict.decision == GuardDecision::Allow {
+            if let Some((_, ref spec, _)) = repo_policy {
+                let repo_dec = if cfg.budget_guard_mode.eq_ignore_ascii_case("block") {
+                    GuardDecision::Block
+                } else {
+                    GuardDecision::Warn
+                };
+                if let Some(daily_cap) = spec.daily_budget_usd.filter(|v| *v > 0.0) {
+                    if today_usd >= daily_cap {
+                        verdict = GuardVerdict {
+                            decision: repo_dec,
+                            rule_id: Some("REPO-POLICY-BUDGET".into()),
+                            reason: format!(
+                                "命中仓级策略 .cage.toml 日预算上限 · 今日 ${today_usd:.2} / ${daily_cap:.2}"
+                            ),
+                            matched_excerpt: Some(format!(
+                                "today ${today_usd:.2} / ${daily_cap:.2}"
+                            )),
+                        };
+                    }
+                }
+                if verdict.decision == GuardDecision::Allow {
+                    if let Some(monthly_cap) = spec.monthly_budget_usd.filter(|v| *v > 0.0) {
+                        if month_usd >= monthly_cap {
+                            verdict = GuardVerdict {
+                                decision: repo_dec,
+                                rule_id: Some("REPO-POLICY-BUDGET".into()),
+                                reason: format!(
+                                    "命中仓级策略 .cage.toml 月预算上限 · 30天 ${month_usd:.2} / ${monthly_cap:.2}"
+                                ),
+                                matched_excerpt: Some(format!(
+                                    "30d ${month_usd:.2} / ${monthly_cap:.2}"
+                                )),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active PreToolUse Loop-Breaker (`CAGE-LOOP-BREAK`): halts runaway retry storms or
+    // A↔B ping-pong cycles BEFORE burning another turn (obeying `cfg.loop_guard_mode`).
+    let loop_mode = cfg.loop_guard_mode.trim().to_ascii_lowercase();
+    if verdict.decision == GuardDecision::Allow
+        && !matches!(loop_mode.as_str(), "off" | "disabled" | "none")
+        && !matches!(
+            effective_event_name.as_str(),
+            "PermissionRequest" | "UserPromptSubmit" | "Stop" | "stop"
+        )
+    {
+        let agent_label = if is_cursor_hook {
+            "Cursor"
+        } else if effective_event_name.eq_ignore_ascii_case("BeforeTool") {
+            "Gemini CLI"
+        } else if payload.get("agent").and_then(|v| v.as_str()) == Some("codex") {
+            "Codex CLI"
+        } else {
+            "Claude Code"
+        };
+        let input_for_fp = if is_cursor_shell {
+            payload
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            payload
+                .get("tool_input")
+                .or_else(|| payload.get("arguments"))
+                .or_else(|| payload.get("input"))
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
+        let (trace_srv, trace_tool) = if is_cursor_shell {
+            ("local".to_string(), "Bash".to_string())
+        } else if let Some(rest) = effective_tool.strip_prefix("mcp__") {
+            let mut parts = rest.splitn(2, "__");
+            (
+                parts.next().unwrap_or("mcp").to_string(),
+                parts.next().unwrap_or(rest).to_string(),
+            )
+        } else if let Some(rest) = effective_tool.strip_prefix("mcp_") {
+            let mut parts = rest.splitn(2, '_');
+            (
+                parts.next().unwrap_or("mcp").to_string(),
+                parts.next().unwrap_or(rest).to_string(),
+            )
+        } else {
+            ("local".to_string(), effective_tool.clone())
+        };
+        let args_fp = crate::trace::fingerprint_text(&input_for_fp);
+        let trace_override = std::env::var_os("CAGE_TOOL_TRACE_FILE").map(PathBuf::from);
+        let loop_hit = match trace_override.as_deref() {
+            Some(tp) => crate::trace::active_loop_alert_for_pretool_at(
+                tp,
+                cwd,
+                agent_label,
+                &trace_srv,
+                &trace_tool,
+                &args_fp,
+            ),
+            None => crate::trace::active_loop_alert_for_pretool(
+                cwd,
+                agent_label,
+                &trace_srv,
+                &trace_tool,
+                &args_fp,
+            ),
+        };
+        if let Some(alert) = loop_hit {
+            let dec = if loop_mode == "block" {
+                GuardDecision::Block
+            } else {
+                GuardDecision::Warn
+            };
+            verdict = GuardVerdict {
+                decision: dec,
+                rule_id: Some("CAGE-LOOP-BREAK".into()),
+                reason: format!(
+                    "死循环熔断 · {} · 请修正参数或运行 cage trace reset 解除",
+                    alert.detail
+                ),
+                matched_excerpt: Some(format!(
+                    "{}::{} × {}",
+                    alert.server, alert.tool, alert.repeat_count
+                )),
+            };
+        }
+    }
+
+    let redacted_raw = redact_secrets_in_text(&raw_excerpt);
+    let safe_source = if verdict.decision != GuardDecision::Allow && redacted_raw == raw_excerpt {
+        let norm = normalize_shell_words(&raw_excerpt);
+        let red_norm = redact_secrets_in_text(&norm);
+        if red_norm != norm {
+            red_norm
+        } else {
+            redacted_raw
+        }
+    } else {
+        redacted_raw
+    };
+    let safe_excerpt = truncate_excerpt(&safe_source, 120);
+    verdict.matched_excerpt = verdict
+        .matched_excerpt
+        .take()
+        .map(|s| redact_secrets_in_text(&s));
+
+    Ok(HookRuleEval {
+        payload,
+        effective_tool,
+        is_cursor_hook,
+        effective_event_name,
+        verdict,
+        raw_excerpt: safe_excerpt,
+    })
+}
+
+pub(crate) fn evaluate_hook_payload_with_event_in(
+    raw_stdin: &str,
+    event_hint: Option<&str>,
+    log_events: bool,
+    attn_path: Option<&std::path::Path>,
+) -> Result<(bool, Option<String>, GuardVerdict)> {
+    let attn_event = match attn_path {
+        Some(p) => crate::attention::try_ingest_hook_payload_at(raw_stdin, event_hint, p)?,
+        None => crate::attention::try_ingest_hook_payload(raw_stdin, event_hint)?,
+    };
+    if let Some(ev) = attn_event {
+        return Ok((
+            false,
+            None,
+            GuardVerdict {
+                decision: GuardDecision::Allow,
+                rule_id: None,
+                reason: format!("已记录提醒事件 · {}", ev.agent),
+                matched_excerpt: None,
+            },
+        ));
+    }
+
+    let cfg = load_config();
+    let eval = evaluate_hook_rules_core(raw_stdin, event_hint, &cfg)?;
+    let verdict = eval.verdict;
+    let effective_tool = eval.effective_tool;
+    let is_cursor_hook = eval.is_cursor_hook;
+    let effective_event_name = eval.effective_event_name;
+    let safe_excerpt = eval.raw_excerpt;
+
+    if log_events {
+        let auto_mode = cfg.auto_checkpoint_mode.trim().to_ascii_lowercase();
+        let hook_cwd = eval
+            .payload
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                eval.payload
+                    .get("workspace_roots")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+            });
+        if let Some(dir) = hook_cwd.filter(|s| !s.trim().is_empty()) {
+            let agent_name = if is_cursor_hook {
+                "Cursor"
+            } else {
+                "Claude Code"
+            };
+            let trigger_risky = auto_mode == "risky" && verdict.decision == GuardDecision::Warn;
+            let trigger_turn = auto_mode == "turn"
+                && effective_event_name.eq_ignore_ascii_case("UserPromptSubmit");
+            if trigger_risky || trigger_turn {
+                let tag = if trigger_turn { "turn" } else { "risky" };
+                let _ = crate::checkpoint::maybe_auto_checkpoint(
+                    dir,
+                    tag,
+                    agent_name,
+                    cfg.auto_checkpoint_keep,
+                    60,
+                );
+            }
+        }
+    }
+
+    if log_events && verdict.decision != GuardDecision::Allow {
+        let _ = append_guard_event(&GuardEvent {
+            timestamp: Utc::now(),
+            tool_name: effective_tool.clone(),
+            decision: verdict.decision,
+            rule_id: verdict.rule_id.clone(),
+            reason: verdict.reason.clone(),
+            excerpt: safe_excerpt,
+        });
+    }
+
+    let rule_id = verdict.rule_id.as_deref().unwrap_or("CAGE");
+    let preview_suffix = verdict
+        .matched_excerpt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" · {s}"))
+        .unwrap_or_default();
+    let msg = format!("[{rule_id}] {}{preview_suffix}", verdict.reason);
+
+    if verdict.decision == GuardDecision::Block {
+        let deny_json = if is_cursor_hook {
+            json!({
+                "permission": "deny",
+                "userMessage": msg,
+                "agentMessage": msg,
+            })
+        } else {
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": effective_event_name,
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": msg
+                },
+                "decision": "deny",
+                "permission": "deny",
+                "reason": msg
+            })
+        };
+        Ok((true, Some(deny_json.to_string()), verdict))
+    } else if verdict.decision == GuardDecision::Warn {
+        let warn_json = if is_cursor_hook {
+            json!({
+                "permission": "allow",
+                "userMessage": msg,
+                "agentMessage": msg,
+            })
+        } else {
+            json!({
+                "systemMessage": msg,
+                "hookSpecificOutput": {
+                    "hookEventName": effective_event_name,
+                    "additionalContext": msg
+                }
+            })
+        };
+        Ok((false, Some(warn_json.to_string()), verdict))
+    } else if is_cursor_hook {
+        let allow_json = json!({ "permission": "allow" });
+        Ok((false, Some(allow_json.to_string()), verdict))
+    } else {
+        Ok((false, None, verdict))
+    }
+}
+
+pub fn evaluate_permission_request_hook(
+    raw_stdin: &str,
+    log_events: bool,
+) -> Result<(bool, Option<String>, GuardVerdict)> {
+    let cfg = load_config();
+    evaluate_permission_request_hook_in(raw_stdin, log_events, &cfg, None, None, None)
+}
+
+pub(crate) fn evaluate_permission_request_hook_in(
+    raw_stdin: &str,
+    log_events: bool,
+    cfg: &CageConfig,
+    sock_path: Option<&Path>,
+    attn_path: Option<&Path>,
+    guard_log_path: Option<&Path>,
+) -> Result<(bool, Option<String>, GuardVerdict)> {
+    let eval = evaluate_hook_rules_core(raw_stdin, Some("PermissionRequest"), cfg)?;
+    let verdict = eval.verdict;
+    let effective_tool = eval.effective_tool;
+    let safe_excerpt = eval.raw_excerpt;
+
+    let write_guard_log = |ev: &GuardEvent| {
+        if !log_events {
+            return;
+        }
+        if let Some(gp) = guard_log_path {
+            let _ = append_guard_event_at(gp, ev);
+        } else {
+            let _ = append_guard_event(ev);
+        }
+    };
+
+    // 1. Deterministic Block rules & budget circuit breaker ALWAYS take precedence and cannot be bypassed interactively.
+    if verdict.decision == GuardDecision::Block {
+        write_guard_log(&GuardEvent {
+            timestamp: Utc::now(),
+            tool_name: effective_tool,
+            decision: verdict.decision,
+            rule_id: verdict.rule_id.clone(),
+            reason: verdict.reason.clone(),
+            excerpt: safe_excerpt,
+        });
+        let rule_id = verdict.rule_id.as_deref().unwrap_or("CAGE");
+        let preview_suffix = verdict
+            .matched_excerpt
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" · {s}"))
+            .unwrap_or_default();
+        let msg = format!("[{rule_id}] {}{preview_suffix}", verdict.reason);
+        let deny_json = json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {
+                    "behavior": "deny",
+                    "message": msg
+                }
+            }
+        });
+        return Ok((true, Some(deny_json.to_string()), verdict));
+    }
+
+    // 2. Interactive Desktop Approval Socket Bridge
+    if cfg.interactive_approval {
+        let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
+        let cwd = eval
+            .payload
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(redact_secrets_in_text);
+        let project = eval
+            .payload
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(redact_secrets_in_text)
+            .unwrap_or_else(|| "Workspace".to_string());
+        let agent = eval
+            .payload
+            .get("agent")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(redact_secrets_in_text)
+            .unwrap_or_else(|| "Claude Code".to_string());
+        let tool_name = redact_secrets_in_text(&effective_tool);
+        let summary = redact_secrets_in_text(&if safe_excerpt.is_empty() {
+            eval.payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(redact_secrets_in_text)
+                .unwrap_or_else(|| format!("请求执行 `{tool_name}`"))
+        } else {
+            safe_excerpt.clone()
+        });
+        let now = Utc::now();
+        let req = crate::approval::PendingApprovalRequest {
+            request_id: crate::approval::generate_request_id(),
+            agent,
+            project,
+            cwd,
+            tool_name,
+            summary,
+            rule_verdict: if verdict.decision == GuardDecision::Warn {
+                Some(redact_secrets_in_text(&verdict.reason))
+            } else {
+                None
+            },
+            created_at: now,
+            expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
+        };
+        let timeout = std::time::Duration::from_secs(timeout_secs);
+        let resp = match sock_path {
+            Some(sp) => crate::approval::request_interactive_approval_at(sp, &req, timeout),
+            None => crate::approval::request_interactive_approval(&req, timeout),
+        };
+        if let Ok(Some(msg)) = resp {
+            match msg.decision {
+                crate::approval::ApprovalDecision::Allow => {
+                    if log_events && !cfg.auto_checkpoint_mode.eq_ignore_ascii_case("off") {
+                        if let Some(ref dir) = req.cwd {
+                            let _ = crate::checkpoint::maybe_auto_checkpoint(
+                                dir,
+                                "approval",
+                                &req.agent,
+                                cfg.auto_checkpoint_keep,
+                                60,
+                            );
+                        }
+                    }
+                    let allow_json = json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PermissionRequest",
+                            "decision": {
+                                "behavior": "allow"
+                            }
+                        }
+                    });
+                    return Ok((
+                        false,
+                        Some(allow_json.to_string()),
+                        GuardVerdict {
+                            decision: GuardDecision::Allow,
+                            rule_id: Some("CAGE-APPROVAL".into()),
+                            reason: "桌面端实时审批已放行".into(),
+                            matched_excerpt: None,
+                        },
+                    ));
+                }
+                crate::approval::ApprovalDecision::Deny => {
+                    let deny_reason = msg
+                        .reason
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| "已在 Cage 桌面端拒绝该权限请求".into());
+                    write_guard_log(&GuardEvent {
+                        timestamp: Utc::now(),
+                        tool_name: effective_tool,
+                        decision: GuardDecision::Block,
+                        rule_id: Some("CAGE-APPROVAL".into()),
+                        reason: deny_reason.clone(),
+                        excerpt: safe_excerpt,
+                    });
+                    let deny_json = json!({
+                        "hookSpecificOutput": {
+                            "hookEventName": "PermissionRequest",
+                            "decision": {
+                                "behavior": "deny",
+                                "message": deny_reason
+                            }
+                        }
+                    });
+                    return Ok((
+                        false,
+                        Some(deny_json.to_string()),
+                        GuardVerdict {
+                            decision: GuardDecision::Block,
+                            rule_id: Some("CAGE-APPROVAL".into()),
+                            reason: deny_reason,
+                            matched_excerpt: None,
+                        },
+                    ));
+                }
+                crate::approval::ApprovalDecision::Timeout => {
+                    // If Desktop explicitly answered Timeout, it already showed the interactive
+                    // approval notification; avoid firing a duplicate passive alert.
+                    // If the socket itself went silent/hung without replying, fall through to
+                    // record the missed passive AttentionEvent below.
+                    if msg.reason.as_deref() == Some("桌面端审批超时") {
+                        return Ok((false, None, verdict));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Offline / Timeout Fallback: record passive AttentionEvent and exit 0 with no stdout JSON
+    let _ = match attn_path {
+        Some(p) => {
+            crate::attention::try_ingest_hook_payload_at(raw_stdin, Some("PermissionRequest"), p)
+        }
+        None => crate::attention::try_ingest_hook_payload(raw_stdin, Some("PermissionRequest")),
+    };
+    Ok((false, None, verdict))
+}

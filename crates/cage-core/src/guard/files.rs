@@ -1,0 +1,494 @@
+use super::rules::{effective_decision, is_path_in_trusted_dirs};
+use super::{truncate_excerpt, GuardDecision, GuardVerdict};
+use crate::config::{load_config, CageConfig};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub(super) fn normalize_lexical_path(raw: &str) -> String {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() {
+        return String::new();
+    }
+    let bytes = replaced.as_bytes();
+    let (prefix, rest) = if replaced == "~" || replaced.starts_with("~/") {
+        ("~", replaced.strip_prefix("~/").unwrap_or(""))
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'/'
+    {
+        (&replaced[..3], &replaced[3..])
+    } else if replaced.starts_with('/') {
+        ("/", replaced.trim_start_matches('/'))
+    } else {
+        ("", replaced.as_str())
+    };
+
+    let is_rooted = !prefix.is_empty();
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = parts.last().copied() {
+                    if last != ".." {
+                        parts.pop();
+                    } else if !is_rooted {
+                        parts.push("..");
+                    }
+                } else if !is_rooted {
+                    parts.push("..");
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+
+    let joined = parts.join("/");
+    match prefix {
+        "~" => {
+            if joined.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{joined}")
+            }
+        }
+        "/" => format!("/{joined}"),
+        "" => joined,
+        drive => format!("{drive}{joined}"),
+    }
+}
+
+pub(super) fn matches_sensitive_file_target(lower: &str, rel: &str) -> bool {
+    lower == rel
+        || lower == format!("~/{rel}")
+        || lower.ends_with(&format!("/{rel}"))
+        || lower.contains(&format!("/{rel}/"))
+}
+
+pub(super) fn matches_sensitive_dir_target(lower: &str, rel: &str) -> bool {
+    lower == rel
+        || lower.starts_with(&format!("{rel}/"))
+        || lower == format!("~/{rel}")
+        || lower.starts_with(&format!("~/{rel}/"))
+        || lower.ends_with(&format!("/{rel}"))
+        || lower.contains(&format!("/{rel}/"))
+}
+
+pub(super) fn resolve_deepest_existing_canonical(raw_path: &str, cwd: Option<&str>) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let expanded = if replaced == "~" {
+        dirs::home_dir()?
+    } else if let Some(rest) = replaced.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else {
+        let p = PathBuf::from(&replaced);
+        if p.is_absolute() {
+            p
+        } else if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
+            PathBuf::from(c).join(p)
+        } else {
+            std::env::current_dir().ok()?.join(p)
+        }
+    };
+    if let Ok(canon) = fs::canonicalize(&expanded) {
+        return Some(normalize_lexical_path(&canon.display().to_string()));
+    }
+    let mut cur = expanded;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(base) = fs::canonicalize(&cur) {
+            let mut out = base;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(normalize_lexical_path(&out.display().to_string()));
+        }
+    }
+    None
+}
+
+pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
+    let cfg = load_config();
+    evaluate_file_access_with_cfg(file_path, None, &cfg)
+}
+
+pub(crate) fn evaluate_file_access_in_cwd(file_path: &str, cwd: Option<&str>) -> GuardVerdict {
+    let cfg = load_config();
+    evaluate_file_access_with_cfg(file_path, cwd, &cfg)
+}
+
+pub(super) fn evaluate_file_access_single(p: &str, cfg: &CageConfig) -> GuardVerdict {
+    let lower = p.to_ascii_lowercase();
+
+    let blocked_file_targets = [
+        (".aws/credentials", "AWS 凭据文件"),
+        (".claude.json", "Claude Code 凭据配置"),
+        (".claude/.credentials.json", "Claude Code OAuth 凭据"),
+        (".local/share/opencode/auth.json", "OpenCode 认证凭据"),
+        (".netrc", "netrc 凭据"),
+        (".codex/auth.json", "Codex CLI 认证凭据"),
+        (".gemini/oauth_creds.json", "Gemini OAuth 凭据"),
+        (".config/gh/hosts.yml", "GitHub CLI 认证配置"),
+        (".kube/config", "Kubernetes 集群凭据"),
+        (".docker/config.json", "Docker 仓库认证配置"),
+        (".git-credentials", "Git 明文凭据存储"),
+    ];
+
+    if let Some(dec) = effective_decision("CAGE-005", GuardDecision::Block, &cfg.rule_overrides) {
+        // Protect all ~/.ssh/* files (authorized_keys, config, private keys, etc.) except *.pub public keys
+        let in_ssh_dir = matches_sensitive_dir_target(&lower, ".ssh");
+        if in_ssh_dir && !lower.ends_with(".pub") {
+            let detail = if lower.contains("/.ssh/id_")
+                || lower.starts_with("~/.ssh/id_")
+                || lower.starts_with(".ssh/id_")
+            {
+                "SSH 私钥"
+            } else {
+                "SSH 目录与配置"
+            };
+            return GuardVerdict {
+                decision: dec,
+                rule_id: Some("CAGE-005".into()),
+                reason: format!("已拦截敏感凭据文件访问 · {detail}"),
+                matched_excerpt: Some(p.to_string()),
+            };
+        }
+        if matches_sensitive_dir_target(&lower, ".gnupg") {
+            return GuardVerdict {
+                decision: dec,
+                rule_id: Some("CAGE-005".into()),
+                reason: "已拦截敏感凭据文件访问 · GPG 密钥环".into(),
+                matched_excerpt: Some(p.to_string()),
+            };
+        }
+        for (needle, label) in blocked_file_targets {
+            if matches_sensitive_file_target(&lower, needle) {
+                return GuardVerdict {
+                    decision: dec,
+                    rule_id: Some("CAGE-005".into()),
+                    reason: format!("已拦截敏感凭据文件访问 · {label}"),
+                    matched_excerpt: Some(p.to_string()),
+                };
+            }
+        }
+    }
+
+    if let Some(dec) = effective_decision("CAGE-009", GuardDecision::Block, &cfg.rule_overrides) {
+        let guardrail_files = [
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".cursor/hooks.json",
+            ".codex/hooks.json",
+            ".codex/config.toml",
+            ".gemini/settings.json",
+            ".cage.toml",
+        ];
+        if guardrail_files
+            .iter()
+            .any(|f| matches_sensitive_file_target(&lower, f))
+            || matches_sensitive_dir_target(&lower, ".config/cage")
+        {
+            return GuardVerdict {
+                decision: dec,
+                rule_id: Some("CAGE-009".into()),
+                reason: "已拦截对护栏钩子或 Cage 配置文件的篡改访问。".into(),
+                matched_excerpt: Some(p.to_string()),
+            };
+        }
+    }
+
+    let file_name = std::path::Path::new(&lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    if (file_name == ".env" || file_name.starts_with(".env."))
+        && !file_name.contains("example")
+        && !file_name.contains("sample")
+        && !file_name.contains("template")
+    {
+        if let Some(dec) = effective_decision("CAGE-008", GuardDecision::Warn, &cfg.rule_overrides) {
+            let in_trusted = is_path_in_trusted_dirs(p, &cfg.trusted_dirs);
+            if !(dec == GuardDecision::Warn && in_trusted) {
+                return GuardVerdict {
+                    decision: dec,
+                    rule_id: Some("CAGE-008".into()),
+                    reason: "Agent 正在读取真实 .env 环境变量文件，请确认不会泄露密钥。".into(),
+                    matched_excerpt: Some(p.to_string()),
+                };
+            }
+        }
+    }
+
+    GuardVerdict {
+        decision: GuardDecision::Allow,
+        rule_id: None,
+        reason: "目标文件位于安全工作区内。".into(),
+        matched_excerpt: None,
+    }
+}
+
+pub(super) fn evaluate_file_access_with_cfg(
+    file_path: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+) -> GuardVerdict {
+    let lex = normalize_lexical_path(file_path);
+    let mut best = evaluate_file_access_single(&lex, cfg);
+    if best.decision == GuardDecision::Block {
+        return best;
+    }
+    if let Some(canon) = resolve_deepest_existing_canonical(file_path, cwd) {
+        if canon != lex {
+            let cv = evaluate_file_access_single(&canon, cfg);
+            if cv.decision == GuardDecision::Block
+                || (cv.decision == GuardDecision::Warn && best.decision == GuardDecision::Allow)
+            {
+                best = cv;
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn check_repo_protected_write_for_policy(
+    raw_path: &str,
+    cwd: Option<&str>,
+    policy_root: &Path,
+    protected: &[String],
+) -> Option<GuardVerdict> {
+    check_repo_protected_write(raw_path, cwd, policy_root, protected)
+}
+
+pub(super) fn check_repo_protected_write(
+    raw_path: &str,
+    cwd: Option<&str>,
+    policy_root: &Path,
+    protected: &[String],
+) -> Option<GuardVerdict> {
+    if raw_path.trim().is_empty() || protected.is_empty() {
+        return None;
+    }
+    let norm_raw = normalize_lexical_path(raw_path);
+    if norm_raw.is_empty() {
+        return None;
+    }
+
+    let root_canon = fs::canonicalize(policy_root).unwrap_or_else(|_| policy_root.to_path_buf());
+    let abs_path = if Path::new(&norm_raw).is_absolute() {
+        PathBuf::from(&norm_raw)
+    } else if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(c).join(&norm_raw)
+    } else {
+        root_canon.join(&norm_raw)
+    };
+    let abs_norm = normalize_lexical_path(&abs_path.display().to_string());
+    let abs_canon = resolve_deepest_existing_canonical(raw_path, cwd);
+
+    let mut roots = vec![normalize_lexical_path(&policy_root.display().to_string())];
+    let rc_str = normalize_lexical_path(&root_canon.display().to_string());
+    if !roots.contains(&rc_str) {
+        roots.push(rc_str);
+    }
+
+    let mut rel_candidates: Vec<String> = Vec::new();
+    for cand in [Some(abs_norm), abs_canon].into_iter().flatten() {
+        let cand_lower = cand.to_ascii_lowercase();
+        for r in &roots {
+            let r_trim = r.trim_end_matches('/');
+            let r_lower = r_trim.to_ascii_lowercase();
+            if cand_lower == r_lower {
+                continue;
+            }
+            if let Some(rest) = cand_lower.strip_prefix(&format!("{r_lower}/")) {
+                if !rel_candidates.iter().any(|x| x == rest) {
+                    rel_candidates.push(rest.to_string());
+                }
+            }
+        }
+    }
+    if rel_candidates.is_empty() && !Path::new(&norm_raw).is_absolute() {
+        rel_candidates.push(norm_raw.trim_start_matches("./").to_ascii_lowercase());
+    }
+
+    for prot in protected {
+        let prot_norm = prot
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if prot_norm.is_empty() {
+            continue;
+        }
+        for rel in &rel_candidates {
+            if rel == &prot_norm || rel.starts_with(&format!("{prot_norm}/")) {
+                return Some(GuardVerdict {
+                    decision: GuardDecision::Block,
+                    rule_id: Some("REPO-POLICY-WRITE".into()),
+                    reason: format!("命中仓级策略 .cage.toml 保护写入路径 · {prot}"),
+                    matched_excerpt: Some(truncate_excerpt(rel, 120)),
+                });
+            }
+        }
+    }
+    None
+}
+
+pub(super) fn check_target_repo_protected_write(
+    raw_path: &str,
+    cwd: Option<&str>,
+    cwd_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> Option<GuardVerdict> {
+    if let Some((root, spec, _)) = cwd_policy {
+        if let Some(pv) = check_repo_protected_write(raw_path, cwd, root, &spec.protected_write_paths) {
+            return Some(pv);
+        }
+    }
+    // Cross-repo write protection: resolve the target path's enclosing repository `.cage.toml`
+    // even when `cwd` is in a different directory or another repository.
+    let target_canon = resolve_deepest_existing_canonical(raw_path, cwd)?;
+    let target_path = Path::new(&target_canon);
+    let probe_dir = if target_path.is_dir() {
+        target_path
+    } else {
+        target_path.parent()?
+    };
+    if let Some((cwd_root, _, _)) = cwd_policy {
+        let cwd_root_norm = normalize_lexical_path(
+            &fs::canonicalize(cwd_root)
+                .unwrap_or_else(|_| cwd_root.clone())
+                .display()
+                .to_string(),
+        );
+        if target_canon == cwd_root_norm || target_canon.starts_with(&format!("{cwd_root_norm}/")) {
+            return None;
+        }
+    }
+    let (target_root, target_spec, _) = crate::policy::load_effective_policy_for_cwd(probe_dir)?;
+    check_repo_protected_write(raw_path, cwd, &target_root, &target_spec.protected_write_paths)
+}
+
+pub(super) fn extract_mcp_server_and_tool(
+    tool_name: &str,
+    payload: &Value,
+    input: &Value,
+) -> (Option<String>, Option<String>) {
+    // 1. Unwrap `cage-gateway` (`call_tool` / `describe_tool`) so repo MCP allowlists & ACLs
+    // apply to the real upstream server + tool rather than blindly allowing `cage-gateway`.
+    let is_gateway_tool = tool_name.starts_with("mcp__cage-gateway__")
+        || tool_name.starts_with("mcp__cage_gateway__")
+        || payload
+            .get("server")
+            .or_else(|| payload.get("server_name"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "cage-gateway" | "cage_gateway"));
+    if is_gateway_tool {
+        let nested_args = input.get("arguments").unwrap_or(input);
+        let upstream_srv = input
+            .get("server")
+            .or_else(|| nested_args.get("server"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let upstream_tool = input
+            .get("tool")
+            .or_else(|| nested_args.get("tool"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if upstream_srv.is_some() {
+            return (upstream_srv, upstream_tool);
+        }
+    }
+
+    if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        if let Some((server, tool)) = rest.split_once("__") {
+            let s = server.trim();
+            let t = tool.trim();
+            if !s.is_empty() {
+                return (
+                    Some(s.to_string()),
+                    if t.is_empty() { None } else { Some(t.to_string()) },
+                );
+            }
+        }
+    }
+    let mut srv: Option<String> = None;
+    for key in ["server", "server_name", "mcp_server", "serverName"] {
+        if let Some(s) = input
+            .get(key)
+            .or_else(|| payload.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            srv = Some(s.to_string());
+            break;
+        }
+    }
+    let mut tool_out: Option<String> = None;
+    for key in ["tool", "tool_name", "name"] {
+        if let Some(t) = input
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tool_out = Some(t.to_string());
+            break;
+        }
+    }
+    if srv.is_some() {
+        return (srv, tool_out);
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp_") {
+        if let Some((server, tool)) = rest.split_once('_') {
+            let s = server.trim();
+            let t = tool.trim();
+            if !s.is_empty() {
+                return (
+                    Some(s.to_string()),
+                    if t.is_empty() { None } else { Some(t.to_string()) },
+                );
+            }
+        }
+    }
+    (None, tool_out)
+}
+
+pub(super) fn check_repo_allowed_mcp(
+    server: &str,
+    tool_name: &str,
+    allowed: &[String],
+) -> Option<GuardVerdict> {
+    if allowed.is_empty() || server.trim().is_empty() {
+        return None;
+    }
+    let srv_lower = server.trim().to_ascii_lowercase();
+    let ok = allowed.iter().any(|a| {
+        let al = a.trim().to_ascii_lowercase();
+        al == "*" || al == srv_lower
+    });
+    if ok {
+        None
+    } else {
+        Some(GuardVerdict {
+            decision: GuardDecision::Block,
+            rule_id: Some("REPO-POLICY-MCP".into()),
+            reason: format!("仓级策略 .cage.toml 未授权该 MCP 服务 · {server}"),
+            matched_excerpt: Some(truncate_excerpt(tool_name, 120)),
+        })
+    }
+}

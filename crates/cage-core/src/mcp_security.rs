@@ -13,9 +13,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolRiskFinding {
     pub rule_id: String,
@@ -100,14 +97,55 @@ pub struct McpSecurityReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedToolSnapshot {
+    pub description: String,
+    pub input_schema_json: String,
+    pub schema_sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpPinRecord {
     pub source_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_path: Option<String>,
     pub server_name: String,
     pub schema_bundle_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
     pub tool_hashes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_snapshots: BTreeMap<String, PinnedToolSnapshot>,
     pub pinned_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpPinToolDiff {
+    pub tool_name: String,
+    pub pinned_sha256: String,
+    pub current_sha256: String,
+    pub pinned_description: Option<String>,
+    pub current_description: String,
+    pub schema_changed: bool,
+    pub new_risk_findings: Vec<ToolRiskFinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpPinDiffReport {
+    pub server_name: String,
+    pub source_id: String,
+    pub pin_status: McpPinStatus,
+    pub pinned_at: Option<DateTime<Utc>>,
+    pub pinned_sha256: Option<String>,
+    pub current_sha256: String,
+    pub reachable: bool,
+    pub error: Option<String>,
+    pub instructions_changed: bool,
+    pub pinned_instructions: Option<String>,
+    pub current_instructions: Option<String>,
+    pub new_instructions_risk_findings: Vec<ToolRiskFinding>,
+    pub added_tools: Vec<String>,
+    pub removed_tools: Vec<String>,
+    pub changed_tools: Vec<McpPinToolDiff>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2277,18 +2315,8 @@ pub fn load_pin_store_at(store_path: &Path) -> Result<McpPinStore> {
 }
 
 fn save_pin_store_at(store_path: &Path, store: &McpPinStore) -> Result<()> {
-    if let Some(parent) = store_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let body = serde_json::to_string_pretty(store)?;
-    let tmp = store_path.with_extension("json.tmp");
-    fs::write(&tmp, format!("{body}\n"))?;
-    #[cfg(unix)]
-    {
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, store_path)?;
-    Ok(())
+    let body = format!("{}\n", serde_json::to_string_pretty(store)?);
+    crate::config::write_private_atomic_file(store_path, body.as_bytes())
 }
 
 pub fn pin_probe_result_at(store_path: &Path, probe: &McpProbeResult) -> Result<McpPinRecord> {
@@ -2310,15 +2338,26 @@ pub fn pin_probe_result_at(store_path: &Path, probe: &McpProbeResult) -> Result<
         None
     };
     let mut tool_hashes = BTreeMap::new();
+    let mut tool_snapshots = BTreeMap::new();
     for t in &probe.tools {
         tool_hashes.insert(t.name.clone(), t.schema_sha256.clone());
+        tool_snapshots.insert(
+            t.name.clone(),
+            PinnedToolSnapshot {
+                description: t.description.clone(),
+                input_schema_json: t.input_schema_json.clone(),
+                schema_sha256: t.schema_sha256.clone(),
+            },
+        );
     }
     let record = McpPinRecord {
         source_id: source_id.clone(),
         scope_path: scope_path.clone(),
         server_name: probe.server_name.clone(),
         schema_bundle_sha256: probe.schema_bundle_sha256.clone(),
+        instructions: probe.instructions.clone(),
         tool_hashes,
+        tool_snapshots,
         pinned_at: Utc::now(),
     };
 
@@ -2328,6 +2367,173 @@ pub fn pin_probe_result_at(store_path: &Path, probe: &McpProbeResult) -> Result<
     store.pins.insert(key, record.clone());
     save_pin_store_at(store_path, &store)?;
     Ok(record)
+}
+
+pub fn diff_mcp_pin(
+    server_name: &str,
+    source_id: Option<&str>,
+) -> Result<McpPinDiffReport> {
+    diff_mcp_pin_with_options(server_name, source_id, None, Duration::from_secs(6))
+}
+
+pub fn diff_mcp_pin_with_options(
+    server_name: &str,
+    source_id: Option<&str>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> Result<McpPinDiffReport> {
+    let home = dirs::home_dir();
+    let cur = std::env::current_dir().ok();
+    diff_mcp_pin_in(
+        home.as_deref(),
+        cwd.or(cur.as_deref()),
+        server_name,
+        source_id,
+        timeout,
+        default_pin_store_path().as_deref(),
+    )
+}
+
+pub fn diff_mcp_pin_in(
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+    server_name: &str,
+    source_id: Option<&str>,
+    timeout: Duration,
+    pin_store_path: Option<&Path>,
+) -> Result<McpPinDiffReport> {
+    let store_path = pin_store_path
+        .map(Path::to_path_buf)
+        .or_else(default_pin_store_path)
+        .ok_or_else(|| CageError::NotFound("Home directory unavailable for pin store".into()))?;
+    let store = try_load_pin_store_at(&store_path)?;
+
+    // Gather specs from both client configs AND Gateway Vault so migrated servers can also be diffed
+    let mut specs = list_mcp_server_specs_in(home, cwd);
+    let vault_path = home
+        .map(|h| h.join(".config/cage/gateway-upstreams.json"))
+        .or_else(crate::mcp_gateway::default_gateway_vault_path);
+    if let Some(vp) = vault_path {
+        let vault = crate::mcp_gateway::load_gateway_vault_at(&vp);
+        for vspec in vault.upstreams.into_values() {
+            if !specs.iter().any(|s| {
+                s.name.eq_ignore_ascii_case(&vspec.name)
+                    && s.source_id.eq_ignore_ascii_case(&vspec.source_id)
+            }) {
+                specs.push(vspec);
+            }
+        }
+    }
+
+    let want_src = source_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(normalize_mcp_source_id);
+
+    let spec = specs
+        .into_iter()
+        .find(|s| {
+            s.name.eq_ignore_ascii_case(server_name)
+                && want_src.as_deref().is_none_or(|ws| {
+                    normalize_mcp_source_id(&s.source_id) == ws
+                        || normalize_mcp_source_id(&s.source) == ws
+                })
+        })
+        .ok_or_else(|| {
+            CageError::NotFound(format!("未找到 MCP 服务 `{server_name}`"))
+        })?;
+
+    let probe = probe_mcp_server_with_timeout(&spec, timeout, Some(&store_path));
+    let norm_id = normalize_mcp_source_id(&probe.source_id);
+    let pinned = store
+        .pins
+        .values()
+        .find(|rec| {
+            rec.server_name.eq_ignore_ascii_case(&probe.server_name)
+                && (normalize_mcp_source_id(&rec.source_id) == norm_id
+                    || want_src.is_none())
+        })
+        .cloned();
+
+    let Some(rec) = pinned else {
+        return Ok(McpPinDiffReport {
+            server_name: probe.server_name,
+            source_id: probe.source_id,
+            pin_status: probe.pin_status,
+            pinned_at: None,
+            pinned_sha256: None,
+            current_sha256: probe.schema_bundle_sha256,
+            reachable: probe.reachable,
+            error: probe.error,
+            instructions_changed: false,
+            pinned_instructions: None,
+            current_instructions: probe.instructions,
+            new_instructions_risk_findings: probe.instructions_risk_findings,
+            added_tools: probe.tools.into_iter().map(|t| t.name).collect(),
+            removed_tools: Vec::new(),
+            changed_tools: Vec::new(),
+        });
+    };
+
+    let current_map: HashMap<&str, &McpToolInfo> = probe
+        .tools
+        .iter()
+        .map(|t| (t.name.as_str(), t))
+        .collect();
+
+    let mut added_tools: Vec<String> = Vec::new();
+    let mut changed_tools: Vec<McpPinToolDiff> = Vec::new();
+    for t in &probe.tools {
+        match rec.tool_hashes.get(&t.name) {
+            None => added_tools.push(t.name.clone()),
+            Some(old_sha) if old_sha != &t.schema_sha256 => {
+                let snap = rec.tool_snapshots.get(&t.name);
+                let schema_changed = snap
+                    .map(|s| s.input_schema_json != t.input_schema_json)
+                    .unwrap_or(true);
+                changed_tools.push(McpPinToolDiff {
+                    tool_name: t.name.clone(),
+                    pinned_sha256: old_sha.clone(),
+                    current_sha256: t.schema_sha256.clone(),
+                    pinned_description: snap.map(|s| s.description.clone()),
+                    current_description: t.description.clone(),
+                    schema_changed,
+                    new_risk_findings: t.risk_findings.clone(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    let mut removed_tools: Vec<String> = rec
+        .tool_hashes
+        .keys()
+        .filter(|name| !current_map.contains_key(name.as_str()))
+        .cloned()
+        .collect();
+    added_tools.sort();
+    removed_tools.sort();
+    changed_tools.sort_by(|a, b| a.tool_name.cmp(&b.tool_name));
+
+    let instructions_changed = rec.instructions != probe.instructions
+        && (rec.instructions.is_some() || probe.instructions.is_some());
+
+    Ok(McpPinDiffReport {
+        server_name: probe.server_name,
+        source_id: probe.source_id,
+        pin_status: probe.pin_status,
+        pinned_at: Some(rec.pinned_at),
+        pinned_sha256: Some(rec.schema_bundle_sha256),
+        current_sha256: probe.schema_bundle_sha256,
+        reachable: probe.reachable,
+        error: probe.error,
+        instructions_changed,
+        pinned_instructions: rec.instructions,
+        current_instructions: probe.instructions,
+        new_instructions_risk_findings: probe.instructions_risk_findings,
+        added_tools,
+        removed_tools,
+        changed_tools,
+    })
 }
 
 pub fn pin_mcp_server(source_id: &str, server_name: &str) -> Result<McpPinRecord> {

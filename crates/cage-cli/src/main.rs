@@ -2,11 +2,18 @@ mod format;
 mod tui;
 
 use cage_core::agents::{discover_local_agents, uninstall_agent};
-use cage_core::approval::{send_approval_resolution, ApprovalDecision};
+use cage_core::approval::{list_pending_approvals, send_approval_resolution, ApprovalDecision};
 use cage_core::attention::{
     acknowledge_attention_event, clear_attention_events, read_attention_events,
 };
 use cage_core::audit::{fix_audit_finding, run_audit};
+use cage_core::checkpoint::{
+    create_checkpoint, diff_checkpoint, list_checkpoints, prune_checkpoints, restore_checkpoint,
+};
+use cage_core::ci::{
+    init_ci_workflow, render_github_annotations, render_pr_markdown, render_sarif, run_ci_check,
+    CiCheckOptions,
+};
 use cage_core::cleaner::{clean_caches, scan_caches};
 use cage_core::collect_status;
 use cage_core::config::{
@@ -17,14 +24,19 @@ use cage_core::cost::{
     analyze_cache_waste, analyze_costs, default_cache_rates_for_pattern, export_cost_csv,
     export_cost_json,
 };
+use cage_core::diet::{analyze_context_diet_for_agent, apply_claudeignore_diet};
+use cage_core::doctor::run_doctor;
 use cage_core::git_gate::{run_pre_commit_gate, scan_git_diff_secrets};
 use cage_core::guard::{
-    claude_hook_status, evaluate_claude_hook_payload, evaluate_command,
+    claude_hook_status, evaluate_claude_hook_payload, evaluate_command_in_cwd,
     evaluate_hook_payload_with_event, evaluate_permission_request_hook, install_agent_hook,
     install_claude_hook, list_agent_hooks, list_guard_rules, read_guard_events,
     redact_secrets_in_text, uninstall_agent_hook, uninstall_claude_hook, GuardDecision,
 };
 use cage_core::orphans::{cleanup_orphan_processes, scan_orphan_processes};
+use cage_core::policy::{
+    init_repo_policy, inspect_repo_policy, revoke_repo_policy, trust_repo_policy,
+};
 use cage_core::quota::collect_subscription_quotas;
 use cage_core::llm::{
     discover_local_sources, import_local_sources, mask_api_key, test_provider_model,
@@ -36,23 +48,26 @@ use cage_core::mcp::{
     uninstall_skill_or_rule,
 };
 use cage_core::mcp_gateway::{
-    get_mcp_gateway_clients_status, get_mcp_gateway_status, refresh_gateway_catalog,
-    register_gateway_multi, serve_gateway_stdio, GatewaySecurityPolicy,
+    get_mcp_gateway_clients_status, get_mcp_gateway_status, migrate_client_to_gateway,
+    refresh_gateway_catalog, register_gateway_multi, serve_gateway_stdio, GatewaySecurityPolicy,
 };
 use cage_core::mcp_security::{
-    default_pin_store_path, pin_mcp_server_with_options, probe_all_mcp_servers_with_options,
-    probe_mcp_server_with_timeout, unpin_mcp_server_with_options,
+    default_pin_store_path, diff_mcp_pin_with_options, pin_mcp_server_with_options,
+    probe_all_mcp_servers_with_options, probe_mcp_server_with_timeout,
+    unpin_mcp_server_with_options,
 };
 use cage_core::mcp_server::serve_stdio;
 use cage_core::memory::{
     export_project_graph_report, get_memory_overview, inspect_project_memory,
-    refresh_project_memory_cache,
+    inspect_project_memory_fresh, refresh_project_memory_cache,
 };
 use cage_core::memory_distill::{
-    approve_memory_candidate, dismiss_memory_candidate, harvest_session_memory_candidates,
-    lookup_cached_candidate_line,
+    approve_memory_candidate_with_options, dismiss_memory_candidate,
+    harvest_session_memory_candidates, lookup_cached_candidate_line, restore_memory_candidate,
 };
-use cage_core::memory_fix::{batch_apply_memory_fixes, undo_memory_edit, BatchFixItem};
+use cage_core::memory_fix::{
+    batch_apply_memory_fixes, load_undo_history_for_project, undo_memory_edit_checked, BatchFixItem,
+};
 use cage_core::memory_graph::{
     analyze_git_diff_impact_with_options, render_diff_impact_markdown, trace_code_impact,
 };
@@ -76,6 +91,7 @@ use cage_core::skills_guard::{
     audit_repo_trust, scan_skills_security, scrub_repo_local_settings, sync_skill_to_agents,
 };
 use cage_core::system::{launch_command_in_terminal, resolve_preferred_terminal};
+use cage_core::trace::{ingest_post_tool_hook, summarize_tool_traces};
 use cage_core::transcripts::{
     export_session_transcript, replay_session_transcript, search_session_transcripts,
 };
@@ -84,7 +100,7 @@ use cage_core::worktrees::{
     prune_worktree, scan_worktrees, WorktreeCreateOptions, WorktreeCreateResult,
 };
 use cage_core::updater::{check_for_updates, install_latest_cli_update};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use std::io::{self, IsTerminal, Read};
 use std::path::PathBuf;
 use std::process;
@@ -250,9 +266,15 @@ enum Commands {
         /// Dismiss a harvested candidate ID so it won't reappear
         #[arg(long)]
         dismiss: Option<String>,
+        /// Restore a previously dismissed candidate ID back to pending
+        #[arg(long)]
+        restore: Option<String>,
         /// Target doc relative path for --approve (default: AGENTS.md)
         #[arg(long, default_value = "AGENTS.md")]
         target: String,
+        /// Skip syncing canonical rules to sibling agent docs when using --approve
+        #[arg(long)]
+        no_sync: bool,
         /// Sync canonical instruction rules (e.g. AGENTS.md) to CLAUDE.md, GEMINI.md, Cursor, Copilot
         #[arg(long)]
         sync_rules: bool,
@@ -265,15 +287,24 @@ enum Commands {
         /// Force-refresh project memory cache and tracked GRAPH_REPORT.md
         #[arg(long)]
         refresh_cache: bool,
+        /// Bypass in-memory cache and perform a fresh project inspection
+        #[arg(long)]
+        fresh: bool,
         /// Apply all high-confidence deterministic fixes in the target project
         #[arg(long)]
         fix: bool,
-        /// Preview fixes/sync/hook without writing files
+        /// Preview fixes/sync/approve/hook without writing files
         #[arg(long)]
         dry_run: bool,
+        /// List recent undo ledger entries for the target project
+        #[arg(long)]
+        undo_list: bool,
         /// Undo a previous memory correction by its undo ID
         #[arg(long)]
         undo: Option<String>,
+        /// Force undo even if target files were modified externally (preserves pre-undo snapshot)
+        #[arg(long)]
+        force: bool,
         /// Export Graphify-style project knowledge graph report (GRAPH_REPORT.md)
         #[arg(long)]
         graph_report: bool,
@@ -384,6 +415,9 @@ enum Commands {
         /// Apply a saved launch preset (`cage presets list`)
         #[arg(long, value_name = "NAME")]
         preset: Option<String>,
+        /// Capture a shadow Git checkpoint before launching the sandboxed command
+        #[arg(long)]
+        checkpoint: bool,
         /// Print the generated Seatbelt SBPL profile instead of executing
         #[arg(long)]
         dry_run: bool,
@@ -429,8 +463,269 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Manage shadow Git checkpoints (refs/cage/checkpoints/*) with instant safe rollback
+    Checkpoint {
+        #[command(subcommand)]
+        action: CheckpointCommands,
+    },
+    /// Inspect recent MCP/Agent tool-call traces, latency, errors, and runaway loop alerts
+    Trace {
+        /// Lookback window in hours (default: 24)
+        #[arg(long, default_value_t = 24)]
+        hours: u32,
+        /// Maximum recent tool events to show (default: 30)
+        #[arg(long, default_value_t = 30)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<TraceCommands>,
+    },
+    /// Run unified self-healing environment health diagnostics across CLI, hooks, approval bridge, sandbox, and MCP
+    Doctor {
+        /// Automatically apply safe remediations (PATH install, config perms, agent hooks)
+        #[arg(long)]
+        fix: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Audit cold-start workspace context token tax across CLAUDE.md/AGENTS.md, MCP schemas, skills, and large files
+    Diet {
+        /// Target workspace path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Filter analysis to a single coding agent: claude | codex | cursor | gemini | opencode | antigravity
+        #[arg(long)]
+        agent: Option<String>,
+        /// Append suggested large-file ignore patterns to .claudeignore
+        #[arg(long)]
+        write_claudeignore: bool,
+        /// Preview .claudeignore changes without writing
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect and trust-gate per-repository .cage.toml policies (untrusted repos may only tighten rules)
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCommands,
+    },
+    /// Run deterministic zero-LLM security & quality PR gate (SARIF 2.1.0, Markdown, GitHub annotations)
+    Ci {
+        #[command(subcommand)]
+        action: CiCommands,
+    },
+    /// Generate shell completion script for zsh, bash, or fish
+    Completions {
+        /// Target shell: zsh | bash | fish
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Launch interactive multi-tab terminal dashboard
     Tui,
+}
+
+#[derive(Subcommand)]
+enum CiCommands {
+    /// Run Cage's 5 deterministic security & quality engines (secrets, trust, policy, impact, memory)
+    Check {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Base Git ref to diff against (e.g. origin/main or HEAD~1)
+        #[arg(long)]
+        base: Option<String>,
+        /// Inspect staged changes only
+        #[arg(long)]
+        staged: bool,
+        /// Comma-separated engines to skip: secrets,trust,policy,impact,memory
+        #[arg(long, value_delimiter = ',')]
+        skip: Vec<String>,
+        /// Severity threshold that fails the gate: critical | high | medium | low
+        #[arg(long, default_value = "high")]
+        fail_on: String,
+        /// Output format: text | json | sarif | markdown | github-annotations
+        #[arg(long, default_value = "text")]
+        format: String,
+        /// Write rendered report to a file (symlink-safe)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Shorthand for --format json
+        #[arg(long)]
+        json: bool,
+    },
+    /// Generate .github/workflows/cage-ci.yml for GitHub Actions SARIF + PR summary gating
+    Init {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Target default branch for pull_request / push triggers
+        #[arg(long, default_value = "main")]
+        base: String,
+        /// Preview workflow YAML without writing files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum TraceCommands {
+    /// Reset active runaway loop circuit-breaker alerts globally or for a specific directory
+    Reset {
+        /// Optional working directory scope to reset (omit to reset all)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CheckpointCommands {
+    /// List shadow checkpoints for a Git repository
+    List {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Maximum checkpoints to list
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new shadow checkpoint without polluting git log or staging area
+    Create {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Human-readable checkpoint label
+        #[arg(long)]
+        label: Option<String>,
+        /// Agent or actor label (default: manual)
+        #[arg(long, default_value = "manual")]
+        agent: String,
+        /// Reuse latest checkpoint if working tree contents are unchanged
+        #[arg(long)]
+        dedup: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Diff a shadow checkpoint against the current working tree
+    Diff {
+        /// Checkpoint ID
+        id: String,
+        /// Repository path (defaults to current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Show compact file list and +/- stats without full unified patch
+        #[arg(long)]
+        stat: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore working tree (or specific files) to a shadow checkpoint with an automatic pre-restore safety snapshot
+    Restore {
+        /// Checkpoint ID
+        id: String,
+        /// Repository path (defaults to current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Specific relative file path(s) to restore (repeatable; omit for whole workspace)
+        #[arg(long = "file", value_name = "FILE", action = clap::ArgAction::Append)]
+        files: Vec<String>,
+        /// Preview restore without modifying files
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Prune old shadow checkpoints keeping the newest N entries
+    Prune {
+        /// Repository path (defaults to current directory)
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Number of newest checkpoints to retain
+        #[arg(long, default_value_t = 20)]
+        keep: usize,
+        /// Preview checkpoints that would be pruned
+        #[arg(long)]
+        dry_run: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommands {
+    /// Inspect .cage.toml trust state, applied tightenings, and stripped relaxations
+    Show {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Initialize a starter .cage.toml policy file from a preset template
+    Init {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Policy template: strict | balanced | review
+        #[arg(long, default_value = "strict")]
+        preset: String,
+        /// Overwrite existing .cage.toml
+        #[arg(long)]
+        force: bool,
+        /// Automatically trust the newly generated .cage.toml
+        #[arg(long)]
+        trust: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Trust this repository's .cage.toml hash after verifying Repo Trust Preflight
+    Trust {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Trust even if Repo Trust Preflight reports high-risk findings
+        #[arg(long)]
+        force: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke trust for this repository's .cage.toml
+    Revoke {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Simulate how Guard + .cage.toml + MCP Firewall evaluate a command, file write, or MCP tool call
+    Check {
+        /// Repository path (defaults to current directory)
+        path: Option<PathBuf>,
+        /// Shell command to simulate
+        #[arg(long)]
+        cmd: Option<String>,
+        /// File write path to simulate
+        #[arg(long)]
+        write: Option<String>,
+        /// MCP server or server::tool call to simulate (e.g. github::delete_repo)
+        #[arg(long)]
+        mcp: Option<String>,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -507,6 +802,12 @@ enum AttentionCommands {
         /// Only clear acknowledged events
         #[arg(long)]
         acknowledged: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List live PermissionRequests currently waiting on the desktop approval socket
+    Pending {
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -740,6 +1041,20 @@ enum McpCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Diff a pinned MCP server's live schema against its stored SHA-256 pin snapshot
+    Diff {
+        /// MCP server name
+        name: String,
+        /// Optional config source ID (auto-detects if omitted)
+        #[arg(long)]
+        source: Option<String>,
+        /// Probe timeout in seconds (default: 6)
+        #[arg(long, default_value_t = 6)]
+        timeout: u64,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Run the local Lazy MCP Gateway over stdio (3 meta-tools, 85-95% token savings, runtime SHA-256 pin & DLP enforcement)
     Gateway {
         /// Optional upstream config source filter (e.g. claude, codex, cursor)
@@ -778,6 +1093,21 @@ enum GatewayCommands {
         /// Show registration status across clients without modifying config
         #[arg(long)]
         status: bool,
+        /// Output machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Migrate direct MCP servers into Cage Gateway Vault, disable duplicates in client config, and register cage-gateway
+    Migrate {
+        /// Target client: claude | codex | cursor | opencode | antigravity | all
+        #[arg(default_value = "all")]
+        agent: String,
+        /// Restore previously migrated direct MCP servers back into client config
+        #[arg(long)]
+        rollback: bool,
+        /// Preview without modifying configs
+        #[arg(long)]
+        dry_run: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1629,7 +1959,8 @@ fn main() {
         Commands::Guard { action } => match action {
             GuardCommands::Check { command, json } => {
                 let joined = command.join(" ");
-                let verdict = evaluate_command(&joined);
+                let cwd_str = cwd.as_ref().map(|p| p.display().to_string());
+                let verdict = evaluate_command_in_cwd(&joined, cwd_str.as_deref());
                 if json {
                     print_json(&verdict);
                 } else {
@@ -1647,6 +1978,46 @@ fn main() {
                 }
                 if buf.trim().is_empty() {
                     process::exit(0);
+                }
+                let ev_name = serde_json::from_str::<serde_json::Value>(&buf)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("hook_event_name")
+                            .and_then(|s| s.as_str())
+                            .map(|s| s.to_string())
+                    });
+                if let Some(ref ev) = ev_name {
+                    if is_post_tool_hook_event(ev) {
+                        if let Ok(Some(alert)) = ingest_post_tool_hook(&buf, Some(ev), None) {
+                            let msg = serde_json::json!({
+                                "systemMessage": format!(
+                                    "[cage loop-breaker] {} — {}",
+                                    alert.tool, alert.detail
+                                )
+                            });
+                            println!("{msg}");
+                        }
+                        process::exit(0);
+                    }
+                    if ev.eq_ignore_ascii_case("PermissionRequest") {
+                        match evaluate_permission_request_hook(&buf, true) {
+                            Ok((true, Some(out_json), verdict)) => {
+                                println!("{out_json}");
+                                let rid = verdict.rule_id.as_deref().unwrap_or("CAGE");
+                                eprintln!("[{rid}] {}", verdict.reason);
+                                process::exit(2);
+                            }
+                            Ok((_, Some(out_json), _)) => {
+                                println!("{out_json}");
+                                process::exit(0);
+                            }
+                            Ok(_) => process::exit(0),
+                            Err(err) => {
+                                eprintln!("cage guard hook parse warning: {err}");
+                                process::exit(0);
+                            }
+                        }
+                    }
                 }
                 match evaluate_claude_hook_payload(&buf) {
                     Ok((true, Some(out_json), verdict)) => {
@@ -2058,6 +2429,51 @@ fn main() {
                     }
                 }
             }
+            McpCommands::Diff {
+                name,
+                source,
+                timeout,
+                json,
+            } => {
+                match diff_mcp_pin_with_options(
+                    &name,
+                    source.as_deref(),
+                    cwd.as_deref(),
+                    Duration::from_secs(timeout.max(1)),
+                ) {
+                    Ok(rep) => {
+                        if json {
+                            print_json(&rep);
+                        } else {
+                            println!(
+                                "MCP Schema Pin Diff · {} ({}) · {:?}",
+                                rep.server_name, rep.source_id, rep.pin_status
+                            );
+                            if !rep.added_tools.is_empty() {
+                                println!("  + Added tools: {}", rep.added_tools.join(", "));
+                            }
+                            if !rep.removed_tools.is_empty() {
+                                println!("  - Removed tools: {}", rep.removed_tools.join(", "));
+                            }
+                            for ct in &rep.changed_tools {
+                                println!(
+                                    "  ~ Changed tool `{}` · schema_changed={} · risks={}",
+                                    ct.tool_name,
+                                    ct.schema_changed,
+                                    ct.new_risk_findings.len()
+                                );
+                            }
+                            if rep.instructions_changed {
+                                println!("  ~ Server instructions changed");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
             McpCommands::Gateway {
                 source,
                 policy,
@@ -2067,6 +2483,35 @@ fn main() {
                 json,
                 action,
             } => {
+                if let Some(GatewayCommands::Migrate {
+                    agent,
+                    rollback,
+                    dry_run,
+                    json: sub_json,
+                }) = action
+                {
+                    let eff_json = sub_json || json;
+                    match migrate_client_to_gateway(&agent, dry_run, rollback) {
+                        Ok(res) => {
+                            if eff_json {
+                                print_json(&res);
+                            } else {
+                                println!("{}", res.message);
+                                if !res.migrated_servers.is_empty() {
+                                    println!("  Migrated: {}", res.migrated_servers.join(", "));
+                                }
+                                if !res.restored_servers.is_empty() {
+                                    println!("  Restored: {}", res.restored_servers.join(", "));
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("Error: {err}");
+                            process::exit(1);
+                        }
+                    }
+                    return;
+                }
                 if let Some(GatewayCommands::Register {
                     agent,
                     dry_run,
@@ -2306,18 +2751,31 @@ fn main() {
             harvest,
             approve,
             dismiss,
+            restore,
             target,
+            no_sync,
             sync_rules,
             from,
             hook,
             refresh_cache,
+            fresh,
             fix,
             dry_run,
+            undo_list,
             undo,
+            force,
             graph_report,
             write,
             json,
         } => {
+            let emit_mem_err = |err: cage_core::CageError| -> ! {
+                if json {
+                    print_json(&err.to_error_json());
+                } else {
+                    eprintln!("Error: {err}");
+                }
+                process::exit(1);
+            };
             let resolve_target = |p: &Option<String>| {
                 p.clone().unwrap_or_else(|| {
                     cwd.as_ref()
@@ -2325,7 +2783,29 @@ fn main() {
                         .unwrap_or_else(|| ".".into())
                 })
             };
+            if let Some(cid) = restore {
+                match restore_memory_candidate(&cid) {
+                    Ok(msg) => {
+                        if json {
+                            print_json(&serde_json::json!({ "ok": true, "candidate_id": cid, "message": msg }));
+                        } else {
+                            println!("{msg}");
+                        }
+                    }
+                    Err(err) => emit_mem_err(err),
+                }
+                return;
+            }
             if let Some(cid) = dismiss {
+                if dry_run {
+                    let msg = format!("演练预览：将忽略候选记忆 {cid}");
+                    if json {
+                        print_json(&serde_json::json!({ "ok": true, "dry_run": true, "candidate_id": cid, "message": msg }));
+                    } else {
+                        println!("{msg}");
+                    }
+                    return;
+                }
                 match dismiss_memory_candidate(&cid) {
                     Ok(msg) => {
                         if json {
@@ -2334,10 +2814,7 @@ fn main() {
                             println!("{msg}");
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -2348,29 +2825,34 @@ fn main() {
                 } else {
                     let harvested = match harvest_session_memory_candidates(&proj, false) {
                         Ok(r) => r,
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_mem_err(err),
                     };
                     let Some(cand) = harvested.candidates.iter().find(|c| c.id == cid) else {
-                        eprintln!("Candidate ID not found in pending harvest list: {cid}");
-                        process::exit(1);
+                        emit_mem_err(cage_core::CageError::NotFound(format!(
+                            "Candidate ID not found in pending harvest list: {cid}"
+                        )));
                     };
                     cand.suggested_line.clone()
                 };
-                match approve_memory_candidate(&proj, &cid, &target, &suggested_line, true) {
+                match approve_memory_candidate_with_options(
+                    &proj,
+                    &cid,
+                    &target,
+                    &suggested_line,
+                    !no_sync,
+                    dry_run,
+                ) {
                     Ok(res) => {
                         if json {
                             print_json(&res);
                         } else {
                             println!("{}", res.message);
+                            if let Some(ref uid) = res.undo_id {
+                                println!("  undo: cage memory --undo {uid}");
+                            }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -2440,6 +2922,9 @@ fn main() {
                                 res.candidates.len(),
                                 res.latency_ms
                             );
+                            if let Some(ref fb) = res.fallback_reason {
+                                println!("Note: {fb}");
+                            }
                             for (i, c) in res.candidates.iter().enumerate() {
                                 println!(
                                     "[{}] ({} · {} · {}) {}",
@@ -2688,8 +3173,30 @@ fn main() {
                 }
                 return;
             }
+            if undo_list {
+                let target_proj = resolve_target(&path);
+                let entries = load_undo_history_for_project(&target_proj);
+                if json {
+                    print_json(&entries);
+                } else if entries.is_empty() {
+                    println!("当前项目暂无记忆修改撤销记录。");
+                } else {
+                    for e in &entries {
+                        println!(
+                            "{} | {} | {} | undone={} | {} ({} files)",
+                            e.id,
+                            e.action_kind,
+                            e.timestamp,
+                            e.undone,
+                            e.summary,
+                            e.files.len()
+                        );
+                    }
+                }
+                return;
+            }
             if let Some(uid) = undo {
-                match undo_memory_edit(&uid) {
+                match undo_memory_edit_checked(&uid, force) {
                     Ok(res) => {
                         if json {
                             print_json(&res);
@@ -2697,10 +3204,7 @@ fn main() {
                             println!("{}", res.message);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -2710,7 +3214,7 @@ fn main() {
                         .map(|d| d.display().to_string())
                         .unwrap_or_else(|| ".".into())
                 });
-                match inspect_project_memory(&target) {
+                match inspect_project_memory_fresh(&target) {
                     Ok(detail) => {
                         let items: Vec<BatchFixItem> = detail
                             .facts
@@ -2728,6 +3232,8 @@ fn main() {
                                     source_path: f.source_path.clone(),
                                     line_number: ln,
                                     new_line: sf.replacement_line.clone(),
+                                    expected_old_line: f.raw_line.clone(),
+                                    expected_file_sha256: f.file_sha256.clone(),
                                 })
                             })
                             .collect();
@@ -2755,21 +3261,19 @@ fn main() {
                                     }
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_mem_err(err),
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
             match path {
-                Some(p) => match inspect_project_memory(&p) {
+                Some(p) => match if fresh {
+                    inspect_project_memory_fresh(&p)
+                } else {
+                    inspect_project_memory(&p)
+                } {
                     Ok(detail) => {
                         if json {
                             print_json(&detail);
@@ -2784,7 +3288,7 @@ fn main() {
                                 detail.summary.conflict_count,
                                 detail.auto_fixable_count
                             );
-                            for f in detail.facts.iter().take(15) {
+                            for f in detail.facts.iter().filter(|f| !f.dismissed).take(15) {
                                 let fix_hint = f
                                     .suggested_fix
                                     .as_ref()
@@ -2797,10 +3301,7 @@ fn main() {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 },
                 None => {
                     let ov = get_memory_overview(&[]);
@@ -3090,6 +3591,30 @@ fn main() {
                     }
                 }
             }
+            AttentionCommands::Pending { json } => match list_pending_approvals() {
+                Ok(items) => {
+                    if json {
+                        print_json(&items);
+                    } else if items.is_empty() {
+                        println!("No live pending approval requests.");
+                    } else {
+                        for item in &items {
+                            println!(
+                                "{}  {:<12} {:<16} {} — {}",
+                                item.request_id,
+                                item.agent,
+                                item.project,
+                                item.tool_name,
+                                item.summary
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            },
             AttentionCommands::Approve {
                 request_id,
                 reason,
@@ -3193,7 +3718,20 @@ fn main() {
                 eprintln!("cage hook stdin error: {err}");
                 process::exit(0);
             }
-            let res = if event.trim().eq_ignore_ascii_case("PermissionRequest") {
+            let ev_trimmed = event.trim();
+            if is_post_tool_hook_event(ev_trimmed) {
+                if let Ok(Some(alert)) = ingest_post_tool_hook(&buf, Some(ev_trimmed), None) {
+                    let msg = serde_json::json!({
+                        "systemMessage": format!(
+                            "[cage loop-breaker] {} — {}",
+                            alert.tool, alert.detail
+                        )
+                    });
+                    println!("{msg}");
+                }
+                process::exit(0);
+            }
+            let res = if ev_trimmed.eq_ignore_ascii_case("PermissionRequest") {
                 evaluate_permission_request_hook(&buf, true)
             } else {
                 evaluate_hook_payload_with_event(&buf, Some(&event), true)
@@ -3885,6 +4423,7 @@ fn main() {
             pass_env,
             allow_write,
             preset,
+            checkpoint,
             dry_run,
             json,
             command,
@@ -3983,6 +4522,21 @@ fn main() {
                     format::print_sandbox_preview(&preview);
                 }
                 return;
+            }
+            if checkpoint {
+                let ws_str = ws.display().to_string();
+                let agent_hint = command.first().map(|s| s.as_str());
+                match create_checkpoint(&ws_str, Some("pre-run"), agent_hint, true) {
+                    Ok(res) => {
+                        eprintln!(
+                            "cage checkpoint captured: {} ({})",
+                            res.checkpoint.id, res.checkpoint.label
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("cage checkpoint skipped: {err}");
+                    }
+                }
             }
             match run_sandboxed_command_with_options(
                 kind,
@@ -4183,6 +4737,641 @@ fn main() {
             Err(err) => {
                 eprintln!("Error: {err}");
                 process::exit(1);
+            }
+        },
+        Commands::Checkpoint { action } => match action {
+            CheckpointCommands::List { path, limit, json } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match list_checkpoints(&dir.display().to_string()) {
+                    Ok(mut items) => {
+                        items.truncate(limit);
+                        if json {
+                            print_json(&items);
+                        } else if items.is_empty() {
+                            println!("No shadow checkpoints found for {}.", dir.display());
+                        } else {
+                            println!("Shadow Checkpoints ({}):", items.len());
+                            for cp in &items {
+                                println!(
+                                    "  {} · {} · branch {} · {} files · {}",
+                                    cp.id,
+                                    cp.created_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                                    cp.branch,
+                                    cp.changed_files,
+                                    cp.label
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            CheckpointCommands::Create {
+                path,
+                label,
+                agent,
+                dedup,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match create_checkpoint(
+                    &dir.display().to_string(),
+                    label.as_deref(),
+                    Some(&agent),
+                    dedup,
+                ) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else if res.deduplicated {
+                            println!(
+                                "Reused unchanged checkpoint {} ({} · branch {})",
+                                res.checkpoint.id, res.checkpoint.label, res.checkpoint.branch
+                            );
+                        } else {
+                            println!(
+                                "Created checkpoint {} ({} · branch {} · {} files)",
+                                res.checkpoint.id,
+                                res.checkpoint.label,
+                                res.checkpoint.branch,
+                                res.checkpoint.changed_files
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            CheckpointCommands::Diff {
+                id,
+                path,
+                stat,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match diff_checkpoint(&dir.display().to_string(), &id) {
+                    Ok(rep) => {
+                        if json {
+                            print_json(&rep);
+                        } else {
+                            println!(
+                                "Checkpoint Diff {} · {} files (+{} / -{})",
+                                rep.checkpoint_id,
+                                rep.changed_files.len(),
+                                rep.additions,
+                                rep.deletions
+                            );
+                            if stat {
+                                for f in &rep.changed_files {
+                                    println!("  {f}");
+                                }
+                            } else if !rep.patch.is_empty() {
+                                println!("{}", rep.patch);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            CheckpointCommands::Restore {
+                id,
+                path,
+                files,
+                dry_run,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match restore_checkpoint(&dir.display().to_string(), &id, &files, dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!(
+                                "{} checkpoint {} · {} file(s) restored · {} removed{}",
+                                if res.dry_run { "Preview restore" } else { "Restored" },
+                                res.checkpoint_id,
+                                res.restored_files.len(),
+                                res.removed_files.len(),
+                                res.safety_checkpoint_id
+                                    .as_deref()
+                                    .map(|s| format!(" · safety snapshot {s}"))
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            CheckpointCommands::Prune {
+                path,
+                keep,
+                dry_run,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match prune_checkpoints(&dir.display().to_string(), keep, dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!(
+                                "{} {} checkpoint(s), kept {}",
+                                if res.dry_run { "Would prune" } else { "Pruned" },
+                                res.removed_ids.len(),
+                                res.kept_count
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+        },
+        Commands::Trace {
+            hours,
+            limit,
+            json,
+            action,
+        } => {
+            if let Some(TraceCommands::Reset {
+                cwd: reset_cwd,
+                json: sub_json,
+            }) = action
+            {
+                let eff_json = sub_json || json;
+                let dir_opt = reset_cwd.map(|p| p.display().to_string());
+                match cage_core::trace::record_loop_reset_marker(dir_opt.as_deref(), None) {
+                    Ok(()) => {
+                        if eff_json {
+                            print_json(&serde_json::json!({
+                                "ok": true,
+                                "cwd": dir_opt,
+                                "message": "已解除死循环熔断状态"
+                            }));
+                        } else {
+                            println!("Runaway loop circuit breaker reset.");
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            let rep = summarize_tool_traces(hours, limit);
+            if json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "Tool Trace ({}h): {} calls · {} errors · {} blocked ({}% err) · avg {} ms · ~{} tok",
+                    rep.hours_window,
+                    rep.total_calls,
+                    rep.error_calls,
+                    rep.blocked_calls,
+                    rep.error_rate_pct,
+                    rep.avg_latency_ms,
+                    rep.total_response_tokens_est
+                );
+                if !rep.loop_alerts.is_empty() {
+                    println!("Runaway Loop Alerts ({}):", rep.loop_alerts.len());
+                    for a in &rep.loop_alerts {
+                        println!(
+                            "  [{}] {}/{} × {} — {}",
+                            a.severity.to_ascii_uppercase(),
+                            a.server,
+                            a.tool,
+                            a.repeat_count,
+                            a.detail
+                        );
+                    }
+                }
+                for ev in &rep.recent_events {
+                    println!(
+                        "  {} [{}] {}/{} · {} ms · ~{} tok",
+                        ev.timestamp.format("%H:%M:%S"),
+                        ev.status,
+                        ev.server,
+                        ev.tool,
+                        ev.latency_ms,
+                        ev.response_tokens_est
+                    );
+                }
+            }
+        }
+        Commands::Doctor { fix, json } => {
+            let rep = run_doctor(fix);
+            if json {
+                print_json(&rep);
+            } else {
+                println!(
+                    "Cage Doctor · Score {}/100 · {} ok · {} warn · {} fail{}",
+                    rep.score,
+                    rep.healthy_count,
+                    rep.warn_count,
+                    rep.fail_count,
+                    if rep.fixed_count > 0 {
+                        format!(" · {} fixed", rep.fixed_count)
+                    } else {
+                        String::new()
+                    }
+                );
+                for c in &rep.checks {
+                    let badge = match c.status.as_str() {
+                        "ok" => "OK  ",
+                        "warn" => "WARN",
+                        _ => "FAIL",
+                    };
+                    println!("  [{badge}] {} — {}", c.title, c.detail);
+                    if c.status != "ok" {
+                        println!("         -> {}", c.remediation);
+                    }
+                }
+            }
+        }
+        Commands::Diet {
+            path,
+            agent,
+            write_claudeignore,
+            dry_run,
+            json,
+        } => {
+            let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+            let dir_str = dir.display().to_string();
+            match analyze_context_diet_for_agent(&dir_str, agent.as_deref()) {
+                Ok(rep) => {
+                    if write_claudeignore {
+                        match apply_claudeignore_diet(
+                            &dir_str,
+                            &rep.suggested_claudeignore_patterns,
+                            dry_run,
+                        ) {
+                            Ok(applied) => {
+                                if json {
+                                    print_json(&serde_json::json!({
+                                        "report": rep,
+                                        "claudeignore": applied,
+                                    }));
+                                } else {
+                                    println!(
+                                        "{} .claudeignore: {} added, {} skipped ({})",
+                                        if applied.dry_run { "Preview" } else { "Updated" },
+                                        applied.added_patterns.len(),
+                                        applied.skipped_patterns.len(),
+                                        applied.file_path
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                    } else if json {
+                        print_json(&rep);
+                    } else {
+                        println!(
+                            "Context Diet · {} · Grade {} · {} tokens ({:.1}% of 200K)",
+                            rep.project_path,
+                            rep.grade,
+                            rep.cold_start_tokens_total,
+                            rep.context_budget_pct
+                        );
+                        println!(
+                            "  Instructions: {} tok ({} files) · MCP: {} tok · Skills: {} tok",
+                            rep.instruction_tokens,
+                            rep.instruction_files.len(),
+                            rep.mcp_schema_tokens,
+                            rep.skills_tokens
+                        );
+                        if agent.is_none() && !rep.by_agent.is_empty() {
+                            let summary: Vec<String> = rep
+                                .by_agent
+                                .iter()
+                                .filter(|a| a.total_tokens > 0)
+                                .map(|a| format!("{}: {} tok ({})", a.agent_id, a.total_tokens, a.grade))
+                                .collect();
+                            if !summary.is_empty() {
+                                println!("  Per Agent: {}", summary.join(" · "));
+                            }
+                        }
+                        for r in &rep.recommendations {
+                            println!(
+                                "  [{}] {} (~{} tok) — {}",
+                                r.priority.to_ascii_uppercase(),
+                                r.title,
+                                r.estimated_savings_tokens,
+                                r.detail
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            }
+        }
+        Commands::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "cage", &mut io::stdout());
+        }
+        Commands::Policy { action } => match action {
+            PolicyCommands::Show { path, json } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match inspect_repo_policy(&dir.display().to_string()) {
+                    Ok(rep) => {
+                        if json {
+                            print_json(&rep);
+                        } else if !rep.exists {
+                            println!("No .cage.toml found in {}.", rep.project_path);
+                        } else {
+                            println!(
+                                "Repo Policy · {} · state={} · tightenings={} · stripped_relaxations={}",
+                                rep.project_path,
+                                rep.trust_state,
+                                rep.applied_tightenings.len(),
+                                rep.ignored_relaxations.len()
+                            );
+                            for t in &rep.applied_tightenings {
+                                println!("  [APPLY] {t}");
+                            }
+                            for r in &rep.ignored_relaxations {
+                                println!("  [STRIP] {r}");
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            PolicyCommands::Init {
+                path,
+                preset,
+                force,
+                trust,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match init_repo_policy(&dir.display().to_string(), &preset, force, trust) {
+                    Ok(rep) => {
+                        if json {
+                            print_json(&rep);
+                        } else {
+                            println!(
+                                "Initialized {} (preset={} · state={})",
+                                rep.policy_path, preset, rep.trust_state
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            PolicyCommands::Trust { path, force, json } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match trust_repo_policy(&dir.display().to_string(), force) {
+                    Ok(rep) => {
+                        if json {
+                            print_json(&rep);
+                        } else {
+                            println!(
+                                "Trusted .cage.toml for {} (sha256={})",
+                                rep.project_path,
+                                rep.sha256.as_deref().unwrap_or("-")
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            PolicyCommands::Revoke { path, json } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match revoke_repo_policy(&dir.display().to_string()) {
+                    Ok(rep) => {
+                        if json {
+                            print_json(&rep);
+                        } else {
+                            println!("Revoked .cage.toml trust for {}.", rep.project_path);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            PolicyCommands::Check {
+                path,
+                cmd,
+                write,
+                mcp,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match cage_core::policy::evaluate_policy_check(
+                    &dir.display().to_string(),
+                    cmd.as_deref(),
+                    write.as_deref(),
+                    mcp.as_deref(),
+                ) {
+                    Ok(rep) => {
+                        if json {
+                            print_json(&rep);
+                        } else {
+                            println!(
+                                "Policy Check · {} · trust={} · overall={}",
+                                rep.project_path,
+                                rep.trust_state,
+                                rep.overall_decision.to_ascii_uppercase()
+                            );
+                            for c in &rep.checks {
+                                println!(
+                                    "  [{}] {} `{}` — {}",
+                                    c.decision.to_ascii_uppercase(),
+                                    c.kind,
+                                    c.target,
+                                    c.reason
+                                );
+                            }
+                        }
+                        if rep.overall_decision == "block" {
+                            process::exit(2);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+        },
+        Commands::Ci { action } => match action {
+            CiCommands::Check {
+                path,
+                base,
+                staged,
+                skip,
+                fail_on,
+                format: fmt,
+                out,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                let eff_fmt = if json {
+                    "json".to_string()
+                } else {
+                    fmt.trim().to_ascii_lowercase()
+                };
+                match run_ci_check(&CiCheckOptions {
+                    repo_path: dir.display().to_string(),
+                    base_ref: base,
+                    staged,
+                    skip_checks: skip,
+                    fail_on,
+                }) {
+                    Ok(rep) => {
+                        let rendered = match eff_fmt.as_str() {
+                            "json" => serde_json::to_string_pretty(&rep).unwrap_or_else(|e| {
+                                eprintln!("JSON serialization error: {e}");
+                                process::exit(1);
+                            }),
+                            "sarif" => render_sarif(&rep),
+                            "markdown" | "md" => render_pr_markdown(&rep),
+                            "github-annotations" | "annotations" => render_github_annotations(&rep),
+                            "text" => {
+                                let badge = if rep.passed { "PASSED" } else { "BLOCKED" };
+                                let mut buf = format!(
+                                    "Cage CI Gate · {badge} · critical={} · high={} · medium={} · low={} · threshold={} · {}ms\n",
+                                    rep.critical_count,
+                                    rep.high_count,
+                                    rep.medium_count,
+                                    rep.low_count,
+                                    rep.fail_on,
+                                    rep.latency_ms
+                                );
+                                for e in &rep.engines {
+                                    buf.push_str(&format!(
+                                        "  [{:7}] {:8} findings={:<3} {}\n",
+                                        e.status.to_ascii_uppercase(),
+                                        e.engine,
+                                        e.finding_count,
+                                        e.detail
+                                    ));
+                                }
+                                for f in &rep.findings {
+                                    let loc = match (&f.file, f.line) {
+                                        (Some(fp), Some(ln)) => format!(" {fp}:{ln}"),
+                                        (Some(fp), None) => format!(" {fp}"),
+                                        _ => String::new(),
+                                    };
+                                    buf.push_str(&format!(
+                                        "  - [{:?} · {}]{} {} — {}\n",
+                                        f.severity, f.rule_id, loc, f.title, f.detail
+                                    ));
+                                }
+                                buf
+                            }
+                            other => {
+                                eprintln!(
+                                    "Unsupported CI format: {other} (expected: text | json | sarif | markdown | github-annotations)"
+                                );
+                                process::exit(1);
+                            }
+                        };
+
+                        if let Some(out_path) = out {
+                            let allowed_exts: &[&str] = match eff_fmt.as_str() {
+                                "sarif" => &["sarif", "json"],
+                                "json" => &["json"],
+                                "markdown" | "md" => &["md", "markdown"],
+                                _ => &["txt", "log", "md", "json", "sarif"],
+                            };
+                            let safe_out = match cage_core::system::validate_safe_cli_export_path(
+                                &out_path,
+                                allowed_exts,
+                            ) {
+                                Ok(p) => p,
+                                Err(err) => {
+                                    eprintln!("Error: {err}");
+                                    process::exit(1);
+                                }
+                            };
+                            if let Err(err) = std::fs::write(&safe_out, rendered.as_bytes()) {
+                                eprintln!("Error writing {}: {err}", safe_out.display());
+                                process::exit(1);
+                            }
+                            if eff_fmt == "json" {
+                                println!("{rendered}");
+                            } else {
+                                println!(
+                                    "Wrote Cage CI {} report to {} ({} bytes · {})",
+                                    eff_fmt,
+                                    safe_out.display(),
+                                    rendered.len(),
+                                    if rep.passed { "PASSED" } else { "BLOCKED" }
+                                );
+                            }
+                        } else if !rendered.is_empty() {
+                            print!("{rendered}");
+                            if !rendered.ends_with('\n') {
+                                println!();
+                            }
+                        }
+
+                        if !rep.passed {
+                            process::exit(2);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
+            }
+            CiCommands::Init {
+                path,
+                base,
+                dry_run,
+                json,
+            } => {
+                let dir = path.or(cwd).unwrap_or_else(|| PathBuf::from("."));
+                match init_ci_workflow(&dir.display().to_string(), &base, dry_run) {
+                    Ok(res) => {
+                        if json {
+                            print_json(&res);
+                        } else {
+                            println!("{}", res.message);
+                            if dry_run {
+                                println!("\n{}", res.yaml);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Error: {err}");
+                        process::exit(1);
+                    }
+                }
             }
         },
         Commands::Tui => {
@@ -4484,6 +5673,15 @@ fn print_json<T: serde::Serialize>(val: &T) {
     }
 }
 
+fn is_post_tool_hook_event(ev: &str) -> bool {
+    let t = ev.trim();
+    t.eq_ignore_ascii_case("PostToolUse")
+        || t.eq_ignore_ascii_case("PostToolUseFailure")
+        || t.eq_ignore_ascii_case("AfterTool")
+        || t.eq_ignore_ascii_case("afterShellExecution")
+        || t.eq_ignore_ascii_case("afterMCPExecution")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4678,5 +5876,77 @@ mod tests {
             "--json",
         ])
         .is_ok());
+
+        // Wave 5 subcommand parse checks
+        assert!(Cli::try_parse_from(["cage", "checkpoint", "list", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cage",
+            "checkpoint",
+            "restore",
+            "cp-123",
+            "--file",
+            "src/lib.rs",
+            "--dry-run",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["cage", "trace", "--hours", "12", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "doctor", "--fix", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cage",
+            "diet",
+            "--write-claudeignore",
+            "--dry-run",
+            "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["cage", "policy", "show", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "policy", "trust", "--force", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "run", "--checkpoint", "--dry-run", "--json"]).is_ok());
+
+        // Wave 6 subcommand & flag parse checks
+        assert!(Cli::try_parse_from(["cage", "completions", "zsh"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "completions", "bash"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "completions", "fish"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "attention", "pending", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cage", "policy", "init", "--preset", "strict", "--force", "--trust", "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["cage", "checkpoint", "create", "--dedup", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "checkpoint", "diff", "cp-1", "--stat"]).is_ok());
+        assert!(Cli::try_parse_from(["cage", "diet", "--agent", "claude", "--json"]).is_ok());
+
+        // Wave 7 subcommand & flag parse checks
+        assert!(Cli::try_parse_from([
+            "cage", "mcp", "gateway", "migrate", "claude", "--dry-run", "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "cage", "mcp", "gateway", "migrate", "claude", "--rollback", "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["cage", "mcp", "diff", "fs", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cage", "policy", "check", "--cmd", "rm -rf /", "--write", ".env", "--mcp", "fs.write", "--json"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["cage", "trace", "reset", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cage",
+            "ci",
+            "check",
+            "--staged",
+            "--skip",
+            "memory,impact",
+            "--fail-on",
+            "high",
+            "--format",
+            "sarif",
+            "--out",
+            "/tmp/cage-results.sarif"
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from(["cage", "ci", "init", "--base", "main", "--dry-run", "--json"]).is_ok());
     }
 }

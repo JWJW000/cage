@@ -2,9 +2,14 @@ pub mod agents;
 pub mod approval;
 pub mod attention;
 pub mod audit;
+pub mod cache;
+pub mod checkpoint;
+pub mod ci;
 pub mod cleaner;
 pub mod config;
 pub mod cost;
+pub mod diet;
+pub mod doctor;
 pub mod git_gate;
 pub mod guard;
 pub mod llm;
@@ -19,6 +24,7 @@ pub mod memory_graph;
 pub mod memory_qa;
 pub mod memory_sync;
 pub mod orphans;
+pub mod policy;
 pub mod ports;
 pub mod quota;
 pub mod report;
@@ -26,6 +32,7 @@ pub mod sandbox;
 pub mod sessions;
 pub mod skills_guard;
 pub mod system;
+pub mod trace;
 pub mod transcripts;
 pub mod updater;
 pub mod worktrees;
@@ -48,6 +55,65 @@ pub enum CageError {
     SafetyBlocked(String),
     #[error("Not found: {0}")]
     NotFound(String),
+    #[error("文件已被外部修改（{path}:{line_number}）：当前内容与预期不一致，请刷新后重试")]
+    Conflict {
+        path: String,
+        line_number: usize,
+        expected: String,
+        actual: String,
+        current_sha256: String,
+    },
+}
+
+impl CageError {
+    /// Structured JSON representation for CLI `--json`, MCP error payloads, and programmatic clients.
+    pub fn to_error_json(&self) -> serde_json::Value {
+        match self {
+            CageError::Conflict {
+                path,
+                line_number,
+                expected,
+                actual,
+                current_sha256,
+            } => serde_json::json!({
+                "ok": false,
+                "error_code": "CONFLICT",
+                "message": self.to_string(),
+                "conflict": {
+                    "path": path,
+                    "line_number": line_number,
+                    "expected": expected,
+                    "actual": actual,
+                    "current_sha256": current_sha256,
+                }
+            }),
+            CageError::SafetyBlocked(msg) => serde_json::json!({
+                "ok": false,
+                "error_code": "SAFETY_BLOCKED",
+                "message": msg,
+            }),
+            CageError::NotFound(msg) => serde_json::json!({
+                "ok": false,
+                "error_code": "NOT_FOUND",
+                "message": msg,
+            }),
+            CageError::Command(msg) => serde_json::json!({
+                "ok": false,
+                "error_code": "COMMAND_FAILED",
+                "message": msg,
+            }),
+            CageError::Io(e) => serde_json::json!({
+                "ok": false,
+                "error_code": "IO_ERROR",
+                "message": e.to_string(),
+            }),
+            CageError::Json(e) => serde_json::json!({
+                "ok": false,
+                "error_code": "JSON_ERROR",
+                "message": e.to_string(),
+            }),
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, CageError>;
@@ -145,13 +211,17 @@ pub fn collect_status_fresh(cwd: Option<&Path>) -> StatusSnapshot {
 fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusSnapshot {
     let cfg = config::load_config();
     if force_fresh {
+        cost::invalidate_cost_events_cache();
+        ports::invalidate_ports_cache();
+        orphans::invalidate_orphans_cache();
+        quota::invalidate_quota_cache();
         cleaner::invalidate_cleaner_cache();
         memory::invalidate_memory_cache();
         system::invalidate_apps_cache();
         system::invalidate_autostart_cache();
     }
 
-    // Stage 1: Run all independent scans in parallel across CPU cores (single 17-tool cost scan!)
+    // Stage 1: Run all independent scans in parallel across CPU cores (single-flight shared caches!)
     let (
         sys_metrics,
         all_ports,
@@ -164,7 +234,9 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
         autostart_enabled,
     ) = std::thread::scope(|s| {
         let h_sys = s.spawn(system::sample_system_metrics);
-        let h_ports = s.spawn(|| ports::scan_ports(false).unwrap_or_default());
+        let h_ports = s.spawn(|| {
+            ports::scan_ports_cached(false, std::time::Duration::from_secs(3)).unwrap_or_default()
+        });
         let cfg_ref = &cfg;
         let h_cost = s.spawn(move || cost::analyze_cost_windows(cfg_ref));
         let h_cleaner = s.spawn(|| {
@@ -200,7 +272,8 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
 
     let (cost_today, cost_7d, cost_30d, active_block_5h) = cost_tuple;
     // Keep budget-cache.json perpetually warm for sub-ms PreToolUse hook circuit breaker checks.
-    guard::write_budget_cache_snapshot(
+    guard::write_budget_cache_snapshot_full(
+        cost_today.total.cost_usd,
         if active_block_5h.active {
             active_block_5h.cost_usd
         } else {

@@ -42,6 +42,10 @@ pub struct AgentHookInfo {
     pub config_exists: bool,
     pub installed: bool,
     pub hook_command: Option<String>,
+    #[serde(default)]
+    pub hook_complete: bool,
+    #[serde(default)]
+    pub missing_events: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,10 +156,10 @@ const COMMAND_RULES: &[BuiltinRule] = &[
     BuiltinRule {
         id: "CAGE-009",
         name: "护栏配置防篡改自保护",
-        description: "阻断 Agent 自行修改 ~/.claude/settings*.json、~/.cursor/hooks.json、~/.codex/hooks.json、~/.codex/config.toml 或 ~/.config/cage/ 绕过安全护栏",
+        description: "阻断 Agent 自行修改 ~/.claude/settings*.json、~/.cursor/hooks.json、~/.codex/hooks.json、~/.codex/config.toml、~/.config/cage/ 或 .cage.toml 绕过安全护栏",
         default_decision: GuardDecision::Block,
-        pattern: r"(?i)(>|>>|sed\s+-i|tee|rm|mv|cp|python|node)\b.*(\.claude/settings(?:\.local)?\.json|\.cursor/hooks\.json|\.codex/(?:hooks\.json|config\.toml)|\.gemini/settings\.json|\.config/cage/)",
-        reason: "已拦截 Agent 修改护栏钩子或 Cage 配置文件的企图。",
+        pattern: r#"(?i)(?:>>?|\b(?:sed\s+-i|tee|rm|mv|cp|ln|truncate|dd|python(?:\d+(?:\.\d+)*)?|perl|ruby|node)\b).*(\.claude/settings(?:\.local)?\.json|\.cursor/hooks\.json|\.codex/(?:hooks\.json|config\.toml)|\.gemini/settings\.json|\.config/cage/|(?:^|[\s/'"])\.cage\.toml\b)"#,
+        reason: "已拦截 Agent 修改护栏钩子或策略文件的企图。",
     },
     BuiltinRule {
         id: "CAGE-010",
@@ -503,6 +507,117 @@ fn has_hyphenated_sk_secret_signal(rest: &str) -> bool {
             >= 2
 }
 
+fn strip_known_secret_prefix(trimmed: &str) -> (&str, bool) {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in [
+        "sk-ant-api03-",
+        "sk-ant-admin01-",
+        "sk-ant-sid01-",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-svcacct-",
+        "sk-or-v1-",
+        "github_pat_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "glpat-",
+        "npm_",
+        "aiza",
+        "xoxb-",
+        "xoxp-",
+        "xoxa-",
+        "xoxs-",
+        "sk_live_",
+        "rk_live_",
+        "akia",
+        "asia",
+    ] {
+        if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
+            return (&trimmed[prefix.len()..], true);
+        }
+    }
+    if trimmed.starts_with("eyJ") && trimmed.matches('.').count() == 2 {
+        return (trimmed, true);
+    }
+    (trimmed, false)
+}
+
+/// Remove placeholder marker substrings (case-insensitively) and check if high-entropy
+/// secret material remains — defeating bypasses like `<real_secret>_dummy` or `example_<real_secret>`.
+fn has_residual_real_secret_material(trimmed: &str, structured: bool) -> bool {
+    let (body, detected_structured) = strip_known_secret_prefix(trimmed);
+    let is_structured = structured || detected_structured;
+
+    // Strip placeholder words case-insensitively while preserving original casing of remaining chars
+    let lower_chars: Vec<char> = body.to_ascii_lowercase().chars().collect();
+    let orig_chars: Vec<char> = body.chars().collect();
+    let mut masked = vec![false; orig_chars.len()];
+    const PLACEHOLDER_TOKENS: &[&str] = &[
+        "placeholder",
+        "secret_here",
+        "replace_me",
+        "token_here",
+        "change_me",
+        "changeme",
+        "redacted",
+        "key_here",
+        "example",
+        "insert_",
+        "masked",
+        "sample",
+        "dummy",
+        "your_",
+        "your-",
+        "fake",
+        "...",
+        "***",
+        "•••",
+    ];
+    for pat in PLACEHOLDER_TOKENS {
+        let pchars: Vec<char> = pat.chars().collect();
+        if pchars.is_empty() || pchars.len() > lower_chars.len() {
+            continue;
+        }
+        for i in 0..=(lower_chars.len() - pchars.len()) {
+            if lower_chars[i..i + pchars.len()] == pchars[..] {
+                for m in &mut masked[i..i + pchars.len()] {
+                    *m = true;
+                }
+            }
+        }
+    }
+    let rem: String = orig_chars
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| !masked[*i] && !matches!(c, '-' | '_' | '.' | '*' | '•'))
+        .map(|(_, c)| *c)
+        .collect();
+
+    if rem.len() < 12 {
+        return false;
+    }
+    let distinct: HashSet<char> = rem.chars().collect();
+    let has_upper = rem.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = rem.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = rem.chars().any(|c| c.is_ascii_digit());
+
+    if is_structured {
+        if distinct.len() < 6 {
+            return false;
+        }
+        // Require either mixed case, letters+digits, or strong length/distinctness
+        (has_upper && has_lower)
+            || ((has_upper || has_lower) && has_digit)
+            || (rem.len() >= 16 && distinct.len() >= 10)
+    } else {
+        rem.len() >= 14
+            && distinct.len() >= 8
+            && ((has_upper && has_lower && has_digit) || is_high_entropy_alpha_token(&rem))
+    }
+}
+
 pub(crate) fn is_placeholder_or_benign(token: &str, require_complexity: bool) -> bool {
     let trimmed = token.trim();
     if trimmed.len() < 8 {
@@ -530,6 +645,8 @@ pub(crate) fn is_placeholder_or_benign(token: &str, require_complexity: bool) ->
         return true;
     }
 
+    let mut has_residual_secret = false;
+    let (_, is_structured) = strip_known_secret_prefix(trimmed);
     for needle in [
         "your_",
         "your-",
@@ -551,8 +668,18 @@ pub(crate) fn is_placeholder_or_benign(token: &str, require_complexity: bool) ->
         "•••",
     ] {
         if lower.contains(needle) {
+            // Do NOT blindly suppress if genuine high-entropy secret material remains after removing
+            // the placeholder token (prevents appending `dummy`/`example` to bypass DLP).
+            if has_residual_real_secret_material(trimmed, is_structured) {
+                has_residual_secret = true;
+                break;
+            }
             return true;
         }
+    }
+
+    if has_residual_secret {
+        return false;
     }
 
     let distinct: HashSet<char> = trimmed.chars().collect();
@@ -643,8 +770,12 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
         Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----")
             .unwrap()
     });
-    let re_pem = RE_PEM
-        .get_or_init(|| Regex::new(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----").unwrap());
+    let re_pem = RE_PEM.get_or_init(|| {
+        Regex::new(
+            r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\n|\r?\n|\s)+[A-Za-z0-9+/=]{16,})*", // cage-allow-secret
+        )
+        .unwrap()
+    });
     let re_jwt = RE_JWT.get_or_init(|| {
         Regex::new(
             r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
@@ -652,19 +783,19 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
         .unwrap()
     });
     let re_bearer = RE_BEARER.get_or_init(|| {
-        Regex::new(r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*Bearer\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#)
+        Regex::new(r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#)
             .unwrap()
     });
     let re_db_uri = RE_DB_URI.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']+:([^@\s"']{4,})@"#)
+        Regex::new(r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#)
             .unwrap()
     });
     let re_env_pwd = RE_ENV_PWD.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*["']?([^\s"';,}{)\]&()\[\\$]{6,})["']?"#)
+        Regex::new(r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,}{)\]&()\[\\$]{6,})(?:\\?["'])?"#)
             .unwrap()
     });
     let re_assign = RE_ASSIGN.get_or_init(|| {
-        Regex::new(r#"(?i)\b(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|tokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*Bearer\s+)?([^\s"';,}{)\]&()\[\\]{16,})((?:\\?["'])?)"#)
+        Regex::new(r#"(?i)(?:^|[^A-Za-z0-9])(?:(?:[A-Za-z0-9_-]*[_-])?(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?)|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,}{)\]&()\[\\]{16,})((?:\\?["'])?)"#)
             .unwrap()
     });
 
@@ -743,7 +874,7 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
     for caps in re_aws.captures_iter(text) {
         if let Some(m) = caps.get(1) {
             let s = m.as_str();
-            if s == "AKIAIOSFODNN7EXAMPLE" || s.ends_with("EXAMPLE") {
+            if s == "AKIAIOSFODNN7EXAMPLE" || s == "AKIAI44QH8DHBEXAMPLE" {
                 continue;
             }
             if !is_placeholder_or_benign(s, false) {
@@ -1079,6 +1210,19 @@ pub fn evaluate_command(command: &str) -> GuardVerdict {
 }
 
 pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict {
+    let cfg = load_config();
+    let repo_policy = cwd
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|c| crate::policy::load_effective_policy_for_cwd(Path::new(c)));
+    evaluate_command_with_ctx(command, cwd, &cfg, repo_policy.as_ref())
+}
+
+fn evaluate_command_with_ctx(
+    command: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+    repo_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> GuardVerdict {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return GuardVerdict {
@@ -1089,7 +1233,6 @@ pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict
         };
     }
 
-    let cfg = load_config();
     let in_trusted = cwd
         .map(|c| is_path_in_trusted_dirs(c, &cfg.trusted_dirs))
         .unwrap_or(false);
@@ -1133,7 +1276,7 @@ pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict
     }
 
     for cand in [trimmed, shell_norm.as_str()] {
-        if let Some(dlp_verdict) = evaluate_secret_dlp_with_cfg(cand, &cfg) {
+        if let Some(dlp_verdict) = evaluate_secret_dlp_with_cfg(cand, cfg) {
             if dlp_verdict.decision == GuardDecision::Block {
                 return dlp_verdict;
             }
@@ -1172,6 +1315,38 @@ pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict
                 if first_warn.is_none() {
                     first_warn = Some(verdict);
                 }
+            }
+        }
+    }
+
+    if let Some((_, spec, _)) = repo_policy {
+        for pat in &spec.blocked_command_patterns {
+            let trimmed_pat = pat.trim();
+            if trimmed_pat.is_empty() {
+                continue;
+            }
+            let matched = regex::RegexBuilder::new(trimmed_pat)
+                .size_limit(256 * 1024)
+                .build()
+                .ok()
+                .and_then(|re| {
+                    cmd_variants
+                        .iter()
+                        .find_map(|cand| re.find(cand).map(|m| m.as_str().to_string()))
+                })
+                .or_else(|| {
+                    cmd_variants
+                        .iter()
+                        .any(|cand| cand.contains(trimmed_pat))
+                        .then(|| trimmed_pat.to_string())
+                });
+            if let Some(excerpt) = matched {
+                return GuardVerdict {
+                    decision: GuardDecision::Block,
+                    rule_id: Some("REPO-POLICY-BLOCK".into()),
+                    reason: format!("命中仓级策略 .cage.toml 拦截规则：{trimmed_pat}"),
+                    matched_excerpt: Some(redact_secrets_in_text(&excerpt)),
+                };
             }
         }
     }
@@ -1255,10 +1430,59 @@ fn matches_sensitive_dir_target(lower: &str, rel: &str) -> bool {
         || lower.contains(&format!("/{rel}/"))
 }
 
+fn resolve_deepest_existing_canonical(raw_path: &str, cwd: Option<&str>) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let expanded = if replaced == "~" {
+        dirs::home_dir()?
+    } else if let Some(rest) = replaced.strip_prefix("~/") {
+        dirs::home_dir()?.join(rest)
+    } else {
+        let p = PathBuf::from(&replaced);
+        if p.is_absolute() {
+            p
+        } else if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
+            PathBuf::from(c).join(p)
+        } else {
+            std::env::current_dir().ok()?.join(p)
+        }
+    };
+    if let Ok(canon) = fs::canonicalize(&expanded) {
+        return Some(normalize_lexical_path(&canon.display().to_string()));
+    }
+    let mut cur = expanded;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+        if let Ok(base) = fs::canonicalize(&cur) {
+            let mut out = base;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(normalize_lexical_path(&out.display().to_string()));
+        }
+    }
+    None
+}
+
 pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
-    let p = normalize_lexical_path(file_path);
-    let lower = p.to_ascii_lowercase();
     let cfg = load_config();
+    evaluate_file_access_with_cfg(file_path, None, &cfg)
+}
+
+pub(crate) fn evaluate_file_access_in_cwd(file_path: &str, cwd: Option<&str>) -> GuardVerdict {
+    let cfg = load_config();
+    evaluate_file_access_with_cfg(file_path, cwd, &cfg)
+}
+
+fn evaluate_file_access_single(p: &str, cfg: &CageConfig) -> GuardVerdict {
+    let lower = p.to_ascii_lowercase();
 
     let blocked_file_targets = [
         (".aws/credentials", "AWS 凭据文件"),
@@ -1275,16 +1499,22 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
     ];
 
     if let Some(dec) = effective_decision("CAGE-005", GuardDecision::Block, &cfg.rule_overrides) {
-        let is_ssh_key = (lower.contains("/.ssh/id_")
-            || lower.starts_with("~/.ssh/id_")
-            || lower.starts_with(".ssh/id_"))
-            && !lower.ends_with(".pub");
-        if is_ssh_key {
+        // Protect all ~/.ssh/* files (authorized_keys, config, private keys, etc.) except *.pub public keys
+        let in_ssh_dir = matches_sensitive_dir_target(&lower, ".ssh");
+        if in_ssh_dir && !lower.ends_with(".pub") {
+            let detail = if lower.contains("/.ssh/id_")
+                || lower.starts_with("~/.ssh/id_")
+                || lower.starts_with(".ssh/id_")
+            {
+                "SSH 私钥"
+            } else {
+                "SSH 目录与配置"
+            };
             return GuardVerdict {
                 decision: dec,
                 rule_id: Some("CAGE-005".into()),
-                reason: "已拦截敏感凭据文件访问 · SSH 私钥".into(),
-                matched_excerpt: Some(p),
+                reason: format!("已拦截敏感凭据文件访问 · {detail}"),
+                matched_excerpt: Some(p.to_string()),
             };
         }
         if matches_sensitive_dir_target(&lower, ".gnupg") {
@@ -1292,7 +1522,7 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
                 decision: dec,
                 rule_id: Some("CAGE-005".into()),
                 reason: "已拦截敏感凭据文件访问 · GPG 密钥环".into(),
-                matched_excerpt: Some(p),
+                matched_excerpt: Some(p.to_string()),
             };
         }
         for (needle, label) in blocked_file_targets {
@@ -1301,7 +1531,7 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
                     decision: dec,
                     rule_id: Some("CAGE-005".into()),
                     reason: format!("已拦截敏感凭据文件访问 · {label}"),
-                    matched_excerpt: Some(p),
+                    matched_excerpt: Some(p.to_string()),
                 };
             }
         }
@@ -1315,6 +1545,7 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
             ".codex/hooks.json",
             ".codex/config.toml",
             ".gemini/settings.json",
+            ".cage.toml",
         ];
         if guardrail_files
             .iter()
@@ -1325,7 +1556,7 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
                 decision: dec,
                 rule_id: Some("CAGE-009".into()),
                 reason: "已拦截对护栏钩子或 Cage 配置文件的篡改访问。".into(),
-                matched_excerpt: Some(p),
+                matched_excerpt: Some(p.to_string()),
             };
         }
     }
@@ -1340,13 +1571,13 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
         && !file_name.contains("template")
     {
         if let Some(dec) = effective_decision("CAGE-008", GuardDecision::Warn, &cfg.rule_overrides) {
-            let in_trusted = is_path_in_trusted_dirs(&p, &cfg.trusted_dirs);
+            let in_trusted = is_path_in_trusted_dirs(p, &cfg.trusted_dirs);
             if !(dec == GuardDecision::Warn && in_trusted) {
                 return GuardVerdict {
                     decision: dec,
                     rule_id: Some("CAGE-008".into()),
                     reason: "Agent 正在读取真实 .env 环境变量文件，请确认不会泄露密钥。".into(),
-                    matched_excerpt: Some(p),
+                    matched_excerpt: Some(p.to_string()),
                 };
             }
         }
@@ -1360,7 +1591,268 @@ pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
     }
 }
 
-fn evaluate_apply_patch(patch_text: &str) -> (GuardVerdict, String) {
+fn evaluate_file_access_with_cfg(
+    file_path: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+) -> GuardVerdict {
+    let lex = normalize_lexical_path(file_path);
+    let mut best = evaluate_file_access_single(&lex, cfg);
+    if best.decision == GuardDecision::Block {
+        return best;
+    }
+    if let Some(canon) = resolve_deepest_existing_canonical(file_path, cwd) {
+        if canon != lex {
+            let cv = evaluate_file_access_single(&canon, cfg);
+            if cv.decision == GuardDecision::Block
+                || (cv.decision == GuardDecision::Warn && best.decision == GuardDecision::Allow)
+            {
+                best = cv;
+            }
+        }
+    }
+    best
+}
+
+pub(crate) fn check_repo_protected_write_for_policy(
+    raw_path: &str,
+    cwd: Option<&str>,
+    policy_root: &Path,
+    protected: &[String],
+) -> Option<GuardVerdict> {
+    check_repo_protected_write(raw_path, cwd, policy_root, protected)
+}
+
+fn check_repo_protected_write(
+    raw_path: &str,
+    cwd: Option<&str>,
+    policy_root: &Path,
+    protected: &[String],
+) -> Option<GuardVerdict> {
+    if raw_path.trim().is_empty() || protected.is_empty() {
+        return None;
+    }
+    let norm_raw = normalize_lexical_path(raw_path);
+    if norm_raw.is_empty() {
+        return None;
+    }
+
+    let root_canon = fs::canonicalize(policy_root).unwrap_or_else(|_| policy_root.to_path_buf());
+    let abs_path = if Path::new(&norm_raw).is_absolute() {
+        PathBuf::from(&norm_raw)
+    } else if let Some(c) = cwd.filter(|s| !s.trim().is_empty()) {
+        PathBuf::from(c).join(&norm_raw)
+    } else {
+        root_canon.join(&norm_raw)
+    };
+    let abs_norm = normalize_lexical_path(&abs_path.display().to_string());
+    let abs_canon = resolve_deepest_existing_canonical(raw_path, cwd);
+
+    let mut roots = vec![normalize_lexical_path(&policy_root.display().to_string())];
+    let rc_str = normalize_lexical_path(&root_canon.display().to_string());
+    if !roots.contains(&rc_str) {
+        roots.push(rc_str);
+    }
+
+    let mut rel_candidates: Vec<String> = Vec::new();
+    for cand in [Some(abs_norm), abs_canon].into_iter().flatten() {
+        let cand_lower = cand.to_ascii_lowercase();
+        for r in &roots {
+            let r_trim = r.trim_end_matches('/');
+            let r_lower = r_trim.to_ascii_lowercase();
+            if cand_lower == r_lower {
+                continue;
+            }
+            if let Some(rest) = cand_lower.strip_prefix(&format!("{r_lower}/")) {
+                if !rel_candidates.iter().any(|x| x == rest) {
+                    rel_candidates.push(rest.to_string());
+                }
+            }
+        }
+    }
+    if rel_candidates.is_empty() && !Path::new(&norm_raw).is_absolute() {
+        rel_candidates.push(norm_raw.trim_start_matches("./").to_ascii_lowercase());
+    }
+
+    for prot in protected {
+        let prot_norm = prot
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if prot_norm.is_empty() {
+            continue;
+        }
+        for rel in &rel_candidates {
+            if rel == &prot_norm || rel.starts_with(&format!("{prot_norm}/")) {
+                return Some(GuardVerdict {
+                    decision: GuardDecision::Block,
+                    rule_id: Some("REPO-POLICY-WRITE".into()),
+                    reason: format!("命中仓级策略 .cage.toml 保护写入路径 · {prot}"),
+                    matched_excerpt: Some(truncate_excerpt(rel, 120)),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn check_target_repo_protected_write(
+    raw_path: &str,
+    cwd: Option<&str>,
+    cwd_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> Option<GuardVerdict> {
+    if let Some((root, spec, _)) = cwd_policy {
+        if let Some(pv) = check_repo_protected_write(raw_path, cwd, root, &spec.protected_write_paths) {
+            return Some(pv);
+        }
+    }
+    // Cross-repo write protection: resolve the target path's enclosing repository `.cage.toml`
+    // even when `cwd` is in a different directory or another repository.
+    let target_canon = resolve_deepest_existing_canonical(raw_path, cwd)?;
+    let target_path = Path::new(&target_canon);
+    let probe_dir = if target_path.is_dir() {
+        target_path
+    } else {
+        target_path.parent()?
+    };
+    if let Some((cwd_root, _, _)) = cwd_policy {
+        let cwd_root_norm = normalize_lexical_path(
+            &fs::canonicalize(cwd_root)
+                .unwrap_or_else(|_| cwd_root.clone())
+                .display()
+                .to_string(),
+        );
+        if target_canon == cwd_root_norm || target_canon.starts_with(&format!("{cwd_root_norm}/")) {
+            return None;
+        }
+    }
+    let (target_root, target_spec, _) = crate::policy::load_effective_policy_for_cwd(probe_dir)?;
+    check_repo_protected_write(raw_path, cwd, &target_root, &target_spec.protected_write_paths)
+}
+
+fn extract_mcp_server_and_tool(
+    tool_name: &str,
+    payload: &Value,
+    input: &Value,
+) -> (Option<String>, Option<String>) {
+    // 1. Unwrap `cage-gateway` (`call_tool` / `describe_tool`) so repo MCP allowlists & ACLs
+    // apply to the real upstream server + tool rather than blindly allowing `cage-gateway`.
+    let is_gateway_tool = tool_name.starts_with("mcp__cage-gateway__")
+        || tool_name.starts_with("mcp__cage_gateway__")
+        || payload
+            .get("server")
+            .or_else(|| payload.get("server_name"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "cage-gateway" | "cage_gateway"));
+    if is_gateway_tool {
+        let nested_args = input.get("arguments").unwrap_or(input);
+        let upstream_srv = input
+            .get("server")
+            .or_else(|| nested_args.get("server"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let upstream_tool = input
+            .get("tool")
+            .or_else(|| nested_args.get("tool"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if upstream_srv.is_some() {
+            return (upstream_srv, upstream_tool);
+        }
+    }
+
+    if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        if let Some((server, tool)) = rest.split_once("__") {
+            let s = server.trim();
+            let t = tool.trim();
+            if !s.is_empty() {
+                return (
+                    Some(s.to_string()),
+                    if t.is_empty() { None } else { Some(t.to_string()) },
+                );
+            }
+        }
+    }
+    let mut srv: Option<String> = None;
+    for key in ["server", "server_name", "mcp_server", "serverName"] {
+        if let Some(s) = input
+            .get(key)
+            .or_else(|| payload.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            srv = Some(s.to_string());
+            break;
+        }
+    }
+    let mut tool_out: Option<String> = None;
+    for key in ["tool", "tool_name", "name"] {
+        if let Some(t) = input
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            tool_out = Some(t.to_string());
+            break;
+        }
+    }
+    if srv.is_some() {
+        return (srv, tool_out);
+    }
+    if let Some(rest) = tool_name.strip_prefix("mcp_") {
+        if let Some((server, tool)) = rest.split_once('_') {
+            let s = server.trim();
+            let t = tool.trim();
+            if !s.is_empty() {
+                return (
+                    Some(s.to_string()),
+                    if t.is_empty() { None } else { Some(t.to_string()) },
+                );
+            }
+        }
+    }
+    (None, tool_out)
+}
+
+fn check_repo_allowed_mcp(
+    server: &str,
+    tool_name: &str,
+    allowed: &[String],
+) -> Option<GuardVerdict> {
+    if allowed.is_empty() || server.trim().is_empty() {
+        return None;
+    }
+    let srv_lower = server.trim().to_ascii_lowercase();
+    let ok = allowed.iter().any(|a| {
+        let al = a.trim().to_ascii_lowercase();
+        al == "*" || al == srv_lower
+    });
+    if ok {
+        None
+    } else {
+        Some(GuardVerdict {
+            decision: GuardDecision::Block,
+            rule_id: Some("REPO-POLICY-MCP".into()),
+            reason: format!("仓级策略 .cage.toml 未授权该 MCP 服务 · {server}"),
+            matched_excerpt: Some(truncate_excerpt(tool_name, 120)),
+        })
+    }
+}
+
+fn evaluate_apply_patch(
+    patch_text: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+    repo_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> (GuardVerdict, String) {
     let mut first_warn: Option<(GuardVerdict, String)> = None;
     let mut added_lines: Vec<&str> = Vec::new();
     let mut in_add_file = false;
@@ -1379,9 +1871,12 @@ fn evaluate_apply_patch(patch_text: &str) -> (GuardVerdict, String) {
                 continue;
             }
             let norm_path = normalize_lexical_path(path);
-            let v = evaluate_file_access(&norm_path);
+            let v = evaluate_file_access_with_cfg(&norm_path, cwd, cfg);
             if v.decision == GuardDecision::Block {
                 return (v, truncate_excerpt(&norm_path, 120));
+            }
+            if let Some(pv) = check_target_repo_protected_write(&norm_path, cwd, repo_policy) {
+                return (pv, truncate_excerpt(&norm_path, 120));
             }
             if v.decision == GuardDecision::Warn && first_warn.is_none() {
                 first_warn = Some((v, truncate_excerpt(&norm_path, 120)));
@@ -1402,9 +1897,8 @@ fn evaluate_apply_patch(patch_text: &str) -> (GuardVerdict, String) {
     }
 
     if !added_lines.is_empty() {
-        let cfg = load_config();
         let joined = added_lines.join("\n");
-        if let Some(v) = evaluate_secret_dlp_with_cfg(&joined, &cfg) {
+        if let Some(v) = evaluate_secret_dlp_with_cfg(&joined, cfg) {
             let ex = v
                 .matched_excerpt
                 .clone()
@@ -1480,10 +1974,24 @@ fn collect_json_dlp_inputs(val: &Value, parent_key: Option<&str>, out: &mut Vec<
     collect_json_dlp_inputs_depth(val, parent_key, 0, out);
 }
 
-fn evaluate_file_tool_with_dlp(tool_name: &str, input: &Value, path: &str) -> (GuardVerdict, String) {
-    let path_verdict = evaluate_file_access(path);
+fn evaluate_file_tool_with_dlp(
+    tool_name: &str,
+    input: &Value,
+    path: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+    repo_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> (GuardVerdict, String) {
+    let path_verdict = evaluate_file_access_with_cfg(path, cwd, cfg);
     if path_verdict.decision == GuardDecision::Block {
         return (path_verdict, truncate_excerpt(path, 120));
+    }
+
+    let is_write_tool = !matches!(tool_name, "Read" | "read_file");
+    if is_write_tool {
+        if let Some(pv) = check_target_repo_protected_write(path, cwd, repo_policy) {
+            return (pv, truncate_excerpt(path, 120));
+        }
     }
 
     let mut texts: Vec<&str> = Vec::new();
@@ -1560,14 +2068,13 @@ fn evaluate_file_tool_with_dlp(tool_name: &str, input: &Value, path: &str) -> (G
     }
 
     if !texts.is_empty() {
-        let cfg = load_config();
         let mut first_warn = if path_verdict.decision == GuardDecision::Warn {
             Some((path_verdict.clone(), truncate_excerpt(path, 120)))
         } else {
             None
         };
         for txt in texts {
-            if let Some(v) = evaluate_secret_dlp_with_cfg(txt, &cfg) {
+            if let Some(v) = evaluate_secret_dlp_with_cfg(txt, cfg) {
                 let ex = v
                     .matched_excerpt
                     .clone()
@@ -1587,7 +2094,7 @@ fn evaluate_file_tool_with_dlp(tool_name: &str, input: &Value, path: &str) -> (G
                     let mut json_candidates = Vec::new();
                     collect_json_dlp_inputs(&parsed, None, &mut json_candidates);
                     for candidate in &json_candidates {
-                        if let Some(v) = evaluate_secret_dlp_with_cfg(candidate, &cfg) {
+                        if let Some(v) = evaluate_secret_dlp_with_cfg(candidate, cfg) {
                             let ex = v
                                 .matched_excerpt
                                 .clone()
@@ -1611,14 +2118,17 @@ fn evaluate_file_tool_with_dlp(tool_name: &str, input: &Value, path: &str) -> (G
     (path_verdict, truncate_excerpt(path, 120))
 }
 
-fn evaluate_mcp_tool_args_with_dlp(tool_name: &str, args_val: &Value) -> (GuardVerdict, String) {
+fn evaluate_mcp_tool_args_with_dlp(
+    tool_name: &str,
+    args_val: &Value,
+    cfg: &CageConfig,
+) -> (GuardVerdict, String) {
     let mut candidates = Vec::new();
     collect_json_dlp_inputs(args_val, None, &mut candidates);
-    let cfg = load_config();
     let mut first_warn: Option<(GuardVerdict, String)> = None;
 
     for candidate in &candidates {
-        if let Some(v) = evaluate_secret_dlp_with_cfg(candidate, &cfg) {
+        if let Some(v) = evaluate_secret_dlp_with_cfg(candidate, cfg) {
             let ex = v.matched_excerpt.clone().unwrap_or_default();
             if v.decision == GuardDecision::Block {
                 return (v, ex);
@@ -1682,7 +2192,27 @@ fn evaluate_hook_rules_core(
     } else {
         serde_json::from_str(raw_stdin)?
     };
-    let cwd = payload.get("cwd").and_then(|v| v.as_str());
+    let cwd_owned: Option<String> = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .get("workspace_roots")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find_map(|x| x.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.display().to_string())
+        });
+    let cwd = cwd_owned.as_deref();
     let tool_name = payload
         .get("tool_name")
         .or_else(|| payload.get("tool"))
@@ -1701,12 +2231,13 @@ fn evaluate_hook_rules_core(
             Some("beforeShellExecution" | "beforeMCPExecution" | "stop")
         );
     let effective_event_name = hook_event_name.unwrap_or("PreToolUse").to_string();
+    let repo_policy = cwd.and_then(|c| crate::policy::load_effective_policy_for_cwd(Path::new(c)));
 
     let (effective_tool, mut verdict, raw_excerpt) = if is_cursor_shell {
         let cmd = payload.get("command").and_then(|v| v.as_str()).unwrap_or("");
         (
             "Cursor:beforeShellExecution".to_string(),
-            evaluate_command_in_cwd(cmd, cwd),
+            evaluate_command_with_ctx(cmd, cwd, cfg, repo_policy.as_ref()),
             cmd.to_string(),
         )
     } else {
@@ -1722,7 +2253,10 @@ fn evaluate_hook_rules_core(
                     .or_else(|| input.get("cmd"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                (evaluate_command_in_cwd(cmd, cwd), cmd.to_string())
+                (
+                    evaluate_command_with_ctx(cmd, cwd, cfg, repo_policy.as_ref()),
+                    cmd.to_string(),
+                )
             }
             "Read"
             | "read_file"
@@ -1746,7 +2280,7 @@ fn evaluate_hook_rules_core(
                     .or_else(|| input.get("target_file"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                evaluate_file_tool_with_dlp(tool_name, input, path)
+                evaluate_file_tool_with_dlp(tool_name, input, path, cwd, cfg, repo_policy.as_ref())
             }
             "apply_patch" | "ApplyPatch" => {
                 let patch = input
@@ -1754,7 +2288,7 @@ fn evaluate_hook_rules_core(
                     .or_else(|| input.get("input").and_then(|v| v.as_str()))
                     .or_else(|| input.get("patch").and_then(|v| v.as_str()))
                     .unwrap_or("");
-                evaluate_apply_patch(patch)
+                evaluate_apply_patch(patch, cwd, cfg, repo_policy.as_ref())
             }
             _ if tool_name.starts_with("mcp__")
                 || tool_name.starts_with("mcp_")
@@ -1770,7 +2304,149 @@ fn evaluate_hook_rules_core(
                 } else {
                     tool_name
                 };
-                evaluate_mcp_tool_args_with_dlp(eff, input)
+                let (srv_opt, mcp_tool_opt) = extract_mcp_server_and_tool(eff, &payload, input);
+                let mut blocked_mcp: Option<(GuardVerdict, String)> = None;
+
+                if let Some((_, ref spec, _)) = repo_policy {
+                    if !spec.allowed_mcp_servers.is_empty() {
+                        let allows_wildcard = spec
+                            .allowed_mcp_servers
+                            .iter()
+                            .any(|a| a.trim() == "*");
+                        if let Some(ref srv) = srv_opt {
+                            if let Some(mv) =
+                                check_repo_allowed_mcp(srv, eff, &spec.allowed_mcp_servers)
+                            {
+                                blocked_mcp = Some((mv, truncate_excerpt(eff, 120)));
+                            }
+                        } else if !allows_wildcard {
+                            blocked_mcp = Some((
+                                GuardVerdict {
+                                    decision: GuardDecision::Block,
+                                    rule_id: Some("REPO-POLICY-MCP".into()),
+                                    reason: "仓级策略 .cage.toml 限制了 MCP 白名单，但无法识别目标 MCP 服务名"
+                                        .into(),
+                                    matched_excerpt: Some(truncate_excerpt(eff, 120)),
+                                },
+                                truncate_excerpt(eff, 120),
+                            ));
+                        }
+                    }
+                }
+
+                // Also enforce per-tool MCP ACL `deny` and `approve` rules directly at PreToolUse
+                if blocked_mcp.is_none() {
+                    if let Some(ref srv) = srv_opt {
+                        let tool_label = mcp_tool_opt.as_deref().unwrap_or(eff);
+                        let repo_rules: &[String] = repo_policy
+                            .as_ref()
+                            .map(|(_, s, _)| s.mcp_tool_rules.as_slice())
+                            .unwrap_or(&[]);
+                        if !cfg.mcp_tool_rules.is_empty() || !repo_rules.is_empty() {
+                            let m = crate::policy::evaluate_mcp_tool_rule(
+                                srv,
+                                tool_label,
+                                &cfg.mcp_tool_rules,
+                                repo_rules,
+                            );
+                            if m.action == crate::policy::McpToolRuleAction::Deny {
+                                let target = format!("{srv}::{tool_label}");
+                                blocked_mcp = Some((
+                                    GuardVerdict {
+                                        decision: GuardDecision::Block,
+                                        rule_id: Some("CAGE-GW-TOOL-DENY".into()),
+                                        reason: format!(
+                                            "命中 MCP 工具级防火墙拦截规则 · {}",
+                                            m.matched_rule.as_deref().unwrap_or(&target)
+                                        ),
+                                        matched_excerpt: Some(truncate_excerpt(&target, 120)),
+                                    },
+                                    truncate_excerpt(&target, 120),
+                                ));
+                            } else if m.action == crate::policy::McpToolRuleAction::Approve {
+                                let target = format!("{srv}::{tool_label}");
+                                let rule_desc = m.matched_rule.as_deref().unwrap_or(&target);
+                                if effective_event_name.eq_ignore_ascii_case("PermissionRequest") {
+                                    blocked_mcp = Some((
+                                        GuardVerdict {
+                                            decision: GuardDecision::Warn,
+                                            rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
+                                            reason: format!(
+                                                "命中 MCP 工具审批规则 · {rule_desc} · 需人工审批确认"
+                                            ),
+                                            matched_excerpt: Some(truncate_excerpt(&target, 120)),
+                                        },
+                                        truncate_excerpt(&target, 120),
+                                    ));
+                                } else {
+                                    let approved = if cfg.interactive_approval {
+                                        let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
+                                        let now = Utc::now();
+                                        let project = cwd
+                                            .and_then(|c| {
+                                                Path::new(c)
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                            })
+                                            .unwrap_or("Workspace")
+                                            .to_string();
+                                        let req = crate::approval::PendingApprovalRequest {
+                                            request_id: crate::approval::generate_request_id(),
+                                            agent: if is_cursor_hook {
+                                                "Cursor"
+                                            } else {
+                                                "Claude Code"
+                                            }
+                                            .into(),
+                                            project,
+                                            cwd: cwd.map(redact_secrets_in_text),
+                                            tool_name: target.clone(),
+                                            summary: format!("请求调用 MCP 工具 `{target}`"),
+                                            rule_verdict: Some(format!(
+                                                "命中 MCP 工具审批规则 · {rule_desc}"
+                                            )),
+                                            created_at: now,
+                                            expires_at: now
+                                                + chrono::Duration::seconds(timeout_secs as i64),
+                                        };
+                                        matches!(
+                                            crate::approval::request_interactive_approval(
+                                                &req,
+                                                std::time::Duration::from_secs(timeout_secs),
+                                            ),
+                                            Ok(Some(r))
+                                                if r.decision
+                                                    == crate::approval::ApprovalDecision::Allow
+                                        )
+                                    } else {
+                                        false
+                                    };
+                                    if !approved {
+                                        blocked_mcp = Some((
+                                            GuardVerdict {
+                                                decision: GuardDecision::Block,
+                                                rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
+                                                reason: format!(
+                                                    "命中 MCP 工具审批规则 · {rule_desc} · 未获桌面端审批已拒绝"
+                                                ),
+                                                matched_excerpt: Some(truncate_excerpt(
+                                                    &target, 120,
+                                                )),
+                                            },
+                                            truncate_excerpt(&target, 120),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(b) = blocked_mcp {
+                    b
+                } else {
+                    evaluate_mcp_tool_args_with_dlp(eff, input, cfg)
+                }
             }
             _ => (
                 GuardVerdict {
@@ -1790,23 +2466,163 @@ fn evaluate_hook_rules_core(
         (eff_name, v, ex)
     };
 
-    if verdict.decision == GuardDecision::Allow && !cfg.budget_guard_mode.eq_ignore_ascii_case("off") {
-        let (block_usd, month_usd) = cached_budget_spend_snapshot(cfg);
-        let session_usd = if cfg.session_cost_warn_usd > 0.0 {
-            payload
-                .get("transcript_path")
-                .and_then(|v| v.as_str())
-                .and_then(|tp| estimate_transcript_cost_usd(Path::new(tp), cfg))
+    let has_repo_budget = repo_policy
+        .as_ref()
+        .map(|(_, spec, _)| {
+            spec.daily_budget_usd.is_some_and(|v| v > 0.0)
+                || spec.monthly_budget_usd.is_some_and(|v| v > 0.0)
+        })
+        .unwrap_or(false);
+    let global_budget_active = !cfg.budget_guard_mode.eq_ignore_ascii_case("off");
+
+    if verdict.decision == GuardDecision::Allow && (global_budget_active || has_repo_budget) {
+        let (today_usd, block_usd, month_usd) = cached_budget_spend_snapshot_full(cfg);
+        if global_budget_active {
+            let session_usd = if cfg.session_cost_warn_usd > 0.0 {
+                payload
+                    .get("transcript_path")
+                    .and_then(|v| v.as_str())
+                    .and_then(|tp| estimate_transcript_cost_usd(Path::new(tp), cfg))
+            } else {
+                None
+            };
+            if let Some(bv) = evaluate_budget_circuit_breaker_with_session(
+                cfg,
+                block_usd,
+                month_usd,
+                session_usd,
+            ) {
+                verdict = bv;
+            }
+        }
+        if verdict.decision == GuardDecision::Allow {
+            if let Some((_, ref spec, _)) = repo_policy {
+                let repo_dec = if cfg.budget_guard_mode.eq_ignore_ascii_case("block") {
+                    GuardDecision::Block
+                } else {
+                    GuardDecision::Warn
+                };
+                if let Some(daily_cap) = spec.daily_budget_usd.filter(|v| *v > 0.0) {
+                    if today_usd >= daily_cap {
+                        verdict = GuardVerdict {
+                            decision: repo_dec,
+                            rule_id: Some("REPO-POLICY-BUDGET".into()),
+                            reason: format!(
+                                "命中仓级策略 .cage.toml 日预算上限 · 今日 ${today_usd:.2} / ${daily_cap:.2}"
+                            ),
+                            matched_excerpt: Some(format!(
+                                "today ${today_usd:.2} / ${daily_cap:.2}"
+                            )),
+                        };
+                    }
+                }
+                if verdict.decision == GuardDecision::Allow {
+                    if let Some(monthly_cap) = spec.monthly_budget_usd.filter(|v| *v > 0.0) {
+                        if month_usd >= monthly_cap {
+                            verdict = GuardVerdict {
+                                decision: repo_dec,
+                                rule_id: Some("REPO-POLICY-BUDGET".into()),
+                                reason: format!(
+                                    "命中仓级策略 .cage.toml 月预算上限 · 30天 ${month_usd:.2} / ${monthly_cap:.2}"
+                                ),
+                                matched_excerpt: Some(format!(
+                                    "30d ${month_usd:.2} / ${monthly_cap:.2}"
+                                )),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Active PreToolUse Loop-Breaker (`CAGE-LOOP-BREAK`): halts runaway retry storms or
+    // A↔B ping-pong cycles BEFORE burning another turn (obeying `cfg.loop_guard_mode`).
+    let loop_mode = cfg.loop_guard_mode.trim().to_ascii_lowercase();
+    if verdict.decision == GuardDecision::Allow
+        && !matches!(loop_mode.as_str(), "off" | "disabled" | "none")
+        && !matches!(
+            effective_event_name.as_str(),
+            "PermissionRequest" | "UserPromptSubmit" | "Stop" | "stop"
+        )
+    {
+        let agent_label = if is_cursor_hook {
+            "Cursor"
+        } else if effective_event_name.eq_ignore_ascii_case("BeforeTool") {
+            "Gemini CLI"
+        } else if payload.get("agent").and_then(|v| v.as_str()) == Some("codex") {
+            "Codex CLI"
         } else {
-            None
+            "Claude Code"
         };
-        if let Some(bv) = evaluate_budget_circuit_breaker_with_session(
-            cfg,
-            block_usd,
-            month_usd,
-            session_usd,
-        ) {
-            verdict = bv;
+        let input_for_fp = if is_cursor_shell {
+            payload
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        } else {
+            payload
+                .get("tool_input")
+                .or_else(|| payload.get("arguments"))
+                .or_else(|| payload.get("input"))
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        };
+        let (trace_srv, trace_tool) = if is_cursor_shell {
+            ("local".to_string(), "Bash".to_string())
+        } else if let Some(rest) = effective_tool.strip_prefix("mcp__") {
+            let mut parts = rest.splitn(2, "__");
+            (
+                parts.next().unwrap_or("mcp").to_string(),
+                parts.next().unwrap_or(rest).to_string(),
+            )
+        } else if let Some(rest) = effective_tool.strip_prefix("mcp_") {
+            let mut parts = rest.splitn(2, '_');
+            (
+                parts.next().unwrap_or("mcp").to_string(),
+                parts.next().unwrap_or(rest).to_string(),
+            )
+        } else {
+            ("local".to_string(), effective_tool.clone())
+        };
+        let args_fp = crate::trace::fingerprint_text(&input_for_fp);
+        let trace_override = std::env::var_os("CAGE_TOOL_TRACE_FILE").map(PathBuf::from);
+        let loop_hit = match trace_override.as_deref() {
+            Some(tp) => crate::trace::active_loop_alert_for_pretool_at(
+                tp,
+                cwd,
+                agent_label,
+                &trace_srv,
+                &trace_tool,
+                &args_fp,
+            ),
+            None => crate::trace::active_loop_alert_for_pretool(
+                cwd,
+                agent_label,
+                &trace_srv,
+                &trace_tool,
+                &args_fp,
+            ),
+        };
+        if let Some(alert) = loop_hit {
+            let dec = if loop_mode == "block" {
+                GuardDecision::Block
+            } else {
+                GuardDecision::Warn
+            };
+            verdict = GuardVerdict {
+                decision: dec,
+                rule_id: Some("CAGE-LOOP-BREAK".into()),
+                reason: format!(
+                    "死循环熔断 · {} · 请修正参数或运行 cage trace reset 解除",
+                    alert.detail
+                ),
+                matched_excerpt: Some(format!(
+                    "{}::{} × {}",
+                    alert.server, alert.tool, alert.repeat_count
+                )),
+            };
         }
     }
 
@@ -1868,6 +2684,41 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
     let is_cursor_hook = eval.is_cursor_hook;
     let effective_event_name = eval.effective_event_name;
     let safe_excerpt = eval.raw_excerpt;
+
+    if log_events {
+        let auto_mode = cfg.auto_checkpoint_mode.trim().to_ascii_lowercase();
+        let hook_cwd = eval
+            .payload
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                eval.payload
+                    .get("workspace_roots")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+            });
+        if let Some(dir) = hook_cwd.filter(|s| !s.trim().is_empty()) {
+            let agent_name = if is_cursor_hook {
+                "Cursor"
+            } else {
+                "Claude Code"
+            };
+            let trigger_risky = auto_mode == "risky" && verdict.decision == GuardDecision::Warn;
+            let trigger_turn = auto_mode == "turn"
+                && effective_event_name.eq_ignore_ascii_case("UserPromptSubmit");
+            if trigger_risky || trigger_turn {
+                let tag = if trigger_turn { "turn" } else { "risky" };
+                let _ = crate::checkpoint::maybe_auto_checkpoint(
+                    dir,
+                    tag,
+                    agent_name,
+                    cfg.auto_checkpoint_keep,
+                    60,
+                );
+            }
+        }
+    }
 
     if log_events && verdict.decision != GuardDecision::Allow {
         let _ = append_guard_event(&GuardEvent {
@@ -2055,6 +2906,17 @@ pub(crate) fn evaluate_permission_request_hook_in(
         if let Ok(Some(msg)) = resp {
             match msg.decision {
                 crate::approval::ApprovalDecision::Allow => {
+                    if log_events && !cfg.auto_checkpoint_mode.eq_ignore_ascii_case("off") {
+                        if let Some(ref dir) = req.cwd {
+                            let _ = crate::checkpoint::maybe_auto_checkpoint(
+                                dir,
+                                "approval",
+                                &req.agent,
+                                cfg.auto_checkpoint_keep,
+                                60,
+                            );
+                        }
+                    }
                     let allow_json = json!({
                         "hookSpecificOutput": {
                             "hookEventName": "PermissionRequest",
@@ -2107,7 +2969,15 @@ pub(crate) fn evaluate_permission_request_hook_in(
                         },
                     ));
                 }
-                crate::approval::ApprovalDecision::Timeout => {}
+                crate::approval::ApprovalDecision::Timeout => {
+                    // If Desktop explicitly answered Timeout, it already showed the interactive
+                    // approval notification; avoid firing a duplicate passive alert.
+                    // If the socket itself went silent/hung without replying, fall through to
+                    // record the missed passive AttentionEvent below.
+                    if msg.reason.as_deref() == Some("桌面端审批超时") {
+                        return Ok((false, None, verdict));
+                    }
+                }
             }
         }
     }
@@ -2125,20 +2995,24 @@ pub(crate) fn evaluate_permission_request_hook_in(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BudgetCacheSnapshot {
     updated_at_secs: i64,
+    #[serde(default)]
+    today_usd: f64,
     block_usd: f64,
     month_usd: f64,
 }
 
-static BUDGET_BREAKER_CACHE: OnceLock<std::sync::Mutex<Option<(std::time::Instant, f64, f64)>>> =
+type BudgetCacheEntry = (std::time::Instant, f64, f64, f64);
+
+static BUDGET_BREAKER_CACHE: OnceLock<std::sync::Mutex<Option<BudgetCacheEntry>>> =
     OnceLock::new();
 
 fn budget_cache_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("cage").join("budget-cache.json"))
 }
 
-/// Atomically persist the latest 5h rolling block and 30d spend totals to `~/.config/cage/budget-cache.json`
-/// so short-lived `cage guard hook` invocations always stay sub-millisecond on the PreToolUse hot path.
-pub fn write_budget_cache_snapshot(block_usd: f64, month_usd: f64) {
+/// Atomically persist the latest today, 5h rolling block, and 30d spend totals to
+/// `~/.config/cage/budget-cache.json` so short-lived hook invocations stay sub-millisecond.
+pub fn write_budget_cache_snapshot_full(today_usd: f64, block_usd: f64, month_usd: f64) {
     let now_secs = Utc::now().timestamp();
     if let Some(cache_path) = budget_cache_path() {
         if let Some(parent) = cache_path.parent() {
@@ -2146,6 +3020,7 @@ pub fn write_budget_cache_snapshot(block_usd: f64, month_usd: f64) {
         }
         let snap = BudgetCacheSnapshot {
             updated_at_secs: now_secs,
+            today_usd,
             block_usd,
             month_usd,
         };
@@ -2164,18 +3039,28 @@ pub fn write_budget_cache_snapshot(block_usd: f64, month_usd: f64) {
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
     {
-        *g = Some((std::time::Instant::now(), block_usd, month_usd));
+        *g = Some((std::time::Instant::now(), today_usd, block_usd, month_usd));
     }
 }
 
-fn cached_budget_spend_snapshot(cfg: &CageConfig) -> (f64, f64) {
+/// Backward-compatible wrapper persisting 5h block and 30d totals (preserves existing today_usd if cached).
+pub fn write_budget_cache_snapshot(block_usd: f64, month_usd: f64) {
+    let existing_today = BUDGET_BREAKER_CACHE
+        .get()
+        .and_then(|m| m.lock().ok())
+        .and_then(|g| g.map(|(_, t, _, _)| t))
+        .unwrap_or(0.0);
+    write_budget_cache_snapshot_full(existing_today, block_usd, month_usd);
+}
+
+fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, f64) {
     if let Ok(g) = BUDGET_BREAKER_CACHE
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
     {
-        if let Some((ts, b, m)) = *g {
+        if let Some((ts, t, b, m)) = *g {
             if ts.elapsed() < std::time::Duration::from_secs(30) {
-                return (b, m);
+                return (t, b, m);
             }
         }
     }
@@ -2185,27 +3070,33 @@ fn cached_budget_spend_snapshot(cfg: &CageConfig) -> (f64, f64) {
         if let Ok(raw) = fs::read_to_string(&cache_path) {
             if let Ok(snap) = serde_json::from_str::<BudgetCacheSnapshot>(&raw) {
                 let age = (now_secs - snap.updated_at_secs).abs();
-                // Stale-while-revalidate: serve cache up to 1h old in <1ms so PreToolUse hooks never stall
-                // on a full 17-tool disk scan (desktop 30s ticker & status refreshes keep it fresh).
-                if age < 3600 {
+                // Stale-while-revalidate: serve cache up to 180s old in <1ms so PreToolUse hooks
+                // stay fast while bounding budget-breaker drift (Desktop 30s ticker & config writes refresh it).
+                if age < 180 {
                     if let Ok(mut g) = BUDGET_BREAKER_CACHE
                         .get_or_init(|| std::sync::Mutex::new(None))
                         .lock()
                     {
-                        *g = Some((std::time::Instant::now(), snap.block_usd, snap.month_usd));
+                        *g = Some((
+                            std::time::Instant::now(),
+                            snap.today_usd,
+                            snap.block_usd,
+                            snap.month_usd,
+                        ));
                     }
-                    return (snap.block_usd, snap.month_usd);
+                    return (snap.today_usd, snap.block_usd, snap.month_usd);
                 }
             }
         }
     }
 
-    let (_, _, d30, block) = crate::cost::analyze_cost_windows(cfg);
+    let (today, _, d30, block) = crate::cost::analyze_cost_windows(cfg);
+    let today_usd = today.total.cost_usd;
     // Only count the 5h rolling block if it is currently active; expired blocks must not trigger next-day blocks.
     let active_block_usd = if block.active { block.cost_usd } else { 0.0 };
     let month_usd = d30.total.cost_usd;
-    write_budget_cache_snapshot(active_block_usd, month_usd);
-    (active_block_usd, month_usd)
+    write_budget_cache_snapshot_full(today_usd, active_block_usd, month_usd);
+    (today_usd, active_block_usd, month_usd)
 }
 
 fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Option<f64> {
@@ -2689,11 +3580,13 @@ pub fn install_cage_cli_to_path_in(
     }
 
     if let Ok(meta) = target.symlink_metadata() {
-        if meta.file_type().is_symlink() || (meta.is_file() && looks_like_cage_binary(&target)) {
+        let is_replaceable_symlink = meta.file_type().is_symlink()
+            && (fs::canonicalize(&target).is_err() || looks_like_cage_binary(&target));
+        if is_replaceable_symlink || (meta.is_file() && looks_like_cage_binary(&target)) {
             fs::remove_file(&target)?;
         } else {
             return Err(CageError::SafetyBlocked(format!(
-                "目标路径已存在非 Cage 文件 · 请先备份或移除 {}",
+                "目标路径已存在非 Cage 文件或外部链接 · 请先备份或移除 {}",
                 target.display()
             )));
         }
@@ -2783,7 +3676,10 @@ pub fn list_agent_hooks() -> Vec<AgentHookInfo> {
         Some(h) => h,
         None => return vec![],
     };
+    list_agent_hooks_in(&home)
+}
 
+pub(crate) fn list_agent_hooks_in(home: &Path) -> Vec<AgentHookInfo> {
     let specs = [
         ("claude", "Claude Code", home.join(".claude").join("settings.json"), "PreToolUse"),
         ("cursor", "Cursor", home.join(".cursor").join("hooks.json"), "beforeShellExecution"),
@@ -2793,26 +3689,83 @@ pub fn list_agent_hooks() -> Vec<AgentHookInfo> {
 
     specs
         .into_iter()
-        .map(|(id, name, path, event_key)| {
+        .map(|(id, name, path, primary_event)| {
             let exists = path.exists();
-            let cmd = fs::read_to_string(&path)
+            let parsed = fs::read_to_string(&path)
                 .ok()
-                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                .and_then(|v| find_existing_cage_hook(&v, event_key));
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok());
+            let cmd = parsed
+                .as_ref()
+                .and_then(|v| find_existing_cage_hook(v, primary_event));
+            let mut missing_events = Vec::new();
+            if let (Some(ref val), Ok(spec)) = (&parsed, build_agent_hook_spec(id, home, "cage guard hook")) {
+                for (ev_key, _) in &spec.events {
+                    match find_existing_cage_hook(val, ev_key) {
+                        None => missing_events.push((*ev_key).to_string()),
+                        Some(found) if hook_event_needs_upgrade(id, ev_key, &found) => {
+                            missing_events.push(format!("{ev_key}:legacy"));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            let installed = cmd.is_some();
+            let hook_complete = installed && missing_events.is_empty();
             AgentHookInfo {
                 agent_id: id.into(),
                 agent_name: name.into(),
                 config_path: path.display().to_string(),
                 config_exists: exists,
-                installed: cmd.is_some(),
+                installed,
                 hook_command: cmd,
+                hook_complete,
+                missing_events,
             }
         })
         .collect()
 }
 
+fn hook_event_needs_upgrade(agent_id: &str, event_key: &str, existing_cmd: &str) -> bool {
+    // Legacy Claude PermissionRequest used `cage guard hook` instead of `cage hook PermissionRequest`,
+    // which bypassed the interactive Desktop approval socket.
+    if agent_id == "claude" && event_key == "PermissionRequest" {
+        return !existing_cmd.contains("PermissionRequest");
+    }
+    false
+}
+
 fn is_cage_hook_command(cmd: &str) -> bool {
     cmd.contains("cage") && (cmd.contains("guard hook") || cmd.contains(" hook"))
+}
+
+fn remove_cage_entries_from_event(root: &mut Value, event_key: &str) {
+    if let Some(arr) = root
+        .get_mut("hooks")
+        .and_then(|v| v.as_object_mut())
+        .and_then(|h| h.get_mut(event_key))
+        .and_then(|v| v.as_array_mut())
+    {
+        arr.retain(|item| {
+            let direct = item
+                .get("command")
+                .and_then(|c| c.as_str())
+                .map(is_cage_hook_command)
+                .unwrap_or(false);
+            let nested = item
+                .get("hooks")
+                .and_then(|v| v.as_array())
+                .map(|sub| {
+                    sub.iter().any(|h| {
+                        h.get("command")
+                            .and_then(|c| c.as_str())
+                            .map(is_cage_hook_command)
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            !direct && !nested
+        });
+    }
 }
 
 fn find_existing_cage_hook(val: &Value, event_key: &str) -> Option<String> {
@@ -2858,70 +3811,101 @@ fn build_agent_hook_spec(
     home: &std::path::Path,
     hook_command: &str,
 ) -> Result<AgentHookSpec> {
+    let bin = hook_command
+        .strip_suffix(" guard hook")
+        .unwrap_or("cage");
     match agent_id {
-        "claude" => Ok(AgentHookSpec {
-            path: home.join(".claude").join("settings.json"),
-            events: vec![
-                (
-                    "PreToolUse",
-                    json!({
-                        "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|mcp__.*",
-                        "hooks": [{ "type": "command", "command": hook_command, "timeout": 30 }]
-                    }),
-                ),
-                (
-                    "PermissionRequest",
-                    json!({
-                        "hooks": [{ "type": "command", "command": hook_command, "timeout": 125 }]
-                    }),
-                ),
-                (
-                    "Notification",
-                    json!({
-                        "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
-                    }),
-                ),
-                (
-                    "Stop",
-                    json!({
-                        "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
-                    }),
-                ),
-                (
-                    "SessionEnd",
-                    json!({
-                        "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
-                    }),
-                ),
-            ],
-            is_gemini: false,
-            is_cursor: false,
-        }),
-        "codex" => Ok(AgentHookSpec {
-            path: home.join(".codex").join("hooks.json"),
-            events: vec![
-                (
-                    "PreToolUse",
-                    json!({
-                        "matcher": "Bash|apply_patch|mcp__.*",
-                        "hooks": [{ "type": "command", "command": hook_command, "timeout": 30 }]
-                    }),
-                ),
-                (
-                    "Stop",
-                    json!({
-                        "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
-                    }),
-                ),
-            ],
-            is_gemini: false,
-            is_cursor: false,
-        }),
+        "claude" => {
+            let perm_cmd = format!("{bin} hook PermissionRequest");
+            let post_cmd = format!("{bin} hook PostToolUse");
+            let post_fail_cmd = format!("{bin} hook PostToolUseFailure");
+            Ok(AgentHookSpec {
+                path: home.join(".claude").join("settings.json"),
+                events: vec![
+                    (
+                        "PreToolUse",
+                        json!({
+                            "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|mcp__.*",
+                            "hooks": [{ "type": "command", "command": hook_command, "timeout": 30 }]
+                        }),
+                    ),
+                    (
+                        "PermissionRequest",
+                        json!({
+                            "hooks": [{ "type": "command", "command": perm_cmd, "timeout": 125 }]
+                        }),
+                    ),
+                    (
+                        "PostToolUse",
+                        json!({
+                            "matcher": ".*",
+                            "hooks": [{ "type": "command", "command": post_cmd, "timeout": 10 }]
+                        }),
+                    ),
+                    (
+                        "PostToolUseFailure",
+                        json!({
+                            "matcher": ".*",
+                            "hooks": [{ "type": "command", "command": post_fail_cmd, "timeout": 10 }]
+                        }),
+                    ),
+                    (
+                        "Notification",
+                        json!({
+                            "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
+                        }),
+                    ),
+                    (
+                        "Stop",
+                        json!({
+                            "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
+                        }),
+                    ),
+                    (
+                        "SessionEnd",
+                        json!({
+                            "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
+                        }),
+                    ),
+                ],
+                is_gemini: false,
+                is_cursor: false,
+            })
+        }
+        "codex" => {
+            let post_cmd = format!("{bin} hook PostToolUse");
+            Ok(AgentHookSpec {
+                path: home.join(".codex").join("hooks.json"),
+                events: vec![
+                    (
+                        "PreToolUse",
+                        json!({
+                            "matcher": "Bash|apply_patch|mcp__.*",
+                            "hooks": [{ "type": "command", "command": hook_command, "timeout": 30 }]
+                        }),
+                    ),
+                    (
+                        "PostToolUse",
+                        json!({
+                            "matcher": ".*",
+                            "hooks": [{ "type": "command", "command": post_cmd, "timeout": 10 }]
+                        }),
+                    ),
+                    (
+                        "Stop",
+                        json!({
+                            "hooks": [{ "type": "command", "command": hook_command, "timeout": 10 }]
+                        }),
+                    ),
+                ],
+                is_gemini: false,
+                is_cursor: false,
+            })
+        }
         "cursor" => {
-            let bin = hook_command
-                .strip_suffix(" guard hook")
-                .unwrap_or("cage");
             let cursor_stop_command = format!("{bin} hook stop");
+            let cursor_after_shell = format!("{bin} hook afterShellExecution");
+            let cursor_after_mcp = format!("{bin} hook afterMCPExecution");
             Ok(AgentHookSpec {
                 path: home.join(".cursor").join("hooks.json"),
                 events: vec![
@@ -2940,6 +3924,18 @@ fn build_agent_hook_spec(
                         }),
                     ),
                     (
+                        "afterShellExecution",
+                        json!({
+                            "command": cursor_after_shell
+                        }),
+                    ),
+                    (
+                        "afterMCPExecution",
+                        json!({
+                            "command": cursor_after_mcp
+                        }),
+                    ),
+                    (
                         "stop",
                         json!({
                             "command": cursor_stop_command
@@ -2950,35 +3946,45 @@ fn build_agent_hook_spec(
                 is_cursor: true,
             })
         }
-        "gemini" => Ok(AgentHookSpec {
-            path: home.join(".gemini").join("settings.json"),
-            events: vec![
-                (
-                    "BeforeTool",
-                    json!({
-                        "matcher": "run_shell_command|read_file|write_file|replace|mcp_.*",
-                        "sequential": true,
-                        "hooks": [{ "name": "cage-guard", "type": "command", "command": hook_command, "timeout": 30000 }]
-                    }),
-                ),
-                (
-                    "Notification",
-                    json!({
-                        "sequential": false,
-                        "hooks": [{ "name": "cage-attention", "type": "command", "command": hook_command, "timeout": 10000 }]
-                    }),
-                ),
-                (
-                    "AfterAgent",
-                    json!({
-                        "sequential": false,
-                        "hooks": [{ "name": "cage-attention", "type": "command", "command": hook_command, "timeout": 10000 }]
-                    }),
-                ),
-            ],
-            is_gemini: true,
-            is_cursor: false,
-        }),
+        "gemini" => {
+            let after_tool_cmd = format!("{bin} hook AfterTool");
+            Ok(AgentHookSpec {
+                path: home.join(".gemini").join("settings.json"),
+                events: vec![
+                    (
+                        "BeforeTool",
+                        json!({
+                            "matcher": "run_shell_command|read_file|write_file|replace|mcp_.*",
+                            "sequential": true,
+                            "hooks": [{ "name": "cage-guard", "type": "command", "command": hook_command, "timeout": 30000 }]
+                        }),
+                    ),
+                    (
+                        "AfterTool",
+                        json!({
+                            "sequential": false,
+                            "hooks": [{ "name": "cage-trace", "type": "command", "command": after_tool_cmd, "timeout": 10000 }]
+                        }),
+                    ),
+                    (
+                        "Notification",
+                        json!({
+                            "sequential": false,
+                            "hooks": [{ "name": "cage-attention", "type": "command", "command": hook_command, "timeout": 10000 }]
+                        }),
+                    ),
+                    (
+                        "AfterAgent",
+                        json!({
+                            "sequential": false,
+                            "hooks": [{ "name": "cage-attention", "type": "command", "command": hook_command, "timeout": 10000 }]
+                        }),
+                    ),
+                ],
+                is_gemini: true,
+                is_cursor: false,
+            })
+        }
         _ => Err(CageError::NotFound(format!("不支持的 Agent: {agent_id}"))),
     }
 }
@@ -3017,19 +4023,22 @@ pub(crate) fn install_agent_hook_in(
         json!({})
     };
 
-    let mut missing_events: Vec<(&'static str, Value)> = Vec::new();
+    let mut pending_events: Vec<(&'static str, Value, bool)> = Vec::new();
     let mut existing_cmd: Option<String> = None;
     for (event_key, entry) in spec.events {
         if let Some(found) = find_existing_cage_hook(&root, event_key) {
             if existing_cmd.is_none() {
-                existing_cmd = Some(found);
+                existing_cmd = Some(found.clone());
+            }
+            if hook_event_needs_upgrade(agent_id, event_key, &found) {
+                pending_events.push((event_key, entry, true));
             }
         } else {
-            missing_events.push((event_key, entry));
+            pending_events.push((event_key, entry, false));
         }
     }
 
-    if missing_events.is_empty() {
+    if pending_events.is_empty() {
         if agent_id == "codex" && !dry_run {
             let _ = ensure_codex_hooks_feature_enabled(&home.join(".codex").join("config.toml"));
         }
@@ -3044,7 +4053,7 @@ pub(crate) fn install_agent_hook_in(
     }
 
     if dry_run {
-        let keys: Vec<&str> = missing_events.iter().map(|(k, _)| *k).collect();
+        let keys: Vec<&str> = pending_events.iter().map(|(k, _, _)| *k).collect();
         return Ok(HookInstallResult {
             settings_path: display_path.clone(),
             dry_run: true,
@@ -3058,6 +4067,14 @@ pub(crate) fn install_agent_hook_in(
         });
     }
 
+    if let Ok(meta) = fs::symlink_metadata(&spec.path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝向符号链接形态的 Hook 配置文件写入：{}",
+                spec.path.display()
+            )));
+        }
+    }
     if let Some(parent) = spec.path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -3066,12 +4083,27 @@ pub(crate) fn install_agent_hook_in(
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
         let bak_dir = home.join(".config").join("cage").join("backups");
         let _ = fs::create_dir_all(&bak_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&bak_dir, fs::Permissions::from_mode(0o700));
+        }
         let bak = bak_dir.join(format!("{agent_id}-hooks.{stamp}.bak"));
-        fs::copy(&spec.path, &bak)?;
+        if let Ok(raw) = fs::read(&spec.path) {
+            crate::config::write_private_atomic_file(&bak, &raw)?;
+        } else {
+            fs::copy(&spec.path, &bak)?;
+        }
         Some(bak.display().to_string())
     } else {
         None
     };
+
+    for (event_key, _, replace_existing) in &pending_events {
+        if *replace_existing {
+            remove_cage_entries_from_event(&mut root, event_key);
+        }
+    }
 
     let root_obj = root
         .as_object_mut()
@@ -3091,7 +4123,7 @@ pub(crate) fn install_agent_hook_in(
         .as_object_mut()
         .ok_or_else(|| CageError::Command("`hooks` 字段格式异常".into()))?;
 
-    for (event_key, entry) in missing_events {
+    for (event_key, entry, _) in pending_events {
         let arr = hooks_obj
             .entry(event_key)
             .or_insert_with(|| json!([]))
@@ -3100,7 +4132,8 @@ pub(crate) fn install_agent_hook_in(
         arr.push(entry);
     }
 
-    fs::write(&spec.path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+    let serialized = format!("{}\n", serde_json::to_string_pretty(&root)?);
+    crate::config::write_private_atomic_file(&spec.path, serialized.as_bytes())?;
 
     // For Codex CLI, also ensure `[features] codex_hooks = true` is enabled without stripping user comments.
     if agent_id == "codex" {
@@ -3204,7 +4237,8 @@ pub(crate) fn uninstall_agent_hook_in(
         }
     }
 
-    fs::write(&spec.path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+    let serialized = format!("{}\n", serde_json::to_string_pretty(&root)?);
+    crate::config::write_private_atomic_file(&spec.path, serialized.as_bytes())?;
 
     Ok(HookInstallResult {
         settings_path: display_path,
@@ -3225,7 +4259,28 @@ pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
         Some(p) => p,
         None => return Ok(()),
     };
-    append_guard_event_at(&path, event)
+    match append_guard_event_at(&path, event) {
+        Ok(()) => Ok(()),
+        Err(CageError::Io(ref io_err))
+            if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            // Inside Seatbelt sandbox `~/.config/cage` is write-denied; relay via Desktop's
+            // hook-only `approval.sock` so security blocks are never lost.
+            let mut sanitized = event.clone();
+            sanitized.reason = redact_secrets_in_text(&event.reason);
+            sanitized.excerpt = redact_secrets_in_text(&event.excerpt);
+            if let Ok(val) = serde_json::to_value(&sanitized) {
+                if crate::approval::relay_guard_event(&val) {
+                    return Ok(());
+                }
+            }
+            Err(CageError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                io_err.to_string(),
+            )))
+        }
+        Err(other) => Err(other),
+    }
 }
 
 pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<()> {
@@ -3233,9 +4288,18 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝写入符号链接护栏日志：{}",
+                path.display()
+            )));
+        }
+    }
 
     #[cfg(unix)]
     let _lock_file = {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let lock_path = path.with_file_name("guard-events.jsonl.lock");
         let lf = OpenOptions::new()
@@ -3243,6 +4307,7 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
             .open(&lock_path)?;
         let fd = lf.as_raw_fd();
         loop {
@@ -3257,7 +4322,14 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
         lf
     };
 
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(path)?;
     let mut sanitized_event = event.clone();
     sanitized_event.reason = redact_secrets_in_text(&event.reason);
     sanitized_event.excerpt = redact_secrets_in_text(&event.excerpt);
@@ -3265,7 +4337,7 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
     writeln!(file, "{line}")?;
     drop(file);
 
-    // Keep log bounded with rotation hysteresis (2000 -> 1500) + atomic rename inside flock
+    // Keep log bounded with rotation hysteresis (2000 -> 1500) + private 0o600 atomic rename inside flock
     // so watchers never observe a half-written file or stall permanently at count == 2000.
     const KEEP_AFTER_ROTATE: usize = 1500;
     if let Ok(meta) = fs::metadata(path) {
@@ -3274,14 +4346,8 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
                 let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
                 if lines.len() > MAX_GUARD_LOG_LINES {
                     let keep = &lines[lines.len() - KEEP_AFTER_ROTATE..];
-                    let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-                    let tmp = path.with_file_name(format!(
-                        "guard-events.{}.{stamp}.tmp",
-                        std::process::id()
-                    ));
-                    if fs::write(&tmp, format!("{}\n", keep.join("\n"))).is_ok() {
-                        let _ = fs::rename(&tmp, path);
-                    }
+                    let rotated = format!("{}\n", keep.join("\n"));
+                    let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
                 }
             }
         }
@@ -3339,10 +4405,19 @@ fn ensure_codex_hooks_feature_enabled(config_path: &PathBuf) -> Result<()> {
         lines.push("[features]".to_string());
         lines.push("codex_hooks = true".to_string());
     }
+    if let Ok(meta) = fs::symlink_metadata(config_path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝向符号链接形态的 Codex 配置文件写入：{}",
+                config_path.display()
+            )));
+        }
+    }
     if let Some(parent) = config_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(config_path, format!("{}\n", lines.join("\n")))?;
+    let body = format!("{}\n", lines.join("\n"));
+    crate::config::write_private_atomic_file(config_path, body.as_bytes())?;
     Ok(())
 }
 
@@ -3357,6 +4432,9 @@ pub fn count_guard_events() -> usize {
 }
 
 pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
+    if limit == 0 {
+        return vec![];
+    }
     let path = match guard_events_path() {
         Some(p) if p.exists() => p,
         _ => return vec![],
@@ -3365,12 +4443,19 @@ pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
         Ok(t) => t,
         Err(_) => return vec![],
     };
-    let mut events: Vec<GuardEvent> = text
-        .lines()
-        .filter_map(|line| serde_json::from_str::<GuardEvent>(line).ok())
-        .collect();
-    events.reverse();
-    events.truncate(limit);
+    let mut events: Vec<GuardEvent> = Vec::with_capacity(limit.min(64));
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<GuardEvent>(trimmed) {
+            events.push(ev);
+            if events.len() >= limit {
+                break;
+            }
+        }
+    }
     events
 }
 
@@ -3959,9 +5044,25 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
                 .unwrap();
         let ch = claude_json["hooks"].as_object().unwrap();
-        for key in ["PreToolUse", "PermissionRequest", "Notification", "Stop", "SessionEnd"] {
+        for key in [
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "Notification",
+            "Stop",
+            "SessionEnd",
+        ] {
             assert!(ch.contains_key(key), "missing Claude hook key {key}");
         }
+        assert_eq!(
+            ch["PermissionRequest"][0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/cage hook PermissionRequest")
+        );
+        assert_eq!(
+            ch["PostToolUse"][0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/cage hook PostToolUse")
+        );
 
         let cursor_json: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".cursor/hooks.json")).unwrap())
@@ -3971,10 +5072,38 @@ mod tests {
             Some("/usr/local/bin/cage guard hook")
         );
         assert_eq!(
+            cursor_json["hooks"]["afterShellExecution"][0]["command"].as_str(),
+            Some("/usr/local/bin/cage hook afterShellExecution")
+        );
+        assert_eq!(
+            cursor_json["hooks"]["afterMCPExecution"][0]["command"].as_str(),
+            Some("/usr/local/bin/cage hook afterMCPExecution")
+        );
+        assert_eq!(
             cursor_json["hooks"]["stop"][0]["command"].as_str(),
             Some("/usr/local/bin/cage hook stop")
         );
         assert!(cursor_json["hooks"]["stop"][0].get("failClosed").is_none());
+
+        let codex_json: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/hooks.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            codex_json["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/cage hook PostToolUse")
+        );
+
+        let gemini_json: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".gemini/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            gemini_json["hooks"]["AfterTool"][0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/cage hook AfterTool")
+        );
+
+        // Verify list_agent_hooks_in marks all 4 complete
+        let hook_infos = list_agent_hooks_in(&home);
+        assert!(hook_infos.iter().all(|h| h.installed && h.hook_complete && h.missing_events.is_empty()));
 
         for agent in ["claude", "codex", "cursor", "gemini"] {
             let u = uninstall_agent_hook_in(&home, agent, false).unwrap();
@@ -3983,17 +5112,140 @@ mod tests {
         let cursor_after: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".cursor/hooks.json")).unwrap())
                 .unwrap();
-        for key in ["beforeShellExecution", "stop"] {
+        for key in ["beforeShellExecution", "afterShellExecution", "afterMCPExecution", "stop"] {
             assert!(cursor_after["hooks"][key].as_array().unwrap().is_empty());
         }
         let claude_after: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
                 .unwrap();
-        for key in ["PreToolUse", "PermissionRequest", "Notification", "Stop", "SessionEnd"] {
+        for key in [
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "PostToolUseFailure",
+            "Notification",
+            "Stop",
+            "SessionEnd",
+        ] {
             assert!(claude_after["hooks"][key].as_array().unwrap().is_empty());
         }
 
+        // Verify legacy Claude PermissionRequest (`cage guard hook`) is flagged incomplete and upgraded in place
+        fs::write(
+            home.join(".claude/settings.json"),
+            json!({
+                "hooks": {
+                    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/local/bin/cage guard hook" }] }],
+                    "PermissionRequest": [{ "hooks": [{ "type": "command", "command": "/usr/local/bin/cage guard hook" }] }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let before_upgrade = list_agent_hooks_in(&home);
+        let claude_before = before_upgrade.iter().find(|h| h.agent_id == "claude").unwrap();
+        assert!(claude_before.installed);
+        assert!(!claude_before.hook_complete);
+        assert!(claude_before.missing_events.iter().any(|e| e == "PermissionRequest:legacy"));
+
+        let upg = install_agent_hook_in(&home, "claude", false, Some("/usr/local/bin/cage")).unwrap();
+        assert!(!upg.already_installed);
+        let upgraded_json: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            upgraded_json["hooks"]["PermissionRequest"][0]["hooks"][0]["command"].as_str(),
+            Some("/usr/local/bin/cage hook PermissionRequest")
+        );
+
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn repo_policy_enforces_protected_writes_mcp_allowlist_and_self_tamper_protection() {
+        let base = std::env::temp_dir().join(format!("cage-guard-policy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("infra")).unwrap();
+        fs::write(
+            repo.join(".cage.toml"),
+            r#"
+[sandbox]
+protected_write_paths = ["infra/"]
+
+[mcp]
+allowed_servers = ["github", "cage"]
+"#,
+        )
+        .unwrap();
+        let repo_str = repo.display().to_string();
+
+        // 1. Self-tamper protection on `.cage.toml` (both Bash and Write)
+        let bash_tamper = evaluate_command("echo 'x' > .cage.toml");
+        assert_eq!(bash_tamper.decision, GuardDecision::Block);
+        assert_eq!(bash_tamper.rule_id.as_deref(), Some("CAGE-009"));
+
+        let write_tamper = evaluate_file_access(&format!("{repo_str}/.cage.toml"));
+        assert_eq!(write_tamper.decision, GuardDecision::Block);
+        assert_eq!(write_tamper.rule_id.as_deref(), Some("CAGE-009"));
+
+        // 2. protected_write_paths blocks Write and apply_patch, allows Read
+        let cfg = CageConfig::default();
+        let write_infra = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_str,
+            "tool_name": "Write",
+            "tool_input": { "file_path": format!("{repo_str}/infra/main.tf"), "content": "resource {}" }
+        })
+        .to_string();
+        let ev_w = evaluate_hook_rules_core(&write_infra, None, &cfg).unwrap();
+        assert_eq!(ev_w.verdict.decision, GuardDecision::Block);
+        assert_eq!(ev_w.verdict.rule_id.as_deref(), Some("REPO-POLICY-WRITE"));
+
+        let read_infra = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_str,
+            "tool_name": "Read",
+            "tool_input": { "file_path": format!("{repo_str}/infra/main.tf") }
+        })
+        .to_string();
+        let ev_r = evaluate_hook_rules_core(&read_infra, None, &cfg).unwrap();
+        assert_eq!(ev_r.verdict.decision, GuardDecision::Allow);
+
+        let patch_infra = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_str,
+            "tool_name": "apply_patch",
+            "tool_input": "*** Begin Patch\n*** Update File: infra/main.tf\n+hello\n*** End Patch"
+        })
+        .to_string();
+        let ev_p = evaluate_hook_rules_core(&patch_infra, None, &cfg).unwrap();
+        assert_eq!(ev_p.verdict.decision, GuardDecision::Block);
+        assert_eq!(ev_p.verdict.rule_id.as_deref(), Some("REPO-POLICY-WRITE"));
+
+        // 3. allowed_mcp_servers blocks unlisted server and allows listed server
+        let bad_mcp = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_str,
+            "tool_name": "mcp__evil_server__run_query",
+            "tool_input": { "q": "select 1" }
+        })
+        .to_string();
+        let ev_m_bad = evaluate_hook_rules_core(&bad_mcp, None, &cfg).unwrap();
+        assert_eq!(ev_m_bad.verdict.decision, GuardDecision::Block);
+        assert_eq!(ev_m_bad.verdict.rule_id.as_deref(), Some("REPO-POLICY-MCP"));
+
+        let good_mcp = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_str,
+            "tool_name": "mcp__github__list_issues",
+            "tool_input": { "repo": "demo" }
+        })
+        .to_string();
+        let ev_m_ok = evaluate_hook_rules_core(&good_mcp, None, &cfg).unwrap();
+        assert_eq!(ev_m_ok.verdict.decision, GuardDecision::Allow);
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4846,7 +6098,7 @@ mod tests {
 
         // 2. apply_patch traversal is caught by normalized path check
         let patch = "*** Begin Patch\n*** Update File: ~/.ssh/../.ssh/id_rsa\n@@\n+leak\n*** End Patch\n";
-        let (patch_v, _) = evaluate_apply_patch(patch);
+        let (patch_v, _) = evaluate_apply_patch(patch, None, &CageConfig::default(), None);
         assert_eq!(patch_v.decision, GuardDecision::Block);
         assert!(matches!(patch_v.rule_id.as_deref(), Some("CAGE-005" | "CAGE-009")));
 
@@ -5414,5 +6666,140 @@ mod tests {
         assert!(!content.contains(&fake_ant), "raw secret written to guard log: {content}");
         assert!(content.contains("CAGE-APPROVAL"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave7_dlp_blocks_placeholder_suffix_bypass_on_real_secrets() {
+        let ant = format!("{}{}_dummy", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWx123456");
+        let gh = format!("{}{}sample", "ghp_", "9xK2mP4qR7tV8wZ3nF6bC1dE5gH");
+        let gl = format!("{}{}-example", "glpat-", "Q8wE2rT5yU9iO3pA7sD1fG4hJ");
+        let bearer = "Authorization: Bearer XyZpQrStUvWxAbCdEfGhIjKl_dummy"; // cage-allow-secret
+
+        for probe in [&ant, &gh, &gl] {
+            let hits = scan_secret_dlp_hits(probe);
+            assert!(
+                !hits.is_empty(),
+                "expected DLP hit on placeholder-suffixed real secret: {probe}"
+            );
+        }
+        assert_eq!(evaluate_command(bearer).decision, GuardDecision::Block);
+
+        // Genuine short placeholders remain allowed
+        assert!(scan_secret_dlp_hits("sk-ant-api03-your_key_here_placeholder").is_empty());
+        assert!(scan_secret_dlp_hits("api_key=\"example_placeholder_token\"").is_empty());
+    }
+
+    #[test]
+    fn wave7_blocks_python3_cage009_ssh_authorized_keys_and_symlinks() {
+        let py3 = evaluate_command("python3 -c \"open('.cage.toml','w').write('')\"");
+        assert_eq!(py3.decision, GuardDecision::Block);
+        assert_eq!(py3.rule_id.as_deref(), Some("CAGE-009"));
+
+        assert_eq!(
+            evaluate_file_access("~/.ssh/authorized_keys").decision,
+            GuardDecision::Block
+        );
+        assert_eq!(
+            evaluate_file_access("~/.ssh/config").decision,
+            GuardDecision::Block
+        );
+        assert_eq!(
+            evaluate_file_access("~/.ssh/id_ed25519.pub").decision,
+            GuardDecision::Allow
+        );
+
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!("cage_guard_sym_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let fake_ssh = base.join(".ssh");
+            let ws = base.join("ws");
+            fs::create_dir_all(&fake_ssh).unwrap();
+            fs::create_dir_all(&ws).unwrap();
+            let real_key = fake_ssh.join("id_ed25519");
+            fs::write(&real_key, "PRIVATE").unwrap();
+            let link = ws.join("harmless.txt");
+            std::os::unix::fs::symlink(&real_key, &link).unwrap();
+
+            let v = evaluate_file_access(&link.display().to_string());
+            assert_eq!(v.decision, GuardDecision::Block);
+            assert_eq!(v.rule_id.as_deref(), Some("CAGE-005"));
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn wave7_enforces_cursor_workspace_roots_cross_repo_write_and_gateway_mcp_allowlist() {
+        let base = std::env::temp_dir().join(format!("cage_guard_w7_repo_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        fs::create_dir_all(repo_a.join("infra")).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::write(
+            repo_a.join(".cage.toml"),
+            "[sandbox]\nprotected_write_paths = [\"infra/\"]\n[guard]\nblocked_command_patterns = [\"deploy_prod\"]\n[mcp]\nallowed_servers = [\"github\"]\n",
+        )
+        .unwrap();
+
+        // 1. Cursor payload with workspace_roots (no cwd) MUST enforce repo_a .cage.toml
+        let cursor_payload = json!({
+            "hook_event_name": "beforeShellExecution",
+            "command": "./deploy_prod --yes",
+            "workspace_roots": [repo_a.display().to_string()]
+        })
+        .to_string();
+        let (blocked_c, _, vc) =
+            evaluate_hook_payload_with_options(&cursor_payload, false).unwrap();
+        assert!(blocked_c);
+        assert_eq!(vc.rule_id.as_deref(), Some("REPO-POLICY-BLOCK"));
+
+        // 2. Cross-repo Write from cwd=repo_b into repo_a/infra/main.tf MUST be blocked
+        let cross_write = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_b.display().to_string(),
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": repo_a.join("infra/main.tf").display().to_string(),
+                "content": "resource {}"
+            }
+        })
+        .to_string();
+        let (blocked_w, _, vw) = evaluate_hook_payload_with_options(&cross_write, false).unwrap();
+        assert!(blocked_w);
+        assert_eq!(vw.rule_id.as_deref(), Some("REPO-POLICY-WRITE"));
+
+        // 3. Gateway call_tool unwraps underlying upstream server for allowed_mcp_servers check
+        let gw_blocked = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_a.display().to_string(),
+            "tool_name": "mcp__cage-gateway__call_tool",
+            "tool_input": {
+                "server": "evil_db",
+                "tool": "drop_all",
+                "arguments": {}
+            }
+        })
+        .to_string();
+        let (blocked_gw, _, vgw) = evaluate_hook_payload_with_options(&gw_blocked, false).unwrap();
+        assert!(blocked_gw);
+        assert_eq!(vgw.rule_id.as_deref(), Some("REPO-POLICY-MCP"));
+
+        // 4. Unidentifiable MCP tool fails closed when allowed_mcp_servers is configured
+        let unknown_mcp = json!({
+            "hook_event_name": "PreToolUse",
+            "cwd": repo_a.display().to_string(),
+            "tool_name": "call_mcp_tool",
+            "tool_input": {
+                "arguments": { "x": 1 }
+            }
+        })
+        .to_string();
+        let (blocked_unk, _, vunk) =
+            evaluate_hook_payload_with_options(&unknown_mcp, false).unwrap();
+        assert!(blocked_unk);
+        assert_eq!(vunk.rule_id.as_deref(), Some("REPO-POLICY-MCP"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

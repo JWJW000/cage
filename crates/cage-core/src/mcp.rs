@@ -234,6 +234,14 @@ fn default_sources_in(home: &Path) -> Vec<SourceSpec> {
     ]
 }
 
+pub(crate) fn resolve_source_in(home: &Path, id: &str) -> Option<(String, String, PathBuf, bool)> {
+    let lower = id.trim().to_ascii_lowercase();
+    default_sources_in(home)
+        .into_iter()
+        .find(|s| s.id == lower || s.label.to_ascii_lowercase() == lower)
+        .map(|s| (s.id.to_string(), s.label.to_string(), s.path, s.is_toml))
+}
+
 fn resolve_source(id: &str) -> Result<SourceSpec> {
     let lower = id.trim().to_ascii_lowercase();
     default_sources()
@@ -1625,13 +1633,15 @@ fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(String, Value)>>
 }
 
 fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝覆盖符号链接形态的配置文件：{}",
+                path.display()
+            )));
+        }
     }
-    let tmp = path.with_extension("cage-tmp");
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::config::write_private_atomic_file(path, content.as_bytes())
 }
 
 fn toml_section_matches_mcp(header_line: &str, server_name: &str) -> bool {
@@ -1948,12 +1958,22 @@ pub(crate) fn get_named_mcp_status_in(
         let existing = servers
             .iter()
             .find(|s| s.source == spec.label && s.name == server_name);
-        let config_exists = spec.path.is_file()
-            || spec
-                .path
-                .parent()
-                .map(|p| p.is_dir())
-                .unwrap_or(false);
+        let config_exists = if spec.id == "claude" {
+            // ~/.claude.json sits directly inside $HOME; require either the file or ~/.claude/ dir
+            spec.path.is_file()
+                || spec
+                    .path
+                    .parent()
+                    .map(|h| h.join(".claude").is_dir())
+                    .unwrap_or(false)
+        } else {
+            spec.path.is_file()
+                || spec
+                    .path
+                    .parent()
+                    .map(|p| p.is_dir())
+                    .unwrap_or(false)
+        };
         targets.push(CageMcpTargetStatus {
             agent_id: spec.id.into(),
             label: spec.label.into(),
@@ -2067,17 +2087,50 @@ fn create_backup(path: &Path) -> Result<String> {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".into());
+    let raw = fs::read(path)?;
     if let Some(home) = dirs::home_dir() {
-        let bak_dir = home.join(".config").join("cage").join("backups");
-        if fs::create_dir_all(&bak_dir).is_ok() {
+        let cage_dir = home.join(".config").join("cage");
+        let bak_dir = cage_dir.join("backups");
+        let dir_safe = fs::symlink_metadata(&cage_dir)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(true)
+            && fs::symlink_metadata(&bak_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(true);
+        if dir_safe && fs::create_dir_all(&bak_dir).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&cage_dir, fs::Permissions::from_mode(0o700));
+                let _ = fs::set_permissions(&bak_dir, fs::Permissions::from_mode(0o700));
+            }
             let bak = bak_dir.join(format!("{fname}.{stamp}.bak"));
-            fs::copy(path, &bak)?;
+            crate::config::write_private_atomic_file(&bak, &raw)?;
             return Ok(bak.display().to_string());
         }
     }
     let bak = path.with_file_name(format!("{fname}.cage-bak-{stamp}"));
-    fs::copy(path, &bak)?;
+    crate::config::write_private_atomic_file(&bak, &raw)?;
     Ok(bak.display().to_string())
+}
+
+fn read_text_bounded_regular(path: &Path, max_bytes: u64) -> String {
+    use std::io::Read;
+    let Ok(meta) = fs::metadata(path) else {
+        return String::new();
+    };
+    if !meta.is_file() || meta.len() > max_bytes {
+        return String::new();
+    }
+    let Ok(f) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if f.take(max_bytes + 1).read_to_string(&mut out).is_ok() && out.len() as u64 <= max_bytes {
+        out
+    } else {
+        String::new()
+    }
 }
 
 /// Estimate upfront Context Token Tax based on empirical MCP tool schema profiles.
@@ -2381,7 +2434,7 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
             };
             if let Ok(meta) = fs::metadata(&path) {
                 if meta.is_file() {
-                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    let text = read_text_bounded_regular(&path, 2 * 1024 * 1024);
                     let summary = first_meaningful_line(&text);
                     let sz = meta.len();
                     let path_str = path.display().to_string();
@@ -2427,7 +2480,7 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                         None
                     };
                     let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    let text = fs::read_to_string(&p).unwrap_or_default();
+                    let text = read_text_bounded_regular(&p, 2 * 1024 * 1024);
                     let path_str = p.display().to_string();
                     items.push(SkillRuleItem {
                         name,
@@ -2476,7 +2529,7 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                     None
                 };
                 let sz = fs::metadata(&skill_md).map(|m| m.len()).unwrap_or(0);
-                let text = fs::read_to_string(&skill_md).unwrap_or_default();
+                let text = read_text_bounded_regular(&skill_md, 2 * 1024 * 1024);
                 items.push(SkillRuleItem {
                     name,
                     source: source.into(),

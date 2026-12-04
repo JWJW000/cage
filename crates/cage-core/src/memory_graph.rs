@@ -157,6 +157,25 @@ pub fn invalidate_code_graph_cache() {
     }
 }
 
+pub(crate) fn invalidate_code_graph_cache_for_key(key: &str) {
+    if let Ok(mut g) = CODE_GRAPH_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        g.remove(key);
+    }
+}
+
+/// Returns the cached `file_symbols` map (`rel_path -> Vec<symbol>`) for symbol-level memory grounding (FM-8).
+pub(crate) fn lookup_cached_file_symbols(root: &Path) -> Option<HashMap<String, Vec<String>>> {
+    let key = cache_key_for_root(root);
+    CODE_GRAPH_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).map(|idx| idx.file_symbols.clone()))
+}
+
 fn cache_key_for_root(root: &Path) -> String {
     fs::canonicalize(root)
         .unwrap_or_else(|_| root.to_path_buf())
@@ -1623,15 +1642,17 @@ fn trace_impact_from_index(
 }
 
 /// Fast read-only lookup checking whether `path_a` and `path_b` have a 1-hop dependency edge
-/// in the cached project code graph (zero disk I/O; returns `false` if graph not yet built).
+/// in the cached project code graph (zero disk I/O, zero full-graph clones).
+#[allow(dead_code)]
 pub(crate) fn has_direct_dependency_edge(root: &Path, path_a: &str, path_b: &str) -> bool {
     let key = cache_key_for_root(root);
-    let Some(index) = CODE_GRAPH_CACHE
+    let Ok(guard) = CODE_GRAPH_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .ok()
-        .and_then(|g| g.get(&key).cloned())
     else {
+        return false;
+    };
+    let Some(index) = guard.get(&key) else {
         return false;
     };
     let a_dep_b = index
@@ -1643,6 +1664,44 @@ pub(crate) fn has_direct_dependency_edge(root: &Path, path_a: &str, path_b: &str
         .get(path_b)
         .is_some_and(|v| v.iter().any(|x| x == path_a));
     a_dep_b || b_dep_a
+}
+
+/// Batch lookup acquiring the code-graph cache lock ONCE per worktree pair with zero index clones.
+pub(crate) fn find_direct_dependency_pair(
+    root: &Path,
+    files_a: &[String],
+    files_b: &[String],
+) -> Option<(String, String)> {
+    if files_a.is_empty() || files_b.is_empty() {
+        return None;
+    }
+    let key = cache_key_for_root(root);
+    let Ok(guard) = CODE_GRAPH_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    else {
+        return None;
+    };
+    let index = guard.get(&key)?;
+    for fa in files_a.iter().take(20) {
+        for fb in files_b.iter().take(20) {
+            if fa == fb {
+                continue;
+            }
+            let a_dep_b = index
+                .reverse_edges
+                .get(fa.as_str())
+                .is_some_and(|v| v.iter().any(|x| x == fb));
+            let b_dep_a = index
+                .reverse_edges
+                .get(fb.as_str())
+                .is_some_and(|v| v.iter().any(|x| x == fa));
+            if a_dep_b || b_dep_a {
+                return Some((fa.clone(), fb.clone()));
+            }
+        }
+    }
+    None
 }
 
 type GitChangedEntry = (String, String, Option<String>);
@@ -1779,15 +1838,11 @@ pub fn analyze_git_diff_impact_with_options(
     base_ref: Option<&str>,
     staged_only: bool,
 ) -> Result<GitDiffImpactReport> {
-    // Only invalidate this project's graph cache entry instead of wiping every project's memory cache.
+    // Invalidate BOTH this project's detail cache and code-graph cache so warm `MEMORY_DETAIL_CACHE`
+    // never skips `analyze_code_architecture` and causes a spurious NotFound crash (FM-6).
     let target_root = Path::new(project_path);
     let target_key = cache_key_for_root(target_root);
-    if let Ok(mut g) = CODE_GRAPH_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        g.remove(&target_key);
-    }
+    crate::memory::invalidate_project_memory_cache(&target_key);
     let detail = crate::memory::inspect_project_memory(project_path)?;
     if detail.summary.is_global {
         return Err(CageError::SafetyBlocked(
@@ -2030,7 +2085,7 @@ pub fn analyze_git_diff_impact_with_options(
         .collect();
     if !deleted_or_renamed.is_empty() {
         let mut seen_broken: HashSet<String> = HashSet::new();
-        for fact in &detail.facts {
+        for fact in detail.facts.iter().filter(|f| !f.dismissed) {
             for pc in &fact.referenced_paths {
                 let norm = pc
                     .path
@@ -2148,6 +2203,16 @@ pub fn render_diff_impact_markdown(report: &GitDiffImpactReport) -> String {
 
 /// Render a Graphify-inspired `GRAPH_REPORT.md` snapshot usable by both humans and coding agents.
 pub fn render_graph_report_markdown(detail: &ProjectMemoryDetail) -> String {
+    render_graph_report_markdown_inner(detail, true)
+}
+
+/// QA-safe Graph report renderer: omits `## 待核验漂移与冲突` so hallucinated/conflicting lines
+/// are never re-ingested into QA search hits as authoritative architecture knowledge (FM-3).
+pub(crate) fn render_graph_report_markdown_for_qa(detail: &ProjectMemoryDetail) -> String {
+    render_graph_report_markdown_inner(detail, false)
+}
+
+fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drift: bool) -> String {
     let mut out = String::new();
     out.push_str(&format!("# {} · 项目知识图谱报告\n\n", detail.summary.name));
     out.push_str(&format!(
@@ -2271,21 +2336,23 @@ pub fn render_graph_report_markdown(detail: &ProjectMemoryDetail) -> String {
         out.push('\n');
     }
 
-    let drift_facts: Vec<&MemoryFact> = detail
-        .facts
-        .iter()
-        .filter(|f| !f.dismissed && matches!(f.status.as_str(), "hallucinated" | "conflict"))
-        .collect();
-    if !drift_facts.is_empty() {
-        out.push_str("## 待核验漂移与冲突\n\n");
-        for f in drift_facts {
-            let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
-            out.push_str(&format!(
-                "- **[{}]** `{}{}` — {}\n",
-                f.status, f.source_label, ln, f.evidence
-            ));
+    if include_drift {
+        let drift_facts: Vec<&MemoryFact> = detail
+            .facts
+            .iter()
+            .filter(|f| !f.dismissed && matches!(f.status.as_str(), "hallucinated" | "conflict"))
+            .collect();
+        if !drift_facts.is_empty() {
+            out.push_str("## 待核验漂移与冲突\n\n");
+            for f in drift_facts {
+                let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
+                out.push_str(&format!(
+                    "- **[{}]** `{}{}` — {}\n",
+                    f.status, f.source_label, ln, f.evidence
+                ));
+            }
+            out.push('\n');
         }
-        out.push('\n');
     }
 
     out
@@ -2480,7 +2547,9 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
 
-        // Modify core.rs without touching AGENTS.md
+        // Warm `MEMORY_DETAIL_CACHE` first, then modify `src/core.rs` without touching AGENTS.md:
+        // Previously this crashed with NotFound because CODE_GRAPH_CACHE was evicted without evicting MEMORY_DETAIL_CACHE (FM-6)!
+        let _ = crate::memory::inspect_project_memory(&root.display().to_string()).unwrap();
         fs::write(root.join("src/core.rs"), "pub fn core_api() -> u32 { 2 }\n").unwrap();
 
         let diff_rep = analyze_git_diff_impact(&root.display().to_string(), None).unwrap();

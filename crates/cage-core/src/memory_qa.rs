@@ -331,7 +331,7 @@ pub fn query_project_memory(
     let detail_anchor = inspect_project_memory(project_path).ok();
     if let Some(ref detail) = detail_anchor {
         if detail.architecture.is_some() {
-            let report_md = crate::memory_graph::render_graph_report_markdown(detail);
+            let report_md = crate::memory_graph::render_graph_report_markdown_for_qa(detail);
             raw_docs.push(RawSourceDoc {
                 id: format!("graph-report-{}", detail.summary.id),
                 kind: "architecture".into(),
@@ -347,7 +347,64 @@ pub fn query_project_memory(
         }
     }
     let total_docs_scanned = raw_docs.len();
-    let (hits, total_chunks_scanned) = search_raw_docs_for_query(&raw_docs, q, 8);
+    let (mut hits, total_chunks_scanned) = search_raw_docs_for_query(&raw_docs, q, 12);
+
+    // Filter out / demote QA hits that overlap dismissed or hallucinated/conflict facts (FM-6).
+    if let Some(ref detail) = detail_anchor {
+        let mut dismissed_lines: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut drift_lines: HashMap<String, Vec<(usize, String)>> = HashMap::new();
+        for f in &detail.facts {
+            let Some(ln) = f.line_number else { continue };
+            let key = std::fs::canonicalize(&f.source_path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| f.source_path.clone());
+            if f.dismissed {
+                dismissed_lines.entry(key).or_default().push(ln);
+            } else if matches!(f.status.as_str(), "hallucinated" | "conflict") {
+                drift_lines
+                    .entry(key)
+                    .or_default()
+                    .push((ln, f.status.clone()));
+            }
+        }
+        for hit in &mut hits {
+            let key = std::fs::canonicalize(&hit.source_path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| hit.source_path.clone());
+            if let Some(dls) = dismissed_lines.get(&key) {
+                let overlaps_dismissed = dls
+                    .iter()
+                    .any(|&ln| ln >= hit.line_start && ln <= hit.line_end);
+                if overlaps_dismissed && hit.line_end.saturating_sub(hit.line_start) <= 2 {
+                    hit.score = 0;
+                } else if overlaps_dismissed {
+                    hit.score = hit.score.saturating_div(2).max(1);
+                }
+            }
+            if let Some(drs) = drift_lines.get(&key) {
+                let overlapping: Vec<&(usize, String)> = drs
+                    .iter()
+                    .filter(|(ln, _)| *ln >= hit.line_start && *ln <= hit.line_end)
+                    .collect();
+                if !overlapping.is_empty() {
+                    hit.score = hit.score.saturating_mul(2) / 3;
+                    let flags: Vec<String> = overlapping
+                        .iter()
+                        .take(2)
+                        .map(|(ln, st)| format!("L{ln}:{st}"))
+                        .collect();
+                    hit.snippet = format!(
+                        "[注意：该片段包含待核验漂移/冲突行 {}]\n{}",
+                        flags.join(", "),
+                        hit.snippet
+                    );
+                }
+            }
+        }
+        hits.retain(|h| h.score > 0);
+        hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.source_label.cmp(&b.source_label)));
+    }
+    hits.truncate(8);
 
     if !use_ai {
         return Ok(MemoryQueryAnswer {
@@ -552,6 +609,7 @@ fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
     let mut cur_start = 1usize;
     let mut buf: Vec<&str> = Vec::new();
     let mut in_code = false;
+    let mut in_sync_block = false;
     let core = is_core_memory_doc(doc);
 
     for (idx, &line) in lines.iter().enumerate() {
@@ -559,6 +617,22 @@ fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
         let trimmed = line.trim();
         if trimmed.starts_with("```") {
             in_code = !in_code;
+        }
+        // Skip CAGE:SYNC managed blocks in sibling synced agent docs so rules aren't indexed 6x (FM-2/FM-6).
+        if !in_code && trimmed.starts_with("<!-- CAGE:SYNC:START") {
+            if !trimmed.contains("CAGE:SYNC:END")
+                && lines[idx + 1..].iter().any(|l| l.contains("CAGE:SYNC:END"))
+            {
+                in_sync_block = true;
+            }
+            continue;
+        }
+        if !in_code && trimmed.starts_with("<!-- CAGE:SYNC:END") {
+            in_sync_block = false;
+            continue;
+        }
+        if in_sync_block {
+            continue;
         }
         if !in_code && trimmed.starts_with('#') {
             if !buf.is_empty() {

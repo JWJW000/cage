@@ -5,55 +5,29 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
-type TtlCache<T> = OnceLock<Mutex<Option<(Instant, T)>>>;
-
 static PERSISTENT_SYS: OnceLock<Mutex<(System, bool)>> = OnceLock::new();
-static APPS_CACHE: TtlCache<Vec<InstalledApp>> = OnceLock::new();
-static AUTOSTART_CACHE: TtlCache<bool> = OnceLock::new();
+static APPS_CACHE: crate::cache::SingleFlightTtlCache<Vec<InstalledApp>> =
+    crate::cache::SingleFlightTtlCache::new();
+static AUTOSTART_CACHE: crate::cache::SingleFlightTtlCache<bool> =
+    crate::cache::SingleFlightTtlCache::new();
 
 pub fn invalidate_apps_cache() {
-    if let Ok(mut g) = APPS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *g = None;
-    }
+    APPS_CACHE.invalidate();
 }
 
 pub fn invalidate_autostart_cache() {
-    if let Ok(mut g) = AUTOSTART_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *g = None;
-    }
+    AUTOSTART_CACHE.invalidate();
 }
 
 pub fn detect_installed_apps_cached() -> Vec<InstalledApp> {
-    if let Ok(g) = APPS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        if let Some((ts, ref apps)) = *g {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return apps.clone();
-            }
-        }
-    }
-    let apps = detect_installed_apps();
-    if let Ok(mut g) = APPS_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *g = Some((Instant::now(), apps.clone()));
-    }
-    apps
+    (*APPS_CACHE.get_or_load(Duration::from_secs(60), false, detect_installed_apps)).clone()
 }
 
 pub fn autostart_status_cached() -> bool {
-    if let Ok(g) = AUTOSTART_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        if let Some((ts, val)) = *g {
-            if ts.elapsed() < Duration::from_secs(60) {
-                return val;
-            }
-        }
-    }
-    let val = autostart_status();
-    if let Ok(mut g) = AUTOSTART_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *g = Some((Instant::now(), val));
-    }
-    val
+    *AUTOSTART_CACHE.get_or_load(Duration::from_secs(60), false, autostart_status)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -921,6 +895,9 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
 
     let killed = proc_info.kill_with(Signal::Term).unwrap_or(false);
     if killed {
+        crate::ports::invalidate_ports_cache();
+        crate::orphans::invalidate_orphans_cache();
+        crate::sessions::invalidate_sessions_cache();
         Ok(format!("已向受管进程 {name} (PID {pid}) 发送 SIGTERM"))
     } else {
         Err(CageError::Command(format!(

@@ -32,23 +32,43 @@ pub struct KillResult {
     pub message: String,
 }
 
+static PORTS_CACHE: crate::cache::SingleFlightTtlCache<Vec<PortEntry>> =
+    crate::cache::SingleFlightTtlCache::new();
+
+pub fn invalidate_ports_cache() {
+    PORTS_CACHE.invalidate();
+}
+
+/// Cached, single-flight port scan that always caches the full port list and filters `dev_only` in memory.
+pub fn scan_ports_cached(dev_only: bool, ttl: Duration) -> Result<Vec<PortEntry>> {
+    let all = PORTS_CACHE.get_or_try_load(ttl, false, || scan_ports(false))?;
+    if dev_only {
+        Ok(all.iter().filter(|p| p.is_dev).cloned().collect())
+    } else {
+        Ok((*all).clone())
+    }
+}
+
 /// Scan listening TCP ports on the host, enriched with process memory, CWD, Git repo, and framework hints.
 pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
     let raw = run_lsof_listen()?;
     let listeners = parse_lsof_fields(&raw);
 
-    let mut sys = System::new();
-    let refresh = ProcessRefreshKind::nothing()
-        .with_memory()
-        .with_cpu()
-        .with_cmd(UpdateKind::Always)
-        .with_cwd(UpdateKind::Always);
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
-
     // Deduplicate by (port, pid) so dual-stack IPv4+IPv6 listeners appear once cleanly.
     let mut dedup: BTreeMap<(u16, u32), (String, String)> = BTreeMap::new();
     for (pid, proc_name, addr, port) in listeners {
         dedup.entry((port, pid)).or_insert((proc_name, addr));
+    }
+
+    let target_pids: Vec<Pid> = dedup.keys().map(|(_, pid)| Pid::from_u32(*pid)).collect();
+    let mut sys = System::new();
+    if !target_pids.is_empty() {
+        let refresh = ProcessRefreshKind::nothing()
+            .with_memory()
+            .with_cpu()
+            .with_cmd(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always);
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&target_pids), true, refresh);
     }
 
     let mut results = Vec::with_capacity(dedup.len());
@@ -187,6 +207,7 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
             terminated.push(e.pid);
         }
     }
+    invalidate_ports_cache();
 
     let signal_used = if used_sigkill {
         "SIGTERM -> SIGKILL".to_string()

@@ -1,14 +1,52 @@
-use crate::memory::{get_memory_overview_cached, inspect_project_memory};
+use crate::guard::redact_secrets_in_text;
+use crate::memory::{
+    export_project_graph_report, get_memory_overview_cached, inspect_project_memory,
+    inspect_project_memory_fresh, refresh_project_memory_cache, toggle_dismiss_memory_fact,
+    toggle_pin_memory_fact,
+};
+use crate::memory_distill::{
+    approve_memory_candidate_with_options, dismiss_memory_candidate,
+    harvest_session_memory_candidates, lookup_cached_candidate_line, restore_memory_candidate,
+};
+use crate::memory_fix::{
+    batch_apply_memory_fixes, load_undo_history_for_project, promote_memory_to_doc,
+    remove_memory_line_checked, replace_memory_line_checked, resolve_memory_conflict,
+    undo_memory_edit_checked, BatchFixItem,
+};
 use crate::memory_graph::{
-    analyze_git_diff_impact, render_graph_report_markdown, trace_code_impact,
+    analyze_git_diff_impact_with_options, render_graph_report_markdown, trace_code_impact,
 };
 use crate::memory_qa::query_project_memory;
+use crate::memory_sync::{apply_canonical_rule_sync, preview_canonical_rule_sync};
 use crate::{CageError, Result};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 use std::time::Duration;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+pub(crate) const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a single newline-terminated line while bounding memory to `max_bytes` so a hostile
+/// peer omitting `\n` cannot trigger an unbounded heap allocation (OOM DoS).
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    use std::io::Read as _;
+    let mut buf: Vec<u8> = Vec::new();
+    let cap = max_bytes.saturating_add(1) as u64;
+    let n = reader.take(cap).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("MCP frame line exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
 
 /// Run the Cage local stdio MCP server until EOF on stdin.
 /// Protocol frames are written strictly to `stdout`; any diagnostics go only to `stderr`.
@@ -29,33 +67,48 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
     writer: &mut W,
     mut handler: F,
 ) -> Result<()> {
-    let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line)?;
-        if n == 0 {
-            break;
-        }
+        let line = match read_bounded_line(reader, MAX_MCP_FRAME_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                let resp = jsonrpc_error(Value::Null, -32600, &err.to_string());
+                write_framed_json(writer, &resp, false)?;
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        // Support optional Content-Length framed transport as well as standard newline-delimited JSON
-        let payload = if let Some(rest) = trimmed
-            .strip_prefix("Content-Length:")
-            .or_else(|| trimmed.strip_prefix("content-length:"))
+        // Support both LSP-style Content-Length framed transport (case-insensitive header)
+        // and standard newline-delimited JSON, echoing responses in the matching framing.
+        let mut use_content_length = false;
+        let payload = if trimmed.len() >= 15
+            && trimmed[..15].eq_ignore_ascii_case("content-length:")
         {
-            let len: usize = rest.trim().parse().unwrap_or(0);
+            use_content_length = true;
+            let len: usize = trimmed[15..].trim().parse().unwrap_or(0);
             loop {
-                line.clear();
-                let hn = reader.read_line(&mut line)?;
-                if hn == 0 || line.trim().is_empty() {
-                    break;
+                match read_bounded_line(reader, 16 * 1024)? {
+                    None => break,
+                    Some(hl) if hl.trim().is_empty() => break,
+                    Some(_) => continue,
                 }
             }
             if len == 0 {
                 continue;
+            }
+            if len > MAX_MCP_FRAME_BYTES {
+                let resp = jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!("Content-Length {len} exceeds 16 MiB limit"),
+                );
+                write_framed_json(writer, &resp, true)?;
+                break;
             }
             let mut buf = vec![0u8; len];
             reader.read_exact(&mut buf)?;
@@ -68,22 +121,31 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
             Ok(v) => v,
             Err(err) => {
                 let resp = jsonrpc_error(Value::Null, -32700, &format!("Parse error: {err}"));
-                write_json_line(writer, &resp)?;
+                write_framed_json(writer, &resp, use_content_length)?;
                 continue;
             }
         };
 
         if let Some(resp) = handler(&req) {
-            write_json_line(writer, &resp)?;
+            write_framed_json(writer, &resp, use_content_length)?;
         }
     }
     Ok(())
 }
 
-fn write_json_line<W: Write>(writer: &mut W, val: &Value) -> Result<()> {
+fn write_framed_json<W: Write>(
+    writer: &mut W,
+    val: &Value,
+    use_content_length: bool,
+) -> Result<()> {
     let text = serde_json::to_string(val)?;
-    writer.write_all(text.as_bytes())?;
-    writer.write_all(b"\n")?;
+    if use_content_length {
+        write!(writer, "Content-Length: {}\r\n\r\n", text.len())?;
+        writer.write_all(text.as_bytes())?;
+    } else {
+        writer.write_all(text.as_bytes())?;
+        writer.write_all(b"\n")?;
+    }
     writer.flush()?;
     Ok(())
 }
@@ -159,18 +221,30 @@ pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
                         "isError": false
                     }),
                 )),
-                Err(err) => Some(jsonrpc_ok(
-                    id,
-                    json!({
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": format!("Error: {err}")
-                            }
-                        ],
-                        "isError": true
-                    }),
-                )),
+                Err(err) => {
+                    let err_text = match &err {
+                        CageError::Conflict { .. } => {
+                            format!(
+                                "Error: {err}\n\n```json\n{}\n```",
+                                serde_json::to_string_pretty(&err.to_error_json())
+                                    .unwrap_or_default()
+                            )
+                        }
+                        _ => format!("Error: {err}"),
+                    };
+                    Some(jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": err_text
+                                }
+                            ],
+                            "isError": true
+                        }),
+                    ))
+                }
             }
         }
         _ => Some(jsonrpc_error(
@@ -268,13 +342,17 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "verify_project_memory",
-            "description": "Verify project memory documents against ground-truth repository files, manifests, and git state. Returns trust score, verified constraints, hallucinated paths, cross-doc conflicts, and deterministic fix hints.",
+            "description": "Verify project memory documents against ground-truth repository files, manifests, code symbols, and git state. Returns trust score, fact IDs, file SHA-256 digests, verified constraints, hallucinated paths/symbols, stale docs, cross-doc conflicts, and deterministic fix hints.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_path": {
                         "type": "string",
                         "description": "Absolute path to the local repository root."
+                    },
+                    "fresh": {
+                        "type": "boolean",
+                        "description": "Set true to bypass the in-memory cache and force a fresh scan (default false)."
                     }
                 },
                 "required": ["project_path"],
@@ -283,7 +361,7 @@ pub fn mcp_tool_definitions() -> Value {
         },
         {
             "name": "analyze_git_diff_impact",
-            "description": "Analyze the aggregated 1-3 hop blast radius, touched God Nodes, related verified memory rules, and potentially stale docs for uncommitted working-tree changes or commits since an optional base_ref.",
+            "description": "Analyze the aggregated 1-3 hop blast radius, touched God Nodes, related verified memory rules, and potentially stale docs for uncommitted working-tree changes, staged changes, or commits since an optional base_ref.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -294,6 +372,10 @@ pub fn mcp_tool_definitions() -> Value {
                     "base_ref": {
                         "type": "string",
                         "description": "Optional git base ref (e.g. 'main' or 'HEAD~3'). Omit to analyze uncommitted working-tree changes."
+                    },
+                    "staged": {
+                        "type": "boolean",
+                        "description": "When true, analyze staged Git changes only (default false)."
                     }
                 },
                 "required": ["project_path"],
@@ -346,6 +428,311 @@ pub fn mcp_tool_definitions() -> Value {
                     }
                 },
                 "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "list_checkpoints",
+            "description": "List Cage shadow Git checkpoints (refs/cage/checkpoints/*) for a local repository so agents or developers can inspect restore points before making risky edits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local Git repository."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum number of checkpoints to return (default 15)."
+                    }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_tool_trace_summary",
+            "description": "Summarize recent MCP and Agent tool-call latency, error rates, response token volume, and active runaway loop circuit-breaker alerts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hours": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 168,
+                        "description": "Lookback window in hours (default 24)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum recent events to include (default 15)."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "analyze_context_diet",
+            "description": "Audit a workspace's cold-start AI context token tax across CLAUDE.md/AGENTS.md files, enabled MCP schemas, local skills, and large unignored files.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local repository root."
+                    }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_repo_policy",
+            "description": "Inspect the effective repository `.cage.toml` security and budget policy (sandbox profile, protected write paths, blocked commands, allowed MCP servers, tool rules, and trust state).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local repository root."
+                    }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "create_checkpoint",
+            "description": "Create a non-destructive Cage shadow Git checkpoint (refs/cage/checkpoints/*) before making risky multi-file edits. Deduplicates automatically when working tree is unchanged.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local Git repository."
+                    },
+                    "label": {
+                        "type": "string",
+                        "description": "Short human-readable checkpoint label (e.g. 'before auth refactor')."
+                    },
+                    "agent": {
+                        "type": "string",
+                        "description": "Optional agent identifier (default 'mcp')."
+                    }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "diff_checkpoint",
+            "description": "Compare the current working tree against a saved Cage shadow checkpoint (read-only diff preview and changed file stats).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local Git repository."
+                    },
+                    "checkpoint_id": {
+                        "type": "string",
+                        "description": "Checkpoint ID returned by list_checkpoints or create_checkpoint."
+                    }
+                },
+                "required": ["project_path", "checkpoint_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "run_pre_commit_gate",
+            "description": "Run Cage's deterministic pre-commit secret DLP, repo-trust poisoning, and broken memory-reference scanner over staged Git changes before committing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {
+                        "type": "string",
+                        "description": "Absolute path to the local Git repository."
+                    },
+                    "fail_on_broken_memory": {
+                        "type": "boolean",
+                        "description": "Hard-block when staged deletes/renames break active memory doc references (default false)."
+                    }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_session_handoff",
+            "description": "Generate a DLP-redacted Markdown handoff brief from a coding session ID (or the most recent session for project_path) to seamlessly transfer context across agents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "Optional session ID or path; if omitted, uses the most recent session matching project_path."
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional repository path used to locate the latest session when session_id is omitted."
+                    },
+                    "target_agent": {
+                        "type": "string",
+                        "description": "Target agent format: claude | codex | opencode | cursor | gemini (default 'claude')."
+                    }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "refresh_project_memory",
+            "description": "Force-evict Cage's memory & code-graph cache for a repository and rebuild a fresh snapshot (optionally writing GRAPH_REPORT.md).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the local repository root." },
+                    "write_graph_report": { "type": "boolean", "description": "Write GRAPH_REPORT.md to repo root (default false)." }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "edit_project_memory_line",
+            "description": "Safely rewrite a single line in a writable project memory document with automatic backup, Undo Ledger entry, and optional CAS guards (expected_old_line / expected_file_sha256). Defaults to dry_run=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the repository root." },
+                    "source_path": { "type": "string", "description": "Absolute path to the writable memory Markdown/rule file." },
+                    "line_number": { "type": "integer", "minimum": 1, "description": "1-based line number to replace." },
+                    "new_line": { "type": "string", "description": "Single-line replacement text (no newlines)." },
+                    "expected_old_line": { "type": "string", "description": "Optional CAS guard: exact current line text expected before edit." },
+                    "expected_file_sha256": { "type": "string", "description": "Optional CAS guard: expected file SHA-256 hex digest from verify_project_memory." },
+                    "dry_run": { "type": "boolean", "description": "Preview diff without modifying disk (default true)." }
+                },
+                "required": ["project_path", "source_path", "line_number", "new_line"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "remove_project_memory_line",
+            "description": "Safely delete an obsolete or hallucinated line from a writable project memory document with backup, Undo Ledger entry, and optional CAS guards. Defaults to dry_run=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the repository root." },
+                    "source_path": { "type": "string", "description": "Absolute path to the writable memory Markdown/rule file." },
+                    "line_number": { "type": "integer", "minimum": 1, "description": "1-based line number to delete." },
+                    "expected_old_line": { "type": "string", "description": "Optional CAS guard: exact current line text expected before delete." },
+                    "expected_file_sha256": { "type": "string", "description": "Optional CAS guard: expected file SHA-256 hex digest." },
+                    "dry_run": { "type": "boolean", "description": "Preview deletion without modifying disk (default true)." }
+                },
+                "required": ["project_path", "source_path", "line_number"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "batch_fix_project_memory",
+            "description": "Preview or apply all high-confidence deterministic memory drift fixes (git renames, package manager fixes) in one atomic Undo transaction with per-line CAS guards. Defaults to dry_run=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the repository root." },
+                    "dry_run": { "type": "boolean", "description": "Preview fixes without writing files (default true)." }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "resolve_memory_conflict",
+            "description": "Arbitrate a cross-document memory contradiction by updating the losing document to match winner_fact_id (or custom_replacement) with CAS check and atomic Undo. Defaults to dry_run=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the repository root." },
+                    "winner_fact_id": { "type": "string", "description": "Fact ID of the authoritative winning claim from verify_project_memory." },
+                    "loser_fact_id": { "type": "string", "description": "Fact ID of the outdated/contradictory claim to update." },
+                    "custom_replacement": { "type": "string", "description": "Optional custom single-line replacement text for the losing line." },
+                    "dry_run": { "type": "boolean", "description": "Preview conflict resolution without modifying disk (default true)." }
+                },
+                "required": ["project_path", "winner_fact_id", "loser_fact_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "promote_project_memory",
+            "description": "Idempotently append a verified rule or constraint under `## 项目关键记忆` in a project memory doc (e.g. AGENTS.md) with automatic backup and Undo. Defaults to dry_run=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the repository root." },
+                    "content_line": { "type": "string", "description": "Concise single-line memory rule to record." },
+                    "target_rel_path": { "type": "string", "description": "Relative target memory doc path (default 'AGENTS.md')." },
+                    "dry_run": { "type": "boolean", "description": "Preview without modifying disk (default true)." }
+                },
+                "required": ["project_path", "content_line"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "curate_memory_candidates",
+            "description": "Harvest pending project memory candidates from recent coding-agent sessions, or approve/dismiss/restore a candidate ID with atomic Undo and delete-resurrection protection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the repository root." },
+                    "action": { "type": "string", "enum": ["harvest", "approve", "dismiss", "restore"], "description": "Curation operation to run." },
+                    "candidate_id": { "type": "string", "description": "Candidate ID (required for approve, dismiss, restore)." },
+                    "content_line": { "type": "string", "description": "Optional edited rule text for approve (defaults to cached harvested line)." },
+                    "target_rel_path": { "type": "string", "description": "Target relative doc path for approve (default 'AGENTS.md')." },
+                    "also_sync_all": { "type": "boolean", "description": "Also sync canonical rules to sibling agent docs on approve (default true)." },
+                    "dry_run": { "type": "boolean", "description": "Preview approve without modifying disk (default true)." }
+                },
+                "required": ["project_path", "action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sync_project_rules",
+            "description": "Preview or synchronize canonical project instructions (e.g. AGENTS.md) into managed blocks across CLAUDE.md, GEMINI.md, Cursor, Copilot, and Antigravity rule files with atomic Undo. Defaults to dry_run=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": { "type": "string", "description": "Absolute path to the repository root." },
+                    "canonical_rel_path": { "type": "string", "description": "Optional canonical source doc (defaults to AGENTS.md)." },
+                    "target_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional subset of target IDs (e.g. ['claude','cursor']). Empty syncs all targets."
+                    },
+                    "dry_run": { "type": "boolean", "description": "Preview sync plan without modifying disk (default true)." }
+                },
+                "required": ["project_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "manage_memory_state_and_undo",
+            "description": "Pin/unpin/dismiss/restore verified memory facts, list project Undo Ledger entries, or execute a CAS-checked rollback of a previous memory correction.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["pin", "unpin", "dismiss_fact", "restore_fact", "list_undo", "undo"],
+                        "description": "State or Undo action."
+                    },
+                    "project_path": { "type": "string", "description": "Repository path (required for list_undo)." },
+                    "fact_id": { "type": "string", "description": "Fact ID (required for pin, unpin, dismiss_fact, restore_fact)." },
+                    "undo_id": { "type": "string", "description": "Undo entry ID (required for undo)." },
+                    "force": { "type": "boolean", "description": "For undo: force restore even if file changed externally (saves a pre-undo snapshot; default false)." }
+                },
+                "required": ["action"],
                 "additionalProperties": false
             }
         }
@@ -518,15 +905,21 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
             if res.hits.is_empty() {
                 out.push_str("\nNo matching memory sections found.\n");
             } else {
-                for (idx, h) in res.hits.iter().take(6).enumerate() {
-                    let excerpt: String = h.snippet.chars().take(1200).collect();
+                for (idx, h) in res.hits.iter().take(8).enumerate() {
+                    let excerpt: String = redact_secrets_in_text(&h.snippet)
+                        .chars()
+                        .take(1200)
+                        .collect();
                     out.push_str(&format!(
-                        "\n## {}. {} · `{}` (L{}-L{})\n{}\n",
+                        "\n## {}. {} · `{}` (L{}-L{} · score {} · editable={})\n- Path: `{}`\n{}\n",
                         idx + 1,
                         h.heading,
                         h.source_label,
                         h.line_start,
                         h.line_end,
+                        h.score,
+                        h.editable,
+                        h.source_path,
                         excerpt
                     ));
                 }
@@ -535,11 +928,19 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
         }
         "verify_project_memory" => {
             let project_path = require_str(args, "project_path")?;
-            let detail = inspect_project_memory(project_path)?;
+            let fresh = args.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let detail = if fresh {
+                inspect_project_memory_fresh(project_path)?
+            } else {
+                inspect_project_memory(project_path)?
+            };
+            let snap_at = detail.scanned_at.as_deref().unwrap_or("unknown");
             let mut out = format!(
-                "# Verified Memory Audit · {}\n\n- Trust Score: **{}/100**\n- Counts: verified {} · hallucinated {} · conflict {} · stale {} · auto-fixable {}\n",
+                "# Verified Memory Audit · {}\n\n- Trust Score: **{}/100** · Snapshot: `{}` (`from_cache={}`)\n- Counts: verified {} · hallucinated {} · conflict {} · stale {} · auto-fixable {}\n",
                 detail.summary.name,
                 detail.summary.trust_score,
+                snap_at,
+                detail.from_cache,
                 detail.summary.verified_count,
                 detail.summary.hallucinated_count,
                 detail.summary.conflict_count,
@@ -566,9 +967,14 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
                 out.push_str("\n## Verified Constraints & Conventions\n");
                 for f in verified {
                     let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
+                    let sha = f
+                        .file_sha256
+                        .as_deref()
+                        .map(|s| format!(" · sha256=`{}`", &s[..s.len().min(12)]))
+                        .unwrap_or_default();
                     out.push_str(&format!(
-                        "- **[{}]** {} (`{}{}`)\n",
-                        f.confidence, f.title, f.source_label, ln
+                        "- **[{}]** `{}` {} (`{}{}` · editable={}{})\n",
+                        f.confidence, f.id, f.title, f.source_label, ln, f.editable, sha
                     ));
                 }
             }
@@ -576,21 +982,38 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
             let issues: Vec<_> = detail
                 .facts
                 .iter()
-                .filter(|f| !f.dismissed && matches!(f.status.as_str(), "hallucinated" | "conflict"))
-                .take(20)
+                .filter(|f| {
+                    !f.dismissed
+                        && matches!(f.status.as_str(), "hallucinated" | "conflict" | "stale")
+                })
+                .take(25)
                 .collect();
             if !issues.is_empty() {
-                out.push_str("\n## Active Drift & Contradictions\n");
+                out.push_str("\n## Active Drift, Staleness & Contradictions\n");
                 for f in issues {
                     let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
+                    let sha_full = f.file_sha256.as_deref().unwrap_or("");
                     let hint = f
                         .suggested_fix
                         .as_ref()
-                        .map(|sf| format!(" -> Suggested fix: {}", sf.label))
+                        .map(|sf| {
+                            format!(
+                                " -> Fix [{}]: `{}` => `{}`",
+                                sf.confidence, sf.old_token, sf.new_token
+                            )
+                        })
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "- `[{}]` `{}{}`: {}{}\n",
-                        f.status, f.source_label, ln, f.evidence, hint
+                        "- `[{}]` `{}` `{}{}` (path=`{}` · editable={} · sha256=`{}`): {}{}\n",
+                        f.status,
+                        f.id,
+                        f.source_label,
+                        ln,
+                        f.source_path,
+                        f.editable,
+                        sha_full,
+                        f.evidence,
+                        hint
                     ));
                 }
             }
@@ -599,8 +1022,13 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
                 out.push_str("\n## Cross-Document Conflicts\n");
                 for c in &detail.conflicts {
                     out.push_str(&format!(
-                        "- **{}**: {} (`{}` vs `{}`)\n",
-                        c.topic, c.explanation, c.left_label, c.right_label
+                        "- **{}**: {} (`{}` [id=`{}`] vs `{}` [id=`{}`])\n",
+                        c.topic,
+                        c.explanation,
+                        c.left_label,
+                        c.left_fact_id,
+                        c.right_label,
+                        c.right_fact_id
                     ));
                 }
             }
@@ -609,7 +1037,8 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
         "analyze_git_diff_impact" => {
             let project_path = require_str(args, "project_path")?;
             let base_ref = args.get("base_ref").and_then(|v| v.as_str());
-            let report = analyze_git_diff_impact(project_path, base_ref)?;
+            let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
+            let report = analyze_git_diff_impact_with_options(project_path, base_ref, staged)?;
             let mut out = format!(
                 "# Git Diff Blast Radius · `{}`\n\n- Overall Risk: **{}** ({})\n- Changed Files: **{}** · God Nodes Touched: **{}** · Blast Radius: **{}** ({} direct · {} transitive)\n",
                 report.base_ref,
@@ -640,6 +1069,15 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
                     out.push_str(&format!(
                         "- `{}` (`{}` · via `{}`)\n",
                         n.path, n.community_label, n.via
+                    ));
+                }
+            }
+            if !report.transitive_dependents.is_empty() {
+                out.push_str("\n## Transitive Dependents (Hop 2-3)\n");
+                for n in report.transitive_dependents.iter().take(20) {
+                    out.push_str(&format!(
+                        "- `[hop {}]` `{}` (`{}` · via `{}`)\n",
+                        n.hop, n.path, n.community_label, n.via
                     ));
                 }
             }
@@ -762,8 +1200,658 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
             }
             Ok(out)
         }
+        "list_checkpoints" => {
+            let project_path = require_str(args, "project_path")?;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 50))
+                .unwrap_or(15);
+            let mut items = crate::checkpoint::list_checkpoints(project_path)?;
+            items.truncate(limit);
+            let mut out = format!("# Shadow Checkpoints · `{project_path}` ({})\n\n", items.len());
+            if items.is_empty() {
+                out.push_str("No shadow checkpoints recorded yet.\n");
+            } else {
+                for cp in &items {
+                    out.push_str(&format!(
+                        "- `{}` ({}) · branch `{}` · agent `{}` · {} files · {}\n",
+                        cp.id,
+                        cp.created_at.format("%Y-%m-%d %H:%M:%S UTC"),
+                        cp.branch,
+                        cp.agent,
+                        cp.changed_files,
+                        cp.label
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        "get_tool_trace_summary" => {
+            let hours = args
+                .get("hours")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(1, 168) as u32)
+                .unwrap_or(24);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|n| (n as usize).clamp(1, 50))
+                .unwrap_or(15);
+            let rep = crate::trace::summarize_tool_traces(hours, limit);
+            let mut out = format!(
+                "# Tool Trace Summary ({}h)\n\n- Calls: **{}** · Errors: {} · Blocked: {} ({}% error rate) · Avg Latency: {} ms · Response Tokens Est: {}\n",
+                rep.hours_window,
+                rep.total_calls,
+                rep.error_calls,
+                rep.blocked_calls,
+                rep.error_rate_pct,
+                rep.avg_latency_ms,
+                rep.total_response_tokens_est
+            );
+            if !rep.loop_alerts.is_empty() {
+                out.push_str("\n## Runaway Loop Alerts\n");
+                for a in &rep.loop_alerts {
+                    out.push_str(&format!(
+                        "- **[{}]** `{}/{}` × {} — {}\n",
+                        a.severity.to_ascii_uppercase(),
+                        a.server,
+                        a.tool,
+                        a.repeat_count,
+                        a.detail
+                    ));
+                }
+            }
+            if !rep.recent_events.is_empty() {
+                out.push_str("\n## Recent Calls\n");
+                for e in rep.recent_events.iter().take(limit) {
+                    out.push_str(&format!(
+                        "- `[{}]` `{}/{}` · {} ms · ~{} tok\n",
+                        e.status, e.server, e.tool, e.latency_ms, e.response_tokens_est
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        "analyze_context_diet" => {
+            let project_path = require_str(args, "project_path")?;
+            let rep = crate::diet::analyze_context_diet(project_path)?;
+            let mut out = format!(
+                "# Context Diet · `{}`\n\n- Grade: **{}** · Cold-Start Tokens: **{}** ({:.1}% of 200K)\n- Breakdown: Instructions {} · MCP Schemas {} · Skills {}\n",
+                rep.project_path,
+                rep.grade,
+                rep.cold_start_tokens_total,
+                rep.context_budget_pct,
+                rep.instruction_tokens,
+                rep.mcp_schema_tokens,
+                rep.skills_tokens
+            );
+            if !rep.recommendations.is_empty() {
+                out.push_str("\n## Recommendations\n");
+                for r in &rep.recommendations {
+                    out.push_str(&format!(
+                        "- **[{}]** {} (~{} tok savings) — {}\n",
+                        r.priority.to_ascii_uppercase(),
+                        r.title,
+                        r.estimated_savings_tokens,
+                        r.detail
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        "get_repo_policy" => {
+            let project_path = require_str(args, "project_path")?;
+            let rep = crate::policy::inspect_repo_policy(project_path)?;
+            let eff = &rep.effective_policy;
+            let mut out = format!(
+                "# Repo Policy · `{}`\n\n- Exists: **{}** · Trust State: **{}**\n",
+                rep.project_path,
+                if rep.exists { "yes" } else { "no" },
+                rep.trust_state
+            );
+            if let Some(ref err) = rep.parse_error {
+                out.push_str(&format!("- Parse Error: `{err}`\n"));
+            }
+            if let Some(ref prof) = eff.sandbox_profile {
+                out.push_str(&format!("- Sandbox Profile: `{prof}`\n"));
+            }
+            if let Some(ref ep) = eff.env_policy {
+                out.push_str(&format!("- Env Policy: `{ep}`\n"));
+            }
+            if !eff.protected_write_paths.is_empty() {
+                out.push_str(&format!(
+                    "- Protected Write Paths: {}\n",
+                    eff.protected_write_paths
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !eff.blocked_command_patterns.is_empty() {
+                out.push_str(&format!(
+                    "- Blocked Commands: {}\n",
+                    eff.blocked_command_patterns
+                        .iter()
+                        .map(|p| format!("`{p}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            if !eff.allowed_mcp_servers.is_empty() {
+                out.push_str(&format!(
+                    "- Allowed MCP Servers: {}\n",
+                    eff.allowed_mcp_servers.join(", ")
+                ));
+            }
+            if !eff.mcp_tool_rules.is_empty() {
+                out.push_str(&format!(
+                    "- MCP Tool Rules: {}\n",
+                    eff.mcp_tool_rules.join(", ")
+                ));
+            }
+            if let Some(d) = eff.daily_budget_usd {
+                out.push_str(&format!("- Daily Budget Cap: ${d:.2}\n"));
+            }
+            if let Some(m) = eff.monthly_budget_usd {
+                out.push_str(&format!("- Monthly Budget Cap: ${m:.2}\n"));
+            }
+            if !rep.applied_tightenings.is_empty() {
+                out.push_str("\n## Applied Tightenings\n");
+                for t in &rep.applied_tightenings {
+                    out.push_str(&format!("- {t}\n"));
+                }
+            }
+            if !rep.ignored_relaxations.is_empty() {
+                out.push_str("\n## Ignored Relaxations\n");
+                for r in &rep.ignored_relaxations {
+                    out.push_str(&format!("- {r}\n"));
+                }
+            }
+            Ok(out)
+        }
+        "create_checkpoint" => {
+            let project_path = require_str(args, "project_path")?;
+            let label = args.get("label").and_then(|v| v.as_str());
+            let agent = args
+                .get("agent")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .or(Some("mcp"));
+            let res = crate::checkpoint::create_checkpoint(project_path, label, agent, true)?;
+            Ok(format!(
+                "# Shadow Checkpoint {}\n\n- ID: `{}`\n- Branch: `{}` · Files: {} · Deduped: {}\n- Ref: `{}`\n- Label: {}\n",
+                if res.deduplicated { "Reused" } else { "Created" },
+                res.checkpoint.id,
+                res.checkpoint.branch,
+                res.checkpoint.changed_files,
+                res.deduplicated,
+                res.checkpoint.ref_name,
+                res.checkpoint.label
+            ))
+        }
+        "diff_checkpoint" => {
+            let project_path = require_str(args, "project_path")?;
+            let checkpoint_id = require_str(args, "checkpoint_id")?;
+            let diff = crate::checkpoint::diff_checkpoint(project_path, checkpoint_id)?;
+            let mut out = format!(
+                "# Checkpoint Diff · `{}`\n\n- Changed Files: **{}** (+{} / -{}){}\n",
+                diff.checkpoint_id,
+                diff.changed_files.len(),
+                diff.additions,
+                diff.deletions,
+                if diff.truncated { " · diff truncated" } else { "" }
+            );
+            if !diff.changed_files.is_empty() {
+                out.push_str("\n## Changed Files\n");
+                for f in diff.changed_files.iter().take(40) {
+                    out.push_str(&format!("- `{f}`\n"));
+                }
+            }
+            if !diff.patch.trim().is_empty() {
+                let preview: String = diff.patch.chars().take(12_000).collect();
+                out.push_str(&format!("\n```diff\n{preview}\n```\n"));
+            }
+            Ok(out)
+        }
+        "run_pre_commit_gate" => {
+            let project_path = require_str(args, "project_path")?;
+            let fail_on_broken = args
+                .get("fail_on_broken_memory")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rep = crate::git_gate::run_pre_commit_gate(project_path, fail_on_broken)?;
+            let mut out = format!(
+                "# Pre-Commit Security Gate · `{}`\n\n- Status: **{}** · {} ms\n- Secrets: {} · Critical Trust Findings: {} · Broken Memory Refs: {}\n",
+                rep.repo_path,
+                if rep.passed { "PASSED" } else { "BLOCKED" },
+                rep.latency_ms,
+                rep.secret_findings.len(),
+                rep.critical_trust_findings.len(),
+                rep.broken_memory_refs.len()
+            );
+            if !rep.blocked_reasons.is_empty() {
+                out.push_str("\n## Blocked Reasons\n");
+                for r in &rep.blocked_reasons {
+                    out.push_str(&format!("- {r}\n"));
+                }
+            }
+            if !rep.secret_findings.is_empty() {
+                out.push_str("\n## Secret Findings\n");
+                for f in rep.secret_findings.iter().take(20) {
+                    out.push_str(&format!(
+                        "- `[{}]` `{}:{}` · {} · `{}`\n",
+                        f.rule_id, f.file, f.line, f.label, f.masked_preview
+                    ));
+                }
+            }
+            if !rep.broken_memory_refs.is_empty() {
+                out.push_str("\n## Broken Memory References\n");
+                for br in rep.broken_memory_refs.iter().take(25) {
+                    out.push_str(&format!(
+                        "- `{}` -> `{}`: {}\n",
+                        br.doc_path, br.broken_target, br.reason
+                    ));
+                }
+            }
+            if !rep.warnings.is_empty() {
+                out.push_str("\n## Warnings\n");
+                for w in &rep.warnings {
+                    out.push_str(&format!("- {w}\n"));
+                }
+            }
+            Ok(out)
+        }
+        "get_session_handoff" => {
+            let target_agent = args
+                .get("target_agent")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("claude");
+            let explicit_sid = args
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let proj_filter = args
+                .get("project_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let resolved_sid = if let Some(sid) = explicit_sid {
+                sid
+            } else {
+                let live = crate::sessions::scan_live_sessions(240);
+                let live_match = live.sessions.iter().find(|s| {
+                    proj_filter.is_none_or(|p| {
+                        s.project_path.eq_ignore_ascii_case(p)
+                            || s.project_path.contains(p)
+                            || p.contains(&s.project_path)
+                    })
+                });
+                if let Some(ls) = live_match {
+                    ls.id.clone()
+                } else {
+                    let search = crate::transcripts::search_session_transcripts(
+                        "",
+                        None,
+                        proj_filter,
+                        Some(14),
+                        1,
+                    );
+                    if let Some(first) = search.hits.first() {
+                        first.session_id.clone()
+                    } else {
+                        return Ok("No recent coding session found for handoff.".into());
+                    }
+                }
+            };
+            let report =
+                crate::sessions::generate_session_handoff(&resolved_sid, target_agent, 8000, None)?;
+            Ok(report.prompt_markdown)
+        }
+        "refresh_project_memory" => {
+            let project_path = require_str(args, "project_path")?;
+            let write_graph = args
+                .get("write_graph_report")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let detail = refresh_project_memory_cache(project_path)?;
+            let graph_note = if write_graph {
+                let exp = export_project_graph_report(project_path, true)?;
+                format!("\n- Graph Report: {}", exp.message)
+            } else {
+                String::new()
+            };
+            Ok(format!(
+                "# Refreshed Project Memory · {}\n\n- Trust Score: **{}/100** · Sources: {} · Active Facts: {} · Drift: {} · Conflicts: {} · Snapshot: `{}`{}",
+                detail.summary.name,
+                detail.summary.trust_score,
+                detail.summary.total_sources,
+                detail.summary.total_facts,
+                detail.summary.hallucinated_count,
+                detail.summary.conflict_count,
+                detail.scanned_at.as_deref().unwrap_or("now"),
+                graph_note
+            ))
+        }
+        "edit_project_memory_line" => {
+            let project_path = require_str(args, "project_path")?;
+            let source_path = require_str(args, "source_path")?;
+            let line_number = args
+                .get("line_number")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .ok_or_else(|| CageError::Command("Missing required integer argument: line_number".into()))?;
+            let new_line = require_str(args, "new_line")?;
+            let expected_old_line = args.get("expected_old_line").and_then(|v| v.as_str());
+            let expected_file_sha256 = args.get("expected_file_sha256").and_then(|v| v.as_str());
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = replace_memory_line_checked(
+                project_path,
+                source_path,
+                line_number,
+                new_line,
+                expected_old_line,
+                expected_file_sha256,
+                &[],
+                dry_run,
+            )?;
+            Ok(format_mutation_result_md("Edit Memory Line", &res))
+        }
+        "remove_project_memory_line" => {
+            let project_path = require_str(args, "project_path")?;
+            let source_path = require_str(args, "source_path")?;
+            let line_number = args
+                .get("line_number")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .ok_or_else(|| CageError::Command("Missing required integer argument: line_number".into()))?;
+            let expected_old_line = args.get("expected_old_line").and_then(|v| v.as_str());
+            let expected_file_sha256 = args.get("expected_file_sha256").and_then(|v| v.as_str());
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = remove_memory_line_checked(
+                Some(project_path),
+                source_path,
+                line_number,
+                expected_old_line,
+                expected_file_sha256,
+                dry_run,
+            )?;
+            let mut out = format!(
+                "# Remove Memory Line (`dry_run={}`)\n\n- Message: {}\n- Target: `{}`:L{}\n- Removed: `{}`\n",
+                res.dry_run, res.message, res.path, res.line_number, res.removed_line
+            );
+            if let Some(ref uid) = res.undo_id {
+                out.push_str(&format!("- Undo ID: `{uid}`\n"));
+            }
+            Ok(out)
+        }
+        "batch_fix_project_memory" => {
+            let project_path = require_str(args, "project_path")?;
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let detail = inspect_project_memory_fresh(project_path)?;
+            let items: Vec<BatchFixItem> = detail
+                .facts
+                .iter()
+                .filter_map(|f| {
+                    if f.dismissed || !f.editable {
+                        return None;
+                    }
+                    let ln = f.line_number?;
+                    let sf = f.suggested_fix.as_ref()?;
+                    if sf.confidence != "high" {
+                        return None;
+                    }
+                    Some(BatchFixItem {
+                        source_path: f.source_path.clone(),
+                        line_number: ln,
+                        new_line: sf.replacement_line.clone(),
+                        expected_old_line: f.raw_line.clone(),
+                        expected_file_sha256: f.file_sha256.clone(),
+                    })
+                })
+                .collect();
+            if items.is_empty() {
+                return Ok("No high-confidence deterministic memory fixes available.".into());
+            }
+            let res = batch_apply_memory_fixes(&detail.summary.path, &items, dry_run)?;
+            Ok(format_mutation_result_md("Batch Fix Memory", &res))
+        }
+        "resolve_memory_conflict" => {
+            let project_path = require_str(args, "project_path")?;
+            let winner_fact_id = require_str(args, "winner_fact_id")?;
+            let loser_fact_id = require_str(args, "loser_fact_id")?;
+            let custom_replacement = args.get("custom_replacement").and_then(|v| v.as_str());
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = resolve_memory_conflict(
+                project_path,
+                winner_fact_id,
+                loser_fact_id,
+                custom_replacement,
+                dry_run,
+            )?;
+            Ok(format_mutation_result_md("Resolve Memory Conflict", &res))
+        }
+        "promote_project_memory" => {
+            let project_path = require_str(args, "project_path")?;
+            let content_line = require_str(args, "content_line")?;
+            let target_rel_path = args
+                .get("target_rel_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AGENTS.md");
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let res = promote_memory_to_doc(project_path, target_rel_path, content_line, None, dry_run)?;
+            Ok(format_mutation_result_md("Promote Memory Rule", &res))
+        }
+        "curate_memory_candidates" => {
+            let project_path = require_str(args, "project_path")?;
+            let action = require_str(args, "action")?;
+            match action {
+                "harvest" => {
+                    let res = harvest_session_memory_candidates(project_path, false)?;
+                    let mut out = format!(
+                        "# Harvested Memory Candidates · `{}`\n\n- Sessions scanned: {} · Pending: {} · {} ms\n",
+                        res.project_path,
+                        res.sessions_scanned,
+                        res.candidates.len(),
+                        res.latency_ms
+                    );
+                    for c in &res.candidates {
+                        out.push_str(&format!(
+                            "- `{}` [{} · {} · {}]: {}\n",
+                            c.id, c.category, c.confidence, c.source_agent, c.suggested_line
+                        ));
+                    }
+                    Ok(out)
+                }
+                "approve" => {
+                    let cid = require_str(args, "candidate_id")?;
+                    let target_rel = args
+                        .get("target_rel_path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("AGENTS.md");
+                    let also_sync = args
+                        .get("also_sync_all")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let line = if let Some(custom) = args
+                        .get("content_line")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        custom.to_string()
+                    } else if let Some(cached) = lookup_cached_candidate_line(cid) {
+                        cached
+                    } else {
+                        let harvested = harvest_session_memory_candidates(project_path, false)?;
+                        harvested
+                            .candidates
+                            .into_iter()
+                            .find(|c| c.id == cid)
+                            .map(|c| c.suggested_line)
+                            .ok_or_else(|| {
+                                CageError::NotFound(format!("未找到待审核候选记忆: {cid}"))
+                            })?
+                    };
+                    let res = approve_memory_candidate_with_options(
+                        project_path,
+                        cid,
+                        target_rel,
+                        &line,
+                        also_sync,
+                        dry_run,
+                    )?;
+                    let mut out = format!(
+                        "# Approve Memory Candidate (`dry_run={}`)\n\n- Candidate: `{}`\n- Message: {}\n- Files: {}\n",
+                        dry_run,
+                        res.candidate_id,
+                        res.message,
+                        res.synced_files.join(", ")
+                    );
+                    if let Some(ref uid) = res.undo_id {
+                        out.push_str(&format!("- Undo ID: `{uid}`\n"));
+                    }
+                    Ok(out)
+                }
+                "dismiss" => {
+                    let cid = require_str(args, "candidate_id")?;
+                    let msg = dismiss_memory_candidate(cid)?;
+                    Ok(format!("{msg} (`{cid}`)"))
+                }
+                "restore" => {
+                    let cid = require_str(args, "candidate_id")?;
+                    let msg = restore_memory_candidate(cid)?;
+                    Ok(format!("{msg} (`{cid}`)"))
+                }
+                other => Err(CageError::Command(format!(
+                    "Unsupported curate_memory_candidates action: {other}"
+                ))),
+            }
+        }
+        "sync_project_rules" => {
+            let project_path = require_str(args, "project_path")?;
+            let canonical_rel = args.get("canonical_rel_path").and_then(|v| v.as_str());
+            let target_ids: Vec<String> = args
+                .get("target_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            if dry_run && target_ids.is_empty() {
+                let plan = preview_canonical_rule_sync(project_path, canonical_rel)?;
+                let mut out = format!(
+                    "# Rule Sync Plan (`dry_run=true`)\n\n- Canonical: `{}` (exists={}, {} lines)\n",
+                    plan.canonical_rel_path, plan.canonical_exists, plan.canonical_line_count
+                );
+                for t in &plan.targets {
+                    out.push_str(&format!(
+                        "- `{}` (`{}`): status=`{}` · changed_lines={}\n",
+                        t.id, t.rel_path, t.status, t.changed_lines
+                    ));
+                }
+                Ok(out)
+            } else {
+                let res =
+                    apply_canonical_rule_sync(project_path, canonical_rel, &target_ids, dry_run)?;
+                Ok(format_mutation_result_md("Sync Project Rules", &res))
+            }
+        }
+        "manage_memory_state_and_undo" => {
+            let action = require_str(args, "action")?;
+            match action {
+                "pin" => {
+                    let fid = require_str(args, "fact_id")?;
+                    toggle_pin_memory_fact(fid, true)?;
+                    Ok(format!("Pinned memory fact `{fid}`."))
+                }
+                "unpin" => {
+                    let fid = require_str(args, "fact_id")?;
+                    toggle_pin_memory_fact(fid, false)?;
+                    Ok(format!("Unpinned memory fact `{fid}`."))
+                }
+                "dismiss_fact" => {
+                    let fid = require_str(args, "fact_id")?;
+                    toggle_dismiss_memory_fact(fid, true)?;
+                    Ok(format!("Dismissed memory fact `{fid}`."))
+                }
+                "restore_fact" => {
+                    let fid = require_str(args, "fact_id")?;
+                    toggle_dismiss_memory_fact(fid, false)?;
+                    Ok(format!("Restored memory fact `{fid}`."))
+                }
+                "list_undo" => {
+                    let project_path = require_str(args, "project_path")?;
+                    let entries = load_undo_history_for_project(project_path);
+                    if entries.is_empty() {
+                        return Ok("No undo history entries for this project.".into());
+                    }
+                    let mut out = format!("# Memory Undo Ledger ({})\n\n", entries.len());
+                    for e in entries {
+                        out.push_str(&format!(
+                            "- `{}` [{} · {} · undone={}] {} ({} files)\n",
+                            e.id,
+                            e.action_kind,
+                            e.timestamp,
+                            e.undone,
+                            e.summary,
+                            e.files.len()
+                        ));
+                    }
+                    Ok(out)
+                }
+                "undo" => {
+                    let uid = require_str(args, "undo_id")?;
+                    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let res = undo_memory_edit_checked(uid, force)?;
+                    Ok(format_mutation_result_md("Undo Memory Mutation", &res))
+                }
+                other => Err(CageError::Command(format!(
+                    "Unsupported manage_memory_state_and_undo action: {other}"
+                ))),
+            }
+        }
         other => Err(CageError::NotFound(format!("Unknown MCP tool: {other}"))),
     }
+}
+
+fn format_mutation_result_md(title: &str, res: &crate::memory_fix::MemoryMutationResult) -> String {
+    let mut out = format!(
+        "# {title} (`dry_run={}`)\n\n- Status: {}\n- Message: {}\n",
+        res.dry_run,
+        if res.ok { "OK" } else { "FAILED" },
+        res.message
+    );
+    if let Some(ref uid) = res.undo_id {
+        out.push_str(&format!("- Undo ID: `{uid}`\n"));
+    }
+    if !res.changed_files.is_empty() {
+        out.push_str(&format!("- Files: {}\n", res.changed_files.join(", ")));
+    }
+    if !res.diffs.is_empty() {
+        out.push_str("\n## Diffs\n");
+        for d in res.diffs.iter().take(20) {
+            out.push_str(&format!(
+                "- `{}:L{}`\n  - `- {}`\n  - `+ {}`\n",
+                d.label, d.line_number, d.old_line, d.new_line
+            ));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -801,6 +1889,7 @@ mod tests {
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"trace_impact","arguments":{"project_path":p,"target":"EngineState"}}}).to_string(),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_project_memory","arguments":{"project_path":p,"query":"backwards compatible"}}}).to_string(),
             json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"verify_project_memory","arguments":{"project_path":p}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_repo_policy","arguments":{"project_path":p}}}).to_string(),
         ]
         .join("\n")
             + "\n";
@@ -814,10 +1903,10 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .collect();
-        // Notification produced no response -> 5 responses total
-        assert_eq!(responses.len(), 5);
+        // Notification produced no response -> 6 responses total
+        assert_eq!(responses.len(), 6);
         assert_eq!(responses[0]["result"]["serverInfo"]["name"], "cage");
-        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 26);
 
         let impact_txt = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(impact_txt.contains("src/core.rs"));
@@ -829,6 +1918,108 @@ mod tests {
 
         let verify_txt = responses[4]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(verify_txt.contains("Trust Score"));
+
+        let policy_txt = responses[5]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(policy_txt.contains("Repo Policy"));
+
+        // Verify Content-Length case-insensitive framing echoes Content-Length header back
+        let ping_body = json!({"jsonrpc":"2.0","id":9,"method":"ping"}).to_string();
+        let framed_in = format!("CONTENT-LENGTH: {}\r\n\r\n{}", ping_body.len(), ping_body);
+        let mut cl_reader = Cursor::new(framed_in.into_bytes());
+        let mut cl_out = Vec::new();
+        serve_reader_writer(&mut cl_reader, &mut cl_out).unwrap();
+        let cl_text = String::from_utf8(cl_out).unwrap();
+        assert!(
+            cl_text.starts_with("Content-Length: ") && cl_text.contains("\r\n\r\n{"),
+            "expected Content-Length framed response, got: {cl_text}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_symmetric_memory_correction_cas_conflict_and_undo_roundtrip() {
+        let root = std::env::temp_dir().join(format!("cage_mcp_corr_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let agents_md = root.join("AGENTS.md");
+        fs::write(
+            &agents_md,
+            "# Rules\n- Core logic lives in `src/missing_old.rs`.\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/new_core.rs"), "pub fn init() {}\n").unwrap();
+
+        let p = root.display().to_string();
+        let src_p = agents_md.display().to_string();
+
+        // 1. Fresh verify surfaces fact_id, sha256, and drift
+        let verify = execute_tool(
+            "verify_project_memory",
+            &json!({"project_path": p, "fresh": true}),
+        )
+        .unwrap();
+        assert!(verify.contains("from_cache=false"));
+        assert!(verify.contains("sha256=`"));
+        assert!(verify.contains("src/missing_old.rs"));
+
+        // 2. Dry-run edit previews diff without modifying disk
+        let preview = execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": p,
+                "source_path": src_p,
+                "line_number": 2,
+                "new_line": "- Core logic lives in `src/new_core.rs`.",
+                "expected_old_line": "- Core logic lives in `src/missing_old.rs`.",
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+        assert!(preview.contains("dry_run=true"));
+        assert!(fs::read_to_string(&agents_md).unwrap().contains("src/missing_old.rs"));
+
+        // 3. Stale CAS returns structured CageError::Conflict
+        let conflict = execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": p,
+                "source_path": src_p,
+                "line_number": 2,
+                "new_line": "- Core logic lives in `src/new_core.rs`.",
+                "expected_old_line": "- WRONG OLD LINE",
+                "dry_run": false
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(conflict, CageError::Conflict { line_number: 2, .. }));
+
+        // 4. Real apply mutates disk and returns Undo ID; Undo restores cleanly!
+        let applied = execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": p,
+                "source_path": src_p,
+                "line_number": 2,
+                "new_line": "- Core logic lives in `src/new_core.rs`.",
+                "expected_old_line": "- Core logic lives in `src/missing_old.rs`.",
+                "dry_run": false
+            }),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&agents_md).unwrap().contains("src/new_core.rs"));
+        let uid = applied
+            .lines()
+            .find_map(|l| l.strip_prefix("- Undo ID: `").and_then(|s| s.strip_suffix('`')))
+            .expect("Undo ID in MCP response");
+
+        let undone = execute_tool(
+            "manage_memory_state_and_undo",
+            &json!({"action": "undo", "undo_id": uid, "force": false}),
+        )
+        .unwrap();
+        assert!(undone.contains("OK"));
+        assert!(fs::read_to_string(&agents_md).unwrap().contains("src/missing_old.rs"));
 
         let _ = fs::remove_dir_all(&root);
     }

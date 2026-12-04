@@ -894,7 +894,12 @@ pub fn install_latest_cli_update(
     let stage_dir = update_dir.join("extracted");
     let _ = fs::remove_dir_all(&stage_dir);
     fs::create_dir_all(&stage_dir)?;
-    let status = Command::new("/usr/bin/tar")
+    let tar_bin = if cfg!(target_os = "macos") {
+        "/usr/bin/tar"
+    } else {
+        "tar"
+    };
+    let status = Command::new(tar_bin)
         .args(["-xzf"])
         .arg(&archive_path)
         .arg("-C")

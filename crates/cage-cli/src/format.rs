@@ -85,8 +85,18 @@ pub fn print_status(snap: &StatusSnapshot) {
         _ => snap.audit.grade.red().bold(),
     };
 
-    let guard_badge = if snap.guard_installed {
-        "ARMED (Claude PreToolUse)".green().bold()
+    let armed_agents: Vec<&str> = snap
+        .agent_hooks
+        .iter()
+        .filter(|h| h.installed)
+        .map(|h| h.agent_name.as_str())
+        .collect();
+    let guard_badge = if !armed_agents.is_empty() {
+        format!("ARMED ({})", armed_agents.join(" · "))
+            .green()
+            .bold()
+    } else if snap.guard_installed {
+        "ARMED (Claude Code)".green().bold()
     } else {
         "NOT INSTALLED (run `cage guard install`)".yellow()
     };
@@ -128,6 +138,56 @@ pub fn print_status(snap: &StatusSnapshot) {
             snap.audit.docker.running_containers,
             snap.audit.docker.stopped_containers
         );
+    }
+
+    // Wave 5/6 summary line: Tool trace loop alerts, local `.cage.toml` policy, and latest shadow checkpoint
+    let trace_rep = cage_core::trace::summarize_tool_traces(1, 20);
+    let trace_summary = if !trace_rep.loop_alerts.is_empty() {
+        format!(
+            "{} call(s)/1h · {} LOOP ALERT(S)",
+            trace_rep.total_calls,
+            trace_rep.loop_alerts.len()
+        )
+        .red()
+        .bold()
+    } else {
+        format!("{} call(s)/1h · no loop alerts", trace_rep.total_calls).green()
+    };
+    println!("  {:<18} {}", "Tool Trace:".dimmed(), trace_summary);
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_str = cwd.display().to_string();
+        if let Some(pol_root) = cage_core::policy::find_repo_policy_root(&cwd) {
+            if let Ok(pol) = cage_core::policy::inspect_repo_policy(&pol_root.display().to_string())
+            {
+                let pol_badge = match pol.trust_state.as_str() {
+                    "trusted" => format!(
+                        "trusted · {} tightening(s)",
+                        pol.applied_tightenings.len()
+                    )
+                    .green(),
+                    "tampered" => "TAMPERED (relaxations stripped)".red().bold(),
+                    _ => format!(
+                        "untrusted · {} tightening(s) · {} stripped",
+                        pol.applied_tightenings.len(),
+                        pol.ignored_relaxations.len()
+                    )
+                    .yellow(),
+                };
+                println!("  {:<18} {}", "Repo Policy:".dimmed(), pol_badge);
+            }
+        }
+        if let Ok(ckpts) = cage_core::checkpoint::list_checkpoints(&cwd_str) {
+            if let Some(latest) = ckpts.first() {
+                println!(
+                    "  {:<18} {} ({} total · {})",
+                    "Checkpoints:".dimmed(),
+                    latest.id.cyan(),
+                    ckpts.len(),
+                    truncate(&latest.label, 32).dimmed()
+                );
+            }
+        }
     }
 
     // Show top dev ports preview

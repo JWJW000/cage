@@ -1,5 +1,4 @@
 use crate::memory::discover_project_roots;
-use crate::memory_graph::has_direct_dependency_edge;
 use crate::ports::{scan_ports, PortEntry};
 use crate::sessions::{scan_live_sessions_cached, LiveAgentSession};
 use crate::{CageError, Result};
@@ -670,38 +669,34 @@ pub(crate) fn scan_worktrees_from_inputs(
                     if !active_j || worktrees[j].dirty_files.is_empty() {
                         continue;
                     }
-                    'pair: for fa in worktrees[i].dirty_files.iter().take(20) {
-                        for fb in worktrees[j].dirty_files.iter().take(20) {
-                            if fa == fb {
-                                continue;
-                            }
-                            if has_direct_dependency_edge(&main_path, fa, fb) {
-                                let wt_labels = vec![
-                                    format!("{} ({})", worktrees[i].name, worktrees[i].branch),
-                                    format!("{} ({})", worktrees[j].name, worktrees[j].branch),
-                                ];
-                                let agents: Vec<String> = worktrees[i]
-                                    .active_sessions
-                                    .iter()
-                                    .chain(worktrees[j].active_sessions.iter())
-                                    .map(|s| s.agent_name.clone())
-                                    .collect();
-                                repo_collisions.push(WorktreeCollision {
-                                    repo_name: repo_name.clone(),
-                                    repo_common_dir: common_dir.display().to_string(),
-                                    severity: "high".into(),
-                                    kind: "semantic_dependency".into(),
-                                    file_path: fa.clone(),
-                                    related_file_path: Some(fb.clone()),
-                                    worktrees: wt_labels,
-                                    agents,
-                                    detail: format!(
-                                        "跨 Worktree 耦合修改：`{fa}` 与 `{fb}` 存在直接 1 跳依赖关系"
-                                    ),
-                                });
-                                break 'pair;
-                            }
-                        }
+                    if let Some((fa, fb)) = crate::memory_graph::find_direct_dependency_pair(
+                        &main_path,
+                        &worktrees[i].dirty_files,
+                        &worktrees[j].dirty_files,
+                    ) {
+                        let wt_labels = vec![
+                            format!("{} ({})", worktrees[i].name, worktrees[i].branch),
+                            format!("{} ({})", worktrees[j].name, worktrees[j].branch),
+                        ];
+                        let agents: Vec<String> = worktrees[i]
+                            .active_sessions
+                            .iter()
+                            .chain(worktrees[j].active_sessions.iter())
+                            .map(|s| s.agent_name.clone())
+                            .collect();
+                        repo_collisions.push(WorktreeCollision {
+                            repo_name: repo_name.clone(),
+                            repo_common_dir: common_dir.display().to_string(),
+                            severity: "high".into(),
+                            kind: "semantic_dependency".into(),
+                            file_path: fa.clone(),
+                            related_file_path: Some(fb.clone()),
+                            worktrees: wt_labels,
+                            agents,
+                            detail: format!(
+                                "跨 Worktree 耦合修改：`{fa}` 与 `{fb}` 存在直接 1 跳依赖关系"
+                            ),
+                        });
                     }
                 }
             }
@@ -766,27 +761,35 @@ pub fn prune_worktree(
     force: bool,
     dry_run: bool,
 ) -> Result<WorktreePruneResult> {
-    let target = canonical_path_buf(Path::new(worktree_path));
-    if !target.exists() {
-        return Err(CageError::NotFound(format!(
-            "工作区路径不存在：{}",
-            target.display()
-        )));
-    }
-    let report = scan_worktrees(std::slice::from_ref(&target), false);
+    let raw_target = PathBuf::from(worktree_path.trim());
+    let target = canonical_path_buf(&raw_target);
+    let target_exists = target.exists();
+    let extra_roots: Vec<PathBuf> = if target_exists {
+        vec![target.clone()]
+    } else {
+        raw_target
+            .parent()
+            .filter(|p| p.exists())
+            .map(|p| vec![p.to_path_buf()])
+            .unwrap_or_default()
+    };
+    let report = scan_worktrees(&extra_roots, false);
     let target_str = target.display().to_string();
+    let raw_str = raw_target.display().to_string();
 
     let found = report.repos.iter().find_map(|repo| {
         repo.worktrees
             .iter()
-            .find(|w| w.path == target_str)
+            .find(|w| w.path == target_str || w.path == raw_str)
             .map(|w| (repo.main_worktree_path.clone(), w.clone()))
     });
 
     let Some((main_path, wt)) = found else {
-        return Err(CageError::NotFound(format!(
-            "未识别为有效的 Git Worktree：{target_str}"
-        )));
+        return Err(CageError::NotFound(if !target_exists {
+            format!("工作区路径不存在且未登记为可清理的 Git Worktree：{target_str}")
+        } else {
+            format!("未识别为有效的 Git Worktree：{target_str}")
+        }));
     };
     if wt.is_main {
         return Err(CageError::SafetyBlocked(
@@ -805,9 +808,28 @@ pub fn prune_worktree(
     if dry_run {
         return Ok(WorktreePruneResult {
             ok: true,
-            path: target_str,
+            path: wt.path.clone(),
             dry_run: true,
             message: format!("[预览] 将移除 linked worktree `{}` ({})", wt.name, wt.branch),
+        });
+    }
+
+    if !target_exists || wt.is_prunable {
+        let prune_out = Command::new("git")
+            .current_dir(&main_path)
+            .args(["worktree", "prune"])
+            .output()?;
+        if !prune_out.status.success() {
+            return Err(CageError::Command(format!(
+                "git worktree prune 失败：{}",
+                String::from_utf8_lossy(&prune_out.stderr).trim()
+            )));
+        }
+        return Ok(WorktreePruneResult {
+            ok: true,
+            path: wt.path,
+            dry_run: false,
+            message: format!("已清理失效的 linked worktree `{}` ({})", wt.name, wt.branch),
         });
     }
 
@@ -885,6 +907,8 @@ pub struct WorktreeDiscardResult {
     pub worktree_path: String,
     pub dry_run: bool,
     pub discarded_files: Vec<String>,
+    #[serde(default)]
+    pub safety_checkpoint_id: Option<String>,
     pub message: String,
 }
 
@@ -1258,7 +1282,13 @@ pub fn inspect_worktree_diff(
             continue;
         }
         let display_path = sanitize_diff_text(rel_path);
-        let bytes = fs::read(&full).unwrap_or_default();
+        const MAX_UNTRACKED_READ: u64 = 256 * 1024;
+        let file_exceeded_cap = meta.len() > MAX_UNTRACKED_READ;
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_UNTRACKED_READ) as usize);
+        if let Ok(f) = fs::File::open(&full) {
+            use std::io::Read;
+            let _ = f.take(MAX_UNTRACKED_READ).read_to_end(&mut bytes);
+        }
         let is_binary = bytes[..bytes.len().min(8192)].contains(&0);
         if is_binary {
             files.push(WorktreeDiffFile {
@@ -1288,7 +1318,7 @@ pub fn inspect_worktree_diff(
         let remaining = MAX_DIFF_TOTAL_BYTES.saturating_sub(total_bytes);
         let cap = MAX_DIFF_FILE_BYTES.min(remaining);
         let (patch, mut truncated) = truncate_utf8_bytes(&synth, cap);
-        if synth.len() > remaining {
+        if file_exceeded_cap || synth.len() > remaining {
             truncated_total = true;
             truncated = true;
         }
@@ -1370,6 +1400,13 @@ pub fn commit_worktree(
     let gate_report = if !bypass_gate {
         let report = crate::git_gate::run_pre_commit_gate(&wt_str, false)?;
         if !report.passed {
+            if stage_all {
+                // Restore index cleanly so blocked commits don't leave everything staged behind.
+                let _ = Command::new("git")
+                    .current_dir(&wt_canon)
+                    .args(["reset", "--quiet"])
+                    .output();
+            }
             let reason = if report.blocked_reasons.is_empty() {
                 "预检未通过，已拦截提交".into()
             } else {
@@ -1590,6 +1627,7 @@ pub fn discard_worktree_changes(
             worktree_path: wt_str,
             dry_run,
             discarded_files: vec![],
+            safety_checkpoint_id: None,
             message: "当前工作区没有需要丢弃的变更".into(),
         });
     }
@@ -1600,9 +1638,20 @@ pub fn discard_worktree_changes(
             worktree_path: wt_str,
             dry_run: true,
             discarded_files: validated.clone(),
+            safety_checkpoint_id: None,
             message: format!("[预览] 将丢弃 {} 个文件的变更", validated.len()),
         });
     }
+
+    // Best-effort safety shadow checkpoint before permanently discarding local changes
+    let safety_checkpoint_id = crate::checkpoint::create_checkpoint(
+        &wt_str,
+        Some("pre-discard"),
+        Some("cage"),
+        true,
+    )
+    .ok()
+    .map(|r| r.checkpoint.id);
 
     let has_head = Command::new("git")
         .current_dir(&wt_canon)
@@ -1679,7 +1728,15 @@ pub fn discard_worktree_changes(
         worktree_path: wt_str,
         dry_run: false,
         discarded_files: validated.clone(),
-        message: format!("已丢弃 {} 个文件的变更", validated.len()),
+        message: format!(
+            "已丢弃 {} 个文件的变更{}",
+            validated.len(),
+            safety_checkpoint_id
+                .as_deref()
+                .map(|id| format!(" · 已保留安全快照 {id}"))
+                .unwrap_or_default()
+        ),
+        safety_checkpoint_id,
     })
 }
 

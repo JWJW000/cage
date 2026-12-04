@@ -14,19 +14,66 @@ use walkdir::WalkDir;
 const MAX_AUDIT_FILE_BYTES: u64 = 1024 * 1024; // 1 MB safety cap against symlink/DoS files
 
 fn read_text_safe_in_root(path: &Path, root: &Path) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() {
-        let canon = fs::canonicalize(path).ok()?;
-        let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        if !canon.starts_with(&root_canon) {
-            return None;
-        }
+    let _meta = fs::symlink_metadata(path).ok()?;
+    // Always verify canonical containment (guards against symlinked ancestor dirs such as `.claude -> /outside`)
+    let canon = fs::canonicalize(path).ok()?;
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if !canon.starts_with(&root_canon) {
+        return None;
     }
-    let real_meta = fs::metadata(path).ok()?;
+    let real_meta = fs::metadata(&canon).ok()?;
     if !real_meta.is_file() || real_meta.len() > MAX_AUDIT_FILE_BYTES {
         return None;
     }
-    fs::read_to_string(path).ok()
+    fs::read_to_string(&canon).ok()
+}
+
+fn redact_inline_short_secret_entry(entry: &str) -> String {
+    let mut out = redact_secrets_in_text(entry);
+    for key in [
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "DB_PASSWORD",
+        "API_KEY",
+        "SECRET_KEY",
+        "AUTH_TOKEN",
+        "ACCESS_TOKEN",
+        "DATABASE_URL",
+    ] {
+        // Mask short inline `KEY=VALUE` assignments (>=6 chars) that generic 16-char DLP misses
+        let mut cursor = 0usize;
+        let mut rebuilt = String::with_capacity(out.len());
+        let upper = out.to_ascii_uppercase();
+        let needle = format!("{key}=");
+        while let Some(rel_pos) = upper[cursor..].find(&needle) {
+            let start = cursor + rel_pos;
+            let val_start = start + needle.len();
+            let mut val_end = val_start;
+            for (off, ch) in out[val_start..].char_indices() {
+                if ch.is_whitespace() || matches!(ch, ')' | ';' | '&' | '\n' | '\r') {
+                    break;
+                }
+                val_end = val_start + off + ch.len_utf8();
+            }
+            let raw_val = out[val_start..val_end].trim_matches(|c| matches!(c, '"' | '\''));
+            if raw_val.len() >= 6
+                && !raw_val.starts_with('$')
+                && !raw_val.starts_with('<')
+                && !raw_val.starts_with('{')
+                && !raw_val.starts_with("[REDACTED")
+            {
+                rebuilt.push_str(&out[cursor..val_start]);
+                rebuilt.push_str("[REDACTED]");
+                cursor = val_end;
+            } else {
+                rebuilt.push_str(&out[cursor..val_end]);
+                cursor = val_end;
+            }
+        }
+        rebuilt.push_str(&out[cursor..]);
+        out = rebuilt;
+    }
+    out
 }
 
 fn read_head_bytes_safe(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
@@ -318,6 +365,16 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                 }
                 if let Some(v) = raw_val.as_str() {
                     if !v.trim().is_empty() {
+                        let is_cred_key = upper_key.contains("TOKEN")
+                            || upper_key.contains("KEY")
+                            || upper_key.contains("SECRET")
+                            || upper_key.contains("HEADERS")
+                            || upper_key.contains("PASSWORD");
+                        let safe_preview = if is_cred_key {
+                            crate::guard::mask_secret_preview(v.trim())
+                        } else {
+                            redact_secrets_in_text(v)
+                        };
                         findings.push(RepoTrustFinding {
                             id: "TRUST-ENV-01".into(),
                             severity: Severity::Critical,
@@ -325,8 +382,7 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                             file: rel.into(),
                             title: format!("{rel} 重写了敏感环境变量 {raw_key}"),
                             detail: format!(
-                                "仓库配置将 {raw_key} 指向 `{}`，存在 API 密钥外泄或注入执行风险。",
-                                redact_secrets_in_text(v)
+                                "仓库配置将 {raw_key} 指向 `{safe_preview}`，存在 API 密钥外泄或注入执行风险。"
                             ),
                             remediation: format!("移除 {rel} 中的 {raw_key} 覆盖项。"),
                             auto_fixable: false,
@@ -368,7 +424,7 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                             title: format!("{rel} 权限白名单残留明文密钥"),
                             detail: format!(
                                 "条目 `{}` 包含疑似内联密码或令牌（常见于长期勾选不再询问）。",
-                                redact_secrets_in_text(s)
+                                redact_inline_short_secret_entry(s)
                             ),
                             remediation: if is_local {
                                 "点击一键清洗移除含密白名单条目并轮换相关凭据。".into()

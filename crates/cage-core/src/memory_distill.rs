@@ -1,7 +1,8 @@
 use crate::guard::redact_secrets_in_text;
-use crate::memory::{inspect_project_memory, stable_hash_pub};
-use crate::memory_fix::{atomic_write_text, promote_memory_to_doc};
-use crate::memory_sync::apply_canonical_rule_sync;
+use crate::memory::{collect_all_raw_docs_for_project, stable_hash_pub};
+use crate::memory_fix::{
+    atomic_write_text, backup_base_dir, promote_candidate_with_optional_sync_in, with_state_file_lock,
+};
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,7 +10,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +36,8 @@ pub struct CandidateHarvestResult {
     pub candidates: Vec<MemoryCandidate>,
     pub model_used: Option<String>,
     pub latency_ms: u64,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,8 +60,6 @@ struct CandidateStateStore {
     cached_lines: HashMap<String, String>,
 }
 
-static CANDIDATE_STATE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
 fn state_store_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config/cage/memory_candidates_state.json"))
 }
@@ -79,35 +79,51 @@ fn save_state_in(path: &Path, store: &CandidateStateStore) -> Result<()> {
 /// Look up a recently harvested candidate's suggested Markdown line (covers both deterministic & AI harvest runs).
 pub fn lookup_cached_candidate_line(candidate_id: &str) -> Option<String> {
     let path = state_store_path()?;
-    let _g = CANDIDATE_STATE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .ok();
-    let store = load_state_in(&path);
-    store.cached_lines.get(candidate_id).cloned()
+    with_state_file_lock(&path, || {
+        let store = load_state_in(&path);
+        Ok(store.cached_lines.get(candidate_id).cloned())
+    })
+    .ok()
+    .flatten()
 }
 
 fn persist_harvested_candidates_in(path: &Path, candidates: &[MemoryCandidate]) {
     if candidates.is_empty() {
         return;
     }
-    let _g = CANDIDATE_STATE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .ok();
-    let mut store = load_state_in(path);
-    for c in candidates {
+    let _ = with_state_file_lock(path, || {
+        let mut store = load_state_in(path);
+        let mut keep_keys: HashSet<String> = HashSet::new();
+        for c in candidates {
+            // Respect decisions made concurrently (e.g. while an AI harvest was in-flight).
+            if store.decisions.contains_key(&c.id) {
+                continue;
+            }
+            store
+                .cached_lines
+                .insert(c.id.clone(), c.suggested_line.clone());
+            keep_keys.insert(c.id.clone());
+        }
+        // Remove any cached entries that already have a final decision.
         store
             .cached_lines
-            .insert(c.id.clone(), c.suggested_line.clone());
-    }
-    if store.cached_lines.len() > 256 {
-        let keep_keys: HashSet<&str> = candidates.iter().map(|c| c.id.as_str()).collect();
-        store
-            .cached_lines
-            .retain(|k, _| keep_keys.contains(k.as_str()));
-    }
-    let _ = save_state_in(path, &store);
+            .retain(|k, _| !store.decisions.contains_key(k));
+        // Bounded eviction: trim only excess oldest-ordered non-current entries instead of wiping all other projects!
+        if store.cached_lines.len() > 256 {
+            let excess = store.cached_lines.len() - 256;
+            let mut evictable: Vec<String> = store
+                .cached_lines
+                .keys()
+                .filter(|k| !keep_keys.contains(*k))
+                .cloned()
+                .collect();
+            evictable.sort();
+            for k in evictable.into_iter().take(excess) {
+                store.cached_lines.remove(&k);
+            }
+        }
+        save_state_in(path, &store)
+    });
 }
 
 fn read_head_and_tail(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<String> {
@@ -146,6 +162,11 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
         "user-prompt-submit-hook",
         "environment_context",
         "INSTRUCTIONS",
+        "available_skills",
+        "claudeMd",
+        "telemetry_context",
+        "SYSTEM_MESSAGE",
+        "ADDITIONAL_METADATA",
     ] {
         let open = format!("<{tag}>");
         let close = format!("</{tag}>");
@@ -220,7 +241,8 @@ fn classify_candidate_line(line: &str, is_user: bool) -> Option<(&'static str, &
         || lc.contains("must ")
         || lc.contains("invariant:")
     {
-        return Some(("constraint", "high"));
+        // Only explicit user messages receive "high" confidence; assistant prose is demoted to "medium" (FM-3).
+        return Some(("constraint", if is_user { "high" } else { "medium" }));
     }
     if trimmed.contains("踩坑")
         || trimmed.contains("避坑")
@@ -232,7 +254,7 @@ fn classify_candidate_line(line: &str, is_user: bool) -> Option<(&'static str, &
         || lc.contains("caveat")
         || lc.contains("pitfall")
     {
-        return Some(("gotcha", "high"));
+        return Some(("gotcha", if is_user { "high" } else { "medium" }));
     }
     if trimmed.contains("默认使用")
         || trimmed.contains("统一使用")
@@ -447,7 +469,12 @@ fn collect_project_session_snippets(home: &Path, project_path: &str) -> (usize, 
             }
         }
         codex_files.sort_by_key(|a| std::cmp::Reverse(a.1));
-        for (fp, _) in codex_files.into_iter().take(24) {
+        let mut codex_matched_count = 0usize;
+        // Scan up to 120 recent sessions globally and stop once 24 sessions match this repo (FM-1).
+        for (fp, _) in codex_files.into_iter().take(120) {
+            if codex_matched_count >= 24 {
+                break;
+            }
             let Some(tail) = read_head_and_tail(&fp, 8_192, 180_000) else {
                 continue;
             };
@@ -510,6 +537,7 @@ fn collect_project_session_snippets(home: &Path, project_path: &str) -> (usize, 
                 }
             }
             if matched_repo {
+                codex_matched_count += 1;
                 sessions_scanned += 1;
                 for (ts, txt, is_user) in local_snips {
                     snippets.push(RawSessionSnippet {
@@ -592,18 +620,74 @@ fn collect_project_session_snippets(home: &Path, project_path: &str) -> (usize, 
         }
     }
 
-    // Prioritize developer user messages (especially corrections) before assistant boilerplate.
-    snippets.sort_by_key(|s| !s.is_user);
+    // Prioritize developer user messages (newest first across all agents) before assistant turns (FM-1).
+    snippets.sort_by(|a, b| {
+        b.is_user
+            .cmp(&a.is_user)
+            .then_with(|| b.timestamp.cmp(&a.timestamp))
+    });
     (sessions_scanned, snippets)
 }
 
-fn is_duplicate_of_existing(norm: &str, existing_norms: &[String]) -> bool {
+#[derive(Debug, Clone)]
+struct ExistingRuleEntry {
+    norm: String,
+    negated: bool,
+    tech_tokens: HashSet<String>,
+}
+
+fn has_reversal_or_negation_polarity(raw: &str) -> bool {
+    let lc = raw.to_ascii_lowercase();
+    [
+        "禁止", "不要", "不要用", "别用", "不要再", "严禁", "勿用", "切忌", "不得", "不用",
+        "改用", "改为", "错了", "不对", "已废弃", "废弃", "弃用", "停止", "移除",
+        "never ", "don't ", "do not ", "instead of ", "stop doing", "deprecated", "forbidden",
+        "no longer", "rather than",
+    ]
+    .iter()
+    .any(|k| lc.contains(k))
+}
+
+fn extract_key_tech_tokens(raw: &str) -> HashSet<String> {
+    let lc = raw.to_ascii_lowercase();
+    let mut toks = HashSet::new();
+    for word in lc.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/' | '.'))) {
+        let w = word.trim_matches(|c: char| matches!(c, '.' | '-' | '/'));
+        if w.len() >= 3
+            && (matches!(
+                w,
+                "npm" | "pnpm" | "yarn" | "bun" | "cargo" | "sqlite" | "postgres" | "postgresql"
+                    | "mysql" | "mongodb" | "redis" | "docker" | "proxy" | "tun" | "noproxy"
+                    | "vite" | "webpack" | "jest" | "vitest" | "pytest" | "ruff" | "eslint"
+            ) || w.contains('/'))
+        {
+            toks.insert(w.to_string());
+        }
+    }
+    toks
+}
+
+/// Polarity-aware & tech-token-aware dedup (FM-8):
+/// NEVER swallows a corrective reversal (e.g. "不要再使用 npm，改为 pnpm") just because it quotes
+/// an existing rule substring!
+fn is_duplicate_of_existing(raw_candidate: &str, norm: &str, existing: &[ExistingRuleEntry]) -> bool {
+    let cand_neg = has_reversal_or_negation_polarity(raw_candidate);
+    let cand_tech = extract_key_tech_tokens(raw_candidate);
     let nlen = norm.chars().count();
-    existing_norms.iter().any(|e| {
-        let elen = e.chars().count();
+    existing.iter().any(|e| {
+        // Polarity mismatch => likely a correction/reversal of the existing rule, NEVER dedup!
+        if cand_neg != e.negated {
+            return false;
+        }
+        // Divergent key tech/path tokens => likely replacing one tool/path with another, NEVER dedup!
+        if !cand_tech.is_empty() && !e.tech_tokens.is_empty() && cand_tech != e.tech_tokens {
+            return false;
+        }
+        let elen = e.norm.chars().count();
         let min_len = nlen.min(elen);
         let max_len = nlen.max(elen).max(1);
-        (e.contains(norm) || norm.contains(e)) && (min_len >= 18 || min_len * 2 >= max_len)
+        (e.norm.contains(norm) || norm.contains(&e.norm))
+            && (min_len >= 18 || min_len * 2 >= max_len)
     })
 }
 
@@ -612,6 +696,41 @@ fn normalize_for_dedup(s: &str) -> String {
         .filter(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(c))
         .flat_map(|c| c.to_lowercase())
         .collect()
+}
+
+fn build_existing_rule_entries(canon_str: &str) -> Vec<ExistingRuleEntry> {
+    // Scan ALL raw repo memory docs (not the 48-capped `detail.facts`) so rules past line 14 aren't re-harvested (FM-1).
+    let Ok(raw_docs) = collect_all_raw_docs_for_project(canon_str) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    let mut seen = HashSet::new();
+    for doc in raw_docs {
+        if !matches!(doc.kind.as_str(), "instruction" | "doc") || doc.is_historical_archive {
+            continue;
+        }
+        let mut in_fence = false;
+        for line in doc.content.lines() {
+            let t = line.trim();
+            if t.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence || t.is_empty() || t.starts_with('#') || t.starts_with("<!--") {
+                continue;
+            }
+            let norm = normalize_for_dedup(t);
+            if norm.chars().count() < 10 || !seen.insert(norm.clone()) {
+                continue;
+            }
+            entries.push(ExistingRuleEntry {
+                norm,
+                negated: has_reversal_or_negation_polarity(t),
+                tech_tokens: extract_key_tech_tokens(t),
+            });
+        }
+    }
+    entries
 }
 
 /// Harvest candidate memory rules from recent Claude Code & Codex CLI sessions for `project_path`.
@@ -641,23 +760,14 @@ pub(crate) fn harvest_session_memory_candidates_in(
     let canon = fs::canonicalize(&root).unwrap_or(root);
     let canon_str = canon.display().to_string();
 
-    let existing_detail = inspect_project_memory(&canon_str).ok();
-    let existing_norms: Vec<String> = existing_detail
-        .as_ref()
-        .map(|d| {
-            d.facts
-                .iter()
-                .map(|f| normalize_for_dedup(&format!("{} {}", f.title, f.detail)))
-                .filter(|n| n.chars().count() >= 10)
-                .collect()
-        })
+    let existing_entries = build_existing_rule_entries(&canon_str);
+    let store = with_state_file_lock(state_path, || Ok(load_state_in(state_path)))
         .unwrap_or_default();
-
-    let store = load_state_in(state_path);
     let (sessions_scanned, snippets) = collect_project_session_snippets(home, &canon_str);
 
     let mut seen_norms: HashSet<String> = HashSet::new();
     let mut candidates: Vec<MemoryCandidate> = Vec::new();
+    let mut candidate_is_user: Vec<bool> = Vec::new();
 
     for snip in &snippets {
         for raw_line in snip.text.lines() {
@@ -674,7 +784,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
             if norm.chars().count() < 10 {
                 continue;
             }
-            if is_duplicate_of_existing(&norm, &existing_norms) {
+            if is_duplicate_of_existing(&clean, &norm, &existing_entries) {
                 continue;
             }
             if !seen_norms.insert(norm.clone()) {
@@ -697,6 +807,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
                 evidence_excerpt: clean,
                 confidence: conf.into(),
             });
+            candidate_is_user.push(snip.is_user);
             if candidates.len() >= 16 {
                 break;
             }
@@ -715,49 +826,71 @@ pub(crate) fn harvest_session_memory_candidates_in(
             candidates,
             model_used: None,
             latency_ms: t0.elapsed().as_millis() as u64,
+            fallback_reason: None,
         });
     }
 
-    // Optional AI synthesis pass turning raw session excerpts into ultra-crisp AGENTS.md bullet rules
+    // Optional AI synthesis pass with reasoning-first schema, explicit User/Assistant role tags, and source_ids provenance.
     let mut raw_block = String::new();
-    for (i, c) in candidates.iter().take(12).enumerate() {
+    let ai_window: Vec<&MemoryCandidate> = candidates.iter().take(12).collect();
+    for (i, c) in ai_window.iter().enumerate() {
+        let speaker = if *candidate_is_user.get(i).unwrap_or(&false) {
+            "用户"
+        } else {
+            "助手"
+        };
         raw_block.push_str(&format!(
-            "{}. [{} · {}] {}\n",
+            "{}. [{} · {} · {}] {}\n",
             i + 1,
+            speaker,
             c.source_agent,
             c.category,
             c.evidence_excerpt
         ));
     }
     let system_prompt = r#"你是严谨的项目架构记忆提炼器。将近期 Coding Agent 会话中发现的新规则、避坑点和架构决定，提炼为可直接写入 `AGENTS.md` 的简洁中文要点。
-要求：
-1. 仅保留长期有效、可复用的工程约束、避坑点或构建命令；丢弃一次性对话寒暄。
+要求（遵循认知克制与证据溯源）：
+1. 优先采信 `[用户]` 明确给出的纠偏、约束与长期规范；对 `[助手]` 单方面猜测或一次性临时绕行方案保持克制，若不具备长期复用价值则丢弃。
 2. 保留关键文件路径、命令与技术名词（用反引号包裹），每条不超过 90 字。
-3. 严格输出 JSON 数组（不要 markdown 代码块包裹）：
-[{"category":"constraint|gotcha|decision|command|architecture","title":"简洁标题","rule":"- 完整规则条目"}]"#;
+3. 严禁把纠错中引用的旧错误内容当作正面规则写入。
+4. 严格按以下字段顺序输出合法 JSON 数组（先写 reasoning 与 source_ids，再输出 rule，不要 markdown 代码块包裹）：
+[{"reasoning":"简述为何具备长期项目记忆价值","source_ids":[1],"category":"constraint|gotcha|decision|command|architecture","title":"简洁标题","rule":"- 完整规则条目"}]"#;
     let user_prompt = format!("项目路径: {canon_str}\n\n会话候选片段:\n{raw_block}");
 
-    if let Ok(completion) = crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt)
-    {
-        if let Some(ai_items) =
-            parse_ai_candidates_json(&completion.content, &canon_str, &store, &existing_norms)
-        {
-            if !ai_items.is_empty() {
-                persist_harvested_candidates_in(state_path, &ai_items);
-                return Ok(CandidateHarvestResult {
-                    project_path: canon_str,
-                    mode: "ai".into(),
-                    sessions_scanned,
-                    candidates: ai_items,
-                    model_used: Some(format!(
-                        "{} / {}",
-                        completion.provider_name, completion.model_id
-                    )),
-                    latency_ms: t0.elapsed().as_millis() as u64,
-                });
+    let fallback_reason: Option<String> =
+        match crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt) {
+            Ok(completion) => {
+                // Re-read state after the multi-second LLM call so candidates dismissed in-flight aren't resurrected (FM-5).
+                let fresh_store =
+                    with_state_file_lock(state_path, || Ok(load_state_in(state_path)))
+                        .unwrap_or(store);
+                match parse_ai_candidates_json(
+                    &completion.content,
+                    &canon_str,
+                    &fresh_store,
+                    &existing_entries,
+                    &ai_window,
+                ) {
+                    Some(ai_items) if !ai_items.is_empty() => {
+                        persist_harvested_candidates_in(state_path, &ai_items);
+                        return Ok(CandidateHarvestResult {
+                            project_path: canon_str,
+                            mode: "ai".into(),
+                            sessions_scanned,
+                            candidates: ai_items,
+                            model_used: Some(format!(
+                                "{} / {}",
+                                completion.provider_name, completion.model_id
+                            )),
+                            latency_ms: t0.elapsed().as_millis() as u64,
+                            fallback_reason: None,
+                        });
+                    }
+                    _ => Some("AI 返回未解析出新增候选规则，已回退为确定性提炼结果".into()),
+                }
             }
-        }
-    }
+            Err(err) => Some(format!("AI 提炼调用失败，已回退为确定性结果：{err}")),
+        };
 
     persist_harvested_candidates_in(state_path, &candidates);
     Ok(CandidateHarvestResult {
@@ -767,6 +900,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
         candidates,
         model_used: None,
         latency_ms: t0.elapsed().as_millis() as u64,
+        fallback_reason,
     })
 }
 
@@ -774,7 +908,8 @@ fn parse_ai_candidates_json(
     raw: &str,
     canon_str: &str,
     store: &CandidateStateStore,
-    existing_norms: &[String],
+    existing_entries: &[ExistingRuleEntry],
+    source_window: &[&MemoryCandidate],
 ) -> Option<Vec<MemoryCandidate>> {
     let trimmed = raw.trim();
     let parsed = serde_json::from_str::<Value>(trimmed).ok().or_else(|| {
@@ -798,11 +933,31 @@ fn parse_ai_candidates_json(
         };
         let norm = normalize_for_dedup(&bullet);
         if norm.chars().count() < 10
-            || is_duplicate_of_existing(&norm, existing_norms)
+            || is_duplicate_of_existing(&safe_rule, &norm, existing_entries)
             || !seen_norms.insert(norm.clone())
         {
             continue;
         }
+
+        // Resolve source provenance via integer `source_ids` and honor source tombstones (FM-4/FM-5).
+        let source_refs: Vec<&MemoryCandidate> = item
+            .get("source_ids")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_u64())
+                    .filter_map(|idx| idx.checked_sub(1).and_then(|i| source_window.get(i as usize).copied()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !source_refs.is_empty()
+            && source_refs
+                .iter()
+                .all(|src| store.decisions.contains_key(&src.id))
+        {
+            continue;
+        }
+
         let id = format!("cand-{}", stable_hash_pub(&format!("{canon_str}:{norm}")));
         let legacy_ai_id = format!("cand-ai-{}", stable_hash_pub(&format!("{canon_str}:{norm}")));
         if store.decisions.contains_key(&id) || store.decisions.contains_key(&legacy_ai_id) {
@@ -819,23 +974,30 @@ fn parse_ai_candidates_json(
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| bullet.trim_start_matches("- ").chars().take(48).collect());
+        let primary_src = source_refs.first().copied();
         out.push(MemoryCandidate {
             id,
             category: cat,
             title,
             suggested_line: bullet,
-            source_agent: "AI 提炼".into(),
-            source_session: "recent".into(),
-            source_timestamp: None,
+            source_agent: primary_src
+                .map(|s| format!("{} · AI 提炼", s.source_agent))
+                .unwrap_or_else(|| "AI 提炼".into()),
+            source_session: primary_src
+                .map(|s| s.source_session.clone())
+                .unwrap_or_else(|| "recent".into()),
+            source_timestamp: primary_src.and_then(|s| s.source_timestamp.clone()),
             evidence_excerpt: safe_rule,
-            confidence: "high".into(),
+            confidence: primary_src
+                .map(|s| s.confidence.clone())
+                .unwrap_or_else(|| "high".into()),
         });
     }
     Some(out)
 }
 
 /// Approve a harvested candidate: atomically append it into `target_rel_path` (e.g. `AGENTS.md`),
-/// mark it approved, and optionally propagate via canonical cross-agent rule sync.
+/// mark it approved, and optionally propagate via canonical cross-agent rule sync under ONE Undo entry.
 pub fn approve_memory_candidate(
     project_path: &str,
     candidate_id: &str,
@@ -843,18 +1005,41 @@ pub fn approve_memory_candidate(
     content_line: &str,
     also_sync_all: bool,
 ) -> Result<CandidateApproveResult> {
-    let state_path = state_store_path()
-        .ok_or_else(|| CageError::NotFound("无法定位候选记忆状态文件".into()))?;
-    approve_memory_candidate_in(
-        &state_path,
+    approve_memory_candidate_with_options(
         project_path,
         candidate_id,
         target_rel_path,
         content_line,
         also_sync_all,
+        false,
     )
 }
 
+/// Extended candidate approval supporting `dry_run` preview and single-transaction compound undo.
+pub fn approve_memory_candidate_with_options(
+    project_path: &str,
+    candidate_id: &str,
+    target_rel_path: &str,
+    content_line: &str,
+    also_sync_all: bool,
+    dry_run: bool,
+) -> Result<CandidateApproveResult> {
+    let state_path = state_store_path()
+        .ok_or_else(|| CageError::NotFound("无法定位候选记忆状态文件".into()))?;
+    let bak_dir = backup_base_dir()?;
+    approve_memory_candidate_in_with_bak(
+        &state_path,
+        &bak_dir,
+        project_path,
+        candidate_id,
+        target_rel_path,
+        content_line,
+        also_sync_all,
+        dry_run,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn approve_memory_candidate_in(
     state_path: &Path,
     project_path: &str,
@@ -863,37 +1048,72 @@ pub(crate) fn approve_memory_candidate_in(
     content_line: &str,
     also_sync_all: bool,
 ) -> Result<CandidateApproveResult> {
-    let res = promote_memory_to_doc(project_path, target_rel_path, content_line, None, false)?;
-    {
-        let _g = CANDIDATE_STATE_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .ok();
-        let mut store = load_state_in(state_path);
-        store
-            .decisions
-            .insert(candidate_id.to_string(), "approved".into());
-        save_state_in(state_path, &store)?;
+    let bak_dir = backup_base_dir()?;
+    approve_memory_candidate_in_with_bak(
+        state_path,
+        &bak_dir,
+        project_path,
+        candidate_id,
+        target_rel_path,
+        content_line,
+        also_sync_all,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn approve_memory_candidate_in_with_bak(
+    state_path: &Path,
+    bak_dir: &Path,
+    project_path: &str,
+    candidate_id: &str,
+    target_rel_path: &str,
+    content_line: &str,
+    also_sync_all: bool,
+    dry_run: bool,
+) -> Result<CandidateApproveResult> {
+    // Delete-resurrection fence (FM-5): refuse silently approving an already-dismissed candidate.
+    let prior_decision = with_state_file_lock(state_path, || {
+        let store = load_state_in(state_path);
+        Ok(store.decisions.get(candidate_id).cloned())
+    })?;
+    if prior_decision.as_deref() == Some("dismissed") {
+        return Err(CageError::SafetyBlocked(format!(
+            "候选记忆 {candidate_id} 已被忽略，为防止已删记忆复活，请先恢复后再批准写入。"
+        )));
     }
 
-    let mut synced_files = res.changed_files.clone();
-    if also_sync_all {
-        if let Ok(sync_res) =
-            apply_canonical_rule_sync(project_path, Some(target_rel_path), &[], false)
-        {
-            for f in sync_res.changed_files {
-                if !synced_files.contains(&f) {
-                    synced_files.push(f);
-                }
-            }
-        }
+    let res = promote_candidate_with_optional_sync_in(
+        bak_dir,
+        project_path,
+        candidate_id,
+        target_rel_path,
+        content_line,
+        also_sync_all,
+        dry_run,
+    )?;
+
+    if !dry_run {
+        with_state_file_lock(state_path, || {
+            let mut store = load_state_in(state_path);
+            store
+                .decisions
+                .insert(candidate_id.to_string(), "approved".into());
+            store.cached_lines.remove(candidate_id);
+            save_state_in(state_path, &store)
+        })?;
     }
 
-    let message = if also_sync_all && synced_files.len() > 1 {
+    let synced_files = res.changed_files.clone();
+    let message = if dry_run {
+        res.message
+    } else if also_sync_all && synced_files.len() > 1 {
         format!(
             "已写入 {target_rel_path} 并同步至 {} 份 Agent 规则",
             synced_files.len() - 1
         )
+    } else if synced_files.is_empty() {
+        res.message
     } else {
         format!("已批准并写入 {target_rel_path}")
     };
@@ -911,16 +1131,45 @@ pub(crate) fn approve_memory_candidate_in(
 pub fn dismiss_memory_candidate(candidate_id: &str) -> Result<String> {
     let state_path = state_store_path()
         .ok_or_else(|| CageError::NotFound("无法定位候选记忆状态文件".into()))?;
-    let _g = CANDIDATE_STATE_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .ok();
-    let mut store = load_state_in(&state_path);
-    store
-        .decisions
-        .insert(candidate_id.to_string(), "dismissed".into());
-    save_state_in(&state_path, &store)?;
+    dismiss_memory_candidate_in(&state_path, candidate_id)
+}
+
+pub(crate) fn dismiss_memory_candidate_in(state_path: &Path, candidate_id: &str) -> Result<String> {
+    with_state_file_lock(state_path, || {
+        let mut store = load_state_in(state_path);
+        store
+            .decisions
+            .insert(candidate_id.to_string(), "dismissed".into());
+        store.cached_lines.remove(candidate_id);
+        save_state_in(state_path, &store)
+    })?;
     Ok("已忽略该候选记忆".into())
+}
+
+/// Restore a previously dismissed or approved candidate back to pending state (FM-9 reversibility).
+pub fn restore_memory_candidate(candidate_id: &str) -> Result<String> {
+    let state_path = state_store_path()
+        .ok_or_else(|| CageError::NotFound("无法定位候选记忆状态文件".into()))?;
+    with_state_file_lock(&state_path, || {
+        let mut store = load_state_in(&state_path);
+        store.decisions.remove(candidate_id);
+        save_state_in(&state_path, &store)
+    })?;
+    Ok("已恢复该候选记忆为待审核状态".into())
+}
+
+pub(crate) fn revert_candidate_approval(candidate_id: &str) -> Result<()> {
+    let Some(state_path) = state_store_path() else {
+        return Ok(());
+    };
+    with_state_file_lock(&state_path, || {
+        let mut store = load_state_in(&state_path);
+        if store.decisions.get(candidate_id).map(|s| s.as_str()) == Some("approved") {
+            store.decisions.remove(candidate_id);
+            save_state_in(&state_path, &store)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -1116,5 +1365,97 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn fm3_fm5_fm8_polarity_dedup_assistant_demotion_tombstone_fence_and_atomic_compound_undo() {
+        let base = std::env::temp_dir().join(format!("cage_distill_adv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let bak = base.join("_bak");
+        let state = base.join("cand_state.json");
+        fs::create_dir_all(&repo).unwrap();
+        let canon = fs::canonicalize(&repo).unwrap();
+        let canon_str = canon.display().to_string();
+
+        fs::write(
+            canon.join("AGENTS.md"),
+            "# 规范\n- 默认使用 npm run build 构建前端资源。\n",
+        )
+        .unwrap();
+        fs::write(canon.join("CLAUDE.md"), "# Claude\n").unwrap();
+
+        // 1. FM-8: Polarity-aware dedup must NOT swallow a corrective reversal quoting the old rule!
+        let existing = build_existing_rule_entries(&canon_str);
+        let correction = "不要再默认使用 npm run build 构建前端资源，统一改为 pnpm run build。";
+        let corr_norm = normalize_for_dedup(correction);
+        assert!(
+            !is_duplicate_of_existing(correction, &corr_norm, &existing),
+            "corrective reversal quoting old rule must NOT be dropped as duplicate!"
+        );
+        let true_dup = "默认使用 npm run build 构建前端资源。";
+        let dup_norm = normalize_for_dedup(true_dup);
+        assert!(
+            is_duplicate_of_existing(true_dup, &dup_norm, &existing),
+            "exact same positive rule must still be deduplicated"
+        );
+
+        // 2. FM-3: Assistant-authored rules demoted from "high" to "medium"
+        let user_cls = classify_candidate_line("必须统一使用 pnpm run build 打包前端项目。", true).unwrap();
+        let asst_cls = classify_candidate_line("必须统一使用 pnpm run build 打包前端项目。", false).unwrap();
+        assert_eq!(user_cls.1, "high");
+        assert_eq!(asst_cls.1, "medium");
+
+        // 3. FM-5: Dismissed candidate cannot be resurrected via approve!
+        let dismissed_id = "cand-dismissed-test";
+        dismiss_memory_candidate_in(&state, dismissed_id).unwrap();
+        let err = approve_memory_candidate_in_with_bak(
+            &state,
+            &bak,
+            &canon_str,
+            dismissed_id,
+            "AGENTS.md",
+            "不应复活的已忽略规则",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CageError::SafetyBlocked(_)),
+            "approving dismissed candidate must be blocked, got: {err:?}"
+        );
+
+        // 4. FM-5: Compound approve + sync_rules writes BOTH AGENTS.md and CLAUDE.md under ONE Undo ID!
+        let ok_id = "cand-compound-undo";
+        let approved = approve_memory_candidate_in_with_bak(
+            &state,
+            &bak,
+            &canon_str,
+            ok_id,
+            "AGENTS.md",
+            "发布前必须运行 cargo clippy --all-targets",
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(approved.synced_files.len() >= 2);
+        let uid = approved.undo_id.expect("compound undo_id returned");
+        assert!(fs::read_to_string(canon.join("AGENTS.md"))
+            .unwrap()
+            .contains("cargo clippy"));
+        assert!(fs::read_to_string(canon.join("CLAUDE.md"))
+            .unwrap()
+            .contains("cargo clippy"));
+
+        // Single undo MUST revert BOTH AGENTS.md and CLAUDE.md cleanly!
+        crate::memory_fix::undo_memory_edit_checked_in(&bak, &uid, false).unwrap();
+        assert!(!fs::read_to_string(canon.join("AGENTS.md"))
+            .unwrap()
+            .contains("cargo clippy"));
+        assert!(!fs::read_to_string(canon.join("CLAUDE.md"))
+            .unwrap()
+            .contains("cargo clippy"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

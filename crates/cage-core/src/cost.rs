@@ -154,19 +154,69 @@ pub(crate) struct UsageEvent {
     pub(crate) dedup_id: Option<String>,
 }
 
+pub(crate) struct SharedUsageSnapshot {
+    home: PathBuf,
+    roots_key: (Vec<String>, Vec<String>),
+    pub(crate) events: Vec<UsageEvent>,
+    pub(crate) files_scanned: usize,
+}
+
+static SHARED_USAGE_EVENTS: crate::cache::SingleFlightTtlCache<SharedUsageSnapshot> =
+    crate::cache::SingleFlightTtlCache::new();
+
+pub fn invalidate_cost_events_cache() {
+    SHARED_USAGE_EVENTS.invalidate();
+}
+
+pub(crate) fn load_usage_events_shared(
+    cfg: &CageConfig,
+    force: bool,
+) -> std::sync::Arc<SharedUsageSnapshot> {
+    let Some(home) = dirs::home_dir() else {
+        return std::sync::Arc::new(SharedUsageSnapshot {
+            home: PathBuf::new(),
+            roots_key: (Vec::new(), Vec::new()),
+            events: Vec::new(),
+            files_scanned: 0,
+        });
+    };
+    let roots_key = (cfg.memory_watch_roots.clone(), cfg.trusted_dirs.clone());
+    let ttl = std::time::Duration::from_secs(5);
+    let snap = SHARED_USAGE_EVENTS.get_or_load(ttl, force, || {
+        let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+        let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
+        let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
+        SharedUsageSnapshot {
+            home: home.clone(),
+            roots_key: roots_key.clone(),
+            events,
+            files_scanned,
+        }
+    });
+    if snap.home != home || snap.roots_key != roots_key {
+        return SHARED_USAGE_EVENTS.get_or_load(ttl, true, || {
+            let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+            let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
+            let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
+            SharedUsageSnapshot {
+                home: home.clone(),
+                roots_key: roots_key.clone(),
+                events,
+                files_scanned,
+            }
+        });
+    }
+    snap
+}
+
 pub fn analyze_costs(days: Option<u32>) -> CostReport {
     let cfg = crate::config::load_config();
     collect_cost_report(&cfg, days)
 }
 
 pub fn collect_cost_report(cfg: &CageConfig, days: Option<u32>) -> CostReport {
-    let Some(home) = dirs::home_dir() else {
-        return aggregate_events(&[], 0, days, cfg);
-    };
-    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
-    let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
-    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
-    aggregate_events(&events, files_scanned, days, cfg)
+    let snap = load_usage_events_shared(cfg, false);
+    aggregate_events(&snap.events, snap.files_scanned, days, cfg)
 }
 
 pub fn collect_cost_report_in(
@@ -182,21 +232,11 @@ pub fn collect_cost_report_in(
 
 /// Single-pass offline scan returning (today, 7d, 30d, active 5h rolling session block).
 pub fn analyze_cost_windows(cfg: &CageConfig) -> (CostReport, CostReport, CostReport, ActiveBlock5h) {
-    let Some(home) = dirs::home_dir() else {
-        return (
-            aggregate_events(&[], 0, Some(1), cfg),
-            aggregate_events(&[], 0, Some(7), cfg),
-            aggregate_events(&[], 0, Some(30), cfg),
-            compute_active_5h_block(&[], Utc::now(), cfg),
-        );
-    };
-    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
-    let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
-    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
-    let today = aggregate_events(&events, files_scanned, Some(1), cfg);
-    let d7 = aggregate_events(&events, files_scanned, Some(7), cfg);
-    let d30 = aggregate_events(&events, files_scanned, Some(30), cfg);
-    let block_5h = compute_active_5h_block(&events, Utc::now(), cfg);
+    let snap = load_usage_events_shared(cfg, false);
+    let today = aggregate_events(&snap.events, snap.files_scanned, Some(1), cfg);
+    let d7 = aggregate_events(&snap.events, snap.files_scanned, Some(7), cfg);
+    let d30 = aggregate_events(&snap.events, snap.files_scanned, Some(30), cfg);
+    let block_5h = compute_active_5h_block(&snap.events, Utc::now(), cfg);
     (today, d7, d30, block_5h)
 }
 
@@ -216,13 +256,15 @@ pub fn analyze_cost_windows_in(
 
 /// Lightweight tray helper: avoids building unused 7d/30d breakdowns on every 30s ticker.
 pub fn analyze_today_and_5h_block(cfg: &CageConfig) -> (f64, String) {
-    let Some(home) = dirs::home_dir() else {
-        return (0.0, "ok".into());
-    };
-    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
-    let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
-    let (events, _) = load_events_from_scan_with_cache(&scan, true);
-    compute_today_and_5h_from_events(&events, Utc::now(), cfg)
+    let (today_usd, block) = analyze_today_and_5h_block_full(cfg);
+    (today_usd, block.status)
+}
+
+/// Lightweight tray popover helper returning today's USD total and the full active 5h rolling block
+/// without allocating unused 7d/30d breakdowns.
+pub fn analyze_today_and_5h_block_full(cfg: &CageConfig) -> (f64, ActiveBlock5h) {
+    let snap = load_usage_events_shared(cfg, false);
+    compute_today_and_5h_block_from_events(&snap.events, Utc::now(), cfg)
 }
 
 pub fn analyze_today_and_5h_block_in(
@@ -232,14 +274,15 @@ pub fn analyze_today_and_5h_block_in(
 ) -> (f64, String) {
     let scan = CostScanPaths::from_home_with_config(home, cfg, extra_roots);
     let (events, _) = load_events_from_scan_with_cache(&scan, false);
-    compute_today_and_5h_from_events(&events, Utc::now(), cfg)
+    let (today_usd, block) = compute_today_and_5h_block_from_events(&events, Utc::now(), cfg);
+    (today_usd, block.status)
 }
 
-fn compute_today_and_5h_from_events(
+fn compute_today_and_5h_block_from_events(
     events: &[UsageEvent],
     now: DateTime<Utc>,
     cfg: &CageConfig,
-) -> (f64, String) {
+) -> (f64, ActiveBlock5h) {
     let today_date = Local::now().date_naive();
     let mut today_usd = 0.0f64;
     let recent_cutoff = now - Duration::hours(12);
@@ -254,7 +297,7 @@ fn compute_today_and_5h_from_events(
         }
     }
     let block = compute_active_5h_block(&recent_events, now, cfg);
-    (today_usd, block.status)
+    (today_usd, block)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -295,16 +338,8 @@ pub struct CacheWasteReport {
 pub fn analyze_cache_waste(days: u32) -> CacheWasteReport {
     let window = days.clamp(1, 365);
     let cfg = crate::config::load_config();
-    let Some(home) = dirs::home_dir() else {
-        return CacheWasteReport {
-            days_window: window,
-            ..Default::default()
-        };
-    };
-    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
-    let scan = CostScanPaths::from_home_with_config(&home, &cfg, &extra_roots);
-    let (events, _) = load_events_from_scan_with_cache(&scan, true);
-    analyze_cache_waste_from_events(&events, window, &cfg)
+    let snap = load_usage_events_shared(&cfg, false);
+    analyze_cache_waste_from_events(&snap.events, window, &cfg)
 }
 
 pub(crate) fn analyze_cache_waste_from_events(
@@ -886,6 +921,16 @@ where
     let mut parsed = Vec::new();
     parser(p, &mut parsed);
     if let Ok(mut guard) = cache.lock() {
+        const MAX_JSONL_CACHE_ENTRIES: usize = 2048;
+        if guard.len() >= MAX_JSONL_CACHE_ENTRIES && !guard.contains_key(p) {
+            if let Some(evict_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.mtime)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&evict_key);
+            }
+        }
         guard.insert(
             p.to_path_buf(),
             CachedJsonlFile {
@@ -1197,7 +1242,7 @@ pub(crate) fn load_events_from_scan_with_cache(
     }
 
     // 13. Antigravity (~/.gemini/antigravity/brain/*/usage.json + metadata from conversation_summaries.db)
-    parse_antigravity(scan, &mut events, &mut files_scanned);
+    parse_antigravity(scan, &mut events, &mut files_scanned, cache, use_cache);
 
     // 14. Cline (globalStorage/saoudrizwan.claude-dev/tasks/*)
     for tasks_dir in &scan.cline_task_dirs {
@@ -1221,7 +1266,13 @@ pub(crate) fn load_events_from_scan_with_cache(
             if hist_path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
                 events.extend(maybe_cached_parse_file(cache, use_cache, hist_path, None, parse_aider_jsonl));
             } else {
-                parse_aider_history_md(hist_path, home_ref, &mut events);
+                events.extend(maybe_cached_parse_file(
+                    cache,
+                    use_cache,
+                    hist_path,
+                    None,
+                    |p, out| parse_aider_history_md(p, home_ref, out),
+                ));
             }
         }
     }
@@ -1242,7 +1293,13 @@ pub(crate) fn load_events_from_scan_with_cache(
                     } else if fname.ends_with(".history.md") {
                         if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
                             files_scanned += 1;
-                            parse_aider_history_md(&canon_p, home_ref, &mut events);
+                            events.extend(maybe_cached_parse_file(
+                                cache,
+                                use_cache,
+                                &canon_p,
+                                None,
+                                |path, out| parse_aider_history_md(path, home_ref, out),
+                            ));
                         }
                     }
                 }
@@ -3044,7 +3101,129 @@ fn looks_like_model_name(raw: &str) -> bool {
     .any(|kw| lc.contains(kw))
 }
 
-fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scanned: &mut usize) {
+fn parse_antigravity_record_into(
+    obj: &Value,
+    path: &Path,
+    fallback_cid: &str,
+    ag_meta: &HashMap<String, AntigravityConvMeta>,
+    seen_keys: &mut HashSet<String>,
+    out: &mut Vec<UsageEvent>,
+) {
+    let tokens = obj.get("usage").unwrap_or(obj);
+    let raw_in = tokens
+        .get("input_tokens")
+        .or_else(|| tokens.get("inputTokens"))
+        .or_else(|| tokens.get("input"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let output = tokens
+        .get("output_tokens")
+        .or_else(|| tokens.get("outputTokens"))
+        .or_else(|| tokens.get("output"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_read = tokens
+        .get("cache_read_tokens")
+        .or_else(|| tokens.get("cacheReadTokens"))
+        .or_else(|| tokens.get("cacheRead"))
+        .or_else(|| tokens.get("cached_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_write = tokens
+        .get("cache_write_tokens")
+        .or_else(|| tokens.get("cacheWriteTokens"))
+        .or_else(|| tokens.get("cacheWrite"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let total = tokens
+        .get("total_tokens")
+        .or_else(|| tokens.get("totalTokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+
+    let input_tokens = if total > 0 {
+        normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
+    } else {
+        raw_in
+    };
+    if input_tokens + cache_write + cache_read + output == 0 {
+        return;
+    }
+
+    let cid = obj
+        .get("conversation_id")
+        .or_else(|| obj.get("session_id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_cid)
+        .to_string();
+    let meta = ag_meta.get(&cid);
+
+    let model = obj
+        .get("model")
+        .or_else(|| obj.get("modelName"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(normalize_model_name)
+        .or_else(|| meta.and_then(|m| m.model_hint.clone()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let project = obj
+        .get("project")
+        .or_else(|| obj.get("cwd"))
+        .or_else(|| obj.get("workspace_uri"))
+        .and_then(|v| v.as_str())
+        .and_then(strip_file_uri_project)
+        .or_else(|| meta.and_then(|m| m.project.clone()))
+        .unwrap_or_else(|| "Antigravity".to_string());
+
+    let timestamp = if let Some(ts_val) = obj
+        .get("timestamp")
+        .or_else(|| obj.get("created_at"))
+        .or_else(|| obj.get("ts"))
+    {
+        parse_any_timestamp_utc(Some(ts_val), path)
+    } else if let Some(ts) = meta.and_then(|m| m.timestamp) {
+        ts
+    } else {
+        file_mtime_utc(path)
+    };
+    let date = timestamp.with_timezone(&Local).date_naive();
+
+    let dedup_key = format!(
+        "{}:{}:{}:{}:{}",
+        cid,
+        timestamp.timestamp_millis(),
+        input_tokens,
+        output,
+        cache_read
+    );
+    if !seen_keys.insert(dedup_key) {
+        return;
+    }
+
+    out.push(UsageEvent {
+        session_id: cid,
+        source: "Antigravity".to_string(),
+        model,
+        project,
+        timestamp,
+        date,
+        input_tokens,
+        cache_write_tokens: cache_write,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+        dedup_id: None,
+    });
+}
+
+fn parse_antigravity(
+    scan: &CostScanPaths,
+    out: &mut Vec<UsageEvent>,
+    files_scanned: &mut usize,
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    use_cache: bool,
+) {
     let mut ag_meta: HashMap<String, AntigravityConvMeta> = HashMap::new();
 
     if let Some(db_path) = scan.antigravity_db.as_deref() {
@@ -3098,113 +3277,51 @@ fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scan
     }
 
     let mut seen_keys: HashSet<String> = HashSet::new();
-    let mut push_ag_record = |obj: &Value, path: &Path, fallback_cid: &str| {
-        let tokens = obj.get("usage").unwrap_or(obj);
-        let raw_in = tokens
-            .get("input_tokens")
-            .or_else(|| tokens.get("inputTokens"))
-            .or_else(|| tokens.get("input"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let output = tokens
-            .get("output_tokens")
-            .or_else(|| tokens.get("outputTokens"))
-            .or_else(|| tokens.get("output"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_read = tokens
-            .get("cache_read_tokens")
-            .or_else(|| tokens.get("cacheReadTokens"))
-            .or_else(|| tokens.get("cacheRead"))
-            .or_else(|| tokens.get("cached_tokens"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_write = tokens
-            .get("cache_write_tokens")
-            .or_else(|| tokens.get("cacheWriteTokens"))
-            .or_else(|| tokens.get("cacheWrite"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let total = tokens
-            .get("total_tokens")
-            .or_else(|| tokens.get("totalTokens"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-
-        let input_tokens = if total > 0 {
-            normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
-        } else {
-            raw_in
-        };
-        if input_tokens + cache_write + cache_read + output == 0 {
-            return;
-        }
-
-        let cid = obj
-            .get("conversation_id")
-            .or_else(|| obj.get("session_id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(fallback_cid)
-            .to_string();
-        let meta = ag_meta.get(&cid);
-
-        let model = obj
-            .get("model")
-            .or_else(|| obj.get("modelName"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(normalize_model_name)
-            .or_else(|| meta.and_then(|m| m.model_hint.clone()))
-            .unwrap_or_else(|| "unknown".to_string());
-
-        let project = obj
-            .get("project")
-            .or_else(|| obj.get("cwd"))
-            .or_else(|| obj.get("workspace_uri"))
-            .and_then(|v| v.as_str())
-            .and_then(strip_file_uri_project)
-            .or_else(|| meta.and_then(|m| m.project.clone()))
-            .unwrap_or_else(|| "Antigravity".to_string());
-
-        let timestamp = if let Some(ts_val) = obj
-            .get("timestamp")
-            .or_else(|| obj.get("created_at"))
-            .or_else(|| obj.get("ts"))
-        {
-            parse_any_timestamp_utc(Some(ts_val), path)
-        } else if let Some(ts) = meta.and_then(|m| m.timestamp) {
-            ts
-        } else {
-            file_mtime_utc(path)
-        };
-        let date = timestamp.with_timezone(&Local).date_naive();
-
-        let dedup_key = format!(
-            "{}:{}:{}:{}:{}",
-            cid,
-            timestamp.timestamp_millis(),
-            input_tokens,
-            output,
-            cache_read
-        );
-        if !seen_keys.insert(dedup_key) {
-            return;
-        }
-
-        out.push(UsageEvent {
-            session_id: cid,
-            source: "Antigravity".to_string(),
-            model,
-            project,
-            timestamp,
-            date,
-            input_tokens,
-            cache_write_tokens: cache_write,
-            cache_read_tokens: cache_read,
-            output_tokens: output,
-            dedup_id: None,
+    let parse_ag_file = |canon_p: &Path,
+                         is_json: bool,
+                         fallback_cid: &str,
+                         ag_meta: &HashMap<String, AntigravityConvMeta>,
+                         seen_keys: &mut HashSet<String>,
+                         out: &mut Vec<UsageEvent>| {
+        let parsed = maybe_cached_parse_file(cache, use_cache, canon_p, None, |cp, local_out| {
+            let mut tmp_seen: HashSet<String> = HashSet::new();
+            if is_json {
+                if let Ok(txt) = std::fs::read_to_string(cp) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                        match val {
+                            Value::Array(arr) => {
+                                for item in &arr {
+                                    parse_antigravity_record_into(item, cp, fallback_cid, ag_meta, &mut tmp_seen, local_out);
+                                }
+                            }
+                            Value::Object(_) => {
+                                parse_antigravity_record_into(&val, cp, fallback_cid, ag_meta, &mut tmp_seen, local_out);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if let Ok(f) = File::open(cp) {
+                for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+                    if let Ok(val) = serde_json::from_str::<Value>(&line) {
+                        parse_antigravity_record_into(&val, cp, fallback_cid, ag_meta, &mut tmp_seen, local_out);
+                    }
+                }
+            }
         });
+        for ev in parsed {
+            let dk = format!(
+                "{}:{}:{}:{}:{}",
+                ev.session_id,
+                ev.timestamp.timestamp_millis(),
+                ev.input_tokens,
+                ev.output_tokens,
+                ev.cache_read_tokens
+            );
+            if seen_keys.insert(dk) {
+                out.push(ev);
+            }
+        }
     };
 
     if let Some(brain_dir) = scan.antigravity_brain_dir.as_deref() {
@@ -3231,31 +3348,8 @@ fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scan
                     .and_then(|d| d.file_name())
                     .and_then(|s| s.to_str())
                     .unwrap_or("antigravity-session");
-                if fname == "usage.json" {
-                    *files_scanned += 1;
-                    if let Ok(txt) = std::fs::read_to_string(&canon_p) {
-                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                            match val {
-                                Value::Array(arr) => {
-                                    for item in &arr {
-                                        push_ag_record(item, &canon_p, fallback_cid);
-                                    }
-                                }
-                                Value::Object(_) => push_ag_record(&val, &canon_p, fallback_cid),
-                                _ => {}
-                            }
-                        }
-                    }
-                } else if fname == "usage.jsonl" {
-                    *files_scanned += 1;
-                    if let Ok(f) = File::open(&canon_p) {
-                        for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
-                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                                push_ag_record(&val, &canon_p, fallback_cid);
-                            }
-                        }
-                    }
-                }
+                *files_scanned += 1;
+                parse_ag_file(&canon_p, fname == "usage.json", fallback_cid, &ag_meta, &mut seen_keys, out);
             }
         }
     }
@@ -3295,31 +3389,8 @@ fn parse_antigravity(scan: &CostScanPaths, out: &mut Vec<UsageEvent>, files_scan
                 let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_app, p, false) else {
                     continue;
                 };
-                if fname.ends_with(".json") {
-                    *files_scanned += 1;
-                    if let Ok(txt) = std::fs::read_to_string(&canon_p) {
-                        if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                            match val {
-                                Value::Array(arr) => {
-                                    for item in &arr {
-                                        push_ag_record(item, &canon_p, "antigravity-app");
-                                    }
-                                }
-                                Value::Object(_) => push_ag_record(&val, &canon_p, "antigravity-app"),
-                                _ => {}
-                            }
-                        }
-                    }
-                } else if fname.ends_with(".jsonl") {
-                    *files_scanned += 1;
-                    if let Ok(f) = File::open(&canon_p) {
-                        for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
-                            if let Ok(val) = serde_json::from_str::<Value>(&line) {
-                                push_ag_record(&val, &canon_p, "antigravity-app");
-                            }
-                        }
-                    }
-                }
+                *files_scanned += 1;
+                parse_ag_file(&canon_p, fname.ends_with(".json"), "antigravity-app", &ag_meta, &mut seen_keys, out);
             }
         }
     }

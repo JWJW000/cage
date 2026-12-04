@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +49,12 @@ pub struct ApprovalDecisionMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalListResponse {
+    #[serde(default)]
+    pub pending: Vec<PendingApprovalRequest>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum ApprovalWireMessage {
     Request {
@@ -57,6 +64,20 @@ pub enum ApprovalWireMessage {
         request_id: String,
         decision: ApprovalDecision,
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    List {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<String>,
+    },
+    #[serde(rename = "record_guard_event")]
+    RecordGuardEvent {
+        event: serde_json::Value,
+    },
+    #[serde(rename = "record_trace_event")]
+    RecordTraceEvent {
+        event: serde_json::Value,
     },
 }
 
@@ -68,6 +89,79 @@ pub fn default_approval_socket_path() -> Option<PathBuf> {
         }
     }
     dirs::home_dir().map(|h| h.join(".config/cage/approval.sock"))
+}
+
+/// Operator-only admin socket path for `List` and `Resolve` operations.
+/// Never exposed inside macOS Seatbelt sandboxes (`sandbox.rs`), preventing self-approval bypasses.
+pub fn default_approval_admin_socket_path() -> Option<PathBuf> {
+    if let Some(override_val) = std::env::var_os("CAGE_APPROVAL_ADMIN_SOCK") {
+        let trimmed = override_val.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    // Preserve explicit single-socket test harness override when CAGE_APPROVAL_SOCK is set
+    // and no separate admin socket override is configured.
+    if let Some(override_val) = std::env::var_os("CAGE_APPROVAL_SOCK") {
+        let trimmed = override_val.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".config/cage/approval-admin.sock"))
+}
+
+pub fn default_approval_admin_token_path() -> Option<PathBuf> {
+    if let Some(override_val) = std::env::var_os("CAGE_APPROVAL_ADMIN_TOKEN_FILE") {
+        let trimmed = override_val.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::home_dir().map(|h| h.join(".config/cage/approval-admin.token"))
+}
+
+/// Generate a 256-bit cryptographically random hex bearer token for operator admin IPC.
+pub fn generate_admin_token() -> String {
+    let mut bytes = [0u8; 32];
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        if f.read_exact(&mut bytes).is_ok() {
+            let mut out = String::with_capacity(64);
+            for b in bytes {
+                out.push_str(&format!("{b:02x}"));
+            }
+            return out;
+        }
+    }
+    format!("{}{}", generate_request_id(), generate_request_id())
+}
+
+pub fn write_approval_admin_token(path: &Path, token: &str) -> Result<()> {
+    crate::config::write_private_atomic_file(path, format!("{}\n", token.trim()).as_bytes())
+}
+
+pub fn read_approval_admin_token(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 {
+        return None;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() || ab.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn generate_request_id() -> String {
@@ -302,7 +396,7 @@ pub fn request_interactive_approval_at(
             Ok(Some(ApprovalDecisionMessage {
                 request_id: req.request_id.clone(),
                 decision: ApprovalDecision::Timeout,
-                reason: Some("桌面端审批超时".into()),
+                reason: Some("审批通道等待超时，已降级为终端确认".into()),
             }))
         }
         Err(_) => Ok(None),
@@ -314,10 +408,11 @@ pub fn send_approval_resolution(
     decision: ApprovalDecision,
     reason: Option<&str>,
 ) -> Result<bool> {
-    let Some(sock) = default_approval_socket_path() else {
+    let Some(sock) = default_approval_admin_socket_path() else {
         return Ok(false);
     };
-    send_approval_resolution_at(&sock, request_id, decision, reason)
+    let token = default_approval_admin_token_path().and_then(|p| read_approval_admin_token(&p));
+    send_approval_resolution_with_token_at(&sock, request_id, decision, reason, token.as_deref())
 }
 
 pub fn send_approval_resolution_at(
@@ -325,6 +420,16 @@ pub fn send_approval_resolution_at(
     request_id: &str,
     decision: ApprovalDecision,
     reason: Option<&str>,
+) -> Result<bool> {
+    send_approval_resolution_with_token_at(sock_path, request_id, decision, reason, None)
+}
+
+pub fn send_approval_resolution_with_token_at(
+    sock_path: &Path,
+    request_id: &str,
+    decision: ApprovalDecision,
+    reason: Option<&str>,
+    token: Option<&str>,
 ) -> Result<bool> {
     validate_socket_path(sock_path)?;
     let clean_id = request_id.trim();
@@ -357,6 +462,7 @@ pub fn send_approval_resolution_at(
         request_id: clean_id.to_string(),
         decision,
         reason: reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
+        token: token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
     };
     let line = format!("{}\n", serde_json::to_string(&wire)?);
     stream.write_all(line.as_bytes())?;
@@ -365,17 +471,135 @@ pub fn send_approval_resolution_at(
     let mut reader = BufReader::new(&stream);
     let mut ack = String::new();
     match reader.read_line(&mut ack) {
-        Ok(0) => Ok(true),
+        Ok(0) => Ok(false),
         Ok(_) => {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(ack.trim()) {
                 if let Some(ok) = v.get("ok").and_then(|b| b.as_bool()) {
                     return Ok(ok);
                 }
             }
-            Ok(true)
+            Ok(false)
         }
-        Err(_) => Ok(true),
+        Err(_) => Ok(false),
     }
+}
+
+pub fn list_pending_approvals() -> Result<Vec<PendingApprovalRequest>> {
+    let Some(sock) = default_approval_admin_socket_path() else {
+        return Ok(Vec::new());
+    };
+    let token = default_approval_admin_token_path().and_then(|p| read_approval_admin_token(&p));
+    list_pending_approvals_with_token_at(&sock, token.as_deref())
+}
+
+pub fn list_pending_approvals_at(sock_path: &Path) -> Result<Vec<PendingApprovalRequest>> {
+    list_pending_approvals_with_token_at(sock_path, None)
+}
+
+pub fn list_pending_approvals_with_token_at(
+    sock_path: &Path,
+    token: Option<&str>,
+) -> Result<Vec<PendingApprovalRequest>> {
+    validate_socket_path(sock_path)?;
+
+    let Ok(meta) = fs::symlink_metadata(sock_path) else {
+        return Ok(Vec::new());
+    };
+    if meta.file_type().is_symlink() {
+        return Err(CageError::SafetyBlocked(
+            "拒绝连接符号链接形式的审批 Socket".into(),
+        ));
+    }
+
+    let mut stream = match UnixStream::connect(sock_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(Vec::new()),
+    };
+    verify_peer_uid(&stream)?;
+
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(150)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+
+    let wire = ApprovalWireMessage::List {
+        token: token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()),
+    };
+    let line = format!("{}\n", serde_json::to_string(&wire)?);
+    if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
+        return Ok(Vec::new());
+    }
+
+    let mut reader = BufReader::new(&stream);
+    let mut resp_line = String::new();
+    match reader.read_line(&mut resp_line) {
+        Ok(0) => Ok(Vec::new()),
+        Ok(_) => {
+            let trimmed = resp_line.trim();
+            if trimmed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let resp: ApprovalListResponse = serde_json::from_str(trimmed)?;
+            Ok(resp.pending)
+        }
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
+/// Relay a sanitized guard or tool-trace event over the hook-facing `approval.sock`
+/// when running inside a read-only `~/.config/cage` Seatbelt sandbox.
+fn relay_telemetry_wire_at(sock_path: &Path, wire: &ApprovalWireMessage) -> bool {
+    if validate_socket_path(sock_path).is_err() {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(sock_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(sock_path) else {
+        return false;
+    };
+    if verify_peer_uid(&stream).is_err() {
+        return false;
+    }
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(80)));
+    let Ok(line) = serde_json::to_string(wire) else {
+        return false;
+    };
+    if line.len() > 16 * 1024 {
+        return false;
+    }
+    if stream.write_all(format!("{line}\n").as_bytes()).is_err() || stream.flush().is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(&stream);
+    let mut ack = String::new();
+    matches!(reader.read_line(&mut ack), Ok(n) if n > 0 && ack.contains("\"ok\":true"))
+}
+
+pub fn relay_guard_event(event: &serde_json::Value) -> bool {
+    let Some(sock) = default_approval_socket_path() else {
+        return false;
+    };
+    relay_telemetry_wire_at(
+        &sock,
+        &ApprovalWireMessage::RecordGuardEvent {
+            event: event.clone(),
+        },
+    )
+}
+
+pub fn relay_trace_event(event: &serde_json::Value) -> bool {
+    let Some(sock) = default_approval_socket_path() else {
+        return false;
+    };
+    relay_telemetry_wire_at(
+        &sock,
+        &ApprovalWireMessage::RecordTraceEvent {
+            event: event.clone(),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -566,6 +790,7 @@ mod tests {
                     request_id,
                     decision,
                     reason,
+                    ..
                 } => {
                     assert_eq!(request_id, id_srv);
                     assert_eq!(decision, ApprovalDecision::Deny);

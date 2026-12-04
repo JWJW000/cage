@@ -11,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,17 +230,20 @@ fn collect_recent_jsonl_files(
                     stack.push((p, depth + 1));
                 }
             } else if meta.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                // Fast pre-cutoff mtime check BEFORE canonicalize/re-stat on 1000+ historical transcripts
+                let Some(mt) = meta.modified().ok().map(DateTime::<Utc>::from) else {
+                    continue;
+                };
+                if mt < cutoff {
+                    continue;
+                }
                 let Ok(canon_p) = fs::canonicalize(&p) else {
                     continue;
                 };
                 if !canon_p.starts_with(&canon_root) {
                     continue;
                 }
-                if let Some(mt) = file_mtime_utc(&canon_p) {
-                    if mt >= cutoff {
-                        found.push((canon_p, mt));
-                    }
-                }
+                found.push((canon_p, mt));
             }
         }
     }
@@ -283,15 +286,39 @@ fn read_head_and_tail_utf8(path: &Path, head_bytes: u64, tail_bytes: u64) -> Opt
 struct CachedSessionFile {
     mtime_nanos: i64,
     len: u64,
-    disable_cache_discount: bool,
+    pricing_fp: u64,
     session: LiveAgentSession,
     effective_last: DateTime<Utc>,
     awaiting_tool: bool,
 }
 
+fn config_pricing_fingerprint(cfg: &CageConfig) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cfg.disable_cache_discount.hash(&mut h);
+    cfg.custom_model_pricing.len().hash(&mut h);
+    for p in &cfg.custom_model_pricing {
+        p.model_pattern.hash(&mut h);
+        p.input_per_m.to_bits().hash(&mut h);
+        p.output_per_m.to_bits().hash(&mut h);
+        p.cache_write_per_m.to_bits().hash(&mut h);
+        p.cache_read_per_m.to_bits().hash(&mut h);
+    }
+    h.finish()
+}
+
+pub fn invalidate_sessions_cache() {
+    LIVE_SESSIONS_REPORT_CACHE.invalidate();
+    if let Some(m) = SESSION_FILE_CACHE.get() {
+        if let Ok(mut g) = m.lock() {
+            g.clear();
+        }
+    }
+}
+
 static SESSION_FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedSessionFile>>> = OnceLock::new();
-static LIVE_SESSIONS_REPORT_CACHE: OnceLock<Mutex<Option<(Instant, u64, LiveSessionsReport)>>> =
-    OnceLock::new();
+static LIVE_SESSIONS_REPORT_CACHE: crate::cache::SingleFlightTtlCache<(u64, LiveSessionsReport)> =
+    crate::cache::SingleFlightTtlCache::new();
 
 fn refresh_cached_session_times(
     cached: &CachedSessionFile,
@@ -321,12 +348,13 @@ fn parse_claude_session_file(
 ) -> Option<LiveAgentSession> {
     let file_len = fs::metadata(path).ok()?.len();
     let mtime_nanos = mtime.timestamp_nanos_opt().unwrap_or(0);
+    let pricing_fp = config_pricing_fingerprint(cfg);
     let cache = SESSION_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
         if let Some(hit) = g.get(path) {
             if hit.mtime_nanos == mtime_nanos
                 && hit.len == file_len
-                && hit.disable_cache_discount == cfg.disable_cache_discount
+                && hit.pricing_fp == pricing_fp
             {
                 return Some(refresh_cached_session_times(hit, now));
             }
@@ -540,7 +568,7 @@ fn parse_claude_session_file(
             CachedSessionFile {
                 mtime_nanos,
                 len: file_len,
-                disable_cache_discount: cfg.disable_cache_discount,
+                pricing_fp,
                 session: sess.clone(),
                 effective_last,
                 awaiting_tool: awaiting_tool_result,
@@ -558,12 +586,13 @@ fn parse_codex_session_file(
 ) -> Option<LiveAgentSession> {
     let file_len = fs::metadata(path).ok()?.len();
     let mtime_nanos = mtime.timestamp_nanos_opt().unwrap_or(0);
+    let pricing_fp = config_pricing_fingerprint(cfg);
     let cache = SESSION_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(g) = cache.lock() {
         if let Some(hit) = g.get(path) {
             if hit.mtime_nanos == mtime_nanos
                 && hit.len == file_len
-                && hit.disable_cache_discount == cfg.disable_cache_discount
+                && hit.pricing_fp == pricing_fp
             {
                 return Some(refresh_cached_session_times(hit, now));
             }
@@ -779,7 +808,7 @@ fn parse_codex_session_file(
             CachedSessionFile {
                 mtime_nanos,
                 len: file_len,
-                disable_cache_discount: cfg.disable_cache_discount,
+                pricing_fp,
                 session: sess.clone(),
                 effective_last,
                 awaiting_tool: awaiting_tool_output,
@@ -935,34 +964,30 @@ fn path_matches(a: &str, b: &str) -> bool {
 /// Scan active, waiting, stalled, and recent local coding-agent sessions across Claude Code,
 /// Codex CLI, OpenCode, Cursor, Gemini CLI, and Aider.
 pub fn scan_live_sessions(max_age_mins: u64) -> LiveSessionsReport {
+    let clamped = max_age_mins.clamp(5, 1440);
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let now = Utc::now();
     let procs = scan_running_agent_procs();
     let attn = read_attention_events(50);
-    let report = scan_live_sessions_in(&home, now, max_age_mins.clamp(5, 1440), &procs, &attn);
-    if let Ok(mut g) = LIVE_SESSIONS_REPORT_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
-        *g = Some((Instant::now(), max_age_mins.clamp(5, 1440), report.clone()));
-    }
+    let report = scan_live_sessions_in(&home, now, clamped, &procs, &attn);
+    LIVE_SESSIONS_REPORT_CACHE.store((clamped, report.clone()));
     report
 }
 
-/// Cached variant of `scan_live_sessions` shared between background 30s ticker & tray popover clicks.
+/// Cached single-flight variant of `scan_live_sessions` shared between Overview, 30s ticker & tray popover.
 pub fn scan_live_sessions_cached(max_age_mins: u64, ttl: Duration) -> LiveSessionsReport {
     let clamped = max_age_mins.clamp(5, 1440);
-    if let Ok(g) = LIVE_SESSIONS_REPORT_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-    {
-        if let Some((ts, cached_age, ref rep)) = *g {
-            if cached_age == clamped && ts.elapsed() < ttl {
-                return rep.clone();
-            }
-        }
+    let cached = LIVE_SESSIONS_REPORT_CACHE.get_or_load(ttl, false, || {
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let now = Utc::now();
+        let procs = scan_running_agent_procs();
+        let attn = read_attention_events(50);
+        (clamped, scan_live_sessions_in(&home, now, clamped, &procs, &attn))
+    });
+    if cached.0 != clamped {
+        return scan_live_sessions(clamped);
     }
-    scan_live_sessions(clamped)
+    cached.1.clone()
 }
 
 pub(crate) fn scan_live_sessions_in(
@@ -1169,6 +1194,9 @@ pub fn terminate_live_session(pid: u32, force: bool, dry_run: bool) -> Result<St
     let sig = if force { Signal::Kill } else { Signal::Term };
     let ok = proc.kill_with(sig).unwrap_or_else(|| proc.kill());
     if ok {
+        invalidate_sessions_cache();
+        crate::ports::invalidate_ports_cache();
+        crate::orphans::invalidate_orphans_cache();
         Ok(format!(
             "已向 {agent_label} 会话进程 PID {pid} 发送 {}",
             if force { "SIGKILL" } else { "SIGTERM" }

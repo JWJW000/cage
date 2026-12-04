@@ -561,12 +561,59 @@ fn collect_cursor_local_quota(
     })
 }
 
+static CLAUDE_OAUTH_QUOTA_CACHE: crate::cache::SingleFlightTtlCache<Vec<SubscriptionQuota>> =
+    crate::cache::SingleFlightTtlCache::new();
+
+pub fn invalidate_quota_cache() {
+    CLAUDE_OAUTH_QUOTA_CACHE.invalidate();
+}
+
 pub fn collect_subscription_quotas(cfg: &CageConfig) -> Vec<SubscriptionQuota> {
+    collect_subscription_quotas_cached(cfg, false)
+}
+
+/// Cached, single-flight quota collection:
+/// - Reuses 60s TTL single-flight cache for the Anthropic OAuth HTTPS probe (avoiding repeated `/usr/bin/curl` on 8s/20s ticks)
+/// - Reuses shared 5s single-flight `UsageEvent` snapshot instead of duplicating the 17-tool disk scan
+pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<SubscriptionQuota> {
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
-    collect_subscription_quotas_in(&home, cfg, &extra_roots, Utc::now(), true)
+    let now = Utc::now();
+    let mut quotas = Vec::new();
+
+    // 1. Codex CLI session rate_limits
+    quotas.extend(parse_codex_rate_limits(&home, now));
+
+    // 2. Single-flight 60s TTL Claude OAuth direct probe
+    let live_claude = (*CLAUDE_OAUTH_QUOTA_CACHE.get_or_load(
+        std::time::Duration::from_secs(60),
+        force,
+        || probe_claude_oauth_direct(&home, now),
+    ))
+    .clone();
+    let has_live_claude_5h = live_claude.iter().any(|q| q.window_label == "5h");
+    quotas.extend(live_claude);
+
+    // 3. Local 5h & 7d rolling windows + Cursor local metadata reusing shared UsageEvents
+    let snap = crate::cost::load_usage_events_shared(cfg, force);
+    quotas.extend(collect_local_window_quotas(
+        &snap.events,
+        cfg,
+        now,
+        has_live_claude_5h,
+    ));
+
+    if let Some(cursor_q) = collect_cursor_local_quota(&home, &snap.events, cfg, now) {
+        quotas.push(cursor_q);
+    }
+
+    for q in &mut quotas {
+        q.used_pct = sanitize_pct(q.used_pct);
+        q.remaining_pct = sanitize_pct(q.remaining_pct);
+    }
+
+    quotas
 }
 
 pub fn collect_subscription_quotas_in(

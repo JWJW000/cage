@@ -1,8 +1,8 @@
 use crate::config::load_config;
 use crate::memory_fix::{
-    backup_base_dir, compute_suggested_fix, is_writable_memory_doc, load_undo_history_for_project,
-    record_undo_entry_in, sample_git_renames, MemorySuggestedFix, MemoryUndoEntry,
-    MemoryUndoFileRecord,
+    atomic_write_text, backup_base_dir, compute_suggested_fix, is_command_negated_in_line,
+    is_writable_memory_doc, load_undo_history_for_project, remove_memory_line_checked_in,
+    sample_git_renames, sha256_text, with_state_file_lock, MemorySuggestedFix, MemoryUndoEntry,
 };
 use crate::{CageError, Result};
 use chrono::{DateTime, Utc};
@@ -139,6 +139,12 @@ pub struct MemoryFact {
     pub editable: bool,
     #[serde(default)]
     pub suggested_fix: Option<MemorySuggestedFix>,
+    /// Untruncated original line from disk for lossless inline editing and CAS checks (FM-5/FM-9).
+    #[serde(default)]
+    pub raw_line: Option<String>,
+    /// SHA-256 hex digest of `source_path` at scan time for optimistic concurrency control (FM-5).
+    #[serde(default)]
+    pub file_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +234,10 @@ pub struct ProjectMemoryDetail {
     pub topics: Vec<crate::memory_qa::MemoryTopicDigest>,
     #[serde(default)]
     pub architecture: Option<crate::memory_graph::ArchitectureInsights>,
+    #[serde(default)]
+    pub scanned_at: Option<String>,
+    #[serde(default)]
+    pub from_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +265,8 @@ struct CachedLlmDistill {
     model: String,
     summary: String,
     facts: Vec<MemoryFact>,
+    #[serde(default)]
+    source_fingerprint: Option<String>,
 }
 
 struct RepoTruth {
@@ -315,36 +327,43 @@ fn save_user_state(st: &MemoryUserState) -> Result<()> {
         Some(p) => p,
         None => return Ok(()),
     };
-    if let Some(parent) = p.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let body = serde_json::to_string_pretty(st)?;
-    let tmp = p.with_extension("json.tmp");
-    fs::write(&tmp, format!("{body}\n"))?;
-    fs::rename(&tmp, &p)?;
-    Ok(())
+    atomic_write_text(&p, &format!("{body}\n"))
 }
 
 pub fn toggle_pin_memory_fact(fact_id: &str, pinned: bool) -> Result<()> {
-    let mut st = load_user_state();
-    if pinned {
-        st.pinned_ids.insert(fact_id.to_string());
-    } else {
-        st.pinned_ids.remove(fact_id);
-    }
+    let Some(p) = state_file_path() else {
+        return Ok(());
+    };
+    with_state_file_lock(&p, || {
+        let mut st = load_user_state();
+        if pinned {
+            st.pinned_ids.insert(fact_id.to_string());
+        } else {
+            st.pinned_ids.remove(fact_id);
+        }
+        save_user_state(&st)
+    })?;
+    // Invalidate caches AFTER disk persistence succeeds so concurrent readers never re-cache stale state (FM-6).
     invalidate_memory_cache();
-    save_user_state(&st)
+    Ok(())
 }
 
 pub fn toggle_dismiss_memory_fact(fact_id: &str, dismissed: bool) -> Result<()> {
-    let mut st = load_user_state();
-    if dismissed {
-        st.dismissed_ids.insert(fact_id.to_string());
-    } else {
-        st.dismissed_ids.remove(fact_id);
-    }
+    let Some(p) = state_file_path() else {
+        return Ok(());
+    };
+    with_state_file_lock(&p, || {
+        let mut st = load_user_state();
+        if dismissed {
+            st.dismissed_ids.insert(fact_id.to_string());
+        } else {
+            st.dismissed_ids.remove(fact_id);
+        }
+        save_user_state(&st)
+    })?;
     invalidate_memory_cache();
-    save_user_state(&st)
+    Ok(())
 }
 
 /// Safely remove a specific hallucinated/drifted line from a markdown memory file (creates automatic backup).
@@ -363,99 +382,13 @@ fn remove_memory_line_in(
     line_number: usize,
     dry_run: bool,
 ) -> Result<MemoryLineEditResult> {
-    let path = PathBuf::from(source_path);
-    if !path.is_file() {
-        return Err(CageError::NotFound(format!("文件不存在: {source_path}")));
-    }
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let orig_fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("doc.md")
-        .to_string();
-    let fname = orig_fname.to_ascii_lowercase();
-    let is_doc_file = matches!(ext.as_str(), "md" | "mdc" | "txt")
-        || matches!(fname.as_str(), ".cursorrules" | ".windsurfrules" | ".clinerules");
-    if !is_doc_file {
-        return Err(CageError::SafetyBlocked(
-            "安全护栏：仅允许对 Markdown / Agent 规则记忆文档执行删行纠偏，禁止直接修改源码或数据库文件。".into(),
-        ));
-    }
-
-    let raw = fs::read_to_string(&path)?;
-    let mut lines: Vec<&str> = raw.lines().collect();
-    if line_number == 0 || line_number > lines.len() {
-        return Err(CageError::NotFound(format!(
-            "行号越界（文件共 {} 行，请求第 {line_number} 行）",
-            lines.len()
-        )));
-    }
-    let target_line = lines[line_number - 1].to_string();
-
-    if dry_run {
-        return Ok(MemoryLineEditResult {
-            path: source_path.into(),
-            line_number,
-            dry_run: true,
-            removed_line: target_line.clone(),
-            backup_path: None,
-            undo_id: None,
-            message: format!("预览：将备份原文件并删除第 {line_number} 行「{}」", truncate_chars(target_line.trim(), 52)),
-        });
-    }
-
-    fs::create_dir_all(bak_dir)?;
-    let stamp = Utc::now().format("%Y%m%d%H%M%S");
-    let nanos = Utc::now().timestamp_subsec_nanos() % 100_000;
-    let safe_name = orig_fname.replace(['/', '\\', ' '], "_");
-    let bak = bak_dir.join(format!("{safe_name}.{stamp}.{nanos}.bak"));
-    fs::copy(&path, &bak)?;
-
-    lines.remove(line_number - 1);
-    let mut next_content = lines.join("\n");
-    if raw.ends_with('\n') {
-        next_content.push('\n');
-    }
-    let tmp = path.with_extension("cage.tmp");
-    fs::write(&tmp, next_content)?;
-    fs::rename(&tmp, &path)?;
-
-    let proj_root = path
-        .parent()
-        .map(find_git_root_or_self)
-        .map(|p| fs::canonicalize(&p).unwrap_or(p).display().to_string())
-        .unwrap_or_else(|| GLOBAL_PROJECT_PATH.into());
-    let undo_id = record_undo_entry_in(
-        bak_dir,
-        &proj_root,
-        "delete",
-        format!("删除 {orig_fname} 第 {line_number} 行"),
-        vec![MemoryUndoFileRecord {
-            target_path: path.display().to_string(),
-            backup_path: bak.display().to_string(),
-            existed_before: true,
-        }],
-    )
-    .ok();
-
-    invalidate_memory_cache();
-    Ok(MemoryLineEditResult {
-        path: source_path.into(),
-        line_number,
-        dry_run: false,
-        removed_line: target_line,
-        backup_path: Some(bak.display().to_string()),
-        undo_id,
-        message: format!("已删除第 {line_number} 行"),
-    })
+    remove_memory_line_checked_in(bak_dir, None, source_path, line_number, None, None, dry_run)
 }
 
+type OverviewCacheEntry = (String, std::time::Instant, MemoryOverview);
+
 static MEMORY_OVERVIEW_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<Option<(std::time::Instant, MemoryOverview)>>,
+    std::sync::Mutex<Option<OverviewCacheEntry>>,
 > = std::sync::OnceLock::new();
 
 #[derive(Clone)]
@@ -485,6 +418,32 @@ pub fn invalidate_memory_cache() {
     crate::memory_graph::invalidate_code_graph_cache();
 }
 
+/// Evict cache entries for a single project across BOTH `MEMORY_DETAIL_CACHE` and `CODE_GRAPH_CACHE` (FM-6).
+pub(crate) fn invalidate_project_memory_cache(project_key: &str) {
+    if let Ok(mut g) = MEMORY_DETAIL_CACHE
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+    {
+        g.remove(project_key);
+    }
+    crate::memory_graph::invalidate_code_graph_cache_for_key(project_key);
+}
+
+fn overview_cache_key(extra_dirs: &[PathBuf]) -> String {
+    let mut parts: Vec<String> = extra_dirs
+        .iter()
+        .map(|p| {
+            fs::canonicalize(p)
+                .unwrap_or_else(|_| p.clone())
+                .display()
+                .to_string()
+        })
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts.join("|")
+}
+
 fn file_mtime_nanos(p: &Path) -> u128 {
     fs::metadata(p)
         .and_then(|m| m.modified())
@@ -494,33 +453,46 @@ fn file_mtime_nanos(p: &Path) -> u128 {
         .unwrap_or(0)
 }
 
-/// Fast zero-subprocess fingerprint combining git HEAD ref, key memory/manifest mtimes, and Cage state mtimes.
+/// Fast zero-subprocess fingerprint combining git HEAD/index (including linked worktrees),
+/// key memory/doc directories, and the REAL `~/.config/cage/` state/LLM/undo ledgers (FM-6).
 fn project_cache_fingerprint(root: &Path) -> String {
-    let mut parts = Vec::with_capacity(14);
-    let git_head = root.join(".git/HEAD");
-    if let Ok(head_txt) = fs::read_to_string(&git_head) {
-        let trimmed = head_txt.trim();
-        parts.push(trimmed.to_string());
-        if let Some(ref_path) = trimmed.strip_prefix("ref:") {
-            let ref_file = root.join(".git").join(ref_path.trim());
-            if let Ok(sha) = fs::read_to_string(&ref_file) {
-                parts.push(sha.trim().to_string());
-            } else {
-                parts.push(file_mtime_nanos(&root.join(".git/packed-refs")).to_string());
+    let mut parts = Vec::with_capacity(28);
+    if let Some(git_dir) = crate::memory_sync::resolve_git_dir_pub(root) {
+        let git_head = git_dir.join("HEAD");
+        if let Ok(head_txt) = fs::read_to_string(&git_head) {
+            let trimmed = head_txt.trim();
+            parts.push(trimmed.to_string());
+            if let Some(ref_path) = trimmed.strip_prefix("ref:") {
+                let ref_file = git_dir.join(ref_path.trim());
+                if let Ok(sha) = fs::read_to_string(&ref_file) {
+                    parts.push(sha.trim().to_string());
+                } else {
+                    parts.push(file_mtime_nanos(&git_dir.join("packed-refs")).to_string());
+                }
             }
+            parts.push(file_mtime_nanos(&git_dir.join("index")).to_string());
         }
-        parts.push(file_mtime_nanos(&root.join(".git/index")).to_string());
     }
     for rel in [
         "AGENTS.md",
         "CLAUDE.md",
         "GEMINI.md",
         "PROJECT_MEMORY.md",
+        "MEMORY.md",
+        "LESSONS.md",
+        "ARCHITECTURE.md",
+        "DECISIONS.md",
         "README.md",
         "GRAPH_REPORT.md",
         "Cargo.toml",
         "package.json",
+        ".cursorrules",
+        ".windsurfrules",
+        ".clinerules",
         ".cursor/rules",
+        ".agent/rules",
+        ".github/copilot-instructions.md",
+        "docs",
     ] {
         let p = root.join(rel);
         let mt = file_mtime_nanos(&p);
@@ -528,16 +500,50 @@ fn project_cache_fingerprint(root: &Path) -> String {
             parts.push(format!("{rel}:{mt}"));
         }
     }
+    // Also hash direct child mtimes inside docs/, .cursor/rules/, .agent/rules/ (zero recursion cost).
+    for sub in ["docs", ".cursor/rules", ".agent/rules"] {
+        let dir = root.join(sub);
+        if let Ok(rd) = fs::read_dir(&dir) {
+            let mut sub_entries: Vec<(String, u128)> = rd
+                .flatten()
+                .take(40)
+                .map(|e| {
+                    (
+                        e.file_name().to_string_lossy().into_owned(),
+                        file_mtime_nanos(&e.path()),
+                    )
+                })
+                .collect();
+            sub_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, mt) in sub_entries {
+                if mt > 0 {
+                    parts.push(format!("{sub}/{name}:{mt}"));
+                }
+            }
+        }
+    }
     parts.push(format!("root:{}", file_mtime_nanos(root)));
-    if let Some(cage_dir) = dirs::home_dir().map(|h| h.join(".cage")) {
-        parts.push(format!("st:{}", file_mtime_nanos(&cage_dir.join("memory_state.json"))));
+    let canon_str = fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .display()
+        .to_string();
+    let project_id = stable_hash(&canon_str);
+    if let Some(cfg_dir) = dirs::home_dir().map(|h| h.join(".config").join("cage")) {
+        parts.push(format!(
+            "st:{}",
+            file_mtime_nanos(&cfg_dir.join("memory-state.json"))
+        ));
         parts.push(format!(
             "llm:{}",
-            file_mtime_nanos(&cage_dir.join("memory_llm_cache.json"))
+            file_mtime_nanos(&cfg_dir.join("memories").join(format!("{project_id}.json")))
         ));
         parts.push(format!(
             "undo:{}",
-            file_mtime_nanos(&cage_dir.join("memory_backups/history.json"))
+            file_mtime_nanos(&cfg_dir.join("backups/memory/history.json"))
+        ));
+        parts.push(format!(
+            "cand:{}",
+            file_mtime_nanos(&cfg_dir.join("memory_candidates_state.json"))
         ));
     }
     stable_hash(&parts.join("|"))
@@ -548,12 +554,13 @@ pub fn get_memory_overview_cached(
     extra_dirs: &[PathBuf],
     max_age: std::time::Duration,
 ) -> MemoryOverview {
+    let want_key = overview_cache_key(extra_dirs);
     if let Ok(g) = MEMORY_OVERVIEW_CACHE
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
     {
-        if let Some((ts, ref ov)) = *g {
-            if ts.elapsed() < max_age {
+        if let Some((ref key, ts, ref ov)) = *g {
+            if key == &want_key && ts.elapsed() < max_age {
                 return ov.clone();
             }
         }
@@ -591,7 +598,7 @@ pub fn export_project_graph_report(
         )));
     }
     let target = crate::system::validate_safe_export_path(&root.join("GRAPH_REPORT.md"), &["md"])?;
-    fs::write(&target, &markdown)?;
+    atomic_write_text(&target, &markdown)?;
     invalidate_memory_cache();
     Ok(GraphReportExportResult {
         markdown,
@@ -674,13 +681,29 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
         total_hallucinations,
         total_conflicts,
     };
+    let cache_key = overview_cache_key(extra_dirs);
     if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
     {
-        *g = Some((std::time::Instant::now(), overview.clone()));
+        *g = Some((cache_key, std::time::Instant::now(), overview.clone()));
     }
     overview
+}
+
+/// Force-evicts a single project's cache and performs a fresh inspection (used by Desktop "验真", MCP, CLI `--fresh`).
+pub fn inspect_project_memory_fresh(project_path: &str) -> Result<ProjectMemoryDetail> {
+    if project_path == GLOBAL_PROJECT_PATH {
+        invalidate_memory_cache();
+        return Ok(inspect_global_memory());
+    }
+    let pb = PathBuf::from(project_path);
+    if !pb.exists() || !pb.is_dir() {
+        return Err(CageError::NotFound(format!("项目目录不存在: {project_path}")));
+    }
+    let canon = fs::canonicalize(&pb).unwrap_or_else(|_| pb.clone());
+    invalidate_project_memory_cache(&canon.display().to_string());
+    inspect_project_memory(project_path)
 }
 
 /// Full visual inspection of a single project's memories, truth verification, conflicts, timeline & graph.
@@ -702,12 +725,15 @@ pub fn inspect_project_memory(project_path: &str) -> Result<ProjectMemoryDetail>
     {
         if let Some(entry) = g.get(&key) {
             if entry.fingerprint == fp && entry.built_at.elapsed() < std::time::Duration::from_secs(120) {
-                return Ok(entry.detail.clone());
+                let mut cached = entry.detail.clone();
+                cached.from_cache = true;
+                return Ok(cached);
             }
         }
     }
 
-    let detail = inspect_project_memory_internal(&pb, true);
+    // Pass canonical path so Codex/Antigravity SQLite `cwd` and undo-ledger keys always match (FM-7).
+    let detail = inspect_project_memory_internal(&canon, true);
     if let Ok(mut g) = MEMORY_DETAIL_CACHE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()
@@ -730,8 +756,7 @@ pub fn inspect_project_memory(project_path: &str) -> Result<ProjectMemoryDetail>
 /// Force-rebuilds a project's memory & architecture topology snapshot (used by git post-commit hook
 /// and explicit refresh actions). If the repo already tracks `GRAPH_REPORT.md`, keeps it up to date.
 pub fn refresh_project_memory_cache(project_path: &str) -> Result<ProjectMemoryDetail> {
-    invalidate_memory_cache();
-    let detail = inspect_project_memory(project_path)?;
+    let detail = inspect_project_memory_fresh(project_path)?;
     if !detail.summary.is_global {
         let root = PathBuf::from(&detail.summary.path);
         let graph_report = root.join("GRAPH_REPORT.md");
@@ -741,7 +766,7 @@ pub fn refresh_project_memory_cache(project_path: &str) -> Result<ProjectMemoryD
                     crate::system::validate_safe_export_path(&graph_report, &["md"])
                 {
                     let md = crate::memory_graph::render_graph_report_markdown(&detail);
-                    let _ = fs::write(&safe_target, md);
+                    let _ = atomic_write_text(&safe_target, &md);
                 }
             }
         }
@@ -851,6 +876,10 @@ fn has_memory_marker(dir: &Path) -> bool {
     MARKERS.iter().any(|m| dir.join(m).exists())
 }
 
+pub(crate) fn find_git_root_or_self_pub(dir: &Path) -> PathBuf {
+    find_git_root_or_self(dir)
+}
+
 fn find_git_root_or_self(dir: &Path) -> PathBuf {
     let mut cur = dir.to_path_buf();
     for _ in 0..5 {
@@ -876,10 +905,11 @@ pub(crate) fn collect_all_raw_docs_for_project(project_path: &str) -> Result<Vec
     if project_path == GLOBAL_PROJECT_PATH {
         return Ok(collect_global_raw_docs());
     }
-    let root = PathBuf::from(project_path);
-    if !root.is_dir() {
+    let pb = PathBuf::from(project_path);
+    if !pb.is_dir() {
         return Err(CageError::NotFound(format!("项目目录不存在: {project_path}")));
     }
+    let root = fs::canonicalize(&pb).unwrap_or(pb);
     let name = root
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1463,12 +1493,15 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
 
         if rel.starts_with(".cursor/rules/")
             || rel.starts_with(".trae/rules/")
+            || rel.starts_with(".agent/rules/")
             || rel == ".github/copilot-instructions.md"
         {
             let agent = if rel.starts_with(".cursor/") {
                 "Cursor"
             } else if rel.starts_with(".trae/") {
                 "Trae"
+            } else if rel.starts_with(".agent/") {
+                "Antigravity"
             } else {
                 "GitHub Copilot"
             };
@@ -1567,6 +1600,7 @@ fn collect_claude_project_memory(
     include_sessions: bool,
 ) {
     let encoded = root.display().to_string().replace(['/', ' ', '_'], "-");
+    let encoded_full = root.display().to_string().replace(['/', '.', '_', ' '], "-");
     let projects_dir = home.join(".claude").join("projects");
     let Some(canon_projects_dir) =
         crate::system::confined_non_symlink_under(home, &projects_dir, true)
@@ -1598,6 +1632,7 @@ fn collect_claude_project_memory(
         }
         let dname = e.file_name().to_string_lossy().into_owned();
         if dname != encoded
+            && dname != encoded_full
             && (proj_name_lower.len() < 3
                 || !dname
                     .to_ascii_lowercase()
@@ -1762,7 +1797,7 @@ fn collect_codex_memories_and_threads(
                 .arg("-readonly")
                 .arg("-json")
                 .arg(&mem_db)
-                .arg("SELECT thread_id, rollout_slug, rollout_summary, raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 60;")
+                .arg("SELECT thread_id, rollout_slug, rollout_summary, raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 200;")
                 .output()
             {
                 if out.status.success() {
@@ -2260,14 +2295,23 @@ fn assemble_project_detail(
         }
     }
 
-    // Merge cached LLM distilled facts if present
+    // Merge cached LLM distilled facts if present (with source fingerprint & source-existence guard — FM-6)
     let mut llm_distilled_at = None;
     let mut llm_summary = None;
+    let current_fp = truth.root.as_deref().map(project_cache_fingerprint);
     if let Some(cache_path) = llm_cache_path(&project_id) {
         if let Ok(txt) = fs::read_to_string(&cache_path) {
             if let Ok(cached) = serde_json::from_str::<CachedLlmDistill>(&txt) {
+                let fp_stale = match (&cached.source_fingerprint, &current_fp) {
+                    (Some(saved), Some(curr)) => saved != curr,
+                    _ => false,
+                };
                 llm_distilled_at = Some(cached.distilled_at.clone());
-                llm_summary = Some(cached.summary.clone());
+                llm_summary = Some(if fp_stale {
+                    format!("{}（注：文档自上次 AI 提炼后已有变更，建议重新提炼）", cached.summary)
+                } else {
+                    cached.summary.clone()
+                });
                 timeline.push(MemoryTimelineEvent {
                     timestamp: cached.distilled_at,
                     kind: "llm_distill".into(),
@@ -2277,6 +2321,18 @@ fn assemble_project_detail(
                     commit_hash: None,
                 });
                 for mut f in cached.facts {
+                    // Drop cached LLM facts whose source file was deleted from disk (FM-6).
+                    if !is_global
+                        && !f.source_path.is_empty()
+                        && f.source_path != project_path
+                        && !Path::new(&f.source_path).exists()
+                    {
+                        continue;
+                    }
+                    // When underlying docs changed since LLM distill, stale LLM hallucination/conflict alerts are no longer authoritative.
+                    if fp_stale && matches!(f.status.as_str(), "hallucinated" | "conflict") {
+                        continue;
+                    }
                     f.pinned = user_state.pinned_ids.contains(&f.id);
                     f.dismissed = user_state.dismissed_ids.contains(&f.id);
                     if !is_global && !f.referenced_paths.is_empty() {
@@ -2296,7 +2352,12 @@ fn assemble_project_detail(
         }
     }
 
-    let conflicts = detect_cross_doc_conflicts(&mut facts, &truth.package_managers);
+    let archive_source_ids: HashSet<String> = raw_docs
+        .iter()
+        .filter(|d| d.is_historical_archive)
+        .map(|d| d.id.clone())
+        .collect();
+    let conflicts = detect_cross_doc_conflicts(&mut facts, &truth.package_managers, &archive_source_ids);
 
     // Sort: pinned -> active -> hallucinated/conflict -> LLM -> high-importance active rules -> stale archives
     facts.sort_by(|a, b| {
@@ -2308,18 +2369,45 @@ fn assemble_project_detail(
     });
 
     let mut kept = Vec::new();
-    let mut normal_budget = 48usize;
+    let mut normal_budget = 64usize;
+    let mut dismissed_budget = 32usize;
     for f in facts {
-        if f.pinned || f.origin == "llm" || matches!(f.status.as_str(), "hallucinated" | "conflict") {
+        if f.dismissed {
+            // Dismissed facts never consume the active normal_budget (FM-1) while remaining inspectable/restorable!
+            if dismissed_budget > 0 {
+                dismissed_budget -= 1;
+                kept.push(f);
+            }
+        } else if f.pinned
+            || f.origin == "llm"
+            || matches!(f.status.as_str(), "hallucinated" | "conflict")
+        {
             kept.push(f);
         } else if normal_budget > 0 {
             normal_budget -= 1;
             kept.push(f);
         }
     }
-    let facts = kept;
+    let mut facts = kept;
 
-    // Recompute per-source drift_count accurately after .gitignore exemption & conflict detection
+    // Graphify-style deterministic code structure, clustering & God Node analysis (on detail inspect)
+    let mut architecture = if include_architecture && !is_global {
+        truth
+            .root
+            .as_deref()
+            .and_then(|root| crate::memory_graph::analyze_code_architecture(root, &truth.rel_paths, &facts))
+    } else {
+        None
+    };
+
+    // Symbol-level grounding (FM-8 / Rule 10): cross-check backticked code identifiers against real parsed files!
+    if !is_global {
+        if let Some(root) = truth.root.as_deref() {
+            verify_fact_code_symbols(&mut facts, root);
+        }
+    }
+
+    // Recompute per-source drift_count accurately after .gitignore exemption, conflict detection & symbol verification
     let mut drift_by_source: HashMap<&str, usize> = HashMap::new();
     for f in facts.iter().filter(|f| !f.dismissed) {
         if matches!(f.status.as_str(), "hallucinated" | "conflict" | "stale") {
@@ -2378,16 +2466,6 @@ fn assemble_project_detail(
             }
         })
         .collect();
-
-    // Graphify-style deterministic code structure, clustering & God Node analysis (on detail inspect)
-    let mut architecture = if include_architecture && !is_global {
-        truth
-            .root
-            .as_deref()
-            .and_then(|root| crate::memory_graph::analyze_code_architecture(root, &truth.rel_paths, &facts))
-    } else {
-        None
-    };
 
     let graph = build_memory_graph(
         project_name,
@@ -2456,6 +2534,125 @@ fn assemble_project_detail(
         auto_fixable_count,
         topics,
         architecture,
+        scanned_at: Some(Utc::now().to_rfc3339()),
+        from_cache: false,
+    }
+}
+
+/// Symbol-level grounding (FM-8 / Rule 10):
+/// For active `verified` facts citing a real parsed source file (`.rs`/`.ts`/`.tsx`/`.py`/`.go`/`.js`),
+/// verify backticked code identifiers (`foo_bar()`, `MyStruct`, `do_thing`) against BOTH the code graph's
+/// `file_symbols` and the cited file's raw contents (zero false positives on private/local helpers).
+fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
+    let Some(file_symbols) = crate::memory_graph::lookup_cached_file_symbols(root) else {
+        return;
+    };
+    if file_symbols.is_empty() {
+        return;
+    }
+    static BACKTICK_SYM_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let sym_re = BACKTICK_SYM_RE.get_or_init(|| {
+        Regex::new(r"`([A-Za-z_][A-Za-z0-9_]{3,48})(?:\(\))?`").expect("valid symbol regex")
+    });
+
+    let all_repo_symbols: HashSet<&str> = file_symbols
+        .values()
+        .flat_map(|v| v.iter().map(|s| s.as_str()))
+        .collect();
+    let mut file_text_cache: HashMap<String, String> = HashMap::new();
+
+    for fact in facts.iter_mut() {
+        if fact.dismissed || fact.status != "verified" || fact.origin == "llm" {
+            continue;
+        }
+        let line_text = fact.raw_line.as_deref().unwrap_or(&fact.detail);
+        if describes_expected_absent_path(line_text) {
+            continue;
+        }
+        // Only check facts explicitly anchored to at least one existing parsed source code file.
+        let code_files: Vec<String> = fact
+            .referenced_paths
+            .iter()
+            .filter(|pc| pc.exists)
+            .filter_map(|pc| {
+                let norm = pc.path.strip_prefix("./").unwrap_or(&pc.path);
+                let matched_rel = if file_symbols.contains_key(norm) {
+                    Some(norm.to_string())
+                } else {
+                    file_symbols
+                        .keys()
+                        .find(|k| k.ends_with(&format!("/{norm}")))
+                        .cloned()
+                }?;
+                // Require the file to have at least 1 parsed symbol so non-code/unparsed files are skipped.
+                file_symbols
+                    .get(&matched_rel)
+                    .filter(|v| !v.is_empty())
+                    .map(|_| matched_rel)
+            })
+            .collect();
+        if code_files.is_empty() {
+            continue;
+        }
+
+        let mut missing_syms: Vec<String> = Vec::new();
+        for cap in sym_re.captures_iter(line_text) {
+            let Some(m0) = cap.get(0) else { continue };
+            let Some(sym_m) = cap.get(1) else { continue };
+            let raw_span = m0.as_str();
+            let sym = sym_m.as_str();
+            let is_call_syntax = raw_span.ends_with("()`");
+            let is_snake_code = sym.contains('_') && sym.chars().any(|c| c.is_ascii_lowercase());
+            let is_camel_type = sym.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && sym.chars().any(|c| c.is_ascii_lowercase())
+                && sym.chars().skip(1).any(|c| c.is_ascii_uppercase());
+            if !(is_call_syntax || is_snake_code || is_camel_type) {
+                continue;
+            }
+            if sym.len() < 5 || is_command_negated_in_line(line_text, m0.start(), m0.end()) {
+                continue;
+            }
+            // Skip well-known framework/stdlib/protocol names
+            if matches!(
+                sym,
+                "HashMap" | "HashSet" | "BTreeMap" | "PathBuf" | "DateTime" | "Option" | "Result"
+                    | "String" | "VecDeque" | "OnceLock" | "TypeScript" | "JavaScript" | "GraphQL"
+                    | "PostgreSQL" | "SQLite" | "GitHub" | "GitLab" | "OpenAI" | "Anthropic"
+                    | "ClaudeCode" | "TailWind" | "TailwindCSS" | "WebSocket" | "LocalStorage"
+                    | "useState" | "useEffect" | "useMemo" | "useCallback" | "useRef"
+            ) {
+                continue;
+            }
+            // 1. Check symbol graph first (fast path)
+            if all_repo_symbols.contains(sym) {
+                continue;
+            }
+            // 2. Confirm against actual raw text of every cited code file (zero false positives on private fns/fields!)
+            let found_in_cited_files = code_files.iter().any(|rel| {
+                let text = file_text_cache.entry(rel.clone()).or_insert_with(|| {
+                    fs::read_to_string(root.join(rel)).unwrap_or_default()
+                });
+                text.contains(sym)
+            });
+            if !found_in_cited_files && !missing_syms.iter().any(|s| s == sym) {
+                missing_syms.push(sym.to_string());
+            }
+        }
+
+        if !missing_syms.is_empty() {
+            let syms_joined = missing_syms.join("`, `");
+            let files_joined = code_files.join(", ");
+            fact.status = "hallucinated".into();
+            fact.confidence = "AMBIGUOUS".into();
+            fact.evidence = format!(
+                "符号级漂移告警：文件 `{files_joined}` 存在，但引用的代码符号 `{syms_joined}` 在对应源码与符号图中均未找到（可能已重命名或删除）"
+            );
+            let ln = fact.line_number.unwrap_or(1);
+            fact.fix_prompt = Some(format!(
+                "请核对 `{}` 第 {ln} 行：引用的符号 `{syms_joined}` 在 `{files_joined}` 中已不存在，请更新为最新符号名或移除过时说明。",
+                fact.source_label
+            ));
+        }
     }
 }
 
@@ -2502,6 +2699,8 @@ fn empty_project_detail(path: &str, name: &str, is_global: bool) -> ProjectMemor
         auto_fixable_count: 0,
         topics: vec![],
         architecture: None,
+        scanned_at: Some(Utc::now().to_rfc3339()),
+        from_cache: false,
     }
 }
 
@@ -2568,11 +2767,13 @@ fn extract_facts_from_doc(
     user_state: &MemoryUserState,
 ) -> Vec<MemoryFact> {
     let all_lines: Vec<&str> = doc.content.lines().collect();
+    let doc_sha256 = sha256_text(&doc.content);
     let mut out = Vec::new();
     let mut in_code_fence = false;
     let mut in_injected_block = false;
     let mut current_heading = String::new();
-    let mut seen_titles = HashSet::new();
+    let mut seen_contents: HashSet<String> = HashSet::new();
+    let mut content_occurrences: HashMap<String, usize> = HashMap::new();
 
     for (idx, raw_line) in all_lines.iter().enumerate() {
         let line_num = idx + 1;
@@ -2581,9 +2782,15 @@ fn extract_facts_from_doc(
             in_code_fence = !in_code_fence;
             continue;
         }
-        // Skip third-party auto-injected boilerplate blocks (e.g., <!-- ASTRYX:START --> ... <!-- ASTRYX:END -->)
+        // Skip third-party auto-injected boilerplate blocks ONLY when properly closed by `:END` (FM-2).
         if trimmed.starts_with("<!--") && trimmed.contains(":START") {
-            in_injected_block = true;
+            if !trimmed.contains(":END")
+                && all_lines[idx + 1..]
+                    .iter()
+                    .any(|l| l.trim().starts_with("<!--") && l.contains(":END"))
+            {
+                in_injected_block = true;
+            }
             continue;
         }
         if trimmed.starts_with("<!--") && trimmed.contains(":END") {
@@ -2630,8 +2837,9 @@ fn extract_facts_from_doc(
 
         let category = classify_fact_category(&current_heading, &cleaned);
         let title = make_concise_title(&cleaned, &current_heading);
-        let dedup_key = title.to_ascii_lowercase();
-        if !seen_titles.insert(dedup_key) {
+        // Key dedup by full normalized line content (NOT 56-char truncated title!) to prevent prefix collisions (FM-2).
+        let content_norm = cleaned.to_ascii_lowercase();
+        if !seen_contents.insert(content_norm.clone()) {
             continue;
         }
 
@@ -2676,12 +2884,26 @@ fn extract_facts_from_doc(
             script_re,
         );
 
+        // Content-anchored deterministic ID (immune to line shifts above! — FM-5).
+        // Also check legacy line-based ID so previously pinned/dismissed user state stays honored.
+        let occ_key = format!("{}:{}:{}", doc.path, current_heading, content_norm);
+        let occ_seq = {
+            let c = content_occurrences.entry(occ_key.clone()).or_insert(0);
+            let cur = *c;
+            *c += 1;
+            cur
+        };
         let id = format!(
+            "fact-{}",
+            stable_hash(&format!("{occ_key}:{occ_seq}"))
+        );
+        let legacy_id = format!(
             "fact-{}",
             stable_hash(&format!("{}:{}:{}", doc.path, line_num, title))
         );
-        let pinned = user_state.pinned_ids.contains(&id);
-        let dismissed = user_state.dismissed_ids.contains(&id);
+        let pinned = user_state.pinned_ids.contains(&id) || user_state.pinned_ids.contains(&legacy_id);
+        let dismissed =
+            user_state.dismissed_ids.contains(&id) || user_state.dismissed_ids.contains(&legacy_id);
 
         // Build ±2 line surrounding context snippet for instant drawer verification
         let start = idx.saturating_sub(2);
@@ -2734,26 +2956,33 @@ fn extract_facts_from_doc(
             importance,
             editable,
             suggested_fix,
+            raw_line: Some(all_lines[idx].to_string()),
+            file_sha256: Some(doc_sha256.clone()),
         });
     }
 
-    // Keep top-scoring facts per document (instruction files keep up to 14, docs up to 8)
-    out.sort_by(|a, b| {
+    // Separate active vs dismissed BEFORE applying per_doc_cap so dismissed alerts NEVER starve active rules (FM-1)!
+    let (mut active, mut dismissed_list): (Vec<MemoryFact>, Vec<MemoryFact>) =
+        out.into_iter().partition(|f| !f.dismissed);
+
+    active.sort_by(|a, b| {
         status_priority(&a.status)
             .cmp(&status_priority(&b.status))
             .then(b.importance.cmp(&a.importance))
     });
     let per_doc_cap = if is_global {
-        if doc.is_historical_archive { 2 } else { 6 }
+        if doc.is_historical_archive { 2 } else { 8 }
     } else if doc.kind == "instruction" {
-        14
+        20
     } else if doc.is_historical_archive {
         4
     } else {
-        8
+        10
     };
-    out.truncate(per_doc_cap);
-    out
+    active.truncate(per_doc_cap);
+    dismissed_list.truncate(12);
+    active.extend(dismissed_list);
+    active
 }
 
 fn compute_fact_importance(doc: &RawSourceDoc, heading: &str, category: &str, text: &str) -> u8 {
@@ -2780,6 +3009,10 @@ fn compute_fact_importance(doc: &RawSourceDoc, heading: &str, category: &str, te
         score = score.saturating_add(6);
     }
     score
+}
+
+pub(crate) fn describes_expected_absent_path_pub(text: &str) -> bool {
+    describes_expected_absent_path(text)
 }
 
 fn describes_expected_absent_path(text: &str) -> bool {
@@ -2875,7 +3108,12 @@ fn evaluate_fact_grounding(
         );
     }
 
-    if let Some(cap) = script_re.captures(text) {
+    for cap in script_re.captures_iter(text) {
+        let Some(m0) = cap.get(0) else { continue };
+        // Never flag or invert negated/prohibition commands like "禁止运行 npm run build" (FM-2).
+        if is_command_negated_in_line(text, m0.start(), m0.end()) {
+            continue;
+        }
         let mentioned_pm = cap
             .get(1)
             .map(|m| m.as_str().to_ascii_lowercase())
@@ -3150,19 +3388,8 @@ fn contains_keyword_bounded(haystack_lc: &str, kw: &str) -> bool {
             true
         };
         if left_ok && right_ok {
-            // Check local prefix (~24 bytes before match) for negation like "禁止 npm run", "无需 npm install", "avoid yarn"
-            let mut prefix_start = pos.saturating_sub(28);
-            while prefix_start > 0 && !haystack_lc.is_char_boundary(prefix_start) {
-                prefix_start -= 1;
-            }
-            let prefix = &haystack_lc[prefix_start..pos];
-            let negated = [
-                "禁止", "不要", "勿用", "无需", "而非", "避免", "不用", "不得",
-                "never ", "avoid ", "don't ", "do not ", "instead of ", "not ", "no ",
-            ]
-            .iter()
-            .any(|neg| prefix.contains(neg));
-            if !negated {
+            // Check BOTH local prefix AND suffix for negation ("禁止 npm run", "SQLite 已废弃", "deprecated") (FM-2).
+            if !is_command_negated_in_line(haystack_lc, pos, end) {
                 return true;
             }
         }
@@ -3171,9 +3398,19 @@ fn contains_keyword_bounded(haystack_lc: &str, kw: &str) -> bool {
     false
 }
 
+fn is_authoritative_conflict_source(f: &MemoryFact, archive_source_ids: &HashSet<String>) -> bool {
+    if f.dismissed || archive_source_ids.contains(&f.source_id) {
+        return false;
+    }
+    // Exclude passive/ephemeral chat session logs from overriding curated instruction/project docs (FM-2/FM-3).
+    matches!(f.source_kind.as_str(), "instruction" | "doc" | "claude_memory")
+        && !f.source_label.starts_with("会话 ·")
+}
+
 fn detect_cross_doc_conflicts(
     facts: &mut [MemoryFact],
     package_managers: &HashSet<String>,
+    archive_source_ids: &HashSet<String>,
 ) -> Vec<MemoryConflict> {
     let mut conflicts = Vec::new();
     let is_hybrid_pm = package_managers.len() > 1;
@@ -3188,26 +3425,37 @@ fn detect_cross_doc_conflicts(
             continue;
         }
         let matches_side = |text_lc: &str, kws: &[&str]| kws.iter().any(|k| contains_keyword_bounded(text_lc, k));
-        let left_idx = facts.iter().position(|f| {
-            if f.dismissed {
-                return false;
-            }
-            let lc = f.detail.to_ascii_lowercase();
-            // Skip comparative sentences mentioning both sides (e.g. "Postgres/DuckDB ... SQLite 亦可承载")
-            matches_side(&lc, left_kw) && !matches_side(&lc, right_kw)
-        });
-        let right_idx = facts.iter().position(|f| {
-            if f.dismissed
-                || Some(f.source_id.as_str()) == left_idx.map(|i| facts[i].source_id.as_str())
-            {
-                return false;
-            }
-            let lc = f.detail.to_ascii_lowercase();
-            matches_side(&lc, right_kw) && !matches_side(&lc, left_kw)
-        });
+        let mut left_indices: Vec<usize> = Vec::new();
+        let mut right_indices: Vec<usize> = Vec::new();
+        let mut seen_left_src: HashSet<&str> = HashSet::new();
+        let mut seen_right_src: HashSet<&str> = HashSet::new();
 
-        if let (Some(li), Some(ri)) = (left_idx, right_idx) {
-            if li != ri {
+        for (i, f) in facts.iter().enumerate() {
+            if !is_authoritative_conflict_source(f, archive_source_ids) {
+                continue;
+            }
+            // Match against untruncated `raw_line` (fallback `detail`) so suffix negations past 220 chars aren't clipped.
+            let lc = f
+                .raw_line
+                .as_deref()
+                .unwrap_or(&f.detail)
+                .to_ascii_lowercase();
+            let has_left = matches_side(&lc, left_kw);
+            let has_right = matches_side(&lc, right_kw);
+            if has_left && !has_right && seen_left_src.insert(f.source_id.as_str()) {
+                left_indices.push(i);
+            } else if has_right && !has_left && seen_right_src.insert(f.source_id.as_str()) {
+                right_indices.push(i);
+            }
+        }
+
+        // Report ALL distinct conflicting source pairs per topic (up to 6) rather than stopping at the first pair (FM-1).
+        let mut topic_pairs_found = 0usize;
+        'pairs: for &li in &left_indices {
+            for &ri in &right_indices {
+                if li == ri || facts[li].source_id == facts[ri].source_id {
+                    continue;
+                }
                 facts[li].status = "conflict".into();
                 facts[ri].status = "conflict".into();
                 facts[li].confidence = "AMBIGUOUS".into();
@@ -3227,6 +3475,10 @@ fn detect_cross_doc_conflicts(
                     right_claim: right.title.clone(),
                     explanation: (*explanation).into(),
                 });
+                topic_pairs_found += 1;
+                if topic_pairs_found >= 6 {
+                    break 'pairs;
+                }
             }
         }
     }
@@ -3802,49 +4054,76 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         return Err(CageError::NotFound("当前项目未发现可供提炼的记忆或文档文件。".into()));
     }
 
+    // Prioritize authoritative instruction/doc sources first, assign integer IDs, and use a 3000-char window (FM-1/FM-4).
+    let mut ranked_sources: Vec<&MemorySourceItem> = detail.sources.iter().collect();
+    ranked_sources.sort_by_key(|s| match s.kind.as_str() {
+        "instruction" => 0u8,
+        "doc" => 1u8,
+        "claude_memory" => 2u8,
+        _ => 3u8,
+    });
+    let mut indexed_sources: Vec<(usize, &MemorySourceItem)> = Vec::new();
     let mut doc_snippets = String::new();
-    for s in detail.sources.iter().take(8) {
+    for s in ranked_sources.into_iter().take(10) {
         if let Ok(txt) = fs::read_to_string(&s.path) {
-            let excerpt: String = txt.chars().take(1400).collect();
+            // Skip raw JSONL transcripts which waste prompt tokens on JSON framing.
+            if s.path.ends_with(".jsonl") {
+                continue;
+            }
+            let idx = indexed_sources.len() + 1;
+            indexed_sources.push((idx, s));
+            let excerpt: String = txt.chars().take(3000).collect();
+            let updated = s.updated_at.as_deref().unwrap_or("未知");
             doc_snippets.push_str(&format!(
-                "\n--- 来源: {} ({}) ---\n{}\n",
-                s.title, s.agent_label, excerpt
+                "\n--- [source_id={idx}] 来源: {} ({}, 更新时间: {}) ---\n{}\n",
+                s.title, s.agent_label, updated, excerpt
             ));
         }
     }
     if doc_snippets.trim().is_empty() {
-        for f in detail.facts.iter().take(20) {
+        // NEVER feed prior cached `origin == "llm"` facts back into the LLM (prevents self-reinforcing echo loop — FM-3).
+        for f in detail.facts.iter().filter(|f| f.origin != "llm" && !f.dismissed).take(24) {
             doc_snippets.push_str(&format!("- [{}] {}: {}\n", f.source_label, f.title, f.detail));
         }
     }
 
     let system_prompt = r#"你是严谨的代码库「项目记忆审计与关键事实提炼专家」。
-根据提供的【仓库真实锚点】和【项目记忆/文档节选】，提炼出最核心的 6~12 条「关键记忆」，并主动发现隐藏的幻觉、过期结论或文档间语义冲突。
-严格输出合法 JSON（不要 markdown 代码块包裹，不要额外解释），格式如下：
+根据提供的【仓库真实锚点】、【文档更新时间与最新提交时间】和【带编号的项目记忆/文档节选】，提炼出最核心的 6~12 条「关键记忆」，并主动发现隐藏的幻觉、过期结论或文档间语义冲突。
+认知克制红线：
+- 对核心工程约束（constraint）与已确认规范，只有在仓库真实锚点或更新文档给出确凿反证时才判定为 hallucinated / conflict / stale，禁止凭猜测降级。
+- 严格区分正式规范与一次性临时方案或历史归档。
+- 严格按以下字段顺序输出合法 JSON（每条事实先输出 `evidence` 推理依据再输出 `status` 裁决，并用整数 `source_id` 锚定来源，不要 markdown 代码块包裹）：
 {
-  "summary": "2句话高度概括项目核心架构与当前最需要人工注意的记忆漂移风险",
   "facts": [
     {
+      "source_id": 1,
+      "source_label": "对应来源文件名",
       "category": "constraint|architecture|decision|gotcha|command",
       "title": "不超过28字的精炼关键记忆标题",
       "detail": "不超过120字的清晰说明",
-      "source_label": "对应来源文件名",
+      "evidence": "先写推理依据：结合仓库真实路径/依赖/更新时间说明核验结果",
       "status": "verified|stale|hallucinated|conflict",
-      "evidence": "简明说明为什么判定为有效/过期/幻觉/冲突",
       "referenced_paths": ["如有提及的具体仓库相对路径则填入，否则空数组"],
       "fix_prompt": "若为 hallucinated/conflict/stale，给出一句可直接发给 AI 的精准纠偏指令，否则 null"
     }
-  ]
+  ],
+  "summary": "2句话高度概括项目核心架构与当前最需要人工注意的记忆漂移风险"
 }"#;
 
+    let last_commit_str = detail
+        .truth_anchor
+        .last_commit_at
+        .as_deref()
+        .unwrap_or("未知");
     let user_prompt = format!(
-        "项目名称: {}\n仓库真实锚点:\n- 技术栈: {:?}\n- 包管理器: {:?}\n- 顶层目录: {:?}\n- 近期高频改动目录: {:?}\n- 真实文件总数: {}\n\n记忆文档节选:\n{}",
+        "项目名称: {}\n仓库真实锚点:\n- 技术栈: {:?}\n- 包管理器: {:?}\n- 顶层目录: {:?}\n- 近期高频改动目录: {:?}\n- 真实文件总数: {}\n- 仓库最新提交时间: {}\n\n记忆文档节选:\n{}",
         detail.summary.name,
         detail.truth_anchor.tech_stack,
         detail.truth_anchor.package_manager,
         detail.truth_anchor.top_dirs,
         detail.truth_anchor.recent_hot_dirs,
         detail.truth_anchor.real_files_count,
+        last_commit_str,
         doc_snippets
     );
 
@@ -3859,14 +4138,14 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
 
     let mut llm_facts = Vec::new();
     if let Some(arr) = parsed.get("facts").and_then(|v| v.as_array()) {
-        for (i, item) in arr.iter().take(16).enumerate() {
+        for item in arr.iter().take(16) {
             let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
             if title.is_empty() {
                 continue;
             }
             let detail_txt = item.get("detail").and_then(|v| v.as_str()).unwrap_or(title).trim();
             let category = item.get("category").and_then(|v| v.as_str()).unwrap_or("architecture");
-            let source_label = item
+            let source_label_raw = item
                 .get("source_label")
                 .and_then(|v| v.as_str())
                 .unwrap_or("AI 综合提炼");
@@ -3893,13 +4172,32 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                 })
                 .unwrap_or_default();
 
-            let matched_src = detail
-                .sources
-                .iter()
-                .find(|s| s.title.contains(source_label) || source_label.contains(&s.title));
+            let matched_src = item
+                .get("source_id")
+                .and_then(|v| v.as_u64())
+                .and_then(|sid| {
+                    indexed_sources
+                        .iter()
+                        .find(|(idx, _)| *idx == sid as usize)
+                        .map(|(_, s)| *s)
+                })
+                .or_else(|| {
+                    detail
+                        .sources
+                        .iter()
+                        .find(|s| s.title.contains(source_label_raw) || source_label_raw.contains(&s.title))
+                });
+            let resolved_label = matched_src
+                .map(|s| s.title.as_str())
+                .unwrap_or(source_label_raw);
 
+            // Content-anchored LLM fact ID (no array index coupling — FM-5).
             llm_facts.push(MemoryFact {
-                id: format!("llm-{}-{}", detail.summary.id, stable_hash(&format!("{i}:{title}"))),
+                id: format!(
+                    "llm-{}-{}",
+                    detail.summary.id,
+                    stable_hash(&format!("{resolved_label}:{}", title.to_ascii_lowercase()))
+                ),
                 category: category.into(),
                 title: title.into(),
                 detail: detail_txt.into(),
@@ -3907,7 +4205,7 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                     .map(|s| s.id.clone())
                     .unwrap_or_else(|| detail.sources[0].id.clone()),
                 source_kind: "llm".into(),
-                source_label: format!("AI 提炼 · {source_label}"),
+                source_label: format!("AI 提炼 · {resolved_label}"),
                 source_path: matched_src
                     .map(|s| s.path.clone())
                     .unwrap_or_else(|| detail.summary.path.clone()),
@@ -3925,6 +4223,8 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                 importance: 95,
                 editable: false,
                 suggested_fix: None,
+                raw_line: None,
+                file_sha256: None,
             });
         }
     }
@@ -3934,19 +4234,24 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
     } else {
         format!("{} / {}", completion.provider_name, completion.model_id)
     };
+    let source_fp = if !detail.summary.is_global {
+        let p = PathBuf::from(&detail.summary.path);
+        p.is_dir().then(|| project_cache_fingerprint(&p))
+    } else {
+        None
+    };
     let cache = CachedLlmDistill {
         project_id: detail.summary.id.clone(),
         distilled_at: Utc::now().to_rfc3339(),
         model: model_label,
         summary: summary_text,
         facts: llm_facts,
+        source_fingerprint: source_fp,
     };
 
     if let Some(cp) = llm_cache_path(&detail.summary.id) {
-        if let Some(parent) = cp.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&cp, format!("{}\n", serde_json::to_string_pretty(&cache)?))?;
+        let body = format!("{}\n", serde_json::to_string_pretty(&cache)?);
+        atomic_write_text(&cp, &body)?;
     }
 
     invalidate_memory_cache();
@@ -4333,5 +4638,123 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_drift() {
+        let base = std::env::temp_dir().join(format!("cage_mem_adv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("docs/plans")).unwrap();
+
+        // Lock repo strictly to pnpm
+        fs::write(base.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
+        fs::write(
+            base.join("package.json"),
+            r#"{"name":"demo","scripts":{"build":"vite build","test":"vitest"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            base.join("src/engine.rs"),
+            "pub struct ActiveEngine { pub ready: bool }\npub fn active_engine_boot() -> bool { true }\n",
+        )
+        .unwrap();
+
+        // AGENTS.md:
+        // 1. Negated PM command MUST NOT be flagged hallucinated (FM-2)
+        // 2. Existing file + existing symbol MUST stay verified (FM-8)
+        // 3. Existing file + DELETED symbol MUST be flagged hallucinated (FM-8)
+        // 4. Positive PostgreSQL decision (suffix-negated SQLite in sibling doc & archive plan MUST NOT conflict)
+        let agents_v1 = "\
+# 项目约定
+- 禁止运行 `npm run build`，打包构建统一使用 `pnpm run build`。
+- 启动入口在 `src/engine.rs` 的 `active_engine_boot()` 中完成初始化。
+- 调度逻辑依赖 `src/engine.rs` 的 `removed_legacy_handler()` 进行分发。
+- 生产核心数据库统一使用 PostgreSQL 存储业务数据。
+";
+        fs::write(base.join("AGENTS.md"), agents_v1).unwrap();
+        // Sibling doc with suffix negation ("SQLite 已废弃") + archive plan mentioning SQLite:
+        fs::write(
+            base.join("CLAUDE.md"),
+            "# Claude\n- 早期 SQLite 已废弃，所有业务迁移至 PostgreSQL。\n",
+        )
+        .unwrap();
+        fs::write(
+            base.join("docs/plans/v0-legacy-plan.md"),
+            "# Legacy Plan\n- 历史草案曾打算采用 SQLite 本地存储。\n",
+        )
+        .unwrap();
+
+        let p = base.display().to_string();
+        let d1 = inspect_project_memory_fresh(&p).unwrap();
+
+        // 1. Negated npm command stays non-hallucinated
+        let neg_fact = d1
+            .facts
+            .iter()
+            .find(|f| f.detail.contains("禁止运行"))
+            .expect("negated rule extracted");
+        assert_ne!(
+            neg_fact.status, "hallucinated",
+            "negated command must not be flagged hallucinated: {:?}",
+            neg_fact
+        );
+        assert!(neg_fact.raw_line.as_deref().is_some_and(|l| l.contains("禁止运行")));
+        assert!(neg_fact.file_sha256.is_some());
+
+        // 2. Existing symbol stays verified, deleted symbol triggers symbol-level hallucination!
+        let ok_sym = d1
+            .facts
+            .iter()
+            .find(|f| f.detail.contains("active_engine_boot"))
+            .expect("ok symbol fact extracted");
+        assert_eq!(ok_sym.status, "verified", "existing symbol must stay verified: {ok_sym:?}");
+
+        let bad_sym = d1
+            .facts
+            .iter()
+            .find(|f| f.detail.contains("removed_legacy_handler"))
+            .expect("missing symbol fact extracted");
+        assert_eq!(
+            bad_sym.status, "hallucinated",
+            "missing symbol inside existing file must be flagged hallucinated: {bad_sym:?}"
+        );
+        assert!(
+            bad_sym.evidence.contains("符号级漂移告警"),
+            "expected symbol drift evidence, got: {}",
+            bad_sym.evidence
+        );
+
+        // 3. Suffix-negated CLAUDE.md and archived docs/plans/* must NOT trigger false conflict!
+        assert!(
+            d1.conflicts.is_empty(),
+            "suffix negation & archive plan must not cause false conflict, got: {:?}",
+            d1.conflicts
+        );
+
+        // 4. Content-anchored fact.id stability across line shifts (FM-5):
+        let orig_pg_id = d1
+            .facts
+            .iter()
+            .find(|f| f.detail.contains("PostgreSQL"))
+            .unwrap()
+            .id
+            .clone();
+        let agents_v2 = format!("# 项目约定\n- 顶部新增第一行说明文档规范。\n- 顶部新增第二行说明构建规范。\n{}", &agents_v1["# 项目约定\n".len()..]);
+        fs::write(base.join("AGENTS.md"), agents_v2).unwrap();
+        let d2 = inspect_project_memory_fresh(&p).unwrap();
+        let shifted_pg_id = d2
+            .facts
+            .iter()
+            .find(|f| f.detail.contains("PostgreSQL"))
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(
+            orig_pg_id, shifted_pg_id,
+            "inserting lines above must NOT change content-anchored fact.id"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

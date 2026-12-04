@@ -206,6 +206,18 @@ fn format_cmd(proc_info: &sysinfo::Process) -> String {
         .join(" ")
 }
 
+static ORPHANS_CACHE: crate::cache::SingleFlightTtlCache<Vec<OrphanProcess>> =
+    crate::cache::SingleFlightTtlCache::new();
+
+pub fn invalidate_orphans_cache() {
+    ORPHANS_CACHE.invalidate();
+}
+
+/// Cached single-flight orphan scan sharing results across concurrent Overview/Popover/Watcher calls.
+pub fn scan_orphan_processes_cached(ttl: Duration) -> Vec<OrphanProcess> {
+    (*ORPHANS_CACHE.get_or_load(ttl, false, scan_orphan_processes)).clone()
+}
+
 pub fn scan_orphan_processes() -> Vec<OrphanProcess> {
     let mut sys = System::new();
     let refresh = ProcessRefreshKind::nothing()
@@ -390,6 +402,8 @@ pub fn cleanup_orphan_processes(
             skipped.len()
         )
     };
+
+    invalidate_orphans_cache();
 
     Ok(OrphanCleanupResult {
         dry_run: false,

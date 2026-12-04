@@ -69,7 +69,7 @@ fn is_lockfile(path: &str) -> bool {
     )
 }
 
-fn is_forbidden_credential_file(path: &str) -> Option<&'static str> {
+pub(crate) fn is_forbidden_credential_file(path: &str) -> Option<&'static str> {
     let lower = path.to_ascii_lowercase();
     let fname = Path::new(&lower)
         .file_name()
@@ -103,14 +103,35 @@ fn is_forbidden_credential_file(path: &str) -> Option<&'static str> {
 }
 
 fn load_cageignore_patterns(root: &Path) -> Vec<String> {
+    use std::io::Read;
+    const MAX_CAGEIGNORE_BYTES: u64 = 64 * 1024;
     let p = root.join(".cageignore");
-    let Ok(raw) = fs::read_to_string(&p) else {
+    let Ok(meta) = fs::symlink_metadata(&p) else {
         return Vec::new();
     };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CAGEIGNORE_BYTES {
+        return Vec::new();
+    }
+    let Ok(f) = fs::File::open(&p) else {
+        return Vec::new();
+    };
+    let mut raw = String::new();
+    if f.take(MAX_CAGEIGNORE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_CAGEIGNORE_BYTES
+    {
+        return Vec::new();
+    }
     raw.lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .map(|l| l.trim_start_matches("./").to_string())
+        // Never allow catch-all wildcard patterns (`*`, `**`, `**/*`, `/*`) to disable secret scanning
+        .filter(|l| {
+            let stripped = l.trim_matches(|c| matches!(c, '*' | '/' | '.'));
+            !stripped.is_empty()
+        })
         .collect()
 }
 
@@ -157,16 +178,34 @@ fn matches_cageignore(path: &str, patterns: &[String]) -> bool {
     false
 }
 
-fn parse_hunk_new_start(header: &str) -> usize {
-    // Format: `@@ -10,2 +42,5 @@`
-    if let Some(plus_idx) = header.find('+') {
-        let after = &header[plus_idx + 1..];
-        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(n) = digits.parse::<usize>() {
-            return n;
+fn parse_hunk_header(header: &str) -> (usize, usize, usize) {
+    // Format: `@@ -old_start[,old_count] +new_start[,new_count] @@`
+    let mut old_count = 1usize;
+    let mut new_start = 1usize;
+    let mut new_count = 1usize;
+    if let Some(rest) = header.strip_prefix("@@ ") {
+        let mut parts = rest.split_whitespace();
+        if let Some(old_part) = parts.next().and_then(|s| s.strip_prefix('-')) {
+            if let Some((_, cnt)) = old_part.split_once(',') {
+                if let Ok(n) = cnt.parse::<usize>() {
+                    old_count = n;
+                }
+            }
+        }
+        if let Some(new_part) = parts.next().and_then(|s| s.strip_prefix('+')) {
+            if let Some((st, cnt)) = new_part.split_once(',') {
+                if let Ok(n) = st.parse::<usize>() {
+                    new_start = n;
+                }
+                if let Ok(n) = cnt.parse::<usize>() {
+                    new_count = n;
+                }
+            } else if let Ok(n) = new_part.parse::<usize>() {
+                new_start = n;
+            }
         }
     }
-    1
+    (old_count, new_start, new_count)
 }
 
 fn is_repo_trust_sensitive_path(path: &str) -> bool {
@@ -234,8 +273,7 @@ pub fn scan_git_diff_secrets(
                     "--".into(),
                 ],
             )
-        } else {
-            let _ = staged_only;
+        } else if staged_only {
             (
                 "staged".to_string(),
                 vec![
@@ -254,9 +292,64 @@ pub fn scan_git_diff_secrets(
                     "--unified=0".into(),
                     "--no-color".into(),
                     "--no-ext-diff".into(),
+                    "--no-textconv".into(),
                     "-M".into(),
                 ],
             )
+        } else {
+            let has_head = Command::new("git")
+                .current_dir(&root)
+                .args(["rev-parse", "--verify", "HEAD"])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if has_head {
+                (
+                    "worktree".to_string(),
+                    vec![
+                        "-c".into(),
+                        "core.quotePath=false".into(),
+                        "diff".into(),
+                        "HEAD".into(),
+                        "--name-status".into(),
+                        "-M".into(),
+                    ],
+                    vec![
+                        "-c".into(),
+                        "core.quotePath=false".into(),
+                        "diff".into(),
+                        "HEAD".into(),
+                        "--unified=0".into(),
+                        "--no-color".into(),
+                        "--no-ext-diff".into(),
+                        "--no-textconv".into(),
+                        "-M".into(),
+                    ],
+                )
+            } else {
+                (
+                    "staged".to_string(),
+                    vec![
+                        "-c".into(),
+                        "core.quotePath=false".into(),
+                        "diff".into(),
+                        "--cached".into(),
+                        "--name-status".into(),
+                        "-M".into(),
+                    ],
+                    vec![
+                        "-c".into(),
+                        "core.quotePath=false".into(),
+                        "diff".into(),
+                        "--cached".into(),
+                        "--unified=0".into(),
+                        "--no-color".into(),
+                        "--no-ext-diff".into(),
+                        "--no-textconv".into(),
+                        "-M".into(),
+                    ],
+                )
+            }
         };
 
     let ns_out = Command::new("git")
@@ -288,14 +381,11 @@ pub fn scan_git_diff_secrets(
         if path.is_empty() {
             continue;
         }
-        if is_lockfile(&path) || matches_cageignore(&path, &ignore_patterns) {
-            skipped_ignored_files += 1;
-            continue;
-        }
-        if active_files.insert(path.clone()) {
-            scanned_files += 1;
-        }
+        // Forbidden credential files (`.env`, private keys) can NEVER be suppressed by `.cageignore`
         if let Some(label) = is_forbidden_credential_file(&path) {
+            if active_files.insert(path.clone()) {
+                scanned_files += 1;
+            }
             findings.push(StagedSecretFinding {
                 file: path,
                 line: 1,
@@ -305,6 +395,64 @@ pub fn scan_git_diff_secrets(
                 masked_preview: "[FORBIDDEN_FILE]".into(),
                 kind: "forbidden_file".into(),
             });
+            continue;
+        }
+        if is_lockfile(&path) || matches_cageignore(&path, &ignore_patterns) {
+            skipped_ignored_files += 1;
+            continue;
+        }
+        if active_files.insert(path.clone()) {
+            scanned_files += 1;
+        }
+    }
+
+    // In working-tree mode (`!staged_only && base_ref.is_none()`), also inspect untracked non-ignored files
+    // for forbidden credential files (`.env`, private keys) and leaked secrets.
+    let mut untracked_secret_files: Vec<String> = Vec::new();
+    if !staged_only && base_ref.is_none() {
+        if let Ok(st_out) = Command::new("git")
+            .current_dir(&root)
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ])
+            .output()
+        {
+            if st_out.status.success() {
+                for raw in st_out.stdout.split(|b| *b == 0) {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let path = String::from_utf8_lossy(raw).to_string();
+                    if let Some(label) = is_forbidden_credential_file(&path) {
+                        if active_files.insert(path.clone()) {
+                            scanned_files += 1;
+                        }
+                        findings.push(StagedSecretFinding {
+                            file: path,
+                            line: 1,
+                            rule_id: "CAGE-GATE-FILE".into(),
+                            label: label.into(),
+                            severity: Severity::Critical,
+                            masked_preview: "[FORBIDDEN_FILE]".into(),
+                            kind: "forbidden_file".into(),
+                        });
+                        continue;
+                    }
+                    if is_lockfile(&path) || matches_cageignore(&path, &ignore_patterns) {
+                        skipped_ignored_files += 1;
+                        continue;
+                    }
+                    if active_files.insert(path.clone()) {
+                        scanned_files += 1;
+                    }
+                    untracked_secret_files.push(path);
+                }
+            }
         }
     }
 
@@ -319,55 +467,37 @@ pub fn scan_git_diff_secrets(
         )));
     }
 
-    let mut cur_file = String::new();
-    let mut skip_cur_file = false;
-    let mut cur_line = 0usize;
-    let mut in_pem_block = false;
     let mut seen_file_line: HashSet<(String, usize, String)> = HashSet::new();
+    scan_diff_text_secrets(
+        &String::from_utf8_lossy(&diff_out.stdout),
+        &ignore_patterns,
+        &mut seen_file_line,
+        &mut findings,
+    );
 
-    for raw_line in String::from_utf8_lossy(&diff_out.stdout).lines() {
-        if let Some(rest) = raw_line.strip_prefix("+++ ") {
-            in_pem_block = false;
-            if rest == "/dev/null" {
-                cur_file.clear();
-                skip_cur_file = true;
-            } else {
-                let p = rest
-                    .strip_prefix("b/")
-                    .unwrap_or(rest)
-                    .trim_matches('"')
-                    .to_string();
-                skip_cur_file = is_lockfile(&p) || matches_cageignore(&p, &ignore_patterns);
-                cur_file = p;
-            }
+    // Scan newly created untracked text files when scanning working tree (`!staged_only && base_ref.is_none()`)
+    for rel in untracked_secret_files {
+        let full = root.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 512 * 1024 {
             continue;
         }
-        if raw_line.starts_with("Binary files ") {
-            skip_cur_file = true;
-            in_pem_block = false;
+        let Ok(raw) = fs::read_to_string(&full) else {
             continue;
-        }
-        if raw_line.starts_with("@@ ") {
-            cur_line = parse_hunk_new_start(raw_line);
-            in_pem_block = false;
-            continue;
-        }
-        if skip_cur_file || cur_file.is_empty() {
-            continue;
-        }
-        if let Some(added) = raw_line.strip_prefix('+') {
-            let line_no = cur_line;
-            cur_line = cur_line.saturating_add(1);
-
-            if added.contains("cage-allow-secret") || added.contains("cage-ignore") {
+        };
+        let mut pem_open = false;
+        for (idx, line) in raw.lines().enumerate() {
+            let line_no = idx + 1;
+            if line.contains("cage-allow-secret") || line.contains("cage-ignore") {
                 continue;
             }
-
-            if added.contains("-----BEGIN ") && added.contains("PRIVATE KEY-----") {
-                in_pem_block = true;
-                if seen_file_line.insert((cur_file.clone(), line_no, "CAGE-011".into())) {
+            if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") { // cage-allow-secret
+                pem_open = true;
+                if seen_file_line.insert((rel.clone(), line_no, "CAGE-011".into())) {
                     findings.push(StagedSecretFinding {
-                        file: cur_file.clone(),
+                        file: rel.clone(),
                         line: line_no,
                         rule_id: "CAGE-011".into(),
                         label: "PEM Private Key".into(),
@@ -378,22 +508,21 @@ pub fn scan_git_diff_secrets(
                 }
                 continue;
             }
-            if in_pem_block {
-                if added.contains("-----END ") && added.contains("PRIVATE KEY-----") {
-                    in_pem_block = false;
+            if pem_open {
+                if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
+                    pem_open = false;
                 }
                 continue;
             }
-
-            for hit in scan_secret_dlp_hits(added) {
-                if seen_file_line.insert((cur_file.clone(), line_no, hit.rule_id.clone())) {
+            for hit in scan_secret_dlp_hits(line) {
+                if seen_file_line.insert((rel.clone(), line_no, hit.rule_id.clone())) {
                     let sev = if hit.rule_id == "CAGE-010" || hit.rule_id == "CAGE-011" {
                         Severity::Critical
                     } else {
                         Severity::High
                     };
                     findings.push(StagedSecretFinding {
-                        file: cur_file.clone(),
+                        file: rel.clone(),
                         line: line_no,
                         rule_id: hit.rule_id,
                         label: hit.label,
@@ -424,39 +553,54 @@ pub(crate) fn scan_diff_text_secrets(
     let mut cur_file = String::new();
     let mut skip_cur_file = false;
     let mut cur_line = 0usize;
+    let mut hunk_old_rem = 0usize;
+    let mut hunk_new_rem = 0usize;
     let mut in_pem_block = false;
 
     for raw_line in diff_text.lines() {
-        if let Some(rest) = raw_line.strip_prefix("+++ ") {
-            in_pem_block = false;
-            if rest == "/dev/null" {
-                cur_file.clear();
+        let in_hunk = hunk_old_rem > 0 || hunk_new_rem > 0;
+        if !in_hunk {
+            if let Some(rest) = raw_line.strip_prefix("+++ ") {
+                in_pem_block = false;
+                if rest == "/dev/null" {
+                    cur_file.clear();
+                    skip_cur_file = true;
+                } else {
+                    let p = rest
+                        .strip_prefix("b/")
+                        .unwrap_or(rest)
+                        .trim_matches('"')
+                        .to_string();
+                    skip_cur_file = is_lockfile(&p)
+                        || (is_forbidden_credential_file(&p).is_none()
+                            && matches_cageignore(&p, ignore_patterns));
+                    cur_file = p;
+                }
+                continue;
+            }
+            if raw_line.starts_with("Binary files ") {
                 skip_cur_file = true;
-            } else {
-                let p = rest
-                    .strip_prefix("b/")
-                    .unwrap_or(rest)
-                    .trim_matches('"')
-                    .to_string();
-                skip_cur_file = is_lockfile(&p) || matches_cageignore(&p, ignore_patterns);
-                cur_file = p;
+                in_pem_block = false;
+                continue;
+            }
+            if raw_line.starts_with("@@ ") {
+                let (oc, ns, nc) = parse_hunk_header(raw_line);
+                hunk_old_rem = oc;
+                cur_line = ns;
+                hunk_new_rem = nc;
+                in_pem_block = false;
+                continue;
             }
             continue;
         }
-        if raw_line.starts_with("Binary files ") {
-            skip_cur_file = true;
-            in_pem_block = false;
-            continue;
-        }
-        if raw_line.starts_with("@@ ") {
-            cur_line = parse_hunk_new_start(raw_line);
-            in_pem_block = false;
-            continue;
-        }
-        if skip_cur_file || cur_file.is_empty() {
+        if raw_line.starts_with('\\') {
             continue;
         }
         if let Some(added) = raw_line.strip_prefix('+') {
+            hunk_new_rem = hunk_new_rem.saturating_sub(1);
+            if skip_cur_file || cur_file.is_empty() {
+                continue;
+            }
             let line_no = cur_line;
             cur_line = cur_line.saturating_add(1);
 
@@ -504,6 +648,12 @@ pub(crate) fn scan_diff_text_secrets(
                     });
                 }
             }
+        } else if raw_line.starts_with('-') {
+            hunk_old_rem = hunk_old_rem.saturating_sub(1);
+        } else if raw_line.starts_with(' ') {
+            hunk_old_rem = hunk_old_rem.saturating_sub(1);
+            hunk_new_rem = hunk_new_rem.saturating_sub(1);
+            cur_line = cur_line.saturating_add(1);
         }
     }
 }
@@ -641,7 +791,7 @@ pub(crate) fn scan_working_tree_secrets(
             if line.contains("cage-allow-secret") || line.contains("cage-ignore") {
                 continue;
             }
-            if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
+            if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") { // cage-allow-secret
                 in_pem_block = true;
                 if seen_file_line.insert((rel.clone(), line_no, "CAGE-011".into())) {
                     findings.push(StagedSecretFinding {
@@ -710,8 +860,12 @@ fn scan_fast_broken_memory_refs(root: &Path, deleted_or_renamed: &[String]) -> V
         "AGENTS.md",
         "CLAUDE.md",
         "GEMINI.md",
+        "PROJECT_MEMORY.md",
+        "MEMORY.md",
+        "LESSONS.md",
         ".cursorrules",
         ".windsurfrules",
+        ".clinerules",
         ".github/copilot-instructions.md",
     ] {
         let p = root.join(single);
@@ -719,17 +873,19 @@ fn scan_fast_broken_memory_refs(root: &Path, deleted_or_renamed: &[String]) -> V
             doc_paths.push((single.into(), p));
         }
     }
-    let rules_dir = root.join(".cursor/rules");
-    if let Ok(rd) = fs::read_dir(&rules_dir) {
-        for ent in rd.flatten().take(30) {
-            let p = ent.path();
-            if p.is_file() {
-                let rel = p
-                    .strip_prefix(root)
-                    .unwrap_or(&p)
-                    .display()
-                    .to_string();
-                doc_paths.push((rel, p));
+    for rules_sub in [".cursor/rules", ".agent/rules"] {
+        let rules_dir = root.join(rules_sub);
+        if let Ok(rd) = fs::read_dir(&rules_dir) {
+            for ent in rd.flatten().take(30) {
+                let p = ent.path();
+                if p.is_file() {
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap_or(&p)
+                        .display()
+                        .to_string();
+                    doc_paths.push((rel, p));
+                }
             }
         }
     }
@@ -740,14 +896,29 @@ fn scan_fast_broken_memory_refs(root: &Path, deleted_or_renamed: &[String]) -> V
         let Ok(raw) = fs::read_to_string(&p) else {
             continue;
         };
-        let lower_raw = raw.to_ascii_lowercase();
-        for tgt in &targets {
-            if lower_raw.contains(tgt) && seen.insert((rel.clone(), tgt.clone())) {
-                out.push(BrokenMemoryRef {
-                    doc_path: rel.clone(),
-                    broken_target: tgt.clone(),
-                    reason: format!("{rel} 仍引用了已删除或重命名的 `{tgt}`"),
-                });
+        let mut in_code_fence = false;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                in_code_fence = !in_code_fence;
+                continue;
+            }
+            if in_code_fence || trimmed.is_empty() {
+                continue;
+            }
+            // Align with memory.rs: skip lines explicitly documenting removal/migration of a path (FM-7).
+            if crate::memory::describes_expected_absent_path_pub(trimmed) {
+                continue;
+            }
+            let lower_line = trimmed.to_ascii_lowercase();
+            for tgt in &targets {
+                if lower_line.contains(tgt) && seen.insert((rel.clone(), tgt.clone())) {
+                    out.push(BrokenMemoryRef {
+                        doc_path: rel.clone(),
+                        broken_target: tgt.clone(),
+                        reason: format!("{rel} 仍引用了已删除或重命名的 `{tgt}`"),
+                    });
+                }
             }
         }
     }

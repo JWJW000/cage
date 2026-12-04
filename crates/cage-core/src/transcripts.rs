@@ -4,7 +4,7 @@ use crate::guard::redact_secrets_in_text;
 use crate::memory_distill::strip_injected_xml_blocks;
 use crate::report::escape_html;
 use crate::{CageError, Result};
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -12,7 +12,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 const MAX_TURN_TEXT_CHARS: usize = 3_500;
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap against giant screenshot tool_result lines
@@ -95,13 +95,6 @@ struct CandidateTranscriptFile {
     agent_name: &'static str,
     path: PathBuf,
     mtime: DateTime<Utc>,
-}
-
-fn file_mtime_utc(path: &Path) -> Option<DateTime<Utc>> {
-    let mt = fs::metadata(path).ok()?.modified().ok()?;
-    let dur = mt.duration_since(UNIX_EPOCH).ok()?;
-    Utc.timestamp_opt(dur.as_secs() as i64, dur.subsec_nanos())
-        .single()
 }
 
 fn anonymize_home_paths(text: &str) -> String {
@@ -232,22 +225,27 @@ fn collect_transcript_files(
                 } else if meta.is_file()
                     && p.extension().and_then(|e| e.to_str()) == Some(ext)
                 {
+                    // Fast pre-cutoff mtime check BEFORE canonicalize/re-stat
+                    let Some(mt) = meta.modified().ok().map(DateTime::<Utc>::from) else {
+                        continue;
+                    };
+                    if let Some(c) = cutoff {
+                        if mt < c {
+                            continue;
+                        }
+                    }
                     let Ok(canon_p) = fs::canonicalize(&p) else {
                         continue;
                     };
                     if !canon_p.starts_with(&canon_root) {
                         continue;
                     }
-                    if let Some(mt) = file_mtime_utc(&canon_p) {
-                        if cutoff.is_none_or(|c| mt >= c) {
-                            files.push(CandidateTranscriptFile {
-                                agent_id,
-                                agent_name,
-                                path: canon_p,
-                                mtime: mt,
-                            });
-                        }
-                    }
+                    files.push(CandidateTranscriptFile {
+                        agent_id,
+                        agent_name,
+                        path: canon_p,
+                        mtime: mt,
+                    });
                 }
             }
         }
@@ -265,7 +263,9 @@ fn collect_transcript_files(
     }
 
     files.sort_by_key(|a| std::cmp::Reverse(a.mtime));
-    files.truncate(350);
+    // Keep up to 1500 files when unfiltered so older sessions remain resolvable by ID/handoff
+    let cap = if cutoff.is_none() { 1500 } else { 500 };
+    files.truncate(cap);
     files
 }
 

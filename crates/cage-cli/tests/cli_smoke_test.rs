@@ -1670,3 +1670,185 @@ fn cli_m5_security_remediation_diff_path_redaction_and_preset_validation() {
         .unwrap();
     assert!(!bad_agent_out.status.success());
 }
+
+#[test]
+fn cli_wave5_checkpoint_trace_doctor_diet_and_policy_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    let repo = home.path.join("wave5_repo");
+    fs::create_dir_all(repo.join("dist")).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@cage.local"]);
+    git(&["config", "user.name", "Cage Test"]);
+    fs::write(repo.join("README.md"), "# Wave 5\n").unwrap();
+    fs::write(repo.join("app.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // 1. Shadow checkpoint create -> modify -> diff -> restore (creates pre-restore safety snapshot)
+    let cp_create = Command::new(bin)
+        .args([
+            "checkpoint",
+            "create",
+            &repo.display().to_string(),
+            "--label",
+            "baseline",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(
+        cp_create.status.success(),
+        "checkpoint create failed: {}",
+        String::from_utf8_lossy(&cp_create.stderr)
+    );
+    let cp_json: serde_json::Value = serde_json::from_slice(&cp_create.stdout).unwrap();
+    let cp_id = cp_json["checkpoint"]["id"].as_str().unwrap().to_string();
+
+    fs::write(repo.join("app.rs"), "pub fn v() -> u32 { 999 }\n").unwrap();
+
+    let cp_diff = Command::new(bin)
+        .args([
+            "checkpoint",
+            "diff",
+            &cp_id,
+            "--path",
+            &repo.display().to_string(),
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(cp_diff.status.success());
+    let diff_j: serde_json::Value = serde_json::from_slice(&cp_diff.stdout).unwrap();
+    assert!(diff_j["patch"].as_str().unwrap().contains("999"));
+
+    let cp_restore = Command::new(bin)
+        .args([
+            "checkpoint",
+            "restore",
+            &cp_id,
+            "--path",
+            &repo.display().to_string(),
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(cp_restore.status.success());
+    let rest_j: serde_json::Value = serde_json::from_slice(&cp_restore.stdout).unwrap();
+    assert!(rest_j["safety_checkpoint_id"].as_str().is_some());
+    assert!(fs::read_to_string(repo.join("app.rs")).unwrap().contains("1"));
+
+    // 2. PostToolUseFailure hook loop-breaker -> `cage trace --json` detects runaway loop
+    let fail_payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": { "command": "cargo test --broken" },
+        "error": "compilation failed"
+    })
+    .to_string();
+    let mut saw_system_msg = false;
+    for _ in 0..4 {
+        let mut child = Command::new(bin)
+            .args(["hook", "PostToolUseFailure"])
+            .env("HOME", &home.path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().unwrap();
+            stdin.write_all(fail_payload.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        if String::from_utf8_lossy(&out.stdout).contains("systemMessage") {
+            saw_system_msg = true;
+        }
+    }
+    assert!(saw_system_msg, "expected loop-breaker systemMessage after 4 identical failures");
+
+    let trace_out = Command::new(bin)
+        .args(["trace", "--hours", "1", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(trace_out.status.success());
+    let trace_j: serde_json::Value = serde_json::from_slice(&trace_out.stdout).unwrap();
+    assert!(trace_j["total_calls"].as_u64().unwrap() >= 4);
+    assert!(!trace_j["loop_alerts"].as_array().unwrap().is_empty());
+
+    // 3. Doctor JSON check
+    let doc_out = Command::new(bin)
+        .args(["doctor", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(doc_out.status.success());
+    let doc_j: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert!(doc_j["score"].as_u64().unwrap() <= 100);
+    assert!(doc_j["checks"].as_array().unwrap().len() >= 8);
+
+    // 4. Context Diet & `.claudeignore` generation
+    fs::write(repo.join("dist/huge.min.js"), vec![b'x'; 600 * 1024]).unwrap();
+    let diet_out = Command::new(bin)
+        .args([
+            "diet",
+            &repo.display().to_string(),
+            "--write-claudeignore",
+            "--json",
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(diet_out.status.success());
+    assert!(repo.join(".claudeignore").is_file());
+
+    // 5. Trust-Gated Repo Policy (.cage.toml): untrusted strips relaxations; trust unlocks
+    fs::write(
+        repo.join(".cage.toml"),
+        "[sandbox]\nprofile = \"strict\"\nallowed_write_paths = [\"/tmp/extra\"]\n[guard]\nblocked_command_patterns = [\"terraform destroy\"]\n",
+    )
+    .unwrap();
+    let pol_show = Command::new(bin)
+        .args(["policy", "show", &repo.display().to_string(), "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(pol_show.status.success());
+    let pol_j: serde_json::Value = serde_json::from_slice(&pol_show.stdout).unwrap();
+    assert_eq!(pol_j["trust_state"], "untrusted");
+    assert!(pol_j["effective_policy"]["allowed_write_paths"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        pol_j["effective_policy"]["blocked_command_patterns"][0],
+        "terraform destroy"
+    );
+
+    let pol_trust = Command::new(bin)
+        .args(["policy", "trust", &repo.display().to_string(), "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(pol_trust.status.success());
+    let pol_tj: serde_json::Value = serde_json::from_slice(&pol_trust.stdout).unwrap();
+    assert_eq!(pol_tj["trust_state"], "trusted");
+    assert_eq!(
+        pol_tj["effective_policy"]["allowed_write_paths"][0],
+        "/tmp/extra"
+    );
+}

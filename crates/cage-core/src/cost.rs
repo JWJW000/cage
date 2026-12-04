@@ -883,6 +883,142 @@ impl CostScanPaths {
     }
 }
 
+fn maybe_cached_parse_batch(
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    use_cache: bool,
+    paths: &[PathBuf],
+    parser: fn(&Path, &mut Vec<UsageEvent>),
+) -> Vec<UsageEvent> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    if paths.len() <= 4 {
+        let mut out = Vec::new();
+        for p in paths {
+            out.extend(maybe_cached_parse_file(cache, use_cache, p, None, parser));
+        }
+        return out;
+    }
+
+    let mut slots: Vec<Option<Vec<UsageEvent>>> = vec![None; paths.len()];
+    let mut misses: Vec<(usize, &PathBuf, Option<SystemTime>, u64)> = Vec::new();
+
+    if use_cache {
+        let metas: Vec<(Option<SystemTime>, u64)> = paths
+            .iter()
+            .map(|p| {
+                let meta = std::fs::metadata(p).ok();
+                (
+                    meta.as_ref().and_then(|m| m.modified().ok()),
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                )
+            })
+            .collect();
+        if let Ok(guard) = cache.lock() {
+            for (idx, p) in paths.iter().enumerate() {
+                let (mtime, len) = metas[idx];
+                if let Some(entry) = guard.get(p) {
+                    if entry.len == len
+                        && entry.mtime == mtime
+                        && entry.extra_len == 0
+                        && entry.extra_mtime.is_none()
+                    {
+                        slots[idx] = Some(entry.events.clone());
+                        continue;
+                    }
+                }
+                misses.push((idx, p, mtime, len));
+            }
+        } else {
+            for (idx, p) in paths.iter().enumerate() {
+                let (mtime, len) = metas[idx];
+                misses.push((idx, p, mtime, len));
+            }
+        }
+    } else {
+        for (idx, p) in paths.iter().enumerate() {
+            misses.push((idx, p, None, 0));
+        }
+    }
+
+    if !misses.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .min(misses.len());
+        let chunk_size = misses.len().div_ceil(workers).max(1);
+        let parsed_batches: Vec<Vec<(usize, Vec<UsageEvent>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = misses
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut part = Vec::with_capacity(chunk.len());
+                        for &(idx, p, _, _) in chunk {
+                            let mut evs = Vec::new();
+                            parser(p, &mut evs);
+                            part.push((idx, evs));
+                        }
+                        part
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+        let mut parsed_by_slot: Vec<(usize, Vec<UsageEvent>)> =
+            Vec::with_capacity(misses.len());
+        for batch in parsed_batches {
+            parsed_by_slot.extend(batch);
+        }
+
+        if use_cache {
+            if let Ok(mut guard) = cache.lock() {
+                const MAX_JSONL_CACHE_ENTRIES: usize = 2048;
+                let miss_meta: HashMap<usize, (&PathBuf, Option<SystemTime>, u64)> = misses
+                    .iter()
+                    .map(|&(idx, p, mtime, len)| (idx, (p, mtime, len)))
+                    .collect();
+                for (idx, evs) in &parsed_by_slot {
+                    if let Some(&(p, mtime, len)) = miss_meta.get(idx) {
+                        if guard.len() >= MAX_JSONL_CACHE_ENTRIES && !guard.contains_key(p) {
+                            if let Some(evict_key) = guard
+                                .iter()
+                                .min_by_key(|(_, v)| v.mtime)
+                                .map(|(k, _)| k.clone())
+                            {
+                                guard.remove(&evict_key);
+                            }
+                        }
+                        guard.insert(
+                            p.clone(),
+                            CachedJsonlFile {
+                                mtime,
+                                len,
+                                extra_mtime: None,
+                                extra_len: 0,
+                                events: evs.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        for (idx, evs) in parsed_by_slot {
+            slots[idx] = Some(evs);
+        }
+    }
+
+    let mut out = Vec::new();
+    for evs in slots.into_iter().flatten() {
+        out.extend(evs);
+    }
+    out
+}
+
 fn maybe_cached_parse_file<F>(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
     use_cache: bool,
@@ -1011,6 +1147,7 @@ pub(crate) fn load_events_from_scan_with_cache(
     // 1. Claude Code (~/.claude/projects/**/*.jsonl)
     if let Some(dir) = scan.claude_dir.as_deref() {
         if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut claude_paths = Vec::new();
             for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if !entry.file_type().is_symlink()
@@ -1018,17 +1155,19 @@ pub(crate) fn load_events_from_scan_with_cache(
                     && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
                 {
                     if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_claude_jsonl));
+                        claude_paths.push(canon_p);
                     }
                 }
             }
+            files_scanned += claude_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &claude_paths, parse_claude_jsonl));
         }
     }
 
     // 2. Codex CLI (~/.codex/sessions/**/*.jsonl)
     if let Some(dir) = scan.codex_dir.as_deref() {
         if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut codex_paths = Vec::new();
             for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if !entry.file_type().is_symlink()
@@ -1036,17 +1175,19 @@ pub(crate) fn load_events_from_scan_with_cache(
                     && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
                 {
                     if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_codex_jsonl));
+                        codex_paths.push(canon_p);
                     }
                 }
             }
+            files_scanned += codex_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &codex_paths, parse_codex_jsonl));
         }
     }
 
     // 3. Pi / Oh-My-Pi (~/.omp/agent/sessions/**/*.jsonl, ~/.pi/agent/sessions/**/*.jsonl)
     for dir in &scan.omp_dirs {
         if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut omp_paths = Vec::new();
             for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 if !entry.file_type().is_symlink()
@@ -1054,11 +1195,12 @@ pub(crate) fn load_events_from_scan_with_cache(
                     && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
                 {
                     if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_omp_jsonl));
+                        omp_paths.push(canon_p);
                     }
                 }
             }
+            files_scanned += omp_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &omp_paths, parse_omp_jsonl));
         }
     }
 
@@ -1186,6 +1328,7 @@ pub(crate) fn load_events_from_scan_with_cache(
     // 11. Gemini CLI (~/.gemini/tmp/**/chats/session-*.json)
     if let Some(dir) = scan.gemini_dir.as_deref() {
         if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut gemini_paths = Vec::new();
             for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(4).into_iter().filter_map(|e| e.ok()) {
                 let p = entry.path();
                 let is_chat_json = !entry.file_type().is_symlink()
@@ -1194,11 +1337,12 @@ pub(crate) fn load_events_from_scan_with_cache(
                     && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("chats");
                 if is_chat_json {
                     if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_gemini_cli_json));
+                        gemini_paths.push(canon_p);
                     }
                 }
             }
+            files_scanned += gemini_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &gemini_paths, parse_gemini_cli_json));
         }
     }
 
@@ -1735,82 +1879,132 @@ pub(crate) fn compute_active_5h_block(
     }
 }
 
+#[derive(Deserialize)]
+struct ClaudeUsageFields {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct ClaudeMessageFields<'a> {
+    #[serde(default, borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    usage: Option<ClaudeUsageFields>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeJsonlLine<'a> {
+    #[serde(default, borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "sessionId")]
+    session_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    message: Option<ClaudeMessageFields<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeCwdOnlyLine<'a> {
+    #[serde(default, borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
+}
+
 fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return,
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let fallback_project = project_name_from_claude_path(path);
     let file_session_id = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "claude-session".into());
     let mut session_cwd: Option<String> = None;
+    let mut cached_mtime: Option<DateTime<Utc>> = None;
 
     let mut dedup: HashMap<String, UsageEvent> = HashMap::new();
+    let mut line = String::new();
+    let mut line_idx = 0usize;
 
-    for (line_idx, line) in reader.lines().map_while(std::result::Result::ok).enumerate() {
-        if !line.contains("\"usage\"") && !line.contains("\"cwd\"") {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let cur_idx = line_idx;
+        line_idx += 1;
+
+        let has_usage = line.contains("\"usage\"");
+        if !has_usage {
+            if session_cwd.is_none() && line.contains("\"cwd\"") {
+                if let Ok(c) = serde_json::from_str::<ClaudeCwdOnlyLine>(&line) {
+                    if let Some(cwd) = c.cwd.as_deref() {
+                        if !cwd.is_empty() {
+                            session_cwd = Some(short_project_name(cwd));
+                        }
+                    }
+                }
+            }
             continue;
         }
-        let obj: Value = match serde_json::from_str(&line) {
+
+        let obj: ClaudeJsonlLine = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
         };
 
-        if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+        if let Some(cwd) = obj.cwd.as_deref() {
             if !cwd.is_empty() {
                 session_cwd = Some(short_project_name(cwd));
             }
         }
 
-        let msg = match obj.get("message").and_then(|v| v.as_object()) {
-            Some(m) => m,
-            None => continue,
+        let Some(msg) = obj.message else {
+            continue;
         };
-        let usage = match msg.get("usage").and_then(|v| v.as_object()) {
-            Some(u) => u,
-            None => continue,
+        let Some(usage) = msg.usage else {
+            continue;
         };
 
-        let model = msg
-            .get("model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown");
+        let model = msg.model.as_deref().unwrap_or("unknown");
         if model == "<synthetic>" || model.is_empty() {
             continue;
         }
 
-        let input_tokens = usage.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-        let cache_write_tokens = usage
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_read_tokens = usage
-            .get("cache_read_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let output_tokens = usage.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let input_tokens = usage.input_tokens;
+        let cache_write_tokens = usage.cache_creation_input_tokens;
+        let cache_read_tokens = usage.cache_read_input_tokens;
+        let output_tokens = usage.output_tokens;
 
         if input_tokens + cache_write_tokens + cache_read_tokens + output_tokens == 0 {
             continue;
         }
 
-        let timestamp = parse_timestamp_utc(obj.get("timestamp").and_then(|v| v.as_str()))
-            .unwrap_or_else(|| file_mtime_utc(path));
+        let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
+            .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
         let date = timestamp.with_timezone(&Local).date_naive();
 
         let key = msg
-            .get("id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("line-{line_idx}"));
+            .id
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| format!("line-{cur_idx}"));
 
         let session_id = obj
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
+            .session_id
+            .map(|s| s.into_owned())
             .unwrap_or_else(|| file_session_id.clone());
 
         let project = session_cwd
@@ -1852,48 +2046,93 @@ fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     out.extend(dedup.into_values());
 }
 
+#[derive(Deserialize)]
+struct CodexTotalUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+#[derive(Deserialize)]
+struct CodexTokenInfo {
+    #[serde(default)]
+    total_token_usage: Option<CodexTotalUsage>,
+}
+
+#[derive(Deserialize)]
+struct CodexPayload<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    info: Option<CodexTokenInfo>,
+}
+
+#[derive(Deserialize)]
+struct CodexJsonlLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    payload: Option<CodexPayload<'a>>,
+}
+
 fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return,
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let session_id = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "codex-session".into());
     let mut cur_model = "codex-unknown".to_string();
     let mut cur_project = "codex".to_string();
+    let mut cached_mtime: Option<DateTime<Utc>> = None;
 
     let mut prev_total_in = 0u64;
     let mut prev_total_cached = 0u64;
     let mut prev_total_out = 0u64;
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
         if !line.contains("token_count")
             && !line.contains("turn_context")
             && !line.contains("session_meta")
         {
             continue;
         }
-        let obj: Value = match serde_json::from_str(&line) {
+        let obj: CodexJsonlLine = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => continue,
         };
 
-        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        let payload = match obj.get("payload").and_then(|v| v.as_object()) {
-            Some(p) => p,
-            None => continue,
+        let typ = obj.kind.as_deref().unwrap_or("");
+        let Some(payload) = obj.payload else {
+            continue;
         };
 
         if typ == "session_meta" || typ == "turn_context" {
-            if let Some(m) = payload.get("model").and_then(|v| v.as_str()) {
+            if let Some(m) = payload.model.as_deref() {
                 if !m.is_empty() {
                     cur_model = m.to_string();
                 }
             }
-            if let Some(cwd) = payload.get("cwd").and_then(|v| v.as_str()) {
+            if let Some(cwd) = payload.cwd.as_deref() {
                 if !cwd.is_empty() {
                     cur_project = short_project_name(cwd);
                 }
@@ -1901,30 +2140,14 @@ fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             continue;
         }
 
-        if typ == "event_msg"
-            && payload.get("type").and_then(|v| v.as_str()) == Some("token_count")
-        {
-            let total_usage = match payload
-                .get("info")
-                .and_then(|v| v.get("total_token_usage"))
-                .and_then(|v| v.as_object())
-            {
-                Some(u) => u,
-                None => continue,
+        if typ == "event_msg" && payload.kind.as_deref() == Some("token_count") {
+            let Some(total_usage) = payload.info.and_then(|i| i.total_token_usage) else {
+                continue;
             };
 
-            let tot_in = total_usage
-                .get("input_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let tot_cached = total_usage
-                .get("cached_input_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let tot_out = total_usage
-                .get("output_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
+            let tot_in = total_usage.input_tokens;
+            let tot_cached = total_usage.cached_input_tokens;
+            let tot_out = total_usage.output_tokens;
 
             if tot_in <= prev_total_in && tot_cached <= prev_total_cached && tot_out <= prev_total_out
             {
@@ -1944,8 +2167,8 @@ fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
                 continue;
             }
 
-            let timestamp = parse_timestamp_utc(obj.get("timestamp").and_then(|v| v.as_str()))
-                .unwrap_or_else(|| file_mtime_utc(path));
+            let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
+                .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
             let date = timestamp.with_timezone(&Local).date_naive();
 
             out.push(UsageEvent {
@@ -2749,52 +2972,84 @@ fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>) {
     });
 }
 
+#[derive(Deserialize)]
+struct GeminiTokens {
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    cached: u64,
+    #[serde(default)]
+    output: u64,
+    #[serde(default)]
+    thoughts: u64,
+}
+
+#[derive(Deserialize)]
+struct GeminiMessage<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    timestamp: Option<Value>,
+    #[serde(default, rename = "tokens")]
+    token_counts: Option<GeminiTokens>,
+}
+
+#[derive(Deserialize)]
+struct GeminiSessionFile<'a> {
+    #[serde(default, borrow, rename = "sessionId")]
+    session_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "projectHash")]
+    project_hash: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    messages: Vec<GeminiMessage<'a>>,
+}
+
 fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return;
     };
-    let Ok(obj) = serde_json::from_str::<Value>(&txt) else {
+    let Ok(obj) = serde_json::from_str::<GeminiSessionFile>(&txt) else {
         return;
     };
-    let Some(messages) = obj.get("messages").and_then(|v| v.as_array()) else {
+    if obj.messages.is_empty() {
         return;
-    };
+    }
     let session_id = obj
-        .get("sessionId")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+        .session_id
+        .map(|s| s.into_owned())
         .unwrap_or_else(|| {
             path.file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "gemini-session".into())
         });
     let project = obj
-        .get("projectHash")
-        .and_then(|v| v.as_str())
+        .project_hash
+        .as_deref()
         .map(|s| format!("gemini-{}", &s[..s.len().min(8)]))
         .unwrap_or_else(|| "Gemini CLI".into());
 
-    for msg in messages {
-        if msg.get("type").and_then(|v| v.as_str()) != Some("gemini") {
+    for msg in obj.messages {
+        if msg.kind.as_deref() != Some("gemini") {
             continue;
         }
-        let Some(tokens) = msg.get("tokens").and_then(|v| v.as_object()) else {
+        let Some(tokens) = msg.token_counts else {
             continue;
         };
-        let raw_in = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
-        let cache_read = tokens.get("cached").and_then(|v| v.as_u64()).unwrap_or(0);
-        let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0)
-            + tokens.get("thoughts").and_then(|v| v.as_u64()).unwrap_or(0);
+        let raw_in = tokens.input;
+        let cache_read = tokens.cached;
+        let output = tokens.output + tokens.thoughts;
         let input_tokens = raw_in.saturating_sub(cache_read);
         if input_tokens + cache_read + output == 0 {
             continue;
         }
         let model = msg
-            .get("model")
-            .and_then(|v| v.as_str())
+            .model
+            .as_deref()
             .map(normalize_model_name)
             .unwrap_or_else(|| "gemini-2.5-pro".into());
-        let timestamp = parse_any_timestamp_utc(msg.get("timestamp"), path);
+        let timestamp = parse_any_timestamp_utc(msg.timestamp.as_ref(), path);
         let date = timestamp.with_timezone(&Local).date_naive();
 
         out.push(UsageEvent {

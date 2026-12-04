@@ -13,7 +13,7 @@ pub use budget::{
     write_budget_cache_snapshot, write_budget_cache_snapshot_full,
 };
 #[allow(unused_imports)]
-pub(crate) use dlp::is_placeholder_or_benign;
+pub(crate) use dlp::{has_potential_secret_dlp_hit, is_placeholder_or_benign};
 pub use dlp::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
 #[allow(unused_imports)]
 pub(crate) use files::{check_repo_protected_write_for_policy, evaluate_file_access_in_cwd};

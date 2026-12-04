@@ -1102,8 +1102,14 @@ fn inspect_project_memory_internal(root: &Path, include_deep_sources: bool) -> P
     let path_str = root.display().to_string();
     let is_git = root.join(".git").exists();
 
-    let truth = build_repo_truth(root, is_git);
-    let mut raw_docs = collect_repo_memory_docs(root);
+    let (truth, mut raw_docs) = std::thread::scope(|s| {
+        let h_truth = s.spawn(|| build_repo_truth(root, is_git));
+        let h_docs = s.spawn(|| collect_repo_memory_docs(root));
+        (
+            h_truth.join().unwrap_or_else(|_| build_repo_truth(root, is_git)),
+            h_docs.join().unwrap_or_default(),
+        )
+    });
     let mut timeline = Vec::new();
 
     if let Some(home) = dirs::home_dir() {
@@ -1159,38 +1165,54 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     let mut pkg_json_paths: Vec<PathBuf> = Vec::new();
     let mut used_git_index = false;
 
+    // Run all independent Git queries concurrently (ls-files + branch/activity + renames)
+    let (ls_files_out, git_activity, renamed_paths) = if is_git {
+        std::thread::scope(|s| {
+            let h_ls = s.spawn(|| {
+                Command::new("git")
+                    .current_dir(root)
+                    .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+            });
+            let h_act = s.spawn(|| sample_git_activity(root));
+            let h_ren = s.spawn(|| sample_git_renames(root));
+            (
+                h_ls.join().ok().flatten(),
+                h_act.join().unwrap_or_else(|_| (None, None, HashSet::new())),
+                h_ren.join().unwrap_or_default(),
+            )
+        })
+    } else {
+        (None, (None, None, HashSet::new()), HashMap::new())
+    };
+    let (git_branch, last_commit_dt, hot_dirs) = git_activity;
+
     // Fast, depth-unlimited real file index via `git ls-files` for Git repos!
-    if is_git {
-        if let Ok(out) = Command::new("git")
-            .current_dir(root)
-            .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-            .output()
-        {
-            if out.status.success() {
-                used_git_index = true;
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let rel_s = line.trim().replace('\\', "/");
-                    if rel_s.is_empty() {
-                        continue;
-                    }
-                    file_count += 1;
-                    if let Some(bn) = rel_s.rsplit('/').next() {
-                        basenames.insert(bn.to_string());
-                        if bn == "package.json" && pkg_json_paths.len() < 16 {
-                            pkg_json_paths.push(root.join(&rel_s));
-                        }
-                    }
-                    // Also register every parent directory prefix so directory checks match!
-                    let mut cur = rel_s.as_str();
-                    while let Some((parent, _)) = cur.rsplit_once('/') {
-                        if !rel_paths.insert(parent.to_string()) {
-                            break;
-                        }
-                        cur = parent;
-                    }
-                    rel_paths.insert(rel_s);
+    if let Some(out) = ls_files_out {
+        used_git_index = true;
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let rel_s = line.trim().replace('\\', "/");
+            if rel_s.is_empty() {
+                continue;
+            }
+            file_count += 1;
+            if let Some(bn) = rel_s.rsplit('/').next() {
+                basenames.insert(bn.to_string());
+                if bn == "package.json" && pkg_json_paths.len() < 16 {
+                    pkg_json_paths.push(root.join(&rel_s));
                 }
             }
+            // Also register every parent directory prefix so directory checks match!
+            let mut cur = rel_s.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if !rel_paths.insert(parent.to_string()) {
+                    break;
+                }
+                cur = parent;
+            }
+            rel_paths.insert(rel_s);
         }
     }
 
@@ -1343,17 +1365,6 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
         tech_stack.push("Tauri 2".into());
     }
 
-    let (git_branch, last_commit_dt, hot_dirs) = if is_git {
-        sample_git_activity(root)
-    } else {
-        (None, None, HashSet::new())
-    };
-    let renamed_paths = if is_git {
-        sample_git_renames(root)
-    } else {
-        HashMap::new()
-    };
-
     let mut recent_hot_dirs: Vec<String> = hot_dirs.iter().cloned().collect();
     recent_hot_dirs.sort();
     recent_hot_dirs.truncate(6);
@@ -1383,39 +1394,42 @@ fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
 }
 
 fn sample_git_activity(root: &Path) -> (Option<String>, Option<DateTime<Utc>>, HashSet<String>) {
-    let branch = Command::new("git")
-        .current_dir(root)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let last_dt = Command::new("git")
-        .current_dir(root)
-        .args(["log", "-1", "--format=%cI"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            DateTime::parse_from_rfc3339(&s).ok().map(|d| d.with_timezone(&Utc))
+    let (branch, log_out) = std::thread::scope(|s| {
+        let h_br = s.spawn(|| {
+            Command::new("git")
+                .current_dir(root)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
         });
+        let h_log = s.spawn(|| {
+            Command::new("git")
+                .current_dir(root)
+                .args(["log", "-n", "12", "--name-only", "--format=___CAGE_TS___%cI"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+        });
+        (h_br.join().ok().flatten(), h_log.join().ok().flatten())
+    });
 
+    let mut last_dt = None;
     let mut hot_dirs = HashSet::new();
-    if let Ok(out) = Command::new("git")
-        .current_dir(root)
-        .args(["log", "-n", "12", "--name-only", "--pretty=format:"])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let t = line.trim();
-                if let Some((top, _)) = t.split_once('/') {
-                    if !top.is_empty() && !top.starts_with('.') {
-                        hot_dirs.insert(top.to_string());
-                    }
+    if let Some(out) = log_out {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let t = line.trim();
+            if let Some(ts) = t.strip_prefix("___CAGE_TS___") {
+                if last_dt.is_none() {
+                    last_dt = DateTime::parse_from_rfc3339(ts.trim())
+                        .ok()
+                        .map(|d| d.with_timezone(&Utc));
+                }
+            } else if let Some((top, _)) = t.split_once('/') {
+                if !top.is_empty() && !top.starts_with('.') {
+                    hot_dirs.insert(top.to_string());
                 }
             }
         }
@@ -1468,19 +1482,42 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
             continue;
         }
         let p = entry.path();
+        let fname = entry.file_name().to_string_lossy();
+        let matched_inst = inst_names.iter().find(|(n, _)| fname.eq_ignore_ascii_case(n));
+
+        let rel_opt = if matched_inst.is_some() {
+            Some(
+                p.strip_prefix(root)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default(),
+            )
+        } else {
+            let rel = p
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel.starts_with(".cursor/rules/")
+                || rel.starts_with(".trae/rules/")
+                || rel.starts_with(".agent/rules/")
+                || rel == ".github/copilot-instructions.md"
+            {
+                Some(rel)
+            } else {
+                None
+            }
+        };
+
+        let Some(rel) = rel_opt else {
+            continue;
+        };
         let Ok(canon_p) = fs::canonicalize(p) else {
             continue;
         };
         if !canon_p.starts_with(&canon_root) || !canon_p.is_file() {
             continue;
         }
-        let rel = p
-            .strip_prefix(root)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        let fname = entry.file_name().to_string_lossy();
 
-        if let Some((_, agent)) = inst_names.iter().find(|(n, _)| fname.eq_ignore_ascii_case(n)) {
+        if let Some((_, agent)) = matched_inst {
             if seen_paths.insert(canon_p) {
                 if let Some(doc) =
                     read_markdown_doc(p, "instruction", agent, &rel, false, false, &canon_root)
@@ -1491,26 +1528,20 @@ fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
             continue;
         }
 
-        if rel.starts_with(".cursor/rules/")
-            || rel.starts_with(".trae/rules/")
-            || rel.starts_with(".agent/rules/")
-            || rel == ".github/copilot-instructions.md"
-        {
-            let agent = if rel.starts_with(".cursor/") {
-                "Cursor"
-            } else if rel.starts_with(".trae/") {
-                "Trae"
-            } else if rel.starts_with(".agent/") {
-                "Antigravity"
-            } else {
-                "GitHub Copilot"
-            };
-            if seen_paths.insert(canon_p) {
-                if let Some(doc) =
-                    read_markdown_doc(p, "instruction", agent, &rel, false, false, &canon_root)
-                {
-                    docs.push(doc);
-                }
+        let agent = if rel.starts_with(".cursor/") {
+            "Cursor"
+        } else if rel.starts_with(".trae/") {
+            "Trae"
+        } else if rel.starts_with(".agent/") {
+            "Antigravity"
+        } else {
+            "GitHub Copilot"
+        };
+        if seen_paths.insert(canon_p) {
+            if let Some(doc) =
+                read_markdown_doc(p, "instruction", agent, &rel, false, false, &canon_root)
+            {
+                docs.push(doc);
             }
         }
     }

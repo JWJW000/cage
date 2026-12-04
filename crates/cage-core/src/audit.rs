@@ -1,4 +1,6 @@
-use crate::guard::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits};
+use crate::guard::{
+    has_potential_secret_dlp_hit, mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits,
+};
 use crate::{CageError, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -121,27 +123,31 @@ pub fn run_audit_multi(cwds: &[PathBuf]) -> AuditReport {
 
 /// Configurable audit entry point for deterministic testing and scoped audits.
 pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
-    let mut findings = Vec::new();
-
-    if let Some(ref home) = opts.home_dir {
-        audit_sensitive_dotfiles(home, &mut findings);
-    }
-
     let mut checked_roots: HashSet<PathBuf> = HashSet::new();
     let mut unique_cwds: Vec<PathBuf> = Vec::new();
     for dir in &opts.cwds {
         if dir != Path::new("/") && checked_roots.insert(dir.clone()) {
-            audit_workspace_files(dir, &mut findings);
             unique_cwds.push(dir.clone());
         }
     }
 
-    let mcp_servers = match &opts.home_dir {
-        Some(home) => discover_and_audit_mcp_in(home, &unique_cwds, &mut findings),
-        None => Vec::new(),
-    };
-
-    let (ai_res, docker_res) = std::thread::scope(|s| {
+    let (fs_res, ai_res, docker_res) = std::thread::scope(|s| {
+        let home_ref = opts.home_dir.as_deref();
+        let cwds_ref = &unique_cwds;
+        let h_fs = s.spawn(move || {
+            let mut fs_findings = Vec::new();
+            if let Some(home) = home_ref {
+                audit_sensitive_dotfiles(home, &mut fs_findings);
+            }
+            for dir in cwds_ref {
+                audit_workspace_files(dir, &mut fs_findings);
+            }
+            let mcp_servers = match home_ref {
+                Some(home) => discover_and_audit_mcp_in(home, cwds_ref, &mut fs_findings),
+                None => Vec::new(),
+            };
+            (fs_findings, mcp_servers)
+        });
         let h_ai = s.spawn(|| {
             if !opts.scan_processes {
                 return (vec![], vec![]);
@@ -167,6 +173,7 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
             (summary, docker_findings)
         });
         (
+            h_fs.join().unwrap_or_else(|_| (vec![], vec![])),
             h_ai.join().unwrap_or_else(|_| (vec![], vec![])),
             h_docker.join().unwrap_or_else(|_| {
                 (
@@ -181,6 +188,7 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
             }),
         )
     });
+    let (mut findings, mcp_servers) = fs_res;
     let (ai_processes, ai_findings) = ai_res;
     let (docker, docker_findings) = docker_res;
     findings.extend(ai_findings);
@@ -845,6 +853,16 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             true
         });
 
+    struct ScannableCandidate {
+        path: PathBuf,
+        file_name: String,
+        is_key_file: bool,
+        skip_secret_scan: bool,
+    }
+
+    let mut candidates: Vec<ScannableCandidate> = Vec::new();
+    let rel_base = repo_root.as_deref().unwrap_or(cwd);
+
     for entry in walker.flatten() {
         if !entry.file_type().is_file() {
             continue;
@@ -852,13 +870,6 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         let path = entry.path();
         let file_name = entry.file_name().to_string_lossy().into_owned();
         let lower_name = file_name.to_ascii_lowercase();
-        let rel_base = repo_root.as_deref().unwrap_or(cwd);
-        let rel_path = path
-            .strip_prefix(rel_base)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-
         let is_env = (lower_name == ".env" || lower_name.starts_with(".env."))
             && !is_example_env_file(&lower_name);
         let ext = path
@@ -868,39 +879,45 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             .unwrap_or_default();
         let is_key_file = matches!(ext.as_str(), "pem" | "key");
 
-        if is_env && in_git_repo && !is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
-            findings.push(AuditFinding {
-                id: "AUD-ENV-01".into(),
-                category: "代码仓库".into(),
-                severity: Severity::Critical,
-                title: format!("Git 仓库中的 {file_name} 未加入 .gitignore"),
-                target: path.display().to_string(),
-                detail: "AI 编程 Agent 执行 `git add .` 时极易将环境变量密钥意外提交到代码仓库。".into(),
-                remediation: "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into(),
-            });
+        let mut env_gitignored = false;
+        if is_env && in_git_repo {
+            let rel_path = path
+                .strip_prefix(rel_base)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
+                env_gitignored = true;
+            } else {
+                findings.push(AuditFinding {
+                    id: "AUD-ENV-01".into(),
+                    category: "代码仓库".into(),
+                    severity: Severity::Critical,
+                    title: format!("Git 仓库中的 {file_name} 未加入 .gitignore"),
+                    target: path.display().to_string(),
+                    detail: "AI 编程 Agent 执行 `git add .` 时极易将环境变量密钥意外提交到代码仓库。".into(),
+                    remediation: "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into(),
+                });
+            }
         }
 
-        if is_key_file
-            && in_git_repo
-            && !is_path_gitignored(&gitignore_content, &rel_path, &file_name)
-        {
-            findings.push(AuditFinding {
-                id: "AUD-KEY-01".into(),
-                category: "代码仓库".into(),
-                severity: Severity::High,
-                title: format!("Git 仓库中的密钥文件 {file_name} 未加入 .gitignore"),
-                target: path.display().to_string(),
-                detail: "私钥或证书文件未受 .gitignore 保护，存在意外提交至代码仓库的风险。".into(),
-                remediation: "将 `*.pem` 与 `*.key` 追加至 .gitignore。".into(),
-            });
-        }
-
-        let meta = match fs::metadata(path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if meta.len() > 256 * 1024 {
-            continue;
+        if is_key_file && in_git_repo {
+            let rel_path = path
+                .strip_prefix(rel_base)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
+                findings.push(AuditFinding {
+                    id: "AUD-KEY-01".into(),
+                    category: "代码仓库".into(),
+                    severity: Severity::High,
+                    title: format!("Git 仓库中的密钥文件 {file_name} 未加入 .gitignore"),
+                    target: path.display().to_string(),
+                    detail: "私钥或证书文件未受 .gitignore 保护，存在意外提交至代码仓库的风险。".into(),
+                    remediation: "将 `*.pem` 与 `*.key` 追加至 .gitignore。".into(),
+                });
+            }
         }
 
         let is_scannable = is_env
@@ -916,39 +933,59 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         if !is_scannable {
             continue;
         }
-
-        let Ok(content) = fs::read_to_string(path) else {
+        if env_gitignored && !is_key_file {
             continue;
+        }
+
+        candidates.push(ScannableCandidate {
+            path: path.to_path_buf(),
+            file_name,
+            is_key_file,
+            skip_secret_scan: env_gitignored,
+        });
+    }
+
+    let scan_one = |cand: &ScannableCandidate| -> Vec<AuditFinding> {
+        let mut local = Vec::new();
+        let meta = match fs::metadata(&cand.path) {
+            Ok(m) => m,
+            Err(_) => return local,
+        };
+        if meta.len() > 256 * 1024 {
+            return local;
+        }
+        let Ok(content) = fs::read_to_string(&cand.path) else {
+            return local;
         };
 
-        if is_key_file && content.contains("PRIVATE KEY") {
+        if cand.is_key_file && content.contains("PRIVATE KEY") {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
-                findings.push(AuditFinding {
+                local.push(AuditFinding {
                     id: "AUD-PERM-01".into(),
                     category: "凭据权限".into(),
                     severity: Severity::High,
-                    title: format!("工作区私钥文件 {file_name} 权限过宽"),
-                    target: path.display().to_string(),
+                    title: format!("工作区私钥文件 {} 权限过宽", cand.file_name),
+                    target: cand.path.display().to_string(),
                     detail: "同组或其他本地进程均可读取该私钥文件，建议收紧为仅当前用户可读写。".into(),
-                    remediation: format!("chmod 600 {}", path.display()),
+                    remediation: format!("chmod 600 {}", cand.path.display()),
                 });
             }
         }
 
-        if is_env && in_git_repo && is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
-            continue;
+        if cand.skip_secret_scan || !has_potential_secret_dlp_hit(&content) {
+            return local;
         }
 
         let mut file_hits = 0usize;
         for (idx, line) in content.lines().enumerate() {
             for hit in scan_secret_dlp_hits(line) {
-                findings.push(AuditFinding {
+                local.push(AuditFinding {
                     id: "AUD-SEC-01".into(),
                     category: "工作区密钥".into(),
                     severity: Severity::High,
                     title: format!("配置文件包含疑似明文密钥 · {}", hit.label),
-                    target: format!("{}:{}", path.display(), idx + 1),
+                    target: format!("{}:{}", cand.path.display(), idx + 1),
                     detail: format!(
                         "在第 {} 行检测到疑似密钥内容 · 预览 {}，建议改用环境变量引用。",
                         idx + 1,
@@ -964,6 +1001,39 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             if file_hits >= 5 {
                 break;
             }
+        }
+        local
+    };
+
+    if candidates.len() <= 8 {
+        for cand in &candidates {
+            findings.extend(scan_one(cand));
+        }
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        let chunk_size = candidates.len().div_ceil(workers).max(1);
+        let batches: Vec<Vec<AuditFinding>> = std::thread::scope(|s| {
+            let handles: Vec<_> = candidates
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut part = Vec::new();
+                        for cand in chunk {
+                            part.extend(scan_one(cand));
+                        }
+                        part
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for batch in batches {
+            findings.extend(batch);
         }
     }
 }

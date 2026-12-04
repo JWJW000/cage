@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
+import { ESCAPE_PRIORITY, useEscapeLayer } from "./ui/escapeStack";
 
 export interface PaletteAction {
   id: string;
@@ -42,17 +43,7 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
     }
   }, [open]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onGlobalKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onGlobalKey);
-    return () => window.removeEventListener("keydown", onGlobalKey);
-  }, [open, onClose]);
+  useEscapeLayer(open, ESCAPE_PRIORITY.PALETTE, onClose);
 
   useEffect(() => {
     if (selected >= filtered.length) {
@@ -81,10 +72,7 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
               setSelected(0);
             }}
             onKeyDown={(e) => {
-              if (e.key === "Escape") {
-                e.preventDefault();
-                onClose();
-              } else if (e.key === "ArrowDown") {
+              if (e.key === "ArrowDown") {
                 e.preventDefault();
                 setSelected((s) => (filtered.length ? (s + 1) % filtered.length : 0));
               } else if (e.key === "ArrowUp") {

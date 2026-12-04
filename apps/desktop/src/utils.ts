@@ -1,4 +1,31 @@
-import type { CageConfig } from "./types";
+import type { CageConfig, InstalledApp } from "./types";
+
+export function terminalDisplayLabel(app: InstalledApp): string {
+  switch (app.id) {
+    case "ghostty":
+      return "Ghostty";
+    case "iterm2":
+      return "iTerm2";
+    case "warp":
+      return "Warp";
+    case "wezterm":
+      return "WezTerm";
+    case "terminal":
+      return "终端";
+    default:
+      return app.name;
+  }
+}
+
+export function isAutoFixableAudit(id: string): boolean {
+  return (
+    id === "AUD-PERM-01" ||
+    id === "AUD-SSH-01" ||
+    id === "AUD-ENV-01" ||
+    id === "AUD-KEY-01" ||
+    id === "AUD-DOCKER-01"
+  );
+}
 
 export function fmtBytes(bytes: number): string {
   if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;

@@ -19,6 +19,13 @@
 
   --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-micro: cubic-bezier(0.2, 0, 0, 1);
+
+  --z-sticky: 20;
+  --z-fullscreen: 100;
+  --z-modal: 110;
+  --z-palette: 120;
+  --z-popup: 130;
+  --z-toast: 140;
 }
 
 /* Dark Graphite (Default) */
@@ -61,6 +68,7 @@
 
   --emerald: #30d158;
   --emerald-soft: rgba(48, 209, 88, 0.14);
+  --emerald-hover: rgba(48, 209, 88, 0.22);
   --emerald-border: rgba(48, 209, 88, 0.28);
 
   --amber: #ff9f0a;
@@ -69,6 +77,7 @@
 
   --coral: #ff453a;
   --coral-soft: rgba(255, 69, 58, 0.14);
+  --coral-hover: rgba(255, 69, 58, 0.22);
   --coral-border: rgba(255, 69, 58, 0.28);
 
   --indigo: #7d7aff;
@@ -361,7 +370,7 @@ html, body, #root {
   transition: border-color 140ms ease, background 140ms ease;
   user-select: none;
   -webkit-user-select: none;
-  z-index: 10;
+  z-index: var(--z-sticky);
 }
 
 .topbar.scrolled {
@@ -731,7 +740,7 @@ html, body, #root {
 }
 
 .btn.danger:hover:not(:disabled) {
-  background: rgba(255, 69, 58, 0.22);
+  background: var(--coral-hover, rgba(215, 0, 21, 0.16));
 }
 
 .btn.success {
@@ -739,6 +748,10 @@ html, body, #root {
   border-color: var(--emerald-border);
   color: var(--emerald);
   box-shadow: none;
+}
+
+.btn.success:hover:not(:disabled) {
+  background: var(--emerald-hover, rgba(25, 135, 84, 0.18));
 }
 
 .btn.sm {
@@ -784,12 +797,15 @@ html, body, #root {
   box-shadow: 0 0 0 2.5px var(--accent-soft);
 }
 
-/* Sliding Segmented Control */
+/* Adaptive Segmented Control (intrinsic pill widths + overflow-safe on narrow panes) */
 .seg-control {
   position: relative;
-  display: inline-grid;
-  grid-auto-flow: column;
-  grid-auto-columns: 1fr;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   background: var(--bg-well);
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -797,34 +813,42 @@ html, body, #root {
   user-select: none;
 }
 
-.seg-thumb {
-  position: absolute;
-  top: 2px;
-  bottom: 2px;
-  left: 2px;
-  border-radius: 6px;
-  background: var(--bg-elevated);
-  box-shadow: var(--shadow-thumb);
-  transition: transform 220ms var(--ease-spring);
-  pointer-events: none;
+.seg-control::-webkit-scrollbar {
+  display: none;
 }
 
 .seg-option {
   position: relative;
   z-index: 1;
+  flex-shrink: 0;
   border: none;
+  border-radius: 6px;
   background: transparent;
   color: var(--ink-secondary);
   font-size: 12px;
   font-weight: 500;
-  padding: 4px 12px;
+  padding: 4px 11px;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 140ms ease;
+  transition: color 140ms ease, background 150ms ease, box-shadow 150ms ease;
+}
+
+.seg-option:hover:not(.active) {
+  color: var(--ink-primary);
 }
 
 .seg-option.active {
   color: var(--ink-primary);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-thumb);
+}
+
+.seg-option:focus-visible,
+.popup-trigger:focus-visible,
+.cmd-trigger:focus-visible,
+.list-row.clickable:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
 }
 
 /* Custom MacPopUpButton (Zero native <select>) */
@@ -871,7 +895,7 @@ html, body, #root {
   backdrop-filter: blur(24px) saturate(180%);
   -webkit-backdrop-filter: blur(24px) saturate(180%);
   box-shadow: var(--shadow-popover);
-  z-index: 60;
+  z-index: var(--z-popup);
   animation: popIn 130ms var(--ease-spring);
 }
 
@@ -1046,7 +1070,7 @@ html, body, #root {
 .cleaner-sticky-bar {
   position: sticky;
   bottom: 0;
-  z-index: 8;
+  z-index: var(--z-sticky);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1394,7 +1418,7 @@ html, body, #root {
 .mg-workbench.fullscreen {
   position: fixed;
   inset: 14px;
-  z-index: 108;
+  z-index: var(--z-fullscreen);
   border-radius: 14px;
   border: 1px solid var(--border-default);
   background: var(--bg-window);
@@ -1793,8 +1817,9 @@ html, body, #root {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 105;
+  z-index: var(--z-modal);
   background: rgba(0, 0, 0, 0.54);
+  -webkit-backdrop-filter: blur(5px);
   backdrop-filter: blur(5px);
   display: flex;
   align-items: center;
@@ -1889,7 +1914,7 @@ html, body, #root {
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 90;
+  z-index: var(--z-toast);
   max-width: 440px;
   padding: 10px 14px;
   border-radius: 10px;
@@ -1919,8 +1944,9 @@ html, body, #root {
 .palette-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 100;
+  z-index: var(--z-palette);
   background: rgba(0, 0, 0, 0.48);
+  -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
   display: flex;
   align-items: flex-start;
@@ -1932,6 +1958,7 @@ html, body, #root {
   width: 540px;
   max-width: 92vw;
   background: var(--bg-popover);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
   backdrop-filter: blur(28px) saturate(180%);
   border-radius: 14px;
   box-shadow: var(--shadow-popover);
@@ -2026,7 +2053,7 @@ html, body, #root {
 .popover-header {
   position: sticky;
   top: 0;
-  z-index: 10;
+  z-index: var(--z-sticky);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2162,7 +2189,11 @@ html, body, #root {
 }
 
 .popover-row:hover {
-  background: var(--row-hover);
+  background: var(--bg-surface-hover);
+}
+
+[data-theme="light"] .popover-row:hover {
+  background: rgba(0, 0, 0, 0.055);
 }
 
 .popover-port-btn {
@@ -2188,7 +2219,7 @@ html, body, #root {
 .popover-footer-card {
   position: sticky;
   bottom: 0;
-  z-index: 10;
+  z-index: var(--z-sticky);
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
@@ -2198,7 +2229,22 @@ html, body, #root {
 .btn:focus-visible,
 .icon-btn:focus-visible,
 .nav-item:focus-visible,
-.mac-toggle:focus-visible {
+.mac-toggle:focus-visible,
+.seg-option:focus-visible,
+.popup-trigger:focus-visible,
+.popup-item:focus-visible,
+.mac-input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

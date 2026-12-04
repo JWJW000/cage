@@ -6,8 +6,8 @@ import {
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
 } from "react";
+import { ESCAPE_PRIORITY, useEscapeLayer } from "../ui/escapeStack";
 import {
   Crosshair,
   FolderOpen,
@@ -709,42 +709,44 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     fitToView();
   }, [fitToView, detail.summary.id, layout, scope, fullscreen]);
 
-  // Escape exits fullscreen or clears focus
+  // Escape exits fullscreen or clears focus via LIFO escape stack
+  useEscapeLayer(fullscreen || Boolean(focusNodeId), ESCAPE_PRIORITY.FULLSCREEN, () => {
+    if (fullscreen) setFullscreen(false);
+    else setFocusNodeId(null);
+  });
+
+  const zoomBy = useCallback(
+    (factor: number, cx = stageSize.w / 2, cy = stageSize.h / 2) => {
+      setCam((prev) => {
+        const nextScale = Math.max(0.32, Math.min(2.2, prev.scale * factor));
+        const ratio = nextScale / prev.scale;
+        return {
+          scale: nextScale,
+          tx: cx - (cx - prev.tx) * ratio,
+          ty: cy - (cy - prev.ty) * ratio,
+        };
+      });
+    },
+    [stageSize.h, stageSize.w]
+  );
+
   useEffect(() => {
-    if (!fullscreen && !focusNodeId) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (fullscreen) setFullscreen(false);
-        else setFocusNodeId(null);
+    const el = stageRef.current;
+    if (!el) return;
+    const onNativeWheel = (e: WheelEvent) => {
+      if (!fullscreen && !e.ctrlKey && !e.metaKey) {
+        return;
       }
+      e.preventDefault();
+      const rect = el.getBoundingClientRect();
+      const cx = e.clientX - rect.left;
+      const cy = e.clientY - rect.top;
+      const factor = e.deltaY < 0 ? 1.12 : 0.89;
+      zoomBy(factor, cx, cy);
     };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [fullscreen, focusNodeId]);
-
-  const zoomBy = (factor: number, cx = stageSize.w / 2, cy = stageSize.h / 2) => {
-    setCam((prev) => {
-      const nextScale = Math.max(0.32, Math.min(2.2, prev.scale * factor));
-      const ratio = nextScale / prev.scale;
-      return {
-        scale: nextScale,
-        tx: cx - (cx - prev.tx) * ratio,
-        ty: cy - (cy - prev.ty) * ratio,
-      };
-    });
-  };
-
-  const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
-    if (!fullscreen && !e.ctrlKey && !e.metaKey) {
-      return;
-    }
-    e.preventDefault();
-    const rect = stageRef.current?.getBoundingClientRect();
-    const cx = rect ? e.clientX - rect.left : stageSize.w / 2;
-    const cy = rect ? e.clientY - rect.top : stageSize.h / 2;
-    const factor = e.deltaY < 0 ? 1.12 : 0.89;
-    zoomBy(factor, cx, cy);
-  };
+    el.addEventListener("wheel", onNativeWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onNativeWheel);
+  }, [fullscreen, zoomBy]);
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest("button, input, .mg-node-hit")) return;
@@ -972,7 +974,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       <div
         ref={stageRef}
         className={`mg-canvas-stage ${panning ? "panning" : ""}`}
-        onWheel={handleWheel}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}

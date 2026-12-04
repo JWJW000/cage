@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import {
   ArrowUpCircle,
   Bell,
@@ -11,7 +11,6 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
-import { LlmHubPanel } from "../components/LlmHubPanel";
 import { MacPopUpButton } from "../components/ui/MacPopUpButton";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
@@ -29,7 +28,11 @@ import type {
   LocalImportSource,
   ModelPricingOverrideInput,
 } from "../types";
-import { fmtBytes } from "../utils";
+import { fmtBytes, terminalDisplayLabel } from "../utils";
+
+const LlmHubPanel = lazy(() =>
+  import("../components/LlmHubPanel").then((m) => ({ default: m.LlmHubPanel }))
+);
 
 export type ThemeMode = "system" | "dark" | "light";
 export type SettingsTab = "general" | "billing" | "llm";
@@ -66,21 +69,69 @@ interface Props {
   availableTerminals?: InstalledApp[];
 }
 
-function terminalDisplayLabel(app: InstalledApp): string {
-  switch (app.id) {
-    case "ghostty":
-      return "Ghostty";
-    case "iterm2":
-      return "iTerm2";
-    case "warp":
-      return "Warp";
-    case "wezterm":
-      return "WezTerm";
-    case "terminal":
-      return "终端";
-    default:
-      return app.name;
-  }
+function NumericDraftInput({
+  value,
+  min = 0,
+  allowZero = false,
+  step = "0.1",
+  width = 84,
+  onCommit,
+}: {
+  value: number;
+  min?: number;
+  allowZero?: boolean;
+  step?: string;
+  width?: number;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+  const [focused, setFocused] = useState(false);
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(String(value));
+    }
+  }, [value, focused]);
+
+  const commit = (raw: string) => {
+    const v = parseFloat(raw);
+    const valid = !Number.isNaN(v) && Number.isFinite(v) && (allowZero ? v >= min : v > min);
+    if (valid) {
+      onCommit(v);
+      setDraft(String(v));
+    } else {
+      setDraft(String(value));
+    }
+  };
+
+  return (
+    <input
+      type="number"
+      step={step}
+      className="mac-input mono"
+      style={{ width, textAlign: "right" }}
+      value={draft}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        const raw = e.target.value;
+        setDraft(raw);
+        const v = parseFloat(raw);
+        if (!Number.isNaN(v) && Number.isFinite(v) && (allowZero ? v >= min : v > min)) {
+          onCommit(v);
+        }
+      }}
+      onBlur={() => {
+        setFocused(false);
+        commit(draft);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") {
+          commit(draft);
+          (e.currentTarget as HTMLInputElement).blur();
+        }
+      }}
+    />
+  );
 }
 
 export function SettingsView({
@@ -115,6 +166,7 @@ export function SettingsView({
   availableTerminals = [],
 }: Props) {
   const [keyInput, setKeyInput] = useState("");
+  const [confirmDeactivate, setConfirmDeactivate] = useState(false);
   const [rootsDraft, setRootsDraft] = useState(config.memory_watch_roots.join(", "));
   const [showPricingForm, setShowPricingForm] = useState(false);
   const [pricingPattern, setPricingPattern] = useState("");
@@ -122,6 +174,7 @@ export function SettingsView({
   const [pricingOutput, setPricingOutput] = useState("");
   const [pricingCacheRead, setPricingCacheRead] = useState("");
   const [pricingCacheWrite, setPricingCacheWrite] = useState("");
+  const [confirmDeletePricing, setConfirmDeletePricing] = useState<string | null>(null);
   const pricingOverrides = config.custom_model_pricing ?? [];
   const effFx = config.fx_rate * config.group_multiplier;
   const isCny = config.currency !== "USD";
@@ -176,16 +229,18 @@ export function SettingsView({
       </div>
 
       {activeTab === "llm" ? (
-        <LlmHubPanel
-          config={config}
-          presets={llmPresets}
-          onSaveConfig={onSaveConfig}
-          onDiscoverLocal={onDiscoverLocalLlm}
-          onImportLocal={onImportLocalLlm}
-          onFetchModels={onFetchLlmModels}
-          onTestProvider={onTestLlmProvider}
-          onOpenExternalUrl={onOpenExternalUrl}
-        />
+        <Suspense fallback={<div className="skeleton" style={{ height: 320 }} />}>
+          <LlmHubPanel
+            config={config}
+            presets={llmPresets}
+            onSaveConfig={onSaveConfig}
+            onDiscoverLocal={onDiscoverLocalLlm}
+            onImportLocal={onImportLocalLlm}
+            onFetchModels={onFetchLlmModels}
+            onTestProvider={onTestLlmProvider}
+            onOpenExternalUrl={onOpenExternalUrl}
+          />
+        </Suspense>
       ) : activeTab === "billing" ? (
         <div className="settings-stack">
           {/* Billing & Budget */}
@@ -221,32 +276,22 @@ export function SettingsView({
                       {preset}
                     </button>
                   ))}
-                  <input
-                    type="number"
+                  <NumericDraftInput
                     step="0.05"
-                    className="mac-input mono"
-                    style={{ width: 72, textAlign: "right" }}
+                    width={72}
                     value={config.fx_rate}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      if (!Number.isNaN(v) && v > 0) onSaveConfig({ ...config, fx_rate: v });
-                    }}
+                    onCommit={(v) => onSaveConfig({ ...config, fx_rate: v })}
                   />
                 </div>
               </div>
 
               <div className="list-row">
                 <div style={{ fontWeight: 500 }}>分组倍率</div>
-                <input
-                  type="number"
+                <NumericDraftInput
                   step="0.1"
-                  className="mac-input mono"
-                  style={{ width: 84, textAlign: "right" }}
+                  width={84}
                   value={config.group_multiplier}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    if (!Number.isNaN(v) && v > 0) onSaveConfig({ ...config, group_multiplier: v });
-                  }}
+                  onCommit={(v) => onSaveConfig({ ...config, group_multiplier: v })}
                 />
               </div>
 
@@ -269,17 +314,11 @@ export function SettingsView({
                 </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <span className="muted mono">$</span>
-                  <input
-                    type="number"
-                    className="mac-input mono"
-                    style={{ width: 84, textAlign: "right" }}
+                  <NumericDraftInput
+                    step="1"
+                    width={84}
                     value={config.monthly_budget_usd}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      if (!Number.isNaN(v) && v > 0) {
-                        onSaveConfig({ ...config, monthly_budget_usd: v });
-                      }
-                    }}
+                    onCommit={(v) => onSaveConfig({ ...config, monthly_budget_usd: v })}
                   />
                 </div>
               </div>
@@ -295,18 +334,11 @@ export function SettingsView({
                 </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <span className="muted mono">$</span>
-                  <input
-                    type="number"
+                  <NumericDraftInput
                     step="1"
-                    className="mac-input mono"
-                    style={{ width: 84, textAlign: "right" }}
+                    width={84}
                     value={config.block_limit_usd}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      if (!Number.isNaN(v) && v > 0) {
-                        onSaveConfig({ ...config, block_limit_usd: v });
-                      }
-                    }}
+                    onCommit={(v) => onSaveConfig({ ...config, block_limit_usd: v })}
                   />
                 </div>
               </div>
@@ -335,18 +367,13 @@ export function SettingsView({
                 </div>
                 <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <span className="muted mono">$</span>
-                  <input
-                    type="number"
+                  <NumericDraftInput
                     step="0.5"
-                    className="mac-input mono"
-                    style={{ width: 84, textAlign: "right" }}
+                    width={84}
+                    min={0}
+                    allowZero
                     value={config.session_cost_warn_usd ?? 5}
-                    onChange={(e) => {
-                      const v = parseFloat(e.target.value);
-                      if (!Number.isNaN(v) && v >= 0) {
-                        onSaveConfig({ ...config, session_cost_warn_usd: v });
-                      }
-                    }}
+                    onCommit={(v) => onSaveConfig({ ...config, session_cost_warn_usd: v })}
                   />
                 </div>
               </div>
@@ -448,7 +475,7 @@ export function SettingsView({
                   </div>
                 </div>
               )}
-              {pricingOverrides.length === 0 ? (
+              {pricingOverrides.length === 0 && !showPricingForm ? (
                 <div className="list-row muted" style={{ justifyContent: "center", padding: 16 }}>
                   暂无自定义模型定价规则
                 </div>
@@ -477,14 +504,37 @@ export function SettingsView({
                       >
                         编辑
                       </button>
-                      <button
-                        className="icon-btn"
-                        style={{ color: "var(--coral)" }}
-                        title={`删除 ${ov.model_pattern}`}
-                        onClick={() => onDeleteModelPricing(ov.model_pattern)}
-                      >
-                        <Trash2 size={12} />
-                      </button>
+                      {confirmDeletePricing === ov.model_pattern ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn danger sm"
+                            onClick={() => {
+                              onDeleteModelPricing(ov.model_pattern);
+                              setConfirmDeletePricing(null);
+                            }}
+                          >
+                            确认删除
+                          </button>
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            onClick={() => setConfirmDeletePricing(null)}
+                          >
+                            取消
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ color: "var(--coral)" }}
+                          title={`删除 ${ov.model_pattern}`}
+                          onClick={() => setConfirmDeletePricing(ov.model_pattern)}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))
@@ -761,9 +811,36 @@ export function SettingsView({
                       ? `已激活 · ${license.activated_at.slice(0, 10)}`
                       : "永久授权已激活"}
                   </div>
-                  <button className="btn ghost sm" style={{ color: "var(--coral)" }} onClick={onDeactivateLicense}>
-                    取消授权
-                  </button>
+                  {confirmDeactivate ? (
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => setConfirmDeactivate(false)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger sm"
+                        onClick={() => {
+                          setConfirmDeactivate(false);
+                          onDeactivateLicense();
+                        }}
+                      >
+                        确认取消授权
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      style={{ color: "var(--coral)" }}
+                      onClick={() => setConfirmDeactivate(true)}
+                    >
+                      取消授权
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="list-row" style={{ gap: 10 }}>

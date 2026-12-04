@@ -1,20 +1,43 @@
-import { useEffect, useState } from "react";
-import { Activity, ArrowRight, Bell, Check, Copy, ExternalLink, ShieldAlert, ShieldCheck, Square, Wrench } from "lucide-react";
+import { useMemo, useState } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRight,
+  Bell,
+  Check,
+  Copy,
+  ExternalLink,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Wrench,
+} from "lucide-react";
 import { InlineMeter } from "../components/charts/InlineMeter";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
+import { ApprovalCountdown } from "../components/ui/ApprovalCountdown";
 import { MacPopUpButton } from "../components/ui/MacPopUpButton";
 import type {
+  ApprovalBridgeHealth,
   AttentionEvent,
+  DoctorReport,
   LiveAgentSession,
   LiveSessionsReport,
+  LoopAlert,
   PendingApprovalRequest,
   SessionHandoffReport,
   StatusSnapshot,
 } from "../types";
-import { fmtBytes, fmtMoney, fmtTokens, sevLabel, sevTone } from "../utils";
+import {
+  fmtBytes,
+  fmtMoney,
+  fmtTokens,
+  isAutoFixableAudit,
+  sevLabel,
+  sevTone,
+} from "../utils";
 
 const HANDOFF_TARGET_OPTIONS = [
   { value: "codex", label: "Codex CLI" },
@@ -24,11 +47,45 @@ const HANDOFF_TARGET_OPTIONS = [
   { value: "generic", label: "通用 Markdown" },
 ];
 
+type NavTarget = {
+  view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings";
+  subTab?: string;
+  label: string;
+};
+
+function doctorCheckNavTarget(checkId: string): NavTarget | null {
+  switch (checkId) {
+    case "DOC-CLI":
+    case "DOC-CONFIG":
+    case "DOC-APPROVAL":
+      return { view: "settings", subTab: "general", label: "前往设置" };
+    case "DOC-HOOKS":
+    case "DOC-SANDBOX":
+      return { view: "guard", subTab: "guard", label: "前往护栏" };
+    case "DOC-TRACE":
+      return { view: "guard", subTab: "trace", label: "查看追踪" };
+    case "DOC-GATEWAY":
+      return { view: "mcp", subTab: "gateway", label: "按需网关" };
+    case "DOC-MCP-PINS":
+      return { view: "mcp", subTab: "mcp", label: "MCP 体检" };
+    case "DOC-POLICY":
+      return { view: "memory", subTab: "sources", label: "仓级策略" };
+    default:
+      return null;
+  }
+}
+
 interface Props {
   status: StatusSnapshot;
   attentionEvents?: AttentionEvent[];
   pendingApprovals?: PendingApprovalRequest[];
+  approvalBridge?: ApprovalBridgeHealth | null;
+  loopAlerts?: LoopAlert[];
   liveSessions?: LiveSessionsReport | null;
+  doctorReport?: DoctorReport | null;
+  runningDoctor?: boolean;
+  onRunDoctor?: (fix: boolean) => Promise<void> | void;
+  onQuickSnapshot?: () => void;
   onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings", subTab?: string) => void;
   onAutoFix: (id: string, target: string) => void;
   onAckAttention?: (id: string) => void;
@@ -56,7 +113,13 @@ export function OverviewView({
   status,
   attentionEvents = [],
   pendingApprovals = [],
+  approvalBridge = null,
+  loopAlerts = [],
   liveSessions = null,
+  doctorReport = null,
+  runningDoctor = false,
+  onRunDoctor,
+  onQuickSnapshot,
   onNavigate,
   onAutoFix,
   onAckAttention,
@@ -74,17 +137,42 @@ export function OverviewView({
 }: Props) {
   const [confirmKillPid, setConfirmKillPid] = useState<number | null>(null);
   const [sessionsExpanded, setSessionsExpanded] = useState(false);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [resolvingIds, setResolvingIds] = useState<Record<string, boolean>>({});
+  const [expandedApprovalId, setExpandedApprovalId] = useState<string | null>(null);
+  const [denyReasons, setDenyReasons] = useState<Record<string, string>>({});
+  const [doctorExpanded, setDoctorExpanded] = useState(false);
   const [activeHandoff, setActiveHandoff] = useState<SessionHandoffReport | null>(null);
   const [handoffTarget, setHandoffTarget] = useState("codex");
   const [loadingHandoff, setLoadingHandoff] = useState(false);
 
-  useEffect(() => {
-    if (pendingApprovals.length === 0) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [pendingApprovals.length]);
+  const handleResolveClick = async (requestId: string, allow: boolean, reason?: string) => {
+    if (!onResolveApproval || resolvingIds[requestId]) return;
+    setResolvingIds((prev) => ({ ...prev, [requestId]: true }));
+    try {
+      const trimmed = reason?.trim();
+      await onResolveApproval(requestId, allow, trimmed ? trimmed : undefined);
+      setDenyReasons((prev) => {
+        if (!(requestId in prev)) return prev;
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
+      setExpandedApprovalId((prev) => (prev === requestId ? null : prev));
+    } finally {
+      setResolvingIds((prev) => {
+        const next = { ...prev };
+        delete next[requestId];
+        return next;
+      });
+    }
+  };
+
+  const activePendingApprovals = useMemo(() => {
+    const now = Date.now();
+    return pendingApprovals.filter(
+      (req) => new Date(req.expires_at).getTime() + 5000 > now
+    );
+  }, [pendingApprovals]);
 
   const openHandoffDrawer = async (sessionRef: string, preferredTarget = handoffTarget) => {
     if (!onGenerateHandoff) return;
@@ -115,14 +203,7 @@ export function OverviewView({
       ? "var(--amber)"
       : "var(--emerald)";
 
-  const fixableFinding = status.audit.findings.find(
-    (f) =>
-      f.id === "AUD-PERM-01" ||
-      f.id === "AUD-SSH-01" ||
-      f.id === "AUD-ENV-01" ||
-      f.id === "AUD-KEY-01" ||
-      f.id === "AUD-DOCKER-01"
-  );
+  const fixableFinding = status.audit.findings.find((f) => isAutoFixableAudit(f.id));
 
   const pendingAttention = attentionEvents.filter((e) => !e.acknowledged);
   const coveredApprovals = new Set(
@@ -133,9 +214,11 @@ export function OverviewView({
   // Deduplicate approval alerts already shown inline on matching Live Sessions
   const standaloneAttention = pendingAttention.filter((ev) => {
     if (ev.event_type !== "approval_wait") return true;
-    const key = `${ev.agent.toLowerCase()}::${ev.project.toLowerCase()}`;
+    const proj = ev.project.trim().toLowerCase();
+    if (!proj) return true;
+    const key = `${ev.agent.toLowerCase()}::${proj}`;
     return ![...coveredApprovals].some(
-      (k) => k === key || k.includes(ev.project.toLowerCase())
+      (k) => k === key || k.endsWith(`::${proj}`)
     );
   });
   const memRatio = status.system.memory_percent / 100;
@@ -143,7 +226,130 @@ export function OverviewView({
   return (
     <div className="split-pane">
       <div className="split-main" style={{ gap: 14 }}>
-        {pendingApprovals.length > 0 && (
+        {loopAlerts.length > 0 && (
+          <section
+            className="card"
+            style={{
+              borderColor: "var(--coral-border)",
+              background: "var(--coral-soft)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              padding: "11px 14px",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 12.5 }}>
+                <AlertTriangle size={13} style={{ color: "var(--coral)" }} />
+                <span>死循环熔断告警 · {loopAlerts.length}</span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => onNavigate("guard", "trace")}
+                >
+                  查看追踪
+                </button>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => onNavigate("runtime", "checkpoints")}
+                >
+                  影子快照
+                </button>
+                {onQuickSnapshot && (
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    onClick={onQuickSnapshot}
+                  >
+                    立即快照
+                  </button>
+                )}
+              </div>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+              {loopAlerts.slice(0, 2).map((al, idx) => (
+                <div
+                  key={`${al.server}-${al.tool}-${idx}`}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    padding: "6px 9px",
+                    borderRadius: 8,
+                    background: "var(--bg-surface)",
+                    border: "1px solid var(--border-subtle)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                    <span className={`tag ${al.severity === "critical" || al.severity === "high" ? "coral" : "amber"}`}>
+                      {al.kind === "ping_pong_cycle" ? "交替死循环" : "重复失败"}
+                    </span>
+                    <strong className="mono" style={{ fontSize: 12 }}>
+                      {al.server} / {al.tool}
+                    </strong>
+                    <span className="secondary truncate" style={{ fontSize: 11.5 }} title={al.detail}>
+                      {al.detail}
+                    </span>
+                  </div>
+                  <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
+                    连续 {al.repeat_count} 次
+                  </span>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {approvalBridge && !approvalBridge.online && status.config.interactive_approval !== false && (
+          <section
+            className="card"
+            style={{
+              borderColor: "var(--amber-border)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              padding: "9px 14px",
+              flexWrap: "wrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
+              <span className="dot amber" />
+              <strong style={{ fontSize: 12.5 }}>实时审批通道离线</strong>
+              {approvalBridge.last_error && (
+                <span className="muted truncate" style={{ fontSize: 11.5 }} title={approvalBridge.last_error}>
+                  {approvalBridge.last_error}
+                </span>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {onRunDoctor && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={runningDoctor}
+                  onClick={() => onRunDoctor(true)}
+                >
+                  一键修复
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => onNavigate("settings", "general")}
+              >
+                前往设置
+              </button>
+            </div>
+          </section>
+        )}
+
+        {activePendingApprovals.length > 0 && (
           <section
             className="card"
             style={{
@@ -158,71 +364,142 @@ export function OverviewView({
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 7, fontWeight: 600, fontSize: 12.5 }}>
                 <ShieldAlert size={13} style={{ color: "var(--amber)" }} />
-                <span>实时审批 · {pendingApprovals.length}</span>
+                <span>实时审批 · {activePendingApprovals.length}</span>
               </div>
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {pendingApprovals.map((req) => {
-                const secs = Math.max(
-                  0,
-                  Math.ceil((new Date(req.expires_at).getTime() - nowMs) / 1000)
-                );
+              {activePendingApprovals.map((req) => {
+                const expired = new Date(req.expires_at).getTime() <= Date.now();
+                const busy = Boolean(resolvingIds[req.request_id]);
+                const isExpanded = expandedApprovalId === req.request_id;
+                const reasonDraft = denyReasons[req.request_id] ?? "";
                 return (
                   <div
                     key={req.request_id}
                     style={{
                       display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
+                      flexDirection: "column",
+                      gap: 7,
                       padding: "7px 9px",
                       borderRadius: 8,
                       background: "var(--bg-surface)",
                       border: "1px solid var(--border-subtle)",
-                      flexWrap: "wrap",
                     }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-                      <span className="tag amber" style={{ flexShrink: 0 }}>实时审批</span>
-                      <strong className="truncate" style={{ fontSize: 12 }}>
-                        {req.agent} · {req.project}
-                      </strong>
-                      <span className="secondary mono truncate" style={{ fontSize: 11.5 }}>
-                        {req.tool_name} · {req.summary}
-                      </span>
-                    </div>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      <span className="muted mono" style={{ fontSize: 11 }}>
-                        剩余 {secs}s
-                      </span>
-                      {onResolveApproval && (
-                        <>
-                          <button
-                            type="button"
-                            className="btn success sm"
-                            onClick={() => onResolveApproval(req.request_id, true)}
-                          >
-                            放行
-                          </button>
-                          <button
-                            type="button"
-                            className="btn danger sm"
-                            onClick={() => onResolveApproval(req.request_id, false)}
-                          >
-                            拒绝
-                          </button>
-                        </>
-                      )}
-                      {onFocusApprovalTarget && (
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 10,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <div
+                        style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, cursor: "pointer" }}
+                        title="点击展开完整命令与拒绝说明"
+                        onClick={() => setExpandedApprovalId(isExpanded ? null : req.request_id)}
+                      >
+                        <span className={`tag ${expired ? "muted" : "amber"}`} style={{ flexShrink: 0 }}>
+                          {expired ? "已超时" : "实时审批"}
+                        </span>
+                        <strong className="truncate" style={{ fontSize: 12 }}>
+                          {req.agent} · {req.project}
+                        </strong>
+                        <span className="secondary mono truncate" style={{ fontSize: 11.5 }}>
+                          {req.tool_name} · {req.summary}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                        <ApprovalCountdown expiresAt={req.expires_at} />
                         <button
                           type="button"
                           className="btn ghost sm"
-                          onClick={() => onFocusApprovalTarget(req)}
+                          onClick={() => setExpandedApprovalId(isExpanded ? null : req.request_id)}
                         >
-                          聚焦
+                          {isExpanded ? "收起" : "详情"}
                         </button>
-                      )}
+                        {onResolveApproval && (
+                          <>
+                            <button
+                              type="button"
+                              className="btn success sm"
+                              disabled={expired || busy}
+                              onClick={() => handleResolveClick(req.request_id, true)}
+                            >
+                              {busy ? "处理中" : "放行"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn danger sm"
+                              disabled={expired || busy}
+                              onClick={() => handleResolveClick(req.request_id, false, reasonDraft)}
+                            >
+                              拒绝
+                            </button>
+                          </>
+                        )}
+                        {onFocusApprovalTarget && (
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            onClick={() => onFocusApprovalTarget(req)}
+                          >
+                            聚焦
+                          </button>
+                        )}
+                      </div>
                     </div>
+                    {isExpanded && (
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                          paddingTop: 6,
+                          borderTop: "1px solid var(--hairline)",
+                        }}
+                      >
+                        <div className="kv-code mono" style={{ fontSize: 11, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+                          {req.summary}
+                        </div>
+                        {req.cwd && (
+                          <div className="muted mono truncate" style={{ fontSize: 11 }}>
+                            {req.cwd}
+                          </div>
+                        )}
+                        {onResolveApproval && !expired && (
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <input
+                              className="mac-input"
+                              style={{ flex: 1, fontSize: 11.5 }}
+                              placeholder="填写拒绝原因，回车直接拒绝"
+                              value={reasonDraft}
+                              onChange={(e) =>
+                                setDenyReasons((prev) => ({
+                                  ...prev,
+                                  [req.request_id]: e.target.value,
+                                }))
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && !busy) {
+                                  e.preventDefault();
+                                  handleResolveClick(req.request_id, false, reasonDraft);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="btn danger sm"
+                              disabled={busy}
+                              onClick={() => handleResolveClick(req.request_id, false, reasonDraft)}
+                            >
+                              带原因拒绝
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -691,12 +968,7 @@ export function OverviewView({
           ) : (
             <div style={{ display: "flex", flexDirection: "column" }}>
               {status.audit.findings.slice(0, 4).map((f, idx) => {
-                const canFix =
-                  f.id === "AUD-PERM-01" ||
-                  f.id === "AUD-SSH-01" ||
-                  f.id === "AUD-ENV-01" ||
-                  f.id === "AUD-KEY-01" ||
-                  f.id === "AUD-DOCKER-01";
+                const canFix = isAutoFixableAudit(f.id);
                 return (
                   <div
                     key={`${f.id}-${idx}`}
@@ -736,6 +1008,135 @@ export function OverviewView({
           )}
         </div>
       </section>
+
+      {/* Unified Setup Doctor & Quick Workspace Actions */}
+      {(doctorReport || onRunDoctor) && (
+        <section className="card" style={{ display: "flex", flexDirection: "column", gap: 8, padding: "11px 14px" }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <ShieldCheck size={14} style={{ color: "var(--emerald)" }} />
+              <span style={{ fontWeight: 600, fontSize: 13 }}>环境体检</span>
+              {doctorReport && (
+                <>
+                  <span
+                    className={`tag ${
+                      doctorReport.fail_count > 0
+                        ? "coral"
+                        : doctorReport.warn_count > 0
+                        ? "amber"
+                        : "emerald"
+                    }`}
+                  >
+                    {doctorReport.score} 分 · {doctorReport.healthy_count}/{doctorReport.checks.length} 正常
+                  </span>
+                  {doctorReport.warn_count > 0 && (
+                    <span className="muted mono" style={{ fontSize: 11 }}>
+                      {doctorReport.warn_count} 项提示
+                    </span>
+                  )}
+                </>
+              )}
+            </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => onNavigate("runtime", "checkpoints")}
+              >
+                影子快照
+              </button>
+              <button
+                type="button"
+                className="btn ghost sm"
+                onClick={() => onNavigate("guard", "trace")}
+              >
+                工具追踪
+              </button>
+              {doctorReport && doctorReport.checks.some((c) => c.fixable) && onRunDoctor && (
+                <button
+                  type="button"
+                  className="btn primary sm"
+                  disabled={runningDoctor}
+                  onClick={() => onRunDoctor(true)}
+                >
+                  <Wrench size={11} /> {runningDoctor ? "修复中" : "一键修复"}
+                </button>
+              )}
+              {onRunDoctor && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={runningDoctor}
+                  onClick={() => onRunDoctor(false)}
+                >
+                  {runningDoctor ? "体检中" : "重新体检"}
+                </button>
+              )}
+              {doctorReport && doctorReport.checks.length > 0 && (
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => setDoctorExpanded((v) => !v)}
+                >
+                  {doctorExpanded ? "收起" : "明细"}
+                </button>
+              )}
+            </div>
+          </div>
+          {doctorReport && (doctorExpanded || doctorReport.warn_count > 0 || doctorReport.fail_count > 0) && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {(doctorExpanded
+                ? doctorReport.checks
+                : doctorReport.checks.filter((c) => c.status !== "ok").slice(0, 3)
+              ).map((chk) => {
+                const target = doctorCheckNavTarget(chk.id);
+                return (
+                  <div
+                    key={chk.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "5px 8px",
+                      borderRadius: 7,
+                      background: "var(--bg-well)",
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
+                      <span
+                        className={`dot ${
+                          chk.status === "ok"
+                            ? "emerald"
+                            : chk.status === "warn"
+                            ? "amber"
+                            : "coral"
+                        }`}
+                      />
+                      <strong style={{ flexShrink: 0 }}>{chk.title}</strong>
+                      <span className="muted truncate" title={chk.detail}>{chk.detail}</span>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                      {chk.fix_applied && <span className="tag emerald">已修复</span>}
+                      {target && (
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          style={{ height: 22, padding: "0 7px", fontSize: 11 }}
+                          onClick={() => onNavigate(target.view, target.subTab)}
+                        >
+                          {target.label}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Bottom Live Runtime Pulse Bar */}
       <div className="pulse-bar" onClick={() => onNavigate("runtime")}>

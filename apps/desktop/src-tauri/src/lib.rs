@@ -5,8 +5,10 @@ use cage_core::agents::{
     AgentUninstallPlan, AgentUninstallResult, DetectedAgent,
 };
 use cage_core::approval::{
-    bind_approval_listener_at, default_approval_socket_path, verify_peer_uid, ApprovalDecision,
-    ApprovalDecisionMessage, ApprovalWireMessage, PendingApprovalRequest,
+    bind_approval_listener_at, constant_time_eq, default_approval_admin_socket_path,
+    default_approval_admin_token_path, default_approval_socket_path, generate_admin_token,
+    verify_peer_uid, write_approval_admin_token, ApprovalDecision, ApprovalDecisionMessage,
+    ApprovalListResponse, ApprovalWireMessage, PendingApprovalRequest,
 };
 use cage_core::attention::{
     acknowledge_attention_event as core_acknowledge_attention_event, attention_events_path,
@@ -18,18 +20,31 @@ use cage_core::audit::{
     docker_container_action, docker_prune_stopped, fix_audit_finding, fix_file_permissions,
     fix_gitignore_env, run_audit_multi, AuditReport,
 };
+use cage_core::checkpoint::{
+    create_checkpoint as core_create_checkpoint, diff_checkpoint as core_diff_checkpoint,
+    list_checkpoints as core_list_checkpoints, prune_checkpoints as core_prune_checkpoints,
+    restore_checkpoint as core_restore_checkpoint, CheckpointCreateResult, CheckpointDiffResult,
+    CheckpointItem, CheckpointPruneResult, CheckpointRestoreResult,
+};
 use cage_core::cleaner::{clean_caches, scan_caches, CleanResult, CleanerReport};
 use cage_core::config::{
     delete_launch_preset as core_delete_launch_preset,
     delete_model_pricing_override as core_delete_model_pricing_override, load_config, save_config,
     upsert_launch_preset as core_upsert_launch_preset,
-    upsert_model_pricing_override as core_upsert_model_pricing_override, CageConfig, LaunchPreset,
-    LlmProviderConfig, ModelPricingOverride,
+    upsert_model_pricing_override as core_upsert_model_pricing_override,
+    write_runtime_policy_snapshot, CageConfig, LaunchPreset, LlmProviderConfig,
+    ModelPricingOverride,
 };
 use cage_core::cost::{
     analyze_cache_waste, analyze_cost_windows, analyze_costs, default_cache_rates_for_pattern,
     export_cost_csv, export_cost_json, ActiveBlock5h, CacheWasteReport, CostReport,
 };
+use cage_core::diet::{
+    analyze_context_diet_for_agent as core_analyze_context_diet_for_agent,
+    apply_claudeignore_diet as core_apply_claudeignore_diet, ClaudeIgnoreApplyResult,
+    ContextDietReport,
+};
+use cage_core::doctor::DoctorReport;
 use cage_core::guard::{
     add_custom_rule, claude_hook_status, count_guard_events, delete_custom_rule, evaluate_command,
     guard_events_path, install_agent_hook, install_cage_cli_to_path as core_install_cage_cli_to_path,
@@ -56,9 +71,10 @@ use cage_core::mcp_security::{
 };
 use cage_core::memory::{
     distill_project_memory_with_llm, export_project_graph_report as core_export_project_graph_report,
-    get_memory_overview, inspect_project_memory, invalidate_memory_cache, remove_memory_line,
-    test_llm_connection, toggle_dismiss_memory_fact, toggle_pin_memory_fact,
-    GraphReportExportResult, MemoryLineEditResult, MemoryOverview, ProjectMemoryDetail,
+    get_memory_overview, inspect_project_memory, inspect_project_memory_fresh,
+    invalidate_memory_cache, test_llm_connection, toggle_dismiss_memory_fact,
+    toggle_pin_memory_fact, GraphReportExportResult, MemoryLineEditResult, MemoryOverview,
+    ProjectMemoryDetail,
 };
 use cage_core::memory_distill::{
     approve_memory_candidate as core_approve_memory_candidate,
@@ -67,9 +83,10 @@ use cage_core::memory_distill::{
 };
 use cage_core::memory_fix::{
     analyze_memory_fact_with_llm, batch_apply_memory_fixes, draft_memory_rewrite_with_llm,
-    find_cross_file_occurrences, promote_memory_to_doc, replace_memory_line,
-    resolve_memory_conflict, undo_memory_edit, BatchFixItem, CrossFileSyncCandidate,
-    CrossFileSyncItem, MemoryFactAnalysis, MemoryMutationResult, MemoryRewriteDraft,
+    find_cross_file_occurrences, promote_memory_to_doc, remove_memory_line_checked,
+    replace_memory_line_checked, resolve_memory_conflict, undo_memory_edit_checked, BatchFixItem,
+    CrossFileSyncCandidate, CrossFileSyncItem, MemoryFactAnalysis, MemoryMutationResult,
+    MemoryRewriteDraft,
 };
 use cage_core::memory_graph::{
     analyze_git_diff_impact_with_options, trace_code_impact, GitDiffImpactReport, ImpactReport,
@@ -110,10 +127,16 @@ use cage_core::worktrees::{
 };
 use cage_core::orphans::{
     cleanup_orphan_processes as core_cleanup_orphan_processes,
-    scan_orphan_processes as core_scan_orphan_processes, OrphanCleanupResult, OrphanProcess,
+    scan_orphan_processes_cached as core_scan_orphan_processes_cached, OrphanCleanupResult,
+    OrphanProcess,
 };
-use cage_core::ports::{kill_port, scan_ports, KillResult, PortEntry};
-use cage_core::quota::{collect_subscription_quotas, SubscriptionQuota};
+use cage_core::policy::{
+    init_repo_policy as core_init_repo_policy, inspect_repo_policy as core_inspect_repo_policy,
+    revoke_repo_policy as core_revoke_repo_policy, trust_repo_policy as core_trust_repo_policy,
+    write_repo_policy_spec as core_write_repo_policy_spec, RepoPolicyReport, RepoPolicySpec,
+};
+use cage_core::ports::{kill_port, scan_ports_cached, KillResult, PortEntry};
+use cage_core::quota::{collect_subscription_quotas_cached, SubscriptionQuota};
 use cage_core::report::{generate_weekly_report, WeeklyReportResult};
 use cage_core::sandbox::{
     preview_sandbox_profile_with_options, SandboxEnvPolicy, SandboxProfileKind,
@@ -121,9 +144,13 @@ use cage_core::sandbox::{
 };
 use cage_core::sessions::{
     build_resume_command as core_build_resume_command, focus_live_session as core_focus_live_session,
-    generate_session_handoff as core_generate_session_handoff, scan_live_sessions,
-    scan_live_sessions_cached, terminate_live_session as core_terminate_live_session,
-    LiveSessionsReport, ResumePlan, SessionHandoffReport,
+    generate_session_handoff as core_generate_session_handoff, scan_live_sessions_cached,
+    terminate_live_session as core_terminate_live_session, LiveSessionsReport, ResumePlan,
+    SessionHandoffReport,
+};
+use cage_core::trace::{
+    default_trace_path, detect_loop_alerts, read_tool_traces_at,
+    summarize_tool_traces as core_summarize_tool_traces, LoopAlert, ToolTraceReport,
 };
 use cage_core::skills_guard::{
     audit_repo_trust as core_audit_repo_trust, scan_skills_security as core_scan_skills_security,
@@ -174,6 +201,57 @@ static LAST_UNACKED_ATTENTION: std::sync::atomic::AtomicUsize =
 static LAST_STALLED_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 static LAST_POPOVER_BLUR: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+static APPROVAL_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static APPROVAL_ADMIN_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static ACTIVE_APPROVAL_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+const MAX_APPROVAL_WORKERS: usize = 64;
+static APPROVAL_LISTENER_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalBridgeHealth {
+    pub online: bool,
+    pub socket_path: Option<String>,
+    pub last_error: Option<String>,
+}
+
+fn remove_if_unix_socket(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_socket() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn cleanup_approval_socket_on_exit() {
+    if APPROVAL_LISTENER_ONLINE.swap(false, Ordering::SeqCst) {
+        if let Some(p) = default_approval_socket_path() {
+            remove_if_unix_socket(&p);
+        }
+    }
+    if APPROVAL_ADMIN_LISTENER_ONLINE.swap(false, Ordering::SeqCst) {
+        if let Some(p) = default_approval_admin_socket_path() {
+            remove_if_unix_socket(&p);
+        }
+        if let Some(tok_path) = default_approval_admin_token_path() {
+            if let Ok(meta) = fs::symlink_metadata(&tok_path) {
+                if !meta.file_type().is_symlink() && meta.is_file() {
+                    let _ = fs::remove_file(&tok_path);
+                }
+            }
+        }
+    }
+}
 
 fn format_money_for_cfg(cfg: &CageConfig, usd: f64) -> String {
     let amount = cfg.effective_amount(usd);
@@ -261,7 +339,25 @@ pub struct TrayPopoverState {
     pub live_sessions: Option<LiveSessionsReport>,
     #[serde(default)]
     pub pending_approvals: Vec<PendingApprovalRequest>,
+    #[serde(default)]
+    pub quotas: Vec<SubscriptionQuota>,
+    #[serde(default)]
+    pub loop_alerts: Vec<LoopAlert>,
     pub config: CageConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DashboardBundle {
+    pub status: StatusSnapshot,
+    pub license: LicenseState,
+    pub attention_events: Vec<AttentionEvent>,
+    pub pending_approvals: Vec<PendingApprovalRequest>,
+    pub orphans: Vec<OrphanProcess>,
+    pub live_sessions: LiveSessionsReport,
+    pub quotas: Vec<SubscriptionQuota>,
+    pub tool_trace: ToolTraceReport,
+    pub doctor: DoctorReport,
+    pub approval_bridge: ApprovalBridgeHealth,
 }
 
 fn should_send_notification(filter: &str, is_approval: bool) -> bool {
@@ -433,10 +529,27 @@ fn resolve_approval_stream_message(
     (ok, event)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalSocketRole {
+    /// Hook-facing `approval.sock`: strictly Request + telemetry relay only (NEVER List/Resolve).
+    HookRequestOnly,
+    /// Operator-facing `approval-admin.sock`: requires per-launch 256-bit bearer token for List/Resolve.
+    OperatorAdmin,
+}
+
+struct ApprovalWorkerGuard;
+impl Drop for ApprovalWorkerGuard {
+    fn drop(&mut self) {
+        ACTIVE_APPROVAL_WORKERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn handle_approval_stream(
     mut stream: UnixStream,
     broker: Arc<ApprovalBroker>,
     app: Option<AppHandle>,
+    role: ApprovalSocketRole,
+    admin_token: Option<Arc<String>>,
 ) {
     if verify_peer_uid(&stream).is_err() {
         return;
@@ -462,10 +575,16 @@ fn handle_approval_stream(
 
     match msg {
         ApprovalWireMessage::Request { payload } => {
-            let wait_secs = (payload.expires_at - Utc::now())
-                .num_seconds()
-                .clamp(1, 125) as u64;
-            let wait_dur = Duration::from_secs(wait_secs);
+            if role != ApprovalSocketRole::HookRequestOnly {
+                let ack = serde_json::json!({ "ok": false, "error": "request not accepted on admin socket" });
+                let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+            let wait_ms = (payload.expires_at - Utc::now())
+                .num_milliseconds()
+                .clamp(250, 125_000) as u64;
+            let deadline = Instant::now() + Duration::from_millis(wait_ms);
             let Ok((sanitized_req, rx)) = broker.register(payload) else {
                 return;
             };
@@ -490,23 +609,11 @@ fn handle_approval_stream(
                 }
             }
 
-            let decision_msg = match rx.recv_timeout(wait_dur) {
-                Ok(m) => {
-                    if m.decision == ApprovalDecision::Timeout {
-                        if let Some(ref handle) = app {
-                            let _ = handle.emit(
-                                "cage://approval-resolved",
-                                ApprovalResolvedEvent {
-                                    request_id: m.request_id.clone(),
-                                    decision: ApprovalDecision::Timeout,
-                                    reason: m.reason.clone(),
-                                },
-                            );
-                        }
-                    }
-                    m
-                }
-                Err(_) => {
+            let mut peer_closed = false;
+            let _ = stream.set_nonblocking(true);
+            let decision_msg = loop {
+                let now = Instant::now();
+                if now >= deadline {
                     broker.remove_if_present(&req_id);
                     if let Some(ref handle) = app {
                         let _ = handle.emit(
@@ -518,24 +625,101 @@ fn handle_approval_stream(
                             },
                         );
                     }
-                    ApprovalDecisionMessage {
+                    break ApprovalDecisionMessage {
                         request_id: req_id,
                         decision: ApprovalDecision::Timeout,
                         reason: Some("桌面端审批超时".into()),
+                    };
+                }
+                let slice = (deadline - now).min(Duration::from_millis(200));
+                match rx.recv_timeout(slice) {
+                    Ok(m) => {
+                        if m.decision == ApprovalDecision::Timeout {
+                            if let Some(ref handle) = app {
+                                let _ = handle.emit(
+                                    "cage://approval-resolved",
+                                    ApprovalResolvedEvent {
+                                        request_id: m.request_id.clone(),
+                                        decision: ApprovalDecision::Timeout,
+                                        reason: m.reason.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        break m;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let mut probe = [0u8; 1];
+                        match stream.read(&mut probe) {
+                            Ok(0) => {
+                                // CLI peer disconnected / cancelled before approval finished
+                                peer_closed = true;
+                                broker.remove_if_present(&req_id);
+                                if let Some(ref handle) = app {
+                                    let _ = handle.emit(
+                                        "cage://approval-resolved",
+                                        ApprovalResolvedEvent {
+                                            request_id: req_id.clone(),
+                                            decision: ApprovalDecision::Timeout,
+                                            reason: Some("调用方已取消请求".into()),
+                                        },
+                                    );
+                                }
+                                break ApprovalDecisionMessage {
+                                    request_id: req_id,
+                                    decision: ApprovalDecision::Timeout,
+                                    reason: Some("调用方已取消请求".into()),
+                                };
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => {
+                                peer_closed = true;
+                                broker.remove_if_present(&req_id);
+                                break ApprovalDecisionMessage {
+                                    request_id: req_id,
+                                    decision: ApprovalDecision::Timeout,
+                                    reason: Some("审批连接已断开".into()),
+                                };
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        broker.remove_if_present(&req_id);
+                        break ApprovalDecisionMessage {
+                            request_id: req_id,
+                            decision: ApprovalDecision::Timeout,
+                            reason: Some("桌面端审批通道已关闭".into()),
+                        };
                     }
                 }
             };
+            let _ = stream.set_nonblocking(false);
 
-            if let Ok(resp_json) = serde_json::to_string(&decision_msg) {
-                let _ = stream.write_all(format!("{resp_json}\n").as_bytes());
-                let _ = stream.flush();
+            if !peer_closed {
+                if let Ok(resp_json) = serde_json::to_string(&decision_msg) {
+                    let _ = stream.write_all(format!("{resp_json}\n").as_bytes());
+                    let _ = stream.flush();
+                }
             }
         }
         ApprovalWireMessage::Resolve {
             request_id,
             decision,
             reason,
+            token,
         } => {
+            let authorized = role == ApprovalSocketRole::OperatorAdmin
+                && admin_token
+                    .as_deref()
+                    .zip(token.as_deref())
+                    .is_some_and(|(expected, got)| constant_time_eq(expected, got));
+            if !authorized {
+                let ack = serde_json::json!({ "ok": false, "error": "unauthorized" });
+                let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                let _ = stream.flush();
+                return;
+            }
             let (ok, resolved_ev) =
                 resolve_approval_stream_message(&broker, &request_id, decision, reason);
             let ack = serde_json::json!({ "ok": ok });
@@ -547,23 +731,91 @@ fn handle_approval_stream(
                 }
             }
         }
+        ApprovalWireMessage::List { token } => {
+            let authorized = role == ApprovalSocketRole::OperatorAdmin
+                && admin_token
+                    .as_deref()
+                    .zip(token.as_deref())
+                    .is_some_and(|(expected, got)| constant_time_eq(expected, got));
+            if !authorized {
+                let ack = serde_json::json!({ "ok": false, "error": "unauthorized" });
+                let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                let _ = stream.flush();
+                return;
+            }
+            let resp = ApprovalListResponse {
+                pending: broker.list_pending(),
+            };
+            if let Ok(json_line) = serde_json::to_string(&resp) {
+                let _ = stream.write_all(format!("{json_line}\n").as_bytes());
+                let _ = stream.flush();
+            }
+        }
+        ApprovalWireMessage::RecordGuardEvent { event } => {
+            if role != ApprovalSocketRole::HookRequestOnly {
+                return;
+            }
+            let ok = if let Ok(ev) = serde_json::from_value::<GuardEvent>(event) {
+                cage_core::guard::append_guard_event(&ev).is_ok()
+            } else {
+                false
+            };
+            let ack = serde_json::json!({ "ok": ok });
+            let _ = stream.write_all(format!("{ack}\n").as_bytes());
+            let _ = stream.flush();
+        }
+        ApprovalWireMessage::RecordTraceEvent { event } => {
+            if role != ApprovalSocketRole::HookRequestOnly {
+                return;
+            }
+            let ok = if let Ok(mut ev) =
+                serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
+            {
+                // Never let untrusted hook/sandbox clients forge operator-only `reset` barriers
+                // or future-dated timestamps to disable CAGE-LOOP-BREAK.
+                if ev.status.trim().eq_ignore_ascii_case("reset") {
+                    false
+                } else {
+                    let now = chrono::Utc::now();
+                    if ev.timestamp > now + chrono::Duration::seconds(5) {
+                        ev.timestamp = now;
+                    }
+                    cage_core::trace::append_tool_trace(&ev).is_ok()
+                }
+            } else {
+                false
+            };
+            let ack = serde_json::json!({ "ok": ok });
+            let _ = stream.write_all(format!("{ack}\n").as_bytes());
+            let _ = stream.flush();
+        }
     }
 }
 
-fn spawn_approval_listener_at(
+fn spawn_approval_listener_with_role_at(
     sock_path: PathBuf,
     broker: Arc<ApprovalBroker>,
     app: Option<AppHandle>,
+    role: ApprovalSocketRole,
+    admin_token: Option<Arc<String>>,
 ) -> cage_core::Result<thread::JoinHandle<()>> {
     let listener = bind_approval_listener_at(&sock_path)?;
     Ok(thread::spawn(move || {
         for incoming in listener.incoming() {
             match incoming {
                 Ok(stream) => {
+                    let prev = ACTIVE_APPROVAL_WORKERS.fetch_add(1, Ordering::SeqCst);
+                    if prev >= MAX_APPROVAL_WORKERS {
+                        ACTIVE_APPROVAL_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
                     let b = Arc::clone(&broker);
                     let h = app.clone();
+                    let tok = admin_token.clone();
                     thread::spawn(move || {
-                        handle_approval_stream(stream, b, h);
+                        let _guard = ApprovalWorkerGuard;
+                        handle_approval_stream(stream, b, h, role, tok);
                     });
                 }
                 Err(_) => {
@@ -572,6 +824,35 @@ fn spawn_approval_listener_at(
             }
         }
     }))
+}
+
+fn spawn_approval_listener_at(
+    sock_path: PathBuf,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+) -> cage_core::Result<thread::JoinHandle<()>> {
+    spawn_approval_listener_with_role_at(
+        sock_path,
+        broker,
+        app,
+        ApprovalSocketRole::HookRequestOnly,
+        None,
+    )
+}
+
+fn spawn_approval_admin_listener_at(
+    sock_path: PathBuf,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+    admin_token: Arc<String>,
+) -> cage_core::Result<thread::JoinHandle<()>> {
+    spawn_approval_listener_with_role_at(
+        sock_path,
+        broker,
+        app,
+        ApprovalSocketRole::OperatorAdmin,
+        Some(admin_token),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -778,8 +1059,11 @@ fn spawn_fast_event_watcher(app: AppHandle) {
 
     let attn_path = attention_events_path();
     let guard_path = guard_events_path();
+    let trace_path = default_trace_path();
     let mut last_attn_fp = attn_path.as_deref().and_then(file_fingerprint);
     let mut last_guard_fp = guard_path.as_deref().and_then(file_fingerprint);
+    let mut last_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
+    let mut last_loop_alert_sent: HashMap<String, Instant> = HashMap::new();
 
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(120));
@@ -868,6 +1152,48 @@ fn spawn_fast_event_watcher(app: AppHandle) {
                 }
             }
         }
+
+        let cur_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
+        if cur_trace_fp != last_trace_fp {
+            last_trace_fp = cur_trace_fp;
+            if let Some(ref tp) = trace_path {
+                let recent = read_tool_traces_at(tp, 48);
+                let alerts = detect_loop_alerts(&recent, 300);
+                let _ = app.emit("cage://trace-updated", alerts.len());
+                if !alerts.is_empty() {
+                    let now = Instant::now();
+                    let dedup_window = Duration::from_secs(300);
+                    let cfg = load_config();
+                    for alert in alerts.into_iter().take(2) {
+                        let key = format!("{}|{}|{}", alert.kind, alert.server, alert.tool);
+                        let should_emit = last_loop_alert_sent
+                            .get(&key)
+                            .is_none_or(|prev| now.saturating_duration_since(*prev) >= dedup_window);
+                        if should_emit {
+                            last_loop_alert_sent.insert(key, now);
+                            let _ = app.emit("cage://loop-alert", &alert);
+                            if should_send_notification(&cfg.notify_filter, true) {
+                                let subtitle = format!("{} · {}", alert.server, alert.tool);
+                                let body = alert.detail.clone();
+                                let play_sound = cfg.notify_sound;
+                                thread::spawn(move || {
+                                    let _ = send_macos_notification_with_sound(
+                                        "Cage 检测到 Agent 异常循环",
+                                        &subtitle,
+                                        &body,
+                                        play_sound,
+                                    );
+                                });
+                            }
+                        }
+                    }
+                    if last_loop_alert_sent.len() > 64 {
+                        last_loop_alert_sent
+                            .retain(|_, ts| now.saturating_duration_since(*ts) < dedup_window);
+                    }
+                }
+            }
+        }
     });
 }
 
@@ -919,6 +1245,118 @@ fn expand_tilde_path(raw: &str) -> PathBuf {
 }
 
 #[tauri::command]
+async fn get_dashboard_bundle(
+    app: AppHandle,
+    force_refresh: Option<bool>,
+) -> Result<DashboardBundle, String> {
+    let fresh = force_refresh.unwrap_or(false);
+    let broker = Arc::clone(&*app.state::<Arc<ApprovalBroker>>());
+    let bundle = tauri::async_runtime::spawn_blocking(move || {
+        let cwd = std::env::current_dir().ok();
+        let cfg = load_config();
+        let approval_online = Some(APPROVAL_LISTENER_ONLINE.load(Ordering::Relaxed));
+        let (
+            status,
+            license_state,
+            attention_events,
+            orphans,
+            live_sessions,
+            quotas,
+            tool_trace,
+            doctor,
+        ) = std::thread::scope(|s| {
+            let cfg_ref = &cfg;
+            let cwd_ref = cwd.as_deref();
+            let h_status = s.spawn(move || {
+                if fresh {
+                    collect_status_fresh(cwd_ref)
+                } else {
+                    collect_status(cwd_ref)
+                }
+            });
+            let h_lic = s.spawn(license::load_license);
+            let h_attn = s.spawn(|| list_attention_events(Some(20)));
+            let h_orphans = s.spawn(|| {
+                core_scan_orphan_processes_cached(if fresh {
+                    Duration::ZERO
+                } else {
+                    Duration::from_secs(5)
+                })
+            });
+            let h_sessions = s.spawn(|| {
+                scan_live_sessions_cached(
+                    90,
+                    if fresh {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(10)
+                    },
+                )
+            });
+            let h_quotas = s.spawn(move || collect_subscription_quotas_cached(cfg_ref, fresh));
+            let h_trace = s.spawn(|| core_summarize_tool_traces(24, 60));
+            let h_doc = s.spawn(move || {
+                cage_core::doctor::run_doctor_cached(
+                    if fresh {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(45)
+                    },
+                    approval_online,
+                )
+            });
+            (
+                h_status
+                    .join()
+                    .unwrap_or_else(|_| collect_status(cwd_ref)),
+                h_lic.join().unwrap_or_else(|_| license::load_license()),
+                h_attn.join().unwrap_or_default(),
+                h_orphans.join().unwrap_or_default(),
+                h_sessions
+                    .join()
+                    .unwrap_or_else(|_| scan_live_sessions_cached(90, Duration::from_secs(10))),
+                h_quotas.join().unwrap_or_default(),
+                h_trace
+                    .join()
+                    .unwrap_or_else(|_| core_summarize_tool_traces(24, 60)),
+                h_doc.join().unwrap_or_else(|_| {
+                    cage_core::doctor::run_doctor_with_options(false, approval_online)
+                }),
+            )
+        });
+
+        LAST_STALLED_COUNT.store(live_sessions.stalled_count, Ordering::Relaxed);
+        let pending_approvals = broker.list_pending();
+        let approval_bridge = current_approval_bridge_health();
+
+        DashboardBundle {
+            status,
+            license: license_state,
+            attention_events,
+            pending_approvals,
+            orphans,
+            live_sessions,
+            quotas,
+            tool_trace,
+            doctor,
+            approval_bridge,
+        }
+    })
+    .await
+    .map_err(|e| format!("仪表盘批量刷新线程异常: {e}"))?;
+    update_tray_from_snapshot(&app, &bundle.status);
+    Ok(bundle)
+}
+
+#[tauri::command]
+async fn get_attention_events(limit: Option<usize>) -> Result<Vec<AttentionEvent>, String> {
+    let lim = limit.unwrap_or(20).clamp(1, 100);
+    tauri::async_runtime::spawn_blocking(move || list_attention_events(Some(lim)))
+        .await
+        .map_err(|e| format!("读取提醒事件异常: {e}"))
+}
+
+#[tauri::command]
 async fn get_status(
     app: AppHandle,
     force_refresh: Option<bool>,
@@ -940,7 +1378,7 @@ async fn get_status(
 
 #[tauri::command]
 async fn get_ports(show_all: bool) -> Result<Vec<PortEntry>, String> {
-    tauri::async_runtime::spawn_blocking(move || scan_ports(!show_all))
+    tauri::async_runtime::spawn_blocking(move || scan_ports_cached(!show_all, Duration::from_secs(3)))
         .await
         .map_err(|e| format!("端口扫描异常: {e}"))?
         .map_err(|e| e.to_string())
@@ -965,7 +1403,7 @@ async fn get_cost(days: Option<u32>) -> Result<CostReport, String> {
 async fn get_audit() -> Result<AuditReport, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let mut dirs_to_check: Vec<PathBuf> = Vec::new();
-        if let Ok(ports) = scan_ports(true) {
+        if let Ok(ports) = scan_ports_cached(true, Duration::from_secs(3)) {
             for p in ports {
                 if let Some(c) = p.cwd {
                     let pb = PathBuf::from(c);
@@ -1086,78 +1524,126 @@ async fn clean_dev_caches(ids: Vec<String>, dry_run: bool) -> Result<CleanResult
 }
 
 #[tauri::command]
-fn check_guard_command(command: String) -> GuardVerdict {
-    evaluate_command(&command)
+async fn check_guard_command(command: String) -> Result<GuardVerdict, String> {
+    tauri::async_runtime::spawn_blocking(move || evaluate_command(&command))
+        .await
+        .map_err(|e| format!("检测护栏命令异常: {e}"))
 }
 
 #[tauri::command]
-fn get_guard_status() -> HookStatus {
-    claude_hook_status()
+async fn get_guard_status() -> Result<HookStatus, String> {
+    tauri::async_runtime::spawn_blocking(claude_hook_status)
+        .await
+        .map_err(|e| format!("读取护栏状态异常: {e}"))
 }
 
 #[tauri::command]
-fn get_agent_hooks() -> Vec<AgentHookInfo> {
-    list_agent_hooks()
+async fn get_agent_hooks() -> Result<Vec<AgentHookInfo>, String> {
+    tauri::async_runtime::spawn_blocking(list_agent_hooks)
+        .await
+        .map_err(|e| format!("读取 Agent 钩子状态异常: {e}"))
 }
 
 #[tauri::command]
-fn install_guard(dry_run: bool) -> Result<HookInstallResult, String> {
-    install_claude_hook(dry_run, None).map_err(|e| e.to_string())
+async fn install_guard(dry_run: bool) -> Result<HookInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || install_claude_hook(dry_run, None))
+        .await
+        .map_err(|e| format!("安装护栏钩子线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn uninstall_guard(dry_run: bool) -> Result<HookInstallResult, String> {
-    uninstall_claude_hook(dry_run).map_err(|e| e.to_string())
+async fn uninstall_guard(dry_run: bool) -> Result<HookInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || uninstall_claude_hook(dry_run))
+        .await
+        .map_err(|e| format!("卸载护栏钩子线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn install_hook_for_agent(agent_id: String, dry_run: bool) -> Result<HookInstallResult, String> {
-    install_agent_hook(&agent_id, dry_run, None).map_err(|e| e.to_string())
+async fn install_hook_for_agent(
+    agent_id: String,
+    dry_run: bool,
+) -> Result<HookInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || install_agent_hook(&agent_id, dry_run, None))
+        .await
+        .map_err(|e| format!("安装护栏钩子线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn uninstall_hook_for_agent(agent_id: String, dry_run: bool) -> Result<HookInstallResult, String> {
-    uninstall_agent_hook(&agent_id, dry_run).map_err(|e| e.to_string())
+async fn uninstall_hook_for_agent(
+    agent_id: String,
+    dry_run: bool,
+) -> Result<HookInstallResult, String> {
+    tauri::async_runtime::spawn_blocking(move || uninstall_agent_hook(&agent_id, dry_run))
+        .await
+        .map_err(|e| format!("卸载护栏钩子线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_guard_rules() -> Vec<GuardRuleInfo> {
-    list_guard_rules()
+async fn get_guard_rules() -> Result<Vec<GuardRuleInfo>, String> {
+    tauri::async_runtime::spawn_blocking(list_guard_rules)
+        .await
+        .map_err(|e| format!("读取护栏规则异常: {e}"))
 }
 
 #[tauri::command]
-fn update_guard_rule_mode(rule_id: String, mode: String) -> Result<Vec<GuardRuleInfo>, String> {
-    set_rule_mode(&rule_id, &mode).map_err(|e| e.to_string())
+async fn update_guard_rule_mode(
+    rule_id: String,
+    mode: String,
+) -> Result<Vec<GuardRuleInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || set_rule_mode(&rule_id, &mode))
+        .await
+        .map_err(|e| format!("更新规则模式线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn create_custom_guard_rule(
+async fn create_custom_guard_rule(
     name: String,
     pattern: String,
     decision: String,
     reason: String,
 ) -> Result<Vec<GuardRuleInfo>, String> {
-    add_custom_rule(&name, &pattern, &decision, &reason).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        add_custom_rule(&name, &pattern, &decision, &reason)
+    })
+    .await
+    .map_err(|e| format!("创建自定义规则线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn remove_custom_guard_rule(rule_id: String) -> Result<Vec<GuardRuleInfo>, String> {
-    delete_custom_rule(&rule_id).map_err(|e| e.to_string())
+async fn remove_custom_guard_rule(rule_id: String) -> Result<Vec<GuardRuleInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || delete_custom_rule(&rule_id))
+        .await
+        .map_err(|e| format!("删除自定义规则线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_guard_events(limit: usize) -> Vec<GuardEvent> {
-    read_guard_events(limit.clamp(1, 100))
+async fn get_guard_events(limit: usize) -> Result<Vec<GuardEvent>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_guard_events(limit.clamp(1, 100)))
+        .await
+        .map_err(|e| format!("读取护栏事件异常: {e}"))
 }
 
 #[tauri::command]
-fn fix_audit_permissions(target: String) -> Result<String, String> {
-    fix_file_permissions(&target).map_err(|e| e.to_string())
+async fn fix_audit_permissions(target: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || fix_file_permissions(&target))
+        .await
+        .map_err(|e| format!("修复权限线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn fix_audit_gitignore(repo_dir: String) -> Result<String, String> {
-    fix_gitignore_env(&repo_dir).map_err(|e| e.to_string())
+async fn fix_audit_gitignore(repo_dir: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || fix_gitignore_env(&repo_dir))
+        .await
+        .map_err(|e| format!("修复 .gitignore 线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1177,23 +1663,32 @@ async fn docker_prune() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_installed_apps() -> Vec<InstalledApp> {
-    detect_installed_apps()
+async fn get_installed_apps() -> Result<Vec<InstalledApp>, String> {
+    tauri::async_runtime::spawn_blocking(detect_installed_apps)
+        .await
+        .map_err(|e| format!("检测已安装应用异常: {e}"))
 }
 
 #[tauri::command]
-fn open_in_app(bundle_id: String, path: String) -> Result<String, String> {
-    open_dir_in_app(&bundle_id, &path).map_err(|e| e.to_string())
+async fn open_in_app(bundle_id: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || open_dir_in_app(&bundle_id, &path))
+        .await
+        .map_err(|e| format!("打开应用线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn open_local_url(port: u16) -> Result<String, String> {
-    let url = format!("http://localhost:{port}");
-    Command::new("/usr/bin/open")
-        .arg(&url)
-        .spawn()
-        .map_err(|e| format!("无法打开浏览器: {e}"))?;
-    Ok(format!("已在默认浏览器打开 {url}"))
+async fn open_local_url(port: u16) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let url = format!("http://localhost:{port}");
+        Command::new("/usr/bin/open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        Ok(format!("已在默认浏览器打开 {url}"))
+    })
+    .await
+    .map_err(|e| format!("打开浏览器线程异常: {e}"))?
 }
 
 const MACOS_BUNDLE_EXTENSIONS: &[&str] = &[
@@ -1284,32 +1779,44 @@ fn resolve_safe_open_folder_target(path: &str) -> Result<(PathBuf, bool), String
 }
 
 #[tauri::command]
-fn open_folder(path: String) -> Result<String, String> {
-    let (canon, is_plain_dir) = resolve_safe_open_folder_target(&path)?;
-    let mut cmd = Command::new("/usr/bin/open");
-    if is_plain_dir {
-        cmd.arg(&canon);
-    } else {
-        cmd.arg("-R").arg(&canon);
-    }
-    cmd.spawn()
-        .map_err(|e| format!("无法打开路径: {e}"))?;
-    Ok(format!("已打开 {path}"))
+async fn open_folder(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (canon, is_plain_dir) = resolve_safe_open_folder_target(&path)?;
+        let mut cmd = Command::new("/usr/bin/open");
+        if is_plain_dir {
+            cmd.arg(&canon);
+        } else {
+            cmd.arg("-R").arg(&canon);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("无法打开路径: {e}"))?;
+        Ok(format!("已打开 {path}"))
+    })
+    .await
+    .map_err(|e| format!("打开路径线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn open_in_terminal(path: String) -> Result<String, String> {
-    open_dir_in_app("com.apple.Terminal", &path).map_err(|e| e.to_string())
+async fn open_in_terminal(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || open_dir_in_app("com.apple.Terminal", &path))
+        .await
+        .map_err(|e| format!("打开终端线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn kill_process_pid(pid: u32) -> Result<String, String> {
-    safe_kill_managed_pid(pid).map_err(|e| e.to_string())
+async fn kill_process_pid(pid: u32) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || safe_kill_managed_pid(pid))
+        .await
+        .map_err(|e| format!("终止进程线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_config() -> CageConfig {
-    load_config()
+async fn get_config() -> Result<CageConfig, String> {
+    tauri::async_runtime::spawn_blocking(load_config)
+        .await
+        .map_err(|e| format!("读取配置异常: {e}"))
 }
 
 #[tauri::command]
@@ -1321,6 +1828,22 @@ async fn update_config(app: AppHandle, config: CageConfig) -> Result<CageConfig,
         if prev.memory_watch_roots != cfg_clone.memory_watch_roots {
             invalidate_memory_cache();
         }
+        if prev.disable_cache_discount != cfg_clone.disable_cache_discount
+            || prev.custom_model_pricing.len() != cfg_clone.custom_model_pricing.len()
+        {
+            cage_core::sessions::invalidate_sessions_cache();
+        }
+        if prev.block_limit_usd != cfg_clone.block_limit_usd
+            || prev.monthly_budget_usd != cfg_clone.monthly_budget_usd
+            || prev.disable_cache_discount != cfg_clone.disable_cache_discount
+        {
+            let (t, _, d30, blk) = analyze_cost_windows(&cfg_clone);
+            cage_core::guard::write_budget_cache_snapshot_full(
+                t.total.cost_usd,
+                if blk.active { blk.cost_usd } else { 0.0 },
+                d30.total.cost_usd,
+            );
+        }
         Ok(collect_tray_summary())
     })
     .await
@@ -1330,26 +1853,35 @@ async fn update_config(app: AppHandle, config: CageConfig) -> Result<CageConfig,
 }
 
 #[tauri::command]
-fn get_autostart() -> bool {
-    autostart_status()
+async fn get_autostart() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(autostart_status)
+        .await
+        .map_err(|e| format!("读取自启状态异常: {e}"))
 }
 
 #[tauri::command]
-fn update_autostart(enabled: bool) -> Result<String, String> {
-    set_autostart(enabled, None).map_err(|e| e.to_string())
+async fn update_autostart(enabled: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || set_autostart(enabled, None))
+        .await
+        .map_err(|e| format!("更新开机自启线程异常: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn test_notification() -> Result<String, String> {
-    let cfg = load_config();
-    send_macos_notification_with_sound(
-        "Cage 安全护栏测试",
-        "本地桌面通知已就绪",
-        "当 AI Agent 触发高危拦截或达到预算阈值时，将第一时间在此提醒。",
-        cfg.notify_sound,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok("已发送测试系统通知".into())
+async fn test_notification() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let cfg = load_config();
+        send_macos_notification_with_sound(
+            "Cage 安全护栏测试",
+            "本地桌面通知已就绪",
+            "当 AI Agent 触发高危拦截或达到预算阈值时，将第一时间在此提醒。",
+            cfg.notify_sound,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok("已发送测试系统通知".into())
+    })
+    .await
+    .map_err(|e| format!("发送测试通知线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1363,7 +1895,7 @@ async fn get_local_agents() -> Result<Vec<DetectedAgent>, String> {
 async fn get_memory_hub() -> Result<MemoryOverview, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let mut dirs_to_check: Vec<PathBuf> = Vec::new();
-        if let Ok(ports) = scan_ports(true) {
+        if let Ok(ports) = scan_ports_cached(true, Duration::from_secs(3)) {
             for p in ports {
                 if let Some(c) = p.cwd {
                     let pb = PathBuf::from(c);
@@ -1380,31 +1912,49 @@ async fn get_memory_hub() -> Result<MemoryOverview, String> {
 }
 
 #[tauri::command]
-async fn get_project_memory(project_path: String) -> Result<ProjectMemoryDetail, String> {
-    tauri::async_runtime::spawn_blocking(move || inspect_project_memory(&project_path))
-        .await
-        .map_err(|e| format!("内存扫描线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+async fn get_project_memory(
+    project_path: String,
+    force_refresh: Option<bool>,
+) -> Result<ProjectMemoryDetail, String> {
+    let force = force_refresh.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        if force {
+            inspect_project_memory_fresh(&project_path)
+        } else {
+            inspect_project_memory(&project_path)
+        }
+    })
+    .await
+    .map_err(|e| format!("内存扫描线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn pin_memory_fact(fact_id: String, pinned: bool) -> Result<String, String> {
-    toggle_pin_memory_fact(&fact_id, pinned).map_err(|e| e.to_string())?;
-    Ok(if pinned {
-        "已锁定为人工确认真相".into()
-    } else {
-        "已取消锁定".into()
+async fn pin_memory_fact(fact_id: String, pinned: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        toggle_pin_memory_fact(&fact_id, pinned).map_err(|e| e.to_string())?;
+        Ok(if pinned {
+            "已锁定为人工确认真相".into()
+        } else {
+            "已取消锁定".into()
+        })
     })
+    .await
+    .map_err(|e| format!("锁定记忆线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn dismiss_memory_fact(fact_id: String, dismissed: bool) -> Result<String, String> {
-    toggle_dismiss_memory_fact(&fact_id, dismissed).map_err(|e| e.to_string())?;
-    Ok(if dismissed {
-        "已忽略此条记忆告警".into()
-    } else {
-        "已恢复此条记忆".into()
+async fn dismiss_memory_fact(fact_id: String, dismissed: bool) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        toggle_dismiss_memory_fact(&fact_id, dismissed).map_err(|e| e.to_string())?;
+        Ok(if dismissed {
+            "已忽略此条记忆告警".into()
+        } else {
+            "已恢复此条记忆".into()
+        })
     })
+    .await
+    .map_err(|e| format!("忽略记忆线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -1416,15 +1966,31 @@ async fn distill_project_memory(project_path: String) -> Result<ProjectMemoryDet
 }
 
 #[tauri::command]
-fn remove_memory_fact_line(
+async fn remove_memory_fact_line(
     source_path: String,
     line_number: usize,
     dry_run: bool,
+    project_path: Option<String>,
+    expected_old_line: Option<String>,
+    expected_file_sha256: Option<String>,
 ) -> Result<MemoryLineEditResult, String> {
-    remove_memory_line(&source_path, line_number, dry_run).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        remove_memory_line_checked(
+            project_path.as_deref(),
+            &source_path,
+            line_number,
+            expected_old_line.as_deref(),
+            expected_file_sha256.as_deref(),
+            dry_run,
+        )
+    })
+    .await
+    .map_err(|e| format!("移除记忆行线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn replace_memory_fact_line(
     project_path: String,
     source_path: String,
@@ -1432,13 +1998,17 @@ async fn replace_memory_fact_line(
     new_line: String,
     sync_items: Vec<CrossFileSyncItem>,
     dry_run: bool,
+    expected_old_line: Option<String>,
+    expected_file_sha256: Option<String>,
 ) -> Result<MemoryMutationResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        replace_memory_line(
+        replace_memory_line_checked(
             &project_path,
             &source_path,
             line_number,
             &new_line,
+            expected_old_line.as_deref(),
+            expected_file_sha256.as_deref(),
             &sync_items,
             dry_run,
         )
@@ -1556,8 +2126,12 @@ async fn promote_memory_fact_to_doc(
 }
 
 #[tauri::command]
-async fn undo_memory_mutation(undo_id: String) -> Result<MemoryMutationResult, String> {
-    tauri::async_runtime::spawn_blocking(move || undo_memory_edit(&undo_id))
+async fn undo_memory_mutation(
+    undo_id: String,
+    force: Option<bool>,
+) -> Result<MemoryMutationResult, String> {
+    let allow_force = force.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || undo_memory_edit_checked(&undo_id, allow_force))
         .await
         .map_err(|e| format!("撤销记忆修改线程异常: {e}"))?
         .map_err(|e| e.to_string())
@@ -1599,8 +2173,12 @@ async fn install_cage_cli_to_path() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn get_cage_cli_path() -> Option<String> {
-    resolve_cage_cli_bin().map(|p| p.display().to_string())
+async fn get_cage_cli_path() -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        resolve_cage_cli_bin().map(|p| p.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("定位 CLI 路径异常: {e}"))
 }
 
 #[tauri::command]
@@ -1694,7 +2272,7 @@ async fn uninstall_memory_git_hook(project_path: String) -> Result<MemoryGitHook
 #[tauri::command]
 async fn get_live_sessions(max_age_mins: Option<u64>) -> Result<LiveSessionsReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let rpt = scan_live_sessions(max_age_mins.unwrap_or(90));
+        let rpt = scan_live_sessions_cached(max_age_mins.unwrap_or(90), Duration::from_secs(5));
         LAST_STALLED_COUNT.store(rpt.stalled_count, Ordering::Relaxed);
         rpt
     })
@@ -1971,18 +2549,24 @@ async fn test_llm_provider(
 }
 
 #[tauri::command]
-fn get_license() -> LicenseState {
-    license::load_license()
+async fn get_license() -> Result<LicenseState, String> {
+    tauri::async_runtime::spawn_blocking(license::load_license)
+        .await
+        .map_err(|e| format!("读取授权信息异常: {e}"))
 }
 
 #[tauri::command]
-fn activate_license_key(key: String) -> Result<LicenseState, String> {
-    license::activate_license(&key)
+async fn activate_license_key(key: String) -> Result<LicenseState, String> {
+    tauri::async_runtime::spawn_blocking(move || license::activate_license(&key))
+        .await
+        .map_err(|e| format!("激活授权线程异常: {e}"))?
 }
 
 #[tauri::command]
-fn clear_license_key() -> Result<LicenseState, String> {
-    license::deactivate_license()
+async fn clear_license_key() -> Result<LicenseState, String> {
+    tauri::async_runtime::spawn_blocking(license::deactivate_license)
+        .await
+        .map_err(|e| format!("清除授权线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2008,6 +2592,7 @@ async fn install_app_update(
         let handle = app.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(600));
+            cleanup_approval_socket_on_exit();
             spawn_relaunch_helper(&relaunch_target);
             handle.exit(0);
         });
@@ -2016,8 +2601,7 @@ async fn install_app_update(
     Ok(res)
 }
 
-#[tauri::command]
-fn open_external_url(url: String) -> Result<String, String> {
+fn validate_external_https_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     if !trimmed.starts_with("https://")
         || trimmed.len() <= 8
@@ -2026,11 +2610,21 @@ fn open_external_url(url: String) -> Result<String, String> {
     {
         return Err("仅允许打开安全的 HTTPS 外部链接".into());
     }
-    Command::new("/usr/bin/open")
-        .arg(trimmed)
-        .spawn()
-        .map_err(|e| format!("无法打开浏览器: {e}"))?;
-    Ok("已在默认浏览器打开链接".into())
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+async fn open_external_url(url: String) -> Result<String, String> {
+    let safe_url = validate_external_https_url(&url)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        Command::new("/usr/bin/open")
+            .arg(&safe_url)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        Ok("已在默认浏览器打开链接".into())
+    })
+    .await
+    .map_err(|e| format!("打开链接线程异常: {e}"))?
 }
 
 #[tauri::command]
@@ -2038,33 +2632,61 @@ async fn get_tray_popover_state(app: AppHandle) -> Result<TrayPopoverState, Stri
     let broker = Arc::clone(&*app.state::<Arc<ApprovalBroker>>());
     let (state, tray_summary) = tauri::async_runtime::spawn_blocking(move || {
         let cfg = load_config();
-        let (cost_tuple, all_dev_ports, (attention_events, unacknowledged_attention_count), orphans, live_sessions) =
-            std::thread::scope(|s| {
-                let cfg_ref = &cfg;
-                let h_cost = s.spawn(move || analyze_cost_windows(cfg_ref));
-                let h_ports = s.spawn(|| scan_ports(true).unwrap_or_default());
-                let h_attn = s.spawn(|| {
-                    (
-                        list_attention_events(Some(20)),
-                        count_unacknowledged_attention_events(),
-                    )
-                });
-                let h_orphans = s.spawn(core_scan_orphan_processes);
-                let h_sessions = s.spawn(|| scan_live_sessions_cached(90, Duration::from_secs(10)));
+        let (
+            (today_cost_usd, active_block_5h),
+            all_dev_ports,
+            (attention_events, unacknowledged_attention_count),
+            orphans,
+            live_sessions,
+            quotas,
+            loop_alerts,
+            (guard_event_count, latest_guard_event),
+        ) = std::thread::scope(|s| {
+            let cfg_ref = &cfg;
+            let h_cost = s.spawn(move || cage_core::cost::analyze_today_and_5h_block_full(cfg_ref));
+            let h_ports =
+                s.spawn(|| scan_ports_cached(true, Duration::from_secs(3)).unwrap_or_default());
+            let h_attn = s.spawn(|| {
                 (
-                    h_cost.join().unwrap_or_else(|_| analyze_cost_windows(cfg_ref)),
-                    h_ports.join().unwrap_or_default(),
-                    h_attn.join().unwrap_or_default(),
-                    h_orphans.join().unwrap_or_default(),
-                    h_sessions.join().ok(),
+                    list_attention_events(Some(20)),
+                    count_unacknowledged_attention_events(),
                 )
             });
+            let h_orphans = s.spawn(|| core_scan_orphan_processes_cached(Duration::from_secs(5)));
+            let h_sessions = s.spawn(|| scan_live_sessions_cached(90, Duration::from_secs(10)));
+            let h_quotas = s.spawn(move || collect_subscription_quotas_cached(cfg_ref, false));
+            let h_loops = s.spawn(|| {
+                cage_core::trace::default_trace_path()
+                    .map(|tp| {
+                        let recent = cage_core::trace::read_tool_traces_at(&tp, 48);
+                        cage_core::trace::detect_loop_alerts(&recent, 300)
+                    })
+                    .unwrap_or_default()
+            });
+            let h_guard = s.spawn(|| {
+                (
+                    count_guard_events(),
+                    read_guard_events(1).into_iter().next(),
+                )
+            });
+            (
+                h_cost
+                    .join()
+                    .unwrap_or_else(|_| cage_core::cost::analyze_today_and_5h_block_full(cfg_ref)),
+                h_ports.join().unwrap_or_default(),
+                h_attn.join().unwrap_or_default(),
+                h_orphans.join().unwrap_or_default(),
+                h_sessions.join().ok(),
+                h_quotas.join().unwrap_or_default(),
+                h_loops.join().unwrap_or_default(),
+                h_guard.join().unwrap_or((0, None)),
+            )
+        });
 
         if let Some(ref ls) = live_sessions {
             LAST_STALLED_COUNT.store(ls.stalled_count, Ordering::Relaxed);
         }
 
-        let (today, _, _, active_block_5h) = cost_tuple;
         let dev_port_count = all_dev_ports.len();
         let mut dev_ports = all_dev_ports;
         dev_ports.truncate(5);
@@ -2076,17 +2698,17 @@ async fn get_tray_popover_state(app: AppHandle) -> Result<TrayPopoverState, Stri
 
         let summary = TraySummary {
             dev_port_count,
-            today_cost_usd: today.total.cost_usd,
+            today_cost_usd,
             active_block_status: active_block_5h.status.clone(),
-            guard_event_count: count_guard_events(),
-            latest_guard_event: read_guard_events(1).into_iter().next(),
+            guard_event_count,
+            latest_guard_event,
             unacked_attention_count: unacknowledged_attention_count,
             latest_attention_event,
             config: cfg.clone(),
         };
 
         let popover_state = TrayPopoverState {
-            today_cost_usd: today.total.cost_usd,
+            today_cost_usd,
             active_block_5h,
             attention_events,
             unacknowledged_attention_count,
@@ -2097,6 +2719,8 @@ async fn get_tray_popover_state(app: AppHandle) -> Result<TrayPopoverState, Stri
             orphan_memory_kb,
             live_sessions,
             pending_approvals,
+            quotas,
+            loop_alerts,
             config: cfg,
         };
         (popover_state, summary)
@@ -2190,7 +2814,7 @@ fn open_main_window(app: AppHandle, view: Option<String>) -> Result<(), String> 
 
 #[tauri::command]
 async fn scan_orphan_processes() -> Result<Vec<OrphanProcess>, String> {
-    tauri::async_runtime::spawn_blocking(core_scan_orphan_processes)
+    tauri::async_runtime::spawn_blocking(|| core_scan_orphan_processes_cached(Duration::from_secs(5)))
         .await
         .map_err(|e| format!("扫描孤儿进程异常: {e}"))
 }
@@ -2284,7 +2908,7 @@ async fn auto_fix_audit_finding(id: String, target: String) -> Result<String, St
 async fn get_subscription_quotas() -> Result<Vec<SubscriptionQuota>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let cfg = load_config();
-        collect_subscription_quotas(&cfg)
+        collect_subscription_quotas_cached(&cfg, false)
     })
     .await
     .map_err(|e| format!("读取订阅配额异常: {e}"))
@@ -2319,18 +2943,34 @@ async fn upsert_model_pricing_override(
                 .cache_write_per_m
                 .unwrap_or(default_cache_write),
         };
-        core_upsert_model_pricing_override(entry)
+        let cfg = core_upsert_model_pricing_override(entry)?;
+        cage_core::sessions::invalidate_sessions_cache();
+        let (t, _, d30, blk) = analyze_cost_windows(&cfg);
+        cage_core::guard::write_budget_cache_snapshot_full(
+            t.total.cost_usd,
+            if blk.active { blk.cost_usd } else { 0.0 },
+            d30.total.cost_usd,
+        );
+        Ok(cfg)
     })
     .await
     .map_err(|e| format!("保存自定义定价异常: {e}"))?
-    .map_err(|e| e.to_string())
+    .map_err(|e: cage_core::CageError| e.to_string())
 }
 
 #[tauri::command]
 async fn delete_model_pricing_override(model_pattern: String) -> Result<CageConfig, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<CageConfig, String> {
         core_delete_model_pricing_override(&model_pattern).map_err(|e| e.to_string())?;
-        Ok(load_config())
+        cage_core::sessions::invalidate_sessions_cache();
+        let cfg = load_config();
+        let (t, _, d30, blk) = analyze_cost_windows(&cfg);
+        cage_core::guard::write_budget_cache_snapshot_full(
+            t.total.cost_usd,
+            if blk.active { blk.cost_usd } else { 0.0 },
+            d30.total.cost_usd,
+        );
+        Ok(cfg)
     })
     .await
     .map_err(|e| format!("删除自定义定价异常: {e}"))?
@@ -2535,6 +3175,224 @@ async fn refresh_mcp_gateway_catalog_cmd(
     .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn list_checkpoints_cmd(repo_path: String) -> Result<Vec<CheckpointItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || core_list_checkpoints(&repo_path))
+        .await
+        .map_err(|e| format!("读取影子快照列表异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn create_checkpoint_cmd(
+    repo_path: String,
+    label: Option<String>,
+    agent: Option<String>,
+) -> Result<CheckpointCreateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_create_checkpoint(&repo_path, label.as_deref(), agent.as_deref(), false)
+    })
+    .await
+    .map_err(|e| format!("创建影子快照异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn diff_checkpoint_cmd(
+    repo_path: String,
+    checkpoint_id: String,
+) -> Result<CheckpointDiffResult, String> {
+    tauri::async_runtime::spawn_blocking(move || core_diff_checkpoint(&repo_path, &checkpoint_id))
+        .await
+        .map_err(|e| format!("比对影子快照异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn restore_checkpoint_cmd(
+    repo_path: String,
+    checkpoint_id: String,
+    files: Vec<String>,
+    dry_run: bool,
+) -> Result<CheckpointRestoreResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_restore_checkpoint(&repo_path, &checkpoint_id, &files, dry_run)
+    })
+    .await
+    .map_err(|e| format!("回滚影子快照异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn prune_checkpoints_cmd(
+    repo_path: String,
+    keep: usize,
+    dry_run: bool,
+) -> Result<CheckpointPruneResult, String> {
+    tauri::async_runtime::spawn_blocking(move || core_prune_checkpoints(&repo_path, keep, dry_run))
+        .await
+        .map_err(|e| format!("清理影子快照异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_tool_trace_cmd(
+    hours: Option<u32>,
+    limit: Option<usize>,
+) -> Result<ToolTraceReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_summarize_tool_traces(hours.unwrap_or(24), limit.unwrap_or(40))
+    })
+    .await
+    .map_err(|e| format!("读取工具追踪异常: {e}"))
+}
+
+#[tauri::command]
+async fn run_doctor_cmd(fix: bool) -> Result<DoctorReport, String> {
+    let approval_online = Some(APPROVAL_LISTENER_ONLINE.load(Ordering::Relaxed));
+    tauri::async_runtime::spawn_blocking(move || {
+        if fix {
+            cage_core::doctor::run_doctor_with_options(true, approval_online)
+        } else {
+            cage_core::doctor::run_doctor_cached(Duration::from_secs(15), approval_online)
+        }
+    })
+    .await
+    .map_err(|e| format!("执行系统体检异常: {e}"))
+}
+
+#[tauri::command]
+async fn analyze_context_diet_cmd(
+    project_path: String,
+    agent: Option<String>,
+) -> Result<ContextDietReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_analyze_context_diet_for_agent(&project_path, agent.as_deref())
+    })
+    .await
+    .map_err(|e| format!("分析上下文瘦身异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn apply_claudeignore_diet_cmd(
+    project_path: String,
+    patterns: Vec<String>,
+    dry_run: bool,
+) -> Result<ClaudeIgnoreApplyResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_apply_claudeignore_diet(&project_path, &patterns, dry_run)
+    })
+    .await
+    .map_err(|e| format!("更新 .claudeignore 异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn inspect_repo_policy_cmd(project_path: String) -> Result<RepoPolicyReport, String> {
+    tauri::async_runtime::spawn_blocking(move || core_inspect_repo_policy(&project_path))
+        .await
+        .map_err(|e| format!("检查仓级策略异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn init_repo_policy_cmd(
+    project_path: String,
+    preset: String,
+    force: bool,
+    auto_trust: bool,
+) -> Result<RepoPolicyReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_init_repo_policy(&project_path, &preset, force, auto_trust)
+    })
+    .await
+    .map_err(|e| format!("初始化仓级策略异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn write_repo_policy_cmd(
+    project_path: String,
+    spec: RepoPolicySpec,
+    force: bool,
+    auto_trust: bool,
+) -> Result<RepoPolicyReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        core_write_repo_policy_spec(&project_path, &spec, force, auto_trust)
+    })
+    .await
+    .map_err(|e| format!("保存仓级策略异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trust_repo_policy_cmd(
+    project_path: String,
+    force: bool,
+) -> Result<RepoPolicyReport, String> {
+    tauri::async_runtime::spawn_blocking(move || core_trust_repo_policy(&project_path, force))
+        .await
+        .map_err(|e| format!("信任仓级策略异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn revoke_repo_policy_cmd(project_path: String) -> Result<RepoPolicyReport, String> {
+    tauri::async_runtime::spawn_blocking(move || core_revoke_repo_policy(&project_path))
+        .await
+        .map_err(|e| format!("撤销仓级策略信任异常: {e}"))?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_repo_policy_cmd(
+    project_path: String,
+    cmd: Option<String>,
+    write_path: Option<String>,
+    mcp_call: Option<String>,
+) -> Result<cage_core::policy::PolicyCheckReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cage_core::policy::evaluate_policy_check(
+            &project_path,
+            cmd.as_deref(),
+            write_path.as_deref(),
+            mcp_call.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| format!("模拟仓级策略检查异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn reset_tool_trace_loop_cmd(cwd: Option<String>) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cage_core::trace::record_loop_reset_marker(cwd.as_deref(), None)?;
+        Ok::<bool, cage_core::CageError>(true)
+    })
+    .await
+    .map_err(|e| format!("重置死循环熔断异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+fn current_approval_bridge_health() -> ApprovalBridgeHealth {
+    ApprovalBridgeHealth {
+        online: APPROVAL_LISTENER_ONLINE.load(Ordering::Relaxed),
+        socket_path: default_approval_socket_path().map(|p| p.display().to_string()),
+        last_error: APPROVAL_LISTENER_ERROR
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .ok()
+            .and_then(|g| g.clone()),
+    }
+}
+
+#[tauri::command]
+fn get_approval_bridge_health_cmd() -> ApprovalBridgeHealth {
+    current_approval_bridge_health()
+}
+
 fn shell_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -2602,6 +3460,7 @@ fn build_sandbox_cli_command(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn launch_sandbox_terminal(
     profile: String,
     workspace: String,
@@ -2610,6 +3469,7 @@ async fn launch_sandbox_terminal(
     allow_write: Option<Vec<String>>,
     terminal: Option<String>,
     pass_env: Option<Vec<String>>,
+    checkpoint: Option<bool>,
 ) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
         let ws = expand_tilde_path(workspace.trim());
@@ -2626,6 +3486,16 @@ async fn launch_sandbox_terminal(
             &pass_list,
         )?;
         let cfg = load_config();
+        let should_ckpt = checkpoint.unwrap_or(!cfg.auto_checkpoint_mode.eq_ignore_ascii_case("off"));
+        if should_ckpt && !profile.eq_ignore_ascii_case("review") {
+            let _ = cage_core::checkpoint::maybe_auto_checkpoint(
+                &ws.display().to_string(),
+                "sandbox",
+                &agent,
+                cfg.auto_checkpoint_keep,
+                60,
+            );
+        }
         let term_id = terminal
             .as_deref()
             .map(str::trim)
@@ -2737,8 +3607,10 @@ async fn create_agent_worktree_cmd(
 }
 
 #[tauri::command]
-fn get_available_terminals_cmd() -> Vec<InstalledApp> {
-    list_available_terminals()
+async fn get_available_terminals_cmd() -> Result<Vec<InstalledApp>, String> {
+    tauri::async_runtime::spawn_blocking(list_available_terminals)
+        .await
+        .map_err(|e| format!("读取可用终端列表异常: {e}"))
 }
 
 #[tauri::command]
@@ -2868,6 +3740,33 @@ async fn get_mcp_gateway_clients_status_cmd() -> Result<CageMcpStatusOverview, S
 }
 
 #[tauri::command]
+async fn migrate_mcp_gateway_cmd(
+    agent_id: String,
+    dry_run: bool,
+    rollback: bool,
+) -> Result<cage_core::mcp_gateway::GatewayMigrateResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cage_core::mcp_gateway::migrate_client_to_gateway(&agent_id, dry_run, rollback)
+    })
+    .await
+    .map_err(|e| format!("迁移 MCP 网关线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn diff_mcp_pin_cmd(
+    server_name: String,
+    source_id: Option<String>,
+) -> Result<cage_core::mcp_security::McpPinDiffReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        cage_core::mcp_security::diff_mcp_pin(&server_name, source_id.as_deref())
+    })
+    .await
+    .map_err(|e| format!("对比 MCP 指纹差异线程异常: {e}"))?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn upsert_launch_preset_cmd(preset: LaunchPreset) -> Result<CageConfig, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<CageConfig, String> {
         let mut cfg = load_config();
@@ -2931,6 +3830,7 @@ pub fn run() {
                         });
                     }
                     "quit" => {
+                        cleanup_approval_socket_on_exit();
                         app.exit(0);
                     }
                     _ => {}
@@ -2955,15 +3855,85 @@ pub fn run() {
 
             let _tray = builder.build(app)?;
 
+            // Ensure sanitized runtime-policy-snapshot.json exists for Seatbelt-sandboxed hooks
+            let _ = write_runtime_policy_snapshot(&load_config());
+
             let approval_broker = Arc::new(ApprovalBroker::new());
             app.manage(Arc::clone(&approval_broker));
+
+            // Spawn operator-only admin socket with a per-launch 256-bit random bearer token (0600).
+            if let (Some(admin_sock), Some(token_path)) = (
+                default_approval_admin_socket_path(),
+                default_approval_admin_token_path(),
+            ) {
+                let admin_token = Arc::new(generate_admin_token());
+                if write_approval_admin_token(&token_path, &admin_token).is_ok()
+                    && spawn_approval_admin_listener_at(
+                        admin_sock,
+                        Arc::clone(&approval_broker),
+                        Some(app.handle().clone()),
+                        Arc::clone(&admin_token),
+                    )
+                    .is_ok()
+                {
+                    APPROVAL_ADMIN_LISTENER_ONLINE.store(true, Ordering::SeqCst);
+                }
+            }
+
             if let Some(sock_path) = default_approval_socket_path() {
-                if let Err(e) = spawn_approval_listener_at(
-                    sock_path,
+                match spawn_approval_listener_at(
+                    sock_path.clone(),
                     Arc::clone(&approval_broker),
                     Some(app.handle().clone()),
                 ) {
-                    eprintln!("Approval socket listener error: {e}");
+                    Ok(_) => {
+                        APPROVAL_LISTENER_ONLINE.store(true, Ordering::Relaxed);
+                        if let Ok(mut err_g) = APPROVAL_LISTENER_ERROR
+                            .get_or_init(|| Mutex::new(None))
+                            .lock()
+                        {
+                            *err_g = None;
+                        }
+                    }
+                    Err(first_err) => {
+                        let retry_broker = Arc::clone(&approval_broker);
+                        let retry_handle = app.handle().clone();
+                        let first_msg = first_err.to_string();
+                        if let Ok(mut err_g) = APPROVAL_LISTENER_ERROR
+                            .get_or_init(|| Mutex::new(None))
+                            .lock()
+                        {
+                            *err_g = Some(first_msg.clone());
+                        }
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(500));
+                            match spawn_approval_listener_at(
+                                sock_path,
+                                retry_broker,
+                                Some(retry_handle),
+                            ) {
+                                Ok(_) => {
+                                    APPROVAL_LISTENER_ONLINE.store(true, Ordering::Relaxed);
+                                    if let Ok(mut err_g) = APPROVAL_LISTENER_ERROR
+                                        .get_or_init(|| Mutex::new(None))
+                                        .lock()
+                                    {
+                                        *err_g = None;
+                                    }
+                                }
+                                Err(e2) => {
+                                    APPROVAL_LISTENER_ONLINE.store(false, Ordering::Relaxed);
+                                    if let Ok(mut err_g) = APPROVAL_LISTENER_ERROR
+                                        .get_or_init(|| Mutex::new(None))
+                                        .lock()
+                                    {
+                                        *err_g = Some(e2.to_string());
+                                    }
+                                    eprintln!("Approval socket listener error: {e2}");
+                                }
+                            }
+                        });
+                    }
                 }
             }
 
@@ -3262,11 +4232,37 @@ pub fn run() {
             resolve_approval_request_cmd,
             register_mcp_gateway_cmd,
             get_mcp_gateway_clients_status_cmd,
+            migrate_mcp_gateway_cmd,
+            diff_mcp_pin_cmd,
             upsert_launch_preset_cmd,
-            delete_launch_preset_cmd
+            delete_launch_preset_cmd,
+            list_checkpoints_cmd,
+            create_checkpoint_cmd,
+            diff_checkpoint_cmd,
+            restore_checkpoint_cmd,
+            prune_checkpoints_cmd,
+            get_tool_trace_cmd,
+            reset_tool_trace_loop_cmd,
+            run_doctor_cmd,
+            analyze_context_diet_cmd,
+            apply_claudeignore_diet_cmd,
+            inspect_repo_policy_cmd,
+            init_repo_policy_cmd,
+            write_repo_policy_cmd,
+            trust_repo_policy_cmd,
+            revoke_repo_policy_cmd,
+            check_repo_policy_cmd,
+            get_approval_bridge_health_cmd,
+            get_dashboard_bundle,
+            get_attention_events
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Cage desktop application");
+        .build(tauri::generate_context!())
+        .expect("error while building Cage desktop application")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                cleanup_approval_socket_on_exit();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -3449,6 +4445,8 @@ mod tests {
             orphan_memory_kb: 0,
             live_sessions: None,
             pending_approvals: vec![],
+            quotas: vec![],
+            loop_alerts: vec![],
             config: CageConfig::default(),
         };
         let v = serde_json::to_value(&state).unwrap();
@@ -3549,7 +4547,16 @@ mod tests {
         let broker = Arc::new(ApprovalBroker::new());
         assert!(spawn_approval_listener_at(long_sock, Arc::clone(&broker), None).is_err());
 
+        let admin_sock = base.join("admin.sock");
+        let admin_token = Arc::new(generate_admin_token());
         let _handle = spawn_approval_listener_at(sock.clone(), Arc::clone(&broker), None).unwrap();
+        let _admin_handle = spawn_approval_admin_listener_at(
+            admin_sock.clone(),
+            Arc::clone(&broker),
+            None,
+            Arc::clone(&admin_token),
+        )
+        .unwrap();
 
         let make_req = |ttl_secs: i64| {
             let now = Utc::now();
@@ -3566,7 +4573,7 @@ mod tests {
             }
         };
 
-        // 1. Allow roundtrip via socket + replay rejection
+        // 1. Allow roundtrip via authenticated admin socket + self-approval rejection on hook socket + replay rejection
         let req1 = make_req(10);
         let req1_id = req1.request_id.clone();
         let sock_req = sock.clone();
@@ -3577,11 +4584,30 @@ mod tests {
         let mut resolved = false;
         for _ in 0..40 {
             if !broker.list_pending().is_empty() {
-                resolved = send_approval_resolution_at(
+                // Self-approval on hook-facing approval.sock MUST be rejected!
+                assert!(!send_approval_resolution_at(
                     &sock,
                     &req1_id,
                     ApprovalDecision::Allow,
                     None,
+                )
+                .unwrap());
+                // Admin socket without valid token MUST be rejected!
+                assert!(!cage_core::approval::send_approval_resolution_with_token_at(
+                    &admin_sock,
+                    &req1_id,
+                    ApprovalDecision::Allow,
+                    None,
+                    Some("wrong-token"),
+                )
+                .unwrap());
+                // Admin socket with valid token SUCCEEDS!
+                resolved = cage_core::approval::send_approval_resolution_with_token_at(
+                    &admin_sock,
+                    &req1_id,
+                    ApprovalDecision::Allow,
+                    None,
+                    Some(admin_token.as_str()),
                 )
                 .unwrap();
                 break;
@@ -3594,7 +4620,14 @@ mod tests {
         assert_eq!(resp1.decision, ApprovalDecision::Allow);
 
         // Replay of the same single-use request_id must return Ok(false)
-        assert!(!send_approval_resolution_at(&sock, &req1_id, ApprovalDecision::Allow, None).unwrap());
+        assert!(!cage_core::approval::send_approval_resolution_with_token_at(
+            &admin_sock,
+            &req1_id,
+            ApprovalDecision::Allow,
+            None,
+            Some(admin_token.as_str()),
+        )
+        .unwrap());
 
         // 2. In-process Deny resolution
         let req2 = make_req(10);
@@ -3624,7 +4657,7 @@ mod tests {
         assert_eq!(resp3.decision, ApprovalDecision::Timeout);
         assert!(!broker.list_pending().iter().any(|r| r.request_id == req3_id));
 
-        // 4. Socket Resolve trims padded request_id and emits clean_id
+        // 4. Admin socket Resolve trims padded request_id and emits clean_id
         let req4 = make_req(10);
         let req4_id = req4.request_id.clone();
         let sock_req4 = sock.clone();
@@ -3635,11 +4668,12 @@ mod tests {
         let mut sent_padded = false;
         for _ in 0..40 {
             if broker.list_pending().iter().any(|r| r.request_id == req4_id) {
-                let mut stream = UnixStream::connect(&sock).unwrap();
+                let mut stream = UnixStream::connect(&admin_sock).unwrap();
                 let wire = ApprovalWireMessage::Resolve {
                     request_id: format!("  {req4_id}  "),
                     decision: ApprovalDecision::Allow,
                     reason: None,
+                    token: Some(admin_token.to_string()),
                 };
                 let line = format!("{}\n", serde_json::to_string(&wire).unwrap());
                 stream.write_all(line.as_bytes()).unwrap();
@@ -3791,9 +4825,57 @@ mod tests {
         assert!(!sanitized.rule_verdict.unwrap().contains(&secret));
 
         // I-03: open_external_url rejects whitespace & control characters
-        assert!(open_external_url("https://example.com\tbad".into()).is_err());
-        assert!(open_external_url("https://example.com\0bad".into()).is_err());
-        assert!(open_external_url("http://example.com".into()).is_err());
+        assert!(validate_external_https_url("https://example.com\tbad").is_err());
+        assert!(validate_external_https_url("https://example.com\0bad").is_err());
+        assert!(validate_external_https_url("http://example.com").is_err());
+
+        // Wave 7: Hook socket rejects List (prevents self-approval), while token-authenticated Admin socket succeeds
+        let sock = PathBuf::from(format!("/tmp/cg_list_hook_{}.sock", std::process::id()));
+        let admin_sock = PathBuf::from(format!("/tmp/cg_list_adm_{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(&admin_sock);
+        let broker_arc = Arc::new(ApprovalBroker::new());
+        let (_san2, _rx2) = broker_arc
+            .register(PendingApprovalRequest {
+                request_id: "list-req-1".into(),
+                agent: "Claude Code".into(),
+                project: "moves".into(),
+                cwd: Some("/tmp/moves".into()),
+                tool_name: "Bash".into(),
+                summary: "cargo test".into(),
+                rule_verdict: None,
+                created_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::seconds(30),
+            })
+            .unwrap();
+        let tok = Arc::new(generate_admin_token());
+        let _listener =
+            spawn_approval_listener_at(sock.clone(), Arc::clone(&broker_arc), None).unwrap();
+        let _admin_listener = spawn_approval_admin_listener_at(
+            admin_sock.clone(),
+            Arc::clone(&broker_arc),
+            None,
+            Arc::clone(&tok),
+        )
+        .unwrap();
+        // Hook-facing socket must return empty/unauthorized (no pending list leak)
+        let hook_listed = cage_core::approval::list_pending_approvals_at(&sock).unwrap_or_default();
+        assert!(hook_listed.is_empty());
+        // Admin socket without token must fail/empty
+        let unauth_listed =
+            cage_core::approval::list_pending_approvals_at(&admin_sock).unwrap_or_default();
+        assert!(unauth_listed.is_empty());
+        // Admin socket with valid bearer token returns pending requests
+        let listed = cage_core::approval::list_pending_approvals_with_token_at(
+            &admin_sock,
+            Some(tok.as_str()),
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].request_id, "list-req-1");
+        assert_eq!(listed[0].summary, "cargo test");
+        let _ = fs::remove_file(&sock);
+        let _ = fs::remove_file(&admin_sock);
 
         let _ = fs::remove_dir_all(&base);
     }

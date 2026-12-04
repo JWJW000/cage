@@ -51,10 +51,8 @@ export const SmoothAreaChart = memo(function SmoothAreaChart({
   const plotW = w - padL - padR;
   const plotH = height - padT - padB;
 
-  const maxVal = Math.max(
-    0.05,
-    ...rows.map((r) => Math.max(r.usage.cost_usd, r.usage.cache_savings_usd * 0.45))
-  );
+  const realPeak = Math.max(0, ...rows.map((r) => r.usage.cost_usd));
+  const maxVal = Math.max(0.05, realPeak);
   const avgVal = rows.reduce((acc, r) => acc + r.usage.cost_usd, 0) / rows.length;
 
   const pts = rows.map((r, i) => {
@@ -111,7 +109,7 @@ export const SmoothAreaChart = memo(function SmoothAreaChart({
         ) : (
           <div className="muted mono" style={{ display: "flex", gap: 12 }}>
             <span>日均 {formatMoney(avgVal)}</span>
-            <span>峰值 {formatMoney(maxVal)}</span>
+            <span>峰值 {formatMoney(realPeak)}</span>
           </div>
         )}
       </div>

@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { MacPopUpButton } from "./ui/MacPopUpButton";
 import { MacToggle } from "./ui/MacToggle";
+import { ESCAPE_PRIORITY, useEscapeLayer } from "./ui/escapeStack";
 import { SegmentedControl } from "./ui/SegmentedControl";
 import type {
   CageConfig,
@@ -220,18 +221,11 @@ export function LlmHubPanel({
     }
   }, [hub.providers, selectedId]);
 
-  // Esc closes open modals
-  useEffect(() => {
-    if (!presetModalOpen && !importModalOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setPresetModalOpen(false);
-        setImportModalOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [presetModalOpen, importModalOpen]);
+  // Esc closes open modals via LIFO escape stack
+  useEscapeLayer(presetModalOpen || importModalOpen, ESCAPE_PRIORITY.MODAL, () => {
+    setPresetModalOpen(false);
+    setImportModalOpen(false);
+  });
 
   const activeProvider = useMemo(
     () => hub.providers.find((p) => p.id === selectedId) ?? hub.providers[0] ?? null,
@@ -710,13 +704,22 @@ export function LlmHubPanel({
                     )}
 
                     {confirmDeleteId === activeProvider.id ? (
-                      <button
-                        className="btn sm"
-                        style={{ color: "var(--coral)", borderColor: "var(--coral)" }}
-                        onClick={() => handleDeleteProvider(activeProvider.id)}
-                      >
-                        确认删除
-                      </button>
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger sm"
+                          onClick={() => handleDeleteProvider(activeProvider.id)}
+                        >
+                          确认删除
+                        </button>
+                      </div>
                     ) : (
                       <button
                         className="icon-btn"

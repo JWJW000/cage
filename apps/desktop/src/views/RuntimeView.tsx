@@ -23,6 +23,10 @@ import { MacPopUpButton } from "../components/ui/MacPopUpButton";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
+  CheckpointDiffResult,
+  CheckpointItem,
+  CheckpointPruneResult,
+  CheckpointRestoreResult,
   DockerContainer,
   InstalledApp,
   LiveAiProcess,
@@ -40,9 +44,16 @@ import type {
   WorktreeDiscardResult,
   WorktreeRadarReport,
 } from "../types";
-import { fmtBytes, fmtMoney, fmtTokens } from "../utils";
+import { fmtBytes, fmtMoney, fmtTokens, terminalDisplayLabel } from "../utils";
 
-export type RuntimeTab = "all" | "ports" | "docker" | "ai" | "worktrees" | "sessions";
+export type RuntimeTab =
+  | "all"
+  | "ports"
+  | "docker"
+  | "ai"
+  | "worktrees"
+  | "checkpoints"
+  | "sessions";
 type SelectedItem =
   | { kind: "port"; data: PortEntry }
   | { kind: "docker"; data: DockerContainer }
@@ -63,23 +74,6 @@ const HANDOFF_TARGET_OPTIONS = [
   { value: "gemini", label: "Gemini CLI" },
   { value: "generic", label: "通用 Markdown" },
 ];
-
-function terminalDisplayLabel(app: InstalledApp): string {
-  switch (app.id) {
-    case "ghostty":
-      return "Ghostty";
-    case "iterm2":
-      return "iTerm2";
-    case "warp":
-      return "Warp";
-    case "wezterm":
-      return "WezTerm";
-    case "terminal":
-      return "终端";
-    default:
-      return app.name;
-  }
-}
 
 interface Props {
   status: StatusSnapshot;
@@ -112,6 +106,16 @@ interface Props {
     terminal?: string;
   }) => Promise<WorktreeCreateResult | null>;
   onAuditRepoTrust?: (projectPath: string) => Promise<RepoTrustReport | null>;
+  onListCheckpoints?: (repoPath: string) => Promise<CheckpointItem[]>;
+  onCreateCheckpoint?: (repoPath: string, label?: string) => Promise<CheckpointItem | null>;
+  onDiffCheckpoint?: (repoPath: string, checkpointId: string) => Promise<CheckpointDiffResult | null>;
+  onRestoreCheckpoint?: (
+    repoPath: string,
+    checkpointId: string,
+    files: string[],
+    dryRun: boolean
+  ) => Promise<CheckpointRestoreResult | null>;
+  onPruneCheckpoints?: (repoPath: string, keep: number) => Promise<CheckpointPruneResult | null>;
   sessionSearch?: SessionSearchReport | null;
   searchingSessions?: boolean;
   onSearchSessions?: (query: string, agent?: string, days?: number) => Promise<void>;
@@ -170,6 +174,11 @@ export function RuntimeView({
   onDiscardWorktreeChanges,
   onCreateWorktree,
   onAuditRepoTrust,
+  onListCheckpoints,
+  onCreateCheckpoint,
+  onDiffCheckpoint,
+  onRestoreCheckpoint,
+  onPruneCheckpoints,
   sessionSearch = null,
   searchingSessions = false,
   onSearchSessions,
@@ -407,6 +416,85 @@ export function RuntimeView({
     ...status.audit.ai_processes.map((p) => p.memory_bytes)
   );
 
+  const [confirmDockerPrune, setConfirmDockerPrune] = useState(false);
+  const [confirmDrawerAction, setConfirmDrawerAction] = useState<
+    null | "port-term" | "port-kill" | "docker-stop" | "ai-kill"
+  >(null);
+  const [ckptRepo, setCkptRepo] = useState("");
+  const [ckptCustomPathMode, setCkptCustomPathMode] = useState(false);
+  const [ckptLabel, setCkptLabel] = useState("");
+  const [checkpoints, setCheckpoints] = useState<CheckpointItem[]>([]);
+  const [loadingCkpts, setLoadingCkpts] = useState(false);
+  const [creatingCkpt, setCreatingCkpt] = useState(false);
+  const [confirmPruneCkpts, setConfirmPruneCkpts] = useState(false);
+  const [activeCkptDiff, setActiveCkptDiff] = useState<CheckpointDiffResult | null>(null);
+  const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+  const [restorePreview, setRestorePreview] = useState<CheckpointRestoreResult | null>(null);
+  const [previewingRestoreId, setPreviewingRestoreId] = useState<string | null>(null);
+  const [confirmRestoreFile, setConfirmRestoreFile] = useState<string | null>(null);
+  const [selectedCkptFiles, setSelectedCkptFiles] = useState<string[]>([]);
+  const [restoringCkptId, setRestoringCkptId] = useState<string | null>(null);
+
+  const selectInspectorItem = (item: SelectedItem) => {
+    setActiveDiff(null);
+    setActiveCkptDiff(null);
+    setSelectedCkptFiles([]);
+    setCreateWorktreeOpen(false);
+    setActiveHandoff(null);
+    onCloseReplay?.();
+    setConfirmDrawerAction(null);
+    setSelected(item);
+  };
+
+  const ckptRepoOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of status.memory_overview.projects) {
+      if (p.path && p.path !== "__global__" && p.path !== "__cage_global_memory__") map.set(p.path, p.name);
+    }
+    if (worktreeRadar) {
+      for (const r of worktreeRadar.repos) {
+        if (r.main_worktree_path) map.set(r.main_worktree_path, r.repo_name);
+      }
+    }
+    return Array.from(map.entries()).map(([value, label]) => ({ value, label }));
+  }, [status.memory_overview.projects, worktreeRadar]);
+
+  useEffect(() => {
+    if (!ckptRepo && ckptRepoOptions.length > 0) {
+      setCkptRepo(ckptRepoOptions[0].value);
+    }
+  }, [ckptRepo, ckptRepoOptions]);
+
+  const reloadCheckpoints = async (repoPath: string) => {
+    if (!repoPath.trim() || !onListCheckpoints) return;
+    setLoadingCkpts(true);
+    try {
+      const list = await onListCheckpoints(repoPath.trim());
+      setCheckpoints(list);
+    } finally {
+      setLoadingCkpts(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab !== "checkpoints" || !ckptRepo.trim() || !onListCheckpoints) return;
+    let cancelled = false;
+    const delayMs = ckptCustomPathMode ? 300 : 0;
+    const timer = window.setTimeout(async () => {
+      setLoadingCkpts(true);
+      try {
+        const list = await onListCheckpoints(ckptRepo.trim());
+        if (!cancelled) setCheckpoints(list);
+      } finally {
+        if (!cancelled) setLoadingCkpts(false);
+      }
+    }, delayMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [tab, ckptRepo, ckptCustomPathMode, onListCheckpoints]);
+
   const primaryIde: InstalledApp | undefined = status.installed_apps.find((a) => a.kind === "ide");
   const primaryTerm: InstalledApp | undefined = status.installed_apps.find(
     (a) => a.kind === "terminal"
@@ -435,10 +523,11 @@ export function RuntimeView({
                   ? `Worktree · ${worktreeRadar.total_worktrees}`
                   : "Worktree",
               },
+              { value: "checkpoints", label: "影子快照" },
               { value: "sessions", label: "历史会话" },
             ]}
           />
-          {tab !== "worktrees" && tab !== "sessions" && (
+          {tab !== "worktrees" && tab !== "sessions" && tab !== "checkpoints" && (
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               {(tab === "all" || tab === "ports") && (
                 <label style={{ display: "inline-flex", alignItems: "center", gap: 7, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
@@ -461,7 +550,8 @@ export function RuntimeView({
         {(tab === "all" || tab === "ports") && (
           <div>
             <div className="group-caption">
-              开发端口 · {visiblePorts.length} · {fmtBytes(status.total_dev_memory_bytes)}
+              开发端口 · {visiblePorts.length} ·{" "}
+              {fmtBytes(visiblePorts.reduce((sum, p) => sum + p.memory_bytes, 0))}
             </div>
             <div className="inset-group">
               {visiblePorts.length === 0 ? (
@@ -475,7 +565,7 @@ export function RuntimeView({
                     <div
                       key={`${p.port}-${p.pid}`}
                       className={`list-row clickable ${isSel ? "selected" : ""}`}
-                      onClick={() => setSelected({ kind: "port", data: p })}
+                      onClick={() => selectInspectorItem({ kind: "port", data: p })}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1, overflow: "hidden" }}>
                         <span className={`dot ${p.is_dev ? "emerald" : "muted"}`} />
@@ -578,9 +668,35 @@ export function RuntimeView({
                 Docker 容器 · {status.audit.docker.running_containers} 运行 / {status.audit.docker.stopped_containers} 停止
               </span>
               {status.audit.docker.available && status.audit.docker.stopped_containers > 0 && (
-                <button className="btn danger sm" onClick={onDockerPrune}>
-                  清理已停止容器 · {status.audit.docker.stopped_containers}
-                </button>
+                confirmDockerPrune ? (
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => setConfirmDockerPrune(false)}
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      className="btn danger sm"
+                      onClick={() => {
+                        setConfirmDockerPrune(false);
+                        onDockerPrune();
+                      }}
+                    >
+                      确认清理
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn danger sm"
+                    onClick={() => setConfirmDockerPrune(true)}
+                  >
+                    清理已停止容器 · {status.audit.docker.stopped_containers}
+                  </button>
+                )
               )}
             </div>
             <div className="inset-group">
@@ -600,7 +716,7 @@ export function RuntimeView({
                     <div
                       key={c.id}
                       className={`list-row clickable ${isSel ? "selected" : ""}`}
-                      onClick={() => setSelected({ kind: "docker", data: c })}
+                      onClick={() => selectInspectorItem({ kind: "docker", data: c })}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
                         <span className={`dot ${running ? "emerald" : "hollow"}`} />
@@ -708,7 +824,7 @@ export function RuntimeView({
                     <div
                       key={p.pid}
                       className={`list-row clickable ${isSel ? "selected" : ""}`}
-                      onClick={() => setSelected({ kind: "ai", data: p })}
+                      onClick={() => selectInspectorItem({ kind: "ai", data: p })}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
                         <span className={`dot ${p.telemetry_flags.length > 0 ? "coral" : p.is_orphan ? "amber" : "indigo"}`} />
@@ -913,7 +1029,16 @@ export function RuntimeView({
                             )}
                             {wt.active_sessions.map((s) => (
                               <span key={s.id} className="tag indigo">
-                                {s.agent_name} · {s.state === "waiting_approval" ? "待审批" : s.state === "working" ? "运行中" : s.state}
+                                {s.agent_name} ·{" "}
+                                {s.state === "waiting_approval"
+                                  ? "待审批"
+                                  : s.state === "working"
+                                  ? "运行中"
+                                  : s.state === "stalled"
+                                  ? "疑似卡住"
+                                  : s.state === "idle"
+                                  ? "空闲"
+                                  : s.state}
                               </span>
                             ))}
                             {wt.active_ports.map((p) => (
@@ -997,6 +1122,435 @@ export function RuntimeView({
                   </div>
                 </div>
               ))
+            )}
+          </div>
+        )}
+
+        {/* Shadow Checkpoints & Safe Rollback */}
+        {tab === "checkpoints" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <History size={14} style={{ color: "var(--accent)" }} />
+                  <strong style={{ fontSize: 13 }}>跨 Agent 影子快照与回滚</strong>
+                  <span className="tag muted mono">{checkpoints.length} 个快照</span>
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  {ckptRepoOptions.length > 0 && !ckptCustomPathMode ? (
+                    <MacPopUpButton
+                      value={ckptRepo}
+                      options={ckptRepoOptions}
+                      onChange={(next) => {
+                        setCkptRepo(next);
+                        setActiveCkptDiff(null);
+                        setConfirmRestoreId(null);
+                        setRestorePreview(null);
+                      }}
+                    />
+                  ) : (
+                    <input
+                      className="mac-input mono"
+                      style={{ width: 220 }}
+                      placeholder="输入 Git 仓库绝对路径"
+                      value={ckptRepo}
+                      onChange={(e) => {
+                        setCkptRepo(e.target.value);
+                        setActiveCkptDiff(null);
+                        setConfirmRestoreId(null);
+                        setRestorePreview(null);
+                      }}
+                    />
+                  )}
+                  {ckptRepoOptions.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => setCkptCustomPathMode((v) => !v)}
+                    >
+                      {ckptCustomPathMode ? "已发现仓库" : "自定义路径"}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={loadingCkpts || !ckptRepo.trim()}
+                    onClick={() => reloadCheckpoints(ckptRepo)}
+                  >
+                    <RefreshCw size={12} className={loadingCkpts ? "spin" : ""} />
+                    <span>{loadingCkpts ? "加载中" : "刷新"}</span>
+                  </button>
+                  {onPruneCheckpoints && checkpoints.length > 10 && (
+                    confirmPruneCkpts ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn danger sm"
+                          onClick={async () => {
+                            await onPruneCheckpoints(ckptRepo.trim(), 10);
+                            setConfirmPruneCkpts(false);
+                            await reloadCheckpoints(ckptRepo);
+                          }}
+                        >
+                          确认清理旧快照
+                        </button>
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() => setConfirmPruneCkpts(false)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn ghost sm"
+                        onClick={() => setConfirmPruneCkpts(true)}
+                      >
+                        保留最近 10 个
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              {onCreateCheckpoint && (
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="mac-input"
+                    style={{ flex: 1, minWidth: 180 }}
+                    placeholder="快照备注，例如 重构前基线"
+                    value={ckptLabel}
+                    onChange={(e) => setCkptLabel(e.target.value)}
+                    onKeyDown={async (e) => {
+                      if (e.key !== "Enter" || creatingCkpt || !ckptRepo.trim()) return;
+                      e.preventDefault();
+                      setCreatingCkpt(true);
+                      try {
+                        const created = await onCreateCheckpoint(
+                          ckptRepo.trim(),
+                          ckptLabel.trim() || undefined
+                        );
+                        if (created) {
+                          setCkptLabel("");
+                          await reloadCheckpoints(ckptRepo);
+                        }
+                      } finally {
+                        setCreatingCkpt(false);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn primary sm"
+                    disabled={creatingCkpt || !ckptRepo.trim()}
+                    onClick={async () => {
+                      setCreatingCkpt(true);
+                      try {
+                        const created = await onCreateCheckpoint(
+                          ckptRepo.trim(),
+                          ckptLabel.trim() || undefined
+                        );
+                        if (created) {
+                          setCkptLabel("");
+                          await reloadCheckpoints(ckptRepo);
+                        }
+                      } finally {
+                        setCreatingCkpt(false);
+                      }
+                    }}
+                  >
+                    <Plus size={12} />
+                    <span>{creatingCkpt ? "创建中" : "新建快照"}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="inset-group">
+              {checkpoints.length === 0 ? (
+                <div className="list-row muted" style={{ justifyContent: "center", padding: 24 }}>
+                  {ckptRepo.trim() ? "当前仓库暂无影子快照" : "请选择或输入 Git 仓库路径"}
+                </div>
+              ) : (
+                checkpoints.map((cp) => (
+                  <div className="list-row" key={cp.id} style={{ gap: 10, flexWrap: "wrap" }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                        <span className="tag accent mono">{cp.branch}</span>
+                        <strong style={{ fontSize: 12.5 }}>{cp.label}</strong>
+                        <span className="tag muted">{cp.agent}</span>
+                        <span className="muted mono" style={{ fontSize: 11 }}>
+                          {cp.changed_files} 变更文件 · {cp.head_sha.slice(0, 7)}
+                        </span>
+                      </div>
+                      <div className="muted mono" style={{ fontSize: 11, marginTop: 2 }}>
+                        {cp.id} · {new Date(cp.created_at).toLocaleString()}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      {onDiffCheckpoint && (
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={async () => {
+                            const d = await onDiffCheckpoint(ckptRepo.trim(), cp.id);
+                            if (d) {
+                              setSelected(null);
+                              setActiveDiff(null);
+                              setCreateWorktreeOpen(false);
+                              setActiveHandoff(null);
+                              setSelectedCkptFiles([]);
+                              setConfirmRestoreFile(null);
+                              setActiveCkptDiff(d);
+                            }
+                          }}
+                        >
+                          查看差异
+                        </button>
+                      )}
+                      {onRestoreCheckpoint &&
+                        (confirmRestoreId === cp.id ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            {restorePreview && restorePreview.checkpoint_id === cp.id && (
+                              <span className="tag amber mono" style={{ fontSize: 10.5 }}>
+                                恢复 {restorePreview.restored_files.length} · 清理 {restorePreview.removed_files.length}
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              onClick={() => {
+                                setConfirmRestoreId(null);
+                                setRestorePreview(null);
+                              }}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="btn danger sm"
+                              disabled={restoringCkptId === cp.id}
+                              onClick={async () => {
+                                setRestoringCkptId(cp.id);
+                                try {
+                                  await onRestoreCheckpoint(ckptRepo.trim(), cp.id, [], false);
+                                  setConfirmRestoreId(null);
+                                  setRestorePreview(null);
+                                  setActiveCkptDiff(null);
+                                  await reloadCheckpoints(ckptRepo);
+                                } finally {
+                                  setRestoringCkptId(null);
+                                }
+                              }}
+                            >
+                              {restoringCkptId === cp.id ? "回滚中" : "确认回滚"}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={previewingRestoreId === cp.id}
+                            onClick={async () => {
+                              setConfirmRestoreId(cp.id);
+                              setRestorePreview(null);
+                              setPreviewingRestoreId(cp.id);
+                              try {
+                                const preview = await onRestoreCheckpoint(
+                                  ckptRepo.trim(),
+                                  cp.id,
+                                  [],
+                                  true
+                                );
+                                if (preview) setRestorePreview(preview);
+                              } finally {
+                                setPreviewingRestoreId(null);
+                              }
+                            }}
+                          >
+                            {previewingRestoreId === cp.id ? "预演中" : "回滚至此"}
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            {activeCkptDiff && (
+              <div className="card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: 12.5 }}>快照差异 · {activeCkptDiff.label}</strong>
+                    <span className="tag muted mono">
+                      {activeCkptDiff.changed_files.length} 文件 · +{activeCkptDiff.additions} -{activeCkptDiff.deletions}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {activeCkptDiff.changed_files.length > 0 && onRestoreCheckpoint && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() =>
+                            setSelectedCkptFiles((prev) =>
+                              prev.length === activeCkptDiff.changed_files.length
+                                ? []
+                                : [...activeCkptDiff.changed_files]
+                            )
+                          }
+                        >
+                          {selectedCkptFiles.length === activeCkptDiff.changed_files.length
+                            ? "取消全选"
+                            : "全选"}
+                        </button>
+                        {selectedCkptFiles.length > 0 && (
+                          <button
+                            type="button"
+                            className="btn danger sm"
+                            disabled={restoringCkptId === activeCkptDiff.checkpoint_id}
+                            onClick={async () => {
+                              setRestoringCkptId(activeCkptDiff.checkpoint_id);
+                              try {
+                                await onRestoreCheckpoint(
+                                  ckptRepo.trim(),
+                                  activeCkptDiff.checkpoint_id,
+                                  selectedCkptFiles,
+                                  false
+                                );
+                                setSelectedCkptFiles([]);
+                                setConfirmRestoreFile(null);
+                                const refreshed = await onDiffCheckpoint?.(
+                                  ckptRepo.trim(),
+                                  activeCkptDiff.checkpoint_id
+                                );
+                                if (refreshed) setActiveCkptDiff(refreshed);
+                                await reloadCheckpoints(ckptRepo);
+                              } finally {
+                                setRestoringCkptId(null);
+                              }
+                            }}
+                          >
+                            恢复选中文件 · {selectedCkptFiles.length}
+                          </button>
+                        )}
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      className="btn ghost sm"
+                      onClick={() => {
+                        setActiveCkptDiff(null);
+                        setSelectedCkptFiles([]);
+                        setConfirmRestoreFile(null);
+                      }}
+                    >
+                      收起
+                    </button>
+                  </div>
+                </div>
+
+                {activeCkptDiff.changed_files.length > 0 && onRestoreCheckpoint && (
+                  <div className="inset-group" style={{ boxShadow: "none" }}>
+                    {activeCkptDiff.changed_files.map((fp) => {
+                      const checked = selectedCkptFiles.includes(fp);
+                      return (
+                      <div key={fp} className="list-row" style={{ gap: 8, padding: "6px 10px" }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 7, flex: 1, minWidth: 0, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedCkptFiles((prev) =>
+                                prev.includes(fp) ? prev.filter((x) => x !== fp) : [...prev, fp]
+                              )
+                            }
+                          />
+                          <span className="mono truncate" style={{ fontSize: 11.5 }}>
+                            {fp}
+                          </span>
+                        </label>
+                        {confirmRestoreFile === fp ? (
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn danger sm"
+                              disabled={restoringCkptId === activeCkptDiff.checkpoint_id}
+                              onClick={async () => {
+                                setRestoringCkptId(activeCkptDiff.checkpoint_id);
+                                try {
+                                  await onRestoreCheckpoint(
+                                    ckptRepo.trim(),
+                                    activeCkptDiff.checkpoint_id,
+                                    [fp],
+                                    false
+                                  );
+                                  setConfirmRestoreFile(null);
+                                  setSelectedCkptFiles((prev) => prev.filter((x) => x !== fp));
+                                  const refreshed = await onDiffCheckpoint?.(
+                                    ckptRepo.trim(),
+                                    activeCkptDiff.checkpoint_id
+                                  );
+                                  if (refreshed) setActiveCkptDiff(refreshed);
+                                  await reloadCheckpoints(ckptRepo);
+                                } finally {
+                                  setRestoringCkptId(null);
+                                }
+                              }}
+                            >
+                              确认恢复
+                            </button>
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              onClick={() => setConfirmRestoreFile(null)}
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn ghost sm"
+                            style={{ flexShrink: 0 }}
+                            onClick={() => setConfirmRestoreFile(fp)}
+                          >
+                            仅恢复此文件
+                          </button>
+                        )}
+                      </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {activeCkptDiff.patch ? (
+                  <div className="mem-diff-box" style={{ maxHeight: 300, overflow: "auto" }}>
+                    {activeCkptDiff.patch.split("\n").map((line, idx) => {
+                      const isAdd = line.startsWith("+") && !line.startsWith("+++");
+                      const isDel = line.startsWith("-") && !line.startsWith("---");
+                      const isHunk = line.startsWith("@@");
+                      return (
+                        <div
+                          key={`ckpt-diff-${idx}`}
+                          className={`mem-diff-line ${
+                            isAdd ? "mem-diff-add" : isDel ? "mem-diff-del" : ""
+                          }`}
+                          style={isHunk ? { color: "var(--accent)", fontWeight: 600 } : undefined}
+                        >
+                          <span>{line}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="muted mono" style={{ fontSize: 11.5, padding: "8px 4px" }}>
+                    工作区与该快照完全一致
+                  </div>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -1331,7 +1885,10 @@ export function RuntimeView({
               ? selected.data.name
               : `${selected.data.name} · PID ${selected.data.pid}`
           }
-          onClose={() => setSelected(null)}
+          onClose={() => {
+            setSelected(null);
+            setConfirmDrawerAction(null);
+          }}
         >
           {selected.kind === "port" && (
             <>
@@ -1378,16 +1935,50 @@ export function RuntimeView({
                   )}
                 </div>
               </div>
-              <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 12, display: "flex", gap: 6 }}>
+              <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 12, display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button className="btn sm" onClick={() => onKillPort(selected.data.port, true, false)}>
                   安全演练
                 </button>
-                <button className="btn danger sm" onClick={() => onKillPort(selected.data.port, false, false)}>
-                  优雅终止
-                </button>
-                <button className="btn danger sm" onClick={() => onKillPort(selected.data.port, false, true)}>
-                  强制结束
-                </button>
+                {confirmDrawerAction === "port-term" ? (
+                  <>
+                    <button
+                      className="btn danger sm"
+                      onClick={() => {
+                        onKillPort(selected.data.port, false, false);
+                        setConfirmDrawerAction(null);
+                      }}
+                    >
+                      确认终止 :{selected.data.port}
+                    </button>
+                    <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                      取消
+                    </button>
+                  </>
+                ) : confirmDrawerAction === "port-kill" ? (
+                  <>
+                    <button
+                      className="btn danger sm"
+                      onClick={() => {
+                        onKillPort(selected.data.port, false, true);
+                        setConfirmDrawerAction(null);
+                      }}
+                    >
+                      确认强杀 :{selected.data.port}
+                    </button>
+                    <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button className="btn danger sm" onClick={() => setConfirmDrawerAction("port-term")}>
+                      优雅终止
+                    </button>
+                    <button className="btn danger sm" onClick={() => setConfirmDrawerAction("port-kill")}>
+                      强制结束
+                    </button>
+                  </>
+                )}
               </div>
             </>
           )}
@@ -1410,15 +2001,32 @@ export function RuntimeView({
                   <div className="kv-code">{selected.data.ports}</div>
                 </div>
               )}
-              <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+              <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
                 {selected.data.state === "running" ? (
                   <>
                     <button className="btn sm" onClick={() => onDockerAction(selected.data.id, "restart")}>
                       重启容器
                     </button>
-                    <button className="btn danger sm" onClick={() => onDockerAction(selected.data.id, "stop")}>
-                      停止容器
-                    </button>
+                    {confirmDrawerAction === "docker-stop" ? (
+                      <>
+                        <button
+                          className="btn danger sm"
+                          onClick={() => {
+                            onDockerAction(selected.data.id, "stop");
+                            setConfirmDrawerAction(null);
+                          }}
+                        >
+                          确认停止
+                        </button>
+                        <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button className="btn danger sm" onClick={() => setConfirmDrawerAction("docker-stop")}>
+                        停止容器
+                      </button>
+                    )}
                   </>
                 ) : (
                   <button className="btn primary sm" onClick={() => onDockerAction(selected.data.id, "start")}>
@@ -1455,14 +2063,31 @@ export function RuntimeView({
                   </div>
                 </div>
               )}
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  className="btn danger sm"
-                  title={`向 PID ${selected.data.pid} 发送 SIGTERM`}
-                  onClick={() => onKillPid(selected.data.pid)}
-                >
-                  结束进程
-                </button>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                {confirmDrawerAction === "ai-kill" ? (
+                  <>
+                    <button
+                      className="btn danger sm"
+                      onClick={() => {
+                        onKillPid(selected.data.pid);
+                        setConfirmDrawerAction(null);
+                      }}
+                    >
+                      确认结束 PID {selected.data.pid}
+                    </button>
+                    <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                      取消
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    className="btn danger sm"
+                    title={`向 PID ${selected.data.pid} 发送 SIGTERM`}
+                    onClick={() => setConfirmDrawerAction("ai-kill")}
+                  >
+                    结束进程
+                  </button>
+                )}
                 {primaryIde && (
                   <span className="muted" style={{ fontSize: 11, alignSelf: "center" }}>
                     主 IDE: {primaryIde.name}
@@ -1500,6 +2125,29 @@ export function RuntimeView({
               </span>
             )}
           </div>
+
+          {activeDiff.secret_scan.findings.length > 0 && (
+            <div className="inset-group" style={{ boxShadow: "none", borderColor: "var(--coral-border)" }}>
+              {activeDiff.secret_scan.findings.map((sf, idx) => (
+                <div key={`wt-sf-${sf.file}-${sf.line}-${idx}`} className="list-row" style={{ gap: 8 }}>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span className="tag coral">{sf.rule_id}</span>
+                      <strong style={{ fontSize: 11.5 }}>{sf.label}</strong>
+                      <span className="mono muted" style={{ fontSize: 10.5 }}>
+                        {sf.file}{sf.line > 0 ? `:${sf.line}` : ""}
+                      </span>
+                    </div>
+                    {sf.masked_preview && (
+                      <div className="muted mono truncate" style={{ fontSize: 10.5, marginTop: 2 }}>
+                        {sf.masked_preview}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {activeDiff.files.length === 0 ? (
             <div className="muted" style={{ textAlign: "center", padding: "24px 8px", fontSize: 12 }}>
@@ -1614,6 +2262,27 @@ export function RuntimeView({
               title="提交前自动校验敏感信息"
               value={commitMessage}
               onChange={(e) => setCommitMessage(e.target.value)}
+              onKeyDown={async (e) => {
+                if (e.key !== "Enter" || !onCommitWorktree || committingWt || !commitMessage.trim()) return;
+                e.preventDefault();
+                setCommittingWt(true);
+                try {
+                  const res = await onCommitWorktree(
+                    activeDiff.worktree_path,
+                    commitMessage.trim(),
+                    true
+                  );
+                  if (res?.ok) {
+                    setCommitMessage("");
+                    if (onInspectWorktreeDiff) {
+                      const next = await onInspectWorktreeDiff(activeDiff.worktree_path);
+                      if (next) setActiveDiff(next);
+                    }
+                  }
+                } finally {
+                  setCommittingWt(false);
+                }
+              }}
             />
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
               {onCommitWorktree && (
@@ -1779,16 +2448,20 @@ export function RuntimeView({
             <span style={{ fontSize: 12, fontWeight: 500 }}>工作区信任</span>
             <span
               className={`tag ${
-                createRepoTrust?.trust_level === "danger"
+                !createRepoTrust
+                  ? "muted"
+                  : createRepoTrust.trust_level === "danger"
                   ? "coral"
-                  : createRepoTrust?.trust_level === "caution"
+                  : createRepoTrust.trust_level === "caution"
                   ? "amber"
                   : "emerald"
               }`}
             >
-              {createRepoTrust?.trust_level === "danger"
+              {!createRepoTrust
+                ? "待检测"
+                : createRepoTrust.trust_level === "danger"
                 ? "高风险"
-                : createRepoTrust?.trust_level === "caution"
+                : createRepoTrust.trust_level === "caution"
                 ? "需确认"
                 : "可信"}
             </span>

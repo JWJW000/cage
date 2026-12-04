@@ -1,3 +1,5 @@
+import { useRef } from "react";
+
 interface SegOption<T extends string> {
   value: T;
   label: string;
@@ -10,27 +12,34 @@ interface Props<T extends string> {
 }
 
 export function SegmentedControl<T extends string>({ value, options, onChange }: Props<T>) {
-  const activeIdx = Math.max(
-    0,
-    options.findIndex((o) => o.value === value)
-  );
-  const count = Math.max(1, options.length);
-
+  const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
   return (
-    <div className="seg-control">
-      <div
-        className="seg-thumb"
-        style={{
-          width: `calc((100% - 4px) / ${count})`,
-          transform: `translateX(${activeIdx * 100}%)`,
-        }}
-      />
-      {options.map((opt) => (
+    <div className="seg-control" role="tablist">
+      {options.map((opt, idx) => (
         <button
           key={opt.value}
+          ref={(el) => {
+            btnRefs.current[idx] = el;
+          }}
           type="button"
+          role="tab"
+          tabIndex={opt.value === value ? 0 : -1}
+          aria-selected={opt.value === value}
           className={`seg-option ${opt.value === value ? "active" : ""}`}
           onClick={() => onChange(opt.value)}
+          onKeyDown={(e) => {
+            if (options.length <= 1) return;
+            let nextIdx = -1;
+            if (e.key === "ArrowRight") nextIdx = (idx + 1) % options.length;
+            else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + options.length) % options.length;
+            else if (e.key === "Home") nextIdx = 0;
+            else if (e.key === "End") nextIdx = options.length - 1;
+            if (nextIdx >= 0) {
+              e.preventDefault();
+              onChange(options[nextIdx].value);
+              btnRefs.current[nextIdx]?.focus();
+            }
+          }}
         >
           {opt.label}
         </button>

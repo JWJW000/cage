@@ -207,6 +207,10 @@ export interface CageConfig {
   notify_filter?: "all" | "approvals" | "off" | string;
   notify_sound?: boolean;
   launch_presets?: LaunchPreset[];
+  loop_guard_mode?: "off" | "warn" | "block" | string;
+  auto_checkpoint_mode?: "off" | "risky" | "turn" | string;
+  auto_checkpoint_keep?: number;
+  mcp_tool_rules?: string[];
 }
 
 export interface PortEntry {
@@ -621,6 +625,8 @@ export interface AgentHookInfo {
   config_exists: boolean;
   installed: boolean;
   hook_command: string | null;
+  hook_complete?: boolean;
+  missing_events?: string[];
 }
 
 export interface GuardRuleInfo {
@@ -798,12 +804,16 @@ export interface CrossFileSyncItem {
   path: string;
   line_number: number;
   new_line: string;
+  expected_old_line?: string | null;
+  expected_file_sha256?: string | null;
 }
 
 export interface BatchFixItem {
   source_path: string;
   line_number: number;
   new_line: string;
+  expected_old_line?: string | null;
+  expected_file_sha256?: string | null;
 }
 
 export interface MemoryUndoFileRecord {
@@ -877,6 +887,8 @@ export interface MemoryFact {
   importance?: number;
   editable?: boolean;
   suggested_fix?: MemorySuggestedFix | null;
+  raw_line?: string | null;
+  file_sha256?: string | null;
 }
 
 export interface MemoryConflict {
@@ -1050,6 +1062,8 @@ export interface ProjectMemoryDetail {
   auto_fixable_count?: number;
   topics?: MemoryTopicDigest[];
   architecture?: ArchitectureInsights | null;
+  scanned_at?: string | null;
+  from_cache?: boolean;
 }
 
 export interface StatusSnapshot {
@@ -1253,6 +1267,8 @@ export interface TrayPopoverState {
   orphan_memory_kb: number;
   live_sessions?: LiveSessionsReport | null;
   pending_approvals?: PendingApprovalRequest[];
+  quotas?: SubscriptionQuota[];
+  loop_alerts?: LoopAlert[];
   config: CageConfig;
 }
 
@@ -1612,6 +1628,7 @@ export interface WorktreeDiscardResult {
   worktree_path: string;
   dry_run: boolean;
   discarded_files: string[];
+  safety_checkpoint_id?: string | null;
   message: string;
 }
 
@@ -1754,4 +1771,310 @@ export interface McpGatewayStatus {
   codex_toml_snippet: string;
   servers: GatewayServerSummary[];
   targets?: CageMcpTargetStatus[];
+  vault_server_count?: number;
+  duplicate_direct_servers?: string[];
+}
+
+export interface GatewayMigrateResult {
+  agent_id: string;
+  dry_run: boolean;
+  rollback: boolean;
+  migrated_servers: string[];
+  restored_servers: string[];
+  skipped_servers: string[];
+  gateway_registered: boolean;
+  vault_path: string;
+  message: string;
+}
+
+export interface McpPinToolDiff {
+  tool_name: string;
+  pinned_sha256: string;
+  current_sha256: string;
+  pinned_description: string | null;
+  current_description: string;
+  schema_changed: boolean;
+  new_risk_findings: ToolRiskFinding[];
+}
+
+export interface McpPinDiffReport {
+  server_name: string;
+  source_id: string;
+  pin_status: McpPinStatus;
+  pinned_at: string | null;
+  pinned_sha256: string | null;
+  current_sha256: string;
+  reachable: boolean;
+  error: string | null;
+  instructions_changed: boolean;
+  pinned_instructions: string | null;
+  current_instructions: string | null;
+  new_instructions_risk_findings: ToolRiskFinding[];
+  added_tools: string[];
+  removed_tools: string[];
+  changed_tools: McpPinToolDiff[];
+}
+
+export interface CheckpointItem {
+  id: string;
+  ref_name: string;
+  commit_sha: string;
+  tree_sha: string;
+  label: string;
+  agent: string;
+  branch: string;
+  head_sha: string;
+  changed_files: number;
+  created_at: string;
+}
+
+export interface CheckpointCreateResult {
+  created: boolean;
+  deduplicated: boolean;
+  repo_path: string;
+  checkpoint: CheckpointItem;
+  message: string;
+}
+
+export interface CheckpointDiffResult {
+  repo_path: string;
+  checkpoint_id: string;
+  label: string;
+  changed_files: string[];
+  additions: number;
+  deletions: number;
+  truncated: boolean;
+  patch: string;
+}
+
+export interface CheckpointRestoreResult {
+  ok: boolean;
+  dry_run: boolean;
+  repo_path: string;
+  checkpoint_id: string;
+  safety_checkpoint_id: string | null;
+  restored_files: string[];
+  removed_files: string[];
+  message: string;
+}
+
+export interface CheckpointPruneResult {
+  ok: boolean;
+  dry_run: boolean;
+  repo_path: string;
+  kept_count: number;
+  removed_ids: string[];
+  message: string;
+}
+
+export interface ToolTraceEvent {
+  timestamp: string;
+  source: string;
+  agent: string;
+  server: string;
+  tool: string;
+  status: "ok" | "error" | "blocked" | string;
+  latency_ms: number;
+  response_tokens_est: number;
+  args_fingerprint: string;
+  excerpt: string;
+  cwd?: string | null;
+}
+
+export interface LoopAlert {
+  kind: string;
+  severity: "critical" | "high" | "medium" | string;
+  server: string;
+  tool: string;
+  repeat_count: number;
+  window_secs: number;
+  detail: string;
+  recommendation: string;
+}
+
+export interface TraceServerStat {
+  server: string;
+  calls: number;
+  errors: number;
+  blocked: number;
+  avg_latency_ms: number;
+  total_response_tokens_est: number;
+}
+
+export interface TraceBloatedTool {
+  server: string;
+  tool: string;
+  calls: number;
+  max_tokens_est: number;
+  total_tokens_est: number;
+}
+
+export interface ToolTraceReport {
+  hours_window: number;
+  total_calls: number;
+  error_calls: number;
+  blocked_calls: number;
+  error_rate_pct: number;
+  avg_latency_ms: number;
+  total_response_tokens_est: number;
+  loop_alerts: LoopAlert[];
+  top_servers: TraceServerStat[];
+  top_bloated_tools: TraceBloatedTool[];
+  recent_events: ToolTraceEvent[];
+}
+
+export interface DoctorCheckItem {
+  id: string;
+  title: string;
+  status: "ok" | "warn" | "fail" | string;
+  detail: string;
+  fixable: boolean;
+  fix_applied: boolean;
+  remediation: string;
+}
+
+export interface DoctorReport {
+  generated_at: string;
+  score: number;
+  healthy_count: number;
+  warn_count: number;
+  fail_count: number;
+  fixed_count: number;
+  checks: DoctorCheckItem[];
+}
+
+export interface DietInstructionFile {
+  path: string;
+  relative_path: string;
+  scope: "repo" | "global" | string;
+  lines: number;
+  bytes: number;
+  tokens_est: number;
+  over_budget: boolean;
+  duplicate_of: string | null;
+}
+
+export interface DietMcpItem {
+  source: string;
+  source_id?: string;
+  name: string;
+  estimated_tokens: number;
+  measured: boolean;
+}
+
+export interface DietAgentBreakdown {
+  agent_id: string;
+  agent_name: string;
+  instruction_tokens: number;
+  mcp_schema_tokens: number;
+  skills_tokens: number;
+  total_tokens: number;
+  budget_pct: number;
+  grade: string;
+}
+
+export interface DietLargeFile {
+  relative_path: string;
+  bytes: number;
+  suggested_pattern: string;
+  already_ignored: boolean;
+}
+
+export interface DietRecommendation {
+  id: string;
+  priority: "high" | "medium" | "low" | string;
+  title: string;
+  detail: string;
+  estimated_savings_tokens: number;
+  action_kind: string;
+}
+
+export interface ContextDietReport {
+  generated_at: string;
+  project_path: string;
+  cold_start_tokens_total: number;
+  instruction_tokens: number;
+  mcp_schema_tokens: number;
+  mcp_raw_tokens: number;
+  skills_tokens: number;
+  context_window_tokens: number;
+  context_budget_pct: number;
+  grade: string;
+  tool_search_enabled: boolean;
+  instruction_files: DietInstructionFile[];
+  heavy_mcp_servers: DietMcpItem[];
+  large_unignored_files: DietLargeFile[];
+  suggested_claudeignore_patterns: string[];
+  recommendations: DietRecommendation[];
+  by_agent?: DietAgentBreakdown[];
+}
+
+export interface ClaudeIgnoreApplyResult {
+  file_path: string;
+  dry_run: boolean;
+  added_patterns: string[];
+  skipped_patterns: string[];
+}
+
+export interface RepoPolicySpec {
+  sandbox_profile: string | null;
+  env_policy: string | null;
+  protected_write_paths: string[];
+  allowed_write_paths: string[];
+  pass_env: string[];
+  blocked_command_patterns: string[];
+  allowed_mcp_servers: string[];
+  mcp_tool_rules?: string[];
+  daily_budget_usd: number | null;
+  monthly_budget_usd: number | null;
+}
+
+export interface PolicyCheckItem {
+  kind: "command" | "write" | "mcp" | string;
+  target: string;
+  decision: "allow" | "warn" | "approve" | "block" | string;
+  rule_id: string | null;
+  reason: string;
+}
+
+export interface PolicyCheckReport {
+  project_path: string;
+  trust_state: string;
+  policy_exists: boolean;
+  overall_decision: "allow" | "warn" | "approve" | "block" | string;
+  checks: PolicyCheckItem[];
+}
+
+export interface RepoPolicyReport {
+  project_path: string;
+  policy_path: string;
+  exists: boolean;
+  trust_state: "absent" | "trusted" | "untrusted" | "tampered" | string;
+  sha256: string | null;
+  trusted_at: string | null;
+  raw_policy: RepoPolicySpec | null;
+  effective_policy: RepoPolicySpec;
+  applied_tightenings: string[];
+  ignored_relaxations: string[];
+  high_risk_relaxations?: string[];
+  parse_error: string | null;
+}
+
+export interface ApprovalBridgeHealth {
+  online: boolean;
+  socket_path: string | null;
+  last_error: string | null;
+}
+
+export interface DashboardBundle {
+  status: StatusSnapshot;
+  license: LicenseState;
+  attention_events: AttentionEvent[];
+  pending_approvals: PendingApprovalRequest[];
+  orphans: OrphanProcess[];
+  live_sessions: LiveSessionsReport;
+  quotas: SubscriptionQuota[];
+  tool_trace: ToolTraceReport;
+  doctor: DoctorReport;
+  approval_bridge: ApprovalBridgeHealth;
 }

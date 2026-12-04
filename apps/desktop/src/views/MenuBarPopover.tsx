@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   Activity,
+  AlertTriangle,
   Bell,
   Check,
   ExternalLink,
@@ -10,23 +11,23 @@ import {
   RefreshCw,
   Shield,
   Sun,
+  Terminal,
   Trash2,
 } from "lucide-react";
 import { Sparkline } from "../components/charts/Sparkline";
-import {
-  DEMO_LIVE_SESSIONS,
-  DEMO_SUBSCRIPTION_QUOTAS,
-  DEMO_TRAY_POPOVER_STATE,
-} from "../demoData";
+import { loadDemoData } from "../demoLoader";
 import type {
   AttentionEvent,
+  LaunchPreset,
   LiveSessionsReport,
+  LoopAlert,
   OrphanCleanupResult,
   PendingApprovalRequest,
   SubscriptionQuota,
   TrayPopoverState,
 } from "../types";
 import { fmtBytes, fmtMoney } from "../utils";
+import { ApprovalCountdown } from "../components/ui/ApprovalCountdown";
 
 interface Props {
   isDemo: boolean;
@@ -58,19 +59,44 @@ export function MenuBarPopover({
   effectiveTheme,
   onToggleTheme,
 }: Props) {
-  const [state, setState] = useState<TrayPopoverState | null>(() =>
-    isDemo ? DEMO_TRAY_POPOVER_STATE : null
-  );
-  const [quotas, setQuotas] = useState<SubscriptionQuota[]>(() =>
-    isDemo ? DEMO_SUBSCRIPTION_QUOTAS : []
-  );
-  const [liveSessions, setLiveSessions] = useState<LiveSessionsReport | null>(() =>
-    isDemo ? DEMO_LIVE_SESSIONS : null
-  );
+  const [state, setState] = useState<TrayPopoverState | null>(null);
+  const [quotas, setQuotas] = useState<SubscriptionQuota[]>([]);
+  const [liveSessions, setLiveSessions] = useState<LiveSessionsReport | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [cleaningOrphans, setCleaningOrphans] = useState(false);
+  const [confirmOrphans, setConfirmOrphans] = useState(false);
+  const [resolvingIds, setResolvingIds] = useState<Record<string, boolean>>({});
+  const [expandedApprovalId, setExpandedApprovalId] = useState<string | null>(null);
+  const [launchingPreset, setLaunchingPreset] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!isDemo) return;
+    let active = true;
+    loadDemoData().then((mod) => {
+      if (!active) return;
+      setState(mod.DEMO_TRAY_POPOVER_STATE);
+      setQuotas(mod.DEMO_SUBSCRIPTION_QUOTAS);
+      setLiveSessions(mod.DEMO_LIVE_SESSIONS);
+    });
+    return () => {
+      active = false;
+    };
+  }, [isDemo]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (confirmOrphans) {
+          setConfirmOrphans(false);
+          return;
+        }
+        window.blur();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [confirmOrphans]);
 
   const flashNotice = useCallback((msg: string) => {
     setNotice(msg);
@@ -88,12 +114,14 @@ export function MenuBarPopover({
       if (!isTauri) return;
       if (!quiet) setRefreshing(true);
       try {
-        const [pop, q] = await Promise.all([
-          invoke<TrayPopoverState>("get_tray_popover_state"),
-          invoke<SubscriptionQuota[]>("get_subscription_quotas").catch(() => []),
-        ]);
+        const pop = await invoke<TrayPopoverState>("get_tray_popover_state");
         setState(pop);
-        setQuotas(q);
+        if (pop.quotas) {
+          setQuotas(pop.quotas);
+        } else {
+          const q = await invoke<SubscriptionQuota[]>("get_subscription_quotas").catch(() => []);
+          setQuotas(q);
+        }
         setLiveSessions(pop.live_sessions ?? null);
       } catch (e) {
         if (!quiet) flashNotice(`刷新失败 · ${String(e)}`);
@@ -153,6 +181,18 @@ export function MenuBarPopover({
           };
         });
       }),
+      listen<LoopAlert>("cage://loop-alert", (ev) => {
+        setState((prev) => {
+          if (!prev) return prev;
+          const existing = prev.loop_alerts ?? [];
+          const key = `${ev.payload.kind}:${ev.payload.server}:${ev.payload.tool}`;
+          const filtered = existing.filter((x) => `${x.kind}:${x.server}:${x.tool}` !== key);
+          return {
+            ...prev,
+            loop_alerts: [ev.payload, ...filtered].slice(0, 5),
+          };
+        });
+      }),
     ])
       .then((fns) => {
         if (cancelled) {
@@ -172,16 +212,9 @@ export function MenuBarPopover({
     };
   }, [isDemo, isTauri, loadPopover]);
 
-  const pendingApprovalCount = state?.pending_approvals?.length ?? 0;
-
-  useEffect(() => {
-    if (pendingApprovalCount === 0) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [pendingApprovalCount]);
-
   const handleResolveApproval = async (req: PendingApprovalRequest, allow: boolean) => {
+    if (resolvingIds[req.request_id]) return;
+    setResolvingIds((prev) => ({ ...prev, [req.request_id]: true }));
     if (isDemo) {
       setState((prev) =>
         prev
@@ -193,6 +226,11 @@ export function MenuBarPopover({
             }
           : prev
       );
+      setResolvingIds((prev) => {
+        const next = { ...prev };
+        delete next[req.request_id];
+        return next;
+      });
       flashNotice(allow ? `已放行 · ${req.agent}` : `已拒绝 · ${req.agent}`);
       return;
     }
@@ -216,6 +254,12 @@ export function MenuBarPopover({
       await loadPopover(true);
     } catch (e) {
       flashNotice(`审批处理失败 · ${String(e)}`);
+    } finally {
+      setResolvingIds((prev) => {
+        const next = { ...prev };
+        delete next[req.request_id];
+        return next;
+      });
     }
   };
 
@@ -364,15 +408,61 @@ export function MenuBarPopover({
     }
   };
 
+  const handleLaunchPreset = async (preset: LaunchPreset) => {
+    if (launchingPreset) return;
+    if (isDemo) {
+      flashNotice(`已按「${preset.name}」启动沙箱终端`);
+      return;
+    }
+    if (!isTauri) return;
+    const ws =
+      liveSessions?.sessions.find((s) => s.project_path && s.project_path !== "unknown")
+        ?.project_path ??
+      state?.dev_ports.find((p) => p.cwd && p.cwd !== "/")?.cwd ??
+      "~";
+    setLaunchingPreset(preset.name);
+    try {
+      const msg = await invoke<string>("launch_sandbox_terminal", {
+        profile: preset.sandbox_profile || "strict",
+        workspace: ws,
+        agent: preset.agent || "claude",
+        envPolicy: preset.env_policy || "scrub",
+        allowWrite: preset.allow_write ?? [],
+        terminal: preset.terminal_id || cfg?.preferred_terminal || "auto",
+        passEnv: preset.pass_env ?? [],
+      });
+      flashNotice(msg);
+    } catch (e) {
+      flashNotice(`启动预设失败 · ${String(e)}`);
+    } finally {
+      setLaunchingPreset(null);
+    }
+  };
+
   const cfg = state?.config;
   const block5h = state?.active_block_5h;
-  const pendingApprovals = state?.pending_approvals ?? [];
-  const pendingEvents = (state?.attention_events ?? []).filter((e) => !e.acknowledged);
-  const pendingApprovalProjects = new Set(
-    pendingEvents
-      .filter((e) => e.event_type === "approval_wait")
-      .map((e) => e.project.toLowerCase())
+  const loopAlerts = state?.loop_alerts ?? [];
+  const launchPresets = cfg?.launch_presets ?? [];
+  const pendingApprovals = (state?.pending_approvals ?? []).filter(
+    (req) => new Date(req.expires_at).getTime() + 5000 > Date.now()
   );
+  const activeApprovalProjects = new Set(
+    pendingApprovals.map((req) => req.project.toLowerCase())
+  );
+  const pendingEvents = (state?.attention_events ?? []).filter(
+    (e) =>
+      !e.acknowledged &&
+      !(
+        e.event_type === "approval_wait" &&
+        activeApprovalProjects.has(e.project.toLowerCase())
+      )
+  );
+  const pendingApprovalProjects = new Set([
+    ...activeApprovalProjects,
+    ...pendingEvents
+      .filter((e) => e.event_type === "approval_wait")
+      .map((e) => e.project.toLowerCase()),
+  ]);
   const popoverLiveSessions = (liveSessions?.sessions ?? []).filter(
     (s) =>
       !(
@@ -381,6 +471,26 @@ export function MenuBarPopover({
       )
   );
   const topQuotas = quotas.slice(0, 2);
+
+  if (!state) {
+    return (
+      <div className="popover-shell">
+        <header className="popover-header">
+          <div className="popover-brand">
+            <div className="brand-icon" style={{ width: 20, height: 20, borderRadius: 5 }}>
+              <Shield size={11} strokeWidth={2.4} />
+            </div>
+            <span className="brand-name" style={{ fontSize: 13 }}>
+              Cage
+            </span>
+          </div>
+        </header>
+        <div className="skeleton" style={{ height: 74 }} />
+        <div className="skeleton" style={{ height: 92 }} />
+        <div className="skeleton" style={{ height: 64 }} />
+      </div>
+    );
+  }
 
   return (
     <div className="popover-shell">
@@ -430,6 +540,32 @@ export function MenuBarPopover({
           <span className="dot accent" />
           <span className="truncate">{notice}</span>
         </div>
+      )}
+
+      {/* Real-Time Loop Alert Strip */}
+      {loopAlerts.length > 0 && (
+        <section
+          className="popover-card"
+          style={{
+            borderColor: "var(--coral-border)",
+            background: "var(--coral-soft)",
+            cursor: "pointer",
+            padding: "7px 10px",
+          }}
+          onClick={() => handleOpenMainWindow("guard:trace")}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 600, minWidth: 0 }}>
+              <AlertTriangle size={12} style={{ color: "var(--coral)", flexShrink: 0 }} />
+              <span className="truncate">
+                死循环告警 · {loopAlerts[0].server}/{loopAlerts[0].tool}
+              </span>
+            </span>
+            <span className="tag coral mono" style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}>
+              {loopAlerts[0].repeat_count} 次
+            </span>
+          </div>
+        </section>
       )}
 
       {/* Spend & 5h Quota Card */}
@@ -507,9 +643,9 @@ export function MenuBarPopover({
                     : "var(--ink-tertiary)",
               }}
             />
-            <span>待处理 · {(state?.unacknowledged_attention_count ?? 0) + pendingApprovals.length}</span>
+            <span>待处理 · {pendingEvents.length + pendingApprovals.length}</span>
           </span>
-          {(state?.attention_events.length ?? 0) > 0 && (
+          {pendingEvents.length > 0 && (
             <button
               type="button"
               className="btn ghost sm"
@@ -528,10 +664,8 @@ export function MenuBarPopover({
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
             {pendingApprovals.slice(0, 3).map((req) => {
-              const secs = Math.max(
-                0,
-                Math.ceil((new Date(req.expires_at).getTime() - nowMs) / 1000)
-              );
+              const expired = new Date(req.expires_at).getTime() <= Date.now();
+              const busy = Boolean(resolvingIds[req.request_id]);
               return (
                 <div key={req.request_id} className="popover-approval-card">
                   <div
@@ -544,18 +678,30 @@ export function MenuBarPopover({
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
-                      <span className="tag amber" style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}>
-                        实时审批
+                      <span className={`tag ${expired ? "muted" : "amber"}`} style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}>
+                        {expired ? "已超时" : "实时审批"}
                       </span>
                       <span className="truncate" style={{ fontSize: 11.5, fontWeight: 600 }}>
                         {req.agent} · {req.project}
                       </span>
                     </div>
-                    <span className="mono muted" style={{ fontSize: 10.5, flexShrink: 0 }}>
-                      剩余 {secs}s
-                    </span>
+                    <ApprovalCountdown expiresAt={req.expires_at} />
                   </div>
-                  <div className="muted mono truncate" style={{ fontSize: 10.5 }}>
+                  <div
+                    className={`muted mono ${expandedApprovalId === req.request_id ? "" : "truncate"}`}
+                    style={{
+                      fontSize: 10.5,
+                      cursor: "pointer",
+                      whiteSpace: expandedApprovalId === req.request_id ? "pre-wrap" : undefined,
+                      wordBreak: expandedApprovalId === req.request_id ? "break-all" : undefined,
+                    }}
+                    title="点击展开或收起完整命令"
+                    onClick={() =>
+                      setExpandedApprovalId((prev) =>
+                        prev === req.request_id ? null : req.request_id
+                      )
+                    }
+                  >
                     {req.tool_name} · {req.summary}
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
@@ -563,14 +709,16 @@ export function MenuBarPopover({
                       type="button"
                       className="btn success sm"
                       style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                      disabled={expired || busy}
                       onClick={() => handleResolveApproval(req, true)}
                     >
-                      放行
+                      {busy ? "处理中" : "放行"}
                     </button>
                     <button
                       type="button"
                       className="btn danger sm"
                       style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                      disabled={expired || busy}
                       onClick={() => handleResolveApproval(req, false)}
                     >
                       拒绝
@@ -738,6 +886,38 @@ export function MenuBarPopover({
         )}
       </section>
 
+      {/* Quick-Launch Presets */}
+      {launchPresets.length > 0 && (
+        <section className="popover-card">
+          <div className="popover-section-head">
+            <span
+              className="popover-section-title"
+              style={{ cursor: "pointer" }}
+              onClick={() => handleOpenMainWindow("guard")}
+            >
+              <Terminal size={11} style={{ color: "var(--accent)" }} />
+              <span>沙箱快捷启动 · {launchPresets.length}</span>
+            </span>
+          </div>
+          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+            {launchPresets.slice(0, 4).map((p) => (
+              <button
+                key={p.name}
+                type="button"
+                className="btn sm"
+                style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+                disabled={launchingPreset === p.name}
+                title={`${p.agent} · ${p.sandbox_profile}`}
+                onClick={() => handleLaunchPreset(p)}
+              >
+                <Terminal size={10} />
+                <span>{launchingPreset === p.name ? "启动中" : p.name}</span>
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Orphans Footer */}
       <section className="popover-card popover-footer-card">
         <div style={{ minWidth: 0 }}>
@@ -750,16 +930,41 @@ export function MenuBarPopover({
               : "运行环境干净"}
           </div>
         </div>
-        <button
-          type="button"
-          className="btn danger sm"
-          style={{ height: 24, padding: "0 9px", fontSize: 11, flexShrink: 0 }}
-          disabled={cleaningOrphans || !state || state.orphan_count === 0}
-          onClick={handleCleanupOrphans}
-        >
-          <Trash2 size={11} />
-          <span>{cleaningOrphans ? "清理中" : "清理孤儿"}</span>
-        </button>
+        {confirmOrphans ? (
+          <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn ghost sm"
+              style={{ height: 24, padding: "0 7px", fontSize: 11 }}
+              onClick={() => setConfirmOrphans(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="btn danger sm"
+              style={{ height: 24, padding: "0 9px", fontSize: 11 }}
+              disabled={cleaningOrphans}
+              onClick={() => {
+                setConfirmOrphans(false);
+                handleCleanupOrphans();
+              }}
+            >
+              确认清理
+            </button>
+          </div>
+        ) : (
+          <button
+            type="button"
+            className="btn danger sm"
+            style={{ height: 24, padding: "0 9px", fontSize: 11, flexShrink: 0 }}
+            disabled={cleaningOrphans || !state || state.orphan_count === 0}
+            onClick={() => setConfirmOrphans(true)}
+          >
+            <Trash2 size={11} />
+            <span>{cleaningOrphans ? "清理中" : "清理孤儿"}</span>
+          </button>
+        )}
       </section>
     </div>
   );

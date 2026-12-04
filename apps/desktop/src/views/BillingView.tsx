@@ -20,6 +20,7 @@ interface Props {
   status: StatusSnapshot;
   costWindow: string; // "7" | "30" | "all"
   activeCost: CostReport;
+  loadingAllCost?: boolean;
   quotas: SubscriptionQuota[];
   cacheWaste?: CacheWasteReport | null;
   onWindowChange: (win: string) => void;
@@ -74,6 +75,7 @@ export function BillingView({
   status,
   costWindow,
   activeCost,
+  loadingAllCost = false,
   quotas,
   cacheWaste = null,
   onWindowChange,
@@ -161,7 +163,7 @@ export function BillingView({
             options={[
               { value: "7", label: "近 7 天" },
               { value: "30", label: "近 30 天" },
-              { value: "all", label: "全部历史" },
+              { value: "all", label: loadingAllCost ? "全部历史..." : "全部历史" },
             ]}
           />
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -552,9 +554,15 @@ export function BillingView({
                   return (
                     <div className="list-row" key={`${m.source}-${m.model}`}>
                       <div style={{ minWidth: 0, flex: 1 }}>
-                        <div className="mono truncate" style={{ fontWeight: 500 }}>
-                          {m.model}
-                          {m.estimated_pricing ? "*" : ""}
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                          <span className="mono truncate" style={{ fontWeight: 500 }}>
+                            {m.model}
+                          </span>
+                          {m.estimated_pricing && (
+                            <span className="tag muted" style={{ fontSize: 10, flexShrink: 0 }} title="按默认估算费率计算">
+                              估算
+                            </span>
+                          )}
                         </div>
                         <div className="muted" style={{ fontSize: 11 }}>
                           {m.source} · {m.usage.turns} 轮 · 缓存命中 {hit}%

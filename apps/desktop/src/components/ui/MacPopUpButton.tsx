@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, ChevronsUpDown } from "lucide-react";
+import { ESCAPE_PRIORITY, useEscapeLayer } from "./escapeStack";
 
 export interface PopUpOption {
   value: string;
@@ -34,6 +35,8 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
     setAlignRight(rect.left + 260 > window.innerWidth - 12);
   }, [open]);
 
+  useEscapeLayer(open, ESCAPE_PRIORITY.POPUP, () => setOpen(false));
+
   useEffect(() => {
     if (!open) return;
     selectedItemRef.current?.scrollIntoView({ block: "nearest" });
@@ -42,22 +45,41 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
         setOpen(false);
       }
     };
-    const onEsc = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
+    const onNav = (e: KeyboardEvent) => {
+      if (options.length === 0) return;
+      const curIdx = Math.max(
+        0,
+        options.findIndex((o) => o.value === value)
+      );
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const next = options[(curIdx + 1) % options.length];
+        if (next) onChange(next.value);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const prev = options[(curIdx - 1 + options.length) % options.length];
+        if (prev) onChange(prev.value);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        onChange(options[0].value);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        onChange(options[options.length - 1].value);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
         setOpen(false);
       }
     };
     const onResize = () => setOpen(false);
     window.addEventListener("mousedown", onOutside);
-    window.addEventListener("keydown", onEsc, true);
+    window.addEventListener("keydown", onNav);
     window.addEventListener("resize", onResize);
     return () => {
       window.removeEventListener("mousedown", onOutside);
-      window.removeEventListener("keydown", onEsc, true);
+      window.removeEventListener("keydown", onNav);
       window.removeEventListener("resize", onResize);
     };
-  }, [open]);
+  }, [open, onChange, options, value]);
 
   const current = options.find((o) => o.value === value)?.label ?? value;
 

@@ -1,5 +1,6 @@
-import { useEffect, type ReactNode } from "react";
+import { type ReactNode } from "react";
 import { X } from "lucide-react";
+import { ESCAPE_PRIORITY, useEscapeLayer } from "./escapeStack";
 
 interface Props {
   title: string;
@@ -8,22 +9,7 @@ interface Props {
 }
 
 export function InspectorDrawer({ title, onClose, children }: Props) {
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      // Let CommandPalette or open MacPopUpButton handle Esc first (LIFO overlay order)
-      if (
-        document.querySelector(".palette-backdrop") ||
-        document.querySelector(".popup-menu")
-      ) {
-        return;
-      }
-      e.preventDefault();
-      onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
+  useEscapeLayer(true, ESCAPE_PRIORITY.DRAWER, onClose);
 
   return (
     <aside className="inspector-drawer">

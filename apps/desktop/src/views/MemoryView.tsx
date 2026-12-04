@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -25,17 +25,25 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { MemoryGraphCanvas } from "../components/charts/MemoryGraphCanvas";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
+import { ESCAPE_PRIORITY, useEscapeLayer } from "../components/ui/escapeStack";
 import { MacPopUpButton } from "../components/ui/MacPopUpButton";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
+
+const MemoryGraphCanvas = lazy(() =>
+  import("../components/charts/MemoryGraphCanvas").then((m) => ({
+    default: m.MemoryGraphCanvas,
+  }))
+);
 import type {
   BatchFixItem,
   CageConfig,
   CageMcpStatusOverview,
   CandidateHarvestResult,
+  ClaudeIgnoreApplyResult,
+  ContextDietReport,
   CrossFileSyncCandidate,
   CrossFileSyncItem,
   GitDiffImpactReport,
@@ -48,15 +56,40 @@ import type {
   MemoryMutationResult,
   MemoryQueryAnswer,
   MemoryRewriteDraft,
+  PolicyCheckReport,
   ProjectMemoryDetail,
+  RepoPolicyReport,
+  RepoPolicySpec,
   RepoTrustReport,
   RuleSyncPlan,
   StatusSnapshot,
 } from "../types";
-import { fmtBytes } from "../utils";
+import { fmtBytes, fmtTokens } from "../utils";
 
-type SubTab = "qa" | "board" | "drift" | "graph" | "sources";
-type StatusFilter = "all" | "drift" | "stale" | "pinned" | "llm";
+function repoTrustCategoryLabel(cat: string): string {
+  switch (cat.toLowerCase()) {
+    case "hook":
+    case "hooks":
+      return "钩子";
+    case "secret":
+    case "secrets":
+      return "密钥";
+    case "mcp":
+      return "MCP";
+    case "rules":
+    case "rule":
+    case "prompt":
+      return "规则";
+    case "git":
+      return "Git";
+    default:
+      return cat;
+  }
+}
+
+export type MemorySubTab = "qa" | "board" | "drift" | "graph" | "sources";
+type SubTab = MemorySubTab;
+type StatusFilter = "all" | "drift" | "stale" | "pinned" | "llm" | "dismissed";
 type CatFilter = "all" | "constraint" | "architecture" | "decision" | "gotcha" | "command";
 
 interface ConflictPreviewState {
@@ -79,12 +112,21 @@ interface Props {
   onReloadProject: () => void;
   onDistillWithLlm: () => void;
   onOpenLlmSettings: () => void;
-  onRemoveLine: (sourcePath: string, lineNumber: number, dryRun: boolean) => void;
+  onOpenGeneralSettings?: () => void;
+  onRemoveLine: (
+    sourcePath: string,
+    lineNumber: number,
+    dryRun: boolean,
+    expectedOldLine?: string | null,
+    expectedFileSha256?: string | null
+  ) => void;
   onReplaceLine: (
     sourcePath: string,
     lineNumber: number,
     newLine: string,
-    syncItems: CrossFileSyncItem[]
+    syncItems: CrossFileSyncItem[],
+    expectedOldLine?: string | null,
+    expectedFileSha256?: string | null
   ) => Promise<boolean>;
   onFindCrossFileSync: (
     excludePath: string,
@@ -128,6 +170,39 @@ interface Props {
   onDismissCandidate?: (candidateId: string) => Promise<boolean>;
   onAuditRepoTrust?: () => Promise<RepoTrustReport | null>;
   onScrubLocalSettings?: () => Promise<boolean>;
+  onAnalyzeContextDiet?: (
+    projectPath: string,
+    agent?: string | null
+  ) => Promise<ContextDietReport | null>;
+  onApplyClaudeIgnoreDiet?: (
+    projectPath: string,
+    patterns: string[]
+  ) => Promise<ClaudeIgnoreApplyResult | null>;
+  onInspectRepoPolicy?: (projectPath: string) => Promise<RepoPolicyReport | null>;
+  onInitRepoPolicy?: (
+    projectPath: string,
+    preset: string,
+    force?: boolean,
+    autoTrust?: boolean
+  ) => Promise<RepoPolicyReport | null>;
+  onWriteRepoPolicy?: (
+    projectPath: string,
+    spec: RepoPolicySpec,
+    force?: boolean,
+    autoTrust?: boolean
+  ) => Promise<RepoPolicyReport | null>;
+  onTrustRepoPolicy?: (projectPath: string, force?: boolean) => Promise<RepoPolicyReport | null>;
+  onRevokeRepoPolicy?: (projectPath: string) => Promise<RepoPolicyReport | null>;
+  onCheckRepoPolicy?: (
+    projectPath: string,
+    cmd?: string,
+    writePath?: string,
+    mcpCall?: string
+  ) => Promise<PolicyCheckReport | null>;
+  onOpenMcpGateway?: () => void;
+  onDisableMcpByName?: (serverName: string, sourceId?: string) => void;
+  requestedSubTab?: MemorySubTab | null;
+  onSubTabConsumed?: () => void;
   onPreviewRuleSync: (canonicalRelPath: string | null) => Promise<RuleSyncPlan | null>;
   onApplyRuleSync: (
     canonicalRelPath: string | null,
@@ -201,10 +276,21 @@ function renderRichAnswerText(text: string) {
 }
 
 function getFactOriginalLine(fact: MemoryFact): string {
+  // Always prefer untruncated `raw_line` from backend to prevent >140-char truncation data loss (FM-9).
+  if (fact.raw_line) return fact.raw_line;
   if (fact.suggested_fix?.original_line) return fact.suggested_fix.original_line;
   const matched = fact.context_lines?.find((c) => c.is_match)?.text;
   if (matched) return matched;
   return `- ${fact.detail}`;
+}
+
+function fmtShortClock(iso?: string | null): string | null {
+  if (!iso) return null;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return null;
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
 }
 
 function replaceFirstToken(line: string, oldTok: string, newTok: string): string {
@@ -224,6 +310,7 @@ export function MemoryView({
   onReloadProject,
   onDistillWithLlm,
   onOpenLlmSettings,
+  onOpenGeneralSettings,
   onRemoveLine,
   onReplaceLine,
   onFindCrossFileSync,
@@ -245,6 +332,18 @@ export function MemoryView({
   onDismissCandidate,
   onAuditRepoTrust,
   onScrubLocalSettings,
+  onAnalyzeContextDiet,
+  onApplyClaudeIgnoreDiet,
+  onInspectRepoPolicy,
+  onInitRepoPolicy,
+  onWriteRepoPolicy,
+  onTrustRepoPolicy,
+  onRevokeRepoPolicy,
+  onCheckRepoPolicy,
+  onOpenMcpGateway,
+  onDisableMcpByName,
+  requestedSubTab,
+  onSubTabConsumed,
   onPreviewRuleSync,
   onApplyRuleSync,
   gitHookStatus,
@@ -315,6 +414,7 @@ export function MemoryView({
   const [harvestResult, setHarvestResult] = useState<CandidateHarvestResult | null>(null);
   const [candidateBusyId, setCandidateBusyId] = useState<string | null>(null);
   const [candTargetDoc, setCandTargetDoc] = useState<"AGENTS.md" | "CLAUDE.md">("AGENTS.md");
+  const [candSyncAll, setCandSyncAll] = useState(true);
   const [editingCandId, setEditingCandId] = useState<string | null>(null);
   const [editingCandText, setEditingCandText] = useState<string>("");
   const [expandedEvidenceId, setExpandedEvidenceId] = useState<string | null>(null);
@@ -387,6 +487,77 @@ export function MemoryView({
       setDiffImpactLoading(false);
     }
   };
+
+  const [confirmScrubLocal, setConfirmScrubLocal] = useState(false);
+  const [dietReport, setDietReport] = useState<ContextDietReport | null>(null);
+  const [dietLoading, setDietLoading] = useState(false);
+  const [dietAgent, setDietAgent] = useState<string>("all");
+  const [dietDetailTab, setDietDetailTab] = useState<"instructions" | "mcp" | "files">("instructions");
+  const [applyingIgnore, setApplyingIgnore] = useState(false);
+  const [policyReport, setPolicyReport] = useState<RepoPolicyReport | null>(null);
+  const [policyLoading, setPolicyLoading] = useState(false);
+  const [confirmRevokePolicy, setConfirmRevokePolicy] = useState(false);
+  const [showCustomPolicyForm, setShowCustomPolicyForm] = useState(false);
+  const [policySandboxDraft, setPolicySandboxDraft] = useState<string>("strict");
+  const [policyEnvDraft, setPolicyEnvDraft] = useState<string>("scrub");
+  const [policyProtectedDraft, setPolicyProtectedDraft] = useState<string>("infra/, migrations/");
+  const [policyBlockedCmdDraft, setPolicyBlockedCmdDraft] = useState<string>("terraform destroy, kubectl delete");
+  const [policyDailyBudgetDraft, setPolicyDailyBudgetDraft] = useState<string>("");
+  const [policyMonthlyBudgetDraft, setPolicyMonthlyBudgetDraft] = useState<string>("");
+  const [policyAllowedMcpDraft, setPolicyAllowedMcpDraft] = useState<string>("");
+  const [policyMcpRulesDraft, setPolicyMcpRulesDraft] = useState<string>("");
+  const [policySimCmd, setPolicySimCmd] = useState<string>("");
+  const [policySimWrite, setPolicySimWrite] = useState<string>("");
+  const [policySimMcp, setPolicySimMcp] = useState<string>("");
+  const [policyCheckResult, setPolicyCheckResult] = useState<PolicyCheckReport | null>(null);
+  const [checkingPolicy, setCheckingPolicy] = useState(false);
+  const pendingEditFactIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (requestedSubTab) {
+      setSubTab(requestedSubTab);
+      onSubTabConsumed?.();
+    }
+  }, [requestedSubTab, onSubTabConsumed]);
+
+  useEffect(() => {
+    setDietReport(null);
+    setDietAgent("all");
+    setPolicyReport(null);
+    setPolicyCheckResult(null);
+    setConfirmScrubLocal(false);
+    setConfirmRevokePolicy(false);
+    setShowCustomPolicyForm(false);
+  }, [selectedProjectPath]);
+
+  useEffect(() => {
+    if (subTab !== "sources" || !detail || detail.summary.is_global) return;
+    let cancelled = false;
+    if (!dietReport && !dietLoading && onAnalyzeContextDiet) {
+      setDietLoading(true);
+      onAnalyzeContextDiet(detail.summary.path)
+        .then((res) => {
+          if (!cancelled && res) setDietReport(res);
+        })
+        .finally(() => {
+          if (!cancelled) setDietLoading(false);
+        });
+    }
+    if (!policyReport && !policyLoading && onInspectRepoPolicy) {
+      setPolicyLoading(true);
+      onInspectRepoPolicy(detail.summary.path)
+        .then((res) => {
+          if (!cancelled && res) setPolicyReport(res);
+        })
+        .finally(() => {
+          if (!cancelled) setPolicyLoading(false);
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subTab, detail?.summary.path]);
 
   const handleRunRepoTrust = async () => {
     if (!onAuditRepoTrust || repoTrustLoading) return;
@@ -597,6 +768,10 @@ export function MemoryView({
       pendingAutoAnalyzeRef.current = null;
       handleAnalyzeFact(activeFact);
     }
+    if (activeFact && pendingEditFactIdRef.current === activeFact.id) {
+      pendingEditFactIdRef.current = null;
+      openInlineEdit(activeFact);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeFact?.id]);
 
@@ -628,24 +803,26 @@ export function MemoryView({
     onFindCrossFileSync,
   ]);
 
-  // Close modals on Escape
-  useEffect(() => {
-    if (!batchModalOpen && !undoModalOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setBatchModalOpen(false);
-        setUndoModalOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [batchModalOpen, undoModalOpen]);
+  // Close modals on Escape via LIFO escape stack
+  useEscapeLayer(batchModalOpen || undoModalOpen, ESCAPE_PRIORITY.MODAL, () => {
+    setBatchModalOpen(false);
+    setUndoModalOpen(false);
+  });
+
+  const dismissedFactsCount = useMemo(() => {
+    if (!detail) return 0;
+    return detail.facts.filter((f) => f.dismissed).length;
+  }, [detail]);
 
   const filteredFacts = useMemo(() => {
     if (!detail) return [];
     const q = query.trim().toLowerCase();
     return detail.facts.filter((f) => {
-      if (f.dismissed) return false;
+      if (statusFilter === "dismissed") {
+        if (!f.dismissed) return false;
+      } else {
+        if (f.dismissed) return false;
+      }
       if (statusFilter === "drift" && f.status !== "hallucinated" && f.status !== "conflict") return false;
       if (statusFilter === "stale" && f.status !== "stale") return false;
       if (statusFilter === "pinned" && !f.pinned) return false;
@@ -715,12 +892,19 @@ export function MemoryView({
     try {
       const chosenSyncs: CrossFileSyncItem[] = syncCandidates
         .filter((c) => selectedSyncKeys.has(`${c.path}:${c.line_number}`))
-        .map((c) => ({ path: c.path, line_number: c.line_number, new_line: c.new_line }));
+        .map((c) => ({
+          path: c.path,
+          line_number: c.line_number,
+          new_line: c.new_line,
+          expected_old_line: c.old_line,
+        }));
       const ok = await onReplaceLine(
         activeFact.source_path,
         activeFact.line_number,
         effectiveSuggestedLine,
-        chosenSyncs
+        chosenSyncs,
+        activeFact.raw_line ?? activeOriginalLine,
+        activeFact.file_sha256 ?? null
       );
       if (ok) {
         setEditingLine(false);
@@ -741,7 +925,9 @@ export function MemoryView({
         activeFact.source_path,
         activeFact.line_number,
         normalized,
-        []
+        [],
+        activeFact.raw_line ?? activeOriginalLine,
+        activeFact.file_sha256 ?? null
       );
       if (ok) {
         setEditingLine(false);
@@ -807,7 +993,9 @@ export function MemoryView({
           activeFact.source_path,
           activeFact.line_number,
           normalized,
-          []
+          [],
+          activeFact.raw_line ?? activeOriginalLine,
+          activeFact.file_sha256 ?? null
         );
         if (ok) {
           setAiReviewDraft(null);
@@ -918,6 +1106,8 @@ export function MemoryView({
           source_path: f.source_path,
           line_number: f.line_number!,
           new_line: f.suggested_fix!.replacement_line,
+          expected_old_line: f.raw_line ?? f.suggested_fix!.original_line,
+          expected_file_sha256: f.file_sha256 ?? null,
         }));
       const ok = await onBatchFix(items);
       if (ok) setBatchModalOpen(false);
@@ -1000,6 +1190,11 @@ export function MemoryView({
             >
               <RefreshCw size={12} className={loading ? "spin" : ""} /> 验真
             </button>
+            {fmtShortClock(detail?.scanned_at) && (
+              <span className="muted mono" style={{ fontSize: 11 }}>
+                上次验真 {fmtShortClock(detail?.scanned_at)}
+              </span>
+            )}
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
@@ -1041,9 +1236,16 @@ export function MemoryView({
         ) : !detail ? (
           <div className="card" style={{ textAlign: "center", padding: 36 }}>
             <div style={{ fontWeight: 600, marginBottom: 6 }}>暂无项目记忆</div>
-            <div className="muted" style={{ fontSize: 12 }}>
+            <div className="muted" style={{ fontSize: 12, marginBottom: 12 }}>
               可在「设置与授权」中添加额外的工作区根目录
             </div>
+            <button
+              type="button"
+              className="btn primary sm"
+              onClick={onOpenGeneralSettings ?? onOpenLlmSettings}
+            >
+              前往设置添加目录
+            </button>
           </div>
         ) : (
           <>
@@ -1265,7 +1467,7 @@ export function MemoryView({
                         handleRunMemoryQuery(qaInput, hasReadyLlm);
                       }
                     }}
-                    placeholder="输入业务或技术问题，如：SA 补量对应的客户需求清单是什么？"
+                    placeholder="输入问题检索项目架构、规则或决策记录"
                   />
                   <button
                     className="btn primary sm"
@@ -1465,6 +1667,9 @@ export function MemoryView({
                         ["stale", `疑似过期 · ${detail.summary.stale_count}`],
                         ["pinned", `人工锁定 · ${detail.summary.pinned_count}`],
                         ["llm", "AI 提炼"],
+                        ...(dismissedFactsCount > 0
+                          ? ([["dismissed", `已忽略 · ${dismissedFactsCount}`]] as [StatusFilter, string][])
+                          : []),
                       ] as [StatusFilter, string][]
                     ).map(([val, label]) => (
                       <button
@@ -1574,8 +1779,12 @@ export function MemoryView({
                                   className="icon-btn"
                                   title="编辑该行"
                                   onClick={() => {
-                                    setSelectedFact(f);
-                                    setTimeout(() => openInlineEdit(f), 0);
+                                    if (selectedFact?.id === f.id) {
+                                      openInlineEdit(f);
+                                    } else {
+                                      pendingEditFactIdRef.current = f.id;
+                                      setSelectedFact(f);
+                                    }
                                   }}
                                 >
                                   <Pencil size={13} />
@@ -1795,13 +2004,15 @@ export function MemoryView({
             {/* SUB-TAB 3: Interactive Full-Lineage Memory Knowledge Graph + Graphify Architecture Insights */}
             {subTab === "graph" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                <MemoryGraphCanvas
-                  detail={detail}
-                  selectedFactId={activeFact?.id ?? null}
-                  onSelectFact={handleSelectFactById}
-                  onOpenPath={onOpenPath}
-                  onJumpConflicts={() => setSubTab("drift")}
-                />
+                <Suspense fallback={<div className="skeleton" style={{ height: 340 }} />}>
+                  <MemoryGraphCanvas
+                    detail={detail}
+                    selectedFactId={activeFact?.id ?? null}
+                    onSelectFact={handleSelectFactById}
+                    onOpenPath={onOpenPath}
+                    onJumpConflicts={() => setSubTab("drift")}
+                  />
+                </Suspense>
 
                 {detail.architecture && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1849,14 +2060,14 @@ export function MemoryView({
                             disabled={togglingGitHook}
                             title={
                               gitHookStatus.installed
-                                ? "已安装 post-commit 钩子，点击移除"
-                                : "安装 post-commit 钩子，提交后自动刷新架构图谱"
+                                ? "已开启提交自动刷新，点击关闭"
+                                : "开启后每次提交自动刷新架构图谱"
                             }
                             onClick={() => onToggleGitHook(!gitHookStatus.installed)}
                           >
                             <GitBranch size={12} />
                             <span>
-                              {gitHookStatus.installed ? "post-commit 已开启" : "开启提交自动刷新"}
+                              {gitHookStatus.installed ? "提交自动刷新已开启" : "开启提交自动刷新"}
                             </span>
                           </button>
                         )}
@@ -1959,7 +2170,7 @@ export function MemoryView({
                                 options={[
                                   { value: "working", label: "未提交" },
                                   { value: "staged", label: "暂存区" },
-                                  { value: "head1", label: "HEAD~1" },
+                                  { value: "head1", label: "近一次提交" },
                                 ]}
                               />
                               <button
@@ -1968,7 +2179,15 @@ export function MemoryView({
                                 onClick={() => handleRunDiffImpact()}
                               >
                                 <GitCommitHorizontal size={12} className={diffImpactLoading ? "spin" : ""} />
-                                <span>{diffImpactLoading ? "体检中..." : "扫描未提交改动"}</span>
+                                <span>
+                                  {diffImpactLoading
+                                    ? "体检中"
+                                    : diffMode === "working"
+                                    ? "扫描未提交改动"
+                                    : diffMode === "staged"
+                                    ? "扫描暂存区"
+                                    : "扫描近一次提交"}
+                                </span>
                               </button>
                             </>
                           )}
@@ -2392,6 +2611,14 @@ export function MemoryView({
                             ]}
                           />
                           <button
+                            className={`btn sm ${candSyncAll ? "" : "ghost"}`}
+                            style={candSyncAll ? { borderColor: "var(--accent-border)", color: "var(--accent)" } : undefined}
+                            onClick={() => setCandSyncAll((v) => !v)}
+                            title="批准写入后自动同步至其他 Agent 规则文件"
+                          >
+                            {candSyncAll ? "同步全部 Agent" : "仅写入主文档"}
+                          </button>
+                          <button
                             className="btn sm"
                             disabled={harvestLoading}
                             onClick={() => handleRunHarvest(false)}
@@ -2450,9 +2677,9 @@ export function MemoryView({
                                         <button
                                           className="btn primary sm"
                                           disabled={busy || !editingCandText.trim()}
-                                          onClick={() => handleApproveCand(cand.id, editingCandText.trim(), true)}
+                                          onClick={() => handleApproveCand(cand.id, editingCandText.trim(), candSyncAll)}
                                         >
-                                          保存并同步
+                                          {candSyncAll ? "保存并同步" : "保存写入"}
                                         </button>
                                         <button
                                           className="btn ghost sm"
@@ -2508,11 +2735,11 @@ export function MemoryView({
                                         handleApproveCand(
                                           cand.id,
                                           isEditing ? editingCandText.trim() : cand.suggested_line,
-                                          true
+                                          candSyncAll
                                         )
                                       }
                                     >
-                                      <Check size={11} /> 批准并同步
+                                      <Check size={11} /> {candSyncAll ? "批准并同步" : "批准写入"}
                                     </button>
                                     <button
                                       className="btn ghost sm"
@@ -2556,20 +2783,44 @@ export function MemoryView({
                         </div>
                         <div style={{ display: "flex", gap: 6 }}>
                           {repoTrust && repoTrust.scrubbable_local_secrets > 0 && onScrubLocalSettings && (
-                            <button
-                              className="btn danger sm"
-                              disabled={scrubbingSecrets}
-                              onClick={handleScrubLocal}
-                            >
-                              {scrubbingSecrets ? "清洗中..." : `一键清洗密钥 · ${repoTrust.scrubbable_local_secrets}`}
-                            </button>
+                            confirmScrubLocal ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  onClick={() => setConfirmScrubLocal(false)}
+                                >
+                                  取消
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn danger sm"
+                                  disabled={scrubbingSecrets}
+                                  onClick={() => {
+                                    setConfirmScrubLocal(false);
+                                    handleScrubLocal();
+                                  }}
+                                >
+                                  确认清洗
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn danger sm"
+                                disabled={scrubbingSecrets}
+                                onClick={() => setConfirmScrubLocal(true)}
+                              >
+                                {scrubbingSecrets ? "清洗中" : `一键清洗密钥 · ${repoTrust.scrubbable_local_secrets}`}
+                              </button>
+                            )
                           )}
                           <button
                             className="btn sm"
                             disabled={repoTrustLoading}
                             onClick={handleRunRepoTrust}
                           >
-                            {repoTrustLoading ? "体检中..." : "信任前体检"}
+                            {repoTrustLoading ? "体检中" : "信任前体检"}
                           </button>
                         </div>
                       </div>
@@ -2591,7 +2842,7 @@ export function MemoryView({
                                           : "amber"
                                       }`}
                                     >
-                                      {rf.category}
+                                      {repoTrustCategoryLabel(rf.category)}
                                     </span>
                                     <strong style={{ fontSize: 12.5 }}>{rf.title}</strong>
                                     <span className="muted mono" style={{ fontSize: 11 }}>{rf.file}</span>
@@ -2619,6 +2870,892 @@ export function MemoryView({
                               </div>
                             ))
                           )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Wave 5/6: Workspace Context Diet & Cold-Start Token Tax */}
+                {!detail.summary.is_global && onAnalyzeContextDiet && (
+                  <div>
+                    <div className="group-caption">上下文瘦身 · 冷启动 Token 占用</div>
+                    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <SlidersHorizontal size={14} style={{ color: "var(--accent)" }} />
+                          <strong style={{ fontSize: 13 }}>工作区冷启动税分析</strong>
+                          {dietReport && (
+                            <span
+                              className={`tag ${
+                                dietReport.grade === "A" || dietReport.grade === "B"
+                                  ? "emerald"
+                                  : dietReport.grade === "C"
+                                  ? "amber"
+                                  : "coral"
+                              }`}
+                            >
+                              {dietReport.grade} 级 · {fmtTokens(dietReport.cold_start_tokens_total)} · {dietReport.context_budget_pct}%
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {dietReport &&
+                            dietReport.suggested_claudeignore_patterns.length > 0 &&
+                            onApplyClaudeIgnoreDiet && (
+                              <button
+                                type="button"
+                                className="btn primary sm"
+                                disabled={applyingIgnore}
+                                onClick={async () => {
+                                  setApplyingIgnore(true);
+                                  try {
+                                    await onApplyClaudeIgnoreDiet(
+                                      detail.summary.path,
+                                      dietReport.suggested_claudeignore_patterns
+                                    );
+                                    const refreshed = await onAnalyzeContextDiet(
+                                      detail.summary.path,
+                                      dietAgent === "all" ? null : dietAgent
+                                    );
+                                    if (refreshed) setDietReport(refreshed);
+                                  } finally {
+                                    setApplyingIgnore(false);
+                                  }
+                                }}
+                              >
+                                {applyingIgnore
+                                  ? "写入中"
+                                  : `写入 .claudeignore · ${dietReport.suggested_claudeignore_patterns.length}`}
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={dietLoading}
+                            onClick={async () => {
+                              setDietLoading(true);
+                              try {
+                                const res = await onAnalyzeContextDiet(
+                                  detail.summary.path,
+                                  dietAgent === "all" ? null : dietAgent
+                                );
+                                if (res) setDietReport(res);
+                              } finally {
+                                setDietLoading(false);
+                              }
+                            }}
+                          >
+                            <RefreshCw size={12} className={dietLoading ? "spin" : ""} />
+                            <span>{dietLoading ? "分析中" : "重新分析"}</span>
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Per-Agent Filter Bar */}
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <SegmentedControl<string>
+                          value={dietAgent}
+                          onChange={async (next) => {
+                            setDietAgent(next);
+                            setDietLoading(true);
+                            try {
+                              const res = await onAnalyzeContextDiet(
+                                detail.summary.path,
+                                next === "all" ? null : next
+                              );
+                              if (res) setDietReport(res);
+                            } finally {
+                              setDietLoading(false);
+                            }
+                          }}
+                          options={[
+                            { value: "all", label: "全部" },
+                            { value: "claude", label: "Claude" },
+                            { value: "codex", label: "Codex" },
+                            { value: "cursor", label: "Cursor" },
+                            { value: "gemini", label: "Gemini" },
+                            { value: "opencode", label: "OpenCode" },
+                            { value: "antigravity", label: "Antigravity" },
+                          ]}
+                        />
+                        {dietReport && (
+                          <div className="muted mono" style={{ fontSize: 11.5 }}>
+                            规范文件 {fmtTokens(dietReport.instruction_tokens)} · MCP 定义 {fmtTokens(dietReport.mcp_schema_tokens)} · 技能 {fmtTokens(dietReport.skills_tokens)}
+                          </div>
+                        )}
+                      </div>
+
+                      {dietReport && (dietReport.by_agent?.length ?? 0) > 0 && dietAgent === "all" && (
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {dietReport.by_agent!.map((ag) => (
+                            <button
+                              key={ag.agent_id}
+                              type="button"
+                              className="btn ghost sm"
+                              style={{ border: "1px solid var(--border-subtle)" }}
+                              onClick={async () => {
+                                setDietAgent(ag.agent_id);
+                                setDietLoading(true);
+                                try {
+                                  const res = await onAnalyzeContextDiet(
+                                    detail.summary.path,
+                                    ag.agent_id
+                                  );
+                                  if (res) setDietReport(res);
+                                } finally {
+                                  setDietLoading(false);
+                                }
+                              }}
+                            >
+                              <span>{ag.agent_name}</span>
+                              <span
+                                className={`tag ${
+                                  ag.grade === "A" || ag.grade === "B"
+                                    ? "emerald"
+                                    : ag.grade === "C"
+                                    ? "amber"
+                                    : "coral"
+                                } mono`}
+                                style={{ fontSize: 10 }}
+                              >
+                                {ag.grade} · {fmtTokens(ag.total_tokens)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+
+                      {dietReport && (
+                        <>
+                          {dietReport.recommendations.length > 0 && (
+                            <div className="inset-group" style={{ boxShadow: "none" }}>
+                              {dietReport.recommendations.map((rec) => {
+                                const firstOver = dietReport.instruction_files.find(
+                                  (f) => f.over_budget || f.duplicate_of
+                                );
+                                return (
+                                  <div key={rec.id} className="list-row" style={{ gap: 10, flexWrap: "wrap" }}>
+                                    <div style={{ minWidth: 0, flex: 1 }}>
+                                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                        <span className={`tag ${rec.priority === "high" ? "coral" : rec.priority === "medium" ? "amber" : "muted"}`}>
+                                          省 {fmtTokens(rec.estimated_savings_tokens)}
+                                        </span>
+                                        <strong style={{ fontSize: 12.5 }}>{rec.title}</strong>
+                                      </div>
+                                      <div className="secondary" style={{ fontSize: 11.5, marginTop: 2 }}>
+                                        {rec.detail}
+                                      </div>
+                                    </div>
+                                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                                      {rec.action_kind === "gateway" && onOpenMcpGateway && (
+                                        <button
+                                          type="button"
+                                          className="btn sm"
+                                          onClick={onOpenMcpGateway}
+                                        >
+                                          接入网关
+                                        </button>
+                                      )}
+                                      {rec.action_kind === "claudeignore" &&
+                                        onApplyClaudeIgnoreDiet &&
+                                        dietReport.suggested_claudeignore_patterns.length > 0 && (
+                                          <button
+                                            type="button"
+                                            className="btn sm"
+                                            disabled={applyingIgnore}
+                                            onClick={async () => {
+                                              setApplyingIgnore(true);
+                                              try {
+                                                await onApplyClaudeIgnoreDiet(
+                                                  detail.summary.path,
+                                                  dietReport.suggested_claudeignore_patterns
+                                                );
+                                                const refreshed = await onAnalyzeContextDiet(
+                                                  detail.summary.path,
+                                                  dietAgent === "all" ? null : dietAgent
+                                                );
+                                                if (refreshed) setDietReport(refreshed);
+                                              } finally {
+                                                setApplyingIgnore(false);
+                                              }
+                                            }}
+                                          >
+                                            写入规则
+                                          </button>
+                                        )}
+                                      {(rec.action_kind === "trim_instructions" ||
+                                        rec.action_kind === "dedup_instructions") &&
+                                        firstOver && (
+                                          <button
+                                            type="button"
+                                            className="btn sm"
+                                            onClick={() => onOpenPath(firstOver.path)}
+                                          >
+                                            <FolderOpen size={11} /> 打开文件
+                                          </button>
+                                        )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          {/* 3-List Breakdown: Instructions / Heavy MCP / Large Unignored Files */}
+                          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                            <SegmentedControl<"instructions" | "mcp" | "files">
+                              value={dietDetailTab}
+                              onChange={setDietDetailTab}
+                              options={[
+                                {
+                                  value: "instructions",
+                                  label: `规范文件 · ${dietReport.instruction_files.length}`,
+                                },
+                                {
+                                  value: "mcp",
+                                  label: `重型 MCP · ${dietReport.heavy_mcp_servers.length}`,
+                                },
+                                {
+                                  value: "files",
+                                  label: `大体积文件 · ${dietReport.large_unignored_files.length}`,
+                                },
+                              ]}
+                            />
+
+                            {dietDetailTab === "instructions" && (
+                              <div className="inset-group" style={{ boxShadow: "none" }}>
+                                {dietReport.instruction_files.length === 0 ? (
+                                  <div className="list-row muted" style={{ justifyContent: "center", fontSize: 12 }}>
+                                    当前工作区未发现规范指令文件
+                                  </div>
+                                ) : (
+                                  dietReport.instruction_files.map((f) => (
+                                    <div key={f.path} className="list-row" style={{ gap: 8 }}>
+                                      <div style={{ minWidth: 0, flex: 1 }}>
+                                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                          <strong className="mono truncate" style={{ fontSize: 12 }}>
+                                            {f.relative_path}
+                                          </strong>
+                                          <span className="tag muted">{f.scope === "global" ? "全局" : "仓内"}</span>
+                                          {f.over_budget && <span className="tag coral">超预算</span>}
+                                          {f.duplicate_of && (
+                                            <span className="tag amber">重复 · {f.duplicate_of}</span>
+                                          )}
+                                        </div>
+                                        <div className="muted mono" style={{ fontSize: 11, marginTop: 2 }}>
+                                          {f.lines} 行 · {fmtBytes(f.bytes)} · ~{fmtTokens(f.tokens_est)} tok
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        className="btn ghost sm"
+                                        style={{ flexShrink: 0 }}
+                                        onClick={() => onOpenPath(f.path)}
+                                      >
+                                        <FolderOpen size={11} /> 打开
+                                      </button>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            )}
+
+                            {dietDetailTab === "mcp" && (
+                              <div className="inset-group" style={{ boxShadow: "none" }}>
+                                {dietReport.heavy_mcp_servers.length === 0 ? (
+                                  <div className="list-row muted" style={{ justifyContent: "center", fontSize: 12 }}>
+                                    未发现高开销 MCP 服务
+                                  </div>
+                                ) : (
+                                  dietReport.heavy_mcp_servers.map((m) => (
+                                    <div key={`${m.source}-${m.name}`} className="list-row" style={{ gap: 8 }}>
+                                      <div style={{ minWidth: 0, flex: 1 }}>
+                                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                          <strong className="mono" style={{ fontSize: 12 }}>{m.name}</strong>
+                                          <span className="tag muted">{m.source}</span>
+                                          <span className="tag amber mono">
+                                            {m.measured ? "" : "~"}{fmtTokens(m.estimated_tokens)} tok
+                                          </span>
+                                        </div>
+                                      </div>
+                                      <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
+                                        {onOpenMcpGateway && (
+                                          <button
+                                            type="button"
+                                            className="btn ghost sm"
+                                            onClick={onOpenMcpGateway}
+                                          >
+                                            网关
+                                          </button>
+                                        )}
+                                        {onDisableMcpByName && (
+                                          <button
+                                            type="button"
+                                            className="btn ghost sm"
+                                            style={{ color: "var(--coral)" }}
+                                            onClick={async () => {
+                                              await onDisableMcpByName(m.name, m.source_id);
+                                              if (onAnalyzeContextDiet) {
+                                                setDietLoading(true);
+                                                try {
+                                                  const refreshed = await onAnalyzeContextDiet(
+                                                    detail.summary.path,
+                                                    dietAgent === "all" ? null : dietAgent
+                                                  );
+                                                  if (refreshed) setDietReport(refreshed);
+                                                } finally {
+                                                  setDietLoading(false);
+                                                }
+                                              }
+                                            }}
+                                          >
+                                            停用
+                                          </button>
+                                        )}
+                                      </div>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            )}
+
+                            {dietDetailTab === "files" && (
+                              <div className="inset-group" style={{ boxShadow: "none" }}>
+                                {dietReport.large_unignored_files.length === 0 ? (
+                                  <div className="list-row muted" style={{ justifyContent: "center", fontSize: 12 }}>
+                                    未发现未忽略的大体积文件
+                                  </div>
+                                ) : (
+                                  dietReport.large_unignored_files.map((lf) => (
+                                    <div key={lf.relative_path} className="list-row" style={{ gap: 8 }}>
+                                      <div style={{ minWidth: 0, flex: 1 }}>
+                                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                          <strong className="mono truncate" style={{ fontSize: 12 }}>
+                                            {lf.relative_path}
+                                          </strong>
+                                          <span className="muted mono" style={{ fontSize: 11 }}>
+                                            {fmtBytes(lf.bytes)}
+                                          </span>
+                                          {lf.already_ignored && (
+                                            <span className="tag emerald">已忽略</span>
+                                          )}
+                                        </div>
+                                        <div className="muted mono" style={{ fontSize: 10.5, marginTop: 2 }}>
+                                          建议规则 · {lf.suggested_pattern}
+                                        </div>
+                                      </div>
+                                      {!lf.already_ignored && onApplyClaudeIgnoreDiet && (
+                                        <button
+                                          type="button"
+                                          className="btn ghost sm"
+                                          disabled={applyingIgnore}
+                                          onClick={async () => {
+                                            setApplyingIgnore(true);
+                                            try {
+                                              await onApplyClaudeIgnoreDiet(detail.summary.path, [
+                                                lf.suggested_pattern,
+                                              ]);
+                                              const refreshed = await onAnalyzeContextDiet(
+                                                detail.summary.path,
+                                                dietAgent === "all" ? null : dietAgent
+                                              );
+                                              if (refreshed) setDietReport(refreshed);
+                                            } finally {
+                                              setApplyingIgnore(false);
+                                            }
+                                          }}
+                                        >
+                                          加入忽略
+                                        </button>
+                                      )}
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Wave 5/6: Trust-Gated Per-Repo Policy (.cage.toml) */}
+                {!detail.summary.is_global && onInspectRepoPolicy && (
+                  <div>
+                    <div className="group-caption">仓级策略 · .cage.toml</div>
+                    <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <ShieldAlert size={14} style={{ color: "var(--indigo)" }} />
+                          <strong style={{ fontSize: 13 }}>信任门控仓级策略</strong>
+                          {policyReport && (
+                            <span
+                              className={`tag ${
+                                policyReport.trust_state === "trusted"
+                                  ? "emerald"
+                                  : policyReport.trust_state === "tampered"
+                                  ? "coral"
+                                  : policyReport.trust_state === "untrusted"
+                                  ? "amber"
+                                  : "muted"
+                              }`}
+                            >
+                              {policyReport.trust_state === "trusted"
+                                ? "已信任"
+                                : policyReport.trust_state === "tampered"
+                                ? "内容已变更"
+                                : policyReport.trust_state === "untrusted"
+                                ? "未信任 · 仅收紧生效"
+                                : "未配置"}
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          {policyReport?.exists &&
+                            policyReport.trust_state !== "trusted" &&
+                            onTrustRepoPolicy && (
+                              <button
+                                type="button"
+                                className="btn primary sm"
+                                disabled={policyLoading}
+                                onClick={async () => {
+                                  setPolicyLoading(true);
+                                  try {
+                                    const res = await onTrustRepoPolicy(
+                                      detail.summary.path,
+                                      (policyReport.high_risk_relaxations?.length ?? 0) > 0
+                                    );
+                                    if (res) setPolicyReport(res);
+                                  } finally {
+                                    setPolicyLoading(false);
+                                  }
+                                }}
+                              >
+                                {(policyReport.high_risk_relaxations?.length ?? 0) > 0
+                                  ? "确认高危并信任"
+                                  : "信任此策略"}
+                              </button>
+                            )}
+                          {policyReport?.trust_state === "trusted" &&
+                            onRevokeRepoPolicy &&
+                            (confirmRevokePolicy ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn danger sm"
+                                  disabled={policyLoading}
+                                  onClick={async () => {
+                                    setPolicyLoading(true);
+                                    try {
+                                      const res = await onRevokeRepoPolicy(detail.summary.path);
+                                      if (res) setPolicyReport(res);
+                                      setConfirmRevokePolicy(false);
+                                    } finally {
+                                      setPolicyLoading(false);
+                                    }
+                                  }}
+                                >
+                                  确认撤销
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  onClick={() => setConfirmRevokePolicy(false)}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                className="btn danger sm"
+                                disabled={policyLoading}
+                                onClick={() => setConfirmRevokePolicy(true)}
+                              >
+                                撤销信任
+                              </button>
+                            ))}
+                          {policyReport?.exists && onWriteRepoPolicy && (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              disabled={policyLoading}
+                              onClick={() => {
+                                if (!showCustomPolicyForm && policyReport.raw_policy) {
+                                  const raw = policyReport.raw_policy;
+                                  setPolicySandboxDraft(raw.sandbox_profile ?? "strict");
+                                  setPolicyEnvDraft(raw.env_policy ?? "scrub");
+                                  setPolicyProtectedDraft(raw.protected_write_paths.join(", "));
+                                  setPolicyBlockedCmdDraft(raw.blocked_command_patterns.join(", "));
+                                  setPolicyAllowedMcpDraft(raw.allowed_mcp_servers.join(", "));
+                                  setPolicyMcpRulesDraft((raw.mcp_tool_rules ?? []).join(", "));
+                                  setPolicyDailyBudgetDraft(
+                                    raw.daily_budget_usd != null ? String(raw.daily_budget_usd) : ""
+                                  );
+                                  setPolicyMonthlyBudgetDraft(
+                                    raw.monthly_budget_usd != null ? String(raw.monthly_budget_usd) : ""
+                                  );
+                                }
+                                setShowCustomPolicyForm((v) => !v);
+                              }}
+                            >
+                              {showCustomPolicyForm ? "收起编辑" : "编辑策略"}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn sm"
+                            disabled={policyLoading}
+                            onClick={async () => {
+                              setPolicyLoading(true);
+                              try {
+                                const res = await onInspectRepoPolicy(detail.summary.path);
+                                if (res) setPolicyReport(res);
+                              } finally {
+                                setPolicyLoading(false);
+                              }
+                            }}
+                          >
+                            {policyLoading ? "检测中" : "刷新策略"}
+                          </button>
+                        </div>
+                      </div>
+
+                      {policyReport && !policyReport.exists && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            仓库根目录未配置 .cage.toml，可选择预设一键创建并信任
+                          </div>
+                          {onInitRepoPolicy && (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {[
+                                { id: "strict", label: "创建严格模板" },
+                                { id: "balanced", label: "创建均衡模板" },
+                                { id: "review", label: "创建只读模板" },
+                              ].map((tpl) => (
+                                <button
+                                  key={tpl.id}
+                                  type="button"
+                                  className={`btn sm ${tpl.id === "strict" ? "primary" : ""}`}
+                                  disabled={policyLoading}
+                                  onClick={async () => {
+                                    setPolicyLoading(true);
+                                    try {
+                                      const res = await onInitRepoPolicy(
+                                        detail.summary.path,
+                                        tpl.id,
+                                        false,
+                                        true
+                                      );
+                                      if (res) setPolicyReport(res);
+                                    } finally {
+                                      setPolicyLoading(false);
+                                    }
+                                  }}
+                                >
+                                  {tpl.label}
+                                </button>
+                              ))}
+                              {onWriteRepoPolicy && (
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  onClick={() => setShowCustomPolicyForm((v) => !v)}
+                                >
+                                  {showCustomPolicyForm ? "收起自定义" : "自定义配置"}
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {showCustomPolicyForm && onWriteRepoPolicy && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            padding: "10px 12px",
+                            borderRadius: 8,
+                            background: "var(--bg-well)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                            <span className="muted" style={{ fontSize: 11.5 }}>沙箱档位</span>
+                            <SegmentedControl<string>
+                              value={policySandboxDraft}
+                              onChange={setPolicySandboxDraft}
+                              options={[
+                                { value: "workspace", label: "工作区" },
+                                { value: "strict", label: "严格模式" },
+                                { value: "offline", label: "断网隔离" },
+                                { value: "review", label: "只读审查" },
+                              ]}
+                            />
+                            <span className="muted" style={{ fontSize: 11.5 }}>环境变量</span>
+                            <SegmentedControl<string>
+                              value={policyEnvDraft}
+                              onChange={setPolicyEnvDraft}
+                              options={[
+                                { value: "scrub", label: "剥离密钥" },
+                                { value: "inherit", label: "继承" },
+                              ]}
+                            />
+                          </div>
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                            <input
+                              className="mac-input mono"
+                              placeholder="保护写入路径，逗号分隔"
+                              value={policyProtectedDraft}
+                              onChange={(e) => setPolicyProtectedDraft(e.target.value)}
+                            />
+                            <input
+                              className="mac-input mono"
+                              placeholder="拦截命令正则，逗号分隔"
+                              value={policyBlockedCmdDraft}
+                              onChange={(e) => setPolicyBlockedCmdDraft(e.target.value)}
+                            />
+                            <input
+                              className="mac-input mono"
+                              placeholder="允许的 MCP 服务，逗号分隔"
+                              value={policyAllowedMcpDraft}
+                              onChange={(e) => setPolicyAllowedMcpDraft(e.target.value)}
+                            />
+                            <input
+                              className="mac-input mono"
+                              placeholder="MCP 工具防火墙规则，如 deny:fs::write_*"
+                              value={policyMcpRulesDraft}
+                              onChange={(e) => setPolicyMcpRulesDraft(e.target.value)}
+                            />
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                            <input
+                              type="number"
+                              step="1"
+                              className="mac-input mono"
+                              style={{ width: 130 }}
+                              placeholder="日预算上限 $"
+                              value={policyDailyBudgetDraft}
+                              onChange={(e) => setPolicyDailyBudgetDraft(e.target.value)}
+                            />
+                            <input
+                              type="number"
+                              step="1"
+                              className="mac-input mono"
+                              style={{ width: 130 }}
+                              placeholder="月预算上限 $"
+                              value={policyMonthlyBudgetDraft}
+                              onChange={(e) => setPolicyMonthlyBudgetDraft(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn primary sm"
+                              disabled={policyLoading}
+                              onClick={async () => {
+                                setPolicyLoading(true);
+                                try {
+                                  const parseList = (s: string) =>
+                                    s
+                                      .split(",")
+                                      .map((x) => x.trim())
+                                      .filter(Boolean);
+                                  const parseOptNum = (s: string) => {
+                                    const n = Number(s.trim());
+                                    return s.trim() && Number.isFinite(n) && n > 0 ? n : null;
+                                  };
+                                  const res = await onWriteRepoPolicy(
+                                    detail.summary.path,
+                                    {
+                                      sandbox_profile: policySandboxDraft,
+                                      env_policy: policyEnvDraft,
+                                      protected_write_paths: parseList(policyProtectedDraft),
+                                      allowed_write_paths:
+                                        policyReport?.raw_policy?.allowed_write_paths ?? [],
+                                      pass_env: policyReport?.raw_policy?.pass_env ?? [],
+                                      blocked_command_patterns: parseList(policyBlockedCmdDraft),
+                                      allowed_mcp_servers: parseList(policyAllowedMcpDraft),
+                                      mcp_tool_rules: parseList(policyMcpRulesDraft),
+                                      daily_budget_usd: parseOptNum(policyDailyBudgetDraft),
+                                      monthly_budget_usd: parseOptNum(policyMonthlyBudgetDraft),
+                                    },
+                                    Boolean(policyReport?.exists),
+                                    true
+                                  );
+                                  if (res) {
+                                    setPolicyReport(res);
+                                    setShowCustomPolicyForm(false);
+                                  }
+                                } finally {
+                                  setPolicyLoading(false);
+                                }
+                              }}
+                            >
+                              {policyReport?.exists ? "保存并重新信任" : "写入并信任 .cage.toml"}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {onCheckRepoPolicy && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            paddingTop: 8,
+                            borderTop: "1px solid var(--hairline)",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                            <strong style={{ fontSize: 12 }}>策略模拟验证</strong>
+                            {policyCheckResult && (
+                              <span
+                                className={`tag ${
+                                  policyCheckResult.overall_decision === "block"
+                                    ? "coral"
+                                    : policyCheckResult.overall_decision === "approve" ||
+                                      policyCheckResult.overall_decision === "warn"
+                                    ? "amber"
+                                    : "emerald"
+                                }`}
+                              >
+                                {policyCheckResult.overall_decision === "block"
+                                  ? "已拦截"
+                                  : policyCheckResult.overall_decision === "approve"
+                                  ? "需审批"
+                                  : policyCheckResult.overall_decision === "warn"
+                                  ? "告警"
+                                  : "允许"}
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 6 }}>
+                            <input
+                              className="mac-input mono"
+                              placeholder="命令，如 rm -rf /"
+                              value={policySimCmd}
+                              onChange={(e) => setPolicySimCmd(e.target.value)}
+                            />
+                            <input
+                              className="mac-input mono"
+                              placeholder="写入路径，如 .env"
+                              value={policySimWrite}
+                              onChange={(e) => setPolicySimWrite(e.target.value)}
+                            />
+                            <input
+                              className="mac-input mono"
+                              placeholder="MCP 调用，如 fs::write_file"
+                              value={policySimMcp}
+                              onChange={(e) => setPolicySimMcp(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn sm"
+                              disabled={
+                                checkingPolicy ||
+                                (!policySimCmd.trim() && !policySimWrite.trim() && !policySimMcp.trim())
+                              }
+                              onClick={async () => {
+                                setCheckingPolicy(true);
+                                try {
+                                  const rep = await onCheckRepoPolicy(
+                                    detail.summary.path,
+                                    policySimCmd.trim() || undefined,
+                                    policySimWrite.trim() || undefined,
+                                    policySimMcp.trim() || undefined
+                                  );
+                                  if (rep) setPolicyCheckResult(rep);
+                                } finally {
+                                  setCheckingPolicy(false);
+                                }
+                              }}
+                            >
+                              {checkingPolicy ? "验证中..." : "模拟验证"}
+                            </button>
+                          </div>
+                          {policyCheckResult && policyCheckResult.checks.length > 0 && (
+                            <div className="inset-group" style={{ boxShadow: "none" }}>
+                              {policyCheckResult.checks.map((c, idx) => (
+                                <div key={`${c.kind}-${idx}`} className="list-row" style={{ gap: 8, padding: "6px 10px" }}>
+                                  <span
+                                    className={`tag ${
+                                      c.decision === "block"
+                                        ? "coral"
+                                        : c.decision === "approve" || c.decision === "warn"
+                                        ? "amber"
+                                        : "emerald"
+                                    }`}
+                                  >
+                                    {c.decision === "block"
+                                      ? "拦截"
+                                      : c.decision === "approve"
+                                      ? "审批"
+                                      : c.decision === "warn"
+                                      ? "告警"
+                                      : "放行"}
+                                  </span>
+                                  <span className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                                    {c.target}
+                                  </span>
+                                  <span className="secondary" style={{ fontSize: 11.5, flex: 1 }}>
+                                    {c.reason}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {policyReport && policyReport.exists && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          {policyReport.parse_error && (
+                            <div className="kv-code" style={{ color: "var(--coral)", borderColor: "var(--coral-border)" }}>
+                              {policyReport.parse_error}
+                            </div>
+                          )}
+                          {policyReport.applied_tightenings.length > 0 && (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {policyReport.applied_tightenings.map((item, i) => (
+                                <span key={`tight-${i}`} className="tag emerald">{item}</span>
+                              ))}
+                            </div>
+                          )}
+                          {policyReport.ignored_relaxations.length > 0 && (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {policyReport.ignored_relaxations.map((item, i) => (
+                                <span key={`relax-${i}`} className="tag amber">{item}</span>
+                              ))}
+                            </div>
+                          )}
+                          {(policyReport.high_risk_relaxations?.length ?? 0) > 0 && (
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                              {policyReport.high_risk_relaxations!.map((item, i) => (
+                                <span key={`highrisk-${i}`} className="tag coral">{item}</span>
+                              ))}
+                            </div>
+                          )}
+                          {policyReport.trust_state !== "trusted" &&
+                            policyReport.raw_policy &&
+                            (policyReport.raw_policy.allowed_write_paths.length > 0 ||
+                              policyReport.raw_policy.pass_env.length > 0) && (
+                              <div className="kv-code mono" style={{ fontSize: 11 }}>
+                                {policyReport.raw_policy.allowed_write_paths.length > 0 && (
+                                  <div>
+                                    待授权写入路径 · {policyReport.raw_policy.allowed_write_paths.join(", ")}
+                                  </div>
+                                )}
+                                {policyReport.raw_policy.pass_env.length > 0 && (
+                                  <div>
+                                    待授权环境变量 · {policyReport.raw_policy.pass_env.join(", ")}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                         </div>
                       )}
                     </div>
@@ -3371,7 +4508,13 @@ export function MemoryView({
                   <button
                     className="btn danger sm"
                     onClick={() => {
-                      onRemoveLine(activeFact.source_path, activeFact.line_number!, false);
+                      onRemoveLine(
+                        activeFact.source_path,
+                        activeFact.line_number!,
+                        false,
+                        activeFact.raw_line ?? activeOriginalLine,
+                        activeFact.file_sha256 ?? null
+                      );
                       setConfirmDeleteLine(false);
                       setSelectedFact(null);
                     }}
@@ -3442,12 +4585,12 @@ export function MemoryView({
               <button
                 className="btn ghost sm"
                 onClick={() => {
-                  onDismissFact(activeFact.id, true);
+                  onDismissFact(activeFact.id, !activeFact.dismissed);
                   setConfirmDeleteLine(false);
                   setSelectedFact(null);
                 }}
               >
-                <EyeOff size={12} /> 忽略
+                <EyeOff size={12} /> {activeFact.dismissed ? "恢复显示" : "忽略"}
               </button>
             </div>
           </>

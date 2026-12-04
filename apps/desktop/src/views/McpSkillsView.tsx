@@ -28,8 +28,10 @@ import type {
   AgentUninstallPlan,
   CageMcpStatusOverview,
   DetectedAgent,
+  GatewayMigrateResult,
   ManagedMcpServer,
   McpGatewayStatus,
+  McpPinDiffReport,
   McpProbeResult,
   McpSecurityReport,
   SkillRuleItem,
@@ -135,10 +137,17 @@ interface Props {
   onPinMcpServer: (srv: ManagedMcpServer) => Promise<void>;
   onUnpinMcpServer: (srv: ManagedMcpServer) => Promise<void>;
   mcpGateway?: McpGatewayStatus | null;
+  gatewayError?: string | null;
   refreshingGateway?: boolean;
   registeringGateway?: boolean;
   onRefreshGateway?: () => Promise<void>;
   onRegisterMcpGateway?: (agentId: string) => Promise<void>;
+  onMigrateGateway?: (
+    agentId: string,
+    dryRun?: boolean,
+    rollback?: boolean
+  ) => Promise<GatewayMigrateResult | null>;
+  onDiffMcpPin?: (serverName: string, sourceId?: string) => Promise<McpPinDiffReport | null>;
   skillsSecurity?: SkillsSecurityReport | null;
   scanningSkills?: boolean;
   onScanSkillsSecurity?: () => Promise<void>;
@@ -168,10 +177,13 @@ export function McpSkillsView({
   onPinMcpServer,
   onUnpinMcpServer,
   mcpGateway = null,
+  gatewayError = null,
   refreshingGateway = false,
   registeringGateway = false,
   onRefreshGateway,
   onRegisterMcpGateway,
+  onMigrateGateway,
+  onDiffMcpPin,
   skillsSecurity = null,
   scanningSkills = false,
   onScanSkillsSecurity,
@@ -215,6 +227,25 @@ export function McpSkillsView({
   const [agentPlan, setAgentPlan] = useState<AgentUninstallPlan | null>(null);
   const [loadingPlan, setLoadingPlan] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
+  const [activePinDiff, setActivePinDiff] = useState<McpPinDiffReport | null>(null);
+  const [loadingPinDiff, setLoadingPinDiff] = useState<string | null>(null);
+  const [skillsExpanded, setSkillsExpanded] = useState(false);
+  const [migratingAgent, setMigratingAgent] = useState<string | null>(null);
+
+  const openPinDiff = async (srv: ManagedMcpServer) => {
+    if (!onDiffMcpPin) return;
+    const key = `${srv.source_id}::${srv.name}`;
+    setLoadingPinDiff(key);
+    try {
+      const rep = await onDiffMcpPin(srv.name, srv.source_id);
+      if (rep) {
+        setSelected(null);
+        setActivePinDiff(rep);
+      }
+    } finally {
+      setLoadingPinDiff(null);
+    }
+  };
 
   const hub = status.mcp_overview;
   const agents = status.detected_agents;
@@ -242,10 +273,17 @@ export function McpSkillsView({
     [hub.servers, selected]
   );
 
+  const probeMap = useMemo(() => {
+    const map = new Map<string, McpProbeResult>();
+    for (const p of mcpSecurity?.probes ?? []) {
+      if (p.source_id) map.set(`${p.source_id}::${p.server_name}`, p);
+      if (p.source) map.set(`${p.source}::${p.server_name}`, p);
+    }
+    return map;
+  }, [mcpSecurity?.probes]);
+
   const findProbeForServer = (srv: ManagedMcpServer): McpProbeResult | undefined =>
-    mcpSecurity?.probes.find(
-      (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
-    );
+    probeMap.get(`${srv.source_id}::${srv.name}`) ?? probeMap.get(`${srv.source}::${srv.name}`);
 
   const activeMcpProbe = activeMcp ? findProbeForServer(activeMcp) : undefined;
   const pinnedCount = mcpSecurity
@@ -391,6 +429,11 @@ export function McpSkillsView({
               ))}
             </div>
 
+            {visibleAgents.length === 0 ? (
+              <div className="card muted" style={{ textAlign: "center", padding: 28, fontSize: 12.5 }}>
+                当前筛选下暂未发现本地 Agent 工具
+              </div>
+            ) : (
             <div className="skills-grid">
               {visibleAgents.map((ag) => {
                 const isSel = activeAgent?.id === ag.id;
@@ -473,6 +516,7 @@ export function McpSkillsView({
                 );
               })}
             </div>
+            )}
           </>
         )}
 
@@ -916,6 +960,20 @@ export function McpSkillsView({
                                     : "未锁定"}
                                 </span>
                               )}
+                              {probe?.pin_status.status === "tampered" && onDiffMcpPin && (
+                                <button
+                                  type="button"
+                                  className="btn ghost sm"
+                                  style={{ height: 22, padding: "0 7px", fontSize: 11, color: "var(--coral)" }}
+                                  disabled={loadingPinDiff === rowKey}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void openPinDiff(srv);
+                                  }}
+                                >
+                                  {loadingPinDiff === rowKey ? "比对中..." : "查看变更"}
+                                </button>
+                              )}
                               {serverPoisonCount > 0 && (
                                 <span className="tag coral">工具投毒 · {serverPoisonCount}</span>
                               )}
@@ -1065,9 +1123,44 @@ export function McpSkillsView({
                     {mcpGateway.catalog_updated_at ? ` · 目录更新于 ${new Date(mcpGateway.catalog_updated_at).toLocaleString()}` : ""}
                   </div>
                 </>
+              ) : gatewayError ? (
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: "var(--coral-soft)",
+                    border: "1px solid var(--coral-border)",
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span style={{ fontSize: 12, color: "var(--coral)" }}>
+                    加载网关状态失败 · {gatewayError}
+                  </span>
+                  {onRefreshGateway && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={refreshingGateway}
+                      onClick={onRefreshGateway}
+                    >
+                      重试加载
+                    </button>
+                  )}
+                </div>
               ) : (
-                <div className="muted" style={{ fontSize: 12 }}>
-                  正在加载 MCP 网关目录...
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    {refreshingGateway ? "正在加载 MCP 网关目录..." : "暂未加载 MCP 网关目录"}
+                  </span>
+                  {onRefreshGateway && !refreshingGateway && (
+                    <button type="button" className="btn sm" onClick={onRefreshGateway}>
+                      立即加载
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1092,7 +1185,7 @@ export function McpSkillsView({
                         disabled={registeringGateway}
                         onClick={() => onRegisterMcpGateway("all")}
                       >
-                        一键接入全部
+                        {registeringGateway ? "接入中..." : "一键接入全部"}
                       </button>
                     </div>
                     {mcpGateway.targets && mcpGateway.targets.length > 0 && (
@@ -1119,24 +1212,103 @@ export function McpSkillsView({
                   </div>
                 )}
 
+                {onMigrateGateway &&
+                  ((mcpGateway.duplicate_direct_servers?.length ?? 0) > 0 ||
+                    (mcpGateway.vault_server_count ?? 0) > 0) && (
+                    <div
+                      className="card"
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                        borderColor:
+                          (mcpGateway.duplicate_direct_servers?.length ?? 0) > 0
+                            ? "var(--amber-border)"
+                            : undefined,
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13 }}>迁移直连至网关</strong>
+                          {(mcpGateway.duplicate_direct_servers?.length ?? 0) > 0 && (
+                            <span className="tag amber mono">
+                              双倍直连 · {mcpGateway.duplicate_direct_servers?.length}
+                            </span>
+                          )}
+                          <span className="tag muted mono">
+                            已托管 · {mcpGateway.vault_server_count ?? 0}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {(["claude", "cursor", "codex", "opencode", "gemini"] as const).map((ag) => (
+                            <button
+                              key={ag}
+                              type="button"
+                              className="btn sm"
+                              disabled={registeringGateway || migratingAgent !== null}
+                              onClick={async () => {
+                                setMigratingAgent(ag);
+                                try {
+                                  await onMigrateGateway(ag, false, false);
+                                } finally {
+                                  setMigratingAgent(null);
+                                }
+                              }}
+                            >
+                              {migratingAgent === ag ? "迁移中..." : `迁移 ${ag}`}
+                            </button>
+                          ))}
+                          {(mcpGateway.vault_server_count ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              className="btn ghost sm"
+                              disabled={registeringGateway || migratingAgent !== null}
+                              onClick={async () => {
+                                setMigratingAgent("rollback");
+                                try {
+                                  await onMigrateGateway("all", false, true);
+                                } finally {
+                                  setMigratingAgent(null);
+                                }
+                              }}
+                            >
+                              {migratingAgent === "rollback" ? "回滚中..." : "回滚直连"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {(mcpGateway.duplicate_direct_servers?.length ?? 0) > 0 && (
+                        <div className="muted mono" style={{ fontSize: 11.5 }}>
+                          重复加载：{mcpGateway.duplicate_direct_servers?.join(" · ")}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                 <div>
                   <div className="group-caption">上游 MCP 目录 · {mcpGateway.servers.length}</div>
                   <div className="inset-group">
-                    {mcpGateway.servers.map((srv) => (
-                      <div key={`${srv.source_id}-${srv.server_name}`} className="list-row">
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, flexWrap: "wrap" }}>
-                          <span className={`dot ${srv.builtin ? "accent" : srv.cached ? "emerald" : "hollow"}`} />
-                          <strong>{srv.server_name}</strong>
-                          <span className="tag muted">{srv.source_id}</span>
-                          <span className="tag muted mono">{srv.transport}</span>
-                          {srv.builtin && <span className="tag indigo">内置</span>}
-                          {!srv.builtin && srv.cached && <span className="tag emerald">已缓存</span>}
-                        </div>
-                        <span className="muted mono" style={{ fontSize: 11.5, flexShrink: 0 }}>
-                          {srv.tool_count} 工具 · {fmtTokens(srv.estimated_tokens)} tok
-                        </span>
+                    {mcpGateway.servers.length === 0 ? (
+                      <div className="list-row muted" style={{ justifyContent: "center", padding: 20, fontSize: 12 }}>
+                        当前暂未缓存上游 MCP 工具目录，点击右上角「刷新工具目录」构建索引
                       </div>
-                    ))}
+                    ) : (
+                      mcpGateway.servers.map((srv) => (
+                        <div key={`${srv.source_id}-${srv.server_name}`} className="list-row">
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, flexWrap: "wrap" }}>
+                            <span className={`dot ${srv.builtin ? "accent" : srv.cached ? "emerald" : "hollow"}`} />
+                            <strong>{srv.server_name}</strong>
+                            <span className="tag muted">{srv.source_id}</span>
+                            <span className="tag muted mono">{srv.transport}</span>
+                            {srv.builtin && <span className="tag indigo">内置</span>}
+                            {!srv.builtin && srv.cached && <span className="tag emerald">已缓存</span>}
+                          </div>
+                          <span className="muted mono" style={{ fontSize: 11.5, flexShrink: 0 }}>
+                            {srv.tool_count} 工具 · {fmtTokens(srv.estimated_tokens)} tok
+                          </span>
+                        </div>
+                      ))
+                    )}
                   </div>
                 </div>
 
@@ -1217,7 +1389,10 @@ export function McpSkillsView({
                 </div>
                 {skillsSecurity && skillsSecurity.findings.length > 0 && (
                   <div className="inset-group" style={{ boxShadow: "none" }}>
-                    {skillsSecurity.findings.slice(0, 8).map((f, idx) => (
+                    {(skillsExpanded
+                      ? skillsSecurity.findings
+                      : skillsSecurity.findings.slice(0, 8)
+                    ).map((f, idx) => (
                       <div key={`${f.skill_name}-${f.rule_id}-${idx}`} className="list-row" style={{ gap: 10 }}>
                         <div style={{ minWidth: 0, flex: 1 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -1238,6 +1413,19 @@ export function McpSkillsView({
                         </button>
                       </div>
                     ))}
+                    {skillsSecurity.findings.length > 8 && (
+                      <div className="list-row" style={{ justifyContent: "center" }}>
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          onClick={() => setSkillsExpanded((v) => !v)}
+                        >
+                          {skillsExpanded
+                            ? "收起列表"
+                            : `展开全部 · ${skillsSecurity.findings.length}`}
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1962,7 +2150,7 @@ export function McpSkillsView({
               <div style={{ fontSize: 12, color: "var(--coral)" }}>
                 {activeSkill.is_symlink
                   ? `确认解除「${activeSkill.name}」的软链接？`
-                  : `确认卸载「${activeSkill.name}」并移入回收站？`}
+                  : `确认卸载「${activeSkill.name}」并移入系统废纸篓？`}
               </div>
               <div style={{ display: "flex", gap: 6 }}>
                 <button
@@ -2003,6 +2191,104 @@ export function McpSkillsView({
             >
               <Trash2 size={12} /> {activeSkill.is_symlink ? "移除软链" : "卸载"}
             </button>
+          </div>
+        </InspectorDrawer>
+      )}
+
+      {activePinDiff && (
+        <InspectorDrawer
+          title={`指纹变更 · ${activePinDiff.server_name}`}
+          onClose={() => setActivePinDiff(null)}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+              <span className="tag coral">定义已变更</span>
+              <span className="tag muted">{activePinDiff.source_id}</span>
+              {activePinDiff.pinned_sha256 && (
+                <span className="muted mono" style={{ fontSize: 11 }}>
+                  {activePinDiff.pinned_sha256.slice(0, 10)} → {activePinDiff.current_sha256.slice(0, 10)}
+                </span>
+              )}
+            </div>
+
+            {activePinDiff.added_tools.length > 0 && (
+              <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ fontWeight: 600, fontSize: 12, color: "var(--emerald)" }}>
+                  新增工具 · {activePinDiff.added_tools.length}
+                </div>
+                <div className="mono" style={{ fontSize: 11.5 }}>
+                  {activePinDiff.added_tools.join(", ")}
+                </div>
+              </div>
+            )}
+
+            {activePinDiff.removed_tools.length > 0 && (
+              <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ fontWeight: 600, fontSize: 12, color: "var(--coral)" }}>
+                  移除工具 · {activePinDiff.removed_tools.length}
+                </div>
+                <div className="mono" style={{ fontSize: 11.5 }}>
+                  {activePinDiff.removed_tools.join(", ")}
+                </div>
+              </div>
+            )}
+
+            {activePinDiff.instructions_changed && (
+              <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 6, borderColor: "var(--coral-border)" }}>
+                <div style={{ fontWeight: 600, fontSize: 12 }}>服务指令变更</div>
+                {activePinDiff.pinned_instructions && (
+                  <pre className="mono" style={{ fontSize: 11, margin: 0, whiteSpace: "pre-wrap", color: "var(--ink-tertiary)" }}>
+                    - {activePinDiff.pinned_instructions}
+                  </pre>
+                )}
+                {activePinDiff.current_instructions && (
+                  <pre className="mono" style={{ fontSize: 11, margin: 0, whiteSpace: "pre-wrap", color: "var(--coral)" }}>
+                    + {activePinDiff.current_instructions}
+                  </pre>
+                )}
+                {activePinDiff.new_instructions_risk_findings.map((rf, i) => (
+                  <span key={`${rf.rule_id}-${i}`} className="tag coral">
+                    {rf.rule_id} · {rf.detail}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {activePinDiff.changed_tools.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontWeight: 600, fontSize: 12 }}>
+                  变更工具 · {activePinDiff.changed_tools.length}
+                </div>
+                {activePinDiff.changed_tools.map((ct) => (
+                  <div
+                    key={ct.tool_name}
+                    className="card"
+                    style={{ padding: 10, display: "flex", flexDirection: "column", gap: 5 }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <strong className="mono" style={{ fontSize: 12 }}>{ct.tool_name}</strong>
+                      {ct.schema_changed && <span className="tag amber">参数变更</span>}
+                      {ct.new_risk_findings.length > 0 && (
+                        <span className="tag coral">新增风险 · {ct.new_risk_findings.length}</span>
+                      )}
+                    </div>
+                    {ct.pinned_description && (
+                      <div className="muted mono" style={{ fontSize: 11 }}>
+                        - {ct.pinned_description}
+                      </div>
+                    )}
+                    <div className="mono" style={{ fontSize: 11, color: "var(--amber)" }}>
+                      + {ct.current_description}
+                    </div>
+                    {ct.new_risk_findings.map((rf, idx) => (
+                      <div key={`${rf.rule_id}-${idx}`} className="tag coral" style={{ alignSelf: "flex-start" }}>
+                        {rf.rule_id} · {rf.detail}
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </InspectorDrawer>
       )}

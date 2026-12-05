@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import { Copy, Wrench } from "lucide-react";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
@@ -23,11 +23,16 @@ import {
   sevTone,
   terminalDisplayLabel,
 } from "../utils";
-import { GuardCleanerTab } from "./guard/GuardCleanerTab";
 import { GuardGitGatePanel } from "./guard/GuardGitGatePanel";
 import { GuardEventsTimeline, GuardRulesPanel } from "./guard/GuardRulesPanel";
 import { GuardSandboxPanel } from "./guard/GuardSandboxPanel";
-import { GuardTraceTab } from "./guard/GuardTraceTab";
+
+const GuardCleanerTab = lazy(() =>
+  import("./guard/GuardCleanerTab").then((m) => ({ default: m.GuardCleanerTab }))
+);
+const GuardTraceTab = lazy(() =>
+  import("./guard/GuardTraceTab").then((m) => ({ default: m.GuardTraceTab }))
+);
 
 export type GuardTab = "guard" | "trace" | "cleaner" | "audit";
 
@@ -224,26 +229,30 @@ export function GuardCleanerView({
       )}
 
       {tab === "trace" && (
-        <GuardTraceTab
-          status={status}
-          toolTrace={toolTrace}
-          loadingToolTrace={loadingToolTrace}
-          onRefreshToolTrace={onRefreshToolTrace}
-          onResetToolTraceLoop={onResetToolTraceLoop}
-          onSaveConfig={onSaveConfig}
-          onOpenMcpGateway={onOpenMcpGateway}
-          onDisableMcpByName={onDisableMcpByName}
-          onSwitchToGuardTab={() => setTab("guard")}
-        />
+        <Suspense fallback={<div className="skeleton" style={{ height: 240 }} />}>
+          <GuardTraceTab
+            status={status}
+            toolTrace={toolTrace}
+            loadingToolTrace={loadingToolTrace}
+            onRefreshToolTrace={onRefreshToolTrace}
+            onResetToolTraceLoop={onResetToolTraceLoop}
+            onSaveConfig={onSaveConfig}
+            onOpenMcpGateway={onOpenMcpGateway}
+            onDisableMcpByName={onDisableMcpByName}
+            onSwitchToGuardTab={() => setTab("guard")}
+          />
+        </Suspense>
       )}
 
       {tab === "cleaner" && (
-        <GuardCleanerTab
-          status={status}
-          onCleanCaches={onCleanCaches}
-          onRescanCaches={onRescanCaches}
-          onOpenPath={onOpenPath}
-        />
+        <Suspense fallback={<div className="skeleton" style={{ height: 240 }} />}>
+          <GuardCleanerTab
+            status={status}
+            onCleanCaches={onCleanCaches}
+            onRescanCaches={onRescanCaches}
+            onOpenPath={onOpenPath}
+          />
+        </Suspense>
       )}
 
       {tab === "audit" && (

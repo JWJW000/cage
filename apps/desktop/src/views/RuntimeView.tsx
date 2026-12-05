@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useMemo, useRef, useState } from "react";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
@@ -7,14 +7,35 @@ import type {
   WorktreeDiffReport,
 } from "../types";
 import { terminalDisplayLabel } from "../utils";
-import { CheckpointsTab } from "./runtime/CheckpointsTab";
-import { RuntimeInspectorDrawer } from "./runtime/RuntimeInspectorDrawer";
 import { RuntimeProcessesSection } from "./runtime/RuntimeProcessesSection";
-import { SessionHandoffDrawer, SessionReplayDrawer } from "./runtime/SessionDrawers";
-import { SessionsTab } from "./runtime/SessionsTab";
 import type { RuntimeTab, RuntimeViewProps, SelectedRuntimeItem } from "./runtime/types";
-import { CreateWorktreeDrawer, WorktreeDiffDrawer } from "./runtime/WorktreeDrawers";
-import { WorktreesTab } from "./runtime/WorktreesTab";
+
+const CheckpointsTab = lazy(() =>
+  import("./runtime/CheckpointsTab").then((m) => ({ default: m.CheckpointsTab }))
+);
+const RuntimeInspectorDrawer = lazy(() =>
+  import("./runtime/RuntimeInspectorDrawer").then((m) => ({
+    default: m.RuntimeInspectorDrawer,
+  }))
+);
+const SessionReplayDrawer = lazy(() =>
+  import("./runtime/SessionDrawers").then((m) => ({ default: m.SessionReplayDrawer }))
+);
+const SessionHandoffDrawer = lazy(() =>
+  import("./runtime/SessionDrawers").then((m) => ({ default: m.SessionHandoffDrawer }))
+);
+const SessionsTab = lazy(() =>
+  import("./runtime/SessionsTab").then((m) => ({ default: m.SessionsTab }))
+);
+const CreateWorktreeDrawer = lazy(() =>
+  import("./runtime/WorktreeDrawers").then((m) => ({ default: m.CreateWorktreeDrawer }))
+);
+const WorktreeDiffDrawer = lazy(() =>
+  import("./runtime/WorktreeDrawers").then((m) => ({ default: m.WorktreeDiffDrawer }))
+);
+const WorktreesTab = lazy(() =>
+  import("./runtime/WorktreesTab").then((m) => ({ default: m.WorktreesTab }))
+);
 
 export type { RuntimeTab } from "./runtime/types";
 
@@ -292,117 +313,153 @@ export function RuntimeView({
           onCopy={onCopy}
         />
 
-        <WorktreesTab
-          visible={tab === "worktrees"}
-          worktreeRadar={worktreeRadar}
-          loadingWorktrees={loadingWorktrees}
-          loadingDiff={loadingDiff}
-          activeDiffPath={activeDiff?.worktree_path ?? null}
-          canInspectDiff={Boolean(onInspectWorktreeDiff)}
-          canCreateWorktree={Boolean(onCreateWorktree)}
-          onRefreshWorktrees={onRefreshWorktrees}
-          onPruneWorktree={onPruneWorktree}
-          onOpenDiffDrawer={openDiffDrawer}
-          onOpenCreateDrawer={openCreateWorktreeDrawer}
-          onOpenFolder={onOpenFolder}
-        />
+        {tab === "worktrees" && (
+          <Suspense fallback={<div className="skeleton" style={{ height: 220 }} />}>
+            <WorktreesTab
+              visible
+              worktreeRadar={worktreeRadar}
+              loadingWorktrees={loadingWorktrees}
+              loadingDiff={loadingDiff}
+              activeDiffPath={activeDiff?.worktree_path ?? null}
+              canInspectDiff={Boolean(onInspectWorktreeDiff)}
+              canCreateWorktree={Boolean(onCreateWorktree)}
+              onRefreshWorktrees={onRefreshWorktrees}
+              onPruneWorktree={onPruneWorktree}
+              onOpenDiffDrawer={openDiffDrawer}
+              onOpenCreateDrawer={openCreateWorktreeDrawer}
+              onOpenFolder={onOpenFolder}
+            />
+          </Suspense>
+        )}
 
-        <CheckpointsTab
-          visible={tab === "checkpoints"}
-          status={status}
-          worktreeRadar={worktreeRadar}
-          clearDiffToken={clearCkptDiffToken}
-          onClearDrawers={clearNonCheckpointDrawers}
-          onListCheckpoints={onListCheckpoints}
-          onCreateCheckpoint={onCreateCheckpoint}
-          onDiffCheckpoint={onDiffCheckpoint}
-          onRestoreCheckpoint={onRestoreCheckpoint}
-          onPruneCheckpoints={onPruneCheckpoints}
-        />
+        {tab === "checkpoints" && (
+          <Suspense fallback={<div className="skeleton" style={{ height: 220 }} />}>
+            <CheckpointsTab
+              visible
+              status={status}
+              worktreeRadar={worktreeRadar}
+              clearDiffToken={clearCkptDiffToken}
+              onClearDrawers={clearNonCheckpointDrawers}
+              onListCheckpoints={onListCheckpoints}
+              onCreateCheckpoint={onCreateCheckpoint}
+              onDiffCheckpoint={onDiffCheckpoint}
+              onRestoreCheckpoint={onRestoreCheckpoint}
+              onPruneCheckpoints={onPruneCheckpoints}
+            />
+          </Suspense>
+        )}
 
-        <SessionsTab
-          visible={tab === "sessions"}
-          sessionSearch={sessionSearch}
-          searchingSessions={searchingSessions}
-          activeReplaySessionId={activeReplay?.session_id ?? null}
-          onSearchSessions={onSearchSessions}
-          onOpenReplay={handleOpenReplay}
-        />
+        {tab === "sessions" && (
+          <Suspense fallback={<div className="skeleton" style={{ height: 220 }} />}>
+            <SessionsTab
+              visible
+              sessionSearch={sessionSearch}
+              searchingSessions={searchingSessions}
+              activeReplaySessionId={activeReplay?.session_id ?? null}
+              onSearchSessions={onSearchSessions}
+              onOpenReplay={handleOpenReplay}
+            />
+          </Suspense>
+        )}
       </div>
 
-      <SessionReplayDrawer
-        open={!selected && !activeDiff && !createWorktreeOpen && !activeHandoff}
-        activeReplay={activeReplay}
-        loadingReplay={loadingReplay}
-        loadingHandoff={loadingHandoff}
-        config={status.config}
-        replayRedact={replayRedact}
-        replayAnon={replayAnon}
-        onChangeReplayRedact={setReplayRedact}
-        onChangeReplayAnon={setReplayAnon}
-        onReplaySession={onReplaySession}
-        onCloseReplay={onCloseReplay}
-        onExportSession={onExportSession}
-        onOpenHandoff={onGenerateHandoff ? (id) => void openHandoffDrawer(id) : undefined}
-        onResumeSession={onResumeSession}
-      />
+      {(activeReplay || loadingReplay) &&
+        !selected &&
+        !activeDiff &&
+        !createWorktreeOpen &&
+        !activeHandoff && (
+          <Suspense fallback={null}>
+            <SessionReplayDrawer
+              open
+              activeReplay={activeReplay}
+              loadingReplay={loadingReplay}
+              loadingHandoff={loadingHandoff}
+              config={status.config}
+              replayRedact={replayRedact}
+              replayAnon={replayAnon}
+              onChangeReplayRedact={setReplayRedact}
+              onChangeReplayAnon={setReplayAnon}
+              onReplaySession={onReplaySession}
+              onCloseReplay={onCloseReplay}
+              onExportSession={onExportSession}
+              onOpenHandoff={onGenerateHandoff ? (id) => void openHandoffDrawer(id) : undefined}
+              onResumeSession={onResumeSession}
+            />
+          </Suspense>
+        )}
 
-      <RuntimeInspectorDrawer
-        selected={selected}
-        installedApps={status.installed_apps}
-        primaryIde={primaryIde}
-        onClose={() => setSelectedKey(null)}
-        onKillPort={onKillPort}
-        onDockerAction={onDockerAction}
-        onKillPid={onKillPid}
-        onOpenUrl={onOpenUrl}
-        onOpenFolder={onOpenFolder}
-        onOpenInApp={onOpenInApp}
-      />
+      {selected && (
+        <Suspense fallback={null}>
+          <RuntimeInspectorDrawer
+            selected={selected}
+            installedApps={status.installed_apps}
+            primaryIde={primaryIde}
+            onClose={() => setSelectedKey(null)}
+            onKillPort={onKillPort}
+            onDockerAction={onDockerAction}
+            onKillPid={onKillPid}
+            onOpenUrl={onOpenUrl}
+            onOpenFolder={onOpenFolder}
+            onOpenInApp={onOpenInApp}
+          />
+        </Suspense>
+      )}
 
-      <WorktreeDiffDrawer
-        key={diffSessionKey}
-        open={Boolean(activeDiff) && !selected && !createWorktreeOpen && !activeHandoff}
-        activeDiff={activeDiff}
-        onUpdateDiff={setActiveDiff}
-        onClose={() => {
-          diffSeqRef.current += 1;
-          setActiveDiff(null);
-          setLoadingDiff(false);
-        }}
-        onInspectWorktreeDiff={onInspectWorktreeDiff}
-        onCommitWorktree={onCommitWorktree}
-        onDiscardWorktreeChanges={onDiscardWorktreeChanges}
-      />
+      {activeDiff && !selected && !createWorktreeOpen && !activeHandoff && (
+        <Suspense fallback={null}>
+          <WorktreeDiffDrawer
+            key={diffSessionKey}
+            open
+            activeDiff={activeDiff}
+            onUpdateDiff={setActiveDiff}
+            onClose={() => {
+              diffSeqRef.current += 1;
+              setActiveDiff(null);
+              setLoadingDiff(false);
+            }}
+            onInspectWorktreeDiff={onInspectWorktreeDiff}
+            onCommitWorktree={onCommitWorktree}
+            onDiscardWorktreeChanges={onDiscardWorktreeChanges}
+          />
+        </Suspense>
+      )}
 
-      <CreateWorktreeDrawer
-        open={createWorktreeOpen && !selected && !activeHandoff}
-        repoOptions={repoOptions}
-        terminalOptions={terminalOptions}
-        suggestedFreePort={suggestedFreePort}
-        defaultTerminal={status.config.preferred_terminal ?? "auto"}
-        onClose={() => setCreateWorktreeOpen(false)}
-        onCreateWorktree={onCreateWorktree}
-        onAuditRepoTrust={onAuditRepoTrust}
-      />
+      {createWorktreeOpen && !selected && !activeHandoff && (
+        <Suspense fallback={null}>
+          <CreateWorktreeDrawer
+            open
+            repoOptions={repoOptions}
+            terminalOptions={terminalOptions}
+            suggestedFreePort={suggestedFreePort}
+            defaultTerminal={status.config.preferred_terminal ?? "auto"}
+            onClose={() => setCreateWorktreeOpen(false)}
+            onCreateWorktree={onCreateWorktree}
+            onAuditRepoTrust={onAuditRepoTrust}
+          />
+        </Suspense>
+      )}
 
-      <SessionHandoffDrawer
-        open={Boolean(activeHandoff) && !selected}
-        activeHandoff={activeHandoff}
-        handoffTarget={handoffTarget}
-        onChangeTarget={(next, sessionId) => {
-          setHandoffTarget(next);
-          void openHandoffDrawer(sessionId, next);
-        }}
-        onClose={() => {
-          handoffSeqRef.current += 1;
-          setActiveHandoff(null);
-          setLoadingHandoff(false);
-        }}
-        onCopy={onCopy}
-        onSaveHandoff={onSaveHandoff}
-        onResumeSession={onResumeSession}
-      />
+      {activeHandoff && !selected && (
+        <Suspense fallback={null}>
+          <SessionHandoffDrawer
+            open
+            activeHandoff={activeHandoff}
+            handoffTarget={handoffTarget}
+            onChangeTarget={(next, sessionId) => {
+              setHandoffTarget(next);
+              void openHandoffDrawer(sessionId, next);
+            }}
+            onClose={() => {
+              handoffSeqRef.current += 1;
+              setActiveHandoff(null);
+              setLoadingHandoff(false);
+            }}
+            onCopy={onCopy}
+            onSaveHandoff={onSaveHandoff}
+            onResumeSession={onResumeSession}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

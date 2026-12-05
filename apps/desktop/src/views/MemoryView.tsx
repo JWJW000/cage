@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { History, RefreshCw, SlidersHorizontal, Sparkles, Wand2 } from "lucide-react";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
@@ -37,13 +37,28 @@ import {
   type MemorySubTab,
   type StatusFilter,
 } from "./memory/shared";
-import { MemoryQaTab } from "./memory/MemoryQaTab";
 import { MemoryBoardTab } from "./memory/MemoryBoardTab";
-import { MemoryDriftTab } from "./memory/MemoryDriftTab";
-import { MemoryGraphTab } from "./memory/MemoryGraphTab";
-import { MemorySourcesTab } from "./memory/MemorySourcesTab";
-import { MemoryFactInspectorDrawer } from "./memory/MemoryFactInspectorDrawer";
-import { MemoryModals } from "./memory/MemoryModals";
+
+const MemoryQaTab = lazy(() =>
+  import("./memory/MemoryQaTab").then((m) => ({ default: m.MemoryQaTab }))
+);
+const MemoryDriftTab = lazy(() =>
+  import("./memory/MemoryDriftTab").then((m) => ({ default: m.MemoryDriftTab }))
+);
+const MemoryGraphTab = lazy(() =>
+  import("./memory/MemoryGraphTab").then((m) => ({ default: m.MemoryGraphTab }))
+);
+const MemorySourcesTab = lazy(() =>
+  import("./memory/MemorySourcesTab").then((m) => ({ default: m.MemorySourcesTab }))
+);
+const MemoryFactInspectorDrawer = lazy(() =>
+  import("./memory/MemoryFactInspectorDrawer").then((m) => ({
+    default: m.MemoryFactInspectorDrawer,
+  }))
+);
+const MemoryModals = lazy(() =>
+  import("./memory/MemoryModals").then((m) => ({ default: m.MemoryModals }))
+);
 
 export type { MemorySubTab };
 
@@ -658,15 +673,17 @@ export function MemoryView({
 
 
             {subTab === "qa" && (
-              <MemoryQaTab
-                selectedProjectPath={selectedProjectPath}
-                detail={detail}
-                hasReadyLlm={hasReadyLlm}
-                onOpenLlmSettings={onOpenLlmSettings}
-                onQueryMemory={onQueryMemory}
-                onOpenPath={onOpenPath}
-                onCopy={onCopy}
-              />
+              <Suspense fallback={<div className="skeleton" style={{ height: 240 }} />}>
+                <MemoryQaTab
+                  selectedProjectPath={selectedProjectPath}
+                  detail={detail}
+                  hasReadyLlm={hasReadyLlm}
+                  onOpenLlmSettings={onOpenLlmSettings}
+                  onQueryMemory={onQueryMemory}
+                  onOpenPath={onOpenPath}
+                  onCopy={onCopy}
+                />
+              </Suspense>
             )}
 
             {subTab === "board" && (
@@ -687,100 +704,112 @@ export function MemoryView({
             )}
 
             {subTab === "drift" && (
-              <MemoryDriftTab
-                selectedProjectPath={selectedProjectPath}
-                detail={detail}
-                driftFacts={driftFacts}
-                activeFactId={activeFact?.id ?? null}
-                onSelectFact={setSelectedFact}
-                onResolveConflict={onResolveConflict}
-                onDismissFact={onDismissFact}
-                onCopy={onCopy}
-              />
+              <Suspense fallback={<div className="skeleton" style={{ height: 240 }} />}>
+                <MemoryDriftTab
+                  selectedProjectPath={selectedProjectPath}
+                  detail={detail}
+                  driftFacts={driftFacts}
+                  activeFactId={activeFact?.id ?? null}
+                  onSelectFact={setSelectedFact}
+                  onResolveConflict={onResolveConflict}
+                  onDismissFact={onDismissFact}
+                  onCopy={onCopy}
+                />
+              </Suspense>
             )}
 
             {subTab === "graph" && (
-              <MemoryGraphTab
-                selectedProjectPath={selectedProjectPath}
-                detail={detail}
-                activeFactId={activeFact?.id ?? null}
-                cageMcpStatus={cageMcpStatus}
-                registeringCageMcp={registeringCageMcp}
-                gitHookStatus={gitHookStatus}
-                togglingGitHook={togglingGitHook}
-                onSelectFactById={handleSelectFactById}
-                onOpenPath={onOpenPath}
-                onJumpConflicts={() => setSubTab("drift")}
-                onExportGraphReport={onExportGraphReport}
-                onRegisterCageMcp={onRegisterCageMcp}
-                onToggleGitHook={onToggleGitHook}
-                onTraceImpact={onTraceImpact}
-                onAnalyzeDiffImpact={onAnalyzeDiffImpact}
-                onCopy={onCopy}
-              />
+              <Suspense fallback={<div className="skeleton" style={{ height: 320 }} />}>
+                <MemoryGraphTab
+                  selectedProjectPath={selectedProjectPath}
+                  detail={detail}
+                  activeFactId={activeFact?.id ?? null}
+                  cageMcpStatus={cageMcpStatus}
+                  registeringCageMcp={registeringCageMcp}
+                  gitHookStatus={gitHookStatus}
+                  togglingGitHook={togglingGitHook}
+                  onSelectFactById={handleSelectFactById}
+                  onOpenPath={onOpenPath}
+                  onJumpConflicts={() => setSubTab("drift")}
+                  onExportGraphReport={onExportGraphReport}
+                  onRegisterCageMcp={onRegisterCageMcp}
+                  onToggleGitHook={onToggleGitHook}
+                  onTraceImpact={onTraceImpact}
+                  onAnalyzeDiffImpact={onAnalyzeDiffImpact}
+                  onCopy={onCopy}
+                />
+              </Suspense>
             )}
 
             {subTab === "sources" && (
-              <MemorySourcesTab
-                selectedProjectPath={selectedProjectPath}
-                detail={detail}
-                hasReadyLlm={hasReadyLlm}
-                onHarvestCandidates={onHarvestCandidates}
-                onApproveCandidate={onApproveCandidate}
-                onDismissCandidate={onDismissCandidate}
-                onAuditRepoTrust={onAuditRepoTrust}
-                onScrubLocalSettings={onScrubLocalSettings}
-                onAnalyzeContextDiet={onAnalyzeContextDiet}
-                onApplyClaudeIgnoreDiet={onApplyClaudeIgnoreDiet}
-                onInspectRepoPolicy={onInspectRepoPolicy}
-                onInitRepoPolicy={onInitRepoPolicy}
-                onWriteRepoPolicy={onWriteRepoPolicy}
-                onTrustRepoPolicy={onTrustRepoPolicy}
-                onRevokeRepoPolicy={onRevokeRepoPolicy}
-                onCheckRepoPolicy={onCheckRepoPolicy}
-                onOpenMcpGateway={onOpenMcpGateway}
-                onDisableMcpByName={onDisableMcpByName}
-                onPreviewRuleSync={onPreviewRuleSync}
-                onApplyRuleSync={onApplyRuleSync}
-                onOpenPath={onOpenPath}
-              />
+              <Suspense fallback={<div className="skeleton" style={{ height: 240 }} />}>
+                <MemorySourcesTab
+                  selectedProjectPath={selectedProjectPath}
+                  detail={detail}
+                  hasReadyLlm={hasReadyLlm}
+                  onHarvestCandidates={onHarvestCandidates}
+                  onApproveCandidate={onApproveCandidate}
+                  onDismissCandidate={onDismissCandidate}
+                  onAuditRepoTrust={onAuditRepoTrust}
+                  onScrubLocalSettings={onScrubLocalSettings}
+                  onAnalyzeContextDiet={onAnalyzeContextDiet}
+                  onApplyClaudeIgnoreDiet={onApplyClaudeIgnoreDiet}
+                  onInspectRepoPolicy={onInspectRepoPolicy}
+                  onInitRepoPolicy={onInitRepoPolicy}
+                  onWriteRepoPolicy={onWriteRepoPolicy}
+                  onTrustRepoPolicy={onTrustRepoPolicy}
+                  onRevokeRepoPolicy={onRevokeRepoPolicy}
+                  onCheckRepoPolicy={onCheckRepoPolicy}
+                  onOpenMcpGateway={onOpenMcpGateway}
+                  onDisableMcpByName={onDisableMcpByName}
+                  onPreviewRuleSync={onPreviewRuleSync}
+                  onApplyRuleSync={onApplyRuleSync}
+                  onOpenPath={onOpenPath}
+                />
+              </Suspense>
             )}
           </>
         )}
       </div>
 
       {activeFact && (
-        <MemoryFactInspectorDrawer
-          detail={detail}
-          activeFact={activeFact}
-          hasReadyLlm={hasReadyLlm}
-          pendingAction={drawerAction}
-          onConsumePendingAction={handleConsumeDrawerAction}
-          onClose={() => setSelectedFact(null)}
-          onOpenLlmSettings={onOpenLlmSettings}
-          onRemoveLine={onRemoveLine}
-          onReplaceLine={onReplaceLine}
-          onFindCrossFileSync={onFindCrossFileSync}
-          onAnalyzeFact={onAnalyzeFact}
-          onDraftRewrite={onDraftRewrite}
-          onPromoteToDoc={onPromoteToDoc}
-          onPinFact={onPinFact}
-          onDismissFact={onDismissFact}
-          onOpenPath={onOpenPath}
-          onCopy={onCopy}
-        />
+        <Suspense fallback={null}>
+          <MemoryFactInspectorDrawer
+            detail={detail}
+            activeFact={activeFact}
+            hasReadyLlm={hasReadyLlm}
+            pendingAction={drawerAction}
+            onConsumePendingAction={handleConsumeDrawerAction}
+            onClose={() => setSelectedFact(null)}
+            onOpenLlmSettings={onOpenLlmSettings}
+            onRemoveLine={onRemoveLine}
+            onReplaceLine={onReplaceLine}
+            onFindCrossFileSync={onFindCrossFileSync}
+            onAnalyzeFact={onAnalyzeFact}
+            onDraftRewrite={onDraftRewrite}
+            onPromoteToDoc={onPromoteToDoc}
+            onPinFact={onPinFact}
+            onDismissFact={onDismissFact}
+            onOpenPath={onOpenPath}
+            onCopy={onCopy}
+          />
+        </Suspense>
       )}
 
-      <MemoryModals
-        batchModalOpen={batchModalOpen}
-        undoModalOpen={undoModalOpen}
-        autoFixableFacts={autoFixableFacts}
-        undoHistory={undoHistory}
-        onCloseBatch={() => setBatchModalOpen(false)}
-        onCloseUndo={() => setUndoModalOpen(false)}
-        onBatchFix={onBatchFix}
-        onUndoMutation={onUndoMutation}
-      />
+      {(batchModalOpen || undoModalOpen) && (
+        <Suspense fallback={null}>
+          <MemoryModals
+            batchModalOpen={batchModalOpen}
+            undoModalOpen={undoModalOpen}
+            autoFixableFacts={autoFixableFacts}
+            undoHistory={undoHistory}
+            onCloseBatch={() => setBatchModalOpen(false)}
+            onCloseUndo={() => setUndoModalOpen(false)}
+            onBatchFix={onBatchFix}
+            onUndoMutation={onUndoMutation}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

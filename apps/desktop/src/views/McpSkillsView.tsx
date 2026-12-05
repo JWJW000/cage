@@ -1,19 +1,35 @@
-import { useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useMemo, useRef, useState } from "react";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type { ManagedMcpServer, McpPinDiffReport, McpProbeResult } from "../types";
-import { AgentDetailDrawer } from "./mcp/AgentDetailDrawer";
 import { AgentsTab } from "./mcp/AgentsTab";
-import { GatewayTab } from "./mcp/GatewayTab";
-import { McpDetailDrawer, PinDiffDrawer } from "./mcp/McpDetailDrawer";
-import { McpServersTab } from "./mcp/McpServersTab";
-import { SkillDetailDrawer } from "./mcp/SkillDetailDrawer";
-import { SkillsTab } from "./mcp/SkillsTab";
 import {
   findProbeForServer,
   type McpSkillsViewProps,
   type McpSubTab,
   type SelectedMcpItem,
 } from "./mcp/types";
+
+const AgentDetailDrawer = lazy(() =>
+  import("./mcp/AgentDetailDrawer").then((m) => ({ default: m.AgentDetailDrawer }))
+);
+const GatewayTab = lazy(() =>
+  import("./mcp/GatewayTab").then((m) => ({ default: m.GatewayTab }))
+);
+const McpDetailDrawer = lazy(() =>
+  import("./mcp/McpDetailDrawer").then((m) => ({ default: m.McpDetailDrawer }))
+);
+const PinDiffDrawer = lazy(() =>
+  import("./mcp/McpDetailDrawer").then((m) => ({ default: m.PinDiffDrawer }))
+);
+const McpServersTab = lazy(() =>
+  import("./mcp/McpServersTab").then((m) => ({ default: m.McpServersTab }))
+);
+const SkillDetailDrawer = lazy(() =>
+  import("./mcp/SkillDetailDrawer").then((m) => ({ default: m.SkillDetailDrawer }))
+);
+const SkillsTab = lazy(() =>
+  import("./mcp/SkillsTab").then((m) => ({ default: m.SkillsTab }))
+);
 
 export type { McpSubTab } from "./mcp/types";
 
@@ -190,94 +206,122 @@ export function McpSkillsView({
           onOpenPath={onOpenPath}
         />
 
-        <McpServersTab
-          visible={subTab === "mcp"}
-          status={status}
-          cageMcpStatus={cageMcpStatus}
-          registeringCageMcp={registeringCageMcp}
-          mcpSecurity={mcpSecurity}
-          probeMap={probeMap}
-          probingMcp={probingMcp}
-          activeMcpKey={activeMcp ? `${activeMcp.source_id}::${activeMcp.name}` : null}
-          hasDrawer={hasDrawer}
-          loadingPinDiff={loadingPinDiff}
-          canDiffMcpPin={Boolean(onDiffMcpPin)}
-          onSelectMcp={(key) => selectItem({ kind: "mcp", key })}
-          onClearSelection={() => selectItem(null)}
-          onToggleMcp={onToggleMcp}
-          onUninstallMcp={onUninstallMcp}
-          onSyncMcp={onSyncMcp}
-          onOptimizeToolSearch={onOptimizeToolSearch}
-          onRegisterCageMcp={onRegisterCageMcp}
-          onProbeMcpServers={onProbeMcpServers}
-          onOpenPinDiff={(srv) => void openPinDiff(srv)}
-        />
+        {subTab === "mcp" && (
+          <Suspense fallback={<div className="skeleton" style={{ height: 220 }} />}>
+            <McpServersTab
+              visible
+              status={status}
+              cageMcpStatus={cageMcpStatus}
+              registeringCageMcp={registeringCageMcp}
+              mcpSecurity={mcpSecurity}
+              probeMap={probeMap}
+              probingMcp={probingMcp}
+              activeMcpKey={activeMcp ? `${activeMcp.source_id}::${activeMcp.name}` : null}
+              hasDrawer={hasDrawer}
+              loadingPinDiff={loadingPinDiff}
+              canDiffMcpPin={Boolean(onDiffMcpPin)}
+              onSelectMcp={(key) => selectItem({ kind: "mcp", key })}
+              onClearSelection={() => selectItem(null)}
+              onToggleMcp={onToggleMcp}
+              onUninstallMcp={onUninstallMcp}
+              onSyncMcp={onSyncMcp}
+              onOptimizeToolSearch={onOptimizeToolSearch}
+              onRegisterCageMcp={onRegisterCageMcp}
+              onProbeMcpServers={onProbeMcpServers}
+              onOpenPinDiff={(srv) => void openPinDiff(srv)}
+            />
+          </Suspense>
+        )}
 
-        <GatewayTab
-          visible={subTab === "gateway"}
-          mcpGateway={mcpGateway}
-          gatewayError={gatewayError}
-          refreshingGateway={refreshingGateway}
-          registeringGateway={registeringGateway}
-          onRefreshGateway={onRefreshGateway}
-          onRegisterMcpGateway={onRegisterMcpGateway}
-          onMigrateGateway={onMigrateGateway}
-          onCopy={onCopy}
-        />
+        {subTab === "gateway" && (
+          <Suspense fallback={<div className="skeleton" style={{ height: 220 }} />}>
+            <GatewayTab
+              visible
+              mcpGateway={mcpGateway}
+              gatewayError={gatewayError}
+              refreshingGateway={refreshingGateway}
+              registeringGateway={registeringGateway}
+              onRefreshGateway={onRefreshGateway}
+              onRegisterMcpGateway={onRegisterMcpGateway}
+              onMigrateGateway={onMigrateGateway}
+              onCopy={onCopy}
+            />
+          </Suspense>
+        )}
 
-        <SkillsTab
-          visible={subTab === "skills"}
-          skills={hub.skills}
-          activeSkillPath={activeSkill?.path ?? null}
-          skillsSecurity={skillsSecurity}
-          scanningSkills={scanningSkills}
-          skillSyncTargets={skillSyncTargets}
-          onToggleSkillSyncTarget={toggleSkillSyncTarget}
-          onScanSkillsSecurity={onScanSkillsSecurity}
-          onSyncSkill={onSyncSkill}
-          onSelectSkill={(path) => selectItem({ kind: "skill", path })}
-          onOpenPath={onOpenPath}
-        />
+        {subTab === "skills" && (
+          <Suspense fallback={<div className="skeleton" style={{ height: 220 }} />}>
+            <SkillsTab
+              visible
+              skills={hub.skills}
+              activeSkillPath={activeSkill?.path ?? null}
+              skillsSecurity={skillsSecurity}
+              scanningSkills={scanningSkills}
+              skillSyncTargets={skillSyncTargets}
+              onToggleSkillSyncTarget={toggleSkillSyncTarget}
+              onScanSkillsSecurity={onScanSkillsSecurity}
+              onSyncSkill={onSyncSkill}
+              onSelectSkill={(path) => selectItem({ kind: "skill", path })}
+              onOpenPath={onOpenPath}
+            />
+          </Suspense>
+        )}
       </div>
 
-      <AgentDetailDrawer
-        activeAgent={activeAgent}
-        onClose={() => selectItem(null)}
-        onOpenPath={onOpenPath}
-        onLoadAgentUninstallPlan={onLoadAgentUninstallPlan}
-        onUninstallAgent={onUninstallAgent}
-      />
+      {activeAgent && (
+        <Suspense fallback={null}>
+          <AgentDetailDrawer
+            activeAgent={activeAgent}
+            onClose={() => selectItem(null)}
+            onOpenPath={onOpenPath}
+            onLoadAgentUninstallPlan={onLoadAgentUninstallPlan}
+            onUninstallAgent={onUninstallAgent}
+          />
+        </Suspense>
+      )}
 
-      <McpDetailDrawer
-        activeMcp={activeMcp}
-        activeMcpProbe={activeMcpProbe}
-        config={status.config}
-        pinningKey={pinningKey}
-        onClose={() => selectItem(null)}
-        onToggleMcp={onToggleMcp}
-        onUninstallMcp={onUninstallMcp}
-        onPinMcpServer={onPinMcpServer}
-        onUnpinMcpServer={onUnpinMcpServer}
-      />
+      {activeMcp && (
+        <Suspense fallback={null}>
+          <McpDetailDrawer
+            activeMcp={activeMcp}
+            activeMcpProbe={activeMcpProbe}
+            config={status.config}
+            pinningKey={pinningKey}
+            onClose={() => selectItem(null)}
+            onToggleMcp={onToggleMcp}
+            onUninstallMcp={onUninstallMcp}
+            onPinMcpServer={onPinMcpServer}
+            onUnpinMcpServer={onUnpinMcpServer}
+          />
+        </Suspense>
+      )}
 
-      <SkillDetailDrawer
-        activeSkill={activeSkill}
-        skillSyncTargets={skillSyncTargets}
-        onToggleSkillSyncTarget={toggleSkillSyncTarget}
-        onSyncSkill={onSyncSkill}
-        onUninstallSkill={onUninstallSkill}
-        onOpenPath={onOpenPath}
-        onClose={() => selectItem(null)}
-      />
+      {activeSkill && (
+        <Suspense fallback={null}>
+          <SkillDetailDrawer
+            activeSkill={activeSkill}
+            skillSyncTargets={skillSyncTargets}
+            onToggleSkillSyncTarget={toggleSkillSyncTarget}
+            onSyncSkill={onSyncSkill}
+            onUninstallSkill={onUninstallSkill}
+            onOpenPath={onOpenPath}
+            onClose={() => selectItem(null)}
+          />
+        </Suspense>
+      )}
 
-      <PinDiffDrawer
-        activePinDiff={activePinDiff}
-        onClose={() => {
-          pinDiffSeqRef.current += 1;
-          setLoadingPinDiff(null);
-          setActivePinDiff(null);
-        }}
-      />
+      {activePinDiff && (
+        <Suspense fallback={null}>
+          <PinDiffDrawer
+            activePinDiff={activePinDiff}
+            onClose={() => {
+              pinDiffSeqRef.current += 1;
+              setLoadingPinDiff(null);
+              setActivePinDiff(null);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

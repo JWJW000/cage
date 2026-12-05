@@ -567,7 +567,6 @@ export function MenuBarPopover({
         </div>
       )}
 
-      {/* Real-Time Loop Alert Strip */}
       {loopAlerts.length > 0 && (
         <section
           className="popover-card"
@@ -593,7 +592,6 @@ export function MenuBarPopover({
         </section>
       )}
 
-      {/* Spend & 5h Quota Card */}
       <section className="popover-card">
         <div
           className="popover-spend-top"

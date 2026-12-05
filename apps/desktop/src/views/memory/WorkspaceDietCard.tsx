@@ -156,7 +156,6 @@ export function WorkspaceDietCard({
           </div>
         </div>
 
-        {/* Per-Agent Filter Bar */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <SegmentedControl<string>
             value={dietAgent}
@@ -314,7 +313,6 @@ export function WorkspaceDietCard({
               </div>
             )}
 
-            {/* 3-List Breakdown: Instructions / Heavy MCP / Large Unignored Files */}
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <SegmentedControl<"instructions" | "mcp" | "files">
                 value={dietDetailTab}

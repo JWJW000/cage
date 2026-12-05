@@ -1242,7 +1242,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
     let archive_path = run_dir.join(&safe_asset_name);
     let token = resolve_github_token();
 
-    // 1. Download archive (two-step redirect without leaking Bearer token to S3)
     let code = curl_download_asset_direct(
         &download_url,
         token.as_deref(),
@@ -1257,7 +1256,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         )));
     }
 
-    // 2. Mandatory fail-closed SHA256 verification before extracting or replacing any binary
     let sha_url = info.sha256_asset_api_url.as_ref().ok_or_else(|| {
         let _ = fs::remove_file(&archive_path);
         CageError::SafetyBlocked(
@@ -1285,7 +1283,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
     }
     let sha256_verified = true;
 
-    // 3. Extract `.app.tar.gz` if archive, or open `.dmg`
     if asset_name.ends_with(".app.tar.gz") {
         let stage_dir = run_dir.join("extracted");
         ensure_private_dir(&stage_dir)?;
@@ -1310,7 +1307,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             .arg(&staged_app)
             .status();
 
-        // 4. Atomic in-place replace if running from a writable installed `.app` bundle
         if info.can_auto_replace {
             if let Some(target_str) = info.install_target_path.as_deref() {
                 let target_app = PathBuf::from(target_str);
@@ -1439,7 +1435,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             }
         }
 
-        // Dev mode / read-only volume: keep extracted Cage.app and reveal in Finder
         run_dir_guard.disarm();
         if std::env::var_os("CAGE_NO_REVEAL").is_none() {
             let _ = Command::new("/usr/bin/open")
@@ -1462,7 +1457,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         });
     }
 
-    // Fallback: `.dmg` asset -> keep run_dir and open directly
     run_dir_guard.disarm();
     let _ = Command::new("/usr/bin/open").arg(&archive_path).spawn();
     Ok(AppUpdateInstallResult {
@@ -1834,11 +1828,9 @@ mod tests {
         let file = dir.join("payload.bin");
         fs::write(&file, b"hello").unwrap();
 
-        // 16 x 4-byte emoji = 64 UTF-8 bytes; slicing at byte 12 would previously pass len==64 or panic.
         let multibyte_64 = "🔥".repeat(16);
         assert_eq!(multibyte_64.len(), 64);
         assert!(verify_sha256_against_text(&file, &multibyte_64).is_err());
-        // 64 ASCII non-hex bytes must also be rejected cleanly.
         assert!(verify_sha256_against_text(&file, &"z".repeat(64)).is_err());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1875,20 +1867,17 @@ mod tests {
         let spoofed = "-rw-r--r--  0 0 2026-01-01 00:00 999999999 Jan  1  1970 ../evil\n";
         assert!(audit_tar_listing(spoofed, true).is_err());
 
-        // Reject ambiguous multiple " -> " delimiters in symlink names
         let multi_arrow = "lrwxr-xr-x  0 0  0      0 Dec  5 14:15 Cage.app/x -> a/b/c/d -> ../../etc/passwd\n";
         assert!(audit_tar_listing(multi_arrow, true).is_err());
     }
 
     #[test]
     fn extract_tar_rejects_chained_dangling_symlinks_and_protects_brew_and_app_cli() {
-        // 1. Refuse overwriting Homebrew-managed or .app-bundled CLI binaries
         assert!(check_cli_exe_replaceable(Path::new("/opt/homebrew/bin/cage")).is_err());
         assert!(check_cli_exe_replaceable(Path::new("/opt/homebrew/Cellar/cage/0.7.0/bin/cage")).is_err());
         assert!(check_cli_exe_replaceable(Path::new("/Applications/Cage.app/Contents/MacOS/cage")).is_err());
         assert!(check_cli_exe_replaceable(Path::new("/Users/dev/.local/bin/cage")).is_ok());
 
-        // 2. Real tar archive with chained dangling relative symlink escaping stage_dir MUST be rejected
         #[cfg(unix)]
         {
             let root = std::env::temp_dir().join(format!("cage_upd_tar_chain_{}", std::process::id()));

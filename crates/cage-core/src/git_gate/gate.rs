@@ -88,7 +88,6 @@ pub(super) fn scan_fast_broken_memory_refs(root: &Path, deleted_or_renamed: &[St
             if in_code_fence || trimmed.is_empty() {
                 continue;
             }
-            // Align with memory.rs: skip lines explicitly documenting removal/migration of a path (FM-7).
             if crate::memory::describes_expected_absent_path(trimmed) {
                 continue;
             }
@@ -302,7 +301,6 @@ pub fn run_pre_commit_gate(
     let root = fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
     let secrets = scan_git_diff_secrets(&root.display().to_string(), true, None)?;
 
-    // Inspect staged file statuses for repo-trust targets & deleted/renamed paths
     let ns_out = Command::new("git")
         .current_dir(&root)
         .args([

@@ -43,7 +43,6 @@ fn compute_effective_policy(
         }
     }
 
-    // 2. Env policy: untrusted repos may only tighten to `scrub`, never relax to `inherit`
     if let Some(ref env_p) = raw.env_policy {
         let norm = env_p.trim().to_ascii_lowercase();
         if norm == "scrub" {
@@ -60,7 +59,6 @@ fn compute_effective_policy(
         }
     }
 
-    // 3. Protected write paths (always tightening, validated repo-relative)
     if !raw.protected_write_paths.is_empty() {
         let mut valid = Vec::new();
         for p in &raw.protected_write_paths {
@@ -81,7 +79,6 @@ fn compute_effective_policy(
         }
     }
 
-    // 4. Blocked command patterns (always tightening)
     if !raw.blocked_command_patterns.is_empty() {
         eff.blocked_command_patterns = raw.blocked_command_patterns.clone();
         tightenings.push(format!(
@@ -90,7 +87,6 @@ fn compute_effective_policy(
         ));
     }
 
-    // 5. Allowed MCP servers allowlist (always tightening)
     if !raw.allowed_mcp_servers.is_empty() {
         eff.allowed_mcp_servers = raw.allowed_mcp_servers.clone();
         tightenings.push(format!(
@@ -99,7 +95,6 @@ fn compute_effective_policy(
         ));
     }
 
-    // 5b. Per-tool MCP ACL rules: deny/approve always tighten; allow rules require trust
     if !raw.mcp_tool_rules.is_empty() {
         let mut kept_rules = Vec::new();
         let mut tightening_count = 0usize;
@@ -166,7 +161,6 @@ fn compute_effective_policy(
         }
     }
 
-    // 7. Allowed write paths: hard-denied paths NEVER pass even if trusted; safe paths require trust
     if !raw.allowed_write_paths.is_empty() {
         let mut safe_candidates = Vec::new();
         for p in &raw.allowed_write_paths {
@@ -189,7 +183,6 @@ fn compute_effective_policy(
         }
     }
 
-    // 8. pass_env: validate identifier syntax, flag secret-named keys as high-risk, require trust
     if !raw.pass_env.is_empty() {
         let mut valid_keys = Vec::new();
         for key in &raw.pass_env {
@@ -703,7 +696,6 @@ pub fn evaluate_policy_check(
         } else {
             (raw_mcp, "*")
         };
-        // 1. Repo server allowlist check
         let allowlist = &report.effective_policy.allowed_mcp_servers;
         let server_allowed = allowlist.is_empty()
             || allowlist.iter().any(|a| {

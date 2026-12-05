@@ -544,7 +544,6 @@ pub(super) fn evaluate_hook_rules_core(
                     }
                 }
 
-                // Also enforce per-tool MCP ACL `deny` and `approve` rules directly at PreToolUse
                 if blocked_mcp.is_none() {
                     if let Some(ref srv) = srv_opt {
                         let tool_label = mcp_tool_opt.as_deref().unwrap_or(eff);
@@ -753,8 +752,6 @@ pub(super) fn evaluate_hook_rules_core(
         }
     }
 
-    // Active PreToolUse Loop-Breaker (`CAGE-LOOP-BREAK`): halts runaway retry storms or
-    // A↔B ping-pong cycles BEFORE burning another turn (obeying `cfg.loop_guard_mode`).
     let loop_mode = cfg.loop_guard_mode.trim().to_ascii_lowercase();
     if verdict.decision != GuardDecision::Block
         && !matches!(loop_mode.as_str(), "off" | "disabled" | "none")
@@ -1053,7 +1050,6 @@ pub(crate) fn evaluate_permission_request_hook_in(
         return Ok((true, Some(deny_json.to_string()), verdict));
     }
 
-    // 2. Interactive Desktop Approval Socket Bridge
     if cfg.interactive_approval {
         let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
         let cwd = eval
@@ -1188,7 +1184,6 @@ pub(crate) fn evaluate_permission_request_hook_in(
         }
     }
 
-    // 3. Offline / Timeout Fallback: record passive AttentionEvent and exit 0 with no stdout JSON
     let _ = match attn_path {
         Some(p) => {
             crate::attention::try_ingest_hook_payload_at(raw_stdin, Some("PermissionRequest"), p)

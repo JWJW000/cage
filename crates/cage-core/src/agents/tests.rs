@@ -32,7 +32,6 @@ use std::path::{Path, PathBuf};
         let brew = Path::new("/opt/homebrew/Cellar/aider/0.82.0/bin/aider");
         assert_eq!(extract_brew_formula_from_path(brew).as_deref(), Some("aider"));
 
-        // Reject untrusted directories (including spoofed .npm-global/.volta/.nvm outside $HOME) and malicious package names
         assert!(extract_npm_package_from_path(Path::new("/tmp/evil/lib/node_modules/pkg/bin.js"), home).is_none());
         assert!(extract_npm_package_from_path(Path::new("/tmp/untrusted/.npm-global/lib/node_modules/pkg/bin.js"), home).is_none());
         assert!(extract_npm_package_from_path(Path::new("/tmp/repo/.volta/x/lib/node_modules/pkg/bin.js"), home).is_none());
@@ -121,7 +120,7 @@ use std::path::{Path, PathBuf};
     fn cli_finder_ignores_directories_and_non_executables() {
         let dir = std::env::temp_dir().join(format!("cage_agent_cli_find_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("codex")).unwrap(); // directory named like CLI binary
+        fs::create_dir_all(dir.join("codex")).unwrap();
         fs::write(dir.join("claude"), b"not executable").unwrap();
         let found = find_all_cli_binaries_in(std::slice::from_ref(&dir), &["codex", "claude"]);
         assert!(found.is_empty(), "must not match directories or non-executable files: {found:?}");
@@ -165,7 +164,6 @@ use std::path::{Path, PathBuf};
         assert!(assert_safe_agent_target(&fake_home.join(".agents"), &fake_home).is_err());
         assert!(assert_safe_agent_target(&fake_home.join(".config"), &fake_home).is_err());
 
-        // Protected shared-agents cannot be uninstalled
         let shared_spec = AGENT_SPECS.iter().find(|s| s.id == "shared-agents").unwrap();
         let shared_plan = build_agent_uninstall_plan_in(shared_spec, &fake_home, &[], &[], false, false).unwrap();
         assert!(shared_plan.protected);
@@ -184,7 +182,6 @@ use std::path::{Path, PathBuf};
         fs::create_dir_all(&fake_apps).unwrap();
         fs::create_dir_all(&fake_bin).unwrap();
 
-        // 1. Test ZCode: fake .app + CLI symlink + exclusive ~/.zcode config
         let app_dir = fake_apps.join("ZCode.app");
         let app_inner = app_dir.join("Contents/Resources/zcode.cjs");
         fs::create_dir_all(app_inner.parent().unwrap()).unwrap();
@@ -198,7 +195,6 @@ use std::path::{Path, PathBuf};
 
         let zcode_spec = AGENT_SPECS.iter().find(|s| s.id == "zcode").unwrap();
 
-        // Running agent blocks real uninstall but allows dry-run
         let running_plan = build_agent_uninstall_plan_in(
             zcode_spec,
             &fake_home,
@@ -211,7 +207,6 @@ use std::path::{Path, PathBuf};
         assert!(execute_agent_uninstall_in(&running_plan, &fake_home, false, true).is_ok());
         assert!(execute_agent_uninstall_in(&running_plan, &fake_home, false, false).is_err());
 
-        // Non-running agent: remove_config = false keeps ~/.zcode intact, moves ZCode.app to trash
         let plan = build_agent_uninstall_plan_in(
             zcode_spec,
             &fake_home,
@@ -221,8 +216,8 @@ use std::path::{Path, PathBuf};
             false,
         )
         .unwrap();
-        assert_eq!(plan.program_items.len(), 2); // ZCode.app + CLI symlink
-        assert_eq!(plan.config_items.len(), 1); // ~/.zcode
+        assert_eq!(plan.program_items.len(), 2);
+        assert_eq!(plan.config_items.len(), 1);
 
         let res_prog = execute_agent_uninstall_in(&plan, &fake_home, false, false).unwrap();
         assert!(!app_dir.exists());
@@ -231,7 +226,6 @@ use std::path::{Path, PathBuf};
         assert!(!res_prog.trash_paths.is_empty());
         assert!(PathBuf::from(&res_prog.trash_paths[0]).exists());
 
-        // Now remove_config = true removes ~/.zcode safely to trash
         let plan2 = build_agent_uninstall_plan_in(
             zcode_spec,
             &fake_home,
@@ -245,7 +239,6 @@ use std::path::{Path, PathBuf};
         assert!(!zcode_cfg.exists());
         assert!(PathBuf::from(&res_cfg.trash_paths[0]).join("AGENTS.md").exists());
 
-        // 2. Test Gemini CLI: MUST ONLY touch settings.json / GEMINI.md and NEVER touch ~/.gemini/antigravity!
         let agy_brain = fake_home.join(".gemini/antigravity/brain");
         fs::create_dir_all(&agy_brain).unwrap();
         fs::write(agy_brain.join("important.md"), "keep me!").unwrap();

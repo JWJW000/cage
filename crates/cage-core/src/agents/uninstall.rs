@@ -331,7 +331,6 @@ pub(super) fn build_agent_uninstall_plan_in(
     }
 
     if !protected {
-        // 1. Guard hook cleanup
         if hook_installed {
             if let Some(hid) = spec.hook_agent_id {
                 program_items.push(UninstallActionItem {
@@ -350,7 +349,6 @@ pub(super) fn build_agent_uninstall_plan_in(
             }
         }
 
-        // 2. macOS .app bundles
         for app in find_all_app_bundles_in(app_dirs, spec.app_names) {
             let sz = mcp::path_size_bytes(&app);
             program_items.push(UninstallActionItem {
@@ -367,7 +365,6 @@ pub(super) fn build_agent_uninstall_plan_in(
             });
         }
 
-        // 3. CLI binaries (detect npm global / Homebrew Cellar / symlink / standalone binary)
         let mut seen_pkgs = HashSet::new();
         for bin in find_all_cli_binaries_in(cli_dirs, spec.cli_bins) {
             let sym_meta = match fs::symlink_metadata(&bin) {
@@ -429,7 +426,6 @@ pub(super) fn build_agent_uninstall_plan_in(
             }
         }
 
-        // 4. Extra program version stores (e.g. ~/.local/share/claude, ~/.t3/bin)
         for rel in u_spec.extra_program_rel_paths {
             let p = home.join(rel);
             if let Ok(meta) = fs::symlink_metadata(&p) {
@@ -454,7 +450,6 @@ pub(super) fn build_agent_uninstall_plan_in(
             }
         }
 
-        // 5. Optional exclusive config / memory / cache directories (only removed when remove_config=true)
         for rel in u_spec.exclusive_config_rel_paths {
             let p = home.join(rel);
             if let Ok(sym_meta) = fs::symlink_metadata(&p) {

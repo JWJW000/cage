@@ -437,7 +437,6 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
     let now = Utc::now();
     let cutoff = now - ChronoDuration::seconds(window_secs.max(30));
 
-    // Identify latest operator reset timestamps scoped by (cwd, agent), honoring `*`/empty wildcards.
     struct ResetBarrier {
         cwd: Option<String>,
         agent: Option<String>,
@@ -494,7 +493,6 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
         return Vec::new();
     }
 
-    // Partition events by (cwd, agent) preserving newest-first order within each partition
     let mut partitions: HashMap<(String, String), Vec<&ToolTraceEvent>> = HashMap::new();
     for ev in recent {
         let key = (
@@ -506,7 +504,6 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
 
     let mut alerts = Vec::new();
 
-    // Sort partition keys deterministically so alert ordering never depends on HashMap randomization
     let mut part_keys: Vec<(String, String)> = partitions.keys().cloned().collect();
     part_keys.sort();
 
@@ -519,7 +516,6 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
         let mut seen_tool: HashSet<(String, String)> = HashSet::new();
         let mut seen_pp: HashSet<(String, String, String, String)> = HashSet::new();
 
-        // 1. Trailing consecutive failing/blocked streaks per (server, tool) — clears immediately on recovery!
         let mut tool_settled: HashSet<(String, String)> = HashSet::new();
         let mut exact_streaks: HashMap<(String, String, String), usize> = HashMap::new();
         let mut tool_streaks: HashMap<(String, String), usize> = HashMap::new();
@@ -565,8 +561,6 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                 });
             }
         }
-        // Emit tool-level alert whenever total consecutive tool errors >= 6 AND either no exact
-        // alert fired or failures spanned multiple argument variants (`count > exact_max`).
         for ((srv, tool), count) in tool_streaks {
             let exact_max = tool_exact_max
                 .get(&(srv.clone(), tool.clone()))
@@ -689,7 +683,6 @@ pub fn record_loop_reset_marker_at(
     append_tool_trace_at(path, &ev)
 }
 
-/// Fast (<1ms) PreToolUse loop-breaker lookup reading only the trailing 32 trace events.
 pub fn active_loop_alert_for_pretool(
     cwd: Option<&str>,
     agent: &str,
@@ -1123,7 +1116,6 @@ mod tests {
         let path = dir.join("tool-trace.jsonl");
         let secret = ["sk-", "proj-", "TRACE1234567890abcdef1234567890abcdef"].concat();
 
-        // 4 repeated failing calls with secret in args -> must redact and trigger LoopAlert
         for _ in 0..4 {
             let payload = serde_json::json!({
                 "hook_event_name": "PostToolUseFailure",
@@ -1146,7 +1138,6 @@ mod tests {
         assert_eq!(report.loop_alerts[0].kind, "repeated_failure");
         assert_eq!(report.loop_alerts[0].server, "github");
 
-        // Recovery clears trailing repeated_failure streak!
         let ok_payload = serde_json::json!({
             "hook_event_name": "PostToolUse",
             "tool_name": "mcp__github__create_issue",
@@ -1157,7 +1148,6 @@ mod tests {
         let after_ok = summarize_tool_traces_at(&path, 24, 20);
         assert!(after_ok.loop_alerts.is_empty());
 
-        // Normal productive Read <-> Edit on distinct files must NOT false-fire ping_pong_cycle
         let path_ok = dir.join("normal.jsonl");
         for i in 0..4 {
             let r = serde_json::json!({
@@ -1179,7 +1169,6 @@ mod tests {
         }
         assert!(summarize_tool_traces_at(&path_ok, 24, 20).loop_alerts.is_empty());
 
-        // True Edit <-> Bash(error) ping-pong cycle MUST trigger ping_pong_cycle!
         let path_pp = dir.join("pingpong.jsonl");
         let mut last_alert = None;
         for i in 0..3 {
@@ -1298,7 +1287,6 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tool-trace.jsonl");
 
-        // 1. u64::MAX latency_ms + u32::MAX hours must never panic
         for _ in 0..2 {
             let pay = serde_json::json!({
                 "hook_event_name": "PostToolUse",
@@ -1314,14 +1302,12 @@ mod tests {
         assert_eq!(rep.avg_latency_ms, u64::MAX);
         assert_eq!(summarize_tool_traces_at(&path, 0, 10).hours_window, 1);
 
-        // 2. Single invalid UTF-8 byte must NOT blind reads or alerts
         use std::io::Write;
         let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
         f.write_all(b"\xff\xfe bad utf8\n").unwrap();
         drop(f);
         assert_eq!(read_tool_traces_at(&path, 0).len(), 2);
 
-        // 3. Expanded DLP redaction for JSON-escaped PGPASSWORD, AWS_SECRET_ACCESS_KEY, Redis, Basic, PEM, split quotes
         let path_dlp = dir.join("dlp-trace.jsonl");
         let secret_payloads = [
             (r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"PGPASSWORD=\"ProdDbP4ssW0rd99!\" psql"}}"#, "ProdDbP4ssW0rd99!"), // cage-allow-secret
@@ -1338,7 +1324,6 @@ mod tests {
             assert!(!raw.contains(secret), "trace leaked secret: {secret}");
         }
 
-        // 4. `"error": false` and `"error": ""` must NOT be treated as failures
         let path_err = dir.join("err-false.jsonl");
         for _ in 0..4 {
             ingest_post_tool_hook(
@@ -1350,8 +1335,6 @@ mod tests {
         }
         assert_eq!(summarize_tool_traces_at(&path_err, 1, 10).error_calls, 0);
 
-        // 5. Cross-workspace alerts are not dropped; equal-timestamp recovery clears streak;
-        //    ping-pong matches exact endpoints (not substring) and tracks secondary server
         let now = Utc::now();
         let path_loop = dir.join("loop.jsonl");
         for ws in ["/tmp/wsA", "/tmp/wsB"] {
@@ -1377,7 +1360,6 @@ mod tests {
         }
         assert_eq!(summarize_tool_traces_at(&path_loop, 1, 20).loop_alerts.len(), 2);
 
-        // Recovery at the EXACT SAME timestamp clears wsA alert
         append_tool_trace_at(
             &path_loop,
             &ToolTraceEvent {
@@ -1397,7 +1379,6 @@ mod tests {
         .unwrap();
         assert_eq!(summarize_tool_traces_at(&path_loop, 1, 20).loop_alerts.len(), 1);
 
-        // Ping-pong exact match + cross-server support
         let path_pp = dir.join("pp.jsonl");
         for i in 0..6 {
             let (srv, tool, st) = if i % 2 == 0 {
@@ -1423,7 +1404,6 @@ mod tests {
             )
             .unwrap();
         }
-        // Unrelated substring `Read` must NOT match `EditFile ↔ ReadFile`
         assert!(active_loop_alert_for_pretool_at(
             &path_pp,
             Some("/tmp/ppws"),
@@ -1433,7 +1413,6 @@ mod tests {
             "x"
         )
         .is_none());
-        // Secondary server endpoint `github::ReadFile` MUST match
         assert!(active_loop_alert_for_pretool_at(
             &path_pp,
             Some("/tmp/ppws"),
@@ -1474,7 +1453,6 @@ mod tests {
             )
             .unwrap();
         }
-        // Forged sandbox-relayed `"ok"` events must NOT reset the active streak
         for i in 0..40 {
             append_tool_trace_at(
                 &path,
@@ -1517,7 +1495,6 @@ mod tests {
         let path = dir.join("trace.jsonl");
         let now = Utc::now();
 
-        // 1. 150 cross-workspace + loop_blocked noise events MUST NOT evict an active 4-error streak
         for i in 0..4 {
             append_tool_trace_at(
                 &path,
@@ -1569,7 +1546,6 @@ mod tests {
             "150 noise/loop_blocked events must NOT evict active streak from loop-breaker window"
         );
 
-        // 2. Agent-scoped reset for Cursor MUST NOT clear Claude Code's loop alert in the same cwd
         record_loop_reset_marker_at(&path, Some("/tmp/ws"), Some("Cursor")).unwrap();
         assert!(
             active_loop_alert_for_pretool_at(
@@ -1597,7 +1573,6 @@ mod tests {
             "resetting Claude Code must clear Claude Code's alert"
         );
 
-        // 3. CRLF PEM private key body AND split-quote `'"` token must NEVER leak into trace excerpt
         let pem_body = "MIIEpAIBAAKCAQEA7x9K2mN4pQ8rT1vW3yZ5bC6dF8gH0jL2nP4qR6sU8wX0yA2cE";
         let pem_hdr = format!("{}RSA PRIVATE {}-----", "-----BEGIN ", "KEY");
         let crlf_pem = format!("\"{pem_hdr}\\r\\n{pem_body}\"");
@@ -1617,7 +1592,6 @@ mod tests {
             "split-quote secret must be fully redacted: {red_split}"
         );
 
-        // 4. Symlinked tool-trace.lock must fail closed on append
         #[cfg(unix)]
         {
             let sym_dir = dir.join("sym_lock_test");

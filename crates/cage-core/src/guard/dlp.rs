@@ -215,7 +215,6 @@ pub(super) fn has_residual_real_secret_material(trimmed: &str, structured: bool)
     let (body, detected_structured) = strip_known_secret_prefix(trimmed);
     let is_structured = structured || detected_structured;
 
-    // Strip placeholder words case-insensitively while preserving original casing of remaining chars
     let lower_chars: Vec<char> = body.to_ascii_lowercase().chars().collect();
     let orig_chars: Vec<char> = body.chars().collect();
     let mut masked = vec![false; orig_chars.len()];

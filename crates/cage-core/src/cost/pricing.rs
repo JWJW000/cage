@@ -122,7 +122,6 @@ pub fn default_cache_rates_for_pattern(model_pattern: &str, input_per_m: f64) ->
 pub(super) fn lookup_model_rates(model: &str) -> ModelRates {
     let m = normalize_model_name(model).to_ascii_lowercase();
 
-    // Anthropic Claude family (2025-2026 official rates, USD per 1M tokens)
     if m.contains("claude") && m.contains("opus") {
         if m.contains("opus-5") || m.contains("opus 5") || m.contains("opus5") {
             return ModelRates { input: 4.0, cache_write: 5.0, cache_read: 0.20, output: 20.0, estimated: false };

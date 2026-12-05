@@ -101,7 +101,6 @@ pub fn discover_local_agents_with(
         });
     }
 
-    // Sort: running first, then those with hooks/MCP/skills, then alphabetical
     agents.sort_by(|a, b| {
         b.running
             .cmp(&a.running)

@@ -377,7 +377,6 @@ export function MemoryView({
   return (
     <div className="split-pane">
       <div className="split-main">
-        {/* Top Project Bar */}
         <div
           style={{
             display: "flex",
@@ -467,12 +466,10 @@ export function MemoryView({
           </div>
         ) : (
           <>
-            {/* Hero Bento: Trust Score + Source Matrix */}
             <section
               className="bento-hero"
               style={activeFact ? { gridTemplateColumns: "1fr" } : undefined}
             >
-              {/* Hero A: Memory Trust & Anti-Hallucination Radar */}
               <div
                 className={`card card-hero ${
                   score >= 85 ? "glow-emerald" : score >= 65 ? "glow-amber" : "glow-coral"
@@ -548,7 +545,6 @@ export function MemoryView({
                 </div>
               </div>
 
-              {/* Hero B: All Memory Sources + Code Truth Anchor */}
               <div
                 className="card card-hero"
                 style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 10 }}
@@ -597,7 +593,6 @@ export function MemoryView({
               </div>
             </section>
 
-            {/* Optional LLM Executive Summary Banner */}
             {detail.llm_summary && (
               <div
                 className="card"
@@ -618,7 +613,6 @@ export function MemoryView({
               </div>
             )}
 
-            {/* Sub-View Switcher + Quick Correction Toolbar */}
             <div
               style={{
                 display: "flex",

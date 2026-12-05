@@ -49,7 +49,6 @@ impl LocalDateCache {
     }
 }
 
-/// Fast byte-slice substring check anchored on the last byte of `needle` (usually rarer than `"` in JSON).
 #[inline]
 pub(super) fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     let nlen = needle.len();
@@ -59,7 +58,6 @@ pub(super) fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     if nlen > haystack.len() {
         return false;
     }
-    // Pick a non-quote anchor byte when possible for better skip distance on JSON.
     let anchor_idx = needle
         .iter()
         .rposition(|&b| b != b'"' && b != b':')
@@ -104,14 +102,12 @@ fn is_ignorable_omp_prefix(raw: &[u8]) -> bool {
     false
 }
 
-/// Fast O(1) prefix filter for Codex JSONL `response_item` lines.
 #[inline]
 fn is_ignorable_codex_prefix(raw: &[u8]) -> bool {
     let head = &raw[..raw.len().min(128)];
     bytes_contains(head, b"\"type\":\"response_item\"")
 }
 
-/// Reads a single line up to `max_bytes` into a reusable byte buffer (zero per-line allocation).
 #[inline]
 pub(super) fn read_bounded_line_bytes<R: BufRead>(
     reader: &mut R,

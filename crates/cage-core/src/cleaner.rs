@@ -257,7 +257,6 @@ const CACHE_SPECS: &[CacheSpec] = &[
     },
 ];
 
-/// Hard-blocked sensitive prefixes that the cleaner will NEVER touch under any circumstance.
 const BLOCKED_COMPONENTS: &[&str] = &[
     ".ssh",
     ".aws",
@@ -301,8 +300,6 @@ pub fn scan_caches() -> CleanerReport {
 
     let running = collect_running_procs();
 
-    // Scan all cache specs in parallel across threads so large directories (pnpm, cargo, Homebrew)
-    // don't serialize wall-clock time.
     let raw_items: Vec<Option<CacheItem>> = std::thread::scope(|s| {
         let handles: Vec<_> = CACHE_SPECS
             .iter()
@@ -884,10 +881,7 @@ fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
     let mut count = 0usize;
     let mut subdirs: Vec<PathBuf> = vec![path.to_path_buf()];
     for _ in 0..3 {
-        if subdirs.len() >= 12 || subdirs.is_empty() {
-            break;
-        }
-        if subdirs.len() > 4 {
+        if subdirs.is_empty() || subdirs.len() > 4 {
             break;
         }
         let mut next_dirs = Vec::new();
@@ -1065,7 +1059,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Direct symlink leaf pointing inside $HOME (~/Documents)
             std::os::unix::fs::symlink(&docs, base.join(".claude/cache")).unwrap();
             let canon_home = fs::canonicalize(&base).unwrap();
             assert!(
@@ -1074,7 +1067,6 @@ mod tests {
             );
             assert_eq!(dir_size(&base.join(".claude/cache")), (0, 0));
 
-            // Intermediate symlink parent pointing inside $HOME
             std::os::unix::fs::symlink(&docs, base.join(".codex")).unwrap();
             fs::create_dir_all(docs.join("cache")).unwrap();
             assert!(
@@ -1126,7 +1118,6 @@ mod tests {
 
     #[test]
     fn phase9_blocklist_component_matching_age_leaf_cleaning_and_process_blockers() {
-        // 1. Substring in username/crate name must NOT trigger ShipIt blocklist
         assert!(!is_blocked_path(Path::new("/Users/dev/.cargo/registry/src/shipit-0.1.0")));
         let home_shipit = std::env::temp_dir().join(format!("cage_cleaner_shipit_{}", std::process::id()));
         let _ = fs::remove_dir_all(&home_shipit);
@@ -1140,7 +1131,6 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&home_shipit);
 
-        // 2. older_than_14d must inspect leaf files and NEVER delete a fresh file inside an old session dir
         let age_dir = std::env::temp_dir().join(format!("cage_cleaner_age_{}", std::process::id()));
         let _ = fs::remove_dir_all(&age_dir);
         let session_dir = age_dir.join("sess-old");
@@ -1151,7 +1141,6 @@ mod tests {
         fs::write(&fresh_file, vec![2u8; 256]).unwrap();
         #[cfg(unix)]
         {
-            // Backdate `old.snap` and `sess-old` dir mtime to 30 days ago while leaving `fresh.snap` recent
             let _ = Command::new("touch")
                 .args(["-t", "202001010000"])
                 .arg(&old_file)
@@ -1170,7 +1159,6 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&age_dir);
 
-        // 3. Process blockers distinguish Claude Desktop vs Claude Code CLI and VS Code vs generic Electron
         let procs = vec![
             RunningProcInfo {
                 name: "claude".into(),

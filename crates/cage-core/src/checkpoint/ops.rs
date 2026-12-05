@@ -347,7 +347,6 @@ pub fn restore_checkpoint(
         .find(|c| c.id == clean_id)
         .ok_or_else(|| CageError::NotFound(format!("未找到影子快照：`{clean_id}`")))?;
 
-    // Compute exact non-gitlink files present in checkpoint tree using NUL-delimited ls-tree
     let tree_files_out = safe_git_cmd(&root)
         .args(["ls-tree", "-r", "-z", &ckpt.tree_sha])
         .output()?;

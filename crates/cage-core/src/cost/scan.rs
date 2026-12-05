@@ -95,7 +95,6 @@ impl CostScanPaths {
         .filter_map(|rel| crate::system::resolve_confined_home_sqlite_db(home, Path::new(rel)))
         .collect();
 
-        // Cursor state.vscdb (globalStorage + bounded workspaceStorage)
         let mut cursor_dbs: Vec<PathBuf> = Vec::new();
         let mut cursor_seen: HashSet<PathBuf> = HashSet::new();
         let mut push_confined_cursor_db = |db_canon: PathBuf| {
@@ -142,7 +141,6 @@ impl CostScanPaths {
             cursor_log_dirs.push(canon_cursor);
         }
 
-        // Cline & Roo Code task directories across VS Code / IDE hosts
         let mut cline_task_dirs = Vec::new();
         let mut roo_task_dirs = Vec::new();
         let hosts = [
@@ -174,7 +172,6 @@ impl CostScanPaths {
             }
         }
 
-        // Aider .aider.chat.history.md discovery (home, extra_roots + git parents, memory_watch_roots, trusted_dirs, dev roots)
         let mut aider_history_files = Vec::new();
         let mut aider_seen: HashSet<PathBuf> = HashSet::new();
         let mut push_aider_dir = |dir: PathBuf| {
@@ -237,7 +234,6 @@ impl CostScanPaths {
             }
         }
 
-        // Also discover ~/.aider* log dirs and ~/.aider*.history.md files
         let mut aider_log_dirs = Vec::new();
         if let Ok(rd) = std::fs::read_dir(home) {
             for entry in rd.flatten() {
@@ -656,7 +652,6 @@ pub(crate) fn load_events_from_scan_with_cache(
         (ide_misc_evs, ide_misc_n),
         magpie_res,
     ) = std::thread::scope(|s| {
-        // 1. Claude Code (~/.claude/projects/**/*.jsonl)
         let h_claude = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -681,7 +676,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 2. Codex CLI (~/.codex/sessions/**/*.jsonl)
         let h_codex = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -706,7 +700,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 3. Pi / Oh-My-Pi (~/.omp/agent/sessions/**/*.jsonl, ~/.pi/agent/sessions/**/*.jsonl)
         let h_omp = s.spawn(move || {
             let mut omp_paths = Vec::new();
             for dir in &scan.omp_dirs {
@@ -729,7 +722,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 4. Alma (SQLite chat_threads.db: usage_records + aux_usage_records)
         let h_alma = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -743,7 +735,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 5-9. DeepSeek Harness, Cue, ZCode, WorkBuddy AI, OpenMausBot
         let h_cli_misc = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -823,7 +814,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 10. OpenCode (SQLite opencode.db v2 + legacy storage/message/*.json v1)
         let h_opencode = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -855,7 +845,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 11. Gemini CLI (~/.gemini/tmp/**/chats/session-*.json)
         let h_gemini = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -881,7 +870,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 12. Cursor (state.vscdb SQLite + usage JSONL if present)
         let h_cursor = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -925,7 +913,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 13. Antigravity
         let h_ag = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -933,7 +920,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 14-16. Cline, Roo Code, Aider
         let h_ide_misc = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
@@ -997,7 +983,6 @@ pub(crate) fn load_events_from_scan_with_cache(
             (out, n)
         });
 
-        // 17. Magpie router fallback parsed in parallel; filtered by native_sources below.
         let h_magpie = s.spawn(move || -> Option<Vec<UsageEvent>> {
             let mp_path = scan.magpie_usage.as_deref()?;
             let canon_mp = confined_cost_file(scan, mp_path)?;

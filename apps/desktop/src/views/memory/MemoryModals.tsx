@@ -78,7 +78,6 @@ export function MemoryModals({
 
   return (
     <>
-      {/* Batch Fix Modal */}
       {batchModalOpen && (
         <div
           className="modal-backdrop"
@@ -161,7 +160,6 @@ export function MemoryModals({
         </div>
       )}
 
-      {/* Undo History Modal */}
       {undoModalOpen && (
         <div
           className="modal-backdrop"

@@ -243,8 +243,6 @@ pub fn scan_git_diff_secrets(
         }
     }
 
-    // In working-tree mode (`!staged_only && clean_base.is_none()`), also inspect untracked non-ignored files
-    // for forbidden credential files (`.env`, private keys) and leaked secrets.
     let mut untracked_secret_files: Vec<String> = Vec::new();
     if !staged_only && clean_base.is_none() {
         if let Ok(st_out) = Command::new("git")
@@ -337,7 +335,6 @@ pub fn scan_git_diff_secrets(
         }
     }
 
-    // Scan newly created untracked files when scanning working tree (`!staged_only && clean_base.is_none()`)
     for rel in untracked_secret_files {
         let Some(bytes) = read_confined_repo_file_bytes(&root, &rel, MAX_UNTRACKED_SCAN_BYTES)
         else {

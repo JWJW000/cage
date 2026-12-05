@@ -450,7 +450,6 @@ export function MemoryFactInspectorDrawer({
           {activeFact.title}
         </div>
 
-        {/* 0. Human-in-the-Loop AI Analysis & Feedback-Guided Revision Workbench */}
         {!aiAnalysis && !aiReviewDraft ? (
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
             <button
@@ -506,7 +505,6 @@ export function MemoryFactInspectorDrawer({
               </>
             )}
 
-            {/* Pending Human Evaluation Area */}
             {aiReviewDraft && (
               <div
                 style={{
@@ -584,7 +582,6 @@ export function MemoryFactInspectorDrawer({
               </div>
             )}
 
-            {/* User Modification Instruction Box (Supports Multi-Round Iteration) */}
             <div
               style={{
                 borderTop: "1px solid var(--hairline)",
@@ -646,7 +643,6 @@ export function MemoryFactInspectorDrawer({
           </div>
         )}
 
-        {/* 1. Deterministic Quick-Fix Card */}
         {canEditActiveLine && activeSuggested && !editingLine && (
           <div className="mem-fix-card">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
@@ -752,7 +748,6 @@ export function MemoryFactInspectorDrawer({
           </div>
         )}
 
-        {/* 2. Inline Line Rewrite Editor + Live Diff */}
         {canEditActiveLine && editingLine && (
           <div className="mem-fix-card">
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
@@ -825,7 +820,6 @@ export function MemoryFactInspectorDrawer({
           </div>
         )}
 
-        {/* 3. Read-Only Source Promotion to Project Doc */}
         {!canEditActiveLine && promoting && detail && !detail.summary.is_global && (
           <div className="mem-promote-box">
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

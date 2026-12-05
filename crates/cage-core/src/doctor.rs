@@ -247,7 +247,6 @@ pub fn run_doctor_with_options(
     let mut checks = Vec::new();
     let mut fixed_count = 0usize;
 
-    // 1. CLI in real $PATH (not just current_exe fallback)
     let mut cli_path = find_cage_in_path().map(|p| p.display().to_string());
     let mut cli_fixed = false;
     if cli_path.is_none() && fix && install_cage_cli_to_path().is_ok() {
@@ -270,7 +269,6 @@ pub fn run_doctor_with_options(
         remediation: "在设置中点击安装到 PATH 或执行 cage doctor --fix".into(),
     });
 
-    // 2. ~/.config/cage directory & sensitive file permissions (strictly confined under non-symlink ~/.config)
     let home_dir = dirs::home_dir();
     #[allow(unused_mut)]
     let mut cfg_status = "ok";
@@ -360,7 +358,6 @@ pub fn run_doctor_with_options(
         remediation: "执行 cage doctor --fix 收紧 ~/.config/cage 访问权限".into(),
     });
 
-    // 3. Multi-agent guardrail hooks (detect both uninstalled AND incomplete/legacy hooks!)
     let mut hooks = list_agent_hooks();
     let collect_needing_fix = |items: &[crate::guard::AgentHookInfo]| -> Vec<String> {
         items
@@ -496,7 +493,6 @@ pub fn run_doctor_with_options(
         },
     });
 
-    // 5. Native isolation sandbox readiness
     let sb_ready = cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file();
     checks.push(DoctorCheckItem {
         id: "DOC-SANDBOX".into(),
@@ -514,7 +510,6 @@ pub fn run_doctor_with_options(
         remediation: "使用 cage run --profile strict -- <agent> 启动隔离沙箱".into(),
     });
 
-    // 6. Lazy MCP Gateway registration, catalog & duplicate direct MCP check
     let mut gw_status = get_mcp_gateway_status(None);
     let mut gw_reg = get_mcp_gateway_clients_status();
     let mut gw_registered = gw_reg.targets.iter().filter(|t| t.registered).count();
@@ -543,7 +538,6 @@ pub fn run_doctor_with_options(
         remediation: "执行 cage mcp gateway register all 一键接入按需网关".into(),
     });
 
-    // 6b. Duplicate direct MCP servers alongside registered `cage-gateway`
     let mut dup_fixed = false;
     if !gw_status.duplicate_direct_servers.is_empty()
         && fix
@@ -579,7 +573,6 @@ pub fn run_doctor_with_options(
         });
     }
 
-    // 7. MCP Schema Pin store strict structural health (bounded O_NOFOLLOW inside confined ~/.config/cage)
     let pin_ok = match (home_dir.as_deref(), default_pin_store_path()) {
         (Some(home), Some(p)) => read_pin_store_safe(home, &p),
         _ => true,
@@ -598,7 +591,6 @@ pub fn run_doctor_with_options(
         remediation: "备份并重新执行 cage mcp scan 与 cage mcp pin".into(),
     });
 
-    // 8. Tool trace loop-breaker check (trailing 5 min)
     let trace_rep = crate::trace::summarize_tool_traces(1, 20);
     let has_loops = !trace_rep.loop_alerts.is_empty();
     checks.push(DoctorCheckItem {
@@ -615,7 +607,6 @@ pub fn run_doctor_with_options(
         remediation: "执行 cage trace 查看详细调用耗时、错误率与循环告警".into(),
     });
 
-    // 9. Workspace `.cage.toml` policy integrity check (also surfaces oversized or escaping-symlink `.cage.toml`)
     if let Ok(cwd) = std::env::current_dir() {
         let pol_target = crate::policy::find_repo_policy_root(&cwd).or_else(|| {
             if fs::symlink_metadata(cwd.join(".cage.toml")).is_ok() {
@@ -748,7 +739,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // 1. Symlinked ~/.config must be rejected by check_cage_config_dir_confined
             std::os::unix::fs::symlink(&outside, fake_home.join(".config")).unwrap();
             assert!(
                 check_cage_config_dir_confined(&fake_home, true).is_err(),
@@ -764,7 +754,6 @@ mod tests {
             );
             fs::remove_file(fake_home.join(".config")).unwrap();
 
-            // 2. Real ~/.config/cage accepts confined socket, rejects out-of-scope CAGE_APPROVAL_SOCK
             let cage_dir = check_cage_config_dir_confined(&fake_home, true).unwrap().unwrap();
             assert!(is_path_confined_in_cage_dir(&fake_home, &cage_dir.join("approval.sock")));
             assert!(!is_path_confined_in_cage_dir(&fake_home, &outside.join("other.sock")));

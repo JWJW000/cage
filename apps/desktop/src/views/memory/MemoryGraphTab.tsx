@@ -219,7 +219,6 @@ export function MemoryGraphTab({
             </div>
           </div>
 
-          {/* Interactive Multi-Hop Blast-Radius Impact Tracer */}
           {!detail.summary.is_global && (
             <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div
@@ -568,7 +567,6 @@ export function MemoryGraphTab({
             className="bento-two"
             style={activeFactId ? { gridTemplateColumns: "1fr" } : undefined}
           >
-            {/* God Nodes */}
             <div className="card" style={{ minWidth: 0 }}>
               <div className="section-head">
                 <span className="section-label">
@@ -622,7 +620,6 @@ export function MemoryGraphTab({
               </div>
             </div>
 
-            {/* Architecture Communities */}
             <div className="card" style={{ minWidth: 0 }}>
               <div className="section-head">
                 <span className="section-label">

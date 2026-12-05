@@ -1236,7 +1236,6 @@ pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         return;
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    // Parallel newline-aligned chunk parsing for large Magpie usage logs (512 KB .. 128 MB).
     if (512 * 1024..=128 * 1024 * 1024).contains(&file_len) {
         let mut buf = Vec::with_capacity(file_len as usize);
         if file

@@ -701,7 +701,6 @@ fn analyze_context_diet_with_mcp_and_owners(
         });
     };
 
-    // 1. Walk repository for instruction files & large unignored files
     let existing_ignores = read_existing_ignore_patterns(root);
     let mut large_files: Vec<DietLargeFile> = Vec::new();
     let mut walked = 0usize;
@@ -754,7 +753,6 @@ fn analyze_context_diet_with_mcp_and_owners(
         }
     }
 
-    // Also respect `.gitignore` via `git check-ignore -z --stdin` when inside a Git repository
     let unignored_candidates: Vec<String> = large_files
         .iter()
         .filter(|lf| !lf.already_ignored)
@@ -771,7 +769,6 @@ fn analyze_context_diet_with_mcp_and_owners(
         }
     }
 
-    // 2. Global user instruction files (also injected on every cold start)
     if let Some(h) = home {
         for (sub, label) in [
             (".claude/CLAUDE.md", "~/.claude/CLAUDE.md"),
@@ -786,7 +783,6 @@ fn analyze_context_diet_with_mcp_and_owners(
         }
     }
 
-    // Sort instruction_files and instruction_owners together by tokens_est descending
     let mut paired_inst: Vec<(DietInstructionFile, Vec<&'static str>)> = instruction_files
         .into_iter()
         .zip(instruction_owners)
@@ -885,7 +881,6 @@ fn analyze_context_diet_with_mcp_and_owners(
             (0, 0, 0, false, Vec::new())
         };
 
-    // Per-agent breakdown across all 6 primary coding agents
     let by_agent: Vec<DietAgentBreakdown> = [
         ("claude", "Claude Code"),
         ("codex", "Codex CLI"),
@@ -937,7 +932,6 @@ fn analyze_context_diet_with_mcp_and_owners(
     let has_over_budget = instruction_files.iter().any(|f| f.over_budget);
     let grade = grade_for_tokens(cold_start_tokens_total, has_over_budget);
 
-    // 4. Actionable recommendations
     let recommendations = build_diet_recommendations(
         mcp_schema_tokens,
         &instruction_files,
@@ -1158,7 +1152,6 @@ mod tests {
             .join("\n");
         fs::write(base.join("CLAUDE.md"), &big_md).unwrap();
         fs::write(base.join("AGENTS.md"), &big_md).unwrap();
-        // Large unignored file > 512 KB
         fs::write(base.join("dist/bundle.min.js"), vec![b'a'; 600 * 1024]).unwrap();
 
         let rep = analyze_context_diet_with_mcp(&base, None, false).unwrap();
@@ -1189,7 +1182,6 @@ mod tests {
         assert!(applied.added_patterns.contains(&"dist/".to_string()));
         assert!(base.join(".claudeignore").is_file());
 
-        // Re-running skips already-present pattern and marks file ignored
         let rep2 = analyze_context_diet_with_mcp(&base, None, false).unwrap();
         assert!(rep2.suggested_claudeignore_patterns.is_empty());
 
@@ -1218,15 +1210,12 @@ mod tests {
         fs::write(base.join("AGENTS.md"), "# Agent rules\n").unwrap();
         fs::write(base.join(".agent/rules/style.md"), "# Antigravity rule\n").unwrap();
 
-        // 15 larger gitignored files (2 MB each) vs 1 smaller unignored file (600 KB):
-        // unignored file MUST NOT be evicted by ignored files before truncate(12)!
         let big_ign = vec![b'x'; 2 * 1024 * 1024];
         for i in 0..15 {
             fs::write(base.join(format!("ignored_dir/blob_{i}.bin")), &big_ign).unwrap();
         }
         fs::write(base.join("unignored_dir/data.jsonl"), vec![b'a'; 600 * 1024]).unwrap();
 
-        // Stress git_ignored_set with 1,500+ paths (> 64 KiB pipe buffer) to verify zero deadlock
         let many_paths: Vec<String> = (0..1_500)
             .map(|i| format!("ignored_dir/very_long_synthetic_path_segment_for_pipe_buffer_{i}.bin"))
             .collect();
@@ -1262,14 +1251,12 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        // 1. Non-UTF8 `.claudeignore` must return Err and keep original bytes intact
         let orig_bytes = b"secrets/\n# latin1 \xff\nvendor/\n";
         fs::write(base.join(".claudeignore"), orig_bytes).unwrap();
         let err = apply_claudeignore_diet(&base.display().to_string(), &["huge.dat".into()], false);
         assert!(err.is_err(), "non-UTF8 .claudeignore must not be silently truncated");
         assert_eq!(fs::read(base.join(".claudeignore")).unwrap(), orig_bytes);
 
-        // 2. `#` and `!` filenames are escaped and repeated writes are idempotent
         fs::remove_file(base.join(".claudeignore")).unwrap();
         let r1 = apply_claudeignore_diet(
             &base.display().to_string(),
@@ -1286,7 +1273,6 @@ mod tests {
         .unwrap();
         assert!(r2.added_patterns.is_empty(), "second apply must be idempotent");
 
-        // 3. Unknown `--agent` returns error instead of silently returning unfiltered report
         assert!(analyze_context_diet_for_agent(
             &base.display().to_string(),
             Some("unknown_agent_xyz")
@@ -1311,7 +1297,6 @@ mod tests {
         fs::create_dir_all(fake_home.join(".claude")).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        // 1. Escaped `\#dump.bin` round-trips cleanly to `already_ignored == true`
         fs::write(repo.join("#dump.bin"), vec![b'a'; 600 * 1024]).unwrap();
         let rep1 = analyze_context_diet_with_mcp(&repo, None, false).unwrap();
         assert!(rep1.suggested_claudeignore_patterns.contains(&"\\#dump.bin".to_string()));
@@ -1331,7 +1316,6 @@ mod tests {
             rep2.large_unignored_files
         );
 
-        // 2. Glob & negation matching + catch-all `*` rejection
         let pats = vec![
             "**/dist/".into(),
             "**/*.log".into(),
@@ -1351,8 +1335,6 @@ mod tests {
         .unwrap();
         assert!(wild.added_patterns.is_empty(), "catch-all wildcards must be rejected");
 
-        // 3. Symlinked CLAUDE.md -> AGENTS.md keeps BOTH claude and codex instruction tokens non-zero
-        // AND global symlink escaping $HOME is blocked
         #[cfg(unix)]
         {
             fs::write(repo.join("AGENTS.md"), "# Shared engineering rules\n".repeat(40)).unwrap();

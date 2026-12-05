@@ -18,7 +18,7 @@ import { fmtMoney, fmtTokens, sessionDiagnosisLabel } from "../utils";
 
 interface Props {
   status: StatusSnapshot;
-  costWindow: string; // "7" | "30" | "all"
+  costWindow: string;
   activeCost: CostReport;
   loadingAllCost?: boolean;
   quotas: SubscriptionQuota[];
@@ -168,7 +168,6 @@ export function BillingView({
   return (
     <div className="split-pane">
       <div className="split-main">
-        {/* Header Bar */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <SegmentedControl
             value={costWindow}
@@ -227,7 +226,6 @@ export function BillingView({
           </div>
         </div>
 
-        {/* Billing Hero: Left Budget Ring + 5h Burn | Right Smooth Area Chart */}
         <section
           className="bento-billing"
           style={selectedSession ? { gridTemplateColumns: "1fr" } : undefined}
@@ -310,7 +308,6 @@ export function BillingView({
           </div>
         </section>
 
-        {/* Subscription Live Quota & Reset Countdown */}
         {quotas.length > 0 && (
           <section className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className="section-head" style={{ marginBottom: 0 }}>
@@ -362,7 +359,6 @@ export function BillingView({
           </section>
         )}
 
-        {/* Prompt Cache Waste Forensics */}
         {cacheWaste && (
           <section className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div className="section-head" style={{ marginBottom: 0 }}>
@@ -458,7 +454,6 @@ export function BillingView({
           </section>
         )}
 
-        {/* Bottom Two Col: Project/Model Breakdown + Session Bloat Inspector */}
         <section
           className="bento-two"
           style={selectedSession ? { gridTemplateColumns: "1fr" } : undefined}
@@ -596,7 +591,6 @@ export function BillingView({
             )}
           </div>
 
-          {/* High-Burn Session Inspector */}
           <div className="card" style={{ minWidth: 0 }}>
             <div className="section-head" style={{ flexWrap: "wrap", gap: 8 }}>
               <span className="section-label">

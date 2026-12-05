@@ -101,7 +101,6 @@ export function MemoryQaTab({
         )}
       </div>
 
-      {/* Q&A Result: Grounded AI Answer + Verbatim Evidence */}
       {qaResult && (
         <>
           {qaResult.answer_md && (
@@ -220,7 +219,6 @@ export function MemoryQaTab({
         </>
       )}
 
-      {/* Business Topic Digests (Shown cleanly by default or beneath results) */}
       {(detail.topics?.length ?? 0) > 0 && (
         <div>
           <div className="group-caption">业务专题 · {detail.topics!.length}</div>

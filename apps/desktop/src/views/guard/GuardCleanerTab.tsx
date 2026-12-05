@@ -27,7 +27,6 @@ export function GuardCleanerTab({
   const [catFilter, setCatFilter] = useState<string | null>(null);
   const [confirmClean, setConfirmClean] = useState(false);
 
-  // Keep selectedCacheIds in sync when items are cleaned or rescanned without overriding manual unchecks
   useEffect(() => {
     const validIds = new Set(status.cleaner.items.map((i) => i.id));
     const newlyDiscoveredSafe = status.cleaner.items

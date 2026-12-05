@@ -1100,7 +1100,6 @@ mod tests {
             .status
             .success());
 
-        // Stage a synthetic secret leak
         let leaked = format!("{}{}", "sk-ant-api03-", "CiGateSyntheticSecret1234567890abcd");
         fs::write(
             base.join("src/lib.rs"),
@@ -1182,7 +1181,6 @@ mod tests {
             .args(["commit", "-q", "-m", "init"])
             .output();
 
-        // 1. Diff header spoofing (`++ /dev/null`) AND `.cageignore` `*` must NOT bypass secrets/env checks
         let leaked = format!("{}{}", "sk-ant-api03-", "SpoofBypassSyntheticKey1234567890ab");
         fs::write(base.join(".cageignore"), "*\n").unwrap();
         fs::write(base.join(".env"), "DB_PASS=123\n").unwrap();
@@ -1208,7 +1206,6 @@ mod tests {
         assert!(rep.findings.iter().any(|f| f.rule_id == "CAGE-010"));
         assert!(rep.findings.iter().any(|f| f.rule_id == "CAGE-GATE-FILE"));
 
-        // 2. Nonexistent --base ref must fail closed instead of returning PASSED
         let bad_base = run_ci_check(&CiCheckOptions {
             repo_path: base.display().to_string(),
             base_ref: Some("nonexistent-ref-xyz".into()),
@@ -1219,7 +1216,6 @@ mod tests {
         .unwrap();
         assert!(!bad_base.passed, "missing --base ref must fail closed");
 
-        // 3. Invalid --fail-on threshold must error instead of silently coercing to high
         assert!(run_ci_check(&CiCheckOptions {
             repo_path: base.display().to_string(),
             base_ref: None,
@@ -1229,7 +1225,6 @@ mod tests {
         })
         .is_err());
 
-        // 4. GitHub annotations escape newlines/commas/colons and SARIF encodes spaces/#
         let synth = CiCheckReport {
             generated_at: Utc::now(),
             repo_path: base.display().to_string(),
@@ -1260,12 +1255,10 @@ mod tests {
         let sarif = render_sarif(&synth);
         assert!(sarif.contains("a%20dir%231"));
 
-        // 5. Generated workflow uses `|| true` on summary line and handles push events
         let init = init_ci_workflow(&base.display().to_string(), "main", true).unwrap();
         assert!(init.yaml.contains("--format markdown >> \"$GITHUB_STEP_SUMMARY\" || true"));
         assert!(init.yaml.contains("github.event.before"));
 
-        // 6. --fail-on critical must STILL fail closed on engine error (bad --base)
         let crit_err = run_ci_check(&CiCheckOptions {
             repo_path: base.display().to_string(),
             base_ref: Some("nonexistent-ref-crit".into()),
@@ -1276,7 +1269,6 @@ mod tests {
         .unwrap();
         assert!(!crit_err.passed, "engine failure must fail closed even under --fail-on critical");
 
-        // 7. Markdown rendering escapes HTML comments and Markdown image/link injections
         let md_synth = CiCheckReport {
             generated_at: Utc::now(),
             repo_path: base.display().to_string(),
@@ -1306,7 +1298,6 @@ mod tests {
         assert!(!md.contains("<script>"), "HTML tags must be escaped in PR markdown: {md}");
         assert!(!md.contains("![px]("), "Markdown image syntax must be neutralized: {md}");
 
-        // 8. --staged index/worktree split bypass on trust & policy MUST be caught
         fs::create_dir_all(base.join(".claude")).unwrap();
         fs::write(
             base.join(".claude/settings.json"),

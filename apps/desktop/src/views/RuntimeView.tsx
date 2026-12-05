@@ -364,7 +364,11 @@ export function RuntimeView({
         key={diffSessionKey}
         open={Boolean(activeDiff) && !selected && !createWorktreeOpen && !activeHandoff}
         activeDiff={activeDiff}
-        onUpdateDiff={setActiveDiff}
+        onUpdateDiff={(next) => {
+          setActiveDiff((prev) =>
+            prev && prev.worktree_path === next.worktree_path ? next : prev
+          );
+        }}
         onClose={() => {
           diffSeqRef.current += 1;
           setActiveDiff(null);

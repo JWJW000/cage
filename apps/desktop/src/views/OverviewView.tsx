@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ArrowRight, ShieldCheck, Wrench } from "lucide-react";
 import { InlineMeter } from "../components/charts/InlineMeter";
 import { RingGauge } from "../components/charts/RingGauge";
@@ -85,18 +85,21 @@ export function OverviewView({
   const [activeHandoff, setActiveHandoff] = useState<SessionHandoffReport | null>(null);
   const [handoffTarget, setHandoffTarget] = useState("codex");
   const [loadingHandoff, setLoadingHandoff] = useState(false);
+  const handoffSeqRef = useRef(0);
 
   const openHandoffDrawer = async (sessionRef: string, preferredTarget = handoffTarget) => {
     if (!onGenerateHandoff) return;
+    const seq = ++handoffSeqRef.current;
     setLoadingHandoff(true);
     try {
       const rep = await onGenerateHandoff(sessionRef, preferredTarget);
+      if (handoffSeqRef.current !== seq) return;
       if (rep) {
         setActiveHandoff(rep);
         setHandoffTarget(rep.target_agent);
       }
     } finally {
-      setLoadingHandoff(false);
+      if (handoffSeqRef.current === seq) setLoadingHandoff(false);
     }
   };
 
@@ -473,7 +476,11 @@ export function OverviewView({
             setHandoffTarget(next);
             openHandoffDrawer(activeHandoff.session_id, next);
           }}
-          onClose={() => setActiveHandoff(null)}
+          onClose={() => {
+            handoffSeqRef.current += 1;
+            setActiveHandoff(null);
+            setLoadingHandoff(false);
+          }}
           onCopy={onCopy}
           onSaveHandoff={onSaveHandoff}
           onResumeSession={onResumeSession}

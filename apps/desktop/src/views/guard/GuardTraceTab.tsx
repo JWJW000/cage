@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Activity, AlertTriangle, RefreshCw } from "lucide-react";
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
@@ -28,11 +28,17 @@ export function GuardTraceTab({
   onDisableMcpByName,
   onSwitchToGuardTab,
 }: GuardTraceTabProps) {
-  const [traceHours, setTraceHours] = useState<number>(24);
+  const [traceHours, setTraceHours] = useState<number>(toolTrace?.hours_window ?? 24);
   const [traceServerFilter, setTraceServerFilter] = useState<string>("all");
   const [traceStatusFilter, setTraceStatusFilter] = useState<"all" | "ok" | "error" | "blocked">("all");
   const [traceQuery, setTraceQuery] = useState<string>("");
   const [resettingLoop, setResettingLoop] = useState(false);
+
+  useEffect(() => {
+    if (toolTrace?.hours_window) {
+      setTraceHours(toolTrace.hours_window);
+    }
+  }, [toolTrace?.hours_window]);
 
   const traceServerOptions = useMemo(() => {
     const servers = new Set<string>();
@@ -47,10 +53,15 @@ export function GuardTraceTab({
     ];
   }, [toolTrace?.recent_events]);
 
+  const effectiveServerFilter =
+    traceServerOptions.length > 2 && traceServerOptions.some((o) => o.value === traceServerFilter)
+      ? traceServerFilter
+      : "all";
+
   const filteredTraceEvents = useMemo(() => {
     const q = traceQuery.trim().toLowerCase();
     return (toolTrace?.recent_events ?? []).filter((ev) => {
-      if (traceServerFilter !== "all" && ev.server !== traceServerFilter) return false;
+      if (effectiveServerFilter !== "all" && ev.server !== effectiveServerFilter) return false;
       if (traceStatusFilter !== "all" && ev.status !== traceStatusFilter) return false;
       if (!q) return true;
       return (
@@ -60,7 +71,7 @@ export function GuardTraceTab({
         ev.excerpt.toLowerCase().includes(q)
       );
     });
-  }, [toolTrace?.recent_events, traceServerFilter, traceStatusFilter, traceQuery]);
+  }, [toolTrace?.recent_events, effectiveServerFilter, traceStatusFilter, traceQuery]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -257,7 +268,7 @@ export function GuardTraceTab({
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
               {traceServerOptions.length > 2 && (
                 <MacPopUpButton
-                  value={traceServerFilter}
+                  value={effectiveServerFilter}
                   options={traceServerOptions}
                   onChange={setTraceServerFilter}
                 />

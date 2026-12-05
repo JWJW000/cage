@@ -276,19 +276,27 @@ export function WorkspaceDietCard({
                               className="btn sm"
                               disabled={applyingIgnore}
                               onClick={async () => {
+                                const targetPath = detail.summary.path;
+                                const seq = ++dietSeqRef.current;
                                 setApplyingIgnore(true);
                                 try {
                                   await onApplyClaudeIgnoreDiet(
-                                    detail.summary.path,
+                                    targetPath,
                                     dietReport.suggested_claudeignore_patterns
                                   );
                                   const refreshed = await onAnalyzeContextDiet(
-                                    detail.summary.path,
+                                    targetPath,
                                     dietAgent === "all" ? null : dietAgent
                                   );
-                                  if (refreshed) setDietReport(refreshed);
+                                  if (
+                                    dietSeqRef.current === seq &&
+                                    projectRef.current === targetPath &&
+                                    refreshed
+                                  ) {
+                                    setDietReport(refreshed);
+                                  }
                                 } finally {
-                                  setApplyingIgnore(false);
+                                  if (dietSeqRef.current === seq) setApplyingIgnore(false);
                                 }
                               }}
                             >
@@ -405,16 +413,27 @@ export function WorkspaceDietCard({
                               className="btn ghost sm"
                               style={{ color: "var(--coral)" }}
                               onClick={async () => {
+                                const targetPath = detail.summary.path;
+                                const seq = ++dietSeqRef.current;
                                 await onDisableMcpByName(m.name, m.source_id);
+                                if (dietSeqRef.current !== seq || projectRef.current !== targetPath) {
+                                  return;
+                                }
                                 setDietLoading(true);
                                 try {
                                   const refreshed = await onAnalyzeContextDiet(
-                                    detail.summary.path,
+                                    targetPath,
                                     dietAgent === "all" ? null : dietAgent
                                   );
-                                  if (refreshed) setDietReport(refreshed);
+                                  if (
+                                    dietSeqRef.current === seq &&
+                                    projectRef.current === targetPath &&
+                                    refreshed
+                                  ) {
+                                    setDietReport(refreshed);
+                                  }
                                 } finally {
-                                  setDietLoading(false);
+                                  if (dietSeqRef.current === seq) setDietLoading(false);
                                 }
                               }}
                             >
@@ -459,18 +478,26 @@ export function WorkspaceDietCard({
                             className="btn ghost sm"
                             disabled={applyingIgnore}
                             onClick={async () => {
+                              const targetPath = detail.summary.path;
+                              const seq = ++dietSeqRef.current;
                               setApplyingIgnore(true);
                               try {
-                                await onApplyClaudeIgnoreDiet(detail.summary.path, [
+                                await onApplyClaudeIgnoreDiet(targetPath, [
                                   lf.suggested_pattern,
                                 ]);
                                 const refreshed = await onAnalyzeContextDiet(
-                                  detail.summary.path,
+                                  targetPath,
                                   dietAgent === "all" ? null : dietAgent
                                 );
-                                if (refreshed) setDietReport(refreshed);
+                                if (
+                                  dietSeqRef.current === seq &&
+                                  projectRef.current === targetPath &&
+                                  refreshed
+                                ) {
+                                  setDietReport(refreshed);
+                                }
                               } finally {
-                                setApplyingIgnore(false);
+                                if (dietSeqRef.current === seq) setApplyingIgnore(false);
                               }
                             }}
                           >

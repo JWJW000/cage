@@ -24,7 +24,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
     orphans,
     pendingApprovals,
     selectedProjectPath,
-    cancelPendingConfigSave,
+    flushPendingConfigSave,
     setStatus,
     setOrphans,
     setAttentionEvents,
@@ -636,7 +636,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         return true;
       }
       if (!IS_TAURI) return false;
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const nextCfg = await invoke<CageConfig>("upsert_launch_preset_cmd", { preset });
         setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
@@ -647,7 +647,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         return false;
       }
     },
-    [cancelPendingConfigSave, showToast]
+    [flushPendingConfigSave, showToast]
   );
 
   const handleDeleteLaunchPreset = useCallback(
@@ -669,7 +669,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const nextCfg = await invoke<CageConfig>("delete_launch_preset_cmd", { name });
         setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
@@ -678,7 +678,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`删除预设失败：${String(e)}`, "err");
       }
     },
-    [cancelPendingConfigSave, showToast]
+    [flushPendingConfigSave, showToast]
   );
 
   return {

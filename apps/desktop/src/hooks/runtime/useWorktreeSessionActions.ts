@@ -438,6 +438,12 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
     [showToast]
   );
 
+  const handleCloseReplay = useCallback(() => {
+    replaySeqRef.current += 1;
+    setLoadingReplay(false);
+    setActiveReplay(null);
+  }, [setActiveReplay, setLoadingReplay]);
+
   const handleJumpToSessionReplay = useCallback(
     (sessionId: string) => {
       setRuntimeSubTab("sessions");
@@ -456,6 +462,7 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
     handleCreateWorktree,
     handleSearchSessions,
     handleReplaySession,
+    handleCloseReplay,
     handleExportSession,
     handleJumpToSessionReplay,
   };

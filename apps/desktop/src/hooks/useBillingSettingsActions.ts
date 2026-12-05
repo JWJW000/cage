@@ -31,7 +31,9 @@ export interface BillingSettingsActionsDeps {
   allCostReport: CostReport | null;
   configSaveTimer: MutableRefObject<number | null>;
   configWriteSeqRef: MutableRefObject<number>;
-  cancelPendingConfigSave: () => void;
+  configSaveInFlightCountRef: MutableRefObject<number>;
+  pendingConfigDraftRef: MutableRefObject<CageConfig | null>;
+  flushPendingConfigSave: () => Promise<void>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCostWindow: Dispatch<SetStateAction<string>>;
   setAllCostReport: Dispatch<SetStateAction<CostReport | null>>;
@@ -54,7 +56,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     allCostReport,
     configSaveTimer,
     configWriteSeqRef,
-    cancelPendingConfigSave,
+    configSaveInFlightCountRef,
+    pendingConfigDraftRef,
+    flushPendingConfigSave,
     setStatus,
     setCostWindow,
     setAllCostReport,
@@ -236,11 +240,13 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
   const handleSaveConfig = useCallback(
     (next: CageConfig) => {
       const seq = ++configWriteSeqRef.current;
+      pendingConfigDraftRef.current = next;
       setStatus((prev) => (prev ? { ...prev, config: next } : prev));
       if (configSaveTimer.current) window.clearTimeout(configSaveTimer.current);
       if (IS_DEMO) {
         configSaveTimer.current = window.setTimeout(() => {
           configSaveTimer.current = null;
+          pendingConfigDraftRef.current = null;
           if (configWriteSeqRef.current === seq) {
             showToast("已更新偏好配置");
           }
@@ -249,6 +255,8 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       }
       configSaveTimer.current = window.setTimeout(async () => {
         configSaveTimer.current = null;
+        pendingConfigDraftRef.current = null;
+        configSaveInFlightCountRef.current += 1;
         try {
           const saved = await invoke<CageConfig>("update_config", { config: next });
           if (configWriteSeqRef.current === seq) {
@@ -266,10 +274,15 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
               })
               .catch(() => {});
           }
+        } finally {
+          configSaveInFlightCountRef.current = Math.max(
+            0,
+            configSaveInFlightCountRef.current - 1
+          );
         }
       }, 350);
     },
-    [showToast]
+    [configSaveInFlightCountRef, configSaveTimer, configWriteSeqRef, pendingConfigDraftRef, setStatus, showToast]
   );
 
 
@@ -364,7 +377,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return true;
       }
       if (!IS_TAURI) return false;
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const cfg = await invoke<CageConfig>("upsert_model_pricing_override", {
           overrideEntry: entry,
@@ -378,7 +391,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return false;
       }
     },
-    [cancelPendingConfigSave, refresh, showToast]
+    [flushPendingConfigSave, refresh, showToast]
   );
 
 
@@ -402,7 +415,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const cfg = await invoke<CageConfig>("delete_model_pricing_override", { modelPattern });
         setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
@@ -412,7 +425,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         showToast(`删除定价失败：${String(e)}`, "err");
       }
     },
-    [cancelPendingConfigSave, refresh, showToast]
+    [flushPendingConfigSave, refresh, showToast]
   );
 
 
@@ -482,7 +495,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         };
       }
       if (!IS_TAURI) return null;
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const res = await invoke<LocalImportResult>("import_local_llm_sources", { picks });
         setStatus((prev) => (prev ? { ...prev, config: res.config } : prev));
@@ -498,7 +511,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return null;
       }
     },
-    [cancelPendingConfigSave, showToast, status]
+    [flushPendingConfigSave, showToast, status]
   );
 
 

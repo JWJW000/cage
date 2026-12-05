@@ -22,7 +22,7 @@ export interface RuntimeActionsDeps {
   pendingApprovals: PendingApprovalRequest[];
   worktreeRadar: WorktreeRadarReport | null;
   selectedProjectPath: string;
-  cancelPendingConfigSave: () => void;
+  flushPendingConfigSave: () => Promise<void>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setOrphans: Dispatch<SetStateAction<OrphanProcess[]>>;
   setAttentionEvents: Dispatch<SetStateAction<AttentionEvent[]>>;

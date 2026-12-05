@@ -28,6 +28,7 @@ export interface MemoryActionsDeps {
   status: StatusSnapshot | null;
   selectedProjectPath: string;
   selectedProjectPathRef: MutableRefObject<string>;
+  memoryLoadSeqRef: MutableRefObject<number>;
   memoryDetail: ProjectMemoryDetail | null;
   setSelectedProjectPath: Dispatch<SetStateAction<string>>;
   setMemoryDetail: Dispatch<SetStateAction<ProjectMemoryDetail | null>>;
@@ -45,6 +46,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
     status,
     selectedProjectPath,
     selectedProjectPathRef,
+    memoryLoadSeqRef,
     memoryDetail,
     setSelectedProjectPath,
     setMemoryDetail,
@@ -59,6 +61,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
 
   const demoUndoSnapshotsRef = useRef<Record<string, ProjectMemoryDetail>>({});
   const inFlightRef = useRef<Set<string>>(new Set());
+  const distillInFlightCountRef = useRef(0);
+  const gitHookInFlightCountRef = useRef(0);
 
   const recomputeDemoDetail = useCallback((d: ProjectMemoryDetail): ProjectMemoryDetail => {
     const active = d.facts.filter((f) => !f.dismissed);
@@ -183,12 +187,14 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
     const opKey = `distill:${targetProj}`;
     if (inFlightRef.current.has(opKey)) return;
     inFlightRef.current.add(opKey);
+    distillInFlightCountRef.current += 1;
+    const loadSeq = ++memoryLoadSeqRef.current;
     setDistilling(true);
     try {
       const updated = await invoke<ProjectMemoryDetail>("distill_project_memory", {
         projectPath: targetProj,
       });
-      if (selectedProjectPathRef.current === targetProj) {
+      if (selectedProjectPathRef.current === targetProj && memoryLoadSeqRef.current === loadSeq) {
         setMemoryDetail(updated);
       }
       showToast("AI 深度提炼与语义验真已完成，结果已缓存到本地");
@@ -196,9 +202,12 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       showToast(`AI 提炼失败：${String(e)}`, "err");
     } finally {
       inFlightRef.current.delete(opKey);
-      setDistilling(false);
+      distillInFlightCountRef.current = Math.max(0, distillInFlightCountRef.current - 1);
+      if (distillInFlightCountRef.current === 0) {
+        setDistilling(false);
+      }
     }
-  }, [selectedProjectPath, selectedProjectPathRef, showToast]);
+  }, [memoryLoadSeqRef, selectedProjectPath, selectedProjectPathRef, setDistilling, setMemoryDetail, showToast]);
 
 
   const handleRemoveMemoryLine = useCallback(
@@ -1220,6 +1229,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       const opKey = `git-hook:${targetProj}`;
       if (inFlightRef.current.has(opKey)) return;
       inFlightRef.current.add(opKey);
+      gitHookInFlightCountRef.current += 1;
       setTogglingGitHook(true);
       try {
         const res = install
@@ -1241,10 +1251,13 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         showToast(`操作 Git 钩子失败：${String(e)}`, "err");
       } finally {
         inFlightRef.current.delete(opKey);
-        setTogglingGitHook(false);
+        gitHookInFlightCountRef.current = Math.max(0, gitHookInFlightCountRef.current - 1);
+        if (gitHookInFlightCountRef.current === 0) {
+          setTogglingGitHook(false);
+        }
       }
     },
-    [selectedProjectPath, selectedProjectPathRef, showToast]
+    [selectedProjectPath, selectedProjectPathRef, setGitHookStatus, setTogglingGitHook, showToast]
   );
 
 

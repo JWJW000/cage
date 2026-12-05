@@ -30,6 +30,7 @@ import type {
   ApprovalBridgeHealth,
   AttentionEvent,
   CacheWasteReport,
+  CageConfig,
   CageMcpStatusOverview,
   CostReport,
   DashboardBundle,
@@ -243,10 +244,13 @@ export function MainApp({
   const toastTimer = useRef<number | null>(null);
   const configSaveTimer = useRef<number | null>(null);
   const configWriteSeqRef = useRef(0);
+  const configSaveInFlightCountRef = useRef(0);
+  const pendingConfigDraftRef = useRef<CageConfig | null>(null);
   const memoryLoadSeqRef = useRef(0);
   const traceSeqRef = useRef(0);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const refreshInFlightRef = useRef(false);
+  const queuedRefreshRef = useRef<{ silent: boolean; forceRefresh: boolean } | null>(null);
   const doctorLoadedRef = useRef(false);
   const traceHoursRef = useRef(24);
   const selectedProjectPathRef = useRef(selectedProjectPath);
@@ -286,12 +290,29 @@ export function MainApp({
     []
   );
 
-  const cancelPendingConfigSave = useCallback(() => {
+  const flushPendingConfigSave = useCallback(async () => {
     if (configSaveTimer.current) {
       window.clearTimeout(configSaveTimer.current);
       configSaveTimer.current = null;
     }
-    configWriteSeqRef.current += 1;
+    const draft = pendingConfigDraftRef.current;
+    pendingConfigDraftRef.current = null;
+    if (draft && !IS_DEMO && IS_TAURI) {
+      const seq = ++configWriteSeqRef.current;
+      configSaveInFlightCountRef.current += 1;
+      try {
+        const saved = await invoke<CageConfig>("update_config", { config: draft });
+        if (configWriteSeqRef.current === seq) {
+          setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+        }
+      } catch {
+        // Best-effort flush before targeted config mutation
+      } finally {
+        configSaveInFlightCountRef.current = Math.max(0, configSaveInFlightCountRef.current - 1);
+      }
+    } else {
+      configWriteSeqRef.current += 1;
+    }
   }, []);
 
   const loadProjectMemory = useCallback(
@@ -333,14 +354,25 @@ export function MainApp({
         return;
       }
       if (!IS_TAURI) return;
-      if (refreshInFlightRef.current) return;
+      if (refreshInFlightRef.current) {
+        const prev = queuedRefreshRef.current;
+        queuedRefreshRef.current = {
+          silent: prev ? prev.silent && silent : silent,
+          forceRefresh: prev ? prev.forceRefresh || forceRefresh : forceRefresh,
+        };
+        return;
+      }
       refreshInFlightRef.current = true;
       if (!silent) setRefreshing(true);
       const seqBefore = configWriteSeqRef.current;
+      const traceSeqBefore = traceSeqRef.current;
       try {
         const bundle = await invoke<DashboardBundle>("get_dashboard_bundle", { forceRefresh });
         setStatus((prev) =>
-          prev && (configSaveTimer.current !== null || configWriteSeqRef.current !== seqBefore)
+          prev &&
+          (configSaveTimer.current !== null ||
+            configSaveInFlightCountRef.current > 0 ||
+            configWriteSeqRef.current !== seqBefore)
             ? { ...bundle.status, config: prev.config }
             : bundle.status
         );
@@ -350,8 +382,21 @@ export function MainApp({
         setOrphans(bundle.orphans);
         setLiveSessions(bundle.live_sessions);
         setQuotas(bundle.quotas);
-        setToolTrace(bundle.tool_trace);
-        setLoopAlerts(bundle.tool_trace.loop_alerts ?? []);
+        if (traceHoursRef.current === 24 && traceSeqRef.current === traceSeqBefore) {
+          setToolTrace(bundle.tool_trace);
+          setLoopAlerts(bundle.tool_trace.loop_alerts ?? []);
+        } else if (traceHoursRef.current !== 24 && viewRef.current === "guard") {
+          const customHours = traceHoursRef.current;
+          const tSeq = ++traceSeqRef.current;
+          invoke<ToolTraceReport>("get_tool_trace_summary", { hours: customHours, limit: 60 })
+            .then((rep) => {
+              if (traceSeqRef.current === tSeq && traceHoursRef.current === customHours) {
+                setToolTrace(rep);
+                setLoopAlerts(rep.loop_alerts ?? []);
+              }
+            })
+            .catch(() => {});
+        }
         setDoctorReport(bundle.doctor);
         doctorLoadedRef.current = true;
         setApprovalBridge(bundle.approval_bridge);
@@ -369,6 +414,11 @@ export function MainApp({
       } finally {
         refreshInFlightRef.current = false;
         if (!silent) setRefreshing(false);
+        const queued = queuedRefreshRef.current;
+        if (queued) {
+          queuedRefreshRef.current = null;
+          void refresh(queued.silent, queued.forceRefresh);
+        }
       }
     },
     [showToast]
@@ -402,6 +452,7 @@ export function MainApp({
     status,
     selectedProjectPath,
     selectedProjectPathRef,
+    memoryLoadSeqRef,
     memoryDetail,
     setSelectedProjectPath,
     setMemoryDetail,
@@ -464,7 +515,7 @@ export function MainApp({
     selectedProjectPath,
     traceHoursRef,
     traceSeqRef,
-    cancelPendingConfigSave,
+    flushPendingConfigSave,
     setStatus,
     setCageMcpStatus,
     setRegisteringCageMcp,
@@ -522,6 +573,7 @@ export function MainApp({
     handleCreateWorktree,
     handleSearchSessions,
     handleReplaySession,
+    handleCloseReplay,
     handleExportSession,
     handleJumpToSessionReplay,
     handleListCheckpoints,
@@ -537,7 +589,7 @@ export function MainApp({
     pendingApprovals,
     worktreeRadar,
     selectedProjectPath,
-    cancelPendingConfigSave,
+    flushPendingConfigSave,
     setStatus,
     setOrphans,
     setAttentionEvents,
@@ -582,7 +634,9 @@ export function MainApp({
     allCostReport,
     configSaveTimer,
     configWriteSeqRef,
-    cancelPendingConfigSave,
+    configSaveInFlightCountRef,
+    pendingConfigDraftRef,
+    flushPendingConfigSave,
     setStatus,
     setCostWindow,
     setAllCostReport,
@@ -928,7 +982,7 @@ export function MainApp({
                       activeReplay={activeReplay}
                       loadingReplay={loadingReplay}
                       onReplaySession={handleReplaySession}
-                      onCloseReplay={() => setActiveReplay(null)}
+                      onCloseReplay={handleCloseReplay}
                       onExportSession={handleExportSession}
                       onGenerateHandoff={handleGenerateSessionHandoff}
                       onSaveHandoff={handleSaveSessionHandoff}

@@ -20,7 +20,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
     selectedProjectPath,
     traceHoursRef,
     traceSeqRef,
-    cancelPendingConfigSave,
+    flushPendingConfigSave,
     setStatus,
     setGuardVerdict,
     setDoctorReport,
@@ -203,7 +203,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已更新规则 ${ruleId} 策略`);
         return;
       }
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const rules = await invoke<GuardRuleInfo[]>("update_guard_rule_mode", { ruleId, mode });
         const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
@@ -215,7 +215,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`更新规则失败：${String(e)}`, "err");
       }
     },
-    [cancelPendingConfigSave, showToast]
+    [flushPendingConfigSave, showToast]
   );
 
   const handleAddCustomRule = useCallback(
@@ -236,7 +236,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已添加自定义规则「${nextRule.name}」`);
         return true;
       }
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const rules = await invoke<GuardRuleInfo[]>("create_custom_guard_rule", {
           name,
@@ -255,7 +255,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         return false;
       }
     },
-    [cancelPendingConfigSave, showToast]
+    [flushPendingConfigSave, showToast]
   );
 
   const handleDeleteCustomRule = useCallback(
@@ -269,7 +269,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已删除规则 ${ruleId}`);
         return;
       }
-      cancelPendingConfigSave();
+      await flushPendingConfigSave();
       try {
         const rules = await invoke<GuardRuleInfo[]>("remove_custom_guard_rule", { ruleId });
         const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
@@ -281,7 +281,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`删除规则失败：${String(e)}`, "err");
       }
     },
-    [cancelPendingConfigSave, showToast]
+    [flushPendingConfigSave, showToast]
   );
 
   const handleAutoFix = useCallback(

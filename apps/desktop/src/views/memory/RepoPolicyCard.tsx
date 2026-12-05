@@ -64,10 +64,13 @@ export function RepoPolicyCard({
   const projectRef = useRef(detail.summary.path);
   projectRef.current = detail.summary.path;
   const policySeqRef = useRef(0);
+  const policyCheckSeqRef = useRef(0);
 
   useEffect(() => {
     policySeqRef.current += 1;
+    policyCheckSeqRef.current += 1;
     setPolicyLoading(false);
+    setCheckingPolicy(false);
     setPolicyReport(null);
     setPolicyCheckResult(null);
     setConfirmRevokePolicy(false);
@@ -395,6 +398,8 @@ export function RepoPolicyCard({
                 className="btn primary sm"
                 disabled={policyLoading}
                 onClick={async () => {
+                  const targetPath = detail.summary.path;
+                  const seq = ++policySeqRef.current;
                   setPolicyLoading(true);
                   try {
                     const parseList = (s: string) =>
@@ -407,7 +412,7 @@ export function RepoPolicyCard({
                       return s.trim() && Number.isFinite(n) && n > 0 ? n : null;
                     };
                     const res = await onWriteRepoPolicy(
-                      detail.summary.path,
+                      targetPath,
                       {
                         sandbox_profile: policySandboxDraft,
                         env_policy: policyEnvDraft,
@@ -424,12 +429,12 @@ export function RepoPolicyCard({
                       Boolean(policyReport?.exists),
                       true
                     );
-                    if (res) {
+                    if (policySeqRef.current === seq && projectRef.current === targetPath && res) {
                       setPolicyReport(res);
                       setShowCustomPolicyForm(false);
                     }
                   } finally {
-                    setPolicyLoading(false);
+                    if (policySeqRef.current === seq) setPolicyLoading(false);
                   }
                 }}
               >
@@ -499,17 +504,25 @@ export function RepoPolicyCard({
                   (!policySimCmd.trim() && !policySimWrite.trim() && !policySimMcp.trim())
                 }
                 onClick={async () => {
+                  const targetPath = detail.summary.path;
+                  const seq = ++policyCheckSeqRef.current;
                   setCheckingPolicy(true);
                   try {
                     const rep = await onCheckRepoPolicy(
-                      detail.summary.path,
+                      targetPath,
                       policySimCmd.trim() || undefined,
                       policySimWrite.trim() || undefined,
                       policySimMcp.trim() || undefined
                     );
-                    if (rep) setPolicyCheckResult(rep);
+                    if (
+                      policyCheckSeqRef.current === seq &&
+                      projectRef.current === targetPath &&
+                      rep
+                    ) {
+                      setPolicyCheckResult(rep);
+                    }
                   } finally {
-                    setCheckingPolicy(false);
+                    if (policyCheckSeqRef.current === seq) setCheckingPolicy(false);
                   }
                 }}
               >

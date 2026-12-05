@@ -22,7 +22,7 @@ export interface SecurityActionsDeps {
   selectedProjectPath: string;
   traceHoursRef: MutableRefObject<number>;
   traceSeqRef: MutableRefObject<number>;
-  cancelPendingConfigSave: () => void;
+  flushPendingConfigSave: () => Promise<void>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCageMcpStatus: Dispatch<SetStateAction<CageMcpStatusOverview | null>>;
   setRegisteringCageMcp: Dispatch<SetStateAction<boolean>>;

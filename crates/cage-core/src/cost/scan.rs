@@ -1,0 +1,948 @@
+use super::parsers_cli::{
+    is_dsh_session_file, parse_alma_sqlite, parse_claude_jsonl, parse_codex_jsonl,
+    parse_dsh_session, parse_gemini_cli_json, parse_omp_jsonl, parse_opencode_legacy_json,
+    parse_opencode_sqlite, parse_openmausbot_jsonl, parse_workbuddy_jsonl, parse_zcode_jsonl,
+};
+use super::parsers_ide::{
+    parse_aider_history_md, parse_aider_jsonl, parse_antigravity, parse_cline_like_tasks_dir,
+    parse_cursor_jsonl, parse_cursor_sqlite, parse_magpie_usage_jsonl,
+};
+use super::UsageEvent;
+use crate::config::CageConfig;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+use walkdir::WalkDir;
+
+#[derive(Clone)]
+pub(super) struct CachedJsonlFile {
+    mtime: Option<SystemTime>,
+    len: u64,
+    extra_mtime: Option<SystemTime>,
+    extra_len: u64,
+    events: Vec<UsageEvent>,
+}
+
+pub(super) static JSONL_EVENT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
+
+
+#[derive(Default, Clone)]
+pub struct CostScanPaths {
+    pub home_dir: Option<PathBuf>,
+    pub claude_dir: Option<PathBuf>,
+    pub codex_dir: Option<PathBuf>,
+    pub omp_dirs: Vec<PathBuf>,
+    pub alma_dbs: Vec<PathBuf>,
+    pub dsh_dir: Option<PathBuf>,
+    pub cue_dir: Option<PathBuf>,
+    pub zcode_dir: Option<PathBuf>,
+    pub workbuddy_dir: Option<PathBuf>,
+    pub openmausbot_dir: Option<PathBuf>,
+    pub opencode_db: Option<PathBuf>,
+    pub opencode_legacy_dir: Option<PathBuf>,
+    pub gemini_dir: Option<PathBuf>,
+    pub cursor_dbs: Vec<PathBuf>,
+    pub cursor_log_dirs: Vec<PathBuf>,
+    pub antigravity_db: Option<PathBuf>,
+    pub antigravity_brain_dir: Option<PathBuf>,
+    pub antigravity_app_dir: Option<PathBuf>,
+    pub cline_task_dirs: Vec<PathBuf>,
+    pub roo_task_dirs: Vec<PathBuf>,
+    pub aider_history_files: Vec<PathBuf>,
+    pub aider_log_dirs: Vec<PathBuf>,
+    pub magpie_usage: Option<PathBuf>,
+}
+
+pub(super) fn expand_tilde_path(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(trimmed)
+    }
+}
+
+pub(super) fn find_git_root_up(start: &Path, max_levels: usize) -> Option<PathBuf> {
+    let mut cur = start.to_path_buf();
+    for _ in 0..=max_levels {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    None
+}
+
+impl CostScanPaths {
+    pub fn from_home(home: &Path) -> Self {
+        Self::from_home_with_config(home, &CageConfig::default(), &[])
+    }
+
+    pub fn from_home_with_config(home: &Path, cfg: &CageConfig, extra_roots: &[PathBuf]) -> Self {
+        let canon_home = std::fs::canonicalize(home).ok();
+        let alma_dbs: Vec<PathBuf> = [
+            "Library/Application Support/alma/chat_threads.db",
+            ".config/alma/chat_threads.db",
+            ".local/share/alma/chat_threads.db",
+        ]
+        .into_iter()
+        .filter_map(|rel| crate::system::resolve_confined_home_sqlite_db(home, Path::new(rel)))
+        .collect();
+
+        // Cursor state.vscdb (globalStorage + bounded workspaceStorage)
+        let mut cursor_dbs: Vec<PathBuf> = Vec::new();
+        let mut cursor_seen: HashSet<PathBuf> = HashSet::new();
+        let mut push_confined_cursor_db = |db_canon: PathBuf| {
+            if cursor_seen.insert(db_canon.clone()) {
+                cursor_dbs.push(db_canon);
+            }
+        };
+        for base_rel in [
+            "Library/Application Support/Cursor/User",
+            ".config/Cursor/User",
+        ] {
+            let global_rel = PathBuf::from(base_rel)
+                .join("globalStorage")
+                .join("state.vscdb");
+            if let Some(canon_db) = crate::system::resolve_confined_home_sqlite_db(home, &global_rel)
+            {
+                push_confined_cursor_db(canon_db);
+            }
+            if let Some(ref ch) = canon_home {
+                let ws_storage_raw = home.join(base_rel).join("workspaceStorage");
+                if let Some(canon_ws) =
+                    crate::system::confined_non_symlink_under(home, &ws_storage_raw, true)
+                {
+                    if let Ok(rd) = std::fs::read_dir(&canon_ws) {
+                        for entry in rd.flatten().take(50) {
+                            let candidate = entry.path().join("state.vscdb");
+                            if let Some(canon_db) =
+                                crate::system::confined_non_symlink_under(&canon_ws, &candidate, false)
+                            {
+                                if crate::system::sqlite_sidecars_safe(&canon_db, ch) {
+                                    push_confined_cursor_db(canon_db);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cursor_log_dirs = Vec::new();
+        if let Some(canon_cursor) =
+            crate::system::confined_non_symlink_under(home, &home.join(".cursor"), true)
+        {
+            cursor_log_dirs.push(canon_cursor);
+        }
+
+        // Cline & Roo Code task directories across VS Code / IDE hosts
+        let mut cline_task_dirs = Vec::new();
+        let mut roo_task_dirs = Vec::new();
+        let hosts = [
+            "Code",
+            "Code - Insiders",
+            "Cursor",
+            "Windsurf",
+            "Antigravity",
+            "VSCodium",
+        ];
+        for app_base in [
+            home.join("Library").join("Application Support"),
+            home.join(".config"),
+        ] {
+            for host in hosts {
+                let gs = app_base.join(host).join("User").join("globalStorage");
+                let cline_tasks = gs.join("saoudrizwan.claude-dev").join("tasks");
+                if let Some(canon) =
+                    crate::system::confined_non_symlink_under(home, &cline_tasks, true)
+                {
+                    cline_task_dirs.push(canon);
+                }
+                let roo_tasks = gs.join("rooveterinaryinc.roo-cline").join("tasks");
+                if let Some(canon) =
+                    crate::system::confined_non_symlink_under(home, &roo_tasks, true)
+                {
+                    roo_task_dirs.push(canon);
+                }
+            }
+        }
+
+        // Aider .aider.chat.history.md discovery (home, extra_roots + git parents, memory_watch_roots, trusted_dirs, dev roots)
+        let mut aider_history_files = Vec::new();
+        let mut aider_seen: HashSet<PathBuf> = HashSet::new();
+        let mut push_aider_dir = |dir: PathBuf| {
+            let candidate = dir.join(".aider.chat.history.md");
+            if let Some(canon) =
+                crate::system::confined_non_symlink_under(&dir, &candidate, false)
+            {
+                if aider_seen.insert(canon.clone()) {
+                    aider_history_files.push(canon);
+                }
+            }
+        };
+
+        push_aider_dir(home.to_path_buf());
+
+        for root in extra_roots {
+            push_aider_dir(root.clone());
+            if let Some(git_root) = find_git_root_up(root, 5) {
+                push_aider_dir(git_root);
+            }
+        }
+
+        for r in &cfg.memory_watch_roots {
+            let pb = expand_tilde_path(r, home);
+            push_aider_dir(pb.clone());
+            if let Ok(rd) = std::fs::read_dir(&pb) {
+                for entry in rd.flatten().take(40) {
+                    if let Some(sub) =
+                        crate::system::confined_non_symlink_under(&pb, &entry.path(), true)
+                    {
+                        push_aider_dir(sub);
+                    }
+                }
+            }
+        }
+
+        for r in &cfg.trusted_dirs {
+            let pb = expand_tilde_path(r, home);
+            push_aider_dir(pb);
+        }
+
+        for parent_name in ["workPlace", "workSpace", "Projects", "Developer", "workspace", "code"] {
+            let parent = home.join(parent_name);
+            if let Some(canon_parent) =
+                crate::system::confined_non_symlink_under(home, &parent, true)
+            {
+                if let Ok(rd) = std::fs::read_dir(&canon_parent) {
+                    for entry in rd.flatten().take(40) {
+                        let p = entry.path();
+                        let fname = entry.file_name().to_string_lossy().into_owned();
+                        if !fname.starts_with('.') {
+                            if let Some(sub) =
+                                crate::system::confined_non_symlink_under(&canon_parent, &p, true)
+                            {
+                                push_aider_dir(sub);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also discover ~/.aider* log dirs and ~/.aider*.history.md files
+        let mut aider_log_dirs = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(home) {
+            for entry in rd.flatten() {
+                let fname = entry.file_name().to_string_lossy().into_owned();
+                if !fname.starts_with(".aider") || fname.starts_with(".aider.tags.cache") {
+                    continue;
+                }
+                let p = entry.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if let Some(canon) = crate::system::confined_non_symlink_under(home, &p, true) {
+                        aider_log_dirs.push(canon);
+                    }
+                } else if meta.is_file()
+                    && (fname.ends_with(".history.md") || fname.ends_with(".jsonl"))
+                {
+                    if let Some(canon) = crate::system::confined_non_symlink_under(home, &p, false)
+                    {
+                        if aider_seen.insert(canon.clone()) {
+                            aider_history_files.push(canon);
+                        }
+                    }
+                }
+            }
+        }
+
+        let ag_app_dir = [
+            home.join("Library")
+                .join("Application Support")
+                .join("Antigravity"),
+            home.join(".config").join("Antigravity"),
+        ]
+        .into_iter()
+        .find_map(|p| crate::system::confined_non_symlink_under(home, &p, true));
+
+        Self {
+            home_dir: Some(home.to_path_buf()),
+            claude_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".claude").join("projects"),
+                true,
+            ),
+            codex_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".codex").join("sessions"),
+                true,
+            ),
+            omp_dirs: [
+                home.join(".omp").join("agent").join("sessions"),
+                home.join(".pi").join("agent").join("sessions"),
+            ]
+            .into_iter()
+            .filter_map(|p| crate::system::confined_non_symlink_under(home, &p, true))
+            .collect(),
+            alma_dbs,
+            dsh_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".dsh").join("sessions"),
+                true,
+            ),
+            cue_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".cue-dsh").join("sessions"),
+                true,
+            ),
+            zcode_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".zcode").join("cli").join("rollout"),
+                true,
+            ),
+            workbuddy_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".workbuddy-ai").join("projects"),
+                true,
+            ),
+            openmausbot_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".openmausbot").join("usage"),
+                true,
+            ),
+            opencode_db: crate::system::resolve_confined_home_sqlite_db(
+                home,
+                Path::new(".local/share/opencode/opencode.db"),
+            ),
+            opencode_legacy_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home
+                    .join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("storage")
+                    .join("message"),
+                true,
+            ),
+            gemini_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".gemini").join("tmp"),
+                true,
+            ),
+            cursor_dbs,
+            cursor_log_dirs,
+            antigravity_db: crate::system::resolve_confined_home_sqlite_db(
+                home,
+                Path::new(".gemini/antigravity/conversation_summaries.db"),
+            ),
+            antigravity_brain_dir: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".gemini").join("antigravity").join("brain"),
+                true,
+            ),
+            antigravity_app_dir: ag_app_dir,
+            cline_task_dirs,
+            roo_task_dirs,
+            aider_history_files,
+            aider_log_dirs,
+            magpie_usage: crate::system::confined_non_symlink_under(
+                home,
+                &home.join(".config").join("magpie").join("usage.jsonl"),
+                false,
+            ),
+        }
+    }
+}
+
+pub(super) fn insert_cached_jsonl_entry(
+    guard: &mut HashMap<PathBuf, CachedJsonlFile>,
+    path: PathBuf,
+    entry: CachedJsonlFile,
+) {
+    const MAX_JSONL_CACHE_ENTRIES: usize = 2048;
+    if guard.len() >= MAX_JSONL_CACHE_ENTRIES && !guard.contains_key(&path) {
+        if let Some(evict_key) = guard
+            .iter()
+            .min_by_key(|(_, v)| v.mtime)
+            .map(|(k, _)| k.clone())
+        {
+            guard.remove(&evict_key);
+        }
+    }
+    guard.insert(path, entry);
+}
+
+pub(super) fn maybe_cached_parse_batch(
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    use_cache: bool,
+    paths: &[PathBuf],
+    parser: fn(&Path, &mut Vec<UsageEvent>),
+) -> Vec<UsageEvent> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    if paths.len() <= 4 {
+        let mut out = Vec::new();
+        for p in paths {
+            out.extend(maybe_cached_parse_file(cache, use_cache, p, None, parser));
+        }
+        return out;
+    }
+
+    let mut slots: Vec<Option<Vec<UsageEvent>>> = vec![None; paths.len()];
+    let mut misses: Vec<(usize, &PathBuf, Option<SystemTime>, u64)> = Vec::new();
+
+    if use_cache {
+        let metas: Vec<(Option<SystemTime>, u64)> = paths
+            .iter()
+            .map(|p| {
+                let meta = std::fs::metadata(p).ok();
+                (
+                    meta.as_ref().and_then(|m| m.modified().ok()),
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                )
+            })
+            .collect();
+        if let Ok(guard) = cache.lock() {
+            for (idx, p) in paths.iter().enumerate() {
+                let (mtime, len) = metas[idx];
+                if let Some(entry) = guard.get(p) {
+                    if entry.len == len
+                        && entry.mtime == mtime
+                        && entry.extra_len == 0
+                        && entry.extra_mtime.is_none()
+                    {
+                        slots[idx] = Some(entry.events.clone());
+                        continue;
+                    }
+                }
+                misses.push((idx, p, mtime, len));
+            }
+        } else {
+            for (idx, p) in paths.iter().enumerate() {
+                let (mtime, len) = metas[idx];
+                misses.push((idx, p, mtime, len));
+            }
+        }
+    } else {
+        for (idx, p) in paths.iter().enumerate() {
+            misses.push((idx, p, None, 0));
+        }
+    }
+
+    if !misses.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4)
+            .min(misses.len());
+        let chunk_size = misses.len().div_ceil(workers).max(1);
+        let parsed_batches: Vec<Vec<(usize, Vec<UsageEvent>)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = misses
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut part = Vec::with_capacity(chunk.len());
+                        for &(idx, p, _, _) in chunk {
+                            let mut evs = Vec::new();
+                            parser(p, &mut evs);
+                            part.push((idx, evs));
+                        }
+                        part
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+        let mut parsed_by_miss: Vec<(usize, Vec<UsageEvent>)> = Vec::with_capacity(misses.len());
+        for batch in parsed_batches {
+            parsed_by_miss.extend(batch);
+        }
+
+        if use_cache {
+            if let Ok(mut guard) = cache.lock() {
+                for ((_, p, mtime, len), (_, evs)) in misses.iter().zip(parsed_by_miss.iter()) {
+                    insert_cached_jsonl_entry(
+                        &mut guard,
+                        (*p).clone(),
+                        CachedJsonlFile {
+                            mtime: *mtime,
+                            len: *len,
+                            extra_mtime: None,
+                            extra_len: 0,
+                            events: evs.clone(),
+                        },
+                    );
+                }
+            }
+        }
+
+        for (idx, evs) in parsed_by_miss {
+            slots[idx] = Some(evs);
+        }
+    }
+
+    let mut out = Vec::new();
+    for evs in slots.into_iter().flatten() {
+        out.extend(evs);
+    }
+    out
+}
+
+pub(super) fn maybe_cached_parse_file<F>(
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    use_cache: bool,
+    p: &Path,
+    extra_sidecar: Option<&Path>,
+    parser: F,
+) -> Vec<UsageEvent>
+where
+    F: FnOnce(&Path, &mut Vec<UsageEvent>),
+{
+    if !use_cache {
+        let mut parsed = Vec::new();
+        parser(p, &mut parsed);
+        return parsed;
+    }
+
+    let meta = std::fs::metadata(p).ok();
+    let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let extra_meta = extra_sidecar.and_then(|ep| std::fs::metadata(ep).ok());
+    let extra_mtime = extra_meta.as_ref().and_then(|m| m.modified().ok());
+    let extra_len = extra_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.get(p) {
+            if entry.len == len
+                && entry.mtime == mtime
+                && entry.extra_len == extra_len
+                && entry.extra_mtime == extra_mtime
+            {
+                return entry.events.clone();
+            }
+        }
+    }
+
+    let mut parsed = Vec::new();
+    parser(p, &mut parsed);
+    if let Ok(mut guard) = cache.lock() {
+        insert_cached_jsonl_entry(
+            &mut guard,
+            p.to_path_buf(),
+            CachedJsonlFile {
+                mtime,
+                len,
+                extra_mtime,
+                extra_len,
+                events: parsed.clone(),
+            },
+        );
+    }
+    parsed
+}
+
+pub(super) fn confined_cost_sqlite_db(scan: &CostScanPaths, db_path: &Path) -> Option<PathBuf> {
+    if let Some(home) = scan.home_dir.as_deref() {
+        let canon_home = std::fs::canonicalize(home).ok()?;
+        let canon_db = crate::system::confined_non_symlink_under(home, db_path, false)
+            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, db_path, false))?;
+        if !crate::system::sqlite_sidecars_safe(&canon_db, &canon_home) {
+            return None;
+        }
+        Some(canon_db)
+    } else {
+        let meta = std::fs::symlink_metadata(db_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let canon_db = std::fs::canonicalize(db_path).ok()?;
+        let parent = canon_db.parent()?;
+        if !crate::system::sqlite_sidecars_safe(&canon_db, parent) {
+            return None;
+        }
+        Some(canon_db)
+    }
+}
+
+pub(super) fn confined_cost_dir(scan: &CostScanPaths, dir: &Path) -> Option<PathBuf> {
+    if let Some(home) = scan.home_dir.as_deref() {
+        let canon_home = std::fs::canonicalize(home).ok()?;
+        crate::system::confined_non_symlink_under(home, dir, true)
+            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, dir, true))
+    } else {
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return None;
+        }
+        std::fs::canonicalize(dir).ok().filter(|c| c.is_dir())
+    }
+}
+
+pub(super) fn confined_cost_file(scan: &CostScanPaths, file_path: &Path) -> Option<PathBuf> {
+    if let Some(home) = scan.home_dir.as_deref() {
+        let canon_home = std::fs::canonicalize(home).ok()?;
+        crate::system::confined_non_symlink_under(home, file_path, false)
+            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, file_path, false))
+    } else {
+        let meta = std::fs::symlink_metadata(file_path).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        std::fs::canonicalize(file_path).ok().filter(|c| c.is_file())
+    }
+}
+
+pub(super) fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
+    load_events_from_scan_with_cache(scan, true)
+}
+
+pub(crate) fn load_events_from_scan_with_cache(
+    scan: &CostScanPaths,
+    use_cache: bool,
+) -> (Vec<UsageEvent>, usize) {
+    let mut events = Vec::new();
+    let mut files_scanned = 0usize;
+    let cache = JSONL_EVENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
+    // 1. Claude Code (~/.claude/projects/**/*.jsonl)
+    if let Some(dir) = scan.claude_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut claude_paths = Vec::new();
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        claude_paths.push(canon_p);
+                    }
+                }
+            }
+            files_scanned += claude_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &claude_paths, parse_claude_jsonl));
+        }
+    }
+
+    // 2. Codex CLI (~/.codex/sessions/**/*.jsonl)
+    if let Some(dir) = scan.codex_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut codex_paths = Vec::new();
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        codex_paths.push(canon_p);
+                    }
+                }
+            }
+            files_scanned += codex_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &codex_paths, parse_codex_jsonl));
+        }
+    }
+
+    // 3. Pi / Oh-My-Pi (~/.omp/agent/sessions/**/*.jsonl, ~/.pi/agent/sessions/**/*.jsonl)
+    for dir in &scan.omp_dirs {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut omp_paths = Vec::new();
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        omp_paths.push(canon_p);
+                    }
+                }
+            }
+            files_scanned += omp_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &omp_paths, parse_omp_jsonl));
+        }
+    }
+
+    // 4. Alma (SQLite chat_threads.db: usage_records + aux_usage_records)
+    for db_path in &scan.alma_dbs {
+        if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
+            files_scanned += 1;
+            let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
+            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_alma_sqlite));
+        }
+    }
+
+    // 5. DeepSeek Harness (~/.dsh/sessions/**/session*.jsonl[.zstd])
+    if let Some(dir) = scan.dsh_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, out| {
+                            parse_dsh_session(path, "DeepSeek Harness", out);
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Cue (~/.cue-dsh/sessions/**/session*.jsonl[.zstd])
+    if let Some(dir) = scan.cue_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, out| {
+                            parse_dsh_session(path, "Cue", out);
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. ZCode (~/.zcode/cli/rollout/*.jsonl)
+    if let Some(dir) = scan.zcode_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(2).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_zcode_jsonl));
+                    }
+                }
+            }
+        }
+    }
+
+    // 8. WorkBuddy AI (~/.workbuddy-ai/projects/**/*.jsonl)
+    if let Some(dir) = scan.workbuddy_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_workbuddy_jsonl));
+                    }
+                }
+            }
+        }
+    }
+
+    // 9. OpenMausBot (~/.openmausbot/usage/*.jsonl — top-level turn summaries only, skip spans/)
+    if let Some(dir) = scan.openmausbot_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            if let Ok(rd) = std::fs::read_dir(&canon_dir) {
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                        if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, &p, false) {
+                            files_scanned += 1;
+                            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_openmausbot_jsonl));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 10. OpenCode (SQLite opencode.db v2 + legacy storage/message/*.json v1)
+    if let Some(db_path) = scan.opencode_db.as_deref() {
+        if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
+            files_scanned += 1;
+            let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
+            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_opencode_sqlite));
+        }
+    }
+    if let Some(dir) = scan.opencode_legacy_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("json")
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_opencode_legacy_json));
+                    }
+                }
+            }
+        }
+    }
+
+    // 11. Gemini CLI (~/.gemini/tmp/**/chats/session-*.json)
+    if let Some(dir) = scan.gemini_dir.as_deref() {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            let mut gemini_paths = Vec::new();
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(4).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                let is_chat_json = !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("chats");
+                if is_chat_json {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        gemini_paths.push(canon_p);
+                    }
+                }
+            }
+            files_scanned += gemini_paths.len();
+            events.extend(maybe_cached_parse_batch(cache, use_cache, &gemini_paths, parse_gemini_cli_json));
+        }
+    }
+
+    // 12. Cursor (state.vscdb SQLite + usage JSONL if present)
+    let mut seen_cursor_bubbles: HashSet<String> = HashSet::new();
+    for db_path in &scan.cursor_dbs {
+        if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
+            files_scanned += 1;
+            let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
+            let parsed =
+                maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_cursor_sqlite);
+            for ev in parsed {
+                if let Some(bid) = ev.dedup_id.as_ref() {
+                    if !seen_cursor_bubbles.insert(bid.clone()) {
+                        continue;
+                    }
+                }
+                events.push(ev);
+            }
+        }
+    }
+    for dir in &scan.cursor_log_dirs {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink()
+                    && entry.file_type().is_file()
+                    && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                    && p.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| n.contains("usage") || n.contains("token"))
+                        .unwrap_or(false)
+                {
+                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                        files_scanned += 1;
+                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_cursor_jsonl));
+                    }
+                }
+            }
+        }
+    }
+
+    // 13. Antigravity (~/.gemini/antigravity/brain/*/usage.json + metadata from conversation_summaries.db)
+    parse_antigravity(scan, &mut events, &mut files_scanned, cache, use_cache);
+
+    // 14. Cline (globalStorage/saoudrizwan.claude-dev/tasks/*)
+    for tasks_dir in &scan.cline_task_dirs {
+        if let Some(canon_tasks_dir) = confined_cost_dir(scan, tasks_dir) {
+            parse_cline_like_tasks_dir(&canon_tasks_dir, "Cline", &mut events, &mut files_scanned, cache, use_cache);
+        }
+    }
+
+    // 15. Roo Code (globalStorage/rooveterinaryinc.roo-cline/tasks/*)
+    for tasks_dir in &scan.roo_task_dirs {
+        if let Some(canon_tasks_dir) = confined_cost_dir(scan, tasks_dir) {
+            parse_cline_like_tasks_dir(&canon_tasks_dir, "Roo Code", &mut events, &mut files_scanned, cache, use_cache);
+        }
+    }
+
+    // 16. Aider (.aider.chat.history.md + ~/.aider* logs)
+    let home_ref = scan.home_dir.as_deref();
+    for hist_path in &scan.aider_history_files {
+        if std::fs::symlink_metadata(hist_path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) {
+            files_scanned += 1;
+            if hist_path.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                events.extend(maybe_cached_parse_file(cache, use_cache, hist_path, None, parse_aider_jsonl));
+            } else {
+                events.extend(maybe_cached_parse_file(
+                    cache,
+                    use_cache,
+                    hist_path,
+                    None,
+                    |p, out| parse_aider_history_md(p, home_ref, out),
+                ));
+            }
+        }
+    }
+    for dir in &scan.aider_log_dirs {
+        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+            for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(3).into_iter().filter_map(|e| e.ok()) {
+                let p = entry.path();
+                if !entry.file_type().is_symlink() && entry.file_type().is_file() {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if fname.contains(".aider.tags.cache") {
+                        continue;
+                    }
+                    if fname.ends_with(".jsonl") {
+                        if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                            files_scanned += 1;
+                            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_aider_jsonl));
+                        }
+                    } else if fname.ends_with(".history.md") {
+                        if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                            files_scanned += 1;
+                            events.extend(maybe_cached_parse_file(
+                                cache,
+                                use_cache,
+                                &canon_p,
+                                None,
+                                |path, out| parse_aider_history_md(path, home_ref, out),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 17. Magpie router fallback (~/.config/magpie/usage.jsonl)
+    // Only include agents NOT already covered by native parsers above so we NEVER double-count!
+    if let Some(mp_path) = scan.magpie_usage.as_deref() {
+        if let Some(canon_mp) = confined_cost_file(scan, mp_path) {
+            let native_sources: HashSet<String> = events.iter().map(|e| e.source.clone()).collect();
+            files_scanned += 1;
+            let parsed = maybe_cached_parse_file(cache, use_cache, &canon_mp, None, parse_magpie_usage_jsonl);
+            events.extend(
+                parsed
+                    .into_iter()
+                    .filter(|e| !native_sources.contains(&e.source)),
+            );
+        }
+    }
+
+    events.sort_by_key(|e| e.timestamp);
+    (events, files_scanned)
+}
+

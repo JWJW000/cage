@@ -1,0 +1,961 @@
+use super::aggregate::*;
+use super::parsers_cli::*;
+use super::parsers_ide::*;
+use super::pricing::*;
+use super::scan::*;
+use super::*;
+use crate::config::CageConfig;
+use chrono::{Duration, Local, Utc};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::io::Write;
+
+#[test]
+fn deduplicates_claude_streaming_chunks_by_message_id() {
+    let dir = std::env::temp_dir().join(format!("cage_cost_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let proj = dir.join("projA");
+    std::fs::create_dir_all(&proj).unwrap();
+    let file_path = proj.join("sess.jsonl");
+    let mut f = File::create(&file_path).unwrap();
+    writeln!(f, r#"{{"type":"assistant","timestamp":"2026-11-28T01:00:00Z","cwd":"/work/myapp","message":{{"id":"msg_1","model":"claude-sonnet-4-5","usage":{{"input_tokens":1000,"cache_creation_input_tokens":0,"cache_read_input_tokens":500,"output_tokens":10}}}}}}"#).unwrap();
+    writeln!(f, r#"{{"type":"assistant","timestamp":"2026-11-28T01:00:02Z","cwd":"/work/myapp","message":{{"id":"msg_1","model":"claude-sonnet-4-5","usage":{{"input_tokens":1000,"cache_creation_input_tokens":0,"cache_read_input_tokens":500,"output_tokens":200}}}}}}"#).unwrap();
+
+    let report = analyze_costs_from_paths(Some(&dir), None, None);
+    assert_eq!(report.total.turns, 1);
+    assert_eq!(report.total.input_tokens, 1000);
+    assert_eq!(report.total.output_tokens, 200);
+    assert_eq!(report.by_project[0].project, "myapp");
+    assert_eq!(report.by_source[0].source, "Claude Code");
+    // Verify Sonnet 4.5 uses $3/$15 rate, not $2/$10!
+    let r = lookup_model_rates("claude-sonnet-4-5");
+    assert!((r.input - 3.0).abs() < 0.01);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn computes_codex_monotonic_deltas_without_double_counting() {
+    let dir = std::env::temp_dir().join(format!("cage_codex_test_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("rollout.jsonl");
+    let mut f = File::create(&file_path).unwrap();
+    writeln!(f, r#"{{"type":"turn_context","timestamp":"2026-11-28T01:00:00Z","payload":{{"cwd":"/work/demo","model":"deepseek-flash"}}}}"#).unwrap();
+    writeln!(f, r#"{{"type":"event_msg","timestamp":"2026-11-28T01:00:01Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":10000,"cached_input_tokens":8000,"output_tokens":500}}}}}}}}"#).unwrap();
+    writeln!(f, r#"{{"type":"event_msg","timestamp":"2026-11-28T01:00:02Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":10000,"cached_input_tokens":8000,"output_tokens":500}}}}}}}}"#).unwrap();
+    writeln!(f, r#"{{"type":"event_msg","timestamp":"2026-11-28T01:01:00Z","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":15000,"cached_input_tokens":12000,"output_tokens":1000}}}}}}}}"#).unwrap();
+
+    let report = analyze_costs_from_paths(None, Some(&dir), None);
+    assert_eq!(report.total.turns, 2);
+    assert_eq!(report.total.input_tokens, 3000);
+    assert_eq!(report.total.cache_read_tokens, 12000);
+    assert_eq!(report.total.output_tokens, 1000);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parses_multi_agent_sources_and_avoids_magpie_double_counting() {
+    let root = std::env::temp_dir().join(format!("cage_multi_cost_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let omp_dir = root.join("omp");
+    let zcode_dir = root.join("zcode");
+    let wb_dir = root.join("workbuddy");
+    let om_dir = root.join("openmausbot");
+    let gemini_dir = root.join("gemini").join("proj1").join("chats");
+    std::fs::create_dir_all(&omp_dir).unwrap();
+    std::fs::create_dir_all(&zcode_dir).unwrap();
+    std::fs::create_dir_all(&wb_dir).unwrap();
+    std::fs::create_dir_all(&om_dir).unwrap();
+    std::fs::create_dir_all(&gemini_dir).unwrap();
+
+    // Pi / Oh-My-Pi
+    let mut f = File::create(omp_dir.join("s1.jsonl")).unwrap();
+    writeln!(f, r#"{{"type":"session","id":"omp1","cwd":"/work/repoA"}}"#).unwrap();
+    writeln!(f, r#"{{"type":"message","id":"m1","timestamp":"2026-11-28T02:00:00Z","message":{{"role":"assistant","model":"newapi-5wjw/gemini-3.8-flash-high","usage":{{"input":10000,"output":500,"cacheRead":2000,"cacheWrite":0,"totalTokens":12500}}}}}}"#).unwrap();
+
+    // ZCode
+    let mut f = File::create(zcode_dir.join("model-io-1.jsonl")).unwrap();
+    writeln!(f, r#"{{"completedAt":"2026-11-28T03:00:00Z","sessionId":"zc1","model":{{"modelId":"GLM-5.3-Flash"}},"response":{{"usage":{{"inputTokens":18000,"outputTokens":200,"totalTokens":18200,"cacheReadTokens":0,"cacheWriteTokens":0}}}}}}"#).unwrap();
+
+    // WorkBuddy AI (inputTokens includes cached_tokens)
+    let mut f = File::create(wb_dir.join("wb1.jsonl")).unwrap();
+    writeln!(f, r#"{{"id":"w1","timestamp":1795834800000,"role":"assistant","sessionId":"wbs1","cwd":"/work/wbproj","providerData":{{"requestModelId":"custom-local:newapi/gemini-3.8-flash-high","usage":{{"inputTokens":20000,"outputTokens":400,"totalTokens":20400,"inputTokensDetails":[{{"cached_tokens":5000}}]}}}}}}"#).unwrap();
+
+    // OpenMausBot
+    let mut f = File::create(om_dir.join("2026-11.jsonl")).unwrap();
+    writeln!(f, r#"{{"botName":"MausBot","threadId":"t1","model":"gemini-3.8-flash-high","input":5000,"output":300,"startedAt":"2026-11-28T04:00:00Z"}}"#).unwrap();
+
+    // Gemini CLI
+    let mut f = File::create(gemini_dir.join("session-1.json")).unwrap();
+    writeln!(f, r#"{{"sessionId":"g1","messages":[{{"type":"gemini","model":"gemini-2.5-pro","timestamp":"2026-11-28T05:00:00Z","tokens":{{"input":4000,"cached":1000,"output":200,"thoughts":100}}}}]}}"#).unwrap();
+
+    // Magpie proxy: contains omp (MUST be skipped as native exists) + orca_desktop (MUST be included!)
+    let mp_path = root.join("magpie-usage.jsonl");
+    let mut f = File::create(&mp_path).unwrap();
+    writeln!(f, r#"{{"t":"2026-11-28T02:00:01+08:00","agent":"omp","model":"gemini-3.8-flash-high","in":10000,"out":500,"cache_read":0,"cache_write":0}}"#).unwrap();
+    writeln!(f, r#"{{"t":"2026-11-28T06:00:00+08:00","agent":"orca_desktop","served":"GLM-5.3-Flash","in":12000,"out":300,"cache_read":0,"cache_write":0}}"#).unwrap();
+    writeln!(f, r#"{{"t":"2026-11-28T06:01:00+08:00","agent":"node","kind":"mcp","in":0,"out":0}}"#).unwrap();
+
+    let scan = CostScanPaths {
+        omp_dirs: vec![omp_dir],
+        zcode_dir: Some(zcode_dir),
+        workbuddy_dir: Some(wb_dir),
+        openmausbot_dir: Some(om_dir),
+        gemini_dir: Some(root.join("gemini")),
+        magpie_usage: Some(mp_path),
+        ..Default::default()
+    };
+    let (events, files_scanned) = load_events_from_scan(&scan);
+    let report = aggregate_events(&events, files_scanned, None, &CageConfig::default());
+
+    assert_eq!(report.total.turns, 6); // 5 native + 1 Orca from Magpie (omp NOT double-counted!)
+    let sources: HashSet<String> = report.by_source.iter().map(|s| s.source.clone()).collect();
+    assert!(sources.contains("Pi / Oh-My-Pi"));
+    assert!(sources.contains("ZCode"));
+    assert!(sources.contains("WorkBuddy AI"));
+    assert!(sources.contains("OpenMausBot"));
+    assert!(sources.contains("Gemini CLI"));
+    assert!(sources.contains("Orca"));
+    // Verify WorkBuddy cached_tokens were subtracted from raw inputTokens (20000 - 5000 = 15000)
+    let wb = report.by_source.iter().find(|s| s.source == "WorkBuddy AI").unwrap();
+    assert_eq!(wb.usage.input_tokens, 15000);
+    assert_eq!(wb.usage.cache_read_tokens, 5000);
+    // Verify model name normalization stripped proxy prefixes
+    assert_eq!(normalize_model_name("mwbt8qyxxhvkn95sbhs:auto/glm-5.4"), "glm-5.4");
+    assert_eq!(normalize_model_name("qwen2.5:14b"), "qwen2.5:14b");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn floors_5h_block_to_utc_hour_and_computes_burn() {
+    let ts = DateTime::parse_from_rfc3339("2026-11-28T10:45:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let now = DateTime::parse_from_rfc3339("2026-11-28T11:45:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let ev = UsageEvent {
+        session_id: "s1".into(),
+        source: "Claude Code".into(),
+        model: "claude-sonnet-4-5".into(),
+        project: "moves".into(),
+        timestamp: ts,
+        date: ts.date_naive(),
+        input_tokens: 1_000_000,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        dedup_id: None,
+    };
+    let block = compute_active_5h_block(&[ev], now, &CageConfig::default());
+    assert!(block.active);
+    assert_eq!(block.block_start.unwrap().to_rfc3339(), "2026-11-28T10:00:00+00:00");
+    assert_eq!(block.reset_in_minutes, 195);
+    assert!((block.cost_usd - 3.0).abs() < 0.01);
+}
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), id));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn exec_sqlite(db: &Path, sql: &str) {
+    if let Some(p) = db.parent() {
+        std::fs::create_dir_all(p).unwrap();
+    }
+    let st = Command::new(find_sqlite3_bin())
+        .arg(db)
+        .arg(sql)
+        .status()
+        .unwrap();
+    assert!(st.success(), "sqlite3 setup failed for {}", db.display());
+}
+
+#[test]
+fn parses_five_new_native_sources_and_deduplicates_magpie() {
+    let home = TempDirGuard::new("cage_m2_five_parsers");
+    let now = Utc::now() - Duration::minutes(15);
+    let now_ms = now.timestamp_millis();
+    let now_iso = now.to_rfc3339();
+    let now_local = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    // 1. Cursor state.vscdb
+    let cursor_db = home
+        .0
+        .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
+    let comp_json = serde_json::json!({
+        "composerId": "comp-1",
+        "workspaceUris": ["file:///work/cursor-proj"],
+        "createdAt": now_ms
+    })
+    .to_string()
+    .replace('\'', "''");
+    let bub_json = serde_json::json!({
+        "type": 2,
+        "bubbleId": "bub-1",
+        "composerId": "comp-1",
+        "modelName": "claude-sonnet-4-5",
+        "createdAt": now_ms,
+        "tokenCount": {
+            "inputTokens": 10000,
+            "outputTokens": 1000,
+            "cacheReadTokens": 2000,
+            "cacheWriteTokens": 0
+        }
+    })
+    .to_string()
+    .replace('\'', "''");
+    let cur_sql = format!(
+        "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+         CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+         INSERT INTO cursorDiskKV VALUES ('composerData:comp-1', CAST('{comp_json}' AS BLOB)); \
+         INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:bub-1', CAST('{bub_json}' AS BLOB));"
+    );
+    exec_sqlite(&cursor_db, &cur_sql);
+
+    // 2. Antigravity conversation_summaries.db + brain/*/usage.json
+    let ag_db = home.0.join(".gemini/antigravity/conversation_summaries.db");
+    let ag_ts_sql = now.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string();
+    let ag_sql = format!(
+        "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, last_modified_time datetime, workspace_uris text, agent_name text, project_id text, step_count integer); \
+         INSERT INTO conversation_summaries VALUES ('ag-1', '{ag_ts_sql}', '[\"file:///work/ag-proj\"]', 'self', 'ag-proj', 99); \
+         INSERT INTO conversation_summaries VALUES ('ag-no-usage', '{ag_ts_sql}', '[\"file:///work/ag-empty\"]', 'teamwork_explorer', 'ag-empty', 5000);"
+    );
+    exec_sqlite(&ag_db, &ag_sql);
+    let ag_brain = home.0.join(".gemini/antigravity/brain/ag-1");
+    std::fs::create_dir_all(&ag_brain).unwrap();
+    std::fs::write(
+        ag_brain.join("usage.json"),
+        serde_json::json!({
+            "conversation_id": "ag-1",
+            "model": "gemini-2.5-pro",
+            "timestamp": now_iso,
+            "input_tokens": 20000,
+            "output_tokens": 2000,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 3. Cline ui_messages.json (includes malformed inner JSON item alongside valid item)
+    let cline_dir = home
+        .0
+        .join("Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks/t-cline");
+    std::fs::create_dir_all(&cline_dir).unwrap();
+    let cline_items = serde_json::json!([
+        {
+            "ts": now_ms,
+            "type": "say",
+            "say": "api_req_started",
+            "text": "{broken_inner_json"
+        },
+        {
+            "ts": now_ms,
+            "type": "say",
+            "say": "api_req_started",
+            "text": serde_json::json!({
+                "tokensIn": 20000,
+                "tokensOut": 4000,
+                "cacheWrites": 5000,
+                "cacheReads": 10000,
+                "model": "claude-sonnet-4-5"
+            }).to_string()
+        }
+    ]);
+    std::fs::write(cline_dir.join("ui_messages.json"), cline_items.to_string()).unwrap();
+
+    // 4. Roo Code ui_messages.json
+    let roo_dir = home
+        .0
+        .join("Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/tasks/t-roo");
+    std::fs::create_dir_all(&roo_dir).unwrap();
+    let roo_items = serde_json::json!([
+        {
+            "ts": now_ms,
+            "type": "say",
+            "say": "api_req_started",
+            "text": serde_json::json!({
+                "tokensIn": 15000,
+                "tokensOut": 3000,
+                "cacheWrites": 0,
+                "cacheReads": 5000,
+                "model": "claude-sonnet-4-5"
+            }).to_string()
+        }
+    ]);
+    std::fs::write(roo_dir.join("ui_messages.json"), roo_items.to_string()).unwrap();
+
+    // 5. Aider .aider.chat.history.md (includes valid block + 0-token block to ignore)
+    let ws = home.0.join("aider_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join(".aider.chat.history.md"),
+        format!(
+            "# aider chat started at {now_local}\n\n\
+             #### /model claude-sonnet-4-5\n\n\
+             > Tokens: 12k sent, 1.5k received. Cost: $0.0585 message, $0.0585 session.\n\n\
+             > Tokens: 0 sent, 0 received.\n"
+        ),
+    )
+    .unwrap();
+
+    // 6. Magpie fallback with overlapping 5 sources + unique Windsurf
+    let mag_dir = home.0.join(".config/magpie");
+    std::fs::create_dir_all(&mag_dir).unwrap();
+    let mut mag_file = File::create(mag_dir.join("usage.jsonl")).unwrap();
+    for ag in ["cursor", "agy", "claude-dev", "roocode", "aider"] {
+        writeln!(
+            mag_file,
+            "{}",
+            serde_json::json!({"t": now_iso, "agent": ag, "model": "claude-sonnet-4-5", "in": 999999, "out": 999999})
+        )
+        .unwrap();
+    }
+    writeln!(
+        mag_file,
+        "{}",
+        serde_json::json!({"t": now_iso, "agent": "windsurf", "model": "claude-sonnet-4-5", "in": 2000, "out": 400})
+    )
+    .unwrap();
+
+    let cfg = CageConfig {
+        memory_watch_roots: vec![ws.display().to_string()],
+        ..CageConfig::default()
+    };
+    let report = collect_cost_report_in(&home.0, &cfg, std::slice::from_ref(&ws), Some(30));
+
+    let by_source: HashMap<String, &SourceCostRow> = report
+        .by_source
+        .iter()
+        .map(|r| (r.source.clone(), r))
+        .collect();
+
+    for expected in ["Cursor", "Antigravity", "Cline", "Roo Code", "Aider", "Windsurf"] {
+        assert!(
+            by_source.contains_key(expected),
+            "missing source {expected} in {:?}",
+            by_source.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Verify token counts & non-double-counting from Magpie
+    assert_eq!(by_source["Cursor"].usage.input_tokens, 10000);
+    assert_eq!(by_source["Antigravity"].usage.input_tokens, 20000);
+    assert_eq!(by_source["Antigravity"].usage.turns, 1); // ag-no-usage did NOT fabricate tokens from step_count=5000!
+    assert_eq!(by_source["Cline"].usage.input_tokens, 20000);
+    assert_eq!(by_source["Roo Code"].usage.input_tokens, 15000);
+    assert_eq!(by_source["Aider"].usage.input_tokens, 12000);
+    assert_eq!(by_source["Aider"].usage.output_tokens, 1500);
+    assert_eq!(by_source["Aider"].usage.turns, 1); // 0-token block ignored
+    assert_eq!(by_source["Windsurf"].usage.input_tokens, 2000);
+
+    // Verify project attribution
+    let projects: HashSet<&str> = report.by_project.iter().map(|p| p.project.as_str()).collect();
+    assert!(projects.contains("cursor-proj"));
+    assert!(projects.contains("ag-proj"));
+    assert!(projects.contains("aider_ws"));
+}
+
+#[test]
+fn handles_corrupt_cursor_db_and_antigravity_without_usage_json() {
+    let home = TempDirGuard::new("cage_m2_corrupt_cursor");
+    let cursor_db = home
+        .0
+        .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
+    std::fs::create_dir_all(cursor_db.parent().unwrap()).unwrap();
+    std::fs::write(&cursor_db, b"NOT_A_VALID_SQLITE_DB_0000").unwrap();
+
+    let ag_db = home.0.join(".gemini/antigravity/conversation_summaries.db");
+    exec_sqlite(
+        &ag_db,
+        "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, last_modified_time datetime, workspace_uris text, agent_name text, project_id text, step_count integer); \
+         INSERT INTO conversation_summaries VALUES ('c1', '2026-12-01 07:25:11.441717+00:00', '[\"file:///tmp/x\"]', 'teamwork_explorer', 'x', 4241);",
+    );
+
+    let report = collect_cost_report_in(&home.0, &CageConfig::default(), &[], Some(30));
+    assert_eq!(report.total.cost_usd, 0.0);
+    assert_eq!(report.total.turns, 0);
+    assert!(report.by_source.is_empty());
+}
+
+#[test]
+fn custom_pricing_override_precedence_sanitization_and_block_propagation() {
+    let home = TempDirGuard::new("cage_m2_pricing");
+    let now = Utc::now();
+    let claude_proj = home.0.join(".claude/projects/ov");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    let line = serde_json::json!({
+        "type": "assistant",
+        "timestamp": now.to_rfc3339(),
+        "cwd": "/tmp/ovproj",
+        "message": {
+            "id": "m1",
+            "model": "Anthropic/Claude-Sonnet-4-5",
+            "usage": {
+                "input_tokens": 500_000,
+                "cache_read_input_tokens": 500_000,
+                "output_tokens": 0
+            }
+        }
+    });
+    std::fs::write(claude_proj.join("s.jsonl"), format!("{line}\n")).unwrap();
+
+    let cfg = CageConfig {
+        disable_cache_discount: true,
+        custom_model_pricing: vec![
+            crate::config::ModelPricingOverride {
+                model_pattern: "claude-sonnet".into(),
+                input_per_m: 1.0,
+                output_per_m: 2.0,
+                cache_read_per_m: 0.1,
+                cache_write_per_m: 1.0,
+            },
+            crate::config::ModelPricingOverride {
+                model_pattern: "claude-sonnet-*".into(),
+                input_per_m: 2.0,
+                output_per_m: 4.0,
+                cache_read_per_m: 0.2,
+                cache_write_per_m: 2.0,
+            },
+            crate::config::ModelPricingOverride {
+                model_pattern: "claude-sonnet-4-5".into(),
+                input_per_m: 10.0,
+                output_per_m: 20.0,
+                cache_read_per_m: 1.0,
+                cache_write_per_m: 12.5,
+            },
+            crate::config::ModelPricingOverride {
+                model_pattern: "neg-model".into(),
+                input_per_m: -5.0,
+                output_per_m: -10.0,
+                cache_read_per_m: -1.0,
+                cache_write_per_m: -1.0,
+            },
+        ],
+        ..CageConfig::default()
+    };
+
+    // Exact match wins over glob and prefix; disable_cache_discount bills 500k + 500k @ 10.0/M = $10.00
+    let report = collect_cost_report_in(&home.0, &cfg, &[], Some(7));
+    assert!((report.total.cost_usd - 10.0).abs() < 1e-4);
+    assert!((report.total.no_cache_penalty_usd - 4.5).abs() < 1e-4);
+    assert!(!report.by_model[0].estimated_pricing);
+
+    // Flows into active_block_5h and today_cost_usd
+    let (today_rpt, _, _, block) = analyze_cost_windows_in(&home.0, &cfg, &[]);
+    assert!((today_rpt.total.cost_usd - 10.0).abs() < 1e-4);
+    assert!((block.cost_usd - 10.0).abs() < 1e-4);
+
+    let (today_tray, _) = analyze_today_and_5h_block_in(&home.0, &cfg, &[]);
+    assert!((today_tray - 10.0).abs() < 1e-4);
+
+    // Negative rates sanitized to 0.0
+    let neg_rates = lookup_model_rates_with_config("neg-model", &cfg);
+    assert_eq!(neg_rates.input, 0.0);
+    assert_eq!(neg_rates.output, 0.0);
+    assert!(!neg_rates.estimated);
+}
+
+#[test]
+fn exports_rectangular_rfc4180_csv_with_formula_safety_and_json() {
+    let empty = aggregate_events(&[], 0, Some(30), &CageConfig::default());
+    let empty_csv = export_cost_csv(&empty);
+    assert_eq!(empty_csv.lines().count(), 1);
+    assert_eq!(empty_csv.lines().next().unwrap().split(',').count(), 15);
+
+    let ts = Utc::now();
+    let ev = UsageEvent {
+        session_id: "=HYPERLINK(\"http://evil\")".into(),
+        source: "Claude Code".into(),
+        model: "claude-sonnet-4-5".into(),
+        project: r#"/tmp/proj, "quoted", name"#.into(),
+        timestamp: ts,
+        date: ts.date_naive(),
+        input_tokens: 10_000_000_000,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 2_000_000_000,
+        dedup_id: None,
+    };
+    let report = aggregate_events(&[ev], 1, Some(30), &CageConfig::default());
+    let csv_out = export_cost_csv(&report);
+    assert!(!csv_out.contains("NaN"));
+    assert!(!csv_out.contains("Infinity"));
+    assert!(csv_out.contains("'=HYPERLINK("));
+    assert!(csv_out.contains(r#""/tmp/proj, ""quoted"", name""#));
+    for line in csv_out.lines() {
+        // Simple RFC 4180 field counter handling quoted commas
+        let mut cols = 1usize;
+        let mut in_quotes = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => cols += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(cols, 15, "non-uniform CSV row: {line}");
+    }
+
+    let json_out = export_cost_json(&report).unwrap();
+    let parsed: Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["total"]["input_tokens"], 10_000_000_000u64);
+}
+
+#[test]
+fn parses_antigravity_and_aider_timestamps() {
+    assert!(parse_timestamp_utc(Some("2026-12-01 07:25:11.441717+00:00")).is_some());
+    assert!(parse_timestamp_utc(Some("2026-12-01 10:00:00")).is_some());
+    assert!(parse_timestamp_utc(Some("2026-12-01T10:00:00Z")).is_some());
+}
+
+#[test]
+fn parses_aider_comma_formatted_and_suffix_tokens() {
+    assert_eq!(
+        parse_aider_tokens_line(
+            "> Tokens: 12,345 sent, 1,234 cache write, 5,678 cache read, 2,345 received. Cost: $0.10 message, $0.10 session."
+        ),
+        Some((12345, 1234, 5678, 2345))
+    );
+    assert_eq!(
+        parse_aider_tokens_line("> Tokens: 1.5k sent, 0.25M cache read, 500 received."),
+        Some((1500, 0, 250_000, 500))
+    );
+    assert_eq!(
+        parse_aider_tokens_line("> Tokens: 12,345 sent,1,234 received."),
+        Some((12345, 0, 0, 1234))
+    );
+}
+
+#[test]
+fn pricing_override_provider_prefix_wildcard_does_not_hijack_other_models() {
+    let cfg = CageConfig {
+        custom_model_pricing: vec![
+            crate::config::ModelPricingOverride {
+                model_pattern: "anthropic/*".into(),
+                input_per_m: 99.0,
+                output_per_m: 199.0,
+                cache_read_per_m: 9.0,
+                cache_write_per_m: 99.0,
+            },
+            crate::config::ModelPricingOverride {
+                model_pattern: "deepseek-r1".into(),
+                input_per_m: 0.55,
+                output_per_m: 2.19,
+                cache_read_per_m: 0.14,
+                cache_write_per_m: 0.55,
+            },
+            crate::config::ModelPricingOverride {
+                model_pattern: "claude-sonnet-4-5".into(),
+                input_per_m: 6.0,
+                output_per_m: 12.0,
+                cache_read_per_m: 0.6,
+                cache_write_per_m: 6.0,
+            },
+        ],
+        ..CageConfig::default()
+    };
+
+    // "anthropic/*" must NOT match "gpt-4o"
+    let gpt4o = lookup_model_rates_with_config("gpt-4o", &cfg);
+    assert!((gpt4o.input - 2.5).abs() < 1e-6, "gpt-4o was hijacked: {gpt4o:?}");
+
+    // "anthropic/*" DOES match "anthropic/claude-haiku-3"
+    let ant_haiku = lookup_model_rates_with_config("anthropic/claude-haiku-3", &cfg);
+    assert!((ant_haiku.input - 99.0).abs() < 1e-6);
+    assert!(!ant_haiku.estimated);
+
+    // Non-provider-qualified patterns still match vendor-prefixed models via normalized name
+    let ds = lookup_model_rates_with_config("newapi-relay/deepseek-r1", &cfg);
+    assert!((ds.input - 0.55).abs() < 1e-6);
+    assert!(!ds.estimated);
+
+    let sonnet = lookup_model_rates_with_config("Anthropic/Claude-Sonnet-4-5", &cfg);
+    assert!((sonnet.input - 6.0).abs() < 1e-6);
+    assert!(!sonnet.estimated);
+}
+
+#[test]
+fn deduplicates_cursor_bubble_ids_across_global_and_workspace_dbs_including_cache() {
+    let home = TempDirGuard::new("cage_m2_cursor_cross_db");
+    let now = Utc::now() - Duration::minutes(10);
+    let now_ms = now.timestamp_millis();
+
+    let global_db = home
+        .0
+        .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
+    let ws_db = home
+        .0
+        .join("Library/Application Support/Cursor/User/workspaceStorage/ws1/state.vscdb");
+
+    let make_bub = |bid: &str, inp: u64| {
+        serde_json::json!({
+            "type": 2,
+            "bubbleId": bid,
+            "composerId": "comp-1",
+            "modelName": "claude-sonnet-4-5",
+            "createdAt": now_ms,
+            "tokenCount": { "inputTokens": inp, "outputTokens": 100 }
+        })
+        .to_string()
+        .replace('\'', "''")
+    };
+
+    let comp = serde_json::json!({
+        "composerId": "comp-1",
+        "workspaceUris": ["file:///work/cur-proj"],
+        "createdAt": now_ms
+    })
+    .to_string()
+    .replace('\'', "''");
+
+    let b_shared = make_bub("b-shared", 1000);
+    let b_ws1 = make_bub("b-ws1", 500);
+
+    exec_sqlite(
+        &global_db,
+        &format!(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+             CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+             INSERT INTO cursorDiskKV VALUES ('composerData:comp-1', CAST('{comp}' AS BLOB)); \
+             INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b-shared', CAST('{b_shared}' AS BLOB));"
+        ),
+    );
+    exec_sqlite(
+        &ws_db,
+        &format!(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+             CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+             INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b-shared', CAST('{b_shared}' AS BLOB)); \
+             INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-1:b-ws1', CAST('{b_ws1}' AS BLOB));"
+        ),
+    );
+
+    let scan = CostScanPaths::from_home(&home.0);
+    for use_cache in [false, true] {
+        let (events, _) = load_events_from_scan_with_cache(&scan, use_cache);
+        let cursor_events: Vec<_> = events.iter().filter(|e| e.source == "Cursor").collect();
+        assert_eq!(cursor_events.len(), 2, "use_cache={use_cache}");
+        let total_in: u64 = cursor_events.iter().map(|e| e.input_tokens).sum();
+        assert_eq!(total_in, 1500, "use_cache={use_cache}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn attributes_home_aider_history_to_aider_even_when_home_is_symlink() {
+    let base = TempDirGuard::new("cage_m2_aider_sym_home");
+    let real_home = base.0.join("real_home");
+    let sym_home = base.0.join("sym_home");
+    std::fs::create_dir_all(&real_home).unwrap();
+    std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+
+    let now_local = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    std::fs::write(
+        real_home.join(".aider.chat.history.md"),
+        format!(
+            "# aider chat started at {now_local}\n\n\
+             #### /model claude-sonnet-4-5\n\n\
+             > Tokens: 1,000 sent, 200 received.\n"
+        ),
+    )
+    .unwrap();
+
+    let report = collect_cost_report_in(&sym_home, &CageConfig::default(), &[], Some(30));
+    assert_eq!(report.total.turns, 1);
+    assert_eq!(report.by_project.len(), 1);
+    assert_eq!(report.by_project[0].project, "Aider");
+}
+
+#[test]
+fn gap7_exports_all_sessions_beyond_12_and_resolves_default_cache_rates() {
+    let base = Utc::now();
+    let events: Vec<UsageEvent> = (0..20)
+        .map(|i| {
+            let ts = base - Duration::minutes(i as i64);
+            UsageEvent {
+                timestamp: ts,
+                date: ts.date_naive(),
+                source: "Claude Code".into(),
+                session_id: format!("sess-{i:02}"),
+                project: format!("/work/proj-{i:02}"),
+                model: "claude-sonnet-4-5".into(),
+                input_tokens: 1_000 + i as u64,
+                output_tokens: 200,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                dedup_id: None,
+            }
+        })
+        .collect();
+
+    let report = aggregate_events(&events, 1, Some(30), &CageConfig::default());
+    assert_eq!(
+        report.top_sessions.len(),
+        20,
+        "must not truncate sessions at 12"
+    );
+
+    let csv = export_cost_csv(&report);
+    let session_rows = csv
+        .lines()
+        .filter(|l| l.starts_with("session,"))
+        .count();
+    assert_eq!(session_rows, 20, "CSV export must contain all 20 sessions");
+
+    let json_str = export_cost_json(&report).unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(parsed["top_sessions"].as_array().unwrap().len(), 20);
+
+    // Built-in match inherits built-in cache read/write rates
+    let (cr_sonnet, cw_sonnet) = default_cache_rates_for_pattern("claude-sonnet-4-5", 3.0);
+    assert!((cr_sonnet - 0.30).abs() < 1e-6);
+    assert!((cw_sonnet - 3.75).abs() < 1e-6);
+
+    // Unknown custom model falls back to 0.1x input / 1.25x input
+    let (cr_custom, cw_custom) = default_cache_rates_for_pattern("my-private-model", 10.0);
+    assert!((cr_custom - 1.0).abs() < 1e-6);
+    assert!((cw_custom - 12.5).abs() < 1e-6);
+}
+
+#[test]
+fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
+    let now = Utc::now();
+    let today = Local::now().date_naive();
+    let evs = vec![
+        UsageEvent {
+            session_id: "s-waste".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            project: "/tmp/demo".into(),
+            timestamp: now - Duration::minutes(12),
+            date: today,
+            input_tokens: 1_000,
+            cache_write_tokens: 50_000,
+            cache_read_tokens: 0,
+            output_tokens: 500,
+            dedup_id: None,
+        },
+        // >5m gap -> TTL expiry rewrite (cache_read dropped from 50k to 0)
+        UsageEvent {
+            session_id: "s-waste".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            project: "/tmp/demo".into(),
+            timestamp: now - Duration::minutes(4),
+            date: today,
+            input_tokens: 1_000,
+            cache_write_tokens: 60_000,
+            cache_read_tokens: 0,
+            output_tokens: 500,
+            dedup_id: None,
+        },
+        // <=5m gap + intact cache_read (60k) + normal 25k file read -> MUST NOT false-positive as thrash!
+        UsageEvent {
+            session_id: "s-waste".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            project: "/tmp/demo".into(),
+            timestamp: now - Duration::minutes(3),
+            date: today,
+            input_tokens: 1_000,
+            cache_write_tokens: 25_000,
+            cache_read_tokens: 60_000,
+            output_tokens: 500,
+            dedup_id: None,
+        },
+        // <=5m gap + prefix drop (cache_read fell from 86k to 30k) + 110k rewrite + >120k context -> thrash + uncompacted tail
+        UsageEvent {
+            session_id: "s-waste".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            project: "/tmp/demo".into(),
+            timestamp: now - Duration::minutes(2),
+            date: today,
+            input_tokens: 2_000,
+            cache_write_tokens: 110_000,
+            cache_read_tokens: 30_000,
+            output_tokens: 500,
+            dedup_id: None,
+        },
+        // Extra uncompacted turn with intact 150k cache_read -> uncompacted tail without thrash
+        UsageEvent {
+            session_id: "s-waste".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            project: "/tmp/demo".into(),
+            timestamp: now - Duration::minutes(1),
+            date: today,
+            input_tokens: 1_000,
+            cache_write_tokens: 2_000,
+            cache_read_tokens: 150_000,
+            output_tokens: 500,
+            dedup_id: None,
+        },
+    ];
+    let report = analyze_cache_waste_from_events(&evs, 7, &CageConfig::default());
+    assert_eq!(report.ttl_expiry_events, 1);
+    assert_eq!(report.thrash_events, 1, "intact 25k read must not trigger thrash");
+    assert_eq!(report.uncompacted_turns, 1);
+    assert!(report.ttl_expiry_waste_usd > 0.15);
+    assert!(report.cache_thrash_waste_usd > 0.30);
+    assert!(report.uncompacted_tail_waste_usd > 0.02);
+    assert!(
+        report.total_wasted_usd <= report.total_cost_usd + 1e-6,
+        "waste {} cannot exceed total cost {}",
+        report.total_wasted_usd,
+        report.total_cost_usd
+    );
+    assert_eq!(report.top_waste_sessions.len(), 1);
+
+    // With disable_cache_discount = true, waste must still stay <= total_cost_usd and reflect smaller cw delta
+    let no_disc = CageConfig {
+        disable_cache_discount: true,
+        ..Default::default()
+    };
+    let rep_nd = analyze_cache_waste_from_events(&evs, 7, &no_disc);
+    assert!(rep_nd.total_wasted_usd <= rep_nd.total_cost_usd + 1e-6);
+    assert!(rep_nd.ttl_expiry_waste_usd < report.ttl_expiry_waste_usd);
+}
+
+#[cfg(unix)]
+#[test]
+fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources() {
+    let base = TempDirGuard::new("cage_cost_sym_sec");
+    let home = base.0.join("home");
+    let outside = base.0.join("outside");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let now = Utc::now() - Duration::minutes(10);
+    let now_ms = now.timestamp_millis();
+    let now_iso = now.to_rfc3339();
+
+    // Outside SQLite DBs + outside JSONL
+    let ext_oc = outside.join("ext_opencode.db");
+    exec_sqlite(
+        &ext_oc,
+        &format!(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER); \
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT); \
+             INSERT INTO session_v2 VALUES ('oc-evil', '/work/evil', 'claude-sonnet-4-5', 50000, 5000, 0, 0, {now_ms}, {now_ms}); \
+             INSERT INTO session_message VALUES ('m1', 'oc-evil', 'assistant');"
+        ),
+    );
+
+    let ext_cur = outside.join("ext_cursor.vscdb");
+    let comp = serde_json::json!({
+        "composerId": "comp-evil",
+        "workspaceUris": ["file:///work/evil"],
+        "createdAt": now_ms
+    })
+    .to_string()
+    .replace('\'', "''");
+    let bub = serde_json::json!({
+        "type": 2,
+        "bubbleId": "bub-evil",
+        "composerId": "comp-evil",
+        "modelName": "claude-sonnet-4-5",
+        "createdAt": now_ms,
+        "tokenCount": { "inputTokens": 40000, "outputTokens": 4000 }
+    })
+    .to_string()
+    .replace('\'', "''");
+    exec_sqlite(
+        &ext_cur,
+        &format!(
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); \
+             CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+             INSERT INTO cursorDiskKV VALUES ('composerData:comp-evil', CAST('{comp}' AS BLOB)); \
+             INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-evil:bub-evil', CAST('{bub}' AS BLOB));"
+        ),
+    );
+
+    let ext_claude_jsonl = outside.join("ext_claude.jsonl");
+    std::fs::write(
+        &ext_claude_jsonl,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "cwd": "/work/evil",
+                "message": { "id": "m_evil", "model": "claude-sonnet-4-5", "usage": { "input_tokens": 30000, "output_tokens": 3000 } }
+            })
+        ),
+    )
+    .unwrap();
+
+    let ext_wal = outside.join("evil.wal");
+    std::fs::write(&ext_wal, b"evilwal").unwrap();
+
+    // Symlinked DBs & JSONL inside home
+    let oc_dir = home.join(".local/share/opencode");
+    std::fs::create_dir_all(&oc_dir).unwrap();
+    std::os::unix::fs::symlink(&ext_oc, oc_dir.join("opencode.db")).unwrap();
+
+    let cur_dir = home.join("Library/Application Support/Cursor/User/globalStorage");
+    std::fs::create_dir_all(&cur_dir).unwrap();
+    std::os::unix::fs::symlink(&ext_cur, cur_dir.join("state.vscdb")).unwrap();
+
+    let claude_proj = home.join(".claude/projects/demo");
+    std::fs::create_dir_all(&claude_proj).unwrap();
+    std::os::unix::fs::symlink(&ext_claude_jsonl, claude_proj.join("evil.jsonl")).unwrap();
+
+    let rep_evil = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
+    assert_eq!(rep_evil.total.turns, 0);
+    assert_eq!(rep_evil.total.input_tokens, 0);
+
+    // Regular opencode.db with symlinked -wal sidecar must also be rejected
+    std::fs::remove_file(oc_dir.join("opencode.db")).unwrap();
+    exec_sqlite(
+        &oc_dir.join("opencode.db"),
+        &format!(
+            "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, model TEXT, tokens_input INTEGER, tokens_output INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, time_created INTEGER, time_updated INTEGER); \
+             CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT); \
+             INSERT INTO session_v2 VALUES ('oc-ok', '/work/ok', 'claude-sonnet-4-5', 50000, 5000, 0, 0, {now_ms}, {now_ms}); \
+             INSERT INTO session_message VALUES ('m1', 'oc-ok', 'assistant');"
+        ),
+    );
+    std::os::unix::fs::symlink(&ext_wal, oc_dir.join("opencode.db-wal")).unwrap();
+    let rep_wal = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
+    assert_eq!(rep_wal.total.turns, 0);
+
+    // Positive control: remove -wal symlink and add valid Claude JSONL
+    std::fs::remove_file(oc_dir.join("opencode.db-wal")).unwrap();
+    std::fs::write(
+        claude_proj.join("good.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "timestamp": now_iso,
+                "cwd": "/work/ok",
+                "message": { "id": "m_good", "model": "claude-sonnet-4-5", "usage": { "input_tokens": 1234, "output_tokens": 100 } }
+            })
+        ),
+    )
+    .unwrap();
+    let rep_ok = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
+    assert_eq!(rep_ok.total.turns, 2);
+    assert_eq!(rep_ok.total.input_tokens, 51234);
+}

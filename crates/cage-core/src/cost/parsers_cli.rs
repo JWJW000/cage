@@ -1,0 +1,1200 @@
+use super::pricing::{file_mtime_utc, parse_timestamp_utc, project_name_from_claude_path, short_project_name};
+use super::UsageEvent;
+use chrono::{DateTime, Local, TimeZone, Utc};
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::Command;
+
+#[derive(Deserialize)]
+pub(super) struct ClaudeUsageFields {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ClaudeMessageFields<'a> {
+    #[serde(default, borrow)]
+    id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    usage: Option<ClaudeUsageFields>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ClaudeJsonlLine<'a> {
+    #[serde(default, borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "sessionId")]
+    session_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    message: Option<ClaudeMessageFields<'a>>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ClaudeCwdOnlyLine<'a> {
+    #[serde(default, borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
+}
+
+pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let fallback_project = project_name_from_claude_path(path);
+    let file_session_id = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "claude-session".into());
+    let mut session_cwd: Option<String> = None;
+    let mut cached_mtime: Option<DateTime<Utc>> = None;
+
+    let mut dedup: HashMap<String, UsageEvent> = HashMap::new();
+    let mut line = String::new();
+    let mut line_idx = 0usize;
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let cur_idx = line_idx;
+        line_idx += 1;
+
+        let has_usage = line.contains("\"usage\"");
+        if !has_usage {
+            if session_cwd.is_none() && line.contains("\"cwd\"") {
+                if let Ok(c) = serde_json::from_str::<ClaudeCwdOnlyLine>(&line) {
+                    if let Some(cwd) = c.cwd.as_deref() {
+                        if !cwd.is_empty() {
+                            session_cwd = Some(short_project_name(cwd));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let obj: ClaudeJsonlLine = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        if let Some(cwd) = obj.cwd.as_deref() {
+            if !cwd.is_empty() {
+                session_cwd = Some(short_project_name(cwd));
+            }
+        }
+
+        let Some(msg) = obj.message else {
+            continue;
+        };
+        let Some(usage) = msg.usage else {
+            continue;
+        };
+
+        let model = msg.model.as_deref().unwrap_or("unknown");
+        if model == "<synthetic>" || model.is_empty() {
+            continue;
+        }
+
+        let input_tokens = usage.input_tokens;
+        let cache_write_tokens = usage.cache_creation_input_tokens;
+        let cache_read_tokens = usage.cache_read_input_tokens;
+        let output_tokens = usage.output_tokens;
+
+        if input_tokens + cache_write_tokens + cache_read_tokens + output_tokens == 0 {
+            continue;
+        }
+
+        let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
+            .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        let key = msg
+            .id
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| format!("line-{cur_idx}"));
+
+        let session_id = obj
+            .session_id
+            .map(|s| s.into_owned())
+            .unwrap_or_else(|| file_session_id.clone());
+
+        let project = session_cwd
+            .clone()
+            .unwrap_or_else(|| fallback_project.clone());
+
+        let candidate = UsageEvent {
+            session_id,
+            source: "Claude Code".to_string(),
+            model: normalize_model_name(model),
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens,
+            cache_read_tokens,
+            output_tokens,
+            dedup_id: None,
+        };
+
+        dedup
+            .entry(key)
+            .and_modify(|existing| {
+                let old_sum = existing.input_tokens
+                    + existing.cache_write_tokens
+                    + existing.cache_read_tokens
+                    + existing.output_tokens;
+                let new_sum = candidate.input_tokens
+                    + candidate.cache_write_tokens
+                    + candidate.cache_read_tokens
+                    + candidate.output_tokens;
+                if new_sum >= old_sum {
+                    *existing = candidate.clone();
+                }
+            })
+            .or_insert(candidate);
+    }
+
+    out.extend(dedup.into_values());
+}
+
+#[derive(Deserialize)]
+pub(super) struct CodexTotalUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CodexTokenInfo {
+    #[serde(default)]
+    total_token_usage: Option<CodexTotalUsage>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CodexPayload<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    cwd: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    info: Option<CodexTokenInfo>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CodexJsonlLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    timestamp: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    payload: Option<CodexPayload<'a>>,
+}
+
+pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let session_id = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "codex-session".into());
+    let mut cur_model = "codex-unknown".to_string();
+    let mut cur_project = "codex".to_string();
+    let mut cached_mtime: Option<DateTime<Utc>> = None;
+
+    let mut prev_total_in = 0u64;
+    let mut prev_total_cached = 0u64;
+    let mut prev_total_out = 0u64;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if !line.contains("token_count")
+            && !line.contains("turn_context")
+            && !line.contains("session_meta")
+        {
+            continue;
+        }
+        let obj: CodexJsonlLine = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+
+        let typ = obj.kind.as_deref().unwrap_or("");
+        let Some(payload) = obj.payload else {
+            continue;
+        };
+
+        if typ == "session_meta" || typ == "turn_context" {
+            if let Some(m) = payload.model.as_deref() {
+                if !m.is_empty() {
+                    cur_model = m.to_string();
+                }
+            }
+            if let Some(cwd) = payload.cwd.as_deref() {
+                if !cwd.is_empty() {
+                    cur_project = short_project_name(cwd);
+                }
+            }
+            continue;
+        }
+
+        if typ == "event_msg" && payload.kind.as_deref() == Some("token_count") {
+            let Some(total_usage) = payload.info.and_then(|i| i.total_token_usage) else {
+                continue;
+            };
+
+            let tot_in = total_usage.input_tokens;
+            let tot_cached = total_usage.cached_input_tokens;
+            let tot_out = total_usage.output_tokens;
+
+            if tot_in <= prev_total_in && tot_cached <= prev_total_cached && tot_out <= prev_total_out
+            {
+                continue;
+            }
+
+            let d_in_raw = tot_in.saturating_sub(prev_total_in);
+            let d_cached = tot_cached.saturating_sub(prev_total_cached);
+            let d_out = tot_out.saturating_sub(prev_total_out);
+            let d_non_cached_in = d_in_raw.saturating_sub(d_cached);
+
+            prev_total_in = tot_in;
+            prev_total_cached = tot_cached;
+            prev_total_out = tot_out;
+
+            if d_non_cached_in + d_cached + d_out == 0 {
+                continue;
+            }
+
+            let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
+                .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
+            let date = timestamp.with_timezone(&Local).date_naive();
+
+            out.push(UsageEvent {
+                session_id: session_id.clone(),
+                source: "Codex CLI".to_string(),
+                model: normalize_model_name(&cur_model),
+                project: cur_project.clone(),
+                timestamp,
+                date,
+                input_tokens: d_non_cached_in,
+                cache_write_tokens: 0,
+                cache_read_tokens: d_cached,
+                output_tokens: d_out,
+                dedup_id: None,
+            });
+        }
+    }
+}
+
+/// Normalize raw input tokens across OpenAI-style (input includes cached) vs Anthropic-style (input excludes cached).
+pub(super) fn normalize_non_cached_input(
+    raw_in: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    reported_total: u64,
+) -> u64 {
+    if reported_total > 0 && raw_in + cache_read + cache_write + output > reported_total {
+        raw_in.saturating_sub(cache_read + cache_write)
+    } else {
+        raw_in
+    }
+}
+
+/// Strip opaque local proxy/account prefixes (e.g. `mwbt8q...:auto/glm-5.4` -> `glm-5.4`,
+/// `custom-local:newapi-5wjw/gemini-3.8-flash-high` -> `gemini-3.8-flash-high`).
+pub(super) fn normalize_model_name(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() {
+        return "unknown".to_string();
+    }
+    if let Some((_, after_slash)) = s.rsplit_once('/') {
+        if !after_slash.is_empty() {
+            s = after_slash;
+        }
+    }
+    if let Some((prefix, after_colon)) = s.split_once(':') {
+        // Keep Ollama tag suffixes like `qwen2.5:14b`, strip long provider IDs like `mwbt8q...:model`
+        let looks_like_size_tag = after_colon
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
+            || matches!(after_colon, "latest" | "free" | "thinking");
+        if !looks_like_size_tag && !after_colon.is_empty() && prefix.len() >= 4 {
+            s = after_colon;
+        }
+    }
+    s.trim().to_string()
+}
+
+pub(super) fn find_sqlite3_bin() -> &'static str {
+    if Path::new("/usr/bin/sqlite3").is_file() {
+        "/usr/bin/sqlite3"
+    } else {
+        "sqlite3"
+    }
+}
+
+pub(super) fn find_zstd_bin() -> Option<&'static str> {
+    for cand in ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"] {
+        if Path::new(cand).is_file() {
+            return Some(cand);
+        }
+    }
+    Some("zstd")
+}
+
+pub(crate) fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
+    let out = match Command::new(find_sqlite3_bin())
+        .arg("-readonly")
+        .arg("-json")
+        .arg("-cmd")
+        .arg(".timeout 2000")
+        .arg(db_path)
+        .arg(sql)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<Value>>(trimmed).unwrap_or_default()
+}
+
+pub(crate) fn parse_optional_timestamp_value_utc(v: Option<&Value>) -> Option<DateTime<Utc>> {
+    let val = v?;
+    if let Some(s) = val.as_str() {
+        if let Some(dt) = parse_timestamp_utc(Some(s)) {
+            return Some(dt);
+        }
+        if let Ok(n) = s.trim().parse::<i64>() {
+            if let Some(dt) = epoch_to_utc(n) {
+                return Some(dt);
+            }
+        }
+    } else if let Some(n) = val.as_i64() {
+        if let Some(dt) = epoch_to_utc(n) {
+            return Some(dt);
+        }
+    } else if let Some(f) = val.as_f64() {
+        if f.is_finite() {
+            if let Some(dt) = epoch_to_utc(f as i64) {
+                return Some(dt);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_any_timestamp_utc(v: Option<&Value>, fallback_path: &Path) -> DateTime<Utc> {
+    parse_optional_timestamp_value_utc(v).unwrap_or_else(|| file_mtime_utc(fallback_path))
+}
+
+pub(super) fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
+    if n >= 1_000_000_000_000 {
+        Utc.timestamp_millis_opt(n).single()
+    } else if n >= 1_000_000_000 {
+        Utc.timestamp_opt(n, 0).single()
+    } else {
+        None
+    }
+}
+
+pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let file_session_id = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "omp-session".into());
+    let mut session_id = file_session_id;
+    let mut project = project_name_from_claude_path(path);
+    if project == "sessions" || project.is_empty() {
+        project = "Pi / Oh-My-Pi".to_string();
+    }
+    let mut fallback_model = "unknown".to_string();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+
+    for (idx, line) in reader.lines().map_while(std::result::Result::ok).enumerate() {
+        if !line.contains("\"usage\"")
+            && !line.contains("\"cwd\"")
+            && !line.contains("\"modelId\"")
+        {
+            continue;
+        }
+        let obj: Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if typ == "session" {
+            if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    session_id = id.to_string();
+                }
+            }
+            if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+                if !cwd.is_empty() {
+                    project = short_project_name(cwd);
+                }
+            }
+            continue;
+        }
+        if typ == "model_change" {
+            if let Some(m) = obj.get("modelId").and_then(|v| v.as_str()) {
+                if !m.is_empty() {
+                    fallback_model = normalize_model_name(m);
+                }
+            }
+            continue;
+        }
+        if typ != "message" {
+            continue;
+        }
+        let Some(msg) = obj.get("message").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        if msg.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(usage) = msg.get("usage").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let ev_id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("line-{idx}"));
+        if !seen_ids.insert(ev_id) {
+            continue;
+        }
+
+        let raw_in = usage
+            .get("input")
+            .or_else(|| usage.get("inputTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_read = usage
+            .get("cacheRead")
+            .or_else(|| usage.get("cacheReadTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_write = usage
+            .get("cacheWrite")
+            .or_else(|| usage.get("cacheWriteTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let output = usage
+            .get("output")
+            .or_else(|| usage.get("outputTokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let total = usage
+            .get("totalTokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let input_tokens = normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+        if input_tokens + cache_write + cache_read + output == 0 {
+            continue;
+        }
+
+        let model = msg
+            .get("model")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| fallback_model.clone());
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("timestamp").or_else(|| msg.get("timestamp")),
+            path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id: session_id.clone(),
+            source: "Pi / Oh-My-Pi".to_string(),
+            model,
+            project: project.clone(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: None,
+        });
+    }
+}
+
+pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+    let queries = [
+        "SELECT u.thread_id AS sid, u.model AS model, u.input_tokens AS inp, u.output_tokens AS outp, \
+         COALESCE(u.cached_input_tokens, 0) AS cr, COALESCE(u.cache_write_input_tokens, 0) AS cw, \
+         COALESCE(u.total_tokens, 0) AS tot, COALESCE(u.timestamp, u.created_at) AS ts, \
+         COALESCE(NULLIF(w.name, ''), NULLIF(t.title, ''), 'Alma') AS project \
+         FROM usage_records u \
+         LEFT JOIN chat_threads t ON u.thread_id = t.id \
+         LEFT JOIN workspaces w ON t.workspace_id = w.id",
+        "SELECT COALESCE(u.thread_id, 'alma-aux') AS sid, u.model AS model, u.input_tokens AS inp, u.output_tokens AS outp, \
+         COALESCE(u.cached_input_tokens, 0) AS cr, COALESCE(u.cache_write_input_tokens, 0) AS cw, \
+         COALESCE(u.total_tokens, 0) AS tot, COALESCE(u.timestamp, u.created_at) AS ts, \
+         COALESCE(NULLIF(w.name, ''), NULLIF(t.title, ''), 'Alma') AS project \
+         FROM aux_usage_records u \
+         LEFT JOIN chat_threads t ON u.thread_id = t.id \
+         LEFT JOIN workspaces w ON t.workspace_id = w.id",
+    ];
+
+    for sql in queries {
+        for row in run_sqlite_json(db_path, sql) {
+            let raw_in = row.get("inp").and_then(|v| v.as_u64()).unwrap_or(0);
+            let output = row.get("outp").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cache_read = row.get("cr").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cache_write = row.get("cw").and_then(|v| v.as_u64()).unwrap_or(0);
+            let total = row.get("tot").and_then(|v| v.as_u64()).unwrap_or(0);
+            let input_tokens =
+                normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+            if input_tokens + cache_write + cache_read + output == 0 {
+                continue;
+            }
+            let model = row
+                .get("model")
+                .and_then(|v| v.as_str())
+                .map(normalize_model_name)
+                .unwrap_or_else(|| "unknown".into());
+            let sid = row
+                .get("sid")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("alma-session")
+                .to_string();
+            let project = row
+                .get("project")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(short_project_name)
+                .unwrap_or_else(|| "Alma".into());
+            let timestamp = parse_any_timestamp_utc(row.get("ts"), db_path);
+            let date = timestamp.with_timezone(&Local).date_naive();
+
+            out.push(UsageEvent {
+                session_id: sid,
+                source: "Alma".to_string(),
+                model,
+                project,
+                timestamp,
+                date,
+                input_tokens,
+                cache_write_tokens: cache_write,
+                cache_read_tokens: cache_read,
+                output_tokens: output,
+                dedup_id: None,
+            });
+        }
+    }
+}
+
+pub(super) fn is_dsh_session_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    name.ends_with(".jsonl.zstd") || (name.starts_with("session") && name.ends_with(".jsonl"))
+}
+
+pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<UsageEvent>) {
+    let content = if path.extension().and_then(|s| s.to_str()) == Some("zstd") {
+        let Some(zstd_bin) = find_zstd_bin() else {
+            return;
+        };
+        let Ok(res) = Command::new(zstd_bin).args(["-dc"]).arg(path).output() else {
+            return;
+        };
+        if !res.status.success() {
+            return;
+        }
+        String::from_utf8_lossy(&res.stdout).into_owned()
+    } else {
+        match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(_) => return,
+        }
+    };
+
+    let mut session_id = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dsh-session".into());
+    let mut project = source_label.to_string();
+    let mut cur_model = "deepseek-flash".to_string();
+
+    for line in content.lines() {
+        if !line.contains("\"session\"")
+            && !line.contains("\"request/header\"")
+            && !line.contains("\"model/selection\"")
+            && !line.contains("\"assistant/message\"")
+        {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let typ = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match typ {
+            "session" => {
+                if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        session_id = id.to_string();
+                    }
+                }
+                if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+                    if !cwd.is_empty() {
+                        project = short_project_name(cwd);
+                    }
+                }
+            }
+            "request/header" => {
+                if let Some(m) = obj
+                    .get("data")
+                    .and_then(|d| d.get("header"))
+                    .and_then(|h| h.get("config"))
+                    .and_then(|c| c.get("model"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !m.is_empty() {
+                        cur_model = normalize_model_name(m);
+                    }
+                }
+            }
+            "model/selection" => {
+                if let Some(m) = obj
+                    .get("data")
+                    .and_then(|d| d.get("model"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !m.is_empty() {
+                        cur_model = normalize_model_name(m);
+                    }
+                }
+            }
+            "assistant/message" => {
+                let Some(usage) = obj
+                    .get("data")
+                    .and_then(|d| d.get("usage"))
+                    .and_then(|u| u.as_object())
+                else {
+                    continue;
+                };
+                let raw_in = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_read = usage.get("cacheReadTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_write = usage
+                    .get("cacheWriteTokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let input_tokens =
+                    normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+                if input_tokens + cache_write + cache_read + output == 0 {
+                    continue;
+                }
+                let timestamp = parse_any_timestamp_utc(obj.get("time"), path);
+                let date = timestamp.with_timezone(&Local).date_naive();
+
+                out.push(UsageEvent {
+                    session_id: session_id.clone(),
+                    source: source_label.to_string(),
+                    model: cur_model.clone(),
+                    project: project.clone(),
+                    timestamp,
+                    date,
+                    input_tokens,
+                    cache_write_tokens: cache_write,
+                    cache_read_tokens: cache_read,
+                    output_tokens: output,
+                    dedup_id: None,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let fallback_sid = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "zcode-session".into());
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if !line.contains("\"usage\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(usage) = obj
+            .get("response")
+            .and_then(|r| r.get("usage"))
+            .and_then(|u| u.as_object())
+        else {
+            continue;
+        };
+        let raw_in = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = usage.get("cacheReadTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_write = usage.get("cacheWriteTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let input_tokens = normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+        if input_tokens + cache_write + cache_read + output == 0 {
+            continue;
+        }
+        let model = obj
+            .get("model")
+            .and_then(|m| m.get("modelId").or(Some(m)))
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("response").and_then(|r| r.get("modelId")).and_then(|v| v.as_str()))
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".into());
+        let session_id = obj
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| fallback_sid.clone());
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("completedAt").or_else(|| obj.get("startedAt")),
+            path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id,
+            source: "ZCode".to_string(),
+            model,
+            project: "ZCode".to_string(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: cache_write,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: None,
+        });
+    }
+}
+
+pub(super) fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+    let fallback_sid = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "workbuddy-session".into());
+    let mut project = "WorkBuddy AI".to_string();
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if !line.contains("\"assistant\"") && !line.contains("\"cwd\"") {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(cwd) = obj.get("cwd").and_then(|v| v.as_str()) {
+            if !cwd.is_empty() {
+                project = short_project_name(cwd);
+            }
+        }
+        if obj.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        let Some(pd) = obj.get("providerData").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let Some(usage) = pd.get("usage").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let raw_in = usage.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = usage.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = usage
+            .get("inputTokensDetails")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|d| d.get("cached_tokens"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let input_tokens = normalize_non_cached_input(raw_in, cache_read, 0, output, total);
+        if input_tokens + cache_read + output == 0 {
+            continue;
+        }
+        let model = pd
+            .get("requestModelId")
+            .or_else(|| pd.get("model"))
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".into());
+        let session_id = obj
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| fallback_sid.clone());
+        let timestamp = parse_any_timestamp_utc(obj.get("timestamp"), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id,
+            source: "WorkBuddy AI".to_string(),
+            model,
+            project: project.clone(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: None,
+        });
+    }
+}
+
+pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(_) => return,
+    };
+    let reader = BufReader::new(file);
+
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let raw_in = obj.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = obj.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = obj.get("cachedInput").and_then(|v| v.as_u64()).unwrap_or(0);
+        let input_tokens = raw_in.saturating_sub(cache_read);
+        if input_tokens + cache_read + output == 0 {
+            continue;
+        }
+        let model = obj
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "unknown".into());
+        let session_id = obj
+            .get("threadId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("openmausbot")
+            .to_string();
+        let project = obj
+            .get("botName")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("OpenMausBot")
+            .to_string();
+        let timestamp = parse_any_timestamp_utc(
+            obj.get("endedAt").or_else(|| obj.get("startedAt")),
+            path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id,
+            source: "OpenMausBot".to_string(),
+            model,
+            project,
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: None,
+        });
+    }
+}
+
+pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+    let sql = "SELECT s.id, s.directory, s.model, s.tokens_input, s.tokens_output, s.tokens_cache_read, \
+               s.tokens_cache_write, s.time_updated, s.time_created, \
+               COALESCE((SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'assistant'), 1) AS msg_turns \
+               FROM session_v2 s \
+               WHERE (COALESCE(s.tokens_input,0) + COALESCE(s.tokens_output,0) + \
+                      COALESCE(s.tokens_cache_read,0) + COALESCE(s.tokens_cache_write,0)) > 0";
+    for row in run_sqlite_json(db_path, sql) {
+        let input_tokens = row.get("tokens_input").and_then(|v| v.as_u64()).unwrap_or(0);
+        let output = row.get("tokens_output").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = row.get("tokens_cache_read").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_write = row.get("tokens_cache_write").and_then(|v| v.as_u64()).unwrap_or(0);
+        if input_tokens + output + cache_read + cache_write == 0 {
+            continue;
+        }
+        let msg_turns = row
+            .get("msg_turns")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 200);
+        let model_raw = row
+            .get("model")
+            .and_then(|v| v.as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(|x| x.to_string()))
+            .or_else(|| row.get("model").and_then(|v| v.as_str()).map(|x| x.to_string()))
+            .unwrap_or_else(|| "unknown".into());
+        let project = row
+            .get("directory")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(short_project_name)
+            .unwrap_or_else(|| "OpenCode".into());
+        let session_id = row
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("opencode-session")
+            .to_string();
+        let timestamp = parse_any_timestamp_utc(
+            row.get("time_updated").or_else(|| row.get("time_created")),
+            db_path,
+        );
+        let date = timestamp.with_timezone(&Local).date_naive();
+        let model = normalize_model_name(&model_raw);
+
+        // Spread cumulative session totals evenly across assistant turns so OpenCode sessions
+        // don't falsely report 1 giant turn with 300k+ context bloat!
+        let per_in = input_tokens / msg_turns;
+        let rem_in = input_tokens % msg_turns;
+        let per_cw = cache_write / msg_turns;
+        let rem_cw = cache_write % msg_turns;
+        let per_cr = cache_read / msg_turns;
+        let rem_cr = cache_read % msg_turns;
+        let per_out = output / msg_turns;
+        let rem_out = output % msg_turns;
+        for i in 0..msg_turns {
+            let last = i + 1 == msg_turns;
+            out.push(UsageEvent {
+                session_id: session_id.clone(),
+                source: "OpenCode".to_string(),
+                model: model.clone(),
+                project: project.clone(),
+                timestamp,
+                date,
+                input_tokens: per_in + if last { rem_in } else { 0 },
+                cache_write_tokens: per_cw + if last { rem_cw } else { 0 },
+                cache_read_tokens: per_cr + if last { rem_cr } else { 0 },
+                output_tokens: per_out + if last { rem_out } else { 0 },
+                dedup_id: None,
+            });
+        }
+    }
+}
+
+pub(super) fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(obj) = serde_json::from_str::<Value>(&txt) else {
+        return;
+    };
+    if obj.get("role").and_then(|v| v.as_str()) != Some("assistant") {
+        return;
+    }
+    let Some(tokens) = obj.get("tokens").and_then(|v| v.as_object()) else {
+        return;
+    };
+    let input_tokens = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
+    let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
+    let cache = tokens.get("cache").and_then(|v| v.as_object());
+    let cache_read = cache
+        .and_then(|c| c.get("read"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let cache_write = cache
+        .and_then(|c| c.get("write"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    if input_tokens + output + cache_read + cache_write == 0 {
+        return;
+    }
+    let model = obj
+        .get("modelID")
+        .or_else(|| obj.get("model"))
+        .and_then(|v| v.as_str())
+        .map(normalize_model_name)
+        .unwrap_or_else(|| "unknown".into());
+    let session_id = obj
+        .get("sessionID")
+        .and_then(|v| v.as_str())
+        .unwrap_or("opencode-legacy")
+        .to_string();
+    let project = obj
+        .get("path")
+        .and_then(|p| p.get("cwd").or_else(|| p.get("root")))
+        .and_then(|v| v.as_str())
+        .map(short_project_name)
+        .unwrap_or_else(|| "OpenCode".into());
+    let ts_val = obj
+        .get("time")
+        .and_then(|t| t.get("completed").or_else(|| t.get("created")));
+    let timestamp = parse_any_timestamp_utc(ts_val, path);
+    let date = timestamp.with_timezone(&Local).date_naive();
+
+    out.push(UsageEvent {
+        session_id,
+        source: "OpenCode".to_string(),
+        model,
+        project,
+        timestamp,
+        date,
+        input_tokens,
+        cache_write_tokens: cache_write,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+        dedup_id: None,
+    });
+}
+
+#[derive(Deserialize)]
+pub(super) struct GeminiTokens {
+    #[serde(default)]
+    input: u64,
+    #[serde(default)]
+    cached: u64,
+    #[serde(default)]
+    output: u64,
+    #[serde(default)]
+    thoughts: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GeminiMessage<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    timestamp: Option<Value>,
+    #[serde(default, rename = "tokens")]
+    token_counts: Option<GeminiTokens>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct GeminiSessionFile<'a> {
+    #[serde(default, borrow, rename = "sessionId")]
+    session_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, rename = "projectHash")]
+    project_hash: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    messages: Vec<GeminiMessage<'a>>,
+}
+
+pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(obj) = serde_json::from_str::<GeminiSessionFile>(&txt) else {
+        return;
+    };
+    if obj.messages.is_empty() {
+        return;
+    }
+    let session_id = obj
+        .session_id
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "gemini-session".into())
+        });
+    let project = obj
+        .project_hash
+        .as_deref()
+        .map(|s| format!("gemini-{}", &s[..s.len().min(8)]))
+        .unwrap_or_else(|| "Gemini CLI".into());
+
+    for msg in obj.messages {
+        if msg.kind.as_deref() != Some("gemini") {
+            continue;
+        }
+        let Some(tokens) = msg.token_counts else {
+            continue;
+        };
+        let raw_in = tokens.input;
+        let cache_read = tokens.cached;
+        let output = tokens.output + tokens.thoughts;
+        let input_tokens = raw_in.saturating_sub(cache_read);
+        if input_tokens + cache_read + output == 0 {
+            continue;
+        }
+        let model = msg
+            .model
+            .as_deref()
+            .map(normalize_model_name)
+            .unwrap_or_else(|| "gemini-2.5-pro".into());
+        let timestamp = parse_any_timestamp_utc(msg.timestamp.as_ref(), path);
+        let date = timestamp.with_timezone(&Local).date_naive();
+
+        out.push(UsageEvent {
+            session_id: session_id.clone(),
+            source: "Gemini CLI".to_string(),
+            model,
+            project: project.clone(),
+            timestamp,
+            date,
+            input_tokens,
+            cache_write_tokens: 0,
+            cache_read_tokens: cache_read,
+            output_tokens: output,
+            dedup_id: None,
+        });
+    }
+}
+

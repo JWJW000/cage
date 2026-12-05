@@ -498,16 +498,12 @@ fn run_bounded_command_stdout(
     }
 }
 
-pub(crate) fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
-    let Ok(meta) = std::fs::symlink_metadata(db_path) else {
-        return Vec::new();
-    };
+pub(crate) fn run_sqlite_json_checked(db_path: &Path, sql: &str) -> Option<Vec<Value>> {
+    let meta = std::fs::symlink_metadata(db_path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Vec::new();
+        return None;
     }
-    let Some(bin) = find_sqlite3_bin() else {
-        return Vec::new();
-    };
+    let bin = find_sqlite3_bin()?;
     let flags = sqlite_supported_flags(bin);
     let mut cmd = Command::new(bin);
     if flags.noinit {
@@ -532,16 +528,17 @@ pub(crate) fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
         .arg(db_path)
         .arg(sql);
 
-    let Some(stdout) = run_bounded_command_stdout(&mut cmd, Duration::from_secs(5), MAX_COST_JSON_BYTES)
-    else {
-        return Vec::new();
-    };
+    let stdout = run_bounded_command_stdout(&mut cmd, Duration::from_secs(5), MAX_COST_JSON_BYTES)?;
     let text = String::from_utf8_lossy(&stdout);
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    serde_json::from_str::<Vec<Value>>(trimmed).unwrap_or_default()
+    serde_json::from_str::<Vec<Value>>(trimmed).ok()
+}
+
+pub(crate) fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
+    run_sqlite_json_checked(db_path, sql).unwrap_or_default()
 }
 
 pub(crate) fn parse_optional_timestamp_value_utc(v: Option<&Value>) -> Option<DateTime<Utc>> {

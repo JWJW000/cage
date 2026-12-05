@@ -840,24 +840,47 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
 
     let sys_pid = Pid::from_u32(pid);
     let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[sys_pid]),
-        true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-    );
+    let mut refresh = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always);
+    #[cfg(unix)]
+    {
+        refresh = refresh.with_user(UpdateKind::Always);
+    }
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    let ancestors = crate::ports::collect_ancestor_pids(&sys);
+    if ancestors.contains(&pid) {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止 Cage 父进程链上的进程 (PID {pid})"
+        )));
+    }
 
     let proc_info = sys
         .process(sys_pid)
         .ok_or_else(|| CageError::NotFound(format!("未找到运行中的进程 PID {pid}")))?;
 
+    #[cfg(unix)]
+    {
+        let current_uid = unsafe { libc::geteuid() };
+        if !proc_info
+            .user_id()
+            .map(|u| **u == current_uid)
+            .unwrap_or(false)
+        {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝终止非当前用户拥有的进程 (PID {pid})"
+            )));
+        }
+    }
+
     let name = proc_info.name().to_string_lossy().to_string();
     let name_lower = name.trim().to_ascii_lowercase();
-    let cmd = proc_info
+    let argv: Vec<String> = proc_info
         .cmd()
         .iter()
         .map(|s| s.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect();
+    let cmd = argv.join(" ");
     let cmd_lower = cmd.trim().to_ascii_lowercase();
     let exe_lower = proc_info
         .exe()
@@ -896,8 +919,9 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         )));
     }
 
-    let is_agent_or_ai = crate::sessions::classify_running_agent(&name, &cmd).is_some()
-        || crate::audit::classify_ai_process(&name, &cmd).is_some();
+    let is_agent_or_ai =
+        crate::sessions::classify_running_agent_argv(&name, &argv, proc_info.exe()).is_some()
+            || crate::audit::classify_ai_process(&name, &cmd).is_some();
 
     if (cmd_lower.contains(".app/contents/macos/") || exe_lower.contains(".app/contents/macos/"))
         && !name_lower.contains("helper")

@@ -5,14 +5,18 @@ use crate::{CageError, Result};
 use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+
+const MAX_SESSION_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SESSION_LINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GIT_EXCLUDE_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveAgentSession {
@@ -77,51 +81,118 @@ fn infer_context_limit(model: Option<&str>) -> u64 {
     }
 }
 
+fn is_js_or_script_runner(base: &str) -> bool {
+    matches!(
+        base,
+        "node" | "nodejs" | "bun" | "deno" | "npx" | "npm" | "pnpm" | "yarn" | "env"
+    )
+}
+
 pub fn classify_running_agent(name: &str, cmd: &str) -> Option<(&'static str, &'static str)> {
-    let n = name.trim().to_ascii_lowercase();
-    let c = cmd.trim().to_ascii_lowercase();
-    if c.contains(".xpc") || c.contains("claude.app/contents/macos/") {
-        return None;
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return classify_running_agent_argv(name, &[], None);
     }
-    let tokens: Vec<&str> = c.split_whitespace().collect();
-    let arg0 = tokens.first().copied().unwrap_or("");
-    let arg0_base = Path::new(arg0)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&n);
-    if matches!(arg0_base, "cage" | "cage-desktop") || matches!(n.as_str(), "cage" | "cage-desktop")
+    let lower = trimmed.to_ascii_lowercase();
+    if (lower.contains(".app/") || lower.contains(".xpc") || lower.contains(".appex/"))
+        && !lower.contains("python.app/contents/macos/python")
     {
         return None;
     }
-    let is_exec_token = |target: &str| -> bool {
+    let argv: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    classify_running_agent_argv(name, &argv, None)
+}
+
+pub(crate) fn classify_running_agent_argv(
+    name: &str,
+    argv: &[String],
+    exe: Option<&Path>,
+) -> Option<(&'static str, &'static str)> {
+    if exe.is_some_and(crate::ports::is_system_exe_path) {
+        return None;
+    }
+    let n = name.trim().to_ascii_lowercase();
+    let exe_lower = exe
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let arg0_lower = argv
+        .first()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_framework_python = exe_lower.contains("python.app/contents/macos/python")
+        || arg0_lower.contains("python.app/contents/macos/python");
+
+    for path_ref in [&exe_lower, &arg0_lower] {
+        if path_ref.starts_with("/system/")
+            || path_ref.starts_with("/usr/libexec/")
+            || path_ref.starts_with("/usr/sbin/")
+            || path_ref.starts_with("/sbin/")
+            || path_ref.contains(".xpc")
+            || path_ref.contains(".appex/")
+            || (!is_framework_python && path_ref.contains(".app/"))
+        {
+            return None;
+        }
+    }
+
+    let tokens: Vec<String> = argv.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+    let arg0_base = Path::new(&arg0_lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&n);
+    let exe_base = Path::new(&exe_lower)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+
+    if matches!(arg0_base, "cage" | "cage-desktop")
+        || matches!(n.as_str(), "cage" | "cage-desktop")
+        || matches!(exe_base, "cage" | "cage-desktop")
+    {
+        return None;
+    }
+
+    let runner = is_js_or_script_runner(arg0_base) || is_js_or_script_runner(exe_base);
+    let is_direct_or_runner_exec = |target: &str| -> bool {
         arg0_base == target
-            || tokens.get(1).is_some_and(|t| {
-                let b = Path::new(t)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(t);
-                b == target
-            })
+            || exe_base == target
+            || (n == target && arg0_lower.is_empty() && exe_lower.is_empty())
+            || (runner
+                && tokens.get(1).is_some_and(|t| {
+                    let b = Path::new(t)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(t);
+                    b == target
+                }))
     };
-    if is_exec_token("claude")
-        || (n == "claude" && !c.contains(".app/"))
-        || tokens
-            .iter()
-            .take(4)
-            .any(|t| t.contains("@anthropic-ai/claude-code"))
+
+    if is_direct_or_runner_exec("claude")
+        || (runner
+            && tokens
+                .iter()
+                .skip(1)
+                .take(4)
+                .any(|t| t.contains("@anthropic-ai/claude-code")))
     {
         return Some(("claude", "Claude Code"));
     }
-    if is_exec_token("codex")
-        || n == "codex"
-        || tokens.iter().take(4).any(|t| t.contains("@openai/codex"))
+    if is_direct_or_runner_exec("codex")
+        || (runner
+            && tokens
+                .iter()
+                .skip(1)
+                .take(4)
+                .any(|t| t.contains("@openai/codex")))
     {
         return Some(("codex", "Codex CLI"));
     }
-    if is_exec_token("opencode") || n == "opencode" {
+    if is_direct_or_runner_exec("opencode") {
         return Some(("opencode", "OpenCode"));
     }
-    let is_python_aider = arg0_base.starts_with("python")
+    let is_python_aider = (arg0_base.starts_with("python") || exe_base.starts_with("python"))
         && (tokens.windows(2).any(|w| w[0] == "-m" && w[1] == "aider")
             || tokens.get(1).is_some_and(|t| {
                 Path::new(t)
@@ -129,15 +200,16 @@ pub fn classify_running_agent(name: &str, cmd: &str) -> Option<(&'static str, &'
                     .and_then(|s| s.to_str())
                     == Some("aider")
             }));
-    if arg0_base == "aider" || n == "aider" || is_python_aider {
+    if arg0_base == "aider" || exe_base == "aider" || (n == "aider" && arg0_lower.is_empty()) || is_python_aider {
         return Some(("aider", "Aider"));
     }
-    if is_exec_token("gemini")
-        || n == "gemini"
-        || tokens
-            .iter()
-            .take(4)
-            .any(|t| t.contains("@google/gemini-cli"))
+    if is_direct_or_runner_exec("gemini")
+        || (runner
+            && tokens
+                .iter()
+                .skip(1)
+                .take(4)
+                .any(|t| t.contains("@google/gemini-cli")))
     {
         return Some(("gemini", "Gemini CLI"));
     }
@@ -146,29 +218,42 @@ pub fn classify_running_agent(name: &str, cmd: &str) -> Option<(&'static str, &'
 
 fn scan_running_agent_procs() -> Vec<RunningAgentProc> {
     let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing()
-            .with_cmd(UpdateKind::Always)
-            .with_cwd(UpdateKind::Always)
-            .with_memory(),
-    );
+    let mut refresh = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_cwd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always)
+        .with_memory();
+    #[cfg(unix)]
+    {
+        refresh = refresh.with_user(UpdateKind::Always);
+    }
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
     let my_pid = std::process::id();
+    #[cfg(unix)]
+    let current_uid = unsafe { libc::geteuid() };
     let mut out = Vec::new();
     for (pid, proc_) in sys.processes() {
         let pid_u32 = pid.as_u32();
         if pid_u32 == my_pid {
             continue;
         }
+        #[cfg(unix)]
+        if !proc_
+            .user_id()
+            .map(|u| **u == current_uid)
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let name = proc_.name().to_string_lossy();
-        let cmd = proc_
+        let argv: Vec<String> = proc_
             .cmd()
             .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let Some((agent_id, agent_name)) = classify_running_agent(&name, &cmd) else {
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        let Some((agent_id, agent_name)) =
+            classify_running_agent_argv(&name, &argv, proc_.exe())
+        else {
             continue;
         };
         let cwd = proc_.cwd().map(|p| p.display().to_string());
@@ -253,20 +338,27 @@ fn collect_recent_jsonl_files(
 }
 
 fn read_head_and_tail_utf8(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<String> {
-    let mut f = File::open(path).ok()?;
+    let mut f = crate::system::open_regular_nofollow(path)?;
     let len = f.metadata().ok()?.len();
-    if len <= head_bytes + tail_bytes {
+    let combined = head_bytes.saturating_add(tail_bytes);
+    if len <= combined {
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf).ok()?;
+        f.take(combined.saturating_add(4096))
+            .read_to_end(&mut buf)
+            .ok()?;
         return Some(String::from_utf8_lossy(&buf).into_owned());
     }
-    let mut head_buf = vec![0u8; head_bytes as usize];
-    let n_head = f.read(&mut head_buf).ok()?;
-    head_buf.truncate(n_head);
+    let mut head_buf = Vec::new();
+    f.by_ref()
+        .take(head_bytes)
+        .read_to_end(&mut head_buf)
+        .ok()?;
 
     f.seek(SeekFrom::End(-(tail_bytes as i64))).ok()?;
     let mut tail_buf = Vec::new();
-    f.read_to_end(&mut tail_buf).ok()?;
+    f.take(tail_bytes.saturating_add(4096))
+        .read_to_end(&mut tail_buf)
+        .ok()?;
 
     let head_str = String::from_utf8_lossy(&head_buf);
     let tail_str = String::from_utf8_lossy(&tail_buf);
@@ -346,7 +438,8 @@ fn parse_claude_session_file(
     now: DateTime<Utc>,
     cfg: &CageConfig,
 ) -> Option<LiveAgentSession> {
-    let file_len = fs::metadata(path).ok()?.len();
+    let file = crate::system::open_regular_nofollow(path)?;
+    let file_len = file.metadata().ok()?.len();
     let mtime_nanos = mtime.timestamp_nanos_opt().unwrap_or(0);
     let pricing_fp = config_pricing_fingerprint(cfg);
     let cache = SESSION_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -361,7 +454,6 @@ fn parse_claude_session_file(
         }
     }
 
-    let text = read_head_and_tail_utf8(path, 8_192, 160_000)?;
     let mut session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -383,13 +475,13 @@ fn parse_claude_session_file(
     let mut unkeyed_cr: u64 = 0;
     let mut unkeyed_cw: u64 = 0;
 
-    for line in text.lines() {
+    let mut process_line = |line: &str| {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
+            return;
         }
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+            return;
         };
         if let Some(sid) = v.get("sessionId").and_then(|x| x.as_str()) {
             if !sid.is_empty() {
@@ -409,10 +501,8 @@ fn parse_claude_session_file(
         if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
                 let utc = dt.with_timezone(&Utc);
-                if first_ts.is_none() {
-                    first_ts = Some(utc);
-                }
-                last_ts = Some(utc);
+                first_ts = Some(first_ts.map_or(utc, |cur| cur.min(utc)));
+                last_ts = Some(last_ts.map_or(utc, |cur| cur.max(utc)));
             }
         }
 
@@ -487,6 +577,29 @@ fn parse_claude_session_file(
         } else if entry_type == "user" {
             awaiting_tool_result = false;
         }
+    };
+
+    let mut had_skipped_line = false;
+    if file_len <= MAX_SESSION_STREAM_BYTES {
+        let mut reader = BufReader::new(file.take(MAX_SESSION_STREAM_BYTES));
+        let mut line_buf = Vec::new();
+        while let Ok(Some(within_limit)) =
+            crate::transcripts::read_bounded_line(&mut reader, &mut line_buf, MAX_SESSION_LINE_BYTES)
+        {
+            if !within_limit {
+                had_skipped_line = true;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&line_buf);
+            process_line(&line);
+        }
+    } else {
+        had_skipped_line = true;
+        drop(file);
+        let text = read_head_and_tail_utf8(path, 8_192, 160_000)?;
+        for line in text.lines() {
+            process_line(line);
+        }
     }
 
     if cwd.is_empty() {
@@ -498,7 +611,11 @@ fn parse_claude_session_file(
             .to_string();
     }
 
-    let effective_last = last_ts.unwrap_or(mtime);
+    let effective_last = if had_skipped_line {
+        last_ts.map(|ts| ts.max(mtime)).unwrap_or(mtime)
+    } else {
+        last_ts.unwrap_or(mtime)
+    };
     let idle_secs = now
         .signed_duration_since(effective_last)
         .num_seconds()
@@ -584,7 +701,11 @@ fn parse_codex_session_file(
     now: DateTime<Utc>,
     cfg: &CageConfig,
 ) -> Option<LiveAgentSession> {
-    let file_len = fs::metadata(path).ok()?.len();
+    let file_meta = fs::symlink_metadata(path).ok()?;
+    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
+        return None;
+    }
+    let file_len = file_meta.len();
     let mtime_nanos = mtime.timestamp_nanos_opt().unwrap_or(0);
     let pricing_fp = config_pricing_fingerprint(cfg);
     let cache = SESSION_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -630,10 +751,8 @@ fn parse_codex_session_file(
         if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
                 let utc = dt.with_timezone(&Utc);
-                if first_ts.is_none() {
-                    first_ts = Some(utc);
-                }
-                last_ts = Some(utc);
+                first_ts = Some(first_ts.map_or(utc, |cur| cur.min(utc)));
+                last_ts = Some(last_ts.map_or(utc, |cur| cur.max(utc)));
             }
         }
         let etype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
@@ -729,7 +848,11 @@ fn parse_codex_session_file(
                                     last_total_tokens_seen = tot_tok;
                                     turns = turns.saturating_add(1);
                                 }
-                                let uncached = inp.saturating_sub(cr);
+                                let (uncached, input_denom) = if inp >= cr {
+                                    (inp - cr, inp)
+                                } else {
+                                    (inp, inp.saturating_add(cr))
+                                };
                                 let rates = lookup_model_rates_with_config(
                                     model.as_deref().unwrap_or("gpt-5-codex"),
                                     cfg,
@@ -741,7 +864,7 @@ fn parse_codex_session_file(
                                 if usd > session_cost_usd {
                                     session_cost_usd = usd;
                                 }
-                                if let Some(pct) = cr.saturating_mul(100).checked_div(inp) {
+                                if let Some(pct) = cr.saturating_mul(100).checked_div(input_denom) {
                                     cache_hit_pct = pct.min(100) as u8;
                                 }
                             }
@@ -757,7 +880,13 @@ fn parse_codex_session_file(
         cwd = "unknown".into();
     }
 
-    let effective_last = last_ts.unwrap_or(mtime);
+    // If the file exceeded the head+tail window, `last_ts` can come from the 8 KB head when
+    // the trailing JSONL line itself is >160 KB; fall back to `mtime` in that truncated case.
+    let effective_last = if file_len > 8_192 + 160_000 {
+        last_ts.map(|ts| ts.max(mtime)).unwrap_or(mtime)
+    } else {
+        last_ts.unwrap_or(mtime)
+    };
     let idle_secs = now
         .signed_duration_since(effective_last)
         .num_seconds()
@@ -845,6 +974,9 @@ fn scan_opencode_recent_sessions(
             "SELECT id, directory, time_created, time_updated, model, tokens_input, tokens_cache_read, tokens_cache_write, cost FROM session_v2 WHERE time_updated >= {cutoff_ms} ORDER BY time_updated DESC LIMIT 12;"
         ),
         format!(
+            "SELECT id, directory, time_created, time_updated, model, tokens_input, tokens_cache_read, tokens_cache_write FROM session_v2 WHERE time_updated >= {cutoff_ms} ORDER BY time_updated DESC LIMIT 12;"
+        ),
+        format!(
             "SELECT id, directory, time_created, time_updated FROM session_v2 WHERE time_updated >= {cutoff_ms} ORDER BY time_updated DESC LIMIT 12;"
         ),
         format!(
@@ -854,25 +986,9 @@ fn scan_opencode_recent_sessions(
 
     let mut rows: Vec<Value> = Vec::new();
     for sql in &queries {
-        if let Ok(output) = std::process::Command::new("sqlite3")
-            .arg("-readonly")
-            .arg("-json")
-            .arg("-cmd")
-            .arg(".timeout 1500")
-            .arg(&db_path)
-            .arg(sql)
-            .output()
-        {
-            if output.status.success() {
-                // sqlite3 -json emits 0 bytes (not `[]`) when 0 rows match; break immediately instead of retrying.
-                if output.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-                    break;
-                }
-                if let Ok(parsed) = serde_json::from_slice::<Vec<Value>>(&output.stdout) {
-                    rows = parsed;
-                    break;
-                }
-            }
+        if let Some(parsed) = crate::cost::run_sqlite_json_checked(&db_path, sql) {
+            rows = parsed;
+            break;
         }
     }
 
@@ -892,14 +1008,14 @@ fn scan_opencode_recent_sessions(
             .single()
             .unwrap_or(now);
         let idle_secs = now.signed_duration_since(last_dt).num_seconds().max(0) as u64;
-        let active_secs = ((updated_ms - created_ms).max(0) / 1000) as u64;
+        let active_secs = if created_ms > 0 && updated_ms >= created_ms {
+            (updated_ms.saturating_sub(created_ms) / 1000) as u64
+        } else {
+            0
+        };
         let cwd = if dir.is_empty() { "unknown".into() } else { dir.to_string() };
         let state = if idle_secs <= 90 { "working" } else { "idle" };
-        let model = row
-            .get("model")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string());
+        let model = row.get("model").and_then(unwrap_opencode_model_name);
         let inp = row.get("tokens_input").and_then(|v| v.as_u64()).unwrap_or(0);
         let cr = row
             .get("tokens_cache_read")
@@ -1070,8 +1186,9 @@ pub(crate) fn scan_live_sessions_in(
         });
     }
 
-    // 5. Overlay recent unacknowledged approval-wait attention alerts (ignoring stale alerts older than cutoff)
-    let unacked_approvals: Vec<&AttentionEvent> = attn
+    // 5. Overlay recent unacknowledged approval-wait attention alerts (newest-first, never letting
+    // older alerts overwrite newer ones, and avoiding basename cross-contamination when cwd is known).
+    let mut unacked_approvals: Vec<&AttentionEvent> = attn
         .iter()
         .filter(|e| {
             !e.acknowledged
@@ -1079,20 +1196,28 @@ pub(crate) fn scan_live_sessions_in(
                 && e.timestamp >= cutoff
         })
         .collect();
+    unacked_approvals.sort_by_key(|a| std::cmp::Reverse(a.timestamp));
+    let mut alerted_session_idxs: HashSet<usize> = HashSet::new();
     for ev in &unacked_approvals {
         let ev_agent = ev.agent.to_ascii_lowercase();
+        let ev_cwd = ev.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
         let mut matched = false;
-        for s in &mut sessions {
+        for (idx, s) in sessions.iter_mut().enumerate() {
             let agent_ok = ev_agent.contains(&s.agent_id) || s.agent_id.contains(&ev_agent);
-            let proj_ok = ev
-                .cwd
-                .as_deref()
-                .map(|c| path_matches(c, &s.project_path))
-                .unwrap_or(false)
-                || s.project_name.eq_ignore_ascii_case(&ev.project);
+            let proj_ok = if let Some(c) = ev_cwd {
+                if s.project_path != "unknown" {
+                    path_matches(c, &s.project_path)
+                } else {
+                    s.project_name.eq_ignore_ascii_case(&ev.project)
+                }
+            } else {
+                s.project_name.eq_ignore_ascii_case(&ev.project)
+            };
             if agent_ok && proj_ok {
-                s.state = "waiting_approval".into();
-                s.attention_message = Some(ev.message.clone());
+                if alerted_session_idxs.insert(idx) {
+                    s.state = "waiting_approval".into();
+                    s.attention_message = Some(ev.message.clone());
+                }
                 matched = true;
                 break;
             }
@@ -1176,23 +1301,46 @@ pub fn terminate_live_session(pid: u32, force: bool, dry_run: bool) -> Result<St
         return Err(CageError::SafetyBlocked("拒绝终止系统或 Cage 自身进程".into()));
     }
     let mut sys = System::new();
+    let mut refresh = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always);
+    #[cfg(unix)]
+    {
+        refresh = refresh.with_user(UpdateKind::Always);
+    }
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    let ancestors = crate::ports::collect_ancestor_pids(&sys);
+    if ancestors.contains(&pid) {
+        return Err(CageError::SafetyBlocked("拒绝终止 Cage 父进程链上的进程".into()));
+    }
     let target_pid = Pid::from_u32(pid);
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[target_pid]),
-        true,
-        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
-    );
     let Some(proc) = sys.process(target_pid) else {
         return Err(CageError::NotFound(format!("进程 PID {pid} 已不存在")));
     };
+    if matches!(proc.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+        return Err(CageError::NotFound(format!("进程 PID {pid} 已退出")));
+    }
+    #[cfg(unix)]
+    {
+        let current_uid = unsafe { libc::geteuid() };
+        if !proc.user_id().map(|u| **u == current_uid).unwrap_or(false) {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝终止非当前用户拥有的进程 PID {pid}"
+            )));
+        }
+    }
+    if proc.exe().is_some_and(crate::ports::is_system_exe_path) {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止系统目录进程 PID {pid}"
+        )));
+    }
     let name = proc.name().to_string_lossy().into_owned();
-    let cmd = proc
+    let argv: Vec<String> = proc
         .cmd()
         .iter()
-        .map(|s| s.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let Some((_, agent_label)) = classify_running_agent(&name, &cmd) else {
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let Some((_, agent_label)) = classify_running_agent_argv(&name, &argv, proc.exe()) else {
         return Err(CageError::SafetyBlocked(format!(
             "PID {pid} ({name}) 不是已知的 Coding Agent 进程，已拒绝终止"
         )));
@@ -1200,20 +1348,30 @@ pub fn terminate_live_session(pid: u32, force: bool, dry_run: bool) -> Result<St
     if dry_run {
         return Ok(format!("[预览] 将终止 {agent_label} 会话进程 PID {pid}"));
     }
-    let sig = if force { Signal::Kill } else { Signal::Term };
-    let ok = proc.kill_with(sig).unwrap_or_else(|| proc.kill());
-    if ok {
-        invalidate_sessions_cache();
-        crate::ports::invalidate_ports_cache();
-        crate::orphans::invalidate_orphans_cache();
-        Ok(format!(
-            "已向 {agent_label} 会话进程 PID {pid} 发送 {}",
-            if force { "SIGKILL" } else { "SIGTERM" }
-        ))
+    let sig = if force {
+        crate::ports::SignalKind::Kill
     } else {
-        Err(CageError::Command(format!(
-            "无法向 {agent_label} PID {pid} 发送终止信号"
-        )))
+        crate::ports::SignalKind::Term
+    };
+    match crate::ports::send_signal_to_pid(pid, sig) {
+        crate::ports::SignalOutcome::Sent => {
+            invalidate_sessions_cache();
+            crate::ports::invalidate_ports_cache();
+            crate::orphans::invalidate_orphans_cache();
+            Ok(format!(
+                "已向 {agent_label} 会话进程 PID {pid} 发送 {}",
+                if force { "SIGKILL" } else { "SIGTERM" }
+            ))
+        }
+        crate::ports::SignalOutcome::NotFound => {
+            Err(CageError::NotFound(format!("进程 PID {pid} 已退出")))
+        }
+        crate::ports::SignalOutcome::PermissionDenied => Err(CageError::SafetyBlocked(format!(
+            "无权限向 {agent_label} PID {pid} 发送终止信号"
+        ))),
+        crate::ports::SignalOutcome::Failed(code) => Err(CageError::Command(format!(
+            "无法向 {agent_label} PID {pid} 发送终止信号 (errno {code})"
+        ))),
     }
 }
 
@@ -1308,13 +1466,44 @@ fn normalize_target_agent(raw: &str) -> &'static str {
     }
 }
 
+fn unwrap_opencode_model_name(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                return unwrap_opencode_model_name(&parsed);
+            }
+        }
+        return Some(trimmed.to_string());
+    }
+    if let Some(obj) = v.as_object() {
+        for key in ["id", "model", "name"] {
+            if let Some(s) = obj.get(key).and_then(|x| x.as_str()).map(str::trim) {
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>) {
     if !project_path.is_dir() {
         return (None, vec![]);
     }
     let is_git = Command::new("git")
         .current_dir(project_path)
-        .args(["rev-parse", "--is-inside-work-tree"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--is-inside-work-tree",
+        ])
         .output()
         .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
         .unwrap_or(false);
@@ -1324,7 +1513,14 @@ fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>
 
     let branch = Command::new("git")
         .current_dir(project_path)
-        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--abbrev-ref",
+            "HEAD",
+        ])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -1333,7 +1529,15 @@ fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>
 
     let status_lines = Command::new("git")
         .current_dir(project_path)
-        .args(["-c", "core.quotePath=false", "status", "--short"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+        ])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -1350,6 +1554,17 @@ fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>
     (branch, status_lines)
 }
 
+fn parse_porcelain_touched_path(st_line: &str) -> Option<&str> {
+    let bytes = st_line.as_bytes();
+    if bytes.len() <= 3 || !bytes[0].is_ascii() || !bytes[1].is_ascii() || bytes[2] != b' ' {
+        return None;
+    }
+    if bytes[0] == b'#' && bytes[1] == b'#' {
+        return None;
+    }
+    st_line.get(3..).map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn path_has_symlink_component(root: &Path, target: &Path) -> bool {
     let Ok(rel) = target.strip_prefix(root) else {
         return true;
@@ -1359,6 +1574,42 @@ fn path_has_symlink_component(root: &Path, target: &Path) -> bool {
         cur.push(comp);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn common_dir_owns_linked_worktree(common_canon: &Path, repo_canon: &Path) -> bool {
+    let worktrees_dir = common_canon.join("worktrees");
+    let Ok(wt_meta) = fs::symlink_metadata(&worktrees_dir) else {
+        return false;
+    };
+    if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
+        return false;
+    }
+    let expected_dot_git = repo_canon.join(".git");
+    let Ok(entries) = fs::read_dir(&worktrees_dir) else {
+        return false;
+    };
+    for ent in entries.flatten().take(256) {
+        let gitdir_file = ent.path().join("gitdir");
+        let Some(raw) = crate::system::read_file_capped_nofollow(&gitdir_file, 8192) else {
+            continue;
+        };
+        let target = raw.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let target_path = PathBuf::from(target);
+        let abs = if target_path.is_absolute() {
+            target_path
+        } else {
+            ent.path().join(target_path)
+        };
+        if let Ok(canon) = fs::canonicalize(&abs) {
+            if canon == expected_dot_git {
                 return true;
             }
         }
@@ -1382,7 +1633,13 @@ fn add_cage_git_exclude_if_applicable(target_path: &Path) {
     // Verify `repo_dir` is itself the Git worktree toplevel so ancestor repos are never mutated.
     let Ok(top_out) = Command::new("git")
         .current_dir(&repo_canon)
-        .args(["rev-parse", "--show-toplevel"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--show-toplevel",
+        ])
         .output()
     else {
         return;
@@ -1400,7 +1657,13 @@ fn add_cage_git_exclude_if_applicable(target_path: &Path) {
 
     let Ok(out) = Command::new("git")
         .current_dir(&repo_canon)
-        .args(["rev-parse", "--git-common-dir"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--git-common-dir",
+        ])
         .output()
     else {
         return;
@@ -1418,7 +1681,7 @@ fn add_cage_git_exclude_if_applicable(target_path: &Path) {
     } else {
         repo_canon.join(p)
     };
-    // Reject symlinked `.git` / `common_dir` / `info` / `exclude`, and keep non-worktree `.git` confined.
+    // Reject symlinked `.git` / `common_dir` / `info` / `exclude`, and verify linked worktree ownership.
     if let Ok(meta) = fs::symlink_metadata(&common_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return;
@@ -1432,14 +1695,20 @@ fn add_cage_git_exclude_if_applicable(target_path: &Path) {
     let Ok(common_canon) = fs::canonicalize(&common_dir) else {
         return;
     };
-    // If `.git` is a directory inside `repo_canon`, require `common_canon` to remain inside `repo_canon`.
-    if let Ok(dot_git_meta) = fs::symlink_metadata(repo_canon.join(".git")) {
-        if dot_git_meta.file_type().is_symlink() {
+    let Ok(dot_git_meta) = fs::symlink_metadata(repo_canon.join(".git")) else {
+        return;
+    };
+    if dot_git_meta.file_type().is_symlink() {
+        return;
+    }
+    if dot_git_meta.is_dir() {
+        if !common_canon.starts_with(&repo_canon) {
             return;
         }
-        if dot_git_meta.is_dir() && !common_canon.starts_with(&repo_canon) {
-            return;
-        }
+    } else if !common_canon.starts_with(&repo_canon)
+        && !common_dir_owns_linked_worktree(&common_canon, &repo_canon)
+    {
+        return;
     }
 
     let info_dir = common_canon.join("info");
@@ -1458,23 +1727,19 @@ fn add_cage_git_exclude_if_applicable(target_path: &Path) {
         }
     }
 
-    use std::io::{Read, Write};
+    use std::io::Write;
     let mut existing_bytes = Vec::new();
-    let mut read_opts = fs::OpenOptions::new();
-    read_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        read_opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    match read_opts.open(&exclude) {
-        Ok(mut f) => {
-            if f.read_to_end(&mut existing_bytes).is_err() {
-                return;
-            }
+    if fs::symlink_metadata(&exclude).is_ok() {
+        let Some(f) = crate::system::open_regular_nofollow(&exclude) else {
+            return;
+        };
+        if f.take(MAX_GIT_EXCLUDE_BYTES + 1)
+            .read_to_end(&mut existing_bytes)
+            .is_err()
+            || existing_bytes.len() as u64 > MAX_GIT_EXCLUDE_BYTES
+        {
+            return;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return,
     }
 
     let already_excluded = existing_bytes.split(|&b| b == b'\n').any(|line| {
@@ -1573,9 +1838,8 @@ pub(crate) fn generate_session_handoff_in(
         .map(|f| crate::guard::redact_secrets_in_text(f))
         .collect();
     for st_line in &raw_git_status {
-        if st_line.len() > 3 {
-            let f = st_line[3..].trim().to_string();
-            let clean = crate::guard::redact_secrets_in_text(&f);
+        if let Some(f) = parse_porcelain_touched_path(st_line) {
+            let clean = crate::guard::redact_secrets_in_text(f);
             if !clean.is_empty() && !touched_files.contains(&clean) {
                 touched_files.push(clean);
             }
@@ -1667,7 +1931,9 @@ pub(crate) fn generate_session_handoff_in(
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
             {
-                let cage_cfg_dir = home.join(".config").join("cage");
+                let raw_cage_cfg_dir = home.join(".config").join("cage");
+                let cage_cfg_dir = crate::system::canonicalize_deepest_existing(&raw_cage_cfg_dir)
+                    .unwrap_or(raw_cage_cfg_dir);
                 if parent.starts_with(&cage_cfg_dir) {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(&cage_cfg_dir, fs::Permissions::from_mode(0o700));
@@ -2249,6 +2515,133 @@ mod tests {
         let script = home.join("run.command");
         fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
         assert!(focus_live_session("Claude Code", &script.display().to_string()).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase8_sessions_agent_classifier_porcelain_exclude_codex_and_approval_hardening() {
+        // C3: Claude Desktop helpers & arbitrary CLI tools referencing agent names must NOT match
+        assert!(classify_running_agent_argv(
+            "Claude Helper (Renderer)",
+            &[
+                "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)".into(),
+                "--type=renderer".into(),
+            ],
+            Some(Path::new("/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)")),
+        )
+        .is_none());
+        assert!(classify_running_agent("vim", "vim /Users/dev/claude").is_none());
+        assert!(classify_running_agent("git", "git checkout codex").is_none());
+        assert!(classify_running_agent("ssh", "ssh gemini").is_none());
+        assert_eq!(
+            classify_running_agent("node", "node /opt/homebrew/bin/claude --resume abc"),
+            Some(("claude", "Claude Code"))
+        );
+
+        // H4: porcelain parser safely rejects multibyte/branch headers without panicking
+        assert_eq!(parse_porcelain_touched_path(" M src/main.rs"), Some("src/main.rs"));
+        assert_eq!(parse_porcelain_touched_path("## main...origin/main"), None);
+        assert_eq!(parse_porcelain_touched_path("中文文件"), None);
+
+        // M4: OpenCode JSON model unwrapping
+        assert_eq!(
+            unwrap_opencode_model_name(&serde_json::json!(r#"{"id":"claude-sonnet-4-5"}"#)).as_deref(),
+            Some("claude-sonnet-4-5")
+        );
+
+        // M3 & M5: approval overlay keeps newest message & does not cross-contaminate same-basename repos;
+        // Codex split-legacy total_token_usage computes uncached cost & cache_hit_pct accurately
+        let base = std::env::temp_dir().join(format!("cage_sess_p8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let now = Utc::now();
+        let t1 = (now - Duration::seconds(20)).to_rfc3339();
+        let codex_dir = base.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_log = [
+            serde_json::json!({
+                "timestamp": t1,
+                "type": "session_meta",
+                "payload": { "id": "cx-split", "cwd": "/Users/dev/work/api" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": t1,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 10_000,
+                            "cached_input_tokens": 90_000,
+                            "output_tokens": 1_000
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(codex_dir.join("rollout-split.jsonl"), codex_log).unwrap();
+
+        let attn = vec![
+            AttentionEvent {
+                id: "new-alert".into(),
+                agent: "codex".into(),
+                event_type: AttentionKind::ApprovalWait,
+                project: "api".into(),
+                message: "NEWEST_ALERT".into(),
+                cwd: Some("/Users/dev/work/api".into()),
+                timestamp: now - Duration::seconds(5),
+                acknowledged: false,
+            },
+            AttentionEvent {
+                id: "old-alert".into(),
+                agent: "codex".into(),
+                event_type: AttentionKind::ApprovalWait,
+                project: "api".into(),
+                message: "OLDER_ALERT".into(),
+                cwd: Some("/Users/dev/work/api".into()),
+                timestamp: now - Duration::seconds(30),
+                acknowledged: false,
+            },
+            AttentionEvent {
+                id: "other-repo".into(),
+                agent: "codex".into(),
+                event_type: AttentionKind::ApprovalWait,
+                project: "api".into(),
+                message: "OTHER_REPO_ALERT".into(),
+                cwd: Some("/Users/dev/personal/api".into()),
+                timestamp: now - Duration::seconds(3),
+                acknowledged: false,
+            },
+        ];
+
+        let report = scan_live_sessions_in(&base, now, 60, &[], &attn);
+        let work_api = report
+            .sessions
+            .iter()
+            .find(|s| s.project_path == "/Users/dev/work/api")
+            .expect("work/api session found");
+        assert_eq!(work_api.attention_message.as_deref(), Some("NEWEST_ALERT"));
+        assert_eq!(work_api.cache_hit_pct, 90);
+        assert!(work_api.session_cost_usd > 0.0);
+
+        // H5: crafted .git file pointing to external fake git dir without worktree ownership MUST NOT write info/exclude
+        let outside_git = base.join("outside_git");
+        let fake_repo = base.join("fake_repo");
+        fs::create_dir_all(outside_git.join("objects")).unwrap();
+        fs::create_dir_all(outside_git.join("refs")).unwrap();
+        fs::write(outside_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(fake_repo.join(".cage")).unwrap();
+        fs::write(
+            fake_repo.join(".git"),
+            format!("gitdir: {}\n", outside_git.display()),
+        )
+        .unwrap();
+        add_cage_git_exclude_if_applicable(&fake_repo.join(".cage/handoff.md"));
+        assert!(!outside_git.join("info/exclude").exists());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -110,9 +110,19 @@ export function MenuBarPopover({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [confirmOrphans]);
 
+  const noticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    };
+  }, []);
+
   const flashNotice = useCallback((msg: string) => {
     setNotice(msg);
-    window.setTimeout(() => {
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    noticeTimerRef.current = window.setTimeout(() => {
+      noticeTimerRef.current = null;
       setNotice((prev) => (prev === msg ? null : prev));
     }, 3200);
   }, []);
@@ -156,7 +166,7 @@ export function MenuBarPopover({
     loadPopover(true);
     let unsubs: Array<() => void> = [];
     let cancelled = false;
-    Promise.all([
+    Promise.allSettled([
       listen("cage://popover-opened", () => loadPopover(true)),
       listen<AttentionEvent>("cage://attention", (ev) => {
         setState((prev) => {
@@ -212,15 +222,16 @@ export function MenuBarPopover({
           };
         });
       }),
-    ])
-      .then((fns) => {
-        if (cancelled) {
-          fns.forEach((u) => u());
-        } else {
-          unsubs = fns;
-        }
-      })
-      .catch(() => {});
+    ]).then((results) => {
+      const fns = results
+        .filter((r): r is PromiseFulfilledResult<() => void> => r.status === "fulfilled")
+        .map((r) => r.value);
+      if (cancelled) {
+        fns.forEach((u) => u());
+      } else {
+        unsubs = fns;
+      }
+    });
     const timer = window.setInterval(() => {
       if (document.visibilityState === "visible") loadPopover(true);
     }, 8000);

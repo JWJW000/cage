@@ -69,7 +69,7 @@ export function GuardGitGatePanel({
 
   return (
     <div>
-      <div className="group-caption">Git 提交门禁 · pre-commit</div>
+      <div className="group-caption">Git 提交门禁</div>
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

@@ -71,7 +71,7 @@ export function WorkspaceDietCard({
 
   return (
     <div>
-      <div className="group-caption">上下文瘦身 · 冷启动 Token 占用</div>
+      <div className="group-caption">上下文瘦身</div>
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

@@ -133,7 +133,7 @@ export function GuardSandboxPanel({
 
   return (
     <div>
-      <div className="group-caption">隔离沙箱 · cage run</div>
+      <div className="group-caption">隔离沙箱</div>
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>

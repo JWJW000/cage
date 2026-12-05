@@ -14,7 +14,7 @@ export function downloadTextFile(filename: string, content: string, mime: string
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export const isGlobalMemoryPath = (p?: string | null): boolean =>

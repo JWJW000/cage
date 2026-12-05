@@ -6,6 +6,7 @@ import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
+import { downloadTextFile } from "../lib/demoDlp";
 import type {
   CacheWasteReport,
   CageConfig,
@@ -60,15 +61,7 @@ function fmtQuotaCountdown(secs: number): string {
 }
 
 function triggerFileDownload(filename: string, mime: string, content: string) {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  downloadTextFile(filename, content, mime);
 }
 
 export function BillingView({

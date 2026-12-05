@@ -124,6 +124,7 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
                 }}
                 className={`palette-item ${idx === selected ? "selected" : ""}`}
                 onMouseEnter={() => setSelected(idx)}
+                onFocus={() => setSelected(idx)}
                 onClick={() => {
                   a.run();
                   onClose();

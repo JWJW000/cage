@@ -240,7 +240,7 @@ export function McpServersTab({
               <strong style={{ fontSize: 13 }}>Cage 本地记忆 MCP</strong>
               <span className="muted mono" style={{ fontSize: 11.5 }}>
                 {cageMcpStatus.targets.filter((t) => t.registered).length} /{" "}
-                {cageMcpStatus.targets.length} 已接入 · 本地记忆、图谱与安全工具
+                {cageMcpStatus.targets.length} 已接入
               </span>
             </div>
             <button

@@ -6,17 +6,21 @@ interface Props {
   className?: string;
 }
 
+function computeRemainingSecs(expiresAt: string): number {
+  const ts = Date.parse(expiresAt);
+  if (!Number.isFinite(ts)) return 0;
+  return Math.max(0, Math.ceil((ts - Date.now()) / 1000));
+}
+
 export function ApprovalCountdown({ expiresAt, compact = false, className = "" }: Props) {
-  const [remSecs, setRemSecs] = useState<number>(() =>
-    Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 1000))
-  );
+  const [remSecs, setRemSecs] = useState<number>(() => computeRemainingSecs(expiresAt));
 
   useEffect(() => {
-    const compute = () =>
-      Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / 1000));
-    setRemSecs(compute());
+    const initial = computeRemainingSecs(expiresAt);
+    setRemSecs(initial);
+    if (initial <= 0) return;
     const id = window.setInterval(() => {
-      const next = compute();
+      const next = computeRemainingSecs(expiresAt);
       setRemSecs(next);
       if (next <= 0) {
         window.clearInterval(id);

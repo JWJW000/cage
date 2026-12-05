@@ -34,9 +34,17 @@ export function RuntimeInspectorDrawer({
     null | "port-term" | "port-kill" | "docker-stop" | "ai-kill"
   >(null);
 
+  const selectedStableKey = !selected
+    ? null
+    : selected.kind === "port"
+      ? `port:${selected.data.port}:${selected.data.pid}`
+      : selected.kind === "docker"
+        ? `docker:${selected.data.id}`
+        : `ai:${selected.data.pid}`;
+
   useEffect(() => {
     setConfirmDrawerAction(null);
-  }, [selected]);
+  }, [selectedStableKey]);
 
   if (!selected) return null;
 

@@ -138,7 +138,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     if (IS_DEMO || !IS_TAURI) return;
     let unsubs: Array<() => void> = [];
     let cancelled = false;
-    Promise.all([
+    Promise.allSettled([
       listen<AttentionEvent>("cage://attention", (ev) => {
         setAttentionEvents((prev) =>
           prev.some((x) => x.id === ev.payload.id) ? prev : [ev.payload, ...prev].slice(0, 20)
@@ -211,15 +211,16 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
             .catch(() => {});
         }
       }),
-    ])
-      .then((fns) => {
-        if (cancelled) {
-          fns.forEach((u) => u());
-        } else {
-          unsubs = fns;
-        }
-      })
-      .catch(() => {});
+    ]).then((results) => {
+      const fns = results
+        .filter((r): r is PromiseFulfilledResult<() => void> => r.status === "fulfilled")
+        .map((r) => r.value);
+      if (cancelled) {
+        fns.forEach((u) => u());
+      } else {
+        unsubs = fns;
+      }
+    });
     return () => {
       cancelled = true;
       unsubs.forEach((u) => u());
@@ -270,15 +271,25 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
 
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
+    let cancelled = false;
+    let pollSeq = 0;
     const pollSessions = () => {
       if (!document.hidden) {
+        const seq = ++pollSeq;
         invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
-          .then(setLiveSessions)
+          .then((rep) => {
+            if (!cancelled && pollSeq === seq) {
+              setLiveSessions(rep);
+            }
+          })
           .catch(() => {});
       }
     };
     const timer = window.setInterval(pollSessions, 10_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [setLiveSessions]);
 
   useEffect(() => {

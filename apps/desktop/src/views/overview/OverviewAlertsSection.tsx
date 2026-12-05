@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Bell, Check, ShieldAlert } from "lucide-react";
 import { ApprovalCountdown } from "../../components/ui/ApprovalCountdown";
 import type {
@@ -71,12 +71,20 @@ export function OverviewAlertsSection({
     }
   };
 
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (pendingApprovals.length === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [pendingApprovals.length]);
+
   const activePendingApprovals = useMemo(() => {
-    const now = Date.now();
     return pendingApprovals.filter(
-      (req) => new Date(req.expires_at).getTime() + 5000 > now
+      (req) => new Date(req.expires_at).getTime() + 5000 > nowMs
     );
-  }, [pendingApprovals]);
+  }, [pendingApprovals, nowMs]);
 
   const pendingAttention = attentionEvents.filter((e) => !e.acknowledged);
   const coveredApprovals = new Set(
@@ -239,7 +247,7 @@ export function OverviewAlertsSection({
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             {activePendingApprovals.map((req) => {
-              const expired = new Date(req.expires_at).getTime() <= Date.now();
+              const expired = new Date(req.expires_at).getTime() <= nowMs;
               const busy = Boolean(resolvingIds[req.request_id]);
               const isExpanded = expandedApprovalId === req.request_id;
               const reasonDraft = denyReasons[req.request_id] ?? "";

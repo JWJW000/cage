@@ -1,0 +1,412 @@
+import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { IS_DEMO, IS_TAURI, isGlobalMemoryPath } from "../lib/demoDlp";
+import type { ViewId } from "../lib/viewRegistry";
+import type {
+  AttentionEvent,
+  CacheWasteReport,
+  CageMcpStatusOverview,
+  DoctorReport,
+  GuardEvent,
+  InstalledApp,
+  LiveSessionsReport,
+  LlmPresetDef,
+  LoopAlert,
+  McpGatewayStatus,
+  MemoryGitHookStatus,
+  PendingApprovalRequest,
+  StatusSnapshot,
+  ToolTraceReport,
+} from "../types";
+import type { GuardTab } from "../views/GuardCleanerView";
+import type { McpSubTab } from "../views/McpSkillsView";
+import type { MemorySubTab } from "../views/MemoryView";
+import type { RuntimeTab } from "../views/RuntimeView";
+import type { SettingsTab } from "../views/SettingsView";
+
+export interface UseMainAppSubscriptionsDeps {
+  view: ViewId;
+  costWindow: string;
+  selectedProjectPath: string;
+  viewRef: MutableRefObject<ViewId>;
+  traceHoursRef: MutableRefObject<number>;
+  notifyFilterRef: MutableRefObject<string | undefined>;
+  doctorLoadedRef: MutableRefObject<boolean>;
+  refresh: (silent?: boolean, forceMemory?: boolean) => Promise<void>;
+  loadProjectMemory: (path: string) => Promise<void>;
+  handleCheckUpdate: (silent?: boolean) => Promise<void>;
+  showToast: (text: string, tone?: "ok" | "err" | "info", undoId?: string) => void;
+  setView: Dispatch<SetStateAction<ViewId>>;
+  setGuardTab: Dispatch<SetStateAction<GuardTab>>;
+  setMcpSubTab: Dispatch<SetStateAction<McpSubTab>>;
+  setRuntimeSubTab: Dispatch<SetStateAction<RuntimeTab>>;
+  setSettingsTab: Dispatch<SetStateAction<SettingsTab>>;
+  setMemoryRequestedSubTab: Dispatch<SetStateAction<MemorySubTab | null>>;
+  setPaletteOpen: Dispatch<SetStateAction<boolean>>;
+  setScrolled: Dispatch<SetStateAction<boolean>>;
+  setLlmPresets: Dispatch<SetStateAction<LlmPresetDef[]>>;
+  setAvailableTerminals: Dispatch<SetStateAction<InstalledApp[]>>;
+  setAttentionEvents: Dispatch<SetStateAction<AttentionEvent[]>>;
+  setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
+  setPendingApprovals: Dispatch<SetStateAction<PendingApprovalRequest[]>>;
+  setLoopAlerts: Dispatch<SetStateAction<LoopAlert[]>>;
+  setToolTrace: Dispatch<SetStateAction<ToolTraceReport | null>>;
+  setGitHookStatus: Dispatch<SetStateAction<MemoryGitHookStatus | null>>;
+  setLiveSessions: Dispatch<SetStateAction<LiveSessionsReport | null>>;
+  setDoctorReport: Dispatch<SetStateAction<DoctorReport | null>>;
+  setCacheWaste: Dispatch<SetStateAction<CacheWasteReport | null>>;
+  setCageMcpStatus: Dispatch<SetStateAction<CageMcpStatusOverview | null>>;
+  setMcpGateway: Dispatch<SetStateAction<McpGatewayStatus | null>>;
+  setGatewayError: Dispatch<SetStateAction<string | null>>;
+  setCageCliPath: Dispatch<SetStateAction<string | null>>;
+}
+
+export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
+  const {
+    view,
+    costWindow,
+    selectedProjectPath,
+    viewRef,
+    traceHoursRef,
+    notifyFilterRef,
+    doctorLoadedRef,
+    refresh,
+    loadProjectMemory,
+    handleCheckUpdate,
+    showToast,
+    setView,
+    setGuardTab,
+    setMcpSubTab,
+    setRuntimeSubTab,
+    setSettingsTab,
+    setMemoryRequestedSubTab,
+    setPaletteOpen,
+    setScrolled,
+    setLlmPresets,
+    setAvailableTerminals,
+    setAttentionEvents,
+    setStatus,
+    setPendingApprovals,
+    setLoopAlerts,
+    setToolTrace,
+    setGitHookStatus,
+    setLiveSessions,
+    setDoctorReport,
+    setCacheWaste,
+    setCageMcpStatus,
+    setMcpGateway,
+    setGatewayError,
+    setCageCliPath,
+  } = deps;
+
+  useEffect(() => {
+    if (!IS_TAURI) return;
+    invoke<LlmPresetDef[]>("get_llm_presets")
+      .then((list) => setLlmPresets(list))
+      .catch(() => {});
+    invoke<InstalledApp[]>("get_available_terminals_cmd")
+      .then((list) => setAvailableTerminals(list))
+      .catch(() => {});
+  }, [setAvailableTerminals, setLlmPresets]);
+
+  // Initial load + visibility-aware 20s background polling (pauses when hidden to tray)
+  useEffect(() => {
+    if (IS_DEMO) return;
+    refresh(false, false);
+    const id = window.setInterval(() => {
+      if (!document.hidden) {
+        refresh(true, false);
+      }
+    }, 20_000);
+    const onVisible = () => {
+      if (!document.hidden) {
+        refresh(true, false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [refresh]);
+
+  // Real-time Tauri event listeners for attention alerts and DLP guard events
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    let unsubs: Array<() => void> = [];
+    let cancelled = false;
+    Promise.all([
+      listen<AttentionEvent>("cage://attention", (ev) => {
+        setAttentionEvents((prev) =>
+          prev.some((x) => x.id === ev.payload.id) ? prev : [ev.payload, ...prev].slice(0, 20)
+        );
+        showToast(`${ev.payload.agent} · ${ev.payload.message}`, "info");
+      }),
+      listen<number>("cage://attention-changed", () => {
+        invoke<AttentionEvent[]>("get_attention_events", { limit: 20 })
+          .then((events) => setAttentionEvents(events))
+          .catch(() => {});
+      }),
+      listen<GuardEvent>("cage://guard-event", (ev) => {
+        setStatus((prev) =>
+          prev
+            ? {
+                ...prev,
+                guard_events: [ev.payload, ...prev.guard_events].slice(0, 50),
+              }
+            : prev
+        );
+      }),
+      listen<PendingApprovalRequest>("cage://approval-request", (ev) => {
+        setPendingApprovals((prev) =>
+          prev.some((x) => x.request_id === ev.payload.request_id)
+            ? prev
+            : [ev.payload, ...prev]
+        );
+        if (notifyFilterRef.current !== "off") {
+          showToast(`${ev.payload.agent} 请求审批 · ${ev.payload.tool_name}`, "info");
+        }
+      }),
+      listen<{ request_id: string }>("cage://approval-resolved", (ev) => {
+        setPendingApprovals((prev) =>
+          prev.filter((x) => x.request_id !== ev.payload.request_id)
+        );
+      }),
+      listen<LoopAlert>("cage://loop-alert", (ev) => {
+        setLoopAlerts((prev) => {
+          const key = `${ev.payload.kind}:${ev.payload.server}:${ev.payload.tool}`;
+          return [ev.payload, ...prev.filter((x) => `${x.kind}:${x.server}:${x.tool}` !== key)].slice(
+            0,
+            10
+          );
+        });
+        if (notifyFilterRef.current !== "off") {
+          showToast(
+            `死循环告警 · ${ev.payload.server}/${ev.payload.tool} 连续 ${ev.payload.repeat_count} 次`,
+            "err"
+          );
+        }
+      }),
+      listen("cage://trace-updated", () => {
+        if (viewRef.current === "guard") {
+          invoke<ToolTraceReport>("get_tool_trace_cmd", {
+            hours: traceHoursRef.current,
+            limit: 40,
+          })
+            .then((rep) => {
+              setToolTrace(rep);
+              setLoopAlerts(rep.loop_alerts ?? []);
+            })
+            .catch(() => {});
+        }
+      }),
+    ])
+      .then((fns) => {
+        if (cancelled) {
+          fns.forEach((u) => u());
+        } else {
+          unsubs = fns;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unsubs.forEach((u) => u());
+    };
+  }, [
+    notifyFilterRef,
+    setAttentionEvents,
+    setLoopAlerts,
+    setPendingApprovals,
+    setStatus,
+    setToolTrace,
+    showToast,
+    traceHoursRef,
+    viewRef,
+  ]);
+
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    const t = window.setTimeout(() => {
+      handleCheckUpdate(true);
+    }, 4000);
+    return () => window.clearTimeout(t);
+  }, [handleCheckUpdate]);
+
+  // Load selected project memory & git hook status whenever switching to MemoryView or picking a project
+  useEffect(() => {
+    if (view === "memory" && selectedProjectPath) {
+      loadProjectMemory(selectedProjectPath);
+      if (!IS_DEMO && IS_TAURI && !isGlobalMemoryPath(selectedProjectPath)) {
+        invoke<MemoryGitHookStatus>("get_memory_git_hook_status", {
+          projectPath: selectedProjectPath,
+        })
+          .then(setGitHookStatus)
+          .catch(() => setGitHookStatus(null));
+      } else if (isGlobalMemoryPath(selectedProjectPath)) {
+        setGitHookStatus(null);
+      }
+    }
+  }, [view, selectedProjectPath, loadProjectMemory, setGitHookStatus]);
+
+  // Poll live sessions across ALL views when visible (initial load comes from get_dashboard_bundle)
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    const pollSessions = () => {
+      if (!document.hidden) {
+        invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
+          .then(setLiveSessions)
+          .catch(() => {});
+      }
+    };
+    const timer = window.setInterval(pollSessions, 10_000);
+    return () => window.clearInterval(timer);
+  }, [setLiveSessions]);
+
+  // Load view-specific telemetry (doctor, tool trace, cache waste, Cage MCP, gateway, CLI path)
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    if (view === "overview" && !doctorLoadedRef.current) {
+      invoke<DoctorReport>("run_doctor_cmd", { fix: false })
+        .then((rep) => {
+          doctorLoadedRef.current = true;
+          setDoctorReport(rep);
+        })
+        .catch(() => {});
+    }
+    if (view === "guard") {
+      invoke<ToolTraceReport>("get_tool_trace_cmd", {
+        hours: traceHoursRef.current,
+        limit: 40,
+      })
+        .then((rep) => {
+          setToolTrace(rep);
+          setLoopAlerts(rep.loop_alerts ?? []);
+        })
+        .catch(() => {});
+    }
+    if (view === "billing") {
+      const days = costWindow === "7" ? 7 : costWindow === "all" ? 365 : 30;
+      invoke<CacheWasteReport>("get_cache_waste_report", { days })
+        .then(setCacheWaste)
+        .catch(() => {});
+    }
+    if (view === "mcp" || view === "memory") {
+      invoke<CageMcpStatusOverview>("get_cage_mcp_status")
+        .then(setCageMcpStatus)
+        .catch(() => {});
+    }
+    if (view === "mcp") {
+      invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", { sourceFilter: null })
+        .then((gw) => {
+          setMcpGateway(gw);
+          setGatewayError(null);
+        })
+        .catch((e) => setGatewayError(String(e)));
+    }
+    if (view === "settings") {
+      invoke<string | null>("get_cage_cli_path")
+        .then(setCageCliPath)
+        .catch(() => {});
+    }
+  }, [
+    view,
+    costWindow,
+    doctorLoadedRef,
+    traceHoursRef,
+    setDoctorReport,
+    setToolTrace,
+    setLoopAlerts,
+    setCacheWaste,
+    setCageMcpStatus,
+    setMcpGateway,
+    setGatewayError,
+    setCageCliPath,
+  ]);
+
+  // Listen for popover deep-link navigation events (supports "view" or "view:subTab")
+  useEffect(() => {
+    if (IS_DEMO || !IS_TAURI) return;
+    let unsub: (() => void) | null = null;
+    listen<string>("cage://navigate", (ev) => {
+      const raw = String(ev.payload || "").trim();
+      const [base, sub] = raw.split(":");
+      const target = base as ViewId;
+      if (["overview", "memory", "runtime", "billing", "mcp", "guard", "settings"].includes(target)) {
+        if (target === "guard" && sub && ["guard", "trace", "audit", "cleaner"].includes(sub)) {
+          setGuardTab(sub as GuardTab);
+        } else if (target === "mcp" && sub && ["agents", "mcp", "gateway", "skills"].includes(sub)) {
+          setMcpSubTab(sub as McpSubTab);
+        } else if (
+          target === "runtime" &&
+          sub &&
+          ["all", "ports", "docker", "ai", "worktrees", "checkpoints", "sessions"].includes(sub)
+        ) {
+          setRuntimeSubTab(sub as RuntimeTab);
+        } else if (target === "settings" && sub && ["general", "billing", "llm"].includes(sub)) {
+          setSettingsTab(sub as SettingsTab);
+        } else if (target === "memory" && sub) {
+          setMemoryRequestedSubTab(sub as MemorySubTab);
+        }
+        setView(target);
+      }
+    })
+      .then((fn) => {
+        unsub = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unsub?.();
+    };
+  }, [
+    setGuardTab,
+    setMcpSubTab,
+    setMemoryRequestedSubTab,
+    setRuntimeSubTab,
+    setSettingsTab,
+    setView,
+  ]);
+
+  // Global macOS keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const key = e.key.toLowerCase();
+      if (key === "k") {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (key === "r") {
+        e.preventDefault();
+        refresh(false);
+      } else if (key === "1") {
+        e.preventDefault();
+        setView("overview");
+      } else if (key === "2") {
+        e.preventDefault();
+        setView("memory");
+      } else if (key === "3") {
+        e.preventDefault();
+        setView("runtime");
+      } else if (key === "4") {
+        e.preventDefault();
+        setView("billing");
+      } else if (key === "5") {
+        e.preventDefault();
+        setView("mcp");
+      } else if (key === "6") {
+        e.preventDefault();
+        setView("guard");
+      } else if (key === ",") {
+        e.preventDefault();
+        setView("settings");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [refresh, setPaletteOpen, setView]);
+
+  useEffect(() => {
+    setScrolled(false);
+  }, [view, setScrolled]);
+}

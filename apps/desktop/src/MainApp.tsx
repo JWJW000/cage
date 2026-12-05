@@ -1,30 +1,17 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import {
-  Activity,
-  ArrowUpCircle,
-  Blocks,
-  Brain,
-  Cpu,
-  Moon,
-  RefreshCw,
-  RotateCcw,
-  Search,
-  Settings,
-  Shield,
-  Sun,
-  Wallet,
-  X,
-} from "lucide-react";
+import { RotateCcw, X } from "lucide-react";
+import { AppSidebar, AppTopbar } from "./components/AppChrome";
 import { CommandPalette, type PaletteAction } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { loadDemoData } from "./demoLoader";
 import { useBillingSettingsActions } from "./hooks/useBillingSettingsActions";
+import { useMainAppSubscriptions } from "./hooks/useMainAppSubscriptions";
 import { useMemoryActions } from "./hooks/useMemoryActions";
 import { useRuntimeActions } from "./hooks/useRuntimeActions";
 import { useSecurityActions } from "./hooks/useSecurityActions";
-import { IS_DEMO, IS_TAURI, isGlobalMemoryPath } from "./lib/demoDlp";
+import { buildCommandPaletteItems } from "./lib/commandPaletteItems";
+import { IS_DEMO, IS_TAURI } from "./lib/demoDlp";
 import {
   BillingView,
   GuardCleanerView,
@@ -47,7 +34,6 @@ import type {
   CostReport,
   DashboardBundle,
   DoctorReport,
-  GuardEvent,
   GuardVerdict,
   InstalledApp,
   LicenseState,
@@ -60,8 +46,6 @@ import type {
   OrphanProcess,
   PendingApprovalRequest,
   ProjectMemoryDetail,
-  SandboxEnvPolicy,
-  SandboxProfile,
   SessionReplayReport,
   SessionSearchReport,
   SkillsSecurityReport,
@@ -70,7 +54,6 @@ import type {
   ToolTraceReport,
   WorktreeRadarReport,
 } from "./types";
-import { fmtBytes, fmtMoney } from "./utils";
 import type { GuardTab } from "./views/GuardCleanerView";
 import type { McpSubTab } from "./views/McpSkillsView";
 import type { MemorySubTab } from "./views/MemoryView";
@@ -591,567 +574,91 @@ export function MainApp({
     showToast,
   });
 
-  useEffect(() => {
-    if (!IS_TAURI) return;
-    invoke<LlmPresetDef[]>("get_llm_presets")
-      .then((list) => setLlmPresets(list))
-      .catch(() => {});
-    invoke<InstalledApp[]>("get_available_terminals_cmd")
-      .then((list) => setAvailableTerminals(list))
-      .catch(() => {});
-  }, []);
-
-  // Initial load + visibility-aware 20s background polling (pauses when hidden to tray)
-  useEffect(() => {
-    if (IS_DEMO) return;
-    refresh(false, false);
-    const id = window.setInterval(() => {
-      if (!document.hidden) {
-        refresh(true, false);
-      }
-    }, 20_000);
-    const onVisible = () => {
-      if (!document.hidden) {
-        refresh(true, false);
-      }
-    };
-    document.addEventListener("visibilitychange", onVisible);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisible);
-    };
-  }, [refresh]);
-
-  // Real-time Tauri event listeners for attention alerts and DLP guard events
-  useEffect(() => {
-    if (IS_DEMO || !IS_TAURI) return;
-    let unsubs: Array<() => void> = [];
-    let cancelled = false;
-    Promise.all([
-      listen<AttentionEvent>("cage://attention", (ev) => {
-        setAttentionEvents((prev) =>
-          prev.some((x) => x.id === ev.payload.id) ? prev : [ev.payload, ...prev].slice(0, 20)
-        );
-        showToast(`${ev.payload.agent} · ${ev.payload.message}`, "info");
-      }),
-      listen<number>("cage://attention-changed", () => {
-        invoke<AttentionEvent[]>("get_attention_events", { limit: 20 })
-          .then((events) => setAttentionEvents(events))
-          .catch(() => {});
-      }),
-      listen<GuardEvent>("cage://guard-event", (ev) => {
-        setStatus((prev) =>
-          prev
-            ? {
-                ...prev,
-                guard_events: [ev.payload, ...prev.guard_events].slice(0, 50),
-              }
-            : prev
-        );
-      }),
-      listen<PendingApprovalRequest>("cage://approval-request", (ev) => {
-        setPendingApprovals((prev) =>
-          prev.some((x) => x.request_id === ev.payload.request_id)
-            ? prev
-            : [ev.payload, ...prev]
-        );
-        if (notifyFilterRef.current !== "off") {
-          showToast(`${ev.payload.agent} 请求审批 · ${ev.payload.tool_name}`, "info");
-        }
-      }),
-      listen<{ request_id: string }>("cage://approval-resolved", (ev) => {
-        setPendingApprovals((prev) =>
-          prev.filter((x) => x.request_id !== ev.payload.request_id)
-        );
-      }),
-      listen<LoopAlert>("cage://loop-alert", (ev) => {
-        setLoopAlerts((prev) => {
-          const key = `${ev.payload.kind}:${ev.payload.server}:${ev.payload.tool}`;
-          return [ev.payload, ...prev.filter((x) => `${x.kind}:${x.server}:${x.tool}` !== key)].slice(
-            0,
-            10
-          );
-        });
-        if (notifyFilterRef.current !== "off") {
-          showToast(
-            `死循环告警 · ${ev.payload.server}/${ev.payload.tool} 连续 ${ev.payload.repeat_count} 次`,
-            "err"
-          );
-        }
-      }),
-      listen("cage://trace-updated", () => {
-        if (viewRef.current === "guard") {
-          invoke<ToolTraceReport>("get_tool_trace_cmd", {
-            hours: traceHoursRef.current,
-            limit: 40,
-          })
-            .then((rep) => {
-              setToolTrace(rep);
-              setLoopAlerts(rep.loop_alerts ?? []);
-            })
-            .catch(() => {});
-        }
-      }),
-    ])
-      .then((fns) => {
-        if (cancelled) {
-          fns.forEach((u) => u());
-        } else {
-          unsubs = fns;
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-      unsubs.forEach((u) => u());
-    };
-  }, [showToast]);
-
-
-  useEffect(() => {
-    if (IS_DEMO || !IS_TAURI) return;
-    const t = window.setTimeout(() => {
-      handleCheckUpdate(true);
-    }, 4000);
-    return () => window.clearTimeout(t);
-  }, [handleCheckUpdate]);
-
-  // Load selected project memory & git hook status whenever switching to MemoryView or picking a project
-  useEffect(() => {
-    if (view === "memory" && selectedProjectPath) {
-      loadProjectMemory(selectedProjectPath);
-      if (!IS_DEMO && IS_TAURI && !isGlobalMemoryPath(selectedProjectPath)) {
-        invoke<MemoryGitHookStatus>("get_memory_git_hook_status", {
-          projectPath: selectedProjectPath,
-        })
-          .then(setGitHookStatus)
-          .catch(() => setGitHookStatus(null));
-      } else if (isGlobalMemoryPath(selectedProjectPath)) {
-        setGitHookStatus(null);
-      }
-    }
-  }, [view, selectedProjectPath, loadProjectMemory]);
-
-  // Poll live sessions across ALL views when visible (initial load comes from get_dashboard_bundle)
-  useEffect(() => {
-    if (IS_DEMO || !IS_TAURI) return;
-    const pollSessions = () => {
-      if (!document.hidden) {
-        invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
-          .then(setLiveSessions)
-          .catch(() => {});
-      }
-    };
-    const timer = window.setInterval(pollSessions, 10_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  // Load view-specific telemetry (doctor, tool trace, cache waste, Cage MCP, gateway, CLI path)
-  useEffect(() => {
-    if (IS_DEMO || !IS_TAURI) return;
-    if (view === "overview" && !doctorLoadedRef.current) {
-      invoke<DoctorReport>("run_doctor_cmd", { fix: false })
-        .then((rep) => {
-          doctorLoadedRef.current = true;
-          setDoctorReport(rep);
-        })
-        .catch(() => {});
-    }
-    if (view === "guard") {
-      invoke<ToolTraceReport>("get_tool_trace_cmd", {
-        hours: traceHoursRef.current,
-        limit: 40,
-      })
-        .then((rep) => {
-          setToolTrace(rep);
-          setLoopAlerts(rep.loop_alerts ?? []);
-        })
-        .catch(() => {});
-    }
-    if (view === "billing") {
-      const days = costWindow === "7" ? 7 : costWindow === "all" ? 365 : 30;
-      invoke<CacheWasteReport>("get_cache_waste_report", { days })
-        .then(setCacheWaste)
-        .catch(() => {});
-    }
-    if (view === "mcp" || view === "memory") {
-      invoke<CageMcpStatusOverview>("get_cage_mcp_status")
-        .then(setCageMcpStatus)
-        .catch(() => {});
-    }
-    if (view === "mcp") {
-      invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", { sourceFilter: null })
-        .then((gw) => {
-          setMcpGateway(gw);
-          setGatewayError(null);
-        })
-        .catch((e) => setGatewayError(String(e)));
-    }
-    if (view === "settings") {
-      invoke<string | null>("get_cage_cli_path")
-        .then(setCageCliPath)
-        .catch(() => {});
-    }
-  }, [view, costWindow]);
-
-  // Listen for popover deep-link navigation events (supports "view" or "view:subTab")
-  useEffect(() => {
-    if (IS_DEMO || !IS_TAURI) return;
-    let unsub: (() => void) | null = null;
-    listen<string>("cage://navigate", (ev) => {
-      const raw = String(ev.payload || "").trim();
-      const [base, sub] = raw.split(":");
-      const target = base as ViewId;
-      if (["overview", "memory", "runtime", "billing", "mcp", "guard", "settings"].includes(target)) {
-        if (target === "guard" && sub && ["guard", "trace", "audit", "cleaner"].includes(sub)) {
-          setGuardTab(sub as GuardTab);
-        } else if (target === "mcp" && sub && ["agents", "mcp", "gateway", "skills"].includes(sub)) {
-          setMcpSubTab(sub as McpSubTab);
-        } else if (
-          target === "runtime" &&
-          sub &&
-          ["all", "ports", "docker", "ai", "worktrees", "checkpoints", "sessions"].includes(sub)
-        ) {
-          setRuntimeSubTab(sub as RuntimeTab);
-        } else if (target === "settings" && sub && ["general", "billing", "llm"].includes(sub)) {
-          setSettingsTab(sub as SettingsTab);
-        } else if (target === "memory" && sub) {
-          setMemoryRequestedSubTab(sub as MemorySubTab);
-        }
-        setView(target);
-      }
-    })
-      .then((fn) => {
-        unsub = fn;
-      })
-      .catch(() => {});
-    return () => {
-      unsub?.();
-    };
-  }, []);
-
-  // Global macOS keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
-      const key = e.key.toLowerCase();
-      if (key === "k") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      } else if (key === "r") {
-        e.preventDefault();
-        refresh(false);
-      } else if (key === "1") {
-        e.preventDefault();
-        setView("overview");
-      } else if (key === "2") {
-        e.preventDefault();
-        setView("memory");
-      } else if (key === "3") {
-        e.preventDefault();
-        setView("runtime");
-      } else if (key === "4") {
-        e.preventDefault();
-        setView("billing");
-      } else if (key === "5") {
-        e.preventDefault();
-        setView("mcp");
-      } else if (key === "6") {
-        e.preventDefault();
-        setView("guard");
-      } else if (key === ",") {
-        e.preventDefault();
-        setView("settings");
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [refresh]);
-
-  useEffect(() => {
-    setScrolled(false);
-  }, [view]);
-
-
-  const paletteActions = useMemo<PaletteAction[]>(() => {
-    const items: PaletteAction[] = [
-      { id: "nav-overview", label: "前往总览", meta: "⌘1", keywords: "overview home sessions", run: () => setView("overview") },
-      { id: "nav-memory", label: "前往项目记忆", meta: "⌘2", keywords: "memory graph diff harvest trust", run: () => setView("memory") },
-      { id: "nav-runtime", label: "前往运行时", meta: "⌘3", keywords: "runtime ports docker orphans", run: () => setView("runtime") },
-      { id: "nav-billing", label: "前往 AI 账单", meta: "⌘4", keywords: "billing cost quota cache waste report", run: () => setView("billing") },
-      { id: "nav-mcp", label: "前往 Agent 与 MCP", meta: "⌘5", keywords: "agent mcp skills scan pin", run: () => setView("mcp") },
-      { id: "nav-guard", label: "前往护栏与清理", meta: "⌘6", keywords: "guard sandbox seatbelt cleaner audit", run: () => setView("guard") },
-      { id: "nav-settings", label: "前往设置", meta: "⌘,", keywords: "settings config budget pricing", run: () => setView("settings") },
-      {
-        id: "nav-audit",
-        label: "前往安全体检",
-        meta: "安全",
-        keywords: "audit security env credentials",
-        run: () => {
-          setGuardTab("audit");
-          setView("guard");
-        },
-      },
-      {
-        id: "nav-llm-hub",
-        label: "管理 LLM 模型服务",
-        meta: "LLM",
-        keywords: "llm model provider import",
-        run: () => {
-          setSettingsTab("llm");
-          setView("settings");
-        },
-      },
-      {
-        id: "act-probe-mcp",
-        label: "立即探测全部 MCP 安全与 Token 税",
-        meta: "MCP",
-        keywords: "mcp probe scan pin security token",
-        run: () => {
-          setMcpSubTab("mcp");
-          setView("mcp");
-          handleProbeMcpServers();
-        },
-      },
-      {
-        id: "act-mcp-gateway",
-        label: "打开 MCP 按需代理网关",
-        meta: "网关",
-        keywords: "mcp gateway lazy proxy token savings",
-        run: () => {
-          setMcpSubTab("gateway");
-          setView("mcp");
-        },
-      },
-      {
-        id: "act-scan-skills",
-        label: "扫描本地 Skills 供应链投毒风险",
-        meta: "Skills",
-        keywords: "skills scan security poisoning audit",
-        run: () => {
-          setMcpSubTab("skills");
-          setView("mcp");
-          handleScanSkillsSecurity();
-        },
-      },
-      {
-        id: "act-worktrees",
-        label: "打开多 Worktree 冲突雷达",
-        meta: "Worktree",
-        keywords: "worktree git collision radar parallel",
-        run: () => {
-          setRuntimeSubTab("worktrees");
-          setView("runtime");
-        },
-      },
-      {
-        id: "act-sessions",
-        label: "检索与回放跨 Agent 历史会话",
-        meta: "会话",
-        keywords: "sessions transcript search replay export",
-        run: () => {
-          setRuntimeSubTab("sessions");
-          setView("runtime");
-        },
-      },
-      {
-        id: "act-git-gate",
-        label: "前往 Git 提交门禁与沙箱",
-        meta: "门禁",
-        keywords: "git pre-commit gate secrets sandbox",
-        run: () => {
-          setGuardTab("guard");
-          setView("guard");
-        },
-      },
-      {
-        id: "act-doctor",
-        label: "运行系统环境体检",
-        meta: "体检",
-        keywords: "doctor health setup hooks sandbox cli",
-        run: () => {
-          setView("overview");
-          handleRunDoctor(false);
-        },
-      },
-      {
-        id: "act-tool-trace",
-        label: "打开工具调用追踪与循环熔断",
-        meta: "追踪",
-        keywords: "trace loop breaker mcp tool latency",
-        run: () => {
-          setGuardTab("trace");
-          setView("guard");
-          handleRefreshToolTrace(24);
-        },
-      },
-      {
-        id: "act-checkpoints",
-        label: "打开跨 Agent 影子快照与回滚",
-        meta: "快照",
-        keywords: "checkpoint snapshot rollback undo git",
-        run: () => {
-          setRuntimeSubTab("checkpoints");
-          setView("runtime");
-        },
-      },
-      {
-        id: "act-context-diet",
-        label: "分析工作区上下文瘦身与仓级策略",
-        meta: "瘦身",
-        keywords: "diet context token tax claudeignore policy cage.toml",
-        run: () => {
-          setMemoryRequestedSubTab("sources");
-          setView("memory");
-        },
-      },
-      {
-        id: "act-weekly-md",
-        label: "导出安全与成本周报 · Markdown",
-        meta: "周报",
-        keywords: "weekly report export markdown md",
-        run: () => handleExportWeeklyReport("markdown"),
-      },
-      {
-        id: "act-weekly-html",
-        label: "导出安全与成本周报 · HTML",
-        meta: "周报",
-        keywords: "weekly report export html",
-        run: () => handleExportWeeklyReport("html"),
-      },
-      {
-        id: "toggle-theme",
-        label: effectiveTheme === "dark" ? "切换至浅色主题" : "切换至深色主题",
-        meta: "外观",
-        keywords: "theme dark light",
-        run: () => setTheme(effectiveTheme === "dark" ? "light" : "dark"),
-      },
-      { id: "refresh-now", label: "立即刷新全部本地状态", meta: "⌘R", keywords: "refresh reload", run: () => refresh(false) },
-      {
-        id: "check-update",
-        label: updateInfo?.has_update
-          ? `更新 Cage 至 v${updateInfo.latest_version}`
-          : "检查 Cage 应用更新",
-        meta: "更新",
-        keywords: "update version release",
-        run: () => {
-          setView("settings");
-          handleCheckUpdate(false);
-        },
-      },
-    ];
-
-    if (liveSessions?.sessions.length) {
-      liveSessions.sessions.slice(0, 4).forEach((s) => {
-        items.push({
-          id: `focus-sess-${s.id}`,
-          label: `聚焦会话 · ${s.agent_name} · ${s.project_name}`,
-          meta: `${s.context_pct}%`,
-          keywords: `session focus ${s.agent_name} ${s.project_name}`,
-          run: () => handleFocusSession(s),
-        });
-      });
-    }
-
-    if (orphans.length > 0) {
-      items.push({
-        id: "clean-orphans-now",
-        label: `清理孤儿进程 · ${orphans.length} 个`,
-        meta: "运行时",
-        keywords: "orphan cleanup kill process",
-        run: () => handleCleanupOrphans(false),
-      });
-    }
-
-    if (status) {
-      status.memory_overview.projects.slice(0, 5).forEach((p) => {
-        items.push({
-          id: `mem-proj-${p.id}`,
-          label: `打开「${p.name}」项目记忆`,
-          meta: `${p.trust_score}分`,
-          keywords: `memory project ${p.name}`,
-          run: () => {
-            setSelectedProjectPath(p.path);
-            setView("memory");
-          },
-        });
-      });
-
-      status.ports
-        .filter((p) => p.is_dev)
-        .slice(0, 5)
-        .forEach((p) => {
-          items.push({
-            id: `open-port-${p.port}`,
-            label: `打开 :${p.port} · ${p.framework}`,
-            meta: p.git_repo ?? p.process_name,
-            keywords: `port localhost ${p.port} ${p.framework}`,
-            run: () => handleOpenUrl(p.port),
-          });
-        });
-
-      if (status.cleaner.safe_reclaimable_bytes > 0) {
-        items.push({
-          id: "goto-cleaner",
-          label: `清理本地缓存 · 可释放 ${fmtBytes(status.cleaner.safe_reclaimable_bytes)}`,
-          meta: "空间清理",
-          keywords: "clean cache disk space",
-          run: () => {
-            setGuardTab("cleaner");
-            setView("guard");
-          },
-        });
-      }
-
-      (status.config.launch_presets ?? []).slice(0, 6).forEach((preset) => {
-        items.push({
-          id: `launch-preset-${preset.name}`,
-          label: `启动沙箱预设 · ${preset.name}`,
-          meta: `${preset.agent} · ${preset.sandbox_profile}`,
-          keywords: `launch preset sandbox terminal ${preset.name} ${preset.agent} ${preset.sandbox_profile}`,
-          run: () => {
-            const ws =
-              liveSessions?.sessions.find((s) => s.project_path && s.project_path !== "unknown")
-                ?.project_path ??
-              status.memory_overview.projects.find((p) => !p.is_global && p.path)?.path ??
-              "~";
-            const prof = (["workspace", "strict", "offline", "review"].includes(preset.sandbox_profile)
-              ? preset.sandbox_profile
-              : "strict") as SandboxProfile;
-            const envPol: SandboxEnvPolicy = preset.env_policy === "inherit" ? "inherit" : "scrub";
-            void handleLaunchSandboxTerminal(
-              prof,
-              ws,
-              preset.agent || "claude",
-              envPol,
-              prof === "review" ? [] : (preset.allow_write ?? []),
-              preset.terminal_id || status.config.preferred_terminal || "auto",
-              preset.pass_env ?? []
-            );
-          },
-        });
-      });
-    }
-
-    return items;
-  }, [
-    effectiveTheme,
-    handleCheckUpdate,
-    handleCleanupOrphans,
-    handleExportWeeklyReport,
-    handleFocusSession,
-    handleLaunchSandboxTerminal,
-    handleOpenUrl,
-    handleProbeMcpServers,
-    handleRefreshToolTrace,
-    handleRunDoctor,
-    handleScanSkillsSecurity,
-    liveSessions,
-    orphans.length,
+  useMainAppSubscriptions({
+    view,
+    costWindow,
+    selectedProjectPath,
+    viewRef,
+    traceHoursRef,
+    notifyFilterRef,
+    doctorLoadedRef,
     refresh,
-    status,
-    updateInfo,
-  ]);
+    loadProjectMemory,
+    handleCheckUpdate,
+    showToast,
+    setView,
+    setGuardTab,
+    setMcpSubTab,
+    setRuntimeSubTab,
+    setSettingsTab,
+    setMemoryRequestedSubTab,
+    setPaletteOpen,
+    setScrolled,
+    setLlmPresets,
+    setAvailableTerminals,
+    setAttentionEvents,
+    setStatus,
+    setPendingApprovals,
+    setLoopAlerts,
+    setToolTrace,
+    setGitHookStatus,
+    setLiveSessions,
+    setDoctorReport,
+    setCacheWaste,
+    setCageMcpStatus,
+    setMcpGateway,
+    setGatewayError,
+    setCageCliPath,
+  });
+
+  const paletteActions = useMemo<PaletteAction[]>(
+    () =>
+      buildCommandPaletteItems({
+        status,
+        liveSessions,
+        orphansCount: orphans.length,
+        updateInfo,
+        effectiveTheme,
+        setView,
+        setGuardTab,
+        setSettingsTab,
+        setMcpSubTab,
+        setRuntimeSubTab,
+        setMemoryRequestedSubTab,
+        setSelectedProjectPath,
+        setTheme,
+        refresh,
+        handleProbeMcpServers,
+        handleScanSkillsSecurity,
+        handleRunDoctor,
+        handleRefreshToolTrace,
+        handleExportWeeklyReport,
+        handleCheckUpdate,
+        handleFocusSession,
+        handleCleanupOrphans,
+        handleOpenUrl,
+        handleLaunchSandboxTerminal,
+      }),
+    [
+      effectiveTheme,
+      handleCheckUpdate,
+      handleCleanupOrphans,
+      handleExportWeeklyReport,
+      handleFocusSession,
+      handleLaunchSandboxTerminal,
+      handleOpenUrl,
+      handleProbeMcpServers,
+      handleRefreshToolTrace,
+      handleRunDoctor,
+      handleScanSkillsSecurity,
+      liveSessions,
+      orphans.length,
+      refresh,
+      setTheme,
+      status,
+      updateInfo,
+    ]
+  );
 
   const hasGuardAlert = Boolean(
     status &&
@@ -1176,184 +683,28 @@ export function MainApp({
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="traffic-drag-zone" data-tauri-drag-region />
-
-        <div className="brand-row" data-tauri-drag-region>
-          <div className="brand-left">
-            <div className="brand-icon">
-              <Shield size={13} strokeWidth={2.4} />
-            </div>
-            <span className="brand-name">Cage</span>
-          </div>
-          {license?.active ? (
-            <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
-          ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.7.0"}</span>
-          )}
-        </div>
-
-        <nav className="nav">
-          <button
-            className={`nav-item ${view === "overview" ? "active" : ""}`}
-            onClick={() => setView("overview")}
-          >
-            <span className="nav-item-left">
-              <Activity size={14} />
-              <span>总览</span>
-            </span>
-            {overviewAttentionCount > 0 ? (
-              <span className="nav-badge" style={{ color: "var(--amber)" }}>
-                ⚠{overviewAttentionCount}
-              </span>
-            ) : (
-              status && <span className="nav-badge">{status.audit.score}分</span>
-            )}
-          </button>
-
-          <button
-            className={`nav-item ${view === "memory" ? "active" : ""}`}
-            onClick={() => setView("memory")}
-          >
-            <span className="nav-item-left">
-              <Brain size={14} />
-              <span>项目记忆</span>
-            </span>
-            {memoryDriftCount > 0 ? (
-              <span className="nav-badge" style={{ color: "var(--coral)" }}>
-                ⚠{memoryDriftCount}
-              </span>
-            ) : (
-              status && <span className="nav-badge">{status.memory_overview.total_projects}</span>
-            )}
-          </button>
-
-          <button
-            className={`nav-item ${view === "runtime" ? "active" : ""}`}
-            onClick={() => setView("runtime")}
-          >
-            <span className="nav-item-left">
-              <Cpu size={14} />
-              <span>运行时</span>
-            </span>
-            {status && <span className="nav-badge">{status.dev_port_count}p</span>}
-          </button>
-
-          <button
-            className={`nav-item ${view === "billing" ? "active" : ""}`}
-            onClick={() => setView("billing")}
-          >
-            <span className="nav-item-left">
-              <Wallet size={14} />
-              <span>AI 账单</span>
-            </span>
-            {status && (
-              <span className="nav-badge">
-                {fmtMoney(status.today_cost_usd, status.config)}
-              </span>
-            )}
-          </button>
-
-          <button
-            className={`nav-item ${view === "mcp" ? "active" : ""}`}
-            onClick={() => setView("mcp")}
-          >
-            <span className="nav-item-left">
-              <Blocks size={14} />
-              <span>Agent 与 MCP</span>
-            </span>
-            {status && <span className="nav-badge">{status.detected_agents.length}</span>}
-          </button>
-
-          <button
-            className={`nav-item ${view === "guard" ? "active" : ""}`}
-            onClick={() => setView("guard")}
-          >
-            <span className="nav-item-left">
-              <Shield size={14} />
-              <span>护栏与清理</span>
-            </span>
-            {hasGuardAlert ? (
-              <span className="nav-dot" />
-            ) : (
-              status && <span className="nav-badge">{status.guard_events.length}</span>
-            )}
-          </button>
-
-          <div className="nav-sep" />
-
-          <button
-            className={`nav-item ${view === "settings" ? "active" : ""}`}
-            onClick={() => setView("settings")}
-          >
-            <span className="nav-item-left">
-              <Settings size={14} />
-              <span>设置与授权</span>
-            </span>
-          </button>
-        </nav>
-
-        <div className="sidebar-bottom">
-          {updateInfo?.has_update && (
-            <button
-              className="btn sm"
-              style={{
-                width: "100%",
-                justifyContent: "space-between",
-                borderColor: "var(--accent-border)",
-                background: "var(--accent-soft)",
-                color: "var(--accent)",
-              }}
-              onClick={() => setView("settings")}
-            >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                <ArrowUpCircle size={12} />
-                <span>发现新版 v{updateInfo.latest_version}</span>
-              </span>
-              <span style={{ fontSize: 10.5 }}>更新</span>
-            </button>
-          )}
-          <button className="cmd-trigger" onClick={() => setPaletteOpen(true)}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <Search size={12} />
-              <span>快速命令</span>
-            </span>
-            <span className="kbd">⌘K</span>
-          </button>
-          <div className="sidebar-status-line">
-            <span>系统负载</span>
-            {status && (
-              <span className="mono">
-                {status.system.cpu_percent.toFixed(0)}% / {status.system.memory_percent.toFixed(0)}%
-              </span>
-            )}
-          </div>
-        </div>
-      </aside>
+      <AppSidebar
+        view={view}
+        onSelectView={setView}
+        status={status}
+        license={license}
+        updateInfo={updateInfo}
+        currentVersion={updateInfo?.current_version ?? "0.7.0"}
+        overviewAttentionCount={overviewAttentionCount}
+        memoryDriftCount={memoryDriftCount}
+        hasGuardAlert={hasGuardAlert}
+        onOpenPalette={() => setPaletteOpen(true)}
+      />
 
       <main className="main-area">
-        <header className={`topbar ${scrolled ? "scrolled" : ""}`} data-tauri-drag-region>
-          <h1 className="topbar-title" data-tauri-drag-region>
-            {VIEW_TITLES[view]}
-          </h1>
-          <div className="topbar-right">
-            <button
-              className="icon-btn"
-              title={effectiveTheme === "dark" ? "切换浅色陶瓷主题" : "切换深色石墨主题"}
-              onClick={() => setTheme(effectiveTheme === "dark" ? "light" : "dark")}
-            >
-              {effectiveTheme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-            </button>
-            <button
-              className="btn sm"
-              disabled={refreshing}
-              onClick={() => refresh(false)}
-            >
-              <RefreshCw size={12} className={refreshing ? "spin" : ""} />
-              <span>{refreshing ? "刷新中" : "刷新"}</span>
-            </button>
-          </div>
-        </header>
+        <AppTopbar
+          view={view}
+          scrolled={scrolled}
+          effectiveTheme={effectiveTheme}
+          refreshing={refreshing}
+          onThemeChange={setTheme}
+          onRefresh={() => refresh(false)}
+        />
 
         <div
           className="workspace-body"

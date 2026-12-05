@@ -10,11 +10,21 @@ use crate::mcp_gateway::{
 use crate::mcp_security::{default_pin_store_path, McpPinStore};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-static DOCTOR_REPORT_CACHE: SingleFlightTtlCache<DoctorReport> = SingleFlightTtlCache::new();
+const MAX_MCP_PINS_READ_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedDoctorEntry {
+    override_approval_online: Option<bool>,
+    cwd: Option<PathBuf>,
+    report: DoctorReport,
+}
+
+static DOCTOR_REPORT_CACHE: SingleFlightTtlCache<CachedDoctorEntry> = SingleFlightTtlCache::new();
 
 pub fn invalidate_doctor_cache() {
     DOCTOR_REPORT_CACHE.invalidate();
@@ -65,6 +75,141 @@ fn find_cage_in_path() -> Option<PathBuf> {
     None
 }
 
+fn check_cage_config_dir_confined(
+    home: &Path,
+    create_if_missing: bool,
+) -> std::result::Result<Option<PathBuf>, &'static str> {
+    let dot_config = home.join(".config");
+    match fs::symlink_metadata(&dot_config) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("~/.config 为符号链接或非目录，已拒绝遍历与修改权限");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+            if fs::create_dir(&dot_config).is_err() {
+                return Err("无法创建 ~/.config 目录");
+            }
+        }
+        Err(_) => return Err("无法读取 ~/.config 目录状态"),
+    }
+
+    let cage_dir = dot_config.join("cage");
+    match fs::symlink_metadata(&cage_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err("~/.config/cage 为符号链接或非目录，已拒绝遍历与修改权限");
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+            if fs::create_dir(&cage_dir).is_err() {
+                return Err("无法创建 ~/.config/cage 目录");
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&cage_dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+        Err(_) => return Err("无法读取 ~/.config/cage 目录状态"),
+    }
+
+    crate::system::confined_non_symlink_under(home, &cage_dir, true)
+        .map(Some)
+        .ok_or("~/.config/cage 路径越界或包含符号链接，已拒绝遍历与修改权限")
+}
+
+#[cfg(unix)]
+fn fchmod_nofollow(path: &Path, is_dir: bool, mode: u32) -> bool {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    let flags = if is_dir {
+        libc::O_NOFOLLOW | libc::O_DIRECTORY
+    } else {
+        libc::O_NOFOLLOW
+    };
+    opts.custom_flags(flags);
+    let Ok(file) = opts.open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if is_dir && !meta.is_dir() {
+        return false;
+    }
+    if !is_dir && !meta.is_file() {
+        return false;
+    }
+    file.set_permissions(fs::Permissions::from_mode(mode)).is_ok()
+}
+
+fn is_path_confined_in_cage_dir(home: &Path, path: &Path) -> bool {
+    let Ok(Some(canon_cage)) = check_cage_config_dir_confined(home, false) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let Some(canon_parent) = crate::system::confined_non_symlink_under(&canon_home, parent, true)
+        .or_else(|| crate::system::confined_non_symlink_under(home, parent, true))
+    else {
+        return false;
+    };
+    canon_parent == canon_cage || canon_parent.starts_with(&canon_cage)
+}
+
+fn read_pin_store_safe(home: &Path, path: &Path) -> bool {
+    if !is_path_confined_in_cage_dir(home, path) {
+        return match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // If ~/.config or ~/.config/cage is a symlink, fail closed!
+                check_cage_config_dir_confined(home, false).is_ok()
+            }
+            _ => false,
+        };
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return true;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let Ok(f) = opts.open(path) else {
+        return false;
+    };
+    if !f.metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if f.take(MAX_MCP_PINS_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .is_err()
+        || buf.len() as u64 > MAX_MCP_PINS_READ_BYTES
+    {
+        return false;
+    }
+    let Ok(s) = std::str::from_utf8(&buf) else {
+        return false;
+    };
+    serde_json::from_str::<McpPinStore>(s).is_ok()
+}
+
 /// Run a unified self-healing environment check across CLI PATH, multi-agent hooks,
 /// Desktop live approval socket, isolation sandbox, Lazy MCP Gateway, MCP pins,
 /// config permissions, repo policy, and loop-breaker telemetry.
@@ -75,11 +220,21 @@ pub fn run_doctor(fix: bool) -> DoctorReport {
 /// Cached read-only doctor scan (45s default TTL) used by Desktop dashboard refreshes so
 /// polling never re-runs full diagnostics or self-connects `approval.sock`.
 pub fn run_doctor_cached(ttl: Duration, override_approval_online: Option<bool>) -> DoctorReport {
-    let force = ttl.is_zero();
-    (*DOCTOR_REPORT_CACHE.get_or_load(ttl, force, || {
-        run_doctor_with_options(false, override_approval_online)
-    }))
-    .clone()
+    let cur_cwd = std::env::current_dir().ok();
+    let entry = DOCTOR_REPORT_CACHE.get_or_load(ttl, ttl.is_zero(), || CachedDoctorEntry {
+        override_approval_online,
+        cwd: cur_cwd.clone(),
+        report: run_doctor_with_options(false, override_approval_online),
+    });
+    if entry.override_approval_online != override_approval_online || entry.cwd != cur_cwd {
+        let refreshed = DOCTOR_REPORT_CACHE.get_or_load(ttl, true, || CachedDoctorEntry {
+            override_approval_online,
+            cwd: cur_cwd.clone(),
+            report: run_doctor_with_options(false, override_approval_online),
+        });
+        return refreshed.report.clone();
+    }
+    entry.report.clone()
 }
 
 pub fn run_doctor_with_options(
@@ -115,8 +270,8 @@ pub fn run_doctor_with_options(
         remediation: "在设置中点击安装到 PATH 或执行 cage doctor --fix".into(),
     });
 
-    // 2. ~/.config/cage directory & sensitive file permissions
-    let cfg_dir = dirs::home_dir().map(|h| h.join(".config").join("cage"));
+    // 2. ~/.config/cage directory & sensitive file permissions (strictly confined under non-symlink ~/.config)
+    let home_dir = dirs::home_dir();
     #[allow(unused_mut)]
     let mut cfg_status = "ok";
     #[allow(unused_mut)]
@@ -125,82 +280,74 @@ pub fn run_doctor_with_options(
     let mut cfg_fixed = false;
     #[allow(unused_mut)]
     let mut cfg_fixable = false;
-    if let Some(ref dir) = cfg_dir {
-        if fs::symlink_metadata(dir).is_err() && fix {
-            let _ = fs::create_dir_all(dir);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut loose_items = 0usize;
-            let mut fixed_items = 0usize;
-            let mut unsafe_links = 0usize;
-            let mut dir_safe = false;
-            match fs::symlink_metadata(dir) {
-                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                    cfg_status = "fail";
-                    cfg_detail = "~/.config/cage 为符号链接或非目录，已拒绝遍历与修改权限".into();
-                }
-                Ok(meta) => {
-                    dir_safe = true;
-                    if meta.permissions().mode() & 0o077 != 0 {
-                        if fix && fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok()
-                        {
-                            fixed_items += 1;
-                        } else {
-                            loose_items += 1;
-                        }
-                    }
-                }
-                Err(_) => {}
+    if let Some(ref home) = home_dir {
+        match check_cage_config_dir_confined(home, fix) {
+            Err(reason) => {
+                cfg_status = "fail";
+                cfg_detail = reason.into();
             }
-            if dir_safe {
-                for fname in [
-                    "config.json",
-                    "license.json",
-                    "trusted-policies.json",
-                    "trusted-policies.lock",
-                    "mcp-pins.json",
-                    "gateway-upstreams.json",
-                    "approval-admin.token",
-                    "tool-trace.jsonl",
-                    "tool-trace.lock",
-                    "attention-events.jsonl",
-                    "guard-events.jsonl",
-                ] {
-                    let fp = dir.join(fname);
-                    if let Ok(meta) = fs::symlink_metadata(&fp) {
-                        if meta.file_type().is_symlink() {
-                            unsafe_links += 1;
-                        } else if meta.is_file() && (meta.permissions().mode() & 0o077 != 0) {
-                            if fix
-                                && fs::set_permissions(&fp, fs::Permissions::from_mode(0o600))
-                                    .is_ok()
-                            {
+            Ok(Some(dir)) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut loose_items = 0usize;
+                    let mut fixed_items = 0usize;
+                    let mut unsafe_entries = 0usize;
+                    if let Ok(meta) = fs::symlink_metadata(&dir) {
+                        if meta.permissions().mode() & 0o077 != 0 {
+                            if fix && fchmod_nofollow(&dir, true, 0o700) {
                                 fixed_items += 1;
                             } else {
                                 loose_items += 1;
                             }
                         }
                     }
-                }
-                if fixed_items > 0 {
-                    cfg_fixed = true;
-                    fixed_count += 1;
-                    cfg_detail = format!("已收紧 {fixed_items} 项配置目录或敏感文件访问权限");
-                }
-                if unsafe_links > 0 {
-                    cfg_status = "fail";
-                    cfg_fixable = false;
-                    cfg_detail = format!(
-                        "发现 {unsafe_links} 项符号链接形态的敏感配置文件 · 已拒绝自动修改，请手工排查"
-                    );
-                } else if loose_items > 0 {
-                    cfg_status = "warn";
-                    cfg_fixable = true;
-                    cfg_detail = format!("发现 {loose_items} 项配置权限偏宽 · 建议仅限当前用户访问");
+                    for fname in [
+                        "config.json",
+                        "license.json",
+                        "trusted-policies.json",
+                        "trusted-policies.lock",
+                        "mcp-pins.json",
+                        "gateway-upstreams.json",
+                        "approval-admin.token",
+                        "tool-trace.jsonl",
+                        "tool-trace.lock",
+                        "attention-events.jsonl",
+                        "guard-events.jsonl",
+                    ] {
+                        let fp = dir.join(fname);
+                        if let Ok(meta) = fs::symlink_metadata(&fp) {
+                            if meta.file_type().is_symlink() || !meta.is_file() {
+                                unsafe_entries += 1;
+                            } else if meta.permissions().mode() & 0o077 != 0 {
+                                if fix && fchmod_nofollow(&fp, false, 0o600) {
+                                    fixed_items += 1;
+                                } else {
+                                    loose_items += 1;
+                                }
+                            }
+                        }
+                    }
+                    if fixed_items > 0 {
+                        cfg_fixed = true;
+                        fixed_count += 1;
+                        cfg_detail = format!("已收紧 {fixed_items} 项配置目录或敏感文件访问权限");
+                    }
+                    if unsafe_entries > 0 {
+                        cfg_status = "fail";
+                        cfg_fixable = false;
+                        cfg_detail = format!(
+                            "发现 {unsafe_entries} 项符号链接或非普通文件形态的敏感配置 · 已拒绝自动修改，请手工排查"
+                        );
+                    } else if loose_items > 0 {
+                        cfg_status = "warn";
+                        cfg_fixable = true;
+                        cfg_detail =
+                            format!("发现 {loose_items} 项配置权限偏宽 · 建议仅限当前用户访问");
+                    }
                 }
             }
+            Ok(None) => {}
         }
     }
     checks.push(DoctorCheckItem {
@@ -274,11 +421,21 @@ pub fn run_doctor_with_options(
     let mut sock_fixed = false;
     #[allow(unused_mut)]
     let mut sock_invalid = false;
+    #[allow(unused_mut)]
+    let mut sock_fixable = false;
     #[cfg(unix)]
     if override_approval_online.is_none() {
         use std::os::unix::fs::FileTypeExt;
         if let Some(p) = default_approval_socket_path() {
-            if let Ok(meta) = fs::symlink_metadata(&p) {
+            let confined_in_cage = home_dir
+                .as_deref()
+                .is_some_and(|h| is_path_confined_in_cage_dir(h, &p));
+            let cfg_dir_compromised = home_dir
+                .as_deref()
+                .is_some_and(|h| check_cage_config_dir_confined(h, false).is_err());
+            if cfg_dir_compromised {
+                sock_invalid = true;
+            } else if let Ok(meta) = fs::symlink_metadata(&p) {
                 if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
                     sock_invalid = true;
                 } else {
@@ -292,8 +449,10 @@ pub fn run_doctor_with_options(
                             ) =>
                         {
                             sock_stale = true;
-                            if fix && fs::remove_file(&p).is_ok() {
+                            sock_fixable = confined_in_cage;
+                            if fix && confined_in_cage && fs::remove_file(&p).is_ok() {
                                 sock_stale = false;
+                                sock_fixable = false;
                                 sock_fixed = true;
                                 fixed_count += 1;
                             }
@@ -318,7 +477,7 @@ pub fn run_doctor_with_options(
         }
         .into(),
         detail: if sock_invalid {
-            "approval.sock 为非法符号链接或普通文件 · 已拒绝自动删除".into()
+            "approval.sock 位于符号链接目录或为非法形态 · 已拒绝自动删除".into()
         } else if sock_online {
             "实时审批通道在线".into()
         } else if sock_fixed {
@@ -328,7 +487,7 @@ pub fn run_doctor_with_options(
         } else {
             "桌面端未运行 · 当前处于被动通知降级模式".into()
         },
-        fixable: sock_stale,
+        fixable: sock_fixable,
         fix_applied: sock_fixed,
         remediation: if sock_stale {
             "执行 cage doctor --fix 清理失效套接字并重启 Cage 桌面端".into()
@@ -420,19 +579,11 @@ pub fn run_doctor_with_options(
         });
     }
 
-    // 7. MCP Schema Pin store strict structural health
-    let pin_ok = default_pin_store_path().is_none_or(|p| {
-        let Ok(meta) = fs::symlink_metadata(&p) else {
-            return true;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
-        fs::read_to_string(&p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<McpPinStore>(&s).ok())
-            .is_some()
-    });
+    // 7. MCP Schema Pin store strict structural health (bounded O_NOFOLLOW inside confined ~/.config/cage)
+    let pin_ok = match (home_dir.as_deref(), default_pin_store_path()) {
+        (Some(home), Some(p)) => read_pin_store_safe(home, &p),
+        _ => true,
+    };
     checks.push(DoctorCheckItem {
         id: "DOC-MCP-PINS".into(),
         title: "MCP 工具定义锁定库".into(),
@@ -477,9 +628,23 @@ pub fn run_doctor_with_options(
             match crate::policy::inspect_repo_policy(&pol_root.display().to_string()) {
                 Ok(rep) => {
                     let (st, det) = if let Some(ref pe) = rep.parse_error {
-                        ("fail", format!("策略语法错误 · {pe}"))
+                        (
+                            "fail",
+                            format!(
+                                "策略语法错误 · {}",
+                                crate::guard::redact_secrets_in_text(pe)
+                            ),
+                        )
                     } else if rep.trust_state == "tampered" {
                         ("warn", "检测到 .cage.toml 已被修改 · 放宽项已自动失效".into())
+                    } else if !rep.high_risk_relaxations.is_empty() {
+                        (
+                            "warn",
+                            format!(
+                                "策略包含 {} 项高危放宽项 · 建议核查 allowed_write_paths / pass_env",
+                                rep.high_risk_relaxations.len()
+                            ),
+                        )
                     } else if rep.trust_state == "untrusted" && !rep.ignored_relaxations.is_empty()
                     {
                         (
@@ -519,7 +684,10 @@ pub fn run_doctor_with_options(
                         id: "DOC-POLICY".into(),
                         title: "仓库 .cage.toml 策略".into(),
                         status: "fail".into(),
-                        detail: format!("策略读取安全拦截 · {err}"),
+                        detail: format!(
+                            "策略读取安全拦截 · {}",
+                            crate::guard::redact_secrets_in_text(&err.to_string())
+                        ),
                         fixable: false,
                         fix_applied: false,
                         remediation: "检查 .cage.toml 是否为仓内普通文件且未超过 128 KB 安全上限".into(),
@@ -535,7 +703,7 @@ pub fn run_doctor_with_options(
     let penalty = (fail_count * 25 + warn_count * 8).min(100);
     let score = (100usize.saturating_sub(penalty)) as u8;
 
-    DoctorReport {
+    let report = DoctorReport {
         generated_at: Utc::now(),
         score,
         healthy_count,
@@ -543,7 +711,12 @@ pub fn run_doctor_with_options(
         fail_count,
         fixed_count,
         checks,
+    };
+    if fix {
+        // Re-invalidate after fixes complete so concurrent pre-fix readers never poison cache.
+        DOCTOR_REPORT_CACHE.invalidate();
     }
+    report
 }
 
 #[cfg(test)]
@@ -562,5 +735,41 @@ mod tests {
         assert!(rep.checks.iter().any(|c| c.id == "DOC-HOOKS"));
         assert!(rep.checks.iter().any(|c| c.id == "DOC-SANDBOX"));
         assert!(rep.checks.iter().any(|c| c.id == "DOC-TRACE"));
+    }
+
+    #[test]
+    fn doctor_confinement_blocks_symlinked_dot_config_and_out_of_scope_socket() {
+        let root = std::env::temp_dir().join(format!("cage_doc_confine_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let outside = root.join("outside");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        #[cfg(unix)]
+        {
+            // 1. Symlinked ~/.config must be rejected by check_cage_config_dir_confined
+            std::os::unix::fs::symlink(&outside, fake_home.join(".config")).unwrap();
+            assert!(
+                check_cage_config_dir_confined(&fake_home, true).is_err(),
+                "symlinked ~/.config must fail confinement"
+            );
+            assert!(
+                !is_path_confined_in_cage_dir(&fake_home, &fake_home.join(".config/cage/approval.sock")),
+                "socket under symlinked ~/.config must not be confined"
+            );
+            assert!(
+                !read_pin_store_safe(&fake_home, &fake_home.join(".config/cage/mcp-pins.json")),
+                "pin store under symlinked ~/.config must fail closed"
+            );
+            fs::remove_file(fake_home.join(".config")).unwrap();
+
+            // 2. Real ~/.config/cage accepts confined socket, rejects out-of-scope CAGE_APPROVAL_SOCK
+            let cage_dir = check_cage_config_dir_confined(&fake_home, true).unwrap().unwrap();
+            assert!(is_path_confined_in_cage_dir(&fake_home, &cage_dir.join("approval.sock")));
+            assert!(!is_path_confined_in_cage_dir(&fake_home, &outside.join("other.sock")));
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

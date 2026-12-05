@@ -651,8 +651,8 @@ pub(crate) use llm_promote::promote_candidate_with_optional_sync_in;
 pub use suggest::{compute_suggested_fix, find_cross_file_occurrences, sample_git_renames};
 pub(crate) use suggest::is_command_negated_in_line;
 pub use undo::{
-    load_undo_history_for_project, remove_memory_line_checked, undo_memory_edit,
-    undo_memory_edit_checked,
+    load_undo_history_for_project, preview_undo_memory_edit_checked, remove_memory_line_checked,
+    undo_memory_edit, undo_memory_edit_checked,
 };
 pub(crate) use undo::{
     create_file_backup, record_undo_entry_in, record_undo_entry_with_candidate_in,

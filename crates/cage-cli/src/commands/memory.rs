@@ -537,11 +537,23 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             }
             if let Some(uid) = undo {
                 if dry_run {
-                    let msg = format!("演练预览：将撤销记忆变更 {uid} (force={force})");
-                    if json {
-                        print_json(&serde_json::json!({ "ok": true, "dry_run": true, "undo_id": uid, "force": force, "message": msg }));
-                    } else {
-                        println!("{msg}");
+                    match cage_core::memory_fix::preview_undo_memory_edit_checked(&uid, force) {
+                        Ok(entry) => {
+                            let msg = format!("演练预览：将撤销记忆变更 {uid} (force={force})");
+                            if json {
+                                print_json(&serde_json::json!({
+                                    "ok": true,
+                                    "dry_run": true,
+                                    "undo_id": uid,
+                                    "force": force,
+                                    "files": entry.files.len(),
+                                    "message": msg
+                                }));
+                            } else {
+                                println!("{msg}");
+                            }
+                        }
+                        Err(err) => emit_mem_err(err),
                     }
                     return;
                 }

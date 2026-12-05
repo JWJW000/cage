@@ -1416,7 +1416,7 @@ end run
 /// Verify `target` lies strictly inside `root` (or equals `root`) with zero symlinks on any
 /// path component strictly below `root`. `root` itself is allowed to be (or traverse) a symlink
 /// such as macOS `/var -> /private/var` or a user-symlinked `$HOME`.
-pub(crate) fn confined_non_symlink_under(
+pub fn confined_non_symlink_under(
     root: &Path,
     target: &Path,
     expect_dir: bool,

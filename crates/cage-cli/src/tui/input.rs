@@ -1,7 +1,6 @@
 use super::state::{AppState, KillTarget, Tab, DEFAULT_PRUNE_KEEP};
 use cage_core::approval::ApprovalDecision;
 use cage_core::attention::{acknowledge_attention_event, read_attention_events};
-use cage_core::system::safe_kill_managed_pid;
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
@@ -166,17 +165,8 @@ pub(super) fn handle_key_event_with_mods(
                     KillTarget::Port(ref p) => p.pid,
                     KillTarget::Session { pid, .. } => pid,
                 };
-                match safe_kill_managed_pid(pid) {
-                    Ok(msg) => {
-                        app.toast = msg;
-                        app.confirm_kill = None;
-                        app.trigger_async_refresh(true, false);
-                    }
-                    Err(err) => {
-                        app.toast = format!("Kill aborted: {err}");
-                        app.confirm_kill = None;
-                    }
-                }
+                app.confirm_kill = None;
+                app.spawn_kill_managed_pid(pid);
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
                 app.confirm_kill = None;

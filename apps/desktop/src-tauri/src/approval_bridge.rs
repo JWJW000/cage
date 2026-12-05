@@ -427,6 +427,7 @@ pub(crate) fn handle_approval_stream(
         return;
     }
     let conn_peer_pid = peer_pid(&stream);
+    let conn_peer_cwd = conn_peer_pid.and_then(peer_process_cwd);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     // Enforce total wall-clock read deadline (2s) + 64 KiB cap to defeat Slowloris drip attacks.
@@ -708,7 +709,7 @@ pub(crate) fn handle_approval_stream(
                     // past the 128-line tail window in active_loop_alert_for_pretool_at.
                     let st_lower = ev.status.trim().to_ascii_lowercase();
                     let fp_ok = !ev.args_fingerprint.trim().is_empty();
-                    let peer_cwd = conn_peer_pid.and_then(peer_process_cwd);
+                    let peer_cwd = conn_peer_cwd.clone().or_else(|| conn_peer_pid.and_then(peer_process_cwd));
                     let cwd_ok = match (&ev.cwd, &peer_cwd) {
                         (Some(claimed), Some(real_cwd)) => {
                             claimed_cwd_matches_peer(claimed, real_cwd)
@@ -717,6 +718,9 @@ pub(crate) fn handle_approval_stream(
                             ev.cwd = Some(real_cwd.to_string_lossy().into_owned());
                             true
                         }
+                        #[cfg(unix)]
+                        (_, None) => false,
+                        #[cfg(not(unix))]
                         (_, None) => true,
                     };
                     if (st_lower != "error" && st_lower != "blocked") || !fp_ok || !cwd_ok {

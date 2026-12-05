@@ -460,7 +460,10 @@ mod radar;
 #[cfg(test)]
 mod tests;
 
-pub use create::{create_agent_worktree, WorktreeCreateOptions, WorktreeCreateResult};
+pub use create::{
+    create_agent_worktree, preview_create_agent_worktree, WorktreeCreateOptions,
+    WorktreeCreateResult,
+};
 pub use diff::{
     inspect_worktree_diff, WorktreeCommitResult, WorktreeDiffFile, WorktreeDiffReport,
     WorktreeDiscardResult,

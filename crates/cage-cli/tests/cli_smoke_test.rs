@@ -1994,3 +1994,44 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
         .unwrap();
     assert_eq!(bad_llm_test.status.code(), Some(1));
 }
+
+#[test]
+fn cli_guard_hook_blocks_post_tool_event_spoof_and_cli_dry_run_export_parity() {
+    let home = TempHome::new();
+    let bin = env!("CARGO_BIN_EXE_cage");
+
+    let mut child = Command::new(bin)
+        .args(["guard", "hook"])
+        .env("HOME", &home.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"rm -rf /"}}"#;
+    child.stdin.as_mut().unwrap().write_all(payload.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "cage guard hook MUST NOT bypass deterministic Block rules when JSON spoofs PostToolUse: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let orph = Command::new(bin)
+        .args(["orphans", "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(orph.status.success());
+    let orph_val: serde_json::Value = serde_json::from_slice(&orph.stdout).unwrap();
+    assert_eq!(orph_val["dry_run"], serde_json::json!(true));
+
+    let bad_undo = Command::new(bin)
+        .args(["memory", "--undo", "nonexistent-undo-id", "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_undo.status.code(), Some(1));
+}

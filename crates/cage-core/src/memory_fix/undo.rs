@@ -191,6 +191,67 @@ pub fn undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<MemoryMuta
     undo_memory_edit_checked_in(&bak_dir, undo_id, force)
 }
 
+pub fn preview_undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<MemoryUndoEntry> {
+    let bak_dir = backup_base_dir()?;
+    let hist_path = history_file_in(&bak_dir);
+    with_state_file_lock(&hist_path, || {
+        let history = load_all_history_in(&bak_dir);
+        let Some(entry) = history.iter().find(|e| e.id == undo_id) else {
+            return Err(CageError::NotFound("未找到对应的撤销记录".into()));
+        };
+        if entry.undone {
+            return Err(CageError::Command("该条修改已撤销过".into()));
+        }
+        let bak_dir_canon = fs::canonicalize(&bak_dir).unwrap_or_else(|_| bak_dir.clone());
+        for rec in &entry.files {
+            let target = PathBuf::from(&rec.target_path);
+            validate_writable_doc(&target)?;
+            ensure_writable_memory_path_confined(&entry.project_path, &target)?;
+            if rec.existed_before {
+                let bak = PathBuf::from(&rec.backup_path);
+                let safe_bak =
+                    crate::system::confined_non_symlink_under(&bak_dir_canon, &bak, false)
+                        .or_else(|| crate::system::confined_non_symlink_under(&bak_dir, &bak, false))
+                        .ok_or_else(|| {
+                            CageError::SafetyBlocked(format!(
+                                "安全护栏：撤销备份路径越界或为符号链接: {}",
+                                bak.display()
+                            ))
+                        })?;
+                if !safe_bak.is_file() {
+                    return Err(CageError::NotFound(format!(
+                        "备份文件缺失，无法撤销: {}",
+                        bak.display()
+                    )));
+                }
+            }
+            if !force {
+                if let Some(ref expected_post) = rec.post_sha256 {
+                    let current_raw =
+                        read_confined_text_capped(&target, 4 * 1024 * 1024)?.unwrap_or_default();
+                    let current_hash = sha256_text(&current_raw);
+                    if &current_hash != expected_post {
+                        return Err(CageError::Conflict {
+                            path: rec.target_path.clone(),
+                            line_number: 1,
+                            expected: format!(
+                                "post_sha256={}",
+                                &expected_post[..expected_post.len().min(12)]
+                            ),
+                            actual: format!(
+                                "current_sha256={}",
+                                &current_hash[..current_hash.len().min(12)]
+                            ),
+                            current_sha256: current_hash,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(entry.clone())
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn undo_memory_edit_in(bak_dir: &Path, undo_id: &str) -> Result<MemoryMutationResult> {
     undo_memory_edit_checked_in(bak_dir, undo_id, true)

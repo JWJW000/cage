@@ -289,27 +289,49 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &AppState) {
     let snap = &app.snapshot;
     let unacked_attn = app.attention_events.iter().filter(|e| !e.acknowledged).count();
 
-    let runtime_card = Paragraph::new(vec![
-        Line::from(Span::styled(
-            format!(
-                "CPU {:.0}% · RAM {:.0}%",
-                snap.system.cpu_percent, snap.system.memory_percent
-            ),
-            Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(format!(
-            "Ports · {} dev · {} total · RAM {}",
-            snap.dev_port_count,
-            snap.ports.len(),
-            format_bytes(snap.total_dev_memory_bytes)
-        )),
-        Line::from(format!(
-            "Orphans: {} · Worktrees: {}",
-            app.orphans.len(),
-            app.worktrees.total_worktrees
-        )),
-    ])
-    .block(Block::default().borders(Borders::ALL).title(" System & Runtime "));
+    let runtime_lines = if narrow {
+        vec![
+            Line::from(Span::styled(
+                format!(
+                    "CPU {:.0}% · RAM {:.0}% · Ports {}/{}",
+                    snap.system.cpu_percent,
+                    snap.system.memory_percent,
+                    snap.dev_port_count,
+                    snap.ports.len()
+                ),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "RAM {} · Orphans {} · Worktrees {}",
+                format_bytes(snap.total_dev_memory_bytes),
+                app.orphans.len(),
+                app.worktrees.total_worktrees
+            )),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                format!(
+                    "CPU {:.0}% · RAM {:.0}%",
+                    snap.system.cpu_percent, snap.system.memory_percent
+                ),
+                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "Ports · {} dev · {} total · RAM {}",
+                snap.dev_port_count,
+                snap.ports.len(),
+                format_bytes(snap.total_dev_memory_bytes)
+            )),
+            Line::from(format!(
+                "Orphans: {} · Worktrees: {}",
+                app.orphans.len(),
+                app.worktrees.total_worktrees
+            )),
+        ]
+    };
+    let runtime_card = Paragraph::new(runtime_lines)
+        .block(Block::default().borders(Borders::ALL).title(" System & Runtime "));
     f.render_widget(runtime_card, cards[0]);
 
     let block_label = if snap.active_block_5h.active {
@@ -321,23 +343,43 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &AppState) {
     } else {
         "5h Block: idle".to_string()
     };
-    let cost_card = Paragraph::new(vec![
-        Line::from(Span::styled(
-            format!(
-                "Today: {} · 30d: {}",
-                format_usd(snap.today_cost_usd),
-                format_usd(snap.cost_30d.total.cost_usd)
-            ),
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(block_label),
-        Line::from(format!(
-            "Cache Saved: {} · Tokens: {}",
-            format_usd(snap.cost_30d.total.cache_savings_usd),
-            format_tokens(snap.cost_30d.total.total_tokens())
-        )),
-    ])
-    .block(Block::default().borders(Borders::ALL).title(" AI Spend "));
+    let cost_lines = if narrow {
+        vec![
+            Line::from(Span::styled(
+                format!(
+                    "Today {} · 30d {} · {}",
+                    format_usd(snap.today_cost_usd),
+                    format_usd(snap.cost_30d.total.cost_usd),
+                    block_label
+                ),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "Cache Saved: {} · Tokens: {}",
+                format_usd(snap.cost_30d.total.cache_savings_usd),
+                format_tokens(snap.cost_30d.total.total_tokens())
+            )),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                format!(
+                    "Today: {} · 30d: {}",
+                    format_usd(snap.today_cost_usd),
+                    format_usd(snap.cost_30d.total.cost_usd)
+                ),
+                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(block_label),
+            Line::from(format!(
+                "Cache Saved: {} · Tokens: {}",
+                format_usd(snap.cost_30d.total.cache_savings_usd),
+                format_tokens(snap.cost_30d.total.total_tokens())
+            )),
+        ]
+    };
+    let cost_card = Paragraph::new(cost_lines)
+        .block(Block::default().borders(Borders::ALL).title(" AI Spend "));
     f.render_widget(cost_card, cards[1]);
 
     let grade_color = match snap.audit.grade.as_str() {
@@ -346,31 +388,55 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &AppState) {
         "C" => Color::Yellow,
         _ => Color::Red,
     };
-    let sec_card = Paragraph::new(vec![
-        Line::from(Span::styled(
-            format!(
-                "Live: {} · Wait: {} · Attn: {}",
-                app.sessions.total_count, app.sessions.waiting_count, unacked_attn
-            ),
-            Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
-        )),
-        Line::from(Span::styled(
-            format!(
-                "Audit: Grade {} · {}/100 · Findings: {}",
-                snap.audit.grade,
-                snap.audit.score,
-                snap.audit.findings.len()
-            ),
-            Style::default().fg(grade_color),
-        )),
-        Line::from(format!(
-            "Doctor: {}/100 · MCP: {} · Hooks: {}",
-            app.doctor.score,
-            snap.audit.mcp_servers.len(),
-            if snap.guard_installed { "ARMED" } else { "OFF" }
-        )),
-    ])
-    .block(Block::default().borders(Borders::ALL).title(" Sessions & Security "));
+    let hooks_state = if snap.guard_installed { "ARMED" } else { "OFF" };
+    let sec_lines = if narrow {
+        vec![
+            Line::from(Span::styled(
+                format!(
+                    "Live {} · Wait {} · Attn {} · Audit {} {}/100",
+                    app.sessions.total_count,
+                    app.sessions.waiting_count,
+                    unacked_attn,
+                    snap.audit.grade,
+                    snap.audit.score
+                ),
+                Style::default().fg(grade_color).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "Doctor {}/100 · MCP {} · Hooks: {}",
+                app.doctor.score,
+                snap.audit.mcp_servers.len(),
+                hooks_state
+            )),
+        ]
+    } else {
+        vec![
+            Line::from(Span::styled(
+                format!(
+                    "Live: {} · Wait: {} · Attn: {}",
+                    app.sessions.total_count, app.sessions.waiting_count, unacked_attn
+                ),
+                Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!(
+                    "Audit: Grade {} · {}/100 · Findings: {}",
+                    snap.audit.grade,
+                    snap.audit.score,
+                    snap.audit.findings.len()
+                ),
+                Style::default().fg(grade_color),
+            )),
+            Line::from(format!(
+                "Doctor: {}/100 · MCP: {} · Hooks: {}",
+                app.doctor.score,
+                snap.audit.mcp_servers.len(),
+                hooks_state
+            )),
+        ]
+    };
+    let sec_card = Paragraph::new(sec_lines)
+        .block(Block::default().borders(Borders::ALL).title(" Sessions & Security "));
     f.render_widget(sec_card, cards[2]);
 
     let bottom = if narrow {

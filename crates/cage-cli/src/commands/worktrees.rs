@@ -5,13 +5,12 @@ use cage_core::checkpoint::{
     create_checkpoint, diff_checkpoint, list_checkpoints, prune_checkpoints, restore_checkpoint,
 };
 use cage_core::config::load_config;
-use cage_core::ports::scan_ports;
 use cage_core::sandbox::SandboxProfileKind;
-use cage_core::skills_guard::audit_repo_trust;
 use cage_core::system::{launch_command_in_terminal, resolve_preferred_terminal};
 use cage_core::worktrees::{
     commit_worktree, create_agent_worktree, discard_worktree_changes, inspect_worktree_diff,
-    prune_worktree, scan_worktrees, WorktreeCreateOptions, WorktreeCreateResult,
+    preview_create_agent_worktree, prune_worktree, scan_worktrees, WorktreeCreateOptions,
+    WorktreeCreateResult,
 };
 use std::path::PathBuf;
 use std::process;
@@ -444,50 +443,6 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
     }
 }
 
-fn validate_branch_slug_cli(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 120 {
-        return Err("branch name must be 1..=120 characters".into());
-    }
-    let valid_chars = trimmed.chars().enumerate().all(|(i, c)| {
-        if i == 0 {
-            c.is_ascii_alphanumeric()
-        } else {
-            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-')
-        }
-    });
-    if !valid_chars
-        || trimmed.contains("..")
-        || trimmed.contains("//")
-        || trimmed.contains("@{")
-        || trimmed.ends_with(".lock")
-        || trimmed.ends_with('/')
-        || trimmed.ends_with('.')
-    {
-        return Err(format!("invalid branch name: '{trimmed}'"));
-    }
-    Ok(trimmed.to_string())
-}
-
-fn validate_git_ref_cli(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("base ref cannot be empty".into());
-    }
-    if trimmed.starts_with('-')
-        || trimmed.ends_with('/')
-        || trimmed.ends_with('.')
-        || trimmed.ends_with(".lock")
-        || trimmed.contains("..")
-        || trimmed.contains("//")
-        || trimmed.contains("@{")
-        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(format!("invalid git ref: '{trimmed}'"));
-    }
-    Ok(trimmed.to_string())
-}
-
 struct WorktreeDryRunPlan<'a> {
     repo_dir: &'a std::path::Path,
     branch: &'a str,
@@ -500,108 +455,19 @@ struct WorktreeDryRunPlan<'a> {
 }
 
 fn dry_run_worktree_create(plan: &WorktreeDryRunPlan<'_>) -> Result<WorktreeCreateResult, String> {
-    let WorktreeDryRunPlan {
-        repo_dir,
-        branch,
-        base,
-        copy_env,
-        allocate_port,
-        link_deps,
-        agent,
-        terminal,
-    } = *plan;
-    let valid_branch = validate_branch_slug_cli(branch)?;
-    if let Some(b) = base.map(str::trim).filter(|s| !s.is_empty()) {
-        validate_git_ref_cli(b)?;
-    }
-    if !repo_dir.is_dir() {
-        return Err(format!("repository directory not found: {}", repo_dir.display()));
-    }
-    let repo_canon = std::fs::canonicalize(repo_dir).map_err(|e| e.to_string())?;
-    let is_git = std::process::Command::new("git")
-        .current_dir(&repo_canon)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "true")
-        .unwrap_or(false);
-    if !is_git {
-        return Err(format!("not a git worktree: {}", repo_canon.display()));
-    }
-
-    let main_repo = std::process::Command::new("git")
-        .current_dir(&repo_canon)
-        .args(["worktree", "list", "--porcelain"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .find_map(|l| l.strip_prefix("worktree ").map(PathBuf::from))
-        })
-        .and_then(|p| std::fs::canonicalize(&p).ok())
-        .unwrap_or_else(|| repo_canon.clone());
-
-    let slug = valid_branch.replace('/', "-");
-    let wt_path = main_repo.join(".worktrees").join(&slug);
-    if let Ok(meta) = std::fs::symlink_metadata(&wt_path) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "target worktree path already exists and is not an empty directory: {}",
-                wt_path.display()
-            ));
-        }
-        let non_empty = std::fs::read_dir(&wt_path)
-            .map(|mut rd| rd.next().is_some())
-            .unwrap_or(true);
-        if non_empty {
-            return Err(format!(
-                "target worktree directory is non-empty: {}",
-                wt_path.display()
-            ));
-        }
-    }
-
-    let copied_env_files = if copy_env {
-        [".env", ".env.local", ".envrc"]
-            .into_iter()
-            .filter(|f| main_repo.join(f).is_file())
-            .map(|f| f.to_string())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let linked_deps = if link_deps {
-        ["node_modules", ".venv", "target"]
-            .into_iter()
-            .filter(|d| main_repo.join(d).is_dir())
-            .map(|d| d.to_string())
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let allocated_port = if allocate_port {
-        let used: std::collections::HashSet<u16> = scan_ports(false)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.port)
-            .collect();
-        (3001..=3999)
-            .chain(8001..=8999)
-            .find(|port| {
-                !used.contains(port)
-                    && std::net::TcpListener::bind(("127.0.0.1", *port)).is_ok()
-            })
-    } else {
-        None
-    };
-
-    let repo_trust = audit_repo_trust(&main_repo.display().to_string()).map_err(|e| e.to_string())?;
-    let launched_terminal = if agent.is_some() {
-        let pref = terminal
-            .map(|s| s.to_string())
+    let mut res = preview_create_agent_worktree(&WorktreeCreateOptions {
+        repo_path: plan.repo_dir.display().to_string(),
+        branch: plan.branch.to_string(),
+        base_ref: plan.base.map(str::to_string),
+        copy_env: plan.copy_env,
+        allocate_port: plan.allocate_port,
+        link_deps: plan.link_deps,
+    })
+    .map_err(|e| e.to_string())?;
+    res.launched_terminal = if plan.agent.is_some() {
+        let pref = plan
+            .terminal
+            .map(str::to_string)
             .unwrap_or_else(|| load_config().preferred_terminal);
         resolve_preferred_terminal(&pref)
             .map(|app| app.name)
@@ -609,20 +475,7 @@ fn dry_run_worktree_create(plan: &WorktreeDryRunPlan<'_>) -> Result<WorktreeCrea
     } else {
         None
     };
-
-    let wt_str = wt_path.display().to_string();
-    Ok(WorktreeCreateResult {
-        ok: true,
-        repo_path: main_repo.display().to_string(),
-        worktree_path: wt_str.clone(),
-        branch: valid_branch.clone(),
-        copied_env_files,
-        linked_deps,
-        allocated_port,
-        repo_trust,
-        launched_terminal,
-        message: format!("[dry-run] Would create isolated worktree `{valid_branch}` at {wt_str}"),
-    })
+    Ok(res)
 }
 
 fn print_worktree_radar(rep: &cage_core::worktrees::WorktreeRadarReport, eff_doctor: bool, eff_json: bool) {

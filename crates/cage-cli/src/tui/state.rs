@@ -285,8 +285,10 @@ pub(super) type DiffRx = std::sync::mpsc::Receiver<(String, Result<WorktreeDiffR
 pub(super) type RefreshRx = std::sync::mpsc::Receiver<CollectedState>;
 pub(super) type FastRefreshRx = std::sync::mpsc::Receiver<FastCollectedState>;
 pub(super) type ApprovalPollRx = std::sync::mpsc::Receiver<Vec<PendingApprovalRequest>>;
-pub(super) type ApprovalResolveTx = std::sync::mpsc::Sender<String>;
-pub(super) type ApprovalResolveRx = std::sync::mpsc::Receiver<String>;
+pub(super) type ApprovalResolveTx = std::sync::mpsc::Sender<(String, bool, String)>;
+pub(super) type ApprovalResolveRx = std::sync::mpsc::Receiver<(String, bool, String)>;
+pub(super) type KillActionTx = std::sync::mpsc::Sender<Result<String, String>>;
+pub(super) type KillActionRx = std::sync::mpsc::Receiver<Result<String, String>>;
 pub(super) type CheckpointActionTx = std::sync::mpsc::Sender<CheckpointActionResult>;
 pub(super) type CheckpointActionRx = std::sync::mpsc::Receiver<CheckpointActionResult>;
 
@@ -330,10 +332,13 @@ pub(super) struct AppState {
     pub(super) approval_poll_rx: Option<ApprovalPollRx>,
     pub(super) approval_resolve_tx: ApprovalResolveTx,
     pub(super) approval_resolve_rx: ApprovalResolveRx,
+    pub(super) kill_action_tx: KillActionTx,
+    pub(super) kill_action_rx: KillActionRx,
     pub(super) ckpt_action_tx: CheckpointActionTx,
     pub(super) ckpt_action_rx: CheckpointActionRx,
     pub(super) recently_resolved_approvals: std::collections::HashMap<String, Instant>,
     pub(super) refreshing: bool,
+    pub(super) pending_refresh_dirty: bool,
     pub(super) last_refresh: Instant,
     pub(super) last_slow_refresh: Instant,
     pub(super) last_approval_poll: Instant,
@@ -360,6 +365,7 @@ impl AppState {
     pub(super) fn from_parts(cwd: Option<PathBuf>, collected: CollectedState) -> Self {
         let now = Instant::now();
         let (approval_resolve_tx, approval_resolve_rx) = std::sync::mpsc::channel();
+        let (kill_action_tx, kill_action_rx) = std::sync::mpsc::channel();
         let (ckpt_action_tx, ckpt_action_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             tab: Tab::Overview,
@@ -394,10 +400,13 @@ impl AppState {
             approval_poll_rx: None,
             approval_resolve_tx,
             approval_resolve_rx,
+            kill_action_tx,
+            kill_action_rx,
             ckpt_action_tx,
             ckpt_action_rx,
             recently_resolved_approvals: std::collections::HashMap::new(),
             refreshing: false,
+            pending_refresh_dirty: false,
             last_refresh: now,
             last_slow_refresh: now,
             last_approval_poll: now,
@@ -504,8 +513,12 @@ impl AppState {
 
     pub(super) fn trigger_async_refresh(&mut self, fresh: bool, manual: bool) {
         if self.refreshing {
+            if fresh {
+                self.pending_refresh_dirty = true;
+            }
             return;
         }
+        self.pending_refresh_dirty = false;
         let (tx, rx) = std::sync::mpsc::channel();
         let cwd = self.cwd.clone();
         std::thread::spawn(move || {
@@ -562,6 +575,9 @@ impl AppState {
                     self.clamp_selections();
                     self.toast = format!("Updated {}", self.last_updated_local);
                     changed = true;
+                    if self.pending_refresh_dirty {
+                        self.trigger_async_refresh(true, false);
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -570,6 +586,9 @@ impl AppState {
                     self.refreshing = false;
                     self.toast = "Refresh interrupted.".into();
                     changed = true;
+                    if self.pending_refresh_dirty {
+                        self.trigger_async_refresh(true, false);
+                    }
                 }
             }
         }
@@ -638,8 +657,40 @@ impl AppState {
 
     pub(super) fn poll_approval_resolve_rx(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(msg) = self.approval_resolve_rx.try_recv() {
+        while let Ok((req_id, succeeded, msg)) = self.approval_resolve_rx.try_recv() {
             self.toast = msg;
+            if !succeeded {
+                self.recently_resolved_approvals.remove(&req_id);
+                if let Some(past) = Instant::now().checked_sub(APPROVAL_POLL_INTERVAL) {
+                    self.last_approval_poll = past;
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn spawn_kill_managed_pid(&mut self, pid: u32) {
+        self.toast = format!("Stopping PID {pid}...");
+        let tx = self.kill_action_tx.clone();
+        std::thread::spawn(move || {
+            let res = cage_core::system::safe_kill_managed_pid(pid).map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+    }
+
+    pub(super) fn poll_kill_action_rx(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(res) = self.kill_action_rx.try_recv() {
+            match res {
+                Ok(msg) => {
+                    self.toast = msg;
+                    self.trigger_async_refresh(true, false);
+                }
+                Err(err) => {
+                    self.toast = format!("Kill aborted: {err}");
+                }
+            }
             changed = true;
         }
         changed
@@ -739,17 +790,20 @@ impl AppState {
                 ApprovalDecision::Allow => None,
                 ApprovalDecision::Deny | ApprovalDecision::Timeout => Some("Denied from cage tui"),
             };
-            let msg = match send_approval_resolution(&req_id, decision, reason) {
-                Ok(true) => match decision {
-                    ApprovalDecision::Allow => format!("Allowed {tool_name} · {agent}"),
-                    ApprovalDecision::Deny | ApprovalDecision::Timeout => {
-                        format!("Denied {tool_name} · {agent}")
-                    }
-                },
-                Ok(false) => format!("Approval {req_id} already resolved or expired."),
-                Err(err) => format!("Approval resolution failed: {err}"),
+            let (succeeded, msg) = match send_approval_resolution(&req_id, decision, reason) {
+                Ok(true) => (
+                    true,
+                    match decision {
+                        ApprovalDecision::Allow => format!("Allowed {tool_name} · {agent}"),
+                        ApprovalDecision::Deny | ApprovalDecision::Timeout => {
+                            format!("Denied {tool_name} · {agent}")
+                        }
+                    },
+                ),
+                Ok(false) => (true, format!("Approval {req_id} already resolved or expired.")),
+                Err(err) => (false, format!("Approval resolution failed: {err}")),
             };
-            let _ = tx.send(msg);
+            let _ = tx.send((req_id, succeeded, msg));
         });
     }
 

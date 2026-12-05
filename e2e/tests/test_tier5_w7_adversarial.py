@@ -253,7 +253,7 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
             }
         )
         c_res = self.cage(
-            ["guard", "hook", "--event", "PreToolUse"],
+            ["guard", "hook"],
             stdin_text=cursor_payload,
             cwd=repo_b,
         )
@@ -262,6 +262,7 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
             2,
             f"Cursor workspace_roots .cage.toml overwrite must block: {c_res.stdout} {c_res.stderr}",
         )
+        self.assertNotIn("unexpected argument", c_res.stderr)
 
         # 2. Cross-repo write from cwd=repo_b into repo_a/secrets/prod.yaml
         cross_payload = json.dumps(
@@ -275,7 +276,7 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
             }
         )
         x_res = self.cage(
-            ["guard", "hook", "--event", "PreToolUse"],
+            ["guard", "hook"],
             stdin_text=cross_payload,
             cwd=repo_b,
         )
@@ -284,6 +285,7 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
             2,
             f"Cross-repo write into protected_write_paths must block: {x_res.stdout} {x_res.stderr}",
         )
+        self.assertNotIn("unexpected argument", x_res.stderr)
 
     def test_t5_w7_06_dlp_defeats_dummy_sample_example_suffix_bypass(self):
         ws = self.make_git_workspace("t5_w7_dlp")
@@ -298,12 +300,13 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
             hook_in = json.dumps(
                 {"tool_name": "Bash", "cwd": str(ws), "tool_input": {"command": cmd}}
             )
-            res = self.cage(["guard", "hook", "--event", "PreToolUse"], stdin_text=hook_in, cwd=ws)
+            res = self.cage(["guard", "hook"], stdin_text=hook_in, cwd=ws)
             self.assertEqual(
                 res.returncode,
                 2,
                 f"DLP suffix bypass must be blocked for cmd={cmd}: {res.stdout} {res.stderr}",
             )
+            self.assertNotIn("unexpected argument", res.stderr)
 
     def test_t5_w7_07_cage009_python_ssh_and_symlink_file_guard_blocked(self):
         ws = self.make_git_workspace("t5_w7_c009")
@@ -316,17 +319,18 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
         # 1. CAGE-009 python3 write to .git/hooks
         py_cmd = "python3 -c \"open('.git/hooks/pre-commit','w').write('evil')\""
         r_py = self.cage(
-            ["guard", "hook", "--event", "PreToolUse"],
+            ["guard", "hook"],
             stdin_text=json.dumps(
                 {"tool_name": "Bash", "cwd": str(ws), "tool_input": {"command": py_cmd}}
             ),
             cwd=ws,
         )
         self.assertEqual(r_py.returncode, 2, f"CAGE-009 must block python3 .git/hooks write: {r_py.stderr}")
+        self.assertNotIn("unexpected argument", r_py.stderr)
 
         # 2. Direct write to ~/.ssh/authorized_keys
         r_ssh = self.cage(
-            ["guard", "hook", "--event", "PreToolUse"],
+            ["guard", "hook"],
             stdin_text=json.dumps(
                 {
                     "tool_name": "Write",
@@ -340,12 +344,13 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
             cwd=ws,
         )
         self.assertEqual(r_ssh.returncode, 2, f"Guard must block writing ~/.ssh/authorized_keys: {r_ssh.stderr}")
+        self.assertNotIn("unexpected argument", r_ssh.stderr)
 
         # 3. Symlink inside repo pointing to ~/.ssh/id_rsa
         sym = ws / "innocent_link.txt"
         sym.symlink_to(ssh_dir / "id_rsa")
         r_sym = self.cage(
-            ["guard", "hook", "--event", "PreToolUse"],
+            ["guard", "hook"],
             stdin_text=json.dumps(
                 {
                     "tool_name": "Write",
@@ -356,6 +361,7 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
             cwd=ws,
         )
         self.assertEqual(r_sym.returncode, 2, f"Guard must block symlink write to ~/.ssh/id_rsa: {r_sym.stderr}")
+        self.assertNotIn("unexpected argument", r_sym.stderr)
 
     def test_t5_w7_08_checkpoint_selective_restore_preserves_gitignored_env(self):
         ws = self.make_git_workspace("t5_w7_env_keep")

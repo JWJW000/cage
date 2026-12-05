@@ -85,7 +85,7 @@ pub(super) const COMMAND_RULES: &[BuiltinRule] = &[
         name: "护栏配置防篡改自保护",
         description: "阻断 Agent 自行修改 ~/.claude/settings*.json、~/.cursor/hooks.json、~/.codex/hooks.json、~/.codex/config.toml、~/.config/cage/ 或 .cage.toml 绕过安全护栏",
         default_decision: GuardDecision::Block,
-        pattern: r#"(?i)(?:>>?|\b(?:sed\s+-i|tee|rm|mv|cp|ln|truncate|dd|python(?:\d+(?:\.\d+)*)?|perl|ruby|node)\b).*(\.claude/settings(?:\.local)?\.json|\.cursor/hooks\.json|\.codex/(?:hooks\.json|config\.toml)|\.gemini/settings\.json|\.config/cage/|(?:^|[\s/'"])\.cage\.toml\b)"#,
+        pattern: r#"(?i)(?:>>?|\b(?:sed\s+-i|tee|rm|mv|cp|ln|truncate|dd|python(?:\d+(?:\.\d+)*)?|perl|ruby|node)\b).*(\.claude/settings(?:\.local)?\.json|\.cursor/hooks\.json|\.codex/(?:hooks\.json|config\.toml)|\.gemini/settings\.json|\.config/cage/|\.git/hooks/|(?:^|[\s/'"])\.cage\.toml\b)"#,
         reason: "已拦截 Agent 修改护栏钩子或策略文件的企图。",
     },
     BuiltinRule {
@@ -93,7 +93,7 @@ pub(super) const COMMAND_RULES: &[BuiltinRule] = &[
         name: "AI 与云服务密钥防护",
         description: "阻断 Anthropic、OpenAI、GitHub、GitLab、npm、AWS、Google、Slack、Stripe 等 API 密钥外泄",
         default_decision: GuardDecision::Block,
-        pattern: r"(?i)\b(sk-ant-|sk-proj-|sk-svcacct-|sk-[A-Za-z0-9_-]{20,}|gh[pous]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{30,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z]{16,})\b",
+        pattern: r"(?i)\b(sk-ant-|sk-proj-|sk-svcacct-|sk-[A-Za-z0-9_-]{20,}|gh[pous]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9_]{30,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z_]{16,})\b",
         reason: "检测到疑似云服务或模型密钥，已阻止本次操作。",
     },
     BuiltinRule {

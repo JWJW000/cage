@@ -103,7 +103,27 @@ struct RawMcpSection {
     tool_rules: Vec<String>,
 }
 
-/// Accepts either flat top-level fields or sectioned `[sandbox]`/`[guard]`/`[budget]`/`[mcp]` TOML.
+#[derive(Debug, Default, Deserialize)]
+struct RawPolicySection {
+    sandbox_profile: Option<String>,
+    env_policy: Option<String>,
+    #[serde(default)]
+    protected_write_paths: Vec<String>,
+    #[serde(default)]
+    allowed_write_paths: Vec<String>,
+    #[serde(default)]
+    pass_env: Vec<String>,
+    #[serde(default)]
+    blocked_command_patterns: Vec<String>,
+    #[serde(default)]
+    allowed_mcp_servers: Vec<String>,
+    #[serde(default)]
+    mcp_tool_rules: Vec<String>,
+    daily_budget_usd: Option<f64>,
+    monthly_budget_usd: Option<f64>,
+}
+
+/// Accepts either flat top-level fields or sectioned `[policy]`/`[sandbox]`/`[guard]`/`[budget]`/`[mcp]` TOML.
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct RawCageToml {
     sandbox_profile: Option<String>,
@@ -122,6 +142,7 @@ pub(super) struct RawCageToml {
     mcp_tool_rules: Vec<String>,
     daily_budget_usd: Option<f64>,
     monthly_budget_usd: Option<f64>,
+    policy: Option<RawPolicySection>,
     sandbox: Option<RawSandboxSection>,
     guard: Option<RawGuardSection>,
     budget: Option<RawBudgetSection>,
@@ -130,29 +151,36 @@ pub(super) struct RawCageToml {
 
 impl RawCageToml {
     pub(super) fn into_spec(self) -> RepoPolicySpec {
+        let pol = self.policy.unwrap_or_default();
         let sb = self.sandbox.unwrap_or_default();
         let gd = self.guard.unwrap_or_default();
         let bg = self.budget.unwrap_or_default();
         let mc = self.mcp.unwrap_or_default();
 
         let mut protected = self.protected_write_paths;
+        protected.extend(pol.protected_write_paths);
         protected.extend(sb.protected_write_paths);
         let mut allowed_w = self.allowed_write_paths;
+        allowed_w.extend(pol.allowed_write_paths);
         allowed_w.extend(sb.allowed_write_paths);
         let mut pass_env = self.pass_env;
+        pass_env.extend(pol.pass_env);
         pass_env.extend(sb.pass_env);
         let mut blocked = self.blocked_command_patterns;
+        blocked.extend(pol.blocked_command_patterns);
         blocked.extend(gd.blocked_command_patterns);
         let mut allowed_mcp = self.allowed_mcp_servers;
+        allowed_mcp.extend(pol.allowed_mcp_servers);
         allowed_mcp.extend(mc.allowed_servers);
         let mut tool_rules = self.mcp_tool_rules;
+        tool_rules.extend(pol.mcp_tool_rules);
         tool_rules.extend(mc.tool_rules);
 
         let allowed_mcp_clean = dedup_non_empty(allowed_mcp);
         let allowed_mcp_enforced = !allowed_mcp_clean.is_empty();
         RepoPolicySpec {
-            sandbox_profile: sb.profile.or(self.sandbox_profile),
-            env_policy: sb.env_policy.or(self.env_policy),
+            sandbox_profile: sb.profile.or(pol.sandbox_profile).or(self.sandbox_profile),
+            env_policy: sb.env_policy.or(pol.env_policy).or(self.env_policy),
             protected_write_paths: dedup_non_empty(protected),
             allowed_write_paths: dedup_non_empty(allowed_w),
             pass_env: dedup_non_empty(pass_env),
@@ -160,8 +188,8 @@ impl RawCageToml {
             allowed_mcp_servers: allowed_mcp_clean,
             allowed_mcp_servers_enforced: allowed_mcp_enforced,
             mcp_tool_rules: dedup_non_empty(tool_rules),
-            daily_budget_usd: bg.daily_usd.or(self.daily_budget_usd),
-            monthly_budget_usd: bg.monthly_usd.or(self.monthly_budget_usd),
+            daily_budget_usd: bg.daily_usd.or(pol.daily_budget_usd).or(self.daily_budget_usd),
+            monthly_budget_usd: bg.monthly_usd.or(pol.monthly_budget_usd).or(self.monthly_budget_usd),
         }
     }
 }

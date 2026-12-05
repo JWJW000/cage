@@ -574,6 +574,7 @@ pub(crate) async fn install_app_update(
         let relaunch_target = res.target_path.clone();
         let handle = app.clone();
         thread::spawn(move || {
+            let _held_guard = _guard;
             thread::sleep(Duration::from_millis(600));
             cleanup_approval_socket_on_exit();
             spawn_relaunch_helper(&relaunch_target);

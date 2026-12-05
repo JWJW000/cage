@@ -375,13 +375,13 @@ const DLP_PATTERNS: [&str; 17] = [
     r"(?:^|[^A-Za-z0-9])(sk-ant-(?:api\d{2}-|admin\d{2}-|sid\d{2}-)?[A-Za-z0-9_-]{16,})\b",
     r"(?:^|[^A-Za-z0-9])(sk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|or-v\d+-[0-9a-fA-F]{24,}))\b",
     r"(?:^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{20,})\b",
-    r"(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{22,})\b",
+    r"(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,})\b",
     r"(?:^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_-]{20,})\b",
-    r"(?:^|[^A-Za-z0-9])(npm_[A-Za-z0-9]{30,})\b",
-    r"(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+    r"(?:^|[^A-Za-z0-9])(npm_[A-Za-z0-9_]{30,})\b",
+    r"(?:^|[^A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})(?:$|[^A-Za-z0-9])",
     r"(?:^|[^A-Za-z0-9])(AIza[0-9A-Za-z_-]{35})\b",
     r"(?:^|[^A-Za-z0-9])(xox[bpas]-[0-9A-Za-z-]{10,})\b",
-    r"(?:^|[^A-Za-z0-9])((?:sk|rk)_live_[0-9A-Za-z]{16,})\b",
+    r"(?:^|[^A-Za-z0-9])((?:sk|rk)_live_[0-9A-Za-z_]{16,})\b",
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----", // cage-allow-secret
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+[A-Za-z0-9+/=]{16,})*", // cage-allow-secret
     r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
@@ -565,7 +565,10 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
                 }
             }
         }
-        for m in dlp_regex(6).find_iter(text) {
+        for caps in dlp_regex(6).captures_iter(text) {
+            let Some(m) = caps.get(1) else {
+                continue;
+            };
             if !preceded_by_non_alnum(text, m.start()) {
                 continue;
             }

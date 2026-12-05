@@ -291,10 +291,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         process::exit(1);
                     }
                 }
-            } else if cleanup {
+            } else if cleanup || dry_run || !pids.is_empty() {
+                let eff_dry = dry_run || !cleanup;
                 let targeted = !pids.is_empty();
                 let arg = if targeted { Some(pids) } else { None };
-                match cleanup_orphan_processes(arg, dry_run) {
+                match cleanup_orphan_processes(arg, eff_dry) {
                     Ok(res) => {
                         if json {
                             print_json(&res);
@@ -509,14 +510,6 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         };
                         let eff_json = sub_json || json;
-                        if dry_run {
-                            if eff_json {
-                                print_json(&plan);
-                            } else {
-                                format::print_resume_plan(&plan, None);
-                            }
-                            return;
-                        }
                         if !plan.supported {
                             if eff_json {
                                 print_json(&plan);
@@ -524,6 +517,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 eprintln!("Error: {}", plan.note);
                             }
                             process::exit(1);
+                        }
+                        if dry_run {
+                            if eff_json {
+                                print_json(&plan);
+                            } else {
+                                format::print_resume_plan(&plan, None);
+                            }
+                            return;
                         }
                         let term_id = eff_term.unwrap_or_else(|| load_config().preferred_terminal);
                         let launch_cwd = if PathBuf::from(&plan.cwd).is_dir() {

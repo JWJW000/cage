@@ -555,24 +555,33 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
         if cur_guard_fp != last_guard_fp {
             last_guard_fp = cur_guard_fp;
             LAST_GUARD_EVENT_COUNT.store(count_guard_events(), Ordering::Relaxed);
-            // Detect new events by latest event signature rather than line-count growth so 2000-line
-            // rotation never silences real-time UI events or macOS notifications.
-            if let Some(latest) = read_guard_events(1).into_iter().next() {
-                let sig = guard_event_sig(&latest);
-                if last_guard_sig.as_deref() != Some(sig.as_str()) {
-                    last_guard_sig = Some(sig);
-                    let _ = app.emit("cage://guard-event", &latest);
+            let recent = read_guard_events(32);
+            if let Some(newest_sig) = recent.first().map(guard_event_sig) {
+                if last_guard_sig.as_deref() != Some(newest_sig.as_str()) {
+                    let unseen_end = match last_guard_sig.as_deref() {
+                        Some(prev_sig) => recent
+                            .iter()
+                            .position(|ev| guard_event_sig(ev) == prev_sig)
+                            .unwrap_or(recent.len()),
+                        None => 1.min(recent.len()),
+                    };
                     let cfg = load_config();
-                    if should_notify_guard_event(&cfg, &latest) {
-                        let rule = latest.rule_id.unwrap_or_else(|| "CAGE".into());
-                        let subtitle = format!("[{rule}] {}", latest.tool_name);
-                        enqueue_macos_notification(
-                            "Cage 已拦截高危 Agent 操作",
-                            &subtitle,
-                            &latest.excerpt,
-                            cfg.notify_sound,
-                        );
+                    let mut notified = 0usize;
+                    for ev in recent[..unseen_end].iter().rev() {
+                        let _ = app.emit("cage://guard-event", ev);
+                        if notified < 3 && should_notify_guard_event(&cfg, ev) {
+                            notified += 1;
+                            let rule = ev.rule_id.clone().unwrap_or_else(|| "CAGE".into());
+                            let subtitle = format!("[{rule}] {}", ev.tool_name);
+                            enqueue_macos_notification(
+                                "Cage 已拦截高危 Agent 操作",
+                                &subtitle,
+                                &ev.excerpt,
+                                cfg.notify_sound,
+                            );
+                        }
                     }
+                    last_guard_sig = Some(newest_sig);
                 }
             }
         }

@@ -78,6 +78,9 @@ fn event_loop(
         if app.poll_approval_resolve_rx() {
             dirty = true;
         }
+        if app.poll_kill_action_rx() {
+            dirty = true;
+        }
         if app.poll_ckpt_action_rx() {
             dirty = true;
         }

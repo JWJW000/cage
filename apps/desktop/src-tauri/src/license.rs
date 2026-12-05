@@ -77,9 +77,12 @@ fn save_license(state: &LicenseState) -> Result<(), String> {
 }
 
 pub fn deactivate_license() -> Result<LicenseState, String> {
-    if let Some(path) = license_file_path() {
-        if fs::symlink_metadata(&path).is_ok() {
-            let _ = fs::remove_file(path);
+    if let (Some(home), Some(path)) = (dirs::home_dir(), license_file_path()) {
+        if let Some(safe_path) = cage_core::system::confined_non_symlink_under(&home, &path, false)
+        {
+            if fs::symlink_metadata(&safe_path).is_ok() {
+                let _ = fs::remove_file(safe_path);
+            }
         }
     }
     Ok(LicenseState::default())

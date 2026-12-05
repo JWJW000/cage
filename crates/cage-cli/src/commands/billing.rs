@@ -86,6 +86,13 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         };
                         match upsert_model_pricing_override(entry) {
                             Ok(updated) => {
+                                let (t, _, d30, blk) =
+                                    cage_core::cost::analyze_cost_windows(&updated);
+                                cage_core::guard::write_budget_cache_snapshot_full(
+                                    t.total.cost_usd,
+                                    if blk.active { blk.cost_usd } else { 0.0 },
+                                    d30.total.cost_usd,
+                                );
                                 if eff_json {
                                     print_json(&updated.custom_model_pricing);
                                 } else {
@@ -102,6 +109,16 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         let eff_json = sub_json || json;
                         match delete_model_pricing_override(&pattern) {
                             Ok(removed) => {
+                                if removed {
+                                    let refreshed_cfg = load_config();
+                                    let (t, _, d30, blk) =
+                                        cage_core::cost::analyze_cost_windows(&refreshed_cfg);
+                                    cage_core::guard::write_budget_cache_snapshot_full(
+                                        t.total.cost_usd,
+                                        if blk.active { blk.cost_usd } else { 0.0 },
+                                        d30.total.cost_usd,
+                                    );
+                                }
                                 if eff_json {
                                     print_json(&serde_json::json!({
                                         "pattern": pattern,

@@ -197,6 +197,7 @@ pub(super) fn evaluate_file_access_single(p: &str, cfg: &CageConfig) -> GuardVer
             .iter()
             .any(|f| matches_sensitive_file_target(&lower, f))
             || matches_sensitive_dir_target(&lower, ".config/cage")
+            || matches_sensitive_dir_target(&lower, ".git/hooks")
         {
             return GuardVerdict {
                 decision: dec,

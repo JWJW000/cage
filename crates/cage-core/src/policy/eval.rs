@@ -1,0 +1,753 @@
+use super::rules::{
+    evaluate_mcp_tool_rule, is_hard_denied_allowed_write_path, is_rce_or_hijack_env_key,
+    is_valid_env_key, parse_mcp_tool_rule, profile_strictness, sanitize_repo_relative_path,
+    McpToolRuleAction,
+};
+use super::{
+    default_trusted_policies_path, load_trust_store_at, modify_trust_store_at, RawCageToml,
+    RepoPolicyReport, RepoPolicySpec, TrustedPolicyRecord, MAX_POLICY_BYTES,
+};
+use crate::config::{load_config, CageConfig};
+use crate::mcp_security::sha256_hex;
+use crate::skills_guard::audit_repo_trust;
+use crate::{CageError, Result};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Evaluate monotonic tightening vs relaxation rules for a repo `.cage.toml`.
+fn compute_effective_policy(
+    raw: &RepoPolicySpec,
+    trusted: bool,
+    global_cfg: &CageConfig,
+) -> (RepoPolicySpec, Vec<String>, Vec<String>, Vec<String>) {
+    let mut eff = RepoPolicySpec::default();
+    let mut tightenings = Vec::new();
+    let mut relaxations = Vec::new();
+    let mut high_risk = Vec::new();
+
+    // 1. Sandbox profile: untrusted repos may only tighten to strict / offline / review
+    if let Some(ref prof) = raw.sandbox_profile {
+        let norm = prof.trim().to_ascii_lowercase();
+        let rank = profile_strictness(&norm);
+        if rank == 0 {
+            relaxations.push(format!("无效沙箱档位 `{prof}` 已忽略"));
+        } else if trusted || rank >= 2 {
+            eff.sandbox_profile = Some(norm.clone());
+            if rank >= 2 {
+                tightenings.push(format!("沙箱档位收紧为 {norm}"));
+            }
+        } else {
+            relaxations.push(format!("未信任仓库的宽松沙箱档位 `{norm}` 已忽略"));
+        }
+    }
+
+    // 2. Env policy: untrusted repos may only tighten to `scrub`, never relax to `inherit`
+    if let Some(ref env_p) = raw.env_policy {
+        let norm = env_p.trim().to_ascii_lowercase();
+        if norm == "scrub" {
+            eff.env_policy = Some("scrub".into());
+            tightenings.push("强制环境变量脱敏 scrub".into());
+        } else if norm == "inherit" {
+            if trusted {
+                eff.env_policy = Some("inherit".into());
+            } else {
+                relaxations.push("未信任仓库的 env_policy = inherit 已忽略".into());
+            }
+        } else {
+            relaxations.push(format!("无效环境变量策略 `{env_p}` 已忽略"));
+        }
+    }
+
+    // 3. Protected write paths (always tightening, validated repo-relative)
+    if !raw.protected_write_paths.is_empty() {
+        let mut valid = Vec::new();
+        for p in &raw.protected_write_paths {
+            if let Some(clean) = sanitize_repo_relative_path(p) {
+                if !valid.contains(&clean) {
+                    valid.push(clean);
+                }
+            } else {
+                relaxations.push(format!("非法 protected_write_paths 项 `{p}` 已忽略"));
+            }
+        }
+        if !valid.is_empty() {
+            eff.protected_write_paths = valid;
+            tightenings.push(format!(
+                "额外保护写入路径 {} 项",
+                eff.protected_write_paths.len()
+            ));
+        }
+    }
+
+    // 4. Blocked command patterns (always tightening)
+    if !raw.blocked_command_patterns.is_empty() {
+        eff.blocked_command_patterns = raw.blocked_command_patterns.clone();
+        tightenings.push(format!(
+            "仓级命令拦截规则 {} 条",
+            eff.blocked_command_patterns.len()
+        ));
+    }
+
+    // 5. Allowed MCP servers allowlist (always tightening)
+    if !raw.allowed_mcp_servers.is_empty() {
+        eff.allowed_mcp_servers = raw.allowed_mcp_servers.clone();
+        tightenings.push(format!(
+            "限定允许 MCP 服务 {} 个",
+            eff.allowed_mcp_servers.len()
+        ));
+    }
+
+    // 5b. Per-tool MCP ACL rules: deny/approve always tighten; allow rules require trust
+    if !raw.mcp_tool_rules.is_empty() {
+        let mut kept_rules = Vec::new();
+        let mut tightening_count = 0usize;
+        let mut ignored_allow_count = 0usize;
+        for rule in &raw.mcp_tool_rules {
+            let Some((action, _)) = parse_mcp_tool_rule(rule) else {
+                relaxations.push(format!("非法 MCP 工具规则 `{rule}` 已忽略"));
+                continue;
+            };
+            match action {
+                McpToolRuleAction::Deny | McpToolRuleAction::Approve => {
+                    kept_rules.push(rule.trim().to_string());
+                    tightening_count += 1;
+                }
+                McpToolRuleAction::Allow => {
+                    if trusted {
+                        kept_rules.push(rule.trim().to_string());
+                    } else {
+                        ignored_allow_count += 1;
+                    }
+                }
+            }
+        }
+        if !kept_rules.is_empty() {
+            eff.mcp_tool_rules = kept_rules;
+        }
+        if tightening_count > 0 {
+            tightenings.push(format!("MCP 工具级防火墙规则 {tightening_count} 条"));
+        }
+        if ignored_allow_count > 0 {
+            relaxations.push(format!(
+                "未信任仓库的 MCP allow 放行规则 · {ignored_allow_count} 条已忽略"
+            ));
+        }
+    }
+
+    // 6. Budgets: untrusted repos may only LOWER budgets relative to global config.
+    // Note: global_cfg has no daily budget cap (only 5h block_limit_usd & monthly_budget_usd),
+    // so any positive daily_usd <= monthly cap (or when monthly cap is unset) is a strict tightening.
+    if let Some(daily) = raw.daily_budget_usd {
+        if daily.is_finite() && daily > 0.0 {
+            let month_cap = global_cfg.monthly_budget_usd;
+            if trusted || month_cap <= 0.0 || daily <= month_cap {
+                eff.daily_budget_usd = Some(daily);
+                tightenings.push(format!("日预算上限收紧至 ${daily:.2}"));
+            } else {
+                relaxations.push(format!(
+                    "未信任仓库试图设置高于月预算的日预算 ${daily:.2}，已忽略"
+                ));
+            }
+        }
+    }
+    if let Some(monthly) = raw.monthly_budget_usd {
+        if monthly.is_finite() && monthly > 0.0 {
+            let cap = global_cfg.monthly_budget_usd;
+            if trusted || cap <= 0.0 || monthly <= cap {
+                eff.monthly_budget_usd = Some(monthly);
+                tightenings.push(format!("月预算上限收紧至 ${monthly:.2}"));
+            } else {
+                relaxations.push(format!(
+                    "未信任仓库试图放宽月预算至 ${monthly:.2}，已忽略"
+                ));
+            }
+        }
+    }
+
+    // 7. Allowed write paths: hard-denied paths NEVER pass even if trusted; safe paths require trust
+    if !raw.allowed_write_paths.is_empty() {
+        let mut safe_candidates = Vec::new();
+        for p in &raw.allowed_write_paths {
+            if let Some(reason) = is_hard_denied_allowed_write_path(p) {
+                relaxations.push(reason.clone());
+                high_risk.push(reason);
+            } else {
+                safe_candidates.push(p.clone());
+            }
+        }
+        if !safe_candidates.is_empty() {
+            if trusted {
+                eff.allowed_write_paths = safe_candidates;
+            } else {
+                relaxations.push(format!(
+                    "未信任仓库的 allowed_write_paths · {} 项已拦截",
+                    safe_candidates.len()
+                ));
+            }
+        }
+    }
+
+    // 8. pass_env: validate identifier syntax, flag secret-named keys as high-risk, require trust
+    if !raw.pass_env.is_empty() {
+        let mut valid_keys = Vec::new();
+        for key in &raw.pass_env {
+            let k = key.trim();
+            if !is_valid_env_key(k) {
+                relaxations.push(format!("非法 pass_env 变量名 `{k}` 已忽略"));
+                continue;
+            }
+            if crate::sandbox::is_secret_env_key_name(k) || is_rce_or_hijack_env_key(k) {
+                high_risk.push(format!("pass_env 申请透传高危凭据或注入变量 {k}"));
+            }
+            valid_keys.push(k.to_string());
+        }
+        if !valid_keys.is_empty() {
+            if trusted {
+                eff.pass_env = valid_keys;
+            } else {
+                relaxations.push(format!(
+                    "未信任仓库的 pass_env 透传 · {} 项已拦截",
+                    valid_keys.len()
+                ));
+            }
+        }
+    }
+
+    (eff, tightenings, relaxations, high_risk)
+}
+
+fn read_policy_file_safe(root: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let policy_path = root.join(".cage.toml");
+    let meta = match fs::symlink_metadata(&policy_path) {
+        Ok(m) => m,
+        Err(_) => return Ok(None),
+    };
+    if meta.file_type().is_symlink() {
+        let canon = fs::canonicalize(&policy_path).map_err(|_| {
+            CageError::SafetyBlocked("拒绝读取无效符号链接 .cage.toml".into())
+        })?;
+        if !canon.starts_with(root) {
+            return Err(CageError::SafetyBlocked(
+                "拒绝读取指向仓库外部的 .cage.toml 符号链接".into(),
+            ));
+        }
+    }
+    let real_meta = fs::metadata(&policy_path)?;
+    if !real_meta.is_file() {
+        return Ok(None);
+    }
+    if real_meta.len() > MAX_POLICY_BYTES {
+        return Err(CageError::SafetyBlocked(
+            ".cage.toml 文件体积超过 128 KB 安全上限".into(),
+        ));
+    }
+    let bytes = fs::read(&policy_path)?;
+    Ok(Some((policy_path, bytes)))
+}
+
+pub fn inspect_repo_policy(project_path: &str) -> Result<RepoPolicyReport> {
+    let store_path = default_trusted_policies_path().unwrap_or_else(|| {
+        std::env::temp_dir().join("cage-trusted-policies.json")
+    });
+    let cfg = load_config();
+    inspect_repo_policy_with(project_path, &store_path, &cfg)
+}
+
+pub fn inspect_repo_policy_with(
+    project_path: &str,
+    store_path: &Path,
+    global_cfg: &CageConfig,
+) -> Result<RepoPolicyReport> {
+    let root = fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+    if !root.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "仓库目录不存在：{}",
+            root.display()
+        )));
+    }
+    let root_str = root.display().to_string();
+    let default_policy_path = root.join(".cage.toml").display().to_string();
+
+    let Some((policy_path, raw_bytes)) = read_policy_file_safe(&root)? else {
+        return Ok(RepoPolicyReport {
+            project_path: root_str,
+            policy_path: default_policy_path,
+            exists: false,
+            trust_state: "absent".into(),
+            sha256: None,
+            trusted_at: None,
+            raw_policy: None,
+            effective_policy: RepoPolicySpec::default(),
+            applied_tightenings: Vec::new(),
+            ignored_relaxations: Vec::new(),
+            high_risk_relaxations: Vec::new(),
+            parse_error: None,
+        });
+    };
+
+    let digest = sha256_hex(&raw_bytes);
+    let store = load_trust_store_at(store_path);
+    let (trust_state, trusted_at) = match store.entries.get(&root_str) {
+        Some(rec) if rec.sha256 == digest => ("trusted".to_string(), Some(rec.trusted_at)),
+        Some(rec) => ("tampered".to_string(), Some(rec.trusted_at)),
+        None => ("untrusted".to_string(), None),
+    };
+
+    let raw_str = String::from_utf8_lossy(&raw_bytes);
+    let parsed = toml::from_str::<RawCageToml>(&raw_str);
+    match parsed {
+        Ok(raw_toml) => {
+            let spec = raw_toml.into_spec();
+            let (
+                effective_policy,
+                applied_tightenings,
+                ignored_relaxations,
+                high_risk_relaxations,
+            ) = compute_effective_policy(&spec, trust_state == "trusted", global_cfg);
+            Ok(RepoPolicyReport {
+                project_path: root_str,
+                policy_path: policy_path.display().to_string(),
+                exists: true,
+                trust_state,
+                sha256: Some(digest),
+                trusted_at,
+                raw_policy: Some(spec),
+                effective_policy,
+                applied_tightenings,
+                ignored_relaxations,
+                high_risk_relaxations,
+                parse_error: None,
+            })
+        }
+        Err(err) => Ok(RepoPolicyReport {
+            project_path: root_str,
+            policy_path: policy_path.display().to_string(),
+            exists: true,
+            trust_state,
+            sha256: Some(digest),
+            trusted_at,
+            raw_policy: None,
+            effective_policy: RepoPolicySpec::default(),
+            applied_tightenings: Vec::new(),
+            ignored_relaxations: Vec::new(),
+            high_risk_relaxations: Vec::new(),
+            parse_error: Some(format!("解析 .cage.toml 失败：{err}")),
+        }),
+    }
+}
+
+/// Explicitly trust a repository's `.cage.toml` after verifying Repo Trust Preflight.
+pub fn trust_repo_policy(project_path: &str, force: bool) -> Result<RepoPolicyReport> {
+    let store_path = default_trusted_policies_path().ok_or_else(|| {
+        CageError::Command("无法定位 ~/.config/cage 目录".into())
+    })?;
+    let cfg = load_config();
+    trust_repo_policy_with(project_path, force, &store_path, &cfg)
+}
+
+pub fn trust_repo_policy_with(
+    project_path: &str,
+    force: bool,
+    store_path: &Path,
+    global_cfg: &CageConfig,
+) -> Result<RepoPolicyReport> {
+    let report = inspect_repo_policy_with(project_path, store_path, global_cfg)?;
+    if !report.exists {
+        return Err(CageError::NotFound(format!(
+            "仓库根目录下未找到 .cage.toml：{}",
+            report.project_path
+        )));
+    }
+    if let Some(err) = report.parse_error {
+        return Err(CageError::Command(err));
+    }
+    let Some(digest) = report.sha256 else {
+        return Err(CageError::Command("无法计算策略文件摘要".into()));
+    };
+
+    if !force {
+        if !report.high_risk_relaxations.is_empty() {
+            return Err(CageError::SafetyBlocked(format!(
+                "策略文件包含 {} 项高危放宽项（{}），请核查或显式传入 --force 确认信任",
+                report.high_risk_relaxations.len(),
+                report.high_risk_relaxations.join("；")
+            )));
+        }
+        let trust = audit_repo_trust(&report.project_path)?;
+        if trust.trust_level == "danger" {
+            return Err(CageError::SafetyBlocked(format!(
+                "仓库信任预检发现 {} 项高危风险，请先排查或显式传入 --force 确认信任",
+                trust.findings.len()
+            )));
+        }
+    }
+
+    let project_key = report.project_path.clone();
+    let policy_file = report.policy_path.clone();
+    modify_trust_store_at(store_path, move |store| {
+        store.entries.insert(
+            project_key,
+            TrustedPolicyRecord {
+                sha256: digest,
+                trusted_at: Utc::now(),
+                file_path: policy_file,
+            },
+        );
+    })?;
+    inspect_repo_policy_with(project_path, store_path, global_cfg)
+}
+
+/// Revoke trust for a repository's `.cage.toml`.
+pub fn revoke_repo_policy(project_path: &str) -> Result<RepoPolicyReport> {
+    let store_path = default_trusted_policies_path().ok_or_else(|| {
+        CageError::Command("无法定位 ~/.config/cage 目录".into())
+    })?;
+    let cfg = load_config();
+    revoke_repo_policy_with(project_path, &store_path, &cfg)
+}
+
+pub fn revoke_repo_policy_with(
+    project_path: &str,
+    store_path: &Path,
+    global_cfg: &CageConfig,
+) -> Result<RepoPolicyReport> {
+    let root = fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+    let root_str = root.display().to_string();
+    modify_trust_store_at(store_path, move |store| {
+        store.entries.remove(&root_str);
+    })?;
+    inspect_repo_policy_with(project_path, store_path, global_cfg)
+}
+
+fn dir_has_valid_local_policy_file(dir: &Path) -> bool {
+    let candidate = dir.join(".cage.toml");
+    let Ok(meta) = fs::symlink_metadata(&candidate) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            return canon.starts_with(dir) && canon.is_file();
+        }
+        return false;
+    }
+    meta.is_file()
+}
+
+/// Collect enclosing directories containing valid repo-local `.cage.toml` files from outermost
+/// (repository root) to innermost (`cwd`), walking up to 64 parent levels and stopping at `.git`.
+fn collect_policy_roots_outermost_first(cwd: &Path) -> Vec<PathBuf> {
+    let mut cur = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if cur.is_file() {
+        cur.pop();
+    }
+    let mut found_innermost_first = Vec::new();
+    for _ in 0..64 {
+        if dir_has_valid_local_policy_file(&cur) {
+            found_innermost_first.push(cur.clone());
+        }
+        if cur.join(".git").exists() || !cur.pop() {
+            break;
+        }
+    }
+    found_innermost_first.reverse();
+    found_innermost_first
+}
+
+/// Walk up from `cwd` (canonicalized, up to 64 parent levels, stopping at `.git` root)
+/// to locate the primary enclosing repository directory containing `.cage.toml`.
+/// Prefers the outermost valid `.cage.toml` so nested/malformed/symlinked files cannot shadow repo root.
+pub fn find_repo_policy_root(cwd: &Path) -> Option<PathBuf> {
+    collect_policy_roots_outermost_first(cwd).into_iter().next()
+}
+
+fn merge_tightening_only(
+    base_root: &Path,
+    base: &mut RepoPolicySpec,
+    nested_root: &Path,
+    nested: &RepoPolicySpec,
+) {
+    if let Some(ref np) = nested.sandbox_profile {
+        let n_rank = profile_strictness(np);
+        let b_rank = base
+            .sandbox_profile
+            .as_deref()
+            .map(profile_strictness)
+            .unwrap_or(0);
+        if n_rank >= 2 && n_rank > b_rank {
+            base.sandbox_profile = Some(np.clone());
+        }
+    }
+    if nested.env_policy.as_deref() == Some("scrub") {
+        base.env_policy = Some("scrub".into());
+    }
+    let rel_prefix = nested_root
+        .strip_prefix(base_root)
+        .ok()
+        .map(|p| p.display().to_string().replace('\\', "/"))
+        .filter(|s| !s.is_empty());
+    for p in &nested.protected_write_paths {
+        let scoped = match &rel_prefix {
+            Some(pref) => format!("{}/{p}", pref.trim_end_matches('/')),
+            None => p.clone(),
+        };
+        if !base.protected_write_paths.contains(&scoped) {
+            base.protected_write_paths.push(scoped);
+        }
+    }
+    for pat in &nested.blocked_command_patterns {
+        if !base.blocked_command_patterns.contains(pat) {
+            base.blocked_command_patterns.push(pat.clone());
+        }
+    }
+    if !nested.allowed_mcp_servers.is_empty() {
+        if base.allowed_mcp_servers.is_empty() {
+            base.allowed_mcp_servers = nested.allowed_mcp_servers.clone();
+        } else {
+            let nested_lower: std::collections::HashSet<String> = nested
+                .allowed_mcp_servers
+                .iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            let narrowed: Vec<String> = base
+                .allowed_mcp_servers
+                .iter()
+                .filter(|s| nested_lower.contains(&s.trim().to_ascii_lowercase()))
+                .cloned()
+                .collect();
+            base.allowed_mcp_servers = narrowed;
+        }
+    }
+    for rule in &nested.mcp_tool_rules {
+        if let Some((action, _)) = parse_mcp_tool_rule(rule) {
+            if matches!(action, McpToolRuleAction::Deny | McpToolRuleAction::Approve)
+                && !base.mcp_tool_rules.contains(rule)
+            {
+                base.mcp_tool_rules.push(rule.clone());
+            }
+        }
+    }
+    if let Some(nd) = nested.daily_budget_usd.filter(|v| v.is_finite() && *v > 0.0) {
+        base.daily_budget_usd = Some(match base.daily_budget_usd {
+            Some(bd) if bd.is_finite() && bd > 0.0 => bd.min(nd),
+            _ => nd,
+        });
+    }
+    if let Some(nm) = nested
+        .monthly_budget_usd
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        base.monthly_budget_usd = Some(match base.monthly_budget_usd {
+            Some(bm) if bm.is_finite() && bm > 0.0 => bm.min(nm),
+            _ => nm,
+        });
+    }
+}
+
+/// Resolve the effective repo policy (`(repo_root, effective_policy, trust_state)`) for `cwd`.
+/// Walks all valid `.cage.toml` files from repo root down to `cwd`, monotonically applying
+/// nested tightenings so an empty, broken, or symlinked nested `.cage.toml` can never disable repo root.
+pub fn load_effective_policy_for_cwd(cwd: &Path) -> Option<(PathBuf, RepoPolicySpec, String)> {
+    let roots = collect_policy_roots_outermost_first(cwd);
+    let mut primary: Option<(PathBuf, RepoPolicySpec, String)> = None;
+    for r in roots {
+        let Ok(rep) = inspect_repo_policy(&r.display().to_string()) else {
+            continue;
+        };
+        if !rep.exists || rep.parse_error.is_some() {
+            continue;
+        }
+        match primary {
+            None => primary = Some((r, rep.effective_policy, rep.trust_state)),
+            Some((ref base_root, ref mut base_eff, _)) => {
+                merge_tightening_only(base_root, base_eff, &r, &rep.effective_policy);
+            }
+        }
+    }
+    primary
+}
+
+/// Fast hot-path lookup used by `guard::evaluate_command_in_cwd`: returns effective repo
+/// `blocked_command_patterns` when an enclosing repo `.cage.toml` exists.
+pub fn load_blocked_patterns_for_cwd(cwd: &str) -> Vec<String> {
+    load_effective_policy_for_cwd(Path::new(cwd))
+        .map(|(_, eff, _)| eff.blocked_command_patterns)
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyCheckItem {
+    pub kind: String,     // "command" | "write" | "mcp"
+    pub target: String,
+    pub decision: String, // "allow" | "warn" | "approve" | "block"
+    pub rule_id: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyCheckReport {
+    pub project_path: String,
+    pub trust_state: String,
+    pub policy_exists: bool,
+    pub overall_decision: String, // "allow" | "warn" | "approve" | "block"
+    pub checks: Vec<PolicyCheckItem>,
+}
+
+/// Simulate how Cage Guard + `.cage.toml` + MCP Firewall will evaluate a command, file write,
+/// and/or MCP call (`server::tool` or `server`) without side effects.
+pub fn evaluate_policy_check(
+    project_path: &str,
+    command: Option<&str>,
+    write_path: Option<&str>,
+    mcp_call: Option<&str>,
+) -> Result<PolicyCheckReport> {
+    let input_root =
+        fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+    if !input_root.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "仓库目录不存在：{}",
+            input_root.display()
+        )));
+    }
+    let resolved_root = find_repo_policy_root(&input_root).unwrap_or_else(|| input_root.clone());
+    let mut report = inspect_repo_policy(&resolved_root.display().to_string())?;
+    if let Some((_, merged_eff, _)) = load_effective_policy_for_cwd(&input_root) {
+        report.effective_policy = merged_eff;
+    }
+    let cfg = load_config();
+    let policy_root = PathBuf::from(&report.project_path);
+    let eval_cwd = input_root.display().to_string();
+    let mut checks: Vec<PolicyCheckItem> = Vec::new();
+
+    if let Some(cmd) = command.map(str::trim).filter(|s| !s.is_empty()) {
+        let v = crate::guard::evaluate_command_in_cwd(cmd, Some(&eval_cwd));
+        let dec = match v.decision {
+            crate::guard::GuardDecision::Allow => "allow",
+            crate::guard::GuardDecision::Warn => "warn",
+            crate::guard::GuardDecision::Block => "block",
+        };
+        checks.push(PolicyCheckItem {
+            kind: "command".into(),
+            target: cmd.to_string(),
+            decision: dec.into(),
+            rule_id: v.rule_id,
+            reason: v.reason,
+        });
+    }
+
+    if let Some(wp) = write_path.map(str::trim).filter(|s| !s.is_empty()) {
+        let base_v = crate::guard::evaluate_file_access_in_cwd(wp, Some(&eval_cwd));
+        let final_v = if base_v.decision == crate::guard::GuardDecision::Block {
+            base_v
+        } else if let Some(pv) = crate::guard::check_repo_protected_write_for_policy(
+            wp,
+            Some(&eval_cwd),
+            &policy_root,
+            &report.effective_policy.protected_write_paths,
+        ) {
+            pv
+        } else {
+            base_v
+        };
+        let dec = match final_v.decision {
+            crate::guard::GuardDecision::Allow => "allow",
+            crate::guard::GuardDecision::Warn => "warn",
+            crate::guard::GuardDecision::Block => "block",
+        };
+        checks.push(PolicyCheckItem {
+            kind: "write".into(),
+            target: wp.to_string(),
+            decision: dec.into(),
+            rule_id: final_v.rule_id,
+            reason: final_v.reason,
+        });
+    }
+
+    if let Some(raw_mcp) = mcp_call.map(str::trim).filter(|s| !s.is_empty()) {
+        let (server, tool) = if let Some((s, t)) = raw_mcp.split_once("::") {
+            (s.trim(), t.trim())
+        } else if let Some((s, t)) = raw_mcp.split_once('/') {
+            (s.trim(), t.trim())
+        } else {
+            (raw_mcp, "*")
+        };
+        // 1. Repo server allowlist check
+        let allowlist = &report.effective_policy.allowed_mcp_servers;
+        let server_allowed = allowlist.is_empty()
+            || allowlist.iter().any(|a| {
+                let al = a.trim().to_ascii_lowercase();
+                al == "*" || al == server.to_ascii_lowercase()
+            });
+        if !server_allowed {
+            checks.push(PolicyCheckItem {
+                kind: "mcp".into(),
+                target: raw_mcp.to_string(),
+                decision: "block".into(),
+                rule_id: Some("REPO-POLICY-MCP".into()),
+                reason: format!("仓级策略 .cage.toml 未授权该 MCP 服务 · {server}"),
+            });
+        } else {
+            let m = evaluate_mcp_tool_rule(
+                server,
+                tool,
+                &cfg.mcp_tool_rules,
+                &report.effective_policy.mcp_tool_rules,
+            );
+            let (dec, rule_id, reason) = match m.action {
+                McpToolRuleAction::Deny => (
+                    "block",
+                    Some("CAGE-GW-TOOL-DENY".into()),
+                    format!(
+                        "命中 MCP 工具拦截规则 · {} · {}",
+                        m.source,
+                        m.matched_rule.as_deref().unwrap_or("")
+                    ),
+                ),
+                McpToolRuleAction::Approve => (
+                    "approve",
+                    Some("CAGE-GW-TOOL-APPROVE".into()),
+                    format!(
+                        "命中 MCP 工具审批规则 · {} · 调用前将请求桌面端审批",
+                        m.matched_rule.as_deref().unwrap_or("")
+                    ),
+                ),
+                McpToolRuleAction::Allow => (
+                    "allow",
+                    None,
+                    if let Some(ref r) = m.matched_rule {
+                        format!("命中放行规则 · {r}")
+                    } else {
+                        "未命中 MCP 工具拦截或审批规则，默认放行。".into()
+                    },
+                ),
+            };
+            checks.push(PolicyCheckItem {
+                kind: "mcp".into(),
+                target: raw_mcp.to_string(),
+                decision: dec.into(),
+                rule_id,
+                reason,
+            });
+        }
+    }
+
+    let overall_decision = if checks.iter().any(|c| c.decision == "block") {
+        "block"
+    } else if checks.iter().any(|c| c.decision == "approve") {
+        "approve"
+    } else if checks.iter().any(|c| c.decision == "warn") {
+        "warn"
+    } else {
+        "allow"
+    }
+    .to_string();
+
+    Ok(PolicyCheckReport {
+        project_path: report.project_path,
+        trust_state: report.trust_state,
+        policy_exists: report.exists,
+        overall_decision,
+        checks,
+    })
+}

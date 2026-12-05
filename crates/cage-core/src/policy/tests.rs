@@ -1,0 +1,271 @@
+    use super::*;
+    use crate::config::CageConfig;
+
+    #[test]
+    fn untrusted_repo_policy_tightens_only_and_detects_tamper() {
+        let base = std::env::temp_dir().join(format!(
+            "cage-policy-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let repo = base.join("repo");
+        let extra_safe = base.join("extra-cache");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&extra_safe).unwrap();
+        let store_path = base.join("trusted-policies.json");
+        let extra_safe_str = extra_safe.display().to_string();
+
+        let toml_v1 = format!(
+            r#"
+[sandbox]
+profile = "strict"
+env_policy = "inherit"
+protected_write_paths = ["infra/", "../escape"]
+allowed_write_paths = ["{extra_safe_str}", "/etc", "~/.ssh"]
+pass_env = ["CUSTOM_BUILD_TAG"]
+
+[guard]
+blocked_command_patterns = ["terraform destroy"]
+
+[mcp]
+allowed_servers = ["github", "cage"]
+
+[budget]
+daily_usd = 5.0
+monthly_usd = 9999.0
+"#
+        );
+        fs::write(repo.join(".cage.toml"), &toml_v1).unwrap();
+        let cfg = CageConfig {
+            block_limit_usd: 2.0, // deliberately lower than daily_usd to confirm daily_usd is NOT compared to 5h block cap
+            monthly_budget_usd: 100.0,
+            ..CageConfig::default()
+        };
+
+        // 1. Untrusted: tightening applies, relaxations are stripped, hard-denied paths rejected!
+        let r1 = inspect_repo_policy_with(&repo.display().to_string(), &store_path, &cfg).unwrap();
+        assert_eq!(r1.trust_state, "untrusted");
+        assert_eq!(r1.effective_policy.sandbox_profile.as_deref(), Some("strict"));
+        assert_eq!(r1.effective_policy.env_policy, None); // inherit stripped!
+        assert_eq!(r1.effective_policy.protected_write_paths, vec!["infra/"]);
+        assert!(r1.effective_policy.allowed_write_paths.is_empty());
+        assert!(r1.effective_policy.pass_env.is_empty());
+        assert_eq!(
+            r1.effective_policy.blocked_command_patterns,
+            vec!["terraform destroy"]
+        );
+        assert_eq!(r1.effective_policy.allowed_mcp_servers, vec!["github", "cage"]);
+        assert_eq!(r1.effective_policy.daily_budget_usd, Some(5.0));
+        assert_eq!(r1.effective_policy.monthly_budget_usd, None); // >100 stripped!
+        assert!(r1.high_risk_relaxations.len() >= 2); // /etc and ~/.ssh flagged!
+
+        // 2. Trusting without --force is blocked because of high-risk /etc & ~/.ssh paths
+        let err = trust_repo_policy_with(&repo.display().to_string(), false, &store_path, &cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("--force"));
+
+        // 3. Even WITH --force, hard-denied paths (/etc, ~/.ssh) are STILL stripped from effective_policy!
+        let r2 =
+            trust_repo_policy_with(&repo.display().to_string(), true, &store_path, &cfg).unwrap();
+        assert_eq!(r2.trust_state, "trusted");
+        assert_eq!(r2.effective_policy.allowed_write_paths, vec![extra_safe_str]);
+        assert_eq!(r2.effective_policy.pass_env, vec!["CUSTOM_BUILD_TAG"]);
+
+        // 4. Tampering immediately invalidates trust and strips relaxations again
+        fs::write(
+            repo.join(".cage.toml"),
+            format!("{toml_v1}\n# tampered line\n"),
+        )
+        .unwrap();
+        let r3 = inspect_repo_policy_with(&repo.display().to_string(), &store_path, &cfg).unwrap();
+        assert_eq!(r3.trust_state, "tampered");
+        assert!(r3.effective_policy.allowed_write_paths.is_empty());
+        assert!(r3.effective_policy.pass_env.is_empty());
+
+        // 5. Revoke returns to untrusted
+        let r4 = revoke_repo_policy_with(&repo.display().to_string(), &store_path, &cfg).unwrap();
+        assert_eq!(r4.trust_state, "untrusted");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn secret_pass_env_requires_force_and_nested_cwd_finds_policy_root() {
+        let base = std::env::temp_dir().join(format!(
+            "cage-policy-secret-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let repo = base.join("repo");
+        let deep = repo.join("a/b/c/d/e/f");
+        fs::create_dir_all(&deep).unwrap();
+        let store_path = base.join("trusted-policies.json");
+        let cfg = CageConfig::default();
+
+        fs::write(
+            repo.join(".cage.toml"),
+            "[sandbox]\npass_env = [\"AWS_SECRET_ACCESS_KEY\", \"BAD=KEY\"]\n",
+        )
+        .unwrap();
+
+        // Deep nested dir (>5 levels) still locates repo policy root
+        let found = find_repo_policy_root(&deep).unwrap();
+        assert_eq!(found, fs::canonicalize(&repo).unwrap());
+
+        // Secret pass_env blocked without --force
+        let err = trust_repo_policy_with(&repo.display().to_string(), false, &store_path, &cfg)
+            .unwrap_err();
+        assert!(err.to_string().contains("AWS_SECRET_ACCESS_KEY"));
+
+        // --force trusts valid secret key while still rejecting malformed BAD=KEY
+        let trusted =
+            trust_repo_policy_with(&repo.display().to_string(), true, &store_path, &cfg).unwrap();
+        assert_eq!(trusted.trust_state, "trusted");
+        assert_eq!(trusted.effective_policy.pass_env, vec!["AWS_SECRET_ACCESS_KEY"]);
+
+        // Preset init works and refuses overwrite without force
+        let repo2 = base.join("repo2");
+        fs::create_dir_all(&repo2).unwrap();
+        let rep_init = init_repo_policy(&repo2.display().to_string(), "strict", false, false).unwrap();
+        assert!(rep_init.exists);
+        assert_eq!(rep_init.effective_policy.sandbox_profile.as_deref(), Some("strict"));
+        assert!(init_repo_policy(&repo2.display().to_string(), "strict", false, false).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hard_denied_allowed_write_paths_blocks_ancestors_persistence_and_relative_paths() {
+        for forbidden in [
+            "/Users",
+            "/home",
+            "/private",
+            "~/.config",
+            "~/Library",
+            "~/Library/LaunchAgents",
+            "~/.zshenv",
+            "~/.zshrc",
+            "~/.bashrc",
+            "~/.local/bin",
+            ".",
+            "relative/sub",
+        ] {
+            assert!(
+                is_hard_denied_allowed_write_path(forbidden).is_some(),
+                "expected hard-deny for `{forbidden}`"
+            );
+        }
+
+        // Safe cache/temp subdirectory remains permitted
+        let safe = std::env::temp_dir().join("cage-safe-write-sub");
+        assert!(
+            is_hard_denied_allowed_write_path(&safe.display().to_string()).is_none(),
+            "expected safe temp subdir to be allowed"
+        );
+    }
+
+    #[test]
+    fn mcp_tool_rules_are_monotonic_across_global_and_repo_policies() {
+        let global = vec![
+            "deny:github::delete_*".to_string(),
+            "approve:*::*drop*".to_string(),
+        ];
+        let repo = vec![
+            "allow:github::*".to_string(),
+            "approve:stripe::*".to_string(),
+        ];
+
+        // Global deny cannot be weakened by repo allow
+        let m1 = evaluate_mcp_tool_rule("github", "delete_repo", &global, &repo);
+        assert_eq!(m1.action, McpToolRuleAction::Deny);
+        assert_eq!(m1.source, "global");
+
+        // Repo approve tightens over global default allow
+        let m2 = evaluate_mcp_tool_rule("stripe", "charge_card", &global, &repo);
+        assert_eq!(m2.action, McpToolRuleAction::Approve);
+        assert_eq!(m2.source, "repo");
+
+        // Safe non-matching tool allowed
+        let m3 = evaluate_mcp_tool_rule("github", "list_issues", &global, &repo);
+        assert_eq!(m3.action, McpToolRuleAction::Allow);
+    }
+
+    #[test]
+    fn adversarial_hardening_blocks_subdir_shadow_double_slash_gitconfig_and_newline_toml() {
+        let base = std::env::temp_dir().join(format!(
+            "cage-policy-adv-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let repo = base.join("repo");
+        let sub = repo.join("sub");
+        let infra = repo.join("infra");
+        let mut deep = repo.clone();
+        for i in 1..=20 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&infra).unwrap();
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        fs::write(
+            repo.join(".cage.toml"),
+            "[sandbox]\nprofile = \"offline\"\nenv_policy = \"scrub\"\nprotected_write_paths = [\"infra/prod.tf\"]\n[guard]\nblocked_command_patterns = [\"deploy_prod\"]\n[mcp]\nallowed_servers = [\"github\"]\n",
+        )
+        .unwrap();
+        // Empty subdir policy + invalid TOML policy must NEVER shadow repo-root policy
+        fs::write(sub.join(".cage.toml"), "").unwrap();
+        fs::write(infra.join(".cage.toml"), "invalid [[[").unwrap();
+
+        for probe in [&sub, &infra, &deep] {
+            let (_, eff, _) = load_effective_policy_for_cwd(probe).expect("root policy must hold");
+            assert_eq!(eff.sandbox_profile.as_deref(), Some("offline"));
+            assert_eq!(eff.env_policy.as_deref(), Some("scrub"));
+            assert!(eff.blocked_command_patterns.contains(&"deploy_prod".to_string()));
+            assert!(eff.protected_write_paths.contains(&"infra/prod.tf".to_string()));
+            assert_eq!(eff.allowed_mcp_servers, vec!["github"]);
+        }
+
+        // Nested valid tightening merges monotonically without dropping root rules
+        fs::write(
+            sub.join(".cage.toml"),
+            "[guard]\nblocked_command_patterns = [\"drop_sub\"]\n",
+        )
+        .unwrap();
+        let (_, merged, _) = load_effective_policy_for_cwd(&sub).unwrap();
+        assert!(merged.blocked_command_patterns.contains(&"deploy_prod".to_string()));
+        assert!(merged.blocked_command_patterns.contains(&"drop_sub".to_string()));
+
+        // Double/triple slashes and git/zsh persistence files must be hard-denied
+        for bad in ["//", "///", "\\\\", "~/.gitconfig", "~/.zlogin", "~/.zlogout"] {
+            assert!(
+                is_hard_denied_allowed_write_path(bad).is_some(),
+                "expected hard-deny for `{bad}`"
+            );
+        }
+
+        // RCE/hijack pass_env keys must be flagged high_risk
+        let repo_rce = base.join("repo_rce");
+        fs::create_dir_all(&repo_rce).unwrap();
+        fs::write(
+            repo_rce.join(".cage.toml"),
+            "[sandbox]\npass_env = [\"LD_PRELOAD\", \"ANTHROPIC_BASE_URL\"]\n",
+        )
+        .unwrap();
+        let rce_rep = inspect_repo_policy_with(
+            &repo_rce.display().to_string(),
+            &base.join("store.json"),
+            &CageConfig::default(),
+        )
+        .unwrap();
+        assert!(rce_rep.high_risk_relaxations.len() >= 2);
+
+        // `render_repo_policy_toml` escapes newlines/control chars into valid TOML
+        let mut spec = RepoPolicySpec::default();
+        spec.blocked_command_patterns.push("rm -rf\nfoo\t\"bar\"".into());
+        let rendered = render_repo_policy_toml(&spec);
+        assert!(toml::from_str::<toml::Value>(&rendered).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }

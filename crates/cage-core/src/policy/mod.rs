@@ -1,0 +1,270 @@
+mod eval;
+mod render;
+mod rules;
+
+#[cfg(test)]
+mod tests;
+
+pub use eval::{
+    evaluate_policy_check, find_repo_policy_root, inspect_repo_policy, inspect_repo_policy_with,
+    load_blocked_patterns_for_cwd, load_effective_policy_for_cwd, revoke_repo_policy,
+    revoke_repo_policy_with, trust_repo_policy, trust_repo_policy_with, PolicyCheckItem,
+    PolicyCheckReport,
+};
+pub use render::{
+    init_repo_policy, preset_repo_policy_spec, render_repo_policy_toml, write_repo_policy_spec,
+};
+pub use rules::{
+    evaluate_mcp_tool_rule, parse_mcp_tool_rule, McpToolRuleAction, McpToolRuleMatch,
+};
+pub(crate) use rules::is_hard_denied_allowed_write_path;
+
+use crate::Result;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub(super) const MAX_POLICY_BYTES: u64 = 128 * 1024;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoPolicySpec {
+    pub sandbox_profile: Option<String>,
+    pub env_policy: Option<String>,
+    #[serde(default)]
+    pub protected_write_paths: Vec<String>,
+    #[serde(default)]
+    pub allowed_write_paths: Vec<String>,
+    #[serde(default)]
+    pub pass_env: Vec<String>,
+    #[serde(default)]
+    pub blocked_command_patterns: Vec<String>,
+    #[serde(default)]
+    pub allowed_mcp_servers: Vec<String>,
+    #[serde(default)]
+    pub mcp_tool_rules: Vec<String>,
+    pub daily_budget_usd: Option<f64>,
+    pub monthly_budget_usd: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSandboxSection {
+    profile: Option<String>,
+    env_policy: Option<String>,
+    #[serde(default)]
+    protected_write_paths: Vec<String>,
+    #[serde(default)]
+    allowed_write_paths: Vec<String>,
+    #[serde(default)]
+    pass_env: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawGuardSection {
+    #[serde(default)]
+    blocked_command_patterns: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawBudgetSection {
+    daily_usd: Option<f64>,
+    monthly_usd: Option<f64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawMcpSection {
+    #[serde(default)]
+    allowed_servers: Vec<String>,
+    #[serde(default)]
+    tool_rules: Vec<String>,
+}
+
+/// Accepts either flat top-level fields or sectioned `[sandbox]`/`[guard]`/`[budget]`/`[mcp]` TOML.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct RawCageToml {
+    sandbox_profile: Option<String>,
+    env_policy: Option<String>,
+    #[serde(default)]
+    protected_write_paths: Vec<String>,
+    #[serde(default)]
+    allowed_write_paths: Vec<String>,
+    #[serde(default)]
+    pass_env: Vec<String>,
+    #[serde(default)]
+    blocked_command_patterns: Vec<String>,
+    #[serde(default)]
+    allowed_mcp_servers: Vec<String>,
+    #[serde(default)]
+    mcp_tool_rules: Vec<String>,
+    daily_budget_usd: Option<f64>,
+    monthly_budget_usd: Option<f64>,
+    sandbox: Option<RawSandboxSection>,
+    guard: Option<RawGuardSection>,
+    budget: Option<RawBudgetSection>,
+    mcp: Option<RawMcpSection>,
+}
+
+impl RawCageToml {
+    pub(super) fn into_spec(self) -> RepoPolicySpec {
+        let sb = self.sandbox.unwrap_or_default();
+        let gd = self.guard.unwrap_or_default();
+        let bg = self.budget.unwrap_or_default();
+        let mc = self.mcp.unwrap_or_default();
+
+        let mut protected = self.protected_write_paths;
+        protected.extend(sb.protected_write_paths);
+        let mut allowed_w = self.allowed_write_paths;
+        allowed_w.extend(sb.allowed_write_paths);
+        let mut pass_env = self.pass_env;
+        pass_env.extend(sb.pass_env);
+        let mut blocked = self.blocked_command_patterns;
+        blocked.extend(gd.blocked_command_patterns);
+        let mut allowed_mcp = self.allowed_mcp_servers;
+        allowed_mcp.extend(mc.allowed_servers);
+        let mut tool_rules = self.mcp_tool_rules;
+        tool_rules.extend(mc.tool_rules);
+
+        RepoPolicySpec {
+            sandbox_profile: sb.profile.or(self.sandbox_profile),
+            env_policy: sb.env_policy.or(self.env_policy),
+            protected_write_paths: dedup_non_empty(protected),
+            allowed_write_paths: dedup_non_empty(allowed_w),
+            pass_env: dedup_non_empty(pass_env),
+            blocked_command_patterns: dedup_non_empty(blocked),
+            allowed_mcp_servers: dedup_non_empty(allowed_mcp),
+            mcp_tool_rules: dedup_non_empty(tool_rules),
+            daily_budget_usd: bg.daily_usd.or(self.daily_budget_usd),
+            monthly_budget_usd: bg.monthly_usd.or(self.monthly_budget_usd),
+        }
+    }
+}
+
+fn dedup_non_empty(items: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let t = item.trim();
+        if !t.is_empty() && !out.iter().any(|x: &String| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedPolicyRecord {
+    pub sha256: String,
+    pub trusted_at: DateTime<Utc>,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TrustedPolicyStore {
+    #[serde(default)]
+    pub entries: BTreeMap<String, TrustedPolicyRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoPolicyReport {
+    pub project_path: String,
+    pub policy_path: String,
+    pub exists: bool,
+    /// "absent" | "trusted" | "untrusted" | "tampered"
+    pub trust_state: String,
+    pub sha256: Option<String>,
+    pub trusted_at: Option<DateTime<Utc>>,
+    pub raw_policy: Option<RepoPolicySpec>,
+    pub effective_policy: RepoPolicySpec,
+    pub applied_tightenings: Vec<String>,
+    pub ignored_relaxations: Vec<String>,
+    #[serde(default)]
+    pub high_risk_relaxations: Vec<String>,
+    pub parse_error: Option<String>,
+}
+
+pub fn default_trusted_policies_path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config").join("cage").join("trusted-policies.json"))
+}
+
+#[cfg(unix)]
+struct FileLockGuard {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Option<FileLockGuard> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    let lock_path = store_path.with_extension("lock");
+    if !exclusive && !store_path.exists() && !lock_path.exists() {
+        return None;
+    }
+    if let Some(parent) = lock_path.parent() {
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return None;
+            }
+        } else {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)
+        .ok()?;
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+    if rc == 0 {
+        Some(FileLockGuard { _file: file })
+    } else {
+        None
+    }
+}
+
+fn load_trust_store_unlocked(path: &Path) -> TrustedPolicyStore {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<TrustedPolicyStore>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub(super) fn load_trust_store_at(path: &Path) -> TrustedPolicyStore {
+    #[cfg(unix)]
+    let _guard = acquire_trust_store_lock(path, false);
+    load_trust_store_unlocked(path)
+}
+
+pub(super) fn modify_trust_store_at<F>(path: &Path, mutator: F) -> Result<()>
+where
+    F: FnOnce(&mut TrustedPolicyStore),
+{
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    let _guard = acquire_trust_store_lock(path, true);
+    let mut store = load_trust_store_unlocked(path);
+    mutator(&mut store);
+    let json = serde_json::to_string_pretty(&store)?;
+    crate::config::write_private_atomic_file(path, json.as_bytes())
+}

@@ -664,8 +664,27 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
         ));
     }
 
-    let trash_dir = home.join(".config").join("cage").join("trash").join(category);
+    let cage_dir = home.join(".config").join("cage");
+    let trash_root = cage_dir.join("trash");
+    let trash_dir = trash_root.join(category);
+    for dir in [&cage_dir, &trash_root, &trash_dir] {
+        if let Ok(m) = fs::symlink_metadata(dir) {
+            if m.file_type().is_symlink() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全拦截：回收站目录为符号链接 {}",
+                    dir.display()
+                )));
+            }
+        }
+    }
     fs::create_dir_all(&trash_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for dir in [&cage_dir, &trash_root, &trash_dir] {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
+    }
 
     let raw_name = path
         .file_name()
@@ -683,8 +702,20 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
         seq += 1;
     }
 
-    if fs::rename(path, &dest).is_ok() {
-        return Ok(dest);
+    match fs::rename(path, &dest) {
+        Ok(()) => return Ok(dest),
+        Err(err) => {
+            #[cfg(unix)]
+            let is_exdev = err.raw_os_error() == Some(libc::EXDEV);
+            #[cfg(not(unix))]
+            let is_exdev = false;
+            if !is_exdev {
+                return Err(CageError::Command(format!(
+                    "无法将 {} 移入回收站：{err}",
+                    path.display()
+                )));
+            }
+        }
     }
 
     // Cross-volume fallback (preserve macOS .app bundles & symlinks cleanly via /usr/bin/ditto, or cp -a -- on Linux)

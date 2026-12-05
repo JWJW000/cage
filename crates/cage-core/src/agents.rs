@@ -110,7 +110,7 @@ const AGENT_SPECS: &[AgentSpec] = &[
         skill_rel_dirs: &[".claude/skills"],
         rule_rel_paths: &[".claude/CLAUDE.md"],
         memory_rel_paths: &[".claude/projects", ".claude/CLAUDE.md"],
-        proc_needles: &["@anthropic-ai/claude-code", "/claude "],
+        proc_needles: &["@anthropic-ai/claude-code"],
         hook_agent_id: Some("claude"),
         summary: "Anthropic 终端编码代理（支持 PreToolUse 主动护栏与项目自动记忆）",
     },
@@ -245,7 +245,7 @@ const AGENT_SPECS: &[AgentSpec] = &[
         skill_rel_dirs: &[".dsh/skills"],
         rule_rel_paths: &[".dsh/prompt-inject.md"],
         memory_rel_paths: &[".dsh/prompt-inject.md", ".dsh/sessions"],
-        proc_needles: &["deepseek harness", "dsh"],
+        proc_needles: &["deepseek harness"],
         hook_agent_id: None,
         summary: "DeepSeek Harness 本地代理运行时（含提示词注入规则与会话）",
     },
@@ -508,7 +508,7 @@ pub fn discover_local_agents_with(
         None => return vec![],
     };
 
-    let running_cmds = collect_running_process_strings();
+    let running_procs = collect_running_processes();
 
     let mut agents = Vec::new();
 
@@ -538,10 +538,7 @@ pub fn discover_local_agents_with(
             continue;
         }
 
-        let running = spec.proc_needles.iter().any(|needle| {
-            let nl = needle.to_ascii_lowercase();
-            running_cmds.iter().any(|cmd| cmd.contains(&nl))
-        });
+        let running = is_agent_running(spec, &running_procs);
 
         let mcp_count = mcp_servers
             .iter()
@@ -683,8 +680,10 @@ fn find_cli_binary(home: &Path, bins: &[&str]) -> Option<PathBuf> {
     for bin in bins {
         for d in &search_dirs {
             let cand = d.join(bin);
-            if cand.is_file() {
-                return Some(cand);
+            if let Ok(meta) = fs::symlink_metadata(&cand) {
+                if is_cli_binary_entry(&cand, &meta) {
+                    return Some(cand);
+                }
             }
         }
     }
@@ -704,9 +703,12 @@ fn find_all_app_bundles_in(app_dirs: &[PathBuf], names: &[&str]) -> Vec<PathBuf>
     found
 }
 
-fn is_cli_binary_entry(meta: &fs::Metadata) -> bool {
+fn is_cli_binary_entry(path: &Path, meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
-        return true;
+        return match fs::metadata(path) {
+            Ok(target) => target.is_file(),
+            Err(_) => true,
+        };
     }
     if !meta.file_type().is_file() {
         return false;
@@ -729,7 +731,7 @@ fn find_all_cli_binaries_in(search_dirs: &[PathBuf], bins: &[&str]) -> Vec<PathB
         for d in search_dirs {
             let cand = d.join(bin);
             if let Ok(meta) = fs::symlink_metadata(&cand) {
-                if is_cli_binary_entry(&meta) && seen.insert(cand.clone()) {
+                if is_cli_binary_entry(&cand, &meta) && seen.insert(cand.clone()) {
                     found.push(cand);
                 }
             }
@@ -834,45 +836,86 @@ fn is_valid_brew_formula(formula: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
 }
 
-fn is_trusted_npm_prefix(prefix: &Path) -> bool {
+fn strip_prefix_platform(path: &Path, base: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = path.strip_prefix(base) {
+        return Some(rel.to_path_buf());
+    }
+    if cfg!(target_os = "macos") {
+        let p_comps: Vec<String> = path
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let b_comps: Vec<String> = base
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if p_comps.len() >= b_comps.len()
+            && p_comps
+                .iter()
+                .zip(b_comps.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            let mut rel = PathBuf::new();
+            for c in &p_comps[b_comps.len()..] {
+                rel.push(c);
+            }
+            return Some(rel);
+        }
+    }
+    None
+}
+
+fn has_no_symlink_components_under(base: &Path, rel: &Path) -> bool {
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn is_trusted_npm_prefix(prefix: &Path, home: &Path) -> bool {
     let s = prefix.to_string_lossy();
     if matches!(s.as_ref(), "/opt/homebrew" | "/usr/local") {
         return true;
     }
-    let comps: Vec<String> = prefix
+    let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let (base_root, rel) = if let Some(r) = strip_prefix_platform(prefix, &canon_home) {
+        (canon_home.as_path(), r)
+    } else if let Some(r) = strip_prefix_platform(prefix, home) {
+        (home, r)
+    } else {
+        return false;
+    };
+
+    let rel_comps: Vec<String> = rel
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    // Trusted user-managed Node/npm version managers under $HOME:
-    // ~/.nvm/versions/node/<ver>, ~/.volta/..., ~/.npm-global, ~/.local/share/fnm/..., ~/.asdf/installs/nodejs/<ver>, ~/.nodenv/versions/<ver>
-    if comps.len() >= 5 {
-        let tail4 = &comps[comps.len() - 4..];
-        if tail4[0] == ".nvm" && tail4[1] == "versions" && tail4[2] == "node" && !tail4[3].is_empty() {
-            return true;
+    let valid_ver = |v: &str| !v.is_empty() && v != "." && v != "..";
+
+    let layout_ok = match rel_comps.iter().map(|s| s.as_str()).collect::<Vec<_>>().as_slice() {
+        [".npm-global"] | [".pnpm-global"] => true,
+        [".nvm", "versions", "node", ver] => valid_ver(ver),
+        [".asdf", "installs", "nodejs", ver] => valid_ver(ver),
+        [".nodenv", "versions", ver] => valid_ver(ver),
+        [".volta", "tools", rest @ ..] => !rest.is_empty() && rest.iter().all(|s| valid_ver(s)),
+        [".fnm", "node-versions", ver, "installation"] => valid_ver(ver),
+        [".local", "share", "fnm", "node-versions", ver, "installation"] => valid_ver(ver),
+        ["Library", "Application Support", "fnm", "node-versions", ver, "installation"] => {
+            valid_ver(ver)
         }
-        if tail4[0] == ".asdf" && tail4[1] == "installs" && tail4[2] == "nodejs" && !tail4[3].is_empty() {
-            return true;
-        }
-    }
-    if comps.len() >= 4 {
-        let tail3 = &comps[comps.len() - 3..];
-        if tail3[0] == ".nodenv" && tail3[1] == "versions" && !tail3[2].is_empty() {
-            return true;
-        }
-        if tail3[0] == ".volta" && tail3[1] == "tools" {
-            return true;
-        }
-    }
-    if comps.last().is_some_and(|c| c == ".npm-global" || c == ".pnpm-global") {
-        return true;
-    }
-    if comps.windows(2).any(|w| w[0] == ".volta" || w[0] == ".fnm" || (w[0] == "fnm" && w[1] == "node-versions")) {
-        return true;
-    }
-    false
+        _ => false,
+    };
+
+    layout_ok && has_no_symlink_components_under(base_root, &rel)
 }
 
-fn extract_npm_package_from_path(real_path: &Path) -> Option<(PathBuf, String)> {
+fn extract_npm_package_from_path(real_path: &Path, home: &Path) -> Option<(PathBuf, String)> {
     let comps: Vec<String> = real_path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -896,7 +939,7 @@ fn extract_npm_package_from_path(real_path: &Path) -> Option<(PathBuf, String)> 
     } else {
         raw_prefix
     };
-    if !is_trusted_npm_prefix(&prefix) {
+    if !is_trusted_npm_prefix(&prefix, home) {
         return None;
     }
     let bin_npm = prefix.join("bin").join("npm");
@@ -975,30 +1018,40 @@ fn assert_safe_agent_target(path: &Path, home: &Path) -> Result<()> {
         )));
     }
 
-    // Reject symlinked ancestor directories between `home` and `path` so a symlinked parent
-    // (e.g. ~/.gemini -> /etc or ~/Documents) cannot redirect deletion of a child path.
-    let rel_under_home = path
-        .strip_prefix(home)
-        .ok()
-        .or_else(|| path.strip_prefix(&canon_home).ok());
-    if let Some(rel) = rel_under_home {
-        let base_root = if path.starts_with(home) {
-            home
+    // Reject symlinked ancestor directories for both $HOME (case-insensitive on macOS)
+    // and non-$HOME targets (allowing only macOS top-level OS symlinks /tmp, /var, /etc).
+    let (walk_base, walk_rel, allow_os_root_links) =
+        if let Some(rel) = strip_prefix_platform(path, home) {
+            (home.to_path_buf(), rel, false)
+        } else if let Some(rel) = strip_prefix_platform(path, &canon_home) {
+            (canon_home.clone(), rel, false)
         } else {
-            canon_home.as_path()
+            (
+                PathBuf::from("/"),
+                path.strip_prefix("/").unwrap_or(path).to_path_buf(),
+                cfg!(target_os = "macos"),
+            )
         };
-        let comps: Vec<_> = rel.components().collect();
-        if comps.len() > 1 {
-            let mut cur = base_root.to_path_buf();
-            for comp in &comps[..comps.len() - 1] {
-                cur.push(comp);
-                if let Ok(meta) = fs::symlink_metadata(&cur) {
-                    if meta.file_type().is_symlink() {
-                        return Err(CageError::SafetyBlocked(format!(
-                            "安全拦截：目标路径父目录为符号链接 {}",
-                            cur.display()
-                        )));
-                    }
+    let comps: Vec<_> = walk_rel.components().collect();
+    if comps.len() > 1 {
+        let mut cur = walk_base;
+        for (idx, comp) in comps[..comps.len() - 1].iter().enumerate() {
+            cur.push(comp);
+            if allow_os_root_links && idx == 0 {
+                let s = cur.to_string_lossy();
+                if s.eq_ignore_ascii_case("/tmp")
+                    || s.eq_ignore_ascii_case("/var")
+                    || s.eq_ignore_ascii_case("/etc")
+                {
+                    continue;
+                }
+            }
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "安全拦截：目标路径父目录为符号链接 {}",
+                        cur.display()
+                    )));
                 }
             }
         }
@@ -1032,11 +1085,8 @@ pub fn build_agent_uninstall_plan(agent_id: &str) -> Result<AgentUninstallPlan> 
         .iter()
         .find(|s| s.id == agent_id)
         .ok_or_else(|| CageError::NotFound(format!("未知的 Agent ID：{agent_id}")))?;
-    let running_cmds = collect_running_process_strings();
-    let running = spec.proc_needles.iter().any(|needle| {
-        let nl = needle.to_ascii_lowercase();
-        running_cmds.iter().any(|cmd| cmd.contains(&nl))
-    });
+    let running_procs = collect_running_processes();
+    let running = is_agent_running(spec, &running_procs);
     let app_dirs = vec![PathBuf::from("/Applications"), home.join("Applications")];
     let cli_dirs = default_cli_search_dirs(&home);
     let hooks = guard::list_agent_hooks();
@@ -1119,7 +1169,7 @@ fn build_agent_uninstall_plan_in(
             let is_symlink = sym_meta.file_type().is_symlink();
             let resolved = fs::canonicalize(&bin).unwrap_or_else(|_| bin.clone());
 
-            if let Some((_, pkg)) = extract_npm_package_from_path(&resolved) {
+            if let Some((_, pkg)) = extract_npm_package_from_path(&resolved, home) {
                 if seen_pkgs.insert(format!("npm:{pkg}")) {
                     program_items.push(UninstallActionItem {
                         kind: "npm_package".into(),
@@ -1174,11 +1224,16 @@ fn build_agent_uninstall_plan_in(
         // 4. Extra program version stores (e.g. ~/.local/share/claude, ~/.t3/bin)
         for rel in u_spec.extra_program_rel_paths {
             let p = home.join(rel);
-            if fs::symlink_metadata(&p).is_ok() {
-                let is_sym = fs::symlink_metadata(&p)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false);
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                let is_sym = meta.file_type().is_symlink();
                 let sz = if is_sym { 0 } else { mcp::path_size_bytes(&p) };
+                // Drop child CLI entries already covered by this parent directory (e.g. ~/.t3/bin/t3 under ~/.t3/bin).
+                if !is_sym && p.is_dir() {
+                    program_items.retain(|it| {
+                        it.kind != "cli_binary"
+                            || strip_prefix_platform(Path::new(&it.path), &p).is_none()
+                    });
+                }
                 program_items.push(UninstallActionItem {
                     kind: "cli_binary".into(),
                     label: format!("运行时版本目录 (~/{rel})"),
@@ -1267,6 +1322,28 @@ fn execute_agent_uninstall_in(
         targets.extend(plan.config_items.iter());
     }
 
+    // Deduplicate filesystem targets whose strict ancestor directory is also scheduled for removal
+    // (e.g. ~/.t3/bin when ~/.t3 is also being removed), avoiding double accounting and fragmented trash moves.
+    let dir_ancestors: Vec<PathBuf> = targets
+        .iter()
+        .filter(|it| {
+            !matches!(it.kind.as_str(), "guard_hook" | "npm_package" | "brew_package")
+                && !it.is_symlink
+        })
+        .map(|it| PathBuf::from(&it.path))
+        .collect();
+    targets.retain(|it| {
+        if matches!(it.kind.as_str(), "guard_hook" | "npm_package" | "brew_package") {
+            return true;
+        }
+        let p = Path::new(&it.path);
+        !dir_ancestors.iter().any(|anc| {
+            !paths_equal_platform(anc, p)
+                && strip_prefix_platform(p, anc)
+                    .is_some_and(|rel| rel.components().next().is_some())
+        })
+    });
+
     if targets.is_empty() {
         return Err(CageError::NotFound(format!(
             "{} 当前没有可卸载的目标项（如需清理残留配置目录，请开启「同时清理配置与记忆目录」）。",
@@ -1325,7 +1402,7 @@ fn execute_agent_uninstall_in(
             "npm_package" => {
                 let bin_path = PathBuf::from(&item.path);
                 let resolved = fs::canonicalize(&bin_path).unwrap_or_else(|_| bin_path.clone());
-                if let Some((npm_bin, pkg)) = extract_npm_package_from_path(&resolved) {
+                if let Some((npm_bin, pkg)) = extract_npm_package_from_path(&resolved, home) {
                     let cmd_bin = if npm_bin.is_file() {
                         npm_bin
                     } else if Path::new("/opt/homebrew/bin/npm").is_file() {
@@ -1335,22 +1412,24 @@ fn execute_agent_uninstall_in(
                     } else {
                         PathBuf::from("npm")
                     };
-                    let ok = Command::new(&cmd_bin)
-                        .args(["uninstall", "-g", "--", &pkg])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
+                    let mut cmd = Command::new(&cmd_bin);
+                    cmd.args(["uninstall", "-g", "--", &pkg]);
+                    if let Some(bin_dir) = cmd_bin.parent() {
+                        let existing_path = std::env::var_os("PATH").unwrap_or_default();
+                        let mut paths = vec![bin_dir.to_path_buf()];
+                        paths.extend(std::env::split_paths(&existing_path));
+                        if let Ok(joined) = std::env::join_paths(paths) {
+                            cmd.env("PATH", joined);
+                        }
+                    }
+                    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
                     if ok {
                         removed.push(format!("npm uninstall -g {pkg}"));
-                    } else if fs::symlink_metadata(&bin_path)
-                        .map(|m| m.file_type().is_symlink())
-                        .unwrap_or(false)
-                        && fs::remove_file(&bin_path).is_ok()
-                    {
-                        removed.push(format!("已移除软链 {}", item.path));
                     } else {
                         failed.push(format!("执行 npm uninstall -g {pkg} 失败"));
                     }
+                } else {
+                    failed.push(format!("安全拦截：无法解析受信任的 npm 包 {}", item.path));
                 }
             }
             "brew_package" => {
@@ -1374,6 +1453,8 @@ fn execute_agent_uninstall_in(
                     } else {
                         failed.push(format!("执行 brew uninstall {formula} 失败"));
                     }
+                } else {
+                    failed.push(format!("无法解析 Homebrew 公式 {}", item.path));
                 }
             }
             _ => {
@@ -1405,7 +1486,7 @@ fn execute_agent_uninstall_in(
         }
     }
 
-    let message = if failed.is_empty() {
+    let message = if failed.is_empty() && !removed.is_empty() {
         format!(
             "已完成「{}」卸载（处理 {} 项，已移入 Cage 回收站可随时恢复）。",
             plan.agent_name,
@@ -1420,10 +1501,14 @@ fn execute_agent_uninstall_in(
             failed.join("；")
         )
     } else {
+        let reason = if failed.is_empty() {
+            "未找到可执行的卸载项（目标可能已不存在）".to_string()
+        } else {
+            failed.join("；")
+        };
         return Err(CageError::Command(format!(
             "卸载「{}」失败：{}",
-            plan.agent_name,
-            failed.join("；")
+            plan.agent_name, reason
         )));
     };
 
@@ -1444,7 +1529,51 @@ fn execute_agent_uninstall_in(
     })
 }
 
-fn collect_running_process_strings() -> Vec<String> {
+#[derive(Debug, Clone)]
+struct RunningProc {
+    name: String,
+    argv: Vec<String>,
+    full_cmd: String,
+}
+
+fn is_agent_running(spec: &AgentSpec, procs: &[RunningProc]) -> bool {
+    procs.iter().any(|p| proc_matches_agent(p, spec))
+}
+
+fn proc_matches_agent(proc: &RunningProc, spec: &AgentSpec) -> bool {
+    let argv0 = proc.argv.first().map(|s| s.as_str()).unwrap_or("");
+    let argv0_base = argv0.rsplit('/').next().unwrap_or("");
+    let in_app_bundle = argv0.contains(".app/contents/macos/");
+    let matches_own_app = spec
+        .app_names
+        .iter()
+        .any(|a| argv0.contains(&a.to_ascii_lowercase()));
+
+    if !spec.cli_bins.is_empty() && (!in_app_bundle || matches_own_app) {
+        for bin in spec.cli_bins {
+            let bl = bin.to_ascii_lowercase();
+            if argv0_base == bl || (argv0.is_empty() && proc.name == bl) {
+                return true;
+            }
+            // Also detect script wrappers like `node /opt/homebrew/bin/<bin>`
+            if matches!(argv0_base, "node" | "bun" | "deno" | "python" | "python3" | "ruby") {
+                if let Some(arg1) = proc.argv.get(1) {
+                    let arg1_base = arg1.rsplit('/').next().unwrap_or("");
+                    if arg1_base == bl {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    spec.proc_needles.iter().any(|needle| {
+        let nl = needle.to_ascii_lowercase();
+        proc.full_cmd.contains(&nl)
+    })
+}
+
+fn collect_running_processes() -> Vec<RunningProc> {
     let mut sys = System::new();
     let refresh = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
@@ -1456,16 +1585,18 @@ fn collect_running_process_strings() -> Vec<String> {
         if name == "cage" || name == "cage-desktop" || name == "cursoruiviewservice" {
             continue;
         }
-        let cmd = proc_info
+        let argv: Vec<String> = proc_info
             .cmd()
             .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
-        let line = format!("{name} {cmd}");
-        if seen.insert(line.clone()) {
-            out.push(line);
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let full_cmd = format!("{name} {}", argv.join(" "));
+        if seen.insert(full_cmd.clone()) {
+            out.push(RunningProc {
+                name,
+                argv,
+                full_cmd,
+            });
         }
     }
     out
@@ -1529,23 +1660,102 @@ mod tests {
 
     #[test]
     fn extracts_npm_and_brew_packages_from_resolved_paths() {
+        let home = Path::new("/Users/dev");
         let scoped = Path::new("/Users/dev/.nvm/versions/node/v22.23.2/lib/node_modules/@openai/codex/bin/codex.js");
-        let (npm_bin, pkg) = extract_npm_package_from_path(scoped).unwrap();
+        let (npm_bin, pkg) = extract_npm_package_from_path(scoped, home).unwrap();
         assert_eq!(pkg, "@openai/codex");
         assert_eq!(npm_bin, PathBuf::from("/Users/dev/.nvm/versions/node/v22.23.2/bin/npm"));
 
         let unscoped = Path::new("/opt/homebrew/lib/node_modules/opencode-cli/bin.js");
-        let (_, pkg2) = extract_npm_package_from_path(unscoped).unwrap();
+        let (_, pkg2) = extract_npm_package_from_path(unscoped, home).unwrap();
         assert_eq!(pkg2, "opencode-cli");
 
         let brew = Path::new("/opt/homebrew/Cellar/aider/0.82.0/bin/aider");
         assert_eq!(extract_brew_formula_from_path(brew).as_deref(), Some("aider"));
 
-        // Reject untrusted directories and malicious flag/package names
-        assert!(extract_npm_package_from_path(Path::new("/tmp/evil/lib/node_modules/pkg/bin.js")).is_none());
-        assert!(extract_npm_package_from_path(Path::new("/opt/homebrew/lib/node_modules/--evil/bin.js")).is_none());
+        // Reject untrusted directories (including spoofed .npm-global/.volta/.nvm outside $HOME) and malicious package names
+        assert!(extract_npm_package_from_path(Path::new("/tmp/evil/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_from_path(Path::new("/tmp/untrusted/.npm-global/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_from_path(Path::new("/tmp/repo/.volta/x/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_from_path(Path::new("/Users/other/.nvm/versions/node/v22/lib/node_modules/pkg/bin.js"), home).is_none());
+        assert!(extract_npm_package_from_path(Path::new("/opt/homebrew/lib/node_modules/--evil/bin.js"), home).is_none());
         assert!(extract_brew_formula_from_path(Path::new("/tmp/Cellar/aider/1.0/bin/aider")).is_none());
         assert!(extract_brew_formula_from_path(Path::new("/opt/homebrew/Cellar/--force/1.0/bin/x")).is_none());
+    }
+
+    #[test]
+    fn process_matching_avoids_dsh_handshake_false_positive_and_detects_bare_claude() {
+        let dsh_spec = AGENT_SPECS.iter().find(|s| s.id == "deepseek-harness").unwrap();
+        let claude_spec = AGENT_SPECS.iter().find(|s| s.id == "claude").unwrap();
+        let claude_desktop_spec = AGENT_SPECS.iter().find(|s| s.id == "claude-desktop").unwrap();
+
+        let crashpad = RunningProc {
+            name: "chrome_crashpad_handler".into(),
+            argv: vec![
+                "/applications/google chrome.app/contents/frameworks/crashpad_handler".into(),
+                "--handshake-fd=9".into(),
+            ],
+            full_cmd: "chrome_crashpad_handler /applications/google chrome.app/... --handshake-fd=9".into(),
+        };
+        assert!(!proc_matches_agent(&crashpad, dsh_spec), "crashpad --handshake-fd must not match deepseek-harness");
+
+        let bare_dsh = RunningProc {
+            name: "dsh".into(),
+            argv: vec!["/users/dev/.local/bin/dsh".into()],
+            full_cmd: "dsh /users/dev/.local/bin/dsh".into(),
+        };
+        assert!(proc_matches_agent(&bare_dsh, dsh_spec));
+
+        let bare_claude = RunningProc {
+            name: "claude".into(),
+            argv: vec!["/users/dev/.local/bin/claude".into()],
+            full_cmd: "claude /users/dev/.local/bin/claude".into(),
+        };
+        assert!(proc_matches_agent(&bare_claude, claude_spec), "bare claude CLI must be detected as running");
+        assert!(!proc_matches_agent(&bare_claude, claude_desktop_spec));
+
+        let desktop_claude = RunningProc {
+            name: "claude".into(),
+            argv: vec!["/applications/claude.app/contents/macos/claude".into()],
+            full_cmd: "claude /applications/claude.app/contents/macos/claude".into(),
+        };
+        assert!(proc_matches_agent(&desktop_claude, claude_desktop_spec));
+        assert!(!proc_matches_agent(&desktop_claude, claude_spec), "Claude Desktop must not trigger Claude Code CLI");
+    }
+
+    #[test]
+    fn cli_finder_rejects_directory_symlinks_and_t3code_does_not_double_count() {
+        let root = std::env::temp_dir().join(format!("cage_agent_unit9a1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fake_home = root.join("home");
+        let t3_bin = fake_home.join(".t3/bin");
+        fs::create_dir_all(&t3_bin).unwrap();
+        let t3_exe = t3_bin.join("t3");
+        fs::write(&t3_exe, "#!/bin/sh\necho hi\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&t3_exe, fs::Permissions::from_mode(0o755)).unwrap();
+            let dir_target = root.join("some_dir");
+            fs::create_dir_all(&dir_target).unwrap();
+            std::os::unix::fs::symlink(&dir_target, t3_bin.join("claude")).unwrap();
+        }
+        assert!(
+            find_all_cli_binaries_in(std::slice::from_ref(&t3_bin), &["claude"]).is_empty(),
+            "symlink to directory must not be treated as CLI binary"
+        );
+        let t3_spec = AGENT_SPECS.iter().find(|s| s.id == "t3code").unwrap();
+        let plan = build_agent_uninstall_plan_in(
+            t3_spec,
+            &fake_home,
+            &[],
+            std::slice::from_ref(&t3_bin),
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(plan.program_items.len(), 1, "t3/bin should collapse child t3/bin/t3: {:?}", plan.program_items);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

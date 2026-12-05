@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FolderOpen, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type {
@@ -38,22 +38,31 @@ export function WorkspaceDietCard({
   const [dietAgent, setDietAgent] = useState<string>("all");
   const [dietDetailTab, setDietDetailTab] = useState<"instructions" | "mcp" | "files">("instructions");
   const [applyingIgnore, setApplyingIgnore] = useState(false);
+  const projectRef = useRef(detail.summary.path);
+  projectRef.current = detail.summary.path;
+  const dietSeqRef = useRef(0);
 
   useEffect(() => {
+    dietSeqRef.current += 1;
+    setDietLoading(false);
     setDietReport(null);
     setDietAgent("all");
   }, [selectedProjectPath]);
 
   useEffect(() => {
     if (detail.summary.is_global) return;
+    const targetPath = detail.summary.path;
+    const seq = ++dietSeqRef.current;
     let cancelled = false;
     setDietLoading(true);
-    onAnalyzeContextDiet(detail.summary.path)
+    onAnalyzeContextDiet(targetPath)
       .then((res) => {
-        if (!cancelled && res) setDietReport(res);
+        if (!cancelled && dietSeqRef.current === seq && projectRef.current === targetPath && res) {
+          setDietReport(res);
+        }
       })
       .finally(() => {
-        if (!cancelled) setDietLoading(false);
+        if (!cancelled && dietSeqRef.current === seq) setDietLoading(false);
       });
     return () => {
       cancelled = true;
@@ -91,17 +100,25 @@ export function WorkspaceDietCard({
                   className="btn primary sm"
                   disabled={applyingIgnore}
                   onClick={async () => {
+                    const targetPath = detail.summary.path;
+                    const seq = ++dietSeqRef.current;
                     setApplyingIgnore(true);
                     try {
                       await onApplyClaudeIgnoreDiet(
-                        detail.summary.path,
+                        targetPath,
                         dietReport.suggested_claudeignore_patterns
                       );
                       const refreshed = await onAnalyzeContextDiet(
-                        detail.summary.path,
+                        targetPath,
                         dietAgent === "all" ? null : dietAgent
                       );
-                      if (refreshed) setDietReport(refreshed);
+                      if (
+                        dietSeqRef.current === seq &&
+                        projectRef.current === targetPath &&
+                        refreshed
+                      ) {
+                        setDietReport(refreshed);
+                      }
                     } finally {
                       setApplyingIgnore(false);
                     }
@@ -117,15 +134,19 @@ export function WorkspaceDietCard({
               className="btn sm"
               disabled={dietLoading}
               onClick={async () => {
+                const targetPath = detail.summary.path;
+                const seq = ++dietSeqRef.current;
                 setDietLoading(true);
                 try {
                   const res = await onAnalyzeContextDiet(
-                    detail.summary.path,
+                    targetPath,
                     dietAgent === "all" ? null : dietAgent
                   );
-                  if (res) setDietReport(res);
+                  if (dietSeqRef.current === seq && projectRef.current === targetPath && res) {
+                    setDietReport(res);
+                  }
                 } finally {
-                  setDietLoading(false);
+                  if (dietSeqRef.current === seq) setDietLoading(false);
                 }
               }}
             >
@@ -140,16 +161,20 @@ export function WorkspaceDietCard({
           <SegmentedControl<string>
             value={dietAgent}
             onChange={async (next) => {
+              const targetPath = detail.summary.path;
+              const seq = ++dietSeqRef.current;
               setDietAgent(next);
               setDietLoading(true);
               try {
                 const res = await onAnalyzeContextDiet(
-                  detail.summary.path,
+                  targetPath,
                   next === "all" ? null : next
                 );
-                if (res) setDietReport(res);
+                if (dietSeqRef.current === seq && projectRef.current === targetPath && res) {
+                  setDietReport(res);
+                }
               } finally {
-                setDietLoading(false);
+                if (dietSeqRef.current === seq) setDietLoading(false);
               }
             }}
             options={[
@@ -178,16 +203,20 @@ export function WorkspaceDietCard({
                 className="btn ghost sm"
                 style={{ border: "1px solid var(--border-subtle)" }}
                 onClick={async () => {
+                  const targetPath = detail.summary.path;
+                  const seq = ++dietSeqRef.current;
                   setDietAgent(ag.agent_id);
                   setDietLoading(true);
                   try {
                     const res = await onAnalyzeContextDiet(
-                      detail.summary.path,
+                      targetPath,
                       ag.agent_id
                     );
-                    if (res) setDietReport(res);
+                    if (dietSeqRef.current === seq && projectRef.current === targetPath && res) {
+                      setDietReport(res);
+                    }
                   } finally {
-                    setDietLoading(false);
+                    if (dietSeqRef.current === seq) setDietLoading(false);
                   }
                 }}
               >

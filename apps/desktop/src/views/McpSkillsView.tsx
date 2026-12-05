@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type { ManagedMcpServer, McpPinDiffReport, McpProbeResult } from "../types";
 import { AgentDetailDrawer } from "./mcp/AgentDetailDrawer";
@@ -55,6 +55,9 @@ export function McpSkillsView({
   const [internalSubTab, setInternalSubTab] = useState<McpSubTab>("agents");
   const subTab = controlledSubTab ?? internalSubTab;
   const setSubTab = (next: McpSubTab) => {
+    pinDiffSeqRef.current += 1;
+    setLoadingPinDiff(null);
+    setActivePinDiff(null);
     setInternalSubTab(next);
     onSubTabChange?.(next);
   };
@@ -80,24 +83,29 @@ export function McpSkillsView({
   const [selected, setSelected] = useState<SelectedMcpItem | null>(null);
   const [activePinDiff, setActivePinDiff] = useState<McpPinDiffReport | null>(null);
   const [loadingPinDiff, setLoadingPinDiff] = useState<string | null>(null);
+  const pinDiffSeqRef = useRef(0);
 
   const selectItem = (next: SelectedMcpItem | null) => {
+    pinDiffSeqRef.current += 1;
+    setLoadingPinDiff(null);
     setActivePinDiff(null);
     setSelected(next);
   };
 
   const openPinDiff = async (srv: ManagedMcpServer) => {
     if (!onDiffMcpPin) return;
+    const seq = ++pinDiffSeqRef.current;
     const key = `${srv.source_id}::${srv.name}`;
     setLoadingPinDiff(key);
     try {
       const rep = await onDiffMcpPin(srv.name, srv.source_id);
+      if (pinDiffSeqRef.current !== seq) return;
       if (rep) {
         setSelected(null);
         setActivePinDiff(rep);
       }
     } finally {
-      setLoadingPinDiff(null);
+      if (pinDiffSeqRef.current === seq) setLoadingPinDiff(null);
     }
   };
 
@@ -264,7 +272,11 @@ export function McpSkillsView({
 
       <PinDiffDrawer
         activePinDiff={activePinDiff}
-        onClose={() => setActivePinDiff(null)}
+        onClose={() => {
+          pinDiffSeqRef.current += 1;
+          setLoadingPinDiff(null);
+          setActivePinDiff(null);
+        }}
       />
     </div>
   );

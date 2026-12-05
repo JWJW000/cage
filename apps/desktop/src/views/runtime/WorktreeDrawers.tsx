@@ -48,12 +48,13 @@ export function WorktreeDiffDrawer({
   });
   const [commitMessage, setCommitMessage] = useState("");
   const [committingWt, setCommittingWt] = useState(false);
+  const [discardingWt, setDiscardingWt] = useState(false);
   const [confirmDiscardTarget, setConfirmDiscardTarget] = useState<string | null>(null);
 
   if (!open || !activeDiff) return null;
 
   const handleCommit = async () => {
-    if (!onCommitWorktree || committingWt || !commitMessage.trim()) return;
+    if (!onCommitWorktree || committingWt || discardingWt || !commitMessage.trim()) return;
     setCommittingWt(true);
     try {
       const res = await onCommitWorktree(
@@ -163,19 +164,26 @@ export function WorktreeDiffDrawer({
                           <button
                             type="button"
                             className="btn danger sm"
+                            disabled={discardingWt || committingWt}
                             onClick={async () => {
-                              const res = await onDiscardWorktreeChanges(
-                                activeDiff.worktree_path,
-                                [file.path]
-                              );
-                              if (res?.ok && onInspectWorktreeDiff) {
-                                const next = await onInspectWorktreeDiff(activeDiff.worktree_path);
-                                if (next) onUpdateDiff(next);
+                              if (discardingWt || committingWt) return;
+                              setDiscardingWt(true);
+                              try {
+                                const res = await onDiscardWorktreeChanges(
+                                  activeDiff.worktree_path,
+                                  [file.path]
+                                );
+                                if (res?.ok && onInspectWorktreeDiff) {
+                                  const next = await onInspectWorktreeDiff(activeDiff.worktree_path);
+                                  if (next) onUpdateDiff(next);
+                                }
+                                if (res?.ok) setConfirmDiscardTarget(null);
+                              } finally {
+                                setDiscardingWt(false);
                               }
-                              setConfirmDiscardTarget(null);
                             }}
                           >
-                            确认丢弃
+                            {discardingWt ? "丢弃中" : "确认丢弃"}
                           </button>
                           <button
                             type="button"
@@ -247,7 +255,7 @@ export function WorktreeDiffDrawer({
             <button
               type="button"
               className="btn primary sm"
-              disabled={committingWt || !commitMessage.trim()}
+              disabled={committingWt || discardingWt || !commitMessage.trim()}
               onClick={() => void handleCommit()}
             >
               {committingWt ? "提交中..." : "预检并提交"}
@@ -259,16 +267,23 @@ export function WorktreeDiffDrawer({
                 <button
                   type="button"
                   className="btn danger sm"
+                  disabled={discardingWt || committingWt}
                   onClick={async () => {
-                    const res = await onDiscardWorktreeChanges(activeDiff.worktree_path, []);
-                    if (res?.ok && onInspectWorktreeDiff) {
-                      const next = await onInspectWorktreeDiff(activeDiff.worktree_path);
-                      if (next) onUpdateDiff(next);
+                    if (discardingWt || committingWt) return;
+                    setDiscardingWt(true);
+                    try {
+                      const res = await onDiscardWorktreeChanges(activeDiff.worktree_path, []);
+                      if (res?.ok && onInspectWorktreeDiff) {
+                        const next = await onInspectWorktreeDiff(activeDiff.worktree_path);
+                        if (next) onUpdateDiff(next);
+                      }
+                      if (res?.ok) setConfirmDiscardTarget(null);
+                    } finally {
+                      setDiscardingWt(false);
                     }
-                    setConfirmDiscardTarget(null);
                   }}
                 >
-                  确认丢弃
+                  {discardingWt ? "丢弃中" : "确认丢弃"}
                 </button>
                 <button
                   type="button"
@@ -342,6 +357,7 @@ export function CreateWorktreeDrawer({
   }, [createRepoPath, repoOptions]);
 
   useEffect(() => {
+    setCreateRepoTrust(null);
     if (!open || !createRepoPath || !onAuditRepoTrust) return;
     let cancelled = false;
     onAuditRepoTrust(createRepoPath).then((rep) => {

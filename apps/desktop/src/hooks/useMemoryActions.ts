@@ -208,11 +208,11 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       dryRun: boolean,
       expectedOldLine?: string | null,
       expectedFileSha256?: string | null
-    ) => {
+    ): Promise<boolean> => {
       if (IS_DEMO) {
         if (dryRun) {
           showToast(`预览：将删除第 ${lineNumber} 行`, "info");
-          return;
+          return true;
         }
         if (memoryDetail) {
           const uid = `undo-demo-${Date.now().toString(36)}`;
@@ -240,7 +240,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           setMemoryDetail(next);
           showToast(`已删除第 ${lineNumber} 行`, "ok", uid);
         }
-        return;
+        return true;
       }
       const targetProj = selectedProjectPath;
       try {
@@ -257,8 +257,10 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           await loadProjectMemory(targetProj, true);
           await refresh(true);
         }
+        return true;
       } catch (e) {
         showToast(`删除行失败：${String(e)}`, "err");
+        return false;
       }
     },
     [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]

@@ -84,6 +84,14 @@ export function GuardSandboxPanel({
     () => (status.config.auto_checkpoint_mode ?? "risky") !== "off"
   );
   const [confirmDeletePresetName, setConfirmDeletePresetName] = useState<string | null>(null);
+  const [deletingPresetName, setDeletingPresetName] = useState<string | null>(null);
+  const [savingPreset, setSavingPreset] = useState(false);
+
+  const parseAllowWriteDraft = (raw: string) =>
+    raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
 
   useEffect(() => {
     const t = window.setTimeout(() => setDebouncedExtraWrite(extraWriteDraft), 300);
@@ -91,11 +99,7 @@ export function GuardSandboxPanel({
   }, [extraWriteDraft]);
 
   const parsedAllowWrite = useMemo(
-    () =>
-      debouncedExtraWrite
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
+    () => parseAllowWriteDraft(debouncedExtraWrite),
     [debouncedExtraWrite]
   );
 
@@ -108,7 +112,7 @@ export function GuardSandboxPanel({
       sandboxProfile === "review" ? [] : parsedAllowWrite,
       activePassEnv
     ).then((p) => {
-      if (!cancelled && p) setSandboxPreview(p);
+      if (!cancelled) setSandboxPreview(p);
     });
     return () => {
       cancelled = true;
@@ -116,6 +120,7 @@ export function GuardSandboxPanel({
   }, [sandboxProfile, selectedWorkspace, envPolicy, parsedAllowWrite, activePassEnv, onPreviewSandbox]);
 
   useEffect(() => {
+    setRepoTrust(null);
     if (!selectedWorkspace || !onAuditRepoTrust) return;
     let cancelled = false;
     onAuditRepoTrust(selectedWorkspace).then((rep) => {
@@ -215,6 +220,8 @@ export function GuardSandboxPanel({
               onClick={async () => {
                 const ws = selectedWorkspace || sandboxPreview?.workspace || "";
                 if (!ws) return;
+                const immediateAllowWrite =
+                  sandboxProfile === "review" ? [] : parseAllowWriteDraft(extraWriteDraft);
                 setLaunchingSandbox(true);
                 try {
                   await onLaunchSandboxTerminal(
@@ -222,7 +229,7 @@ export function GuardSandboxPanel({
                     ws,
                     sandboxAgent,
                     envPolicy,
-                    sandboxProfile === "review" ? [] : parsedAllowWrite,
+                    immediateAllowWrite,
                     sandboxTerminal,
                     activePassEnv,
                     sandboxAutoCheckpoint
@@ -368,12 +375,18 @@ export function GuardSandboxPanel({
                           type="button"
                           className="btn danger sm"
                           style={{ height: 22, padding: "0 6px", fontSize: 10.5 }}
+                          disabled={deletingPresetName !== null}
                           onClick={async () => {
-                            await onDeleteLaunchPreset(p.name);
-                            setConfirmDeletePresetName(null);
+                            setDeletingPresetName(p.name);
+                            try {
+                              await onDeleteLaunchPreset(p.name);
+                              setConfirmDeletePresetName(null);
+                            } finally {
+                              setDeletingPresetName(null);
+                            }
                           }}
                         >
-                          确认
+                          {deletingPresetName === p.name ? "删除中" : "确认"}
                         </button>
                         <button
                           type="button"
@@ -411,24 +424,32 @@ export function GuardSandboxPanel({
               <button
                 type="button"
                 className="btn sm"
-                disabled={!presetNameDraft.trim()}
+                disabled={savingPreset || !presetNameDraft.trim()}
                 onClick={async () => {
-                  const ok = await onUpsertLaunchPreset({
-                    name: presetNameDraft.trim(),
-                    agent: sandboxAgent,
-                    sandbox_profile: sandboxProfile,
-                    env_policy: envPolicy,
-                    terminal_id: sandboxTerminal,
-                    allow_write: sandboxProfile === "review" ? [] : parsedAllowWrite,
-                    pass_env: activePassEnv,
-                    prompt_prefix: "",
-                  });
-                  if (ok !== false) {
-                    setPresetNameDraft("");
+                  if (savingPreset) return;
+                  const immediateAllowWrite =
+                    sandboxProfile === "review" ? [] : parseAllowWriteDraft(extraWriteDraft);
+                  setSavingPreset(true);
+                  try {
+                    const ok = await onUpsertLaunchPreset({
+                      name: presetNameDraft.trim(),
+                      agent: sandboxAgent,
+                      sandbox_profile: sandboxProfile,
+                      env_policy: envPolicy,
+                      terminal_id: sandboxTerminal,
+                      allow_write: immediateAllowWrite,
+                      pass_env: activePassEnv,
+                      prompt_prefix: "",
+                    });
+                    if (ok !== false) {
+                      setPresetNameDraft("");
+                    }
+                  } finally {
+                    setSavingPreset(false);
                   }
                 }}
               >
-                保存为预设
+                {savingPreset ? "保存中" : "保存为预设"}
               </button>
             </div>
           )}

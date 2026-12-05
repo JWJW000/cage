@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Wand2 } from "lucide-react";
 import type { MemoryFact, MemoryMutationResult, ProjectMemoryDetail } from "../../types";
 import { STATUS_META, type ConflictPreviewState } from "./shared";
@@ -31,8 +31,13 @@ export function MemoryDriftTab({
 }: Props) {
   const [conflictPreview, setConflictPreview] = useState<ConflictPreviewState | null>(null);
   const [resolvingConflict, setResolvingConflict] = useState(false);
+  const projectRef = useRef(selectedProjectPath);
+  projectRef.current = selectedProjectPath;
+  const conflictSeqRef = useRef(0);
 
   useEffect(() => {
+    conflictSeqRef.current += 1;
+    setResolvingConflict(false);
     setConflictPreview(null);
   }, [selectedProjectPath]);
 
@@ -43,9 +48,12 @@ export function MemoryDriftTab({
     winnerLabel: string,
     loserLabel: string
   ) => {
+    const seq = ++conflictSeqRef.current;
+    const targetProject = selectedProjectPath;
     setResolvingConflict(true);
     try {
       const res = await onResolveConflict(winnerFactId, loserFactId, null, true);
+      if (conflictSeqRef.current !== seq || projectRef.current !== targetProject) return;
       if (res && res.diffs.length > 0) {
         setConflictPreview({
           conflictId,
@@ -58,7 +66,7 @@ export function MemoryDriftTab({
         });
       }
     } finally {
-      setResolvingConflict(false);
+      if (conflictSeqRef.current === seq) setResolvingConflict(false);
     }
   };
 
@@ -66,6 +74,8 @@ export function MemoryDriftTab({
     if (!conflictPreview) return;
     const nextLine = conflictPreview.customLine.replace(/[\r\n]+/g, " ").trimEnd();
     if (!nextLine.trim()) return;
+    const seq = ++conflictSeqRef.current;
+    const targetProject = selectedProjectPath;
     setResolvingConflict(true);
     try {
       const res = await onResolveConflict(
@@ -74,11 +84,11 @@ export function MemoryDriftTab({
         nextLine,
         false
       );
-      if (res?.ok) {
+      if (conflictSeqRef.current === seq && projectRef.current === targetProject && res?.ok) {
         setConflictPreview(null);
       }
     } finally {
-      setResolvingConflict(false);
+      if (conflictSeqRef.current === seq) setResolvingConflict(false);
     }
   };
 

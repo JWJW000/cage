@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { GitCommitHorizontal, RefreshCw } from "lucide-react";
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
@@ -42,11 +42,25 @@ export function GuardGitGatePanel({
   const [togglingGateHook, setTogglingGateHook] = useState(false);
   const [confirmUninstallGitHook, setConfirmUninstallGitHook] = useState(false);
 
+  const workspaceRef = useRef(selectedWorkspace);
+  workspaceRef.current = selectedWorkspace;
+  const scanSeqRef = useRef(0);
+  const hookSeqRef = useRef(0);
+
   useEffect(() => {
+    scanSeqRef.current += 1;
+    hookSeqRef.current += 1;
+    setGateReport(null);
+    setScopedSecretsReport(null);
+    setGateHookStatus(null);
+    setConfirmUninstallGitHook(false);
+    setRunningGate(false);
+    setTogglingGateHook(false);
     if (!selectedWorkspace || !onGetPreCommitHookStatus) return;
     let cancelled = false;
+    const seq = ++hookSeqRef.current;
     onGetPreCommitHookStatus(selectedWorkspace).then((st) => {
-      if (!cancelled) setGateHookStatus(st);
+      if (!cancelled && hookSeqRef.current === seq) setGateHookStatus(st);
     });
     return () => {
       cancelled = true;
@@ -86,11 +100,15 @@ export function GuardGitGatePanel({
               onChange={async (next) => {
                 setDiffScope(next);
                 if (selectedWorkspace && onScanStagedSecrets) {
+                  const targetWs = selectedWorkspace;
+                  const seq = ++scanSeqRef.current;
                   const rep = await onScanStagedSecrets(
-                    selectedWorkspace,
+                    targetWs,
                     next === "staged" ? undefined : next
                   );
-                  if (rep) setScopedSecretsReport(rep);
+                  if (scanSeqRef.current === seq && workspaceRef.current === targetWs && rep) {
+                    setScopedSecretsReport(rep);
+                  }
                 }
               }}
               options={[
@@ -132,13 +150,17 @@ export function GuardGitGatePanel({
                       disabled={togglingGateHook || !selectedWorkspace}
                       onClick={async () => {
                         if (!selectedWorkspace) return;
+                        const targetWs = selectedWorkspace;
+                        const seq = ++hookSeqRef.current;
                         setTogglingGateHook(true);
                         try {
-                          const next = await onTogglePreCommitHook(selectedWorkspace, true);
-                          if (next) setGateHookStatus(next);
-                          setConfirmUninstallGitHook(false);
+                          const next = await onTogglePreCommitHook(targetWs, true);
+                          if (hookSeqRef.current === seq && workspaceRef.current === targetWs) {
+                            if (next) setGateHookStatus(next);
+                            setConfirmUninstallGitHook(false);
+                          }
                         } finally {
-                          setTogglingGateHook(false);
+                          if (hookSeqRef.current === seq) setTogglingGateHook(false);
                         }
                       }}
                     >
@@ -169,12 +191,16 @@ export function GuardGitGatePanel({
                   disabled={togglingGateHook || !selectedWorkspace}
                   onClick={async () => {
                     if (!selectedWorkspace) return;
+                    const targetWs = selectedWorkspace;
+                    const seq = ++hookSeqRef.current;
                     setTogglingGateHook(true);
                     try {
-                      const next = await onTogglePreCommitHook(selectedWorkspace, false);
-                      if (next) setGateHookStatus(next);
+                      const next = await onTogglePreCommitHook(targetWs, false);
+                      if (hookSeqRef.current === seq && workspaceRef.current === targetWs && next) {
+                        setGateHookStatus(next);
+                      }
                     } finally {
-                      setTogglingGateHook(false);
+                      if (hookSeqRef.current === seq) setTogglingGateHook(false);
                     }
                   }}
                 >
@@ -187,21 +213,24 @@ export function GuardGitGatePanel({
               disabled={runningGate || !selectedWorkspace}
               onClick={async () => {
                 if (!selectedWorkspace) return;
+                const targetWs = selectedWorkspace;
+                const seq = ++scanSeqRef.current;
                 setRunningGate(true);
                 try {
                   const [rep, scoped] = await Promise.all([
-                    onRunPreCommitGate(selectedWorkspace),
+                    onRunPreCommitGate(targetWs),
                     onScanStagedSecrets
                       ? onScanStagedSecrets(
-                          selectedWorkspace,
+                          targetWs,
                           diffScope === "staged" ? undefined : diffScope
                         )
                       : Promise.resolve(null),
                   ]);
+                  if (scanSeqRef.current !== seq || workspaceRef.current !== targetWs) return;
                   if (rep) setGateReport(rep);
                   if (scoped) setScopedSecretsReport(scoped);
                 } finally {
-                  setRunningGate(false);
+                  if (scanSeqRef.current === seq) setRunningGate(false);
                 }
               }}
             >

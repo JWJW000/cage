@@ -55,6 +55,8 @@ export function RuntimeProcessesSection({
 }: Props) {
   const [confirmPort, setConfirmPort] = useState<number | null>(null);
   const [confirmDockerPrune, setConfirmDockerPrune] = useState(false);
+  const [pruningDocker, setPruningDocker] = useState(false);
+  const [busyContainerId, setBusyContainerId] = useState<string | null>(null);
   const [confirmOrphanPid, setConfirmOrphanPid] = useState<number | null>(null);
   const [confirmBatchOrphans, setConfirmBatchOrphans] = useState(false);
 
@@ -243,12 +245,19 @@ export function RuntimeProcessesSection({
                   <button
                     type="button"
                     className="btn danger sm"
-                    onClick={() => {
-                      setConfirmDockerPrune(false);
-                      onDockerPrune();
+                    disabled={pruningDocker}
+                    onClick={async () => {
+                      if (pruningDocker) return;
+                      setPruningDocker(true);
+                      try {
+                        await onDockerPrune();
+                        setConfirmDockerPrune(false);
+                      } finally {
+                        setPruningDocker(false);
+                      }
                     }}
                   >
-                    确认清理
+                    {pruningDocker ? "清理中" : "确认清理"}
                   </button>
                 </div>
               ) : (
@@ -302,15 +311,53 @@ export function RuntimeProcessesSection({
                       >
                         {running ? (
                           <>
-                            <button className="icon-btn" title="重启容器" onClick={() => onDockerAction(c.id, "restart")}>
+                            <button
+                              className="icon-btn"
+                              title="重启容器"
+                              disabled={busyContainerId === c.id}
+                              onClick={async () => {
+                                setBusyContainerId(c.id);
+                                try {
+                                  await onDockerAction(c.id, "restart");
+                                } finally {
+                                  setBusyContainerId(null);
+                                }
+                              }}
+                            >
                               <RotateCw size={13} />
                             </button>
-                            <button className="icon-btn" style={{ color: "var(--coral)" }} title="停止容器" onClick={() => onDockerAction(c.id, "stop")}>
+                            <button
+                              className="icon-btn"
+                              style={{ color: "var(--coral)" }}
+                              title="停止容器"
+                              disabled={busyContainerId === c.id}
+                              onClick={async () => {
+                                setBusyContainerId(c.id);
+                                try {
+                                  await onDockerAction(c.id, "stop");
+                                } finally {
+                                  setBusyContainerId(null);
+                                }
+                              }}
+                            >
                               <Square size={12} />
                             </button>
                           </>
                         ) : (
-                          <button className="icon-btn" style={{ color: "var(--emerald)" }} title="启动容器" onClick={() => onDockerAction(c.id, "start")}>
+                          <button
+                            className="icon-btn"
+                            style={{ color: "var(--emerald)" }}
+                            title="启动容器"
+                            disabled={busyContainerId === c.id}
+                            onClick={async () => {
+                              setBusyContainerId(c.id);
+                              try {
+                                await onDockerAction(c.id, "start");
+                              } finally {
+                                setBusyContainerId(null);
+                              }
+                            }}
+                          >
                             <Play size={13} />
                           </button>
                         )}

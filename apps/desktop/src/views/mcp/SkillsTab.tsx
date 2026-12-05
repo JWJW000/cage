@@ -40,6 +40,7 @@ export function SkillsTab({
   onOpenPath,
 }: Props) {
   const [skillsExpanded, setSkillsExpanded] = useState(false);
+  const [syncingSkillName, setSyncingSkillName] = useState<string | null>(null);
 
   if (!visible) return null;
 
@@ -171,12 +172,19 @@ export function SkillsTab({
                           className="btn ghost sm"
                           style={{ padding: "1px 6px", fontSize: 10.5 }}
                           title="软链同步至所选 Agent"
-                          onClick={(e) => {
+                          disabled={syncingSkillName !== null}
+                          onClick={async (e) => {
                             e.stopPropagation();
-                            onSyncSkill(item.name, skillSyncTargets);
+                            if (syncingSkillName !== null) return;
+                            setSyncingSkillName(item.name);
+                            try {
+                              await onSyncSkill(item.name, skillSyncTargets);
+                            } finally {
+                              setSyncingSkillName(null);
+                            }
                           }}
                         >
-                          同步
+                          {syncingSkillName === item.name ? "同步中" : "同步"}
                         </button>
                       )}
                       {item.is_symlink && (

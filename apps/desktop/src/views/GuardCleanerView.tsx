@@ -38,14 +38,19 @@ interface Props {
   availableTerminals?: InstalledApp[];
   guardVerdict: GuardVerdict | null;
   onCheckCommand: (cmd: string) => void;
-  onInstallAgentHook: (agentId: string, dryRun: boolean) => void;
-  onUninstallAgentHook: (agentId: string, dryRun: boolean) => void;
+  onInstallAgentHook: (agentId: string, dryRun: boolean) => Promise<void> | void;
+  onUninstallAgentHook: (agentId: string, dryRun: boolean) => Promise<void> | void;
   onSetRuleMode: (ruleId: string, mode: string) => void;
-  onAddCustomRule: (name: string, pattern: string, decision: string, reason: string) => void;
-  onDeleteCustomRule: (ruleId: string) => void;
+  onAddCustomRule: (
+    name: string,
+    pattern: string,
+    decision: string,
+    reason: string
+  ) => Promise<boolean | void> | void;
+  onDeleteCustomRule: (ruleId: string) => Promise<void> | void;
   onCleanCaches: (ids: string[], dryRun: boolean) => void;
   onRescanCaches: () => void;
-  onAutoFix: (id: string, target: string) => void;
+  onAutoFix: (id: string, target: string) => Promise<void> | void;
   onPreviewSandbox?: (
     profile: SandboxProfile,
     workspace?: string,
@@ -143,6 +148,7 @@ export function GuardCleanerView({
   const [selectedWorkspace, setSelectedWorkspace] = useState<string>(
     () => projectOptions[0]?.value ?? ""
   );
+  const [fixingFindingKey, setFixingFindingKey] = useState<string | null>(null);
 
   useEffect(() => {
     if (!selectedWorkspace && projectOptions.length > 0) {
@@ -263,8 +269,21 @@ export function GuardCleanerView({
                     </div>
                     <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                       {canFix && (
-                        <button className="btn success sm" onClick={() => onAutoFix(f.id, f.target)}>
-                          <Wrench size={11} /> 一键修复
+                        <button
+                          className="btn success sm"
+                          disabled={fixingFindingKey !== null}
+                          onClick={async () => {
+                            const key = `${f.id}::${f.target}`;
+                            setFixingFindingKey(key);
+                            try {
+                              await onAutoFix(f.id, f.target);
+                            } finally {
+                              setFixingFindingKey(null);
+                            }
+                          }}
+                        >
+                          <Wrench size={11} />{" "}
+                          {fixingFindingKey === `${f.id}::${f.target}` ? "修复中" : "一键修复"}
                         </button>
                       )}
                       <button

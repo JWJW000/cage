@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Check,
   FileCode2,
@@ -123,6 +123,12 @@ export function MemorySourcesTab({
   const [applyingRuleSync, setApplyingRuleSync] = useState(false);
 
   useEffect(() => {
+    sourcesSeqRef.current += 1;
+    setHarvestLoading(false);
+    setRepoTrustLoading(false);
+    setScrubbingSecrets(false);
+    setLoadingRuleSync(false);
+    setApplyingRuleSync(false);
     setHarvestResult(null);
     setRepoTrust(null);
     setEditingCandId(null);
@@ -152,39 +158,55 @@ export function MemorySourcesTab({
     };
   }, [detail.summary.path, detail.summary.is_global, onPreviewRuleSync]);
 
+  const projectRef = useRef(detail.summary.path);
+  projectRef.current = detail.summary.path;
+  const sourcesSeqRef = useRef(0);
+
   const handleRunRepoTrust = async () => {
     if (!onAuditRepoTrust || repoTrustLoading) return;
+    const seq = ++sourcesSeqRef.current;
+    const targetPath = detail.summary.path;
     setRepoTrustLoading(true);
     try {
       const res = await onAuditRepoTrust();
-      if (res) setRepoTrust(res);
+      if (sourcesSeqRef.current === seq && projectRef.current === targetPath && res) {
+        setRepoTrust(res);
+      }
     } finally {
-      setRepoTrustLoading(false);
+      if (sourcesSeqRef.current === seq) setRepoTrustLoading(false);
     }
   };
 
   const handleScrubLocal = async () => {
     if (!onScrubLocalSettings || scrubbingSecrets) return;
+    const seq = ++sourcesSeqRef.current;
+    const targetPath = detail.summary.path;
     setScrubbingSecrets(true);
     try {
       const ok = await onScrubLocalSettings();
-      if (ok && onAuditRepoTrust) {
+      if (ok && onAuditRepoTrust && projectRef.current === targetPath) {
         const res = await onAuditRepoTrust();
-        if (res) setRepoTrust(res);
+        if (sourcesSeqRef.current === seq && projectRef.current === targetPath && res) {
+          setRepoTrust(res);
+        }
       }
     } finally {
-      setScrubbingSecrets(false);
+      if (sourcesSeqRef.current === seq) setScrubbingSecrets(false);
     }
   };
 
   const handleRunHarvest = async (useAi: boolean) => {
     if (!onHarvestCandidates || harvestLoading) return;
+    const seq = ++sourcesSeqRef.current;
+    const targetPath = detail.summary.path;
     setHarvestLoading(true);
     try {
       const res = await onHarvestCandidates(useAi);
-      if (res) setHarvestResult(res);
+      if (sourcesSeqRef.current === seq && projectRef.current === targetPath && res) {
+        setHarvestResult(res);
+      }
     } finally {
-      setHarvestLoading(false);
+      if (sourcesSeqRef.current === seq) setHarvestLoading(false);
     }
   };
 
@@ -193,11 +215,12 @@ export function MemorySourcesTab({
     line: string,
     alsoSync: boolean
   ) => {
-    if (!onApproveCandidate || candidateBusyId) return;
+    if (!onApproveCandidate || candidateBusyId || !line.trim()) return;
+    const targetPath = detail.summary.path;
     setCandidateBusyId(id);
     try {
       const ok = await onApproveCandidate(id, candTargetDoc, line, alsoSync);
-      if (ok) {
+      if (ok && projectRef.current === targetPath) {
         setHarvestResult((prev) =>
           prev
             ? { ...prev, candidates: prev.candidates.filter((c) => c.id !== id) }
@@ -212,10 +235,11 @@ export function MemorySourcesTab({
 
   const handleDismissCand = async (id: string) => {
     if (!onDismissCandidate || candidateBusyId) return;
+    const targetPath = detail.summary.path;
     setCandidateBusyId(id);
     try {
       const ok = await onDismissCandidate(id);
-      if (ok) {
+      if (ok && projectRef.current === targetPath) {
         setHarvestResult((prev) =>
           prev
             ? { ...prev, candidates: prev.candidates.filter((c) => c.id !== id) }
@@ -228,30 +252,34 @@ export function MemorySourcesTab({
   };
 
   const handleChangeCanonicalSource = async (nextCanonical: string) => {
+    const seq = ++sourcesSeqRef.current;
+    const targetPath = detail.summary.path;
     setRuleSyncCanonical(nextCanonical);
     setLoadingRuleSync(true);
     try {
       const plan = await onPreviewRuleSync(nextCanonical);
-      if (plan) {
+      if (sourcesSeqRef.current === seq && projectRef.current === targetPath && plan) {
         setRuleSyncPlan(plan);
         setRuleSyncTargets(
           new Set(plan.targets.filter((t) => !t.in_sync).map((t) => t.id))
         );
       }
     } finally {
-      setLoadingRuleSync(false);
+      if (sourcesSeqRef.current === seq) setLoadingRuleSync(false);
     }
   };
 
   const handleExecuteRuleSync = async () => {
     const ids = Array.from(ruleSyncTargets);
     if (ids.length === 0 || applyingRuleSync) return;
+    const seq = ++sourcesSeqRef.current;
+    const targetPath = detail.summary.path;
     setApplyingRuleSync(true);
     try {
       const ok = await onApplyRuleSync(ruleSyncCanonical, ids, false);
-      if (ok) {
+      if (ok && projectRef.current === targetPath) {
         const refreshed = await onPreviewRuleSync(ruleSyncCanonical);
-        if (refreshed) {
+        if (sourcesSeqRef.current === seq && projectRef.current === targetPath && refreshed) {
           setRuleSyncPlan(refreshed);
           setRuleSyncTargets(
             new Set(refreshed.targets.filter((t) => !t.in_sync).map((t) => t.id))
@@ -259,7 +287,7 @@ export function MemorySourcesTab({
         }
       }
     } finally {
-      setApplyingRuleSync(false);
+      if (sourcesSeqRef.current === seq) setApplyingRuleSync(false);
     }
   };
 
@@ -416,7 +444,7 @@ export function MemorySourcesTab({
                           )}
                           <button
                             className="btn primary sm"
-                            disabled={busy}
+                            disabled={busy || (isEditing && !editingCandText.trim())}
                             onClick={() =>
                               handleApproveCand(
                                 cand.id,

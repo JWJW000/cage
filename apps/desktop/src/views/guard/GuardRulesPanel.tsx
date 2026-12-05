@@ -8,11 +8,16 @@ interface GuardRulesPanelProps {
   status: StatusSnapshot;
   guardVerdict: GuardVerdict | null;
   onCheckCommand: (cmd: string) => void;
-  onInstallAgentHook: (agentId: string, dryRun: boolean) => void;
-  onUninstallAgentHook: (agentId: string, dryRun: boolean) => void;
+  onInstallAgentHook: (agentId: string, dryRun: boolean) => Promise<void> | void;
+  onUninstallAgentHook: (agentId: string, dryRun: boolean) => Promise<void> | void;
   onSetRuleMode: (ruleId: string, mode: string) => void;
-  onAddCustomRule: (name: string, pattern: string, decision: string, reason: string) => void;
-  onDeleteCustomRule: (ruleId: string) => void;
+  onAddCustomRule: (
+    name: string,
+    pattern: string,
+    decision: string,
+    reason: string
+  ) => Promise<boolean | void> | void;
+  onDeleteCustomRule: (ruleId: string) => Promise<void> | void;
 }
 
 export function GuardRulesPanel({
@@ -34,6 +39,9 @@ export function GuardRulesPanel({
   const [newReason, setNewReason] = useState("");
   const [confirmUninstallHookId, setConfirmUninstallHookId] = useState<string | null>(null);
   const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+  const [busyHookId, setBusyHookId] = useState<string | null>(null);
+  const [deletingRuleId, setDeletingRuleId] = useState<string | null>(null);
+  const [savingRule, setSavingRule] = useState(false);
 
   const regexError = useMemo(() => {
     const p = newPattern.trim();
@@ -93,12 +101,18 @@ export function GuardRulesPanel({
                       <button
                         type="button"
                         className="btn danger sm"
-                        onClick={() => {
-                          setConfirmUninstallHookId(null);
-                          onUninstallAgentHook(h.agent_id, false);
+                        disabled={busyHookId !== null}
+                        onClick={async () => {
+                          setBusyHookId(h.agent_id);
+                          try {
+                            await onUninstallAgentHook(h.agent_id, false);
+                            setConfirmUninstallHookId(null);
+                          } finally {
+                            setBusyHookId(null);
+                          }
                         }}
                       >
-                        确认卸载
+                        {busyHookId === h.agent_id ? "卸载中" : "确认卸载"}
                       </button>
                     </>
                   ) : (
@@ -107,14 +121,23 @@ export function GuardRulesPanel({
                         <button
                           type="button"
                           className="btn primary sm"
-                          onClick={() => onInstallAgentHook(h.agent_id, false)}
+                          disabled={busyHookId !== null}
+                          onClick={async () => {
+                            setBusyHookId(h.agent_id);
+                            try {
+                              await onInstallAgentHook(h.agent_id, false);
+                            } finally {
+                              setBusyHookId(null);
+                            }
+                          }}
                         >
-                          一键升级
+                          {busyHookId === h.agent_id ? "升级中" : "一键升级"}
                         </button>
                       )}
                       <button
                         type="button"
                         className="btn danger sm"
+                        disabled={busyHookId !== null}
                         onClick={() => setConfirmUninstallHookId(h.agent_id)}
                       >
                         卸载钩子
@@ -125,15 +148,31 @@ export function GuardRulesPanel({
                   <>
                     <button
                       className="btn ghost sm"
-                      onClick={() => onInstallAgentHook(h.agent_id, true)}
+                      disabled={busyHookId !== null}
+                      onClick={async () => {
+                        setBusyHookId(h.agent_id);
+                        try {
+                          await onInstallAgentHook(h.agent_id, true);
+                        } finally {
+                          setBusyHookId(null);
+                        }
+                      }}
                     >
                       演练
                     </button>
                     <button
                       className={`btn ${h.config_exists ? "primary" : ""} sm`}
-                      onClick={() => onInstallAgentHook(h.agent_id, false)}
+                      disabled={busyHookId !== null}
+                      onClick={async () => {
+                        setBusyHookId(h.agent_id);
+                        try {
+                          await onInstallAgentHook(h.agent_id, false);
+                        } finally {
+                          setBusyHookId(null);
+                        }
+                      }}
                     >
-                      开启护栏
+                      {busyHookId === h.agent_id ? "处理中" : "开启护栏"}
                     </button>
                   </>
                 )}
@@ -291,17 +330,24 @@ export function GuardRulesPanel({
               <button
                 type="button"
                 className="btn primary"
-                disabled={!newPattern.trim() || Boolean(regexError)}
-                onClick={() => {
-                  if (!newPattern.trim() || regexError) return;
-                  onAddCustomRule(newName, newPattern, newDecision, newReason);
-                  setNewName("");
-                  setNewPattern("");
-                  setNewReason("");
-                  setShowAddRule(false);
+                disabled={savingRule || !newPattern.trim() || Boolean(regexError)}
+                onClick={async () => {
+                  if (savingRule || !newPattern.trim() || regexError) return;
+                  setSavingRule(true);
+                  try {
+                    const ok = await onAddCustomRule(newName, newPattern, newDecision, newReason);
+                    if (ok !== false) {
+                      setNewName("");
+                      setNewPattern("");
+                      setNewReason("");
+                      setShowAddRule(false);
+                    }
+                  } finally {
+                    setSavingRule(false);
+                  }
                 }}
               >
-                保存规则
+                {savingRule ? "保存中..." : "保存规则"}
               </button>
             </div>
             {regexError && (
@@ -357,12 +403,18 @@ export function GuardRulesPanel({
                             <button
                               type="button"
                               className="btn danger sm"
-                              onClick={() => {
-                                onDeleteCustomRule(r.id);
-                                setConfirmDeleteRuleId(null);
+                              disabled={deletingRuleId !== null}
+                              onClick={async () => {
+                                setDeletingRuleId(r.id);
+                                try {
+                                  await onDeleteCustomRule(r.id);
+                                  setConfirmDeleteRuleId(null);
+                                } finally {
+                                  setDeletingRuleId(null);
+                                }
                               }}
                             >
-                              确认删除
+                              {deletingRuleId === r.id ? "删除中" : "确认删除"}
                             </button>
                             <button
                               type="button"

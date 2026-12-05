@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ShieldAlert } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type {
@@ -61,24 +61,44 @@ export function RepoPolicyCard({
   const [policySimMcp, setPolicySimMcp] = useState<string>("");
   const [policyCheckResult, setPolicyCheckResult] = useState<PolicyCheckReport | null>(null);
   const [checkingPolicy, setCheckingPolicy] = useState(false);
+  const projectRef = useRef(detail.summary.path);
+  projectRef.current = detail.summary.path;
+  const policySeqRef = useRef(0);
 
   useEffect(() => {
+    policySeqRef.current += 1;
+    setPolicyLoading(false);
     setPolicyReport(null);
     setPolicyCheckResult(null);
     setConfirmRevokePolicy(false);
     setShowCustomPolicyForm(false);
+    setPolicySandboxDraft("strict");
+    setPolicyEnvDraft("scrub");
+    setPolicyProtectedDraft("infra/, migrations/");
+    setPolicyBlockedCmdDraft("terraform destroy, kubectl delete");
+    setPolicyDailyBudgetDraft("");
+    setPolicyMonthlyBudgetDraft("");
+    setPolicyAllowedMcpDraft("");
+    setPolicyMcpRulesDraft("");
+    setPolicySimCmd("");
+    setPolicySimWrite("");
+    setPolicySimMcp("");
   }, [selectedProjectPath]);
 
   useEffect(() => {
     if (detail.summary.is_global) return;
+    const targetPath = detail.summary.path;
+    const seq = ++policySeqRef.current;
     let cancelled = false;
     setPolicyLoading(true);
-    onInspectRepoPolicy(detail.summary.path)
+    onInspectRepoPolicy(targetPath)
       .then((res) => {
-        if (!cancelled && res) setPolicyReport(res);
+        if (!cancelled && policySeqRef.current === seq && projectRef.current === targetPath && res) {
+          setPolicyReport(res);
+        }
       })
       .finally(() => {
-        if (!cancelled) setPolicyLoading(false);
+        if (!cancelled && policySeqRef.current === seq) setPolicyLoading(false);
       });
     return () => {
       cancelled = true;
@@ -124,15 +144,19 @@ export function RepoPolicyCard({
                   className="btn primary sm"
                   disabled={policyLoading}
                   onClick={async () => {
+                    const targetPath = detail.summary.path;
+                    const seq = ++policySeqRef.current;
                     setPolicyLoading(true);
                     try {
                       const res = await onTrustRepoPolicy(
-                        detail.summary.path,
+                        targetPath,
                         (policyReport.high_risk_relaxations?.length ?? 0) > 0
                       );
-                      if (res) setPolicyReport(res);
+                      if (policySeqRef.current === seq && projectRef.current === targetPath && res) {
+                        setPolicyReport(res);
+                      }
                     } finally {
-                      setPolicyLoading(false);
+                      if (policySeqRef.current === seq) setPolicyLoading(false);
                     }
                   }}
                 >
@@ -150,13 +174,17 @@ export function RepoPolicyCard({
                     className="btn danger sm"
                     disabled={policyLoading}
                     onClick={async () => {
+                      const targetPath = detail.summary.path;
+                      const seq = ++policySeqRef.current;
                       setPolicyLoading(true);
                       try {
-                        const res = await onRevokeRepoPolicy(detail.summary.path);
-                        if (res) setPolicyReport(res);
-                        setConfirmRevokePolicy(false);
+                        const res = await onRevokeRepoPolicy(targetPath);
+                        if (policySeqRef.current === seq && projectRef.current === targetPath) {
+                          if (res) setPolicyReport(res);
+                          setConfirmRevokePolicy(false);
+                        }
                       } finally {
-                        setPolicyLoading(false);
+                        if (policySeqRef.current === seq) setPolicyLoading(false);
                       }
                     }}
                   >
@@ -212,12 +240,16 @@ export function RepoPolicyCard({
               className="btn sm"
               disabled={policyLoading}
               onClick={async () => {
+                const targetPath = detail.summary.path;
+                const seq = ++policySeqRef.current;
                 setPolicyLoading(true);
                 try {
-                  const res = await onInspectRepoPolicy(detail.summary.path);
-                  if (res) setPolicyReport(res);
+                  const res = await onInspectRepoPolicy(targetPath);
+                  if (policySeqRef.current === seq && projectRef.current === targetPath && res) {
+                    setPolicyReport(res);
+                  }
                 } finally {
-                  setPolicyLoading(false);
+                  if (policySeqRef.current === seq) setPolicyLoading(false);
                 }
               }}
             >
@@ -244,17 +276,21 @@ export function RepoPolicyCard({
                     className={`btn sm ${tpl.id === "strict" ? "primary" : ""}`}
                     disabled={policyLoading}
                     onClick={async () => {
+                      const targetPath = detail.summary.path;
+                      const seq = ++policySeqRef.current;
                       setPolicyLoading(true);
                       try {
                         const res = await onInitRepoPolicy(
-                          detail.summary.path,
+                          targetPath,
                           tpl.id,
                           false,
                           true
                         );
-                        if (res) setPolicyReport(res);
+                        if (policySeqRef.current === seq && projectRef.current === targetPath && res) {
+                          setPolicyReport(res);
+                        }
                       } finally {
-                        setPolicyLoading(false);
+                        if (policySeqRef.current === seq) setPolicyLoading(false);
                       }
                     }}
                   >

@@ -45,7 +45,7 @@ interface Props {
   config: CageConfig;
   llmPresets: LlmPresetDef[];
   onSaveConfig: (next: CageConfig) => void;
-  onUpsertModelPricing: (entry: ModelPricingOverrideInput) => Promise<void>;
+  onUpsertModelPricing: (entry: ModelPricingOverrideInput) => Promise<boolean | void>;
   onDeleteModelPricing: (modelPattern: string) => Promise<void>;
   onDiscoverLocalLlm: () => Promise<LocalImportSource[]>;
   onImportLocalLlm: (picks: LocalImportPick[]) => Promise<LocalImportResult | null>;
@@ -61,7 +61,7 @@ interface Props {
   onInstallUpdate: (dryRun: boolean) => void;
   onOpenExternalUrl: (url: string) => void;
   license: LicenseState | null;
-  onActivateLicense: (key: string) => void;
+  onActivateLicense: (key: string) => Promise<boolean | void> | void;
   onDeactivateLicense: () => void;
   cageCliPath: string | null;
   installingCli: boolean;
@@ -97,7 +97,9 @@ function NumericDraftInput({
     const v = parseFloat(raw);
     const valid = !Number.isNaN(v) && Number.isFinite(v) && (allowZero ? v >= min : v > min);
     if (valid) {
-      onCommit(v);
+      if (v !== value) {
+        onCommit(v);
+      }
       setDraft(String(v));
     } else {
       setDraft(String(value));
@@ -116,7 +118,12 @@ function NumericDraftInput({
         const raw = e.target.value;
         setDraft(raw);
         const v = parseFloat(raw);
-        if (!Number.isNaN(v) && Number.isFinite(v) && (allowZero ? v >= min : v > min)) {
+        if (
+          !Number.isNaN(v) &&
+          Number.isFinite(v) &&
+          (allowZero ? v >= min : v > min) &&
+          v !== value
+        ) {
           onCommit(v);
         }
       }}
@@ -125,8 +132,8 @@ function NumericDraftInput({
         commit(draft);
       }}
       onKeyDown={(e) => {
+        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
         if (e.key === "Enter") {
-          commit(draft);
           (e.currentTarget as HTMLInputElement).blur();
         }
       }}
@@ -175,6 +182,8 @@ export function SettingsView({
   const [pricingCacheRead, setPricingCacheRead] = useState("");
   const [pricingCacheWrite, setPricingCacheWrite] = useState("");
   const [confirmDeletePricing, setConfirmDeletePricing] = useState<string | null>(null);
+  const [savingPricing, setSavingPricing] = useState(false);
+  const [activatingLicense, setActivatingLicense] = useState(false);
   const pricingOverrides = config.custom_model_pricing ?? [];
   const effFx = config.fx_rate * config.group_multiplier;
   const isCny = config.currency !== "USD";
@@ -452,25 +461,35 @@ export function SettingsView({
                     </button>
                     <button
                       className="btn primary sm"
-                      disabled={!pricingPattern.trim()}
+                      disabled={savingPricing || !pricingPattern.trim()}
                       onClick={async () => {
+                        if (savingPricing) return;
                         const parseOptionalRate = (raw: string): number | null => {
                           const trimmed = raw.trim();
                           if (!trimmed) return null;
                           const n = Number(trimmed);
-                          return Number.isFinite(n) ? n : null;
+                          return Number.isFinite(n) && n >= 0 ? n : null;
                         };
-                        await onUpsertModelPricing({
-                          model_pattern: pricingPattern.trim(),
-                          input_per_m: parseFloat(pricingInput) || 0,
-                          output_per_m: parseFloat(pricingOutput) || 0,
-                          cache_read_per_m: parseOptionalRate(pricingCacheRead),
-                          cache_write_per_m: parseOptionalRate(pricingCacheWrite),
-                        });
-                        setShowPricingForm(false);
+                        const inRate = Math.max(0, parseFloat(pricingInput) || 0);
+                        const outRate = Math.max(0, parseFloat(pricingOutput) || 0);
+                        setSavingPricing(true);
+                        try {
+                          const ok = await onUpsertModelPricing({
+                            model_pattern: pricingPattern.trim(),
+                            input_per_m: inRate,
+                            output_per_m: outRate,
+                            cache_read_per_m: parseOptionalRate(pricingCacheRead),
+                            cache_write_per_m: parseOptionalRate(pricingCacheWrite),
+                          });
+                          if (ok !== false) {
+                            setShowPricingForm(false);
+                          }
+                        } finally {
+                          setSavingPricing(false);
+                        }
                       }}
                     >
-                      保存定价
+                      {savingPricing ? "保存中..." : "保存定价"}
                     </button>
                   </div>
                 </div>
@@ -601,6 +620,7 @@ export function SettingsView({
                   onChange={(e) => setRootsDraft(e.target.value)}
                   onBlur={commitWatchRoots}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === "Enter") {
                       commitWatchRoots();
                       (e.target as HTMLInputElement).blur();
@@ -849,23 +869,35 @@ export function SettingsView({
                     style={{ flex: 1 }}
                     value={keyInput}
                     onChange={(e) => setKeyInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && keyInput.trim()) {
-                        onActivateLicense(keyInput.trim());
-                        setKeyInput("");
+                    onKeyDown={async (e) => {
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                      if (e.key === "Enter" && keyInput.trim() && !activatingLicense) {
+                        setActivatingLicense(true);
+                        try {
+                          const ok = await onActivateLicense(keyInput.trim());
+                          if (ok !== false) setKeyInput("");
+                        } finally {
+                          setActivatingLicense(false);
+                        }
                       }
                     }}
                     placeholder="CAGE-XXXX-..."
                   />
                   <button
                     className="btn primary sm"
-                    disabled={!keyInput.trim()}
-                    onClick={() => {
-                      onActivateLicense(keyInput.trim());
-                      setKeyInput("");
+                    disabled={activatingLicense || !keyInput.trim()}
+                    onClick={async () => {
+                      if (activatingLicense || !keyInput.trim()) return;
+                      setActivatingLicense(true);
+                      try {
+                        const ok = await onActivateLicense(keyInput.trim());
+                        if (ok !== false) setKeyInput("");
+                      } finally {
+                        setActivatingLicense(false);
+                      }
                     }}
                   >
-                    激活
+                    {activatingLicense ? "激活中..." : "激活"}
                   </button>
                 </div>
               )}

@@ -253,10 +253,11 @@ export function AgentDetailDrawer({
                         className="btn danger sm"
                         disabled={uninstalling}
                         onClick={async () => {
+                          const targetId = activeAgent.id;
                           setUninstalling(true);
                           try {
                             const ok = await onUninstallAgent(activeAgent, removeAgentConfig, false);
-                            if (ok) {
+                            if (ok && activeAgentRef.current?.id === targetId) {
                               setConfirmDrawerUninstall(false);
                               onClose();
                             }

@@ -219,7 +219,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
   );
 
   const handleAddCustomRule = useCallback(
-    async (name: string, pattern: string, decision: string, reason: string) => {
+    async (name: string, pattern: string, decision: string, reason: string): Promise<boolean> => {
       if (IS_DEMO) {
         const nextRule: GuardRuleInfo = {
           id: `CUSTOM-${Date.now().toString(36).toUpperCase()}`,
@@ -234,7 +234,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
           prev ? { ...prev, guard_rules: [...prev.guard_rules, nextRule] } : prev
         );
         showToast(`已添加自定义规则「${nextRule.name}」`);
-        return;
+        return true;
       }
       cancelPendingConfigSave();
       try {
@@ -249,8 +249,10 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
           prev ? { ...prev, guard_rules: rules, ...(freshCfg ? { config: freshCfg } : {}) } : prev
         );
         showToast(`已添加自定义规则「${name}」`);
+        return true;
       } catch (e) {
         showToast(`添加规则失败：${String(e)}`, "err");
+        return false;
       }
     },
     [cancelPendingConfigSave, showToast]

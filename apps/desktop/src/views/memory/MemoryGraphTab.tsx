@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Copy,
   Cpu,
@@ -68,8 +68,16 @@ export function MemoryGraphTab({
   const [diffImpactLoading, setDiffImpactLoading] = useState(false);
   const [diffMode, setDiffMode] = useState<"working" | "staged" | "head1">("working");
   const [diffImpact, setDiffImpact] = useState<GitDiffImpactReport | null>(null);
+  const projectRef = useRef(selectedProjectPath);
+  projectRef.current = selectedProjectPath;
+  const impactSeqRef = useRef(0);
+  const diffSeqRef = useRef(0);
 
   useEffect(() => {
+    impactSeqRef.current += 1;
+    diffSeqRef.current += 1;
+    setImpactLoading(false);
+    setDiffImpactLoading(false);
     setImpactInput("");
     setImpactReport(null);
     setDiffImpact(null);
@@ -77,28 +85,36 @@ export function MemoryGraphTab({
 
   const handleRunImpact = async (targetOverride?: string) => {
     const q = (targetOverride ?? impactInput).trim();
-    if (!q || impactLoading) return;
+    if (!q) return;
     if (targetOverride !== undefined) setImpactInput(q);
+    const seq = ++impactSeqRef.current;
+    const targetProject = selectedProjectPath;
     setImpactLoading(true);
     try {
       const res = await onTraceImpact(q);
-      if (res) setImpactReport(res);
+      if (impactSeqRef.current === seq && projectRef.current === targetProject && res) {
+        setImpactReport(res);
+      }
     } finally {
-      setImpactLoading(false);
+      if (impactSeqRef.current === seq) setImpactLoading(false);
     }
   };
 
   const handleRunDiffImpact = async (modeOverride?: "working" | "staged" | "head1") => {
-    if (!onAnalyzeDiffImpact || diffImpactLoading) return;
+    if (!onAnalyzeDiffImpact) return;
     const mode = modeOverride ?? diffMode;
+    const seq = ++diffSeqRef.current;
+    const targetProject = selectedProjectPath;
     setDiffImpactLoading(true);
     try {
       const baseRef = mode === "head1" ? "HEAD~1" : null;
       const stagedOnly = mode === "staged";
       const res = await onAnalyzeDiffImpact(baseRef, stagedOnly);
-      if (res) setDiffImpact(res);
+      if (diffSeqRef.current === seq && projectRef.current === targetProject && res) {
+        setDiffImpact(res);
+      }
     } finally {
-      setDiffImpactLoading(false);
+      if (diffSeqRef.current === seq) setDiffImpactLoading(false);
     }
   };
 

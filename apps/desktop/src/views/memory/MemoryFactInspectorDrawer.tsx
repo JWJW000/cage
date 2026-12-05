@@ -46,7 +46,7 @@ interface Props {
     dryRun: boolean,
     expectedOldLine?: string | null,
     expectedFileSha256?: string | null
-  ) => void;
+  ) => Promise<boolean> | void;
   onReplaceLine: (
     sourcePath: string,
     lineNumber: number,
@@ -98,6 +98,7 @@ export function MemoryFactInspectorDrawer({
   onCopy,
 }: Props) {
   const [confirmDeleteLine, setConfirmDeleteLine] = useState(false);
+  const [deletingLine, setDeletingLine] = useState(false);
   const [editingLine, setEditingLine] = useState(false);
   const [draftLine, setDraftLine] = useState("");
   const [savingLine, setSavingLine] = useState(false);
@@ -362,6 +363,7 @@ export function MemoryFactInspectorDrawer({
   useEffect(() => {
     aiReqSeqRef.current += 1;
     setConfirmDeleteLine(false);
+    setDeletingLine(false);
     setEditingLine(false);
     setSavingLine(false);
     setAnalyzingAi(false);
@@ -982,19 +984,29 @@ export function MemoryFactInspectorDrawer({
             <div style={{ display: "flex", gap: 6 }}>
               <button
                 className="btn danger sm"
-                onClick={() => {
-                  onRemoveLine(
-                    activeFact.source_path,
-                    activeFact.line_number!,
-                    false,
-                    activeFact.raw_line ?? activeOriginalLine,
-                    activeFact.file_sha256 ?? null
-                  );
-                  setConfirmDeleteLine(false);
-                  onClose();
+                disabled={deletingLine}
+                onClick={async () => {
+                  if (deletingLine || !activeFact.line_number) return;
+                  const targetFactId = activeFact.id;
+                  setDeletingLine(true);
+                  try {
+                    const ok = await onRemoveLine(
+                      activeFact.source_path,
+                      activeFact.line_number,
+                      false,
+                      activeFact.raw_line ?? activeOriginalLine,
+                      activeFact.file_sha256 ?? null
+                    );
+                    if (ok !== false && activeFactIdRef.current === targetFactId) {
+                      setConfirmDeleteLine(false);
+                      onClose();
+                    }
+                  } finally {
+                    if (activeFactIdRef.current === targetFactId) setDeletingLine(false);
+                  }
                 }}
               >
-                确认删除
+                {deletingLine ? "删除中..." : "确认删除"}
               </button>
               <button className="btn ghost sm" onClick={() => setConfirmDeleteLine(false)}>
                 取消

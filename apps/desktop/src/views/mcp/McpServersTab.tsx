@@ -72,6 +72,7 @@ export function McpServersTab({
   const [syncTo, setSyncTo] = useState("antigravity");
   const [hoverMcp, setHoverMcp] = useState<string | null>(null);
   const [confirmInlineMcp, setConfirmInlineMcp] = useState<string | null>(null);
+  const [uninstallingKey, setUninstallingKey] = useState<string | null>(null);
 
   useEffect(() => {
     setConfirmInlineMcp(null);
@@ -239,7 +240,7 @@ export function McpServersTab({
               <strong style={{ fontSize: 13 }}>Cage 本地记忆 MCP</strong>
               <span className="muted mono" style={{ fontSize: 11.5 }}>
                 {cageMcpStatus.targets.filter((t) => t.registered).length} /{" "}
-                {cageMcpStatus.targets.length} 已接入 · 9 个图谱、冲突与检索工具
+                {cageMcpStatus.targets.length} 已接入 · 本地记忆、图谱与安全工具
               </span>
             </div>
             <button
@@ -584,15 +585,22 @@ export function McpServersTab({
                         </button>
                         <button
                           className="btn danger sm"
+                          disabled={uninstallingKey !== null}
                           onClick={async () => {
-                            const ok = await onUninstallMcp(srv, false);
-                            if (ok) {
-                              setConfirmInlineMcp(null);
-                              if (isSel) onClearSelection();
+                            if (uninstallingKey !== null) return;
+                            setUninstallingKey(rowKey);
+                            try {
+                              const ok = await onUninstallMcp(srv, false);
+                              if (ok) {
+                                setConfirmInlineMcp(null);
+                                if (isSel) onClearSelection();
+                              }
+                            } finally {
+                              setUninstallingKey(null);
                             }
                           }}
                         >
-                          确认卸载
+                          {uninstallingKey === rowKey ? "卸载中" : "确认卸载"}
                         </button>
                         <button
                           className="btn ghost sm"

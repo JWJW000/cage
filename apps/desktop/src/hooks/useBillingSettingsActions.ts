@@ -337,7 +337,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
 
 
   const handleUpsertModelPricing = useCallback(
-    async (entry: ModelPricingOverrideInput) => {
+    async (entry: ModelPricingOverrideInput): Promise<boolean> => {
       if (IS_DEMO) {
         const resolved: ModelPricingOverride = {
           model_pattern: entry.model_pattern,
@@ -361,9 +361,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
           };
         });
         showToast(`已保存定价规则 · ${entry.model_pattern}`);
-        return;
+        return true;
       }
-      if (!IS_TAURI) return;
+      if (!IS_TAURI) return false;
       cancelPendingConfigSave();
       try {
         const cfg = await invoke<CageConfig>("upsert_model_pricing_override", {
@@ -372,8 +372,10 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
         showToast(`已保存定价规则 · ${entry.model_pattern}`);
         await refresh(true, true);
+        return true;
       } catch (e) {
         showToast(`保存定价失败：${String(e)}`, "err");
+        return false;
       }
     },
     [cancelPendingConfigSave, refresh, showToast]
@@ -573,14 +575,16 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     async (key: string) => {
       if (IS_DEMO) {
         showToast("预览状态下无法激活授权码", "info");
-        return;
+        return false;
       }
       try {
         const res = await invoke<LicenseState>("activate_license_key", { key });
         setLicense(res);
         showToast(res.message);
+        return Boolean(res.active);
       } catch (e) {
         showToast(`激活失败：${String(e)}`, "err");
+        return false;
       }
     },
     [showToast]

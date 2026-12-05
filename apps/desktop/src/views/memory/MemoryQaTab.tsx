@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, FileCode2, FolderOpen, Search, Sparkles } from "lucide-react";
 import type { MemoryQueryAnswer, ProjectMemoryDetail } from "../../types";
 import { renderRichAnswerText } from "./shared";
@@ -25,26 +25,35 @@ export function MemoryQaTab({
   const [qaInput, setQaInput] = useState("");
   const [qaLoading, setQaLoading] = useState(false);
   const [qaResult, setQaResult] = useState<MemoryQueryAnswer | null>(null);
+  const qaSeqRef = useRef(0);
+  const projectRef = useRef(selectedProjectPath);
+  projectRef.current = selectedProjectPath;
 
   useEffect(() => {
+    qaSeqRef.current += 1;
+    setQaLoading(false);
     setQaResult(null);
     setQaInput("");
   }, [selectedProjectPath]);
 
   const handleRunMemoryQuery = async (customQuery?: string, useAi = true) => {
     const q = (customQuery ?? qaInput).trim();
-    if (!q) return;
+    if (!q || qaLoading) return;
     if (useAi && !hasReadyLlm) {
       onOpenLlmSettings();
       return;
     }
     if (customQuery !== undefined) setQaInput(customQuery);
+    const seq = ++qaSeqRef.current;
+    const targetProject = selectedProjectPath;
     setQaLoading(true);
     try {
       const res = await onQueryMemory(q, useAi);
-      if (res) setQaResult(res);
+      if (qaSeqRef.current === seq && projectRef.current === targetProject && res) {
+        setQaResult(res);
+      }
     } finally {
-      setQaLoading(false);
+      if (qaSeqRef.current === seq) setQaLoading(false);
     }
   };
 
@@ -221,6 +230,7 @@ export function MemoryQaTab({
                 key={tp.id}
                 type="button"
                 className="mem-topic-card"
+                disabled={qaLoading}
                 onClick={() => handleRunMemoryQuery(tp.sample_query, hasReadyLlm)}
               >
                 <strong className="truncate" style={{ fontSize: 12.5 }}>

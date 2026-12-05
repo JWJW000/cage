@@ -34,6 +34,7 @@ export function WorktreesTab({
   onOpenFolder,
 }: Props) {
   const [confirmPruneWt, setConfirmPruneWt] = useState<string | null>(null);
+  const [pruningWt, setPruningWt] = useState<string | null>(null);
   const autoLoadedRef = useRef(false);
 
   useEffect(() => {
@@ -252,12 +253,19 @@ export function WorktreesTab({
                           <button
                             type="button"
                             className="btn danger sm"
+                            disabled={pruningWt !== null}
                             onClick={async () => {
-                              const ok = await onPruneWorktree(wt.path, false);
-                              if (ok) setConfirmPruneWt(null);
+                              if (pruningWt !== null) return;
+                              setPruningWt(wt.path);
+                              try {
+                                const ok = await onPruneWorktree(wt.path, false);
+                                if (ok) setConfirmPruneWt(null);
+                              } finally {
+                                setPruningWt(null);
+                              }
                             }}
                           >
-                            确认清理
+                            {pruningWt === wt.path ? "清理中" : "确认清理"}
                           </button>
                           <button
                             type="button"

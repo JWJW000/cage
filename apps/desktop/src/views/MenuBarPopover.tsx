@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
@@ -69,6 +69,24 @@ export function MenuBarPopover({
   const [expandedApprovalId, setExpandedApprovalId] = useState<string | null>(null);
   const [launchingPreset, setLaunchingPreset] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const rawPendingCount = state?.pending_approvals?.length ?? 0;
+  useEffect(() => {
+    if (rawPendingCount === 0) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [rawPendingCount]);
 
   useEffect(() => {
     if (!isDemo) return;
@@ -112,21 +130,28 @@ export function MenuBarPopover({
         return;
       }
       if (!isTauri) return;
+      const seq = ++loadSeqRef.current;
       if (!quiet) setRefreshing(true);
       try {
         const pop = await invoke<TrayPopoverState>("get_tray_popover_state");
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setState(pop);
         if (pop.quotas) {
           setQuotas(pop.quotas);
         } else {
           const q = await invoke<SubscriptionQuota[]>("get_subscription_quotas").catch(() => []);
+          if (!mountedRef.current || loadSeqRef.current !== seq) return;
           setQuotas(q);
         }
         setLiveSessions(pop.live_sessions ?? null);
       } catch (e) {
-        if (!quiet) flashNotice(`刷新失败 · ${String(e)}`);
+        if (mountedRef.current && loadSeqRef.current === seq && !quiet) {
+          flashNotice(`刷新失败 · ${String(e)}`);
+        }
       } finally {
-        if (!quiet) setRefreshing(false);
+        if (mountedRef.current && loadSeqRef.current === seq && !quiet) {
+          setRefreshing(false);
+        }
       }
     },
     [flashNotice, isDemo, isTauri]
@@ -450,7 +475,7 @@ export function MenuBarPopover({
   const loopAlerts = state?.loop_alerts ?? [];
   const launchPresets = cfg?.launch_presets ?? [];
   const pendingApprovals = (state?.pending_approvals ?? []).filter(
-    (req) => new Date(req.expires_at).getTime() + 5000 > Date.now()
+    (req) => new Date(req.expires_at).getTime() + 5000 > nowMs
   );
   const activeApprovalProjects = new Set(
     pendingApprovals.map((req) => req.project.toLowerCase())

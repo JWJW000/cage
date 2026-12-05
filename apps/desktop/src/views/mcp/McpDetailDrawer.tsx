@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Lock, Trash2, Unlock } from "lucide-react";
 import { InspectorDrawer } from "../../components/ui/InspectorDrawer";
 import type {
@@ -36,6 +36,8 @@ export function McpDetailDrawer({
   const [uninstalling, setUninstalling] = useState(false);
 
   const activeMcpKey = activeMcp ? `${activeMcp.source_id}::${activeMcp.name}` : null;
+  const activeMcpKeyRef = useRef<string | null>(activeMcpKey);
+  activeMcpKeyRef.current = activeMcpKey;
 
   useEffect(() => {
     setConfirmDrawerUninstall(false);
@@ -249,10 +251,11 @@ export function McpDetailDrawer({
               className="btn danger sm"
               disabled={uninstalling}
               onClick={async () => {
+                const targetKey = activeMcpKey;
                 setUninstalling(true);
                 try {
                   const ok = await onUninstallMcp(activeMcp, false);
-                  if (ok) {
+                  if (ok && activeMcpKeyRef.current === targetKey) {
                     setConfirmDrawerUninstall(false);
                     onClose();
                   }

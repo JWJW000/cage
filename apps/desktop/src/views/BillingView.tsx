@@ -87,7 +87,7 @@ export function BillingView({
   onCopy,
 }: Props) {
   const [groupTab, setGroupTab] = useState<"agent" | "project" | "model">("agent");
-  const [selectedSession, setSelectedSession] = useState<SessionCostRow | null>(null);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
   const [sessionAgentFilter, setSessionAgentFilter] = useState<string>("all");
   const bySource = activeCost.by_source ?? [];
 
@@ -99,11 +99,24 @@ export function BillingView({
     return Array.from(set).sort();
   }, [activeCost.top_sessions]);
 
+  const effectiveAgentFilter =
+    sessionAgentFilter === "all" || sessionSources.includes(sessionAgentFilter)
+      ? sessionAgentFilter
+      : "all";
+
   const filteredSessions = useMemo(() => {
-    return sessionAgentFilter === "all"
+    return effectiveAgentFilter === "all"
       ? activeCost.top_sessions
-      : activeCost.top_sessions.filter((s) => s.source === sessionAgentFilter);
-  }, [activeCost.top_sessions, sessionAgentFilter]);
+      : activeCost.top_sessions.filter((s) => s.source === effectiveAgentFilter);
+  }, [activeCost.top_sessions, effectiveAgentFilter]);
+
+  const selectedSession = useMemo<SessionCostRow | null>(
+    () =>
+      selectedSessionId
+        ? activeCost.top_sessions.find((s) => s.session_id === selectedSessionId) ?? null
+        : null,
+    [activeCost.top_sessions, selectedSessionId]
+  );
 
   const cfg = status.config;
   const budgetUsd = Math.max(1, cfg.monthly_budget_usd);
@@ -256,7 +269,8 @@ export function BillingView({
               </div>
             </div>
 
-            {cfg.currency === "CNY" && (
+            {(cfg.currency === "CNY" ||
+              (cfg.disable_cache_discount && activeCost.total.no_cache_penalty_usd > 0)) && (
               <div
                 style={{
                   borderTop: "1px solid var(--hairline)",
@@ -265,11 +279,15 @@ export function BillingView({
                   color: "var(--ink-secondary)",
                 }}
               >
-                等效汇率{" "}
-                <strong className="mono">¥{effFx.toFixed(2)} / $1</strong>
-                <span className="muted"> · {discountFold.toFixed(1)} 折</span>
+                {cfg.currency === "CNY" && (
+                  <>
+                    等效汇率{" "}
+                    <strong className="mono">¥{effFx.toFixed(2)} / $1</strong>
+                    <span className="muted"> · {discountFold.toFixed(1)} 折</span>
+                  </>
+                )}
                 {cfg.disable_cache_discount && activeCost.total.no_cache_penalty_usd > 0 && (
-                  <div style={{ color: "var(--coral)", marginTop: 4 }}>
+                  <div style={{ color: "var(--coral)", marginTop: cfg.currency === "CNY" ? 4 : 0 }}>
                     无缓存折扣惩罚：多花 {fmtMoney(activeCost.total.no_cache_penalty_usd, cfg)}
                   </div>
                 )}
@@ -587,7 +605,7 @@ export function BillingView({
               {sessionSources.length > 1 && (
                 <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                   <button
-                    className={`btn sm ${sessionAgentFilter === "all" ? "primary" : "ghost"}`}
+                    className={`btn sm ${effectiveAgentFilter === "all" ? "primary" : "ghost"}`}
                     onClick={() => setSessionAgentFilter("all")}
                   >
                     全部
@@ -595,7 +613,7 @@ export function BillingView({
                   {sessionSources.map((src) => (
                     <button
                       key={src}
-                      className={`btn sm ${sessionAgentFilter === src ? "primary" : "ghost"}`}
+                      className={`btn sm ${effectiveAgentFilter === src ? "primary" : "ghost"}`}
                       onClick={() => setSessionAgentFilter(src)}
                     >
                       {src}
@@ -619,7 +637,7 @@ export function BillingView({
                       key={s.session_id}
                       className={`list-row clickable ${isSel ? "selected" : ""}`}
                       style={{ flexDirection: "column", alignItems: "stretch", gap: 6, padding: "10px 12px" }}
-                      onClick={() => setSelectedSession(s)}
+                      onClick={() => setSelectedSessionId(s.session_id)}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
@@ -664,7 +682,7 @@ export function BillingView({
       {selectedSession && (
         <InspectorDrawer
           title={`会话诊断 · ${selectedSession.project}`}
-          onClose={() => setSelectedSession(null)}
+          onClose={() => setSelectedSessionId(null)}
         >
           <div className="kv-block">
             <span className="kv-label">诊断结论</span>

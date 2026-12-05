@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FolderOpen, Link2, ShieldAlert, Trash2 } from "lucide-react";
 import { InspectorDrawer } from "../../components/ui/InspectorDrawer";
 import type { SkillRuleItem } from "../../types";
@@ -26,8 +26,11 @@ export function SkillDetailDrawer({
 }: Props) {
   const [confirmDrawerUninstall, setConfirmDrawerUninstall] = useState(false);
   const [uninstalling, setUninstalling] = useState(false);
+  const [syncingSkill, setSyncingSkill] = useState(false);
 
   const activeSkillPath = activeSkill?.path ?? null;
+  const activeSkillPathRef = useRef<string | null>(activeSkillPath);
+  activeSkillPathRef.current = activeSkillPath;
 
   useEffect(() => {
     setConfirmDrawerUninstall(false);
@@ -126,9 +129,18 @@ export function SkillDetailDrawer({
             type="button"
             className="btn primary sm"
             style={{ alignSelf: "flex-start", marginTop: 6 }}
-            onClick={() => onSyncSkill(activeSkill.name, skillSyncTargets)}
+            disabled={syncingSkill}
+            onClick={async () => {
+              if (syncingSkill) return;
+              setSyncingSkill(true);
+              try {
+                await onSyncSkill(activeSkill.name, skillSyncTargets);
+              } finally {
+                setSyncingSkill(false);
+              }
+            }}
           >
-            同步至所选
+            {syncingSkill ? "同步中..." : "同步至所选"}
           </button>
         </div>
       )}
@@ -155,10 +167,11 @@ export function SkillDetailDrawer({
               className="btn danger sm"
               disabled={uninstalling}
               onClick={async () => {
+                const targetPath = activeSkill.path;
                 setUninstalling(true);
                 try {
                   const ok = await onUninstallSkill(activeSkill, false);
-                  if (ok) {
+                  if (ok && activeSkillPathRef.current === targetPath) {
                     setConfirmDrawerUninstall(false);
                     onClose();
                   }

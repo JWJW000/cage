@@ -569,9 +569,6 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
             let Some(m) = caps.get(1) else {
                 continue;
             };
-            if !preceded_by_non_alnum(text, m.start()) {
-                continue;
-            }
             let s = m.as_str();
             if s == "AKIAIOSFODNN7EXAMPLE" || s == "AKIAI44QH8DHBEXAMPLE" {
                 continue;

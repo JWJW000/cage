@@ -191,6 +191,68 @@ pub fn undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<MemoryMuta
     undo_memory_edit_checked_in(&bak_dir, undo_id, force)
 }
 
+fn validate_undo_entry_targets(
+    bak_dir: &Path,
+    bak_dir_canon: &Path,
+    entry: &MemoryUndoEntry,
+    force: bool,
+    save_pre_snapshots: bool,
+) -> Result<Vec<String>> {
+    let mut pre_snapshots: Vec<String> = Vec::new();
+    for rec in &entry.files {
+        let target = PathBuf::from(&rec.target_path);
+        validate_writable_doc(&target)?;
+        ensure_writable_memory_path_confined(&entry.project_path, &target)?;
+        if rec.existed_before {
+            let bak = PathBuf::from(&rec.backup_path);
+            let safe_bak = crate::system::confined_non_symlink_under(bak_dir_canon, &bak, false)
+                .or_else(|| crate::system::confined_non_symlink_under(bak_dir, &bak, false))
+                .ok_or_else(|| {
+                    CageError::SafetyBlocked(format!(
+                        "安全护栏：撤销备份路径越界或为符号链接: {}",
+                        bak.display()
+                    ))
+                })?;
+            if !safe_bak.is_file() {
+                return Err(CageError::NotFound(format!(
+                    "备份文件缺失，无法撤销: {}",
+                    bak.display()
+                )));
+            }
+        }
+        if let Some(ref expected_post) = rec.post_sha256 {
+            let current_raw =
+                read_confined_text_capped(&target, 4 * 1024 * 1024)?.unwrap_or_default();
+            let current_hash = sha256_text(&current_raw);
+            if &current_hash != expected_post {
+                if !force {
+                    return Err(CageError::Conflict {
+                        path: rec.target_path.clone(),
+                        line_number: 1,
+                        expected: format!(
+                            "post_sha256={}",
+                            &expected_post[..expected_post.len().min(12)]
+                        ),
+                        actual: format!(
+                            "current_sha256={}",
+                            &current_hash[..current_hash.len().min(12)]
+                        ),
+                        current_sha256: current_hash,
+                    });
+                }
+                if save_pre_snapshots && target.is_file() {
+                    if let Ok(snap) = create_file_backup(bak_dir, &target, 999) {
+                        if !snap.backup_path.is_empty() {
+                            pre_snapshots.push(snap.backup_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(pre_snapshots)
+}
+
 pub fn preview_undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<MemoryUndoEntry> {
     let bak_dir = backup_base_dir()?;
     let hist_path = history_file_in(&bak_dir);
@@ -203,51 +265,7 @@ pub fn preview_undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<Me
             return Err(CageError::Command("该条修改已撤销过".into()));
         }
         let bak_dir_canon = fs::canonicalize(&bak_dir).unwrap_or_else(|_| bak_dir.clone());
-        for rec in &entry.files {
-            let target = PathBuf::from(&rec.target_path);
-            validate_writable_doc(&target)?;
-            ensure_writable_memory_path_confined(&entry.project_path, &target)?;
-            if rec.existed_before {
-                let bak = PathBuf::from(&rec.backup_path);
-                let safe_bak =
-                    crate::system::confined_non_symlink_under(&bak_dir_canon, &bak, false)
-                        .or_else(|| crate::system::confined_non_symlink_under(&bak_dir, &bak, false))
-                        .ok_or_else(|| {
-                            CageError::SafetyBlocked(format!(
-                                "安全护栏：撤销备份路径越界或为符号链接: {}",
-                                bak.display()
-                            ))
-                        })?;
-                if !safe_bak.is_file() {
-                    return Err(CageError::NotFound(format!(
-                        "备份文件缺失，无法撤销: {}",
-                        bak.display()
-                    )));
-                }
-            }
-            if !force {
-                if let Some(ref expected_post) = rec.post_sha256 {
-                    let current_raw =
-                        read_confined_text_capped(&target, 4 * 1024 * 1024)?.unwrap_or_default();
-                    let current_hash = sha256_text(&current_raw);
-                    if &current_hash != expected_post {
-                        return Err(CageError::Conflict {
-                            path: rec.target_path.clone(),
-                            line_number: 1,
-                            expected: format!(
-                                "post_sha256={}",
-                                &expected_post[..expected_post.len().min(12)]
-                            ),
-                            actual: format!(
-                                "current_sha256={}",
-                                &current_hash[..current_hash.len().min(12)]
-                            ),
-                            current_sha256: current_hash,
-                        });
-                    }
-                }
-            }
-        }
+        validate_undo_entry_targets(&bak_dir, &bak_dir_canon, entry, force, false)?;
         Ok(entry.clone())
     })
 }
@@ -273,56 +291,9 @@ pub(crate) fn undo_memory_edit_checked_in(
         }
 
         let entry = history[pos].clone();
-
-        // Phase 1: Validate all targets + CAS check before mutating any file on disk.
         let bak_dir_canon = fs::canonicalize(bak_dir).unwrap_or_else(|_| bak_dir.to_path_buf());
-        let mut pre_snapshots: Vec<String> = Vec::new();
-        for rec in &entry.files {
-            let target = PathBuf::from(&rec.target_path);
-            validate_writable_doc(&target)?;
-            ensure_writable_memory_path_confined(&entry.project_path, &target)?;
-            if rec.existed_before {
-                let bak = PathBuf::from(&rec.backup_path);
-                let safe_bak = crate::system::confined_non_symlink_under(&bak_dir_canon, &bak, false)
-                    .or_else(|| crate::system::confined_non_symlink_under(bak_dir, &bak, false))
-                    .ok_or_else(|| {
-                        CageError::SafetyBlocked(format!(
-                            "安全护栏：撤销备份路径越界或为符号链接: {}",
-                            bak.display()
-                        ))
-                    })?;
-                if !safe_bak.is_file() {
-                    return Err(CageError::NotFound(format!(
-                        "备份文件缺失，无法撤销: {}",
-                        bak.display()
-                    )));
-                }
-            }
-            if let Some(ref expected_post) = rec.post_sha256 {
-                let current_raw = read_confined_text_capped(&target, 4 * 1024 * 1024)?
-                    .unwrap_or_default();
-                let current_hash = sha256_text(&current_raw);
-                if &current_hash != expected_post {
-                    if !force {
-                        return Err(CageError::Conflict {
-                            path: rec.target_path.clone(),
-                            line_number: 1,
-                            expected: format!("post_sha256={}", &expected_post[..expected_post.len().min(12)]),
-                            actual: format!("current_sha256={}", &current_hash[..current_hash.len().min(12)]),
-                            current_sha256: current_hash,
-                        });
-                    }
-                    // Safe forced undo: preserve current modified file in a `.pre-undo.bak` snapshot.
-                    if target.is_file() {
-                        if let Ok(snap) = create_file_backup(bak_dir, &target, 999) {
-                            if !snap.backup_path.is_empty() {
-                                pre_snapshots.push(snap.backup_path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        let pre_snapshots =
+            validate_undo_entry_targets(bak_dir, &bak_dir_canon, &entry, force, true)?;
 
         // Phase 2: Restore all files atomically.
         let mut restored_files = Vec::new();

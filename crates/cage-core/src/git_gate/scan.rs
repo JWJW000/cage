@@ -515,82 +515,40 @@ pub(crate) fn scan_working_tree_secrets(
         .unwrap_or(if has_head { "HEAD" } else { "working-tree" })
         .to_string();
 
+    const DIFF_BASE_ARGS: &[&str] = &[
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--unified=0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-M",
+    ];
     let mut diff_texts: Vec<String> = Vec::new();
     let mut diff_truncated = false;
     if let Some(base) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
         validate_git_base_ref(base)?;
-        let args: Vec<String> = vec![
-            "-c".into(),
-            "core.quotePath=false".into(),
-            "-c".into(),
-            "diff.mnemonicPrefix=false".into(),
-            "-c".into(),
-            "diff.noprefix=false".into(),
-            "diff".into(),
-            "--unified=0".into(),
-            "--no-color".into(),
-            "--no-ext-diff".into(),
-            "--no-textconv".into(),
-            "-M".into(),
-            base.into(),
-            "--".into(),
-        ];
+        let mut args = DIFF_BASE_ARGS.to_vec();
+        args.extend([base, "--"]);
         let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES)?;
         diff_truncated |= trunc;
         diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
     } else if has_head {
-        let args: Vec<String> = vec![
-            "-c".into(),
-            "core.quotePath=false".into(),
-            "-c".into(),
-            "diff.mnemonicPrefix=false".into(),
-            "-c".into(),
-            "diff.noprefix=false".into(),
-            "diff".into(),
-            "--unified=0".into(),
-            "--no-color".into(),
-            "--no-ext-diff".into(),
-            "--no-textconv".into(),
-            "-M".into(),
-            "HEAD".into(),
-            "--".into(),
-        ];
+        let mut args = DIFF_BASE_ARGS.to_vec();
+        args.extend(["HEAD", "--"]);
         let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES)?;
         diff_truncated |= trunc;
         diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
     } else {
-        for sub in [
-            vec![
-                "-c".into(),
-                "core.quotePath=false".into(),
-                "-c".into(),
-                "diff.mnemonicPrefix=false".into(),
-                "-c".into(),
-                "diff.noprefix=false".into(),
-                "diff".into(),
-                "--cached".into(),
-                "--unified=0".into(),
-                "--no-color".into(),
-                "--no-ext-diff".into(),
-                "--no-textconv".into(),
-                "-M".into(),
-            ],
-            vec![
-                "-c".into(),
-                "core.quotePath=false".into(),
-                "-c".into(),
-                "diff.mnemonicPrefix=false".into(),
-                "-c".into(),
-                "diff.noprefix=false".into(),
-                "diff".into(),
-                "--unified=0".into(),
-                "--no-color".into(),
-                "--no-ext-diff".into(),
-                "--no-textconv".into(),
-                "-M".into(),
-            ],
-        ] {
-            let (bytes, trunc) = run_git_diff_capped(&root, &sub, MAX_GIT_DIFF_BYTES)?;
+        let mut cached_args = DIFF_BASE_ARGS.to_vec();
+        cached_args.push("--cached");
+        for sub in [cached_args.as_slice(), DIFF_BASE_ARGS] {
+            let (bytes, trunc) = run_git_diff_capped(&root, sub, MAX_GIT_DIFF_BYTES)?;
             diff_truncated |= trunc;
             diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
         }

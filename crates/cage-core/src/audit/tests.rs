@@ -1,6 +1,7 @@
 use super::dotfiles::is_path_gitignored;
 use super::*;
 use crate::guard::mask_secret_preview;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
     #[test]

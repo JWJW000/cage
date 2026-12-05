@@ -123,7 +123,7 @@ pub(super) fn is_trusted_npm_prefix(prefix: &Path, home: &Path) -> bool {
     layout_ok && has_no_symlink_components_under(base_root, &rel)
 }
 
-pub(super) fn extract_npm_package_with_prefix(
+fn extract_npm_package_with_prefix(
     real_path: &Path,
     home: &Path,
 ) -> Option<(PathBuf, PathBuf, String)> {
@@ -175,20 +175,9 @@ pub(super) fn extract_brew_formula_from_path(real_path: &Path) -> Option<String>
     Some(formula.to_string())
 }
 
-fn normalize_path_lexical(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 fn paths_equal_platform(a: &Path, b: &Path) -> bool {
-    let na = normalize_path_lexical(a);
-    let nb = normalize_path_lexical(b);
+    let na = super::discover::normalize_path_lexical(a);
+    let nb = super::discover::normalize_path_lexical(b);
     if cfg!(target_os = "macos") {
         na.to_string_lossy()
             .eq_ignore_ascii_case(&nb.to_string_lossy())

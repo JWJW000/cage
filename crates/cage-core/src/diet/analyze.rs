@@ -305,7 +305,6 @@ fn analyze_context_diet_with_mcp_and_owners(
     let mut instruction_files: Vec<DietInstructionFile> = Vec::new();
     let mut instruction_owners: Vec<Vec<&'static str>> = Vec::new();
     let mut canon_to_inst_idx: HashMap<PathBuf, usize> = HashMap::new();
-    let mut seen_canon_paths: HashSet<PathBuf> = HashSet::new();
     let mut normalized_hashes: HashMap<String, String> = HashMap::new();
 
     let mut inspect_instruction = |path: &Path, rel: String, scope: &str| {
@@ -337,7 +336,6 @@ fn analyze_context_diet_with_mcp_and_owners(
         else {
             return;
         };
-        seen_canon_paths.insert(canon.clone());
         let lines = text.lines().count();
         let tokens_est = estimate_text_tokens(&text);
         let norm = normalize_for_dedup(&text);
@@ -515,12 +513,12 @@ fn analyze_context_diet_with_mcp_and_owners(
             heavy.sort_by_key(|m| std::cmp::Reverse(m.estimated_tokens));
             heavy.truncate(8);
 
-            let instruction_canon_paths = seen_canon_paths.clone();
             let mut skills_tok = 0usize;
+            let mut seen_skill_paths: HashSet<PathBuf> = HashSet::new();
             let mut per_agent_seen_skills: HashMap<&'static str, HashSet<PathBuf>> = HashMap::new();
             for sk in &ov.skills {
                 let canon = fs::canonicalize(&sk.path).unwrap_or_else(|_| PathBuf::from(&sk.path));
-                if instruction_canon_paths.contains(&canon) {
+                if canon_to_inst_idx.contains_key(&canon) {
                     continue;
                 }
                 if let Some(aid) = mcp_source_to_agent(&sk.source) {
@@ -532,7 +530,7 @@ fn analyze_context_diet_with_mcp_and_owners(
                         *agent_skill_tokens.entry(aid).or_insert(0) += sk.estimated_tokens as usize;
                     }
                 }
-                if seen_canon_paths.insert(canon) {
+                if seen_skill_paths.insert(canon) {
                     skills_tok += sk.estimated_tokens as usize;
                 }
             }

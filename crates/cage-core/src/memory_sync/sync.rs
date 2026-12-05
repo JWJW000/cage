@@ -155,16 +155,17 @@ pub(super) fn render_synced_target_content(
     is_cursor_mdc: bool,
 ) -> String {
     let block = build_managed_block(canonical_rel, canonical_body);
-    match existing {
-        None => {
-            if is_cursor_mdc {
-                format!(
-                    "---\ndescription: Synced project rules from {canonical_rel}\nalwaysApply: true\n---\n\n{block}\n"
-                )
-            } else {
-                format!("{block}\n")
-            }
+    let render_fresh = || {
+        if is_cursor_mdc {
+            format!(
+                "---\ndescription: Synced project rules from {canonical_rel}\nalwaysApply: true\n---\n\n{block}\n"
+            )
+        } else {
+            format!("{block}\n")
         }
+    };
+    match existing {
+        None => render_fresh(),
         Some(old) => {
             if let Some((start_idx, end_idx)) = find_managed_sync_block_span(old) {
                 let mut out = String::with_capacity(old.len() + block.len());
@@ -177,13 +178,7 @@ pub(super) fn render_synced_target_content(
                 return out;
             }
             if old.trim().is_empty() {
-                if is_cursor_mdc {
-                    format!(
-                        "---\ndescription: Synced project rules from {canonical_rel}\nalwaysApply: true\n---\n\n{block}\n"
-                    )
-                } else {
-                    format!("{block}\n")
-                }
+                render_fresh()
             } else {
                 let mut out = old.trim_end().to_string();
                 out.push_str("\n\n");
@@ -208,10 +203,6 @@ fn count_diff_lines(old: &str, new: &str) -> usize {
     changed
 }
 
-fn validate_canonical_sync_source(root: &Path, canonical_rel: &str) -> Result<PathBuf> {
-    ensure_repo_relative_memory_path_confined(root, canonical_rel)
-}
-
 /// Preview syncing a canonical project instruction file (`AGENTS.md`, `CLAUDE.md`, etc.)
 /// into all cross-agent target rule files without modifying disk.
 pub fn preview_canonical_rule_sync(
@@ -225,7 +216,7 @@ pub fn preview_canonical_rule_sync(
         )));
     }
     let (canonical_rel, available_sources) = pick_canonical_rel(&root, canonical_rel_path);
-    let canonical_full = validate_canonical_sync_source(&root, &canonical_rel)?;
+    let canonical_full = ensure_repo_relative_memory_path_confined(&root, &canonical_rel)?;
     let canonical_opt = read_confined_text_capped(&canonical_full, MAX_SYNC_DOC_BYTES)?;
     let canonical_exists = canonical_opt.is_some();
     let canonical_body = canonical_opt.unwrap_or_default();
@@ -316,7 +307,7 @@ pub(super) fn apply_canonical_rule_sync_in(
         )));
     }
     let (canonical_rel, _) = pick_canonical_rel(&root, canonical_rel_path);
-    let canonical_full = validate_canonical_sync_source(&root, &canonical_rel)?;
+    let canonical_full = ensure_repo_relative_memory_path_confined(&root, &canonical_rel)?;
     let Some(canonical_body) = read_confined_text_capped(&canonical_full, MAX_SYNC_DOC_BYTES)? else {
         return Err(CageError::NotFound(format!(
             "未找到主规则文件 {canonical_rel}，请先创建后再同步"
@@ -325,11 +316,6 @@ pub(super) fn apply_canonical_rule_sync_in(
     if canonical_body.trim().is_empty() {
         return Err(CageError::Command(format!(
             "{canonical_rel} 内容为空，无需同步"
-        )));
-    }
-    if crate::guard::redact_secrets_in_text(&canonical_body) != canonical_body {
-        return Err(CageError::SafetyBlocked(format!(
-            "安全护栏：主规则文件 `{canonical_rel}` 包含疑似敏感密钥，已阻止同步扩散至其他 Agent 规则文件"
         )));
     }
 
@@ -410,8 +396,6 @@ pub(super) fn apply_canonical_rule_sync_in(
     })
 }
 
-/// Computes staged target writes & diffs for canonical rule sync without touching disk.
-/// Shared by `apply_canonical_rule_sync_in` and `memory_fix::promote_candidate_with_optional_sync_in`.
 pub(crate) fn stage_canonical_rule_sync_from_body(
     root: &Path,
     canonical_rel: &str,

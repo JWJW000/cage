@@ -104,7 +104,7 @@ pub(super) fn inspect_live_ai_processes(
 
 /// Deterministic zero-DNS telemetry exposure audit: inspects agent config files and env flags
 /// for active third-party analytics/telemetry reporting (PostHog/Sentry/Statsig/Datadog).
-pub(super) fn audit_agent_telemetry_configs(
+fn audit_agent_telemetry_configs(
     ai_procs: &[LiveAiProcess],
     home: &Path,
     findings: &mut Vec<AuditFinding>,
@@ -113,7 +113,6 @@ pub(super) fn audit_agent_telemetry_configs(
     let dnt = std::env::var("DO_NOT_TRACK").unwrap_or_default();
     let claude_off = std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").unwrap_or_default();
 
-    // 1. Check Claude Code settings for explicit telemetry disable when Claude is installed/running
     let claude_settings = home.join(".claude").join("settings.json");
     if let Some(raw) = super::read_regular_file_capped(&claude_settings, MAX_TEL_CFG_BYTES) {
         let has_disable_in_cfg = raw.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")

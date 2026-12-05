@@ -14,10 +14,6 @@ const HOOK_END_MARKER: &str = "# CAGE-MEMORY-HOOK-END";
 pub(super) const PRE_COMMIT_START_MARKER: &str = "# CAGE-PRE-COMMIT-HOOK-START";
 pub(super) const PRE_COMMIT_END_MARKER: &str = "# CAGE-PRE-COMMIT-HOOK-END";
 
-pub(crate) fn resolve_git_dir_pub(root: &Path) -> Option<PathBuf> {
-    resolve_git_dir(root)
-}
-
 /// Verify a linked-worktree `.git` file's bidirectional backlink:
 /// `<gitdir>/gitdir` must be a non-symlink regular file resolving back to `<root_canon>/.git`.
 fn verify_gitdir_backlink(root_canon: &Path, gitdir_canon: &Path) -> bool {
@@ -38,7 +34,7 @@ fn verify_gitdir_backlink(root_canon: &Path, gitdir_canon: &Path) -> bool {
     false
 }
 
-fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_git_dir_pub(root: &Path) -> Option<PathBuf> {
     let root_canon = fs::canonicalize(root).ok()?;
     let dot_git = root_canon.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;

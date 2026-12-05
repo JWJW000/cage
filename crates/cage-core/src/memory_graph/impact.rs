@@ -10,6 +10,25 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Mutex;
 
+fn load_or_build_code_graph_index(
+    root: &Path,
+    facts: &[crate::memory::MemoryFact],
+) -> Result<CodeGraphIndex> {
+    let key = cache_key_for_root(root);
+    if let Some(idx) = CODE_GRAPH_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).cloned())
+    {
+        return Ok(idx);
+    }
+    let rel_paths = crate::memory::collect_repo_rel_paths(root);
+    analyze_code_architecture_inner(root, &rel_paths, &HashSet::new(), facts, true)
+        .map(|(_, idx)| idx)
+        .ok_or_else(|| CageError::NotFound("当前项目未解析到可分析的源代码拓扑图".into()))
+}
+
 /// Multi-hop reverse-dependency blast-radius tracer for a file path or exported symbol.
 pub fn trace_code_impact(project_path: &str, target: &str) -> Result<ImpactReport> {
     let q = target.trim();
@@ -23,30 +42,7 @@ pub fn trace_code_impact(project_path: &str, target: &str) -> Result<ImpactRepor
         ));
     }
     let root = Path::new(&detail.summary.path);
-    let key = cache_key_for_root(root);
-
-    let index = {
-        let existing = CODE_GRAPH_CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .ok()
-            .and_then(|g| g.get(&key).cloned());
-        if let Some(idx) = existing {
-            idx
-        } else {
-            // Re-inspect without cache if index was cleared separately
-            crate::memory::invalidate_memory_cache();
-            let _ = crate::memory::inspect_project_memory(project_path)?;
-            CODE_GRAPH_CACHE
-                .get_or_init(|| Mutex::new(HashMap::new()))
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&key).cloned())
-                .ok_or_else(|| {
-                    CageError::NotFound("当前项目未解析到可分析的源代码拓扑图".into())
-                })?
-        }
-    };
+    let index = load_or_build_code_graph_index(root, &detail.facts)?;
 
     Ok(trace_impact_from_index(&index, &detail, q))
 }
@@ -569,13 +565,7 @@ pub(crate) fn analyze_git_diff_impact_with_detail(
     }
     let root = Path::new(&detail.summary.path);
 
-    let key = cache_key_for_root(root);
-    let base_index = CODE_GRAPH_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&key).cloned())
-        .ok_or_else(|| CageError::NotFound("当前项目未解析到可分析的源代码拓扑图".into()))?;
+    let base_index = load_or_build_code_graph_index(root, &detail.facts)?;
 
     let mut virtual_targets: HashSet<String> = HashSet::new();
     for (git_status, path, old_path) in &raw_changed {

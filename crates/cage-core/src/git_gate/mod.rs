@@ -16,18 +16,7 @@ pub(super) const MAX_MEMORY_DOC_SCAN_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_STAGED_TRUST_BLOB_BYTES: usize = 1024 * 1024;
 pub(super) const MAX_GIT_DIFF_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn safe_git_cmd(root: &std::path::Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(root)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ]);
-    cmd
-}
+pub(super) use crate::system::safe_git_cmd;
 
 pub(crate) use gate::{audit_staged_repo_trust_report, read_staged_policy_blob};
 pub use gate::run_pre_commit_gate;

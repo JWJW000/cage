@@ -363,7 +363,6 @@ fn evaluate_mcp_risks(
         });
     }
 
-    // 2. Broad filesystem root access
     let broad_root = args.iter().any(|a| {
         let raw = a.trim();
         let t = if raw == "/" {
@@ -390,7 +389,6 @@ fn evaluate_mcp_risks(
         });
     }
 
-    // 3. Unencrypted remote HTTP MCP endpoint
     if lower_cmd.starts_with("http://") && !crate::skills_guard::is_strict_local_mcp_url(&lower_cmd)
     {
         risk_flags.push("明文 HTTP".into());

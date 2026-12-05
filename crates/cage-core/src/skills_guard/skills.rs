@@ -1,7 +1,7 @@
 use super::{
     has_whitespace_inflation, is_compiled_binary_magic, read_head_bytes_safe,
     read_text_lossy_checked_in_root, SafeFileRead, SkillSecurityFinding, SkillSyncResult,
-    SkillsSecurityReport, MAX_AUDIT_FILE_BYTES,
+    SkillsSecurityReport,
 };
 use crate::audit::Severity;
 use crate::guard::{evaluate_command, GuardDecision};
@@ -9,7 +9,6 @@ use crate::mcp_security::scan_markdown_poisoning;
 use crate::{CageError, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -249,38 +248,33 @@ pub(crate) fn scan_skills_security_in(home: &Path) -> SkillsSecurityReport {
         }
     }
 
-    // Also scan global rule markdown files
     for (source_label, rule_path) in [
         ("Claude Code", home.join(".claude/CLAUDE.md")),
         ("Codex CLI", home.join(".codex/AGENTS.md")),
         ("Gemini CLI", home.join(".gemini/GEMINI.md")),
     ] {
-        let Ok(meta) = fs::symlink_metadata(&rule_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        let Some(f) = crate::system::open_regular_nofollow(&rule_path) else {
-            continue;
-        };
-        scanned_rules += 1;
         let rule_name = rule_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("rule");
-        let cap = MAX_AUDIT_FILE_BYTES as usize;
-        let mut buf = Vec::with_capacity((meta.len().min(MAX_AUDIT_FILE_BYTES) as usize).min(65536));
-        if f.take(MAX_AUDIT_FILE_BYTES.saturating_add(1))
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            continue;
-        }
-        let oversized = buf.len() > cap || meta.len() > MAX_AUDIT_FILE_BYTES;
-        if buf.len() > cap {
-            buf.truncate(cap);
-        }
+        let (text, oversized) = match read_text_lossy_checked_in_root(&rule_path, home) {
+            SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
+            SafeFileRead::SymlinkEscape => {
+                scanned_rules += 1;
+                findings.push(SkillSecurityFinding {
+                    skill_name: rule_name.into(),
+                    source: source_label.into(),
+                    path: rule_path.display().to_string(),
+                    severity: Severity::High,
+                    rule_id: "RULE-SYMLINK-01".into(),
+                    category: "symlink_escape".into(),
+                    detail: format!("{rule_name} 为越界符号链接，已按风险项上报"),
+                });
+                continue;
+            }
+            SafeFileRead::Ok { text, oversized } => (text, oversized),
+        };
+        scanned_rules += 1;
         if oversized {
             findings.push(SkillSecurityFinding {
                 skill_name: rule_name.into(),
@@ -292,7 +286,6 @@ pub(crate) fn scan_skills_security_in(home: &Path) -> SkillsSecurityReport {
                 detail: format!("{rule_name} 体积超过 1 MB 安全上限"),
             });
         }
-        let text = String::from_utf8_lossy(&buf);
         if has_whitespace_inflation(&text) {
             findings.push(SkillSecurityFinding {
                 skill_name: rule_name.into(),

@@ -1,8 +1,5 @@
 use super::dotfiles::is_path_gitignored;
-use super::{
-    display_home_path, has_symlink_ancestor_under, read_regular_file_capped,
-    run_command_bounded_timeout,
-};
+use super::{display_home_path, read_regular_file_capped, run_command_bounded_timeout};
 use crate::{CageError, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -61,7 +58,7 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
         )));
     }
 
-    if has_symlink_ancestor_under(&expanded, home) || has_symlink_ancestor_anywhere(&expanded) {
+    if has_symlink_ancestor_anywhere(&expanded) {
         return Err(CageError::SafetyBlocked(format!(
             "Refusing chmod through symlinked ancestor directory: {}",
             expanded.display()

@@ -146,7 +146,6 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
     };
 
     const MAX_DOTFILE_BYTES: u64 = 256 * 1024;
-    // 1. ~/.git-credentials
     let git_cred = home.join(".git-credentials");
     if let Some(text) = read_regular_file_capped(&git_cred, MAX_DOTFILE_BYTES) {
         if let Some(secret) = first_non_comment_secret(&text, re_git_url, &['#']) {
@@ -159,7 +158,6 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
         }
     }
 
-    // 2. ~/.npmrc
     let npmrc = home.join(".npmrc");
     if let Some(text) = read_regular_file_capped(&npmrc, MAX_DOTFILE_BYTES) {
         if let Some(secret) = first_non_comment_secret(&text, re_npmrc, &['#', ';']) {
@@ -172,7 +170,6 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
         }
     }
 
-    // 3. ~/.pypirc
     let pypirc = home.join(".pypirc");
     if let Some(text) = read_regular_file_capped(&pypirc, MAX_DOTFILE_BYTES) {
         if let Some(secret) = first_non_comment_secret(&text, re_pypirc, &['#', ';']) {
@@ -185,7 +182,6 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
         }
     }
 
-    // 4. ~/.netrc
     let netrc = home.join(".netrc");
     if let Some(text) = read_regular_file_capped(&netrc, MAX_DOTFILE_BYTES) {
         if let Some(secret) = first_non_comment_secret(&text, re_netrc, &['#']) {
@@ -198,7 +194,6 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
         }
     }
 
-    // 5. ~/.docker/config.json
     let docker_cfg = home.join(".docker").join("config.json");
     if let Some(text) = read_regular_file_capped(&docker_cfg, MAX_DOTFILE_BYTES) {
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
@@ -236,7 +231,6 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
         }
     }
 
-    // 6. ~/.config/gh/hosts.yml
     let gh_hosts = home.join(".config").join("gh").join("hosts.yml");
     if let Some(text) = read_regular_file_capped(&gh_hosts, MAX_DOTFILE_BYTES) {
         if let Some(secret) = first_non_comment_secret(&text, re_gh_oauth, &['#']) {
@@ -249,7 +243,6 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
         }
     }
 
-    // 7. ~/.kube/config
     let kube_cfg = home.join(".kube").join("config");
     if let Some(text) = read_regular_file_capped(&kube_cfg, MAX_DOTFILE_BYTES) {
         if let Some(secret) = first_non_comment_secret(&text, re_kube_secret, &['#']) {
@@ -528,7 +521,7 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         let Ok(meta) = f.metadata() else {
             return local;
         };
-        if !meta.is_file() || meta.len() > 256 * 1024 {
+        if meta.len() > 256 * 1024 {
             return local;
         }
         let mut bytes = Vec::with_capacity((meta.len() as usize).min(65536));

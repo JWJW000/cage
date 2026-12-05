@@ -170,7 +170,7 @@ pub(super) fn strip_trusted_cage_hook_blocks(text: &str) -> String {
     strip_trusted_cage_hook_blocks_in(text, None)
 }
 
-pub(super) fn strip_trusted_cage_hook_blocks_in(text: &str, repo_root: Option<&Path>) -> String {
+fn strip_trusted_cage_hook_blocks_in(text: &str, repo_root: Option<&Path>) -> String {
     let mut out_lines: Vec<&str> = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
@@ -309,7 +309,6 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
     let mut checked_files = 0usize;
     let mut scrubbable_local_secrets = 0usize;
 
-    // 1. Inspect `.claude/settings.json` & `.claude/settings.local.json`
     for rel in [".claude/settings.json", ".claude/settings.local.json"] {
         let p = root.join(rel);
         let (raw, oversized) = match read_text_lossy_checked_in_root(&p, &root) {
@@ -518,7 +517,6 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
         }
     }
 
-    // 2. Inspect repo-level `.mcp.json`
     let proj_mcp = root.join(".mcp.json");
     match read_text_lossy_checked_in_root(&proj_mcp, &root) {
         SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
@@ -890,7 +888,6 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
         }
     }
 
-    // 4. Repo-local skills (`.claude/skills`, `.agents/skills`, `.codex/skills`)
     for skill_root_rel in [".claude/skills", ".agents/skills", ".codex/skills"] {
         let dir = root.join(skill_root_rel);
         if fs::symlink_metadata(&dir).is_err() {

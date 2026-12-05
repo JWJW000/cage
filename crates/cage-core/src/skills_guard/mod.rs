@@ -17,7 +17,7 @@ use std::fs;
 use std::io::Read;
 use std::path::Path;
 
-pub(super) const MAX_AUDIT_FILE_BYTES: u64 = 1024 * 1024; // 1 MB safety cap against symlink/DoS files
+pub(super) const MAX_AUDIT_FILE_BYTES: u64 = 1024 * 1024;
 
 pub(super) enum SafeFileRead {
     NotFound,
@@ -73,12 +73,9 @@ pub(super) fn read_text_lossy_checked_in_root(path: &Path, root: &Path) -> SafeF
 }
 
 pub(super) fn read_head_bytes_safe(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
     let mut f = crate::system::open_regular_nofollow(path)?;
-    let mut buf = vec![0u8; max_bytes.min(meta.len() as usize)];
+    let len = f.metadata().ok()?.len() as usize;
+    let mut buf = vec![0u8; max_bytes.min(len)];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
     Some(buf)

@@ -10,7 +10,6 @@ use cage_core::system::{launch_command_in_terminal, resolve_preferred_terminal};
 use cage_core::worktrees::{
     commit_worktree, create_agent_worktree, discard_worktree_changes, inspect_worktree_diff,
     preview_create_agent_worktree, prune_worktree, scan_worktrees, WorktreeCreateOptions,
-    WorktreeCreateResult,
 };
 use std::path::PathBuf;
 use std::process;
@@ -169,18 +168,25 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             .unwrap_or_else(|| PathBuf::from("."));
                         let eff_json = sub_json || json;
 
+                        let opts = WorktreeCreateOptions {
+                            repo_path: repo_dir.display().to_string(),
+                            branch,
+                            base_ref: base,
+                            copy_env,
+                            allocate_port,
+                            link_deps,
+                        };
                         if dry_run {
-                            match dry_run_worktree_create(&WorktreeDryRunPlan {
-                                repo_dir: &repo_dir,
-                                branch: &branch,
-                                base: base.as_deref(),
-                                copy_env,
-                                allocate_port,
-                                link_deps,
-                                agent: eff_agent.as_deref(),
-                                terminal: eff_terminal.as_deref(),
-                            }) {
-                                Ok(res) => {
+                            match preview_create_agent_worktree(&opts) {
+                                Ok(mut res) => {
+                                    res.launched_terminal = eff_agent.as_ref().map(|_| {
+                                        let pref = eff_terminal
+                                            .clone()
+                                            .unwrap_or_else(|| load_config().preferred_terminal);
+                                        resolve_preferred_terminal(&pref)
+                                            .map(|app| app.name)
+                                            .unwrap_or(pref)
+                                    });
                                     if eff_json {
                                         let mut val = serde_json::to_value(&res).unwrap_or_else(|e| {
                                             eprintln!("JSON serialization error: {e}");
@@ -201,15 +207,6 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                             return;
                         }
-
-                        let opts = WorktreeCreateOptions {
-                            repo_path: repo_dir.display().to_string(),
-                            branch,
-                            base_ref: base,
-                            copy_env,
-                            allocate_port,
-                            link_deps,
-                        };
                         match create_agent_worktree(&opts) {
                             Ok(mut res) => {
                                 if let Some(ref quoted_agent_cmd) = eff_agent {
@@ -441,41 +438,6 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
         },
         _ => unreachable!("routed to wrong command module"),
     }
-}
-
-struct WorktreeDryRunPlan<'a> {
-    repo_dir: &'a std::path::Path,
-    branch: &'a str,
-    base: Option<&'a str>,
-    copy_env: bool,
-    allocate_port: bool,
-    link_deps: bool,
-    agent: Option<&'a str>,
-    terminal: Option<&'a str>,
-}
-
-fn dry_run_worktree_create(plan: &WorktreeDryRunPlan<'_>) -> Result<WorktreeCreateResult, String> {
-    let mut res = preview_create_agent_worktree(&WorktreeCreateOptions {
-        repo_path: plan.repo_dir.display().to_string(),
-        branch: plan.branch.to_string(),
-        base_ref: plan.base.map(str::to_string),
-        copy_env: plan.copy_env,
-        allocate_port: plan.allocate_port,
-        link_deps: plan.link_deps,
-    })
-    .map_err(|e| e.to_string())?;
-    res.launched_terminal = if plan.agent.is_some() {
-        let pref = plan
-            .terminal
-            .map(str::to_string)
-            .unwrap_or_else(|| load_config().preferred_terminal);
-        resolve_preferred_terminal(&pref)
-            .map(|app| app.name)
-            .or(Some(pref))
-    } else {
-        None
-    };
-    Ok(res)
 }
 
 fn print_worktree_radar(rep: &cage_core::worktrees::WorktreeRadarReport, eff_doctor: bool, eff_json: bool) {

@@ -446,6 +446,10 @@ pub(super) fn inspect_project_memory_internal(
     inspect_project_memory_with_mode(root, include_deep_sources, false)
 }
 
+pub(crate) fn collect_repo_rel_paths(root: &Path) -> HashSet<String> {
+    build_repo_truth_with_options(root, root.join(".git").exists(), false).rel_paths
+}
+
 fn build_repo_truth_with_options(
     root: &Path,
     is_git: bool,

@@ -202,7 +202,21 @@ fn allocate_free_ephemeral_port() -> Option<u16> {
     None
 }
 
-pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCreateResult> {
+const MAX_COPY_ENV_BYTES: u64 = 4 * 1024 * 1024;
+const LINKABLE_DEPS: [&str; 3] = ["node_modules", ".venv", "target"];
+
+struct WorktreePreflight {
+    branch: String,
+    base_ref: Option<String>,
+    common_dir: PathBuf,
+    porcelain: Vec<ParsedPorcelainWorktree>,
+    main_repo_canon: PathBuf,
+    wt_root: PathBuf,
+    wt_path: PathBuf,
+    branch_exists: bool,
+}
+
+fn preflight_worktree_create(opts: &WorktreeCreateOptions) -> Result<WorktreePreflight> {
     let repo_canon = ensure_valid_git_worktree(&opts.repo_path)?;
     let branch = validate_branch_slug(&opts.branch)?;
     let base_ref = match opts.base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -252,26 +266,102 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
         }
     }
 
-    fs::create_dir_all(&wt_root)?;
-
     let branch_exists = git_safe_cmd(&main_repo_canon)
-        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
 
-    let wt_path_str = wt_path.display().to_string();
-    let add_out = if branch_exists {
-        git_safe_cmd(&main_repo_canon)
-            .args(["worktree", "add", "--", &wt_path_str, &branch])
+    Ok(WorktreePreflight {
+        branch,
+        base_ref,
+        common_dir,
+        porcelain,
+        main_repo_canon,
+        wt_root,
+        wt_path,
+        branch_exists,
+    })
+}
+
+fn collect_copy_env_sources(main_repo_canon: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for rel in collect_worktreeinclude_candidates(main_repo_canon) {
+        let Ok(clean_rel) = validate_worktree_relative_path(main_repo_canon, &rel) else {
+            continue;
+        };
+        let src = main_repo_canon.join(&clean_rel);
+        let Ok(src_meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if src_meta.file_type().is_symlink()
+            || !src_meta.is_file()
+            || src_meta.len() > MAX_COPY_ENV_BYTES
+        {
+            continue;
+        }
+        let Ok(src_canon) = fs::canonicalize(&src) else {
+            continue;
+        };
+        if src_canon.starts_with(main_repo_canon) {
+            out.push((clean_rel, src_canon));
+        }
+    }
+    out
+}
+
+fn collect_linkable_dep_sources(main_repo_canon: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut out = Vec::new();
+    for dep in LINKABLE_DEPS {
+        let src = main_repo_canon.join(dep);
+        let Ok(src_meta) = fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+            continue;
+        }
+        let Ok(src_canon) = fs::canonicalize(&src) else {
+            continue;
+        };
+        if src_canon.starts_with(main_repo_canon)
+            && !path_enters_git_metadata(main_repo_canon, &src_canon)
+        {
+            out.push((dep, src_canon));
+        }
+    }
+    out
+}
+
+pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCreateResult> {
+    let pre = preflight_worktree_create(opts)?;
+
+    fs::create_dir_all(&pre.wt_root)?;
+
+    let wt_path_str = pre.wt_path.display().to_string();
+    let add_out = if pre.branch_exists {
+        git_safe_cmd(&pre.main_repo_canon)
+            .args(["worktree", "add", "--", &wt_path_str, &pre.branch])
             .output()?
-    } else if let Some(ref b_ref) = base_ref {
-        git_safe_cmd(&main_repo_canon)
-            .args(["worktree", "add", "-b", &branch, "--", &wt_path_str, b_ref])
+    } else if let Some(ref b_ref) = pre.base_ref {
+        git_safe_cmd(&pre.main_repo_canon)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                &pre.branch,
+                "--",
+                &wt_path_str,
+                b_ref,
+            ])
             .output()?
     } else {
-        git_safe_cmd(&main_repo_canon)
-            .args(["worktree", "add", "-b", &branch, "--", &wt_path_str])
+        git_safe_cmd(&pre.main_repo_canon)
+            .args(["worktree", "add", "-b", &pre.branch, "--", &wt_path_str])
             .output()?
     };
 
@@ -282,75 +372,59 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
         )));
     }
 
-    let wt_canon = fs::canonicalize(&wt_path)?;
-    if !wt_canon.starts_with(&main_repo_canon) {
+    let wt_canon = fs::canonicalize(&pre.wt_path)?;
+    if !wt_canon.starts_with(&pre.main_repo_canon) {
         return Err(CageError::SafetyBlocked(format!(
             "隔离工作区路径越界：{}",
             wt_canon.display()
         )));
     }
-    ensure_git_info_exclude(&common_dir, &[".worktrees/", ".env.cage.local"])?;
+    ensure_git_info_exclude(&pre.common_dir, &[".worktrees/", ".env.cage.local"])?;
 
     let mut copied_env_files: Vec<String> = Vec::new();
     if opts.copy_env {
-        for rel in collect_worktreeinclude_candidates(&main_repo_canon) {
-            if let Ok(clean_rel) = validate_worktree_relative_path(&main_repo_canon, &rel) {
-                let src = main_repo_canon.join(&clean_rel);
-                let Ok(src_meta) = fs::symlink_metadata(&src) else {
-                    continue;
-                };
-                if src_meta.file_type().is_symlink() || !src_meta.is_file() {
-                    continue;
-                }
-                let Ok(src_canon) = fs::canonicalize(&src) else {
-                    continue;
-                };
-                if !src_canon.starts_with(&main_repo_canon) {
-                    continue;
-                }
-                let Ok(dst_clean_rel) = validate_worktree_relative_path(&wt_canon, &clean_rel) else {
-                    continue;
-                };
-                let dst = wt_canon.join(&dst_clean_rel);
-                if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
-                    continue;
-                }
-                crate::system::ensure_non_symlink_parent_dirs(&dst)?;
-                let Some(src_file) = crate::system::open_regular_nofollow(&src_canon) else {
-                    continue;
-                };
-                const MAX_COPY_ENV_BYTES: u64 = 4 * 1024 * 1024;
-                if src_file
-                    .metadata()
-                    .map(|m| m.len() > MAX_COPY_ENV_BYTES)
-                    .unwrap_or(true)
-                {
-                    continue;
-                }
-                let mut dst_opts = fs::OpenOptions::new();
-                dst_opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    let fname = Path::new(&dst_clean_rel)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    let mode = if fname.starts_with(".env") { 0o600 } else { 0o644 };
-                    dst_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
-                }
-                let mut dst_file = match dst_opts.open(&dst) {
-                    Ok(f) => f,
-                    Err(_) => continue,
-                };
-                use std::io::Read;
-                let mut limited_src = src_file.take(MAX_COPY_ENV_BYTES);
-                if std::io::copy(&mut limited_src, &mut dst_file).is_err() {
-                    let _ = fs::remove_file(&dst);
-                    continue;
-                }
-                copied_env_files.push(dst_clean_rel);
+        for (clean_rel, src_canon) in collect_copy_env_sources(&pre.main_repo_canon) {
+            let Ok(dst_clean_rel) = validate_worktree_relative_path(&wt_canon, &clean_rel) else {
+                continue;
+            };
+            let dst = wt_canon.join(&dst_clean_rel);
+            if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+                continue;
             }
+            crate::system::ensure_non_symlink_parent_dirs(&dst)?;
+            let Some(src_file) = crate::system::open_regular_nofollow(&src_canon) else {
+                continue;
+            };
+            if src_file
+                .metadata()
+                .map(|m| m.len() > MAX_COPY_ENV_BYTES)
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let mut dst_opts = fs::OpenOptions::new();
+            dst_opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let fname = Path::new(&dst_clean_rel)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                let mode = if fname.starts_with(".env") { 0o600 } else { 0o644 };
+                dst_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+            }
+            let mut dst_file = match dst_opts.open(&dst) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            use std::io::Read;
+            let mut limited_src = src_file.take(MAX_COPY_ENV_BYTES);
+            if std::io::copy(&mut limited_src, &mut dst_file).is_err() {
+                let _ = fs::remove_file(&dst);
+                continue;
+            }
+            copied_env_files.push(dst_clean_rel);
         }
     }
 
@@ -375,23 +449,8 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
 
     let mut linked_deps: Vec<String> = Vec::new();
     if opts.link_deps {
-        for dep in ["node_modules", ".venv", "target"] {
-            let src = main_repo_canon.join(dep);
+        for (dep, src_canon) in collect_linkable_dep_sources(&pre.main_repo_canon) {
             let dst = wt_canon.join(dep);
-            let Ok(src_meta) = fs::symlink_metadata(&src) else {
-                continue;
-            };
-            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
-                continue;
-            }
-            let Ok(src_canon) = fs::canonicalize(&src) else {
-                continue;
-            };
-            if !src_canon.starts_with(&main_repo_canon)
-                || path_enters_git_metadata(&main_repo_canon, &src_canon)
-            {
-                continue;
-            }
             if !dst.exists() && fs::symlink_metadata(&dst).is_err() {
                 #[cfg(unix)]
                 {
@@ -403,7 +462,7 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
         }
         if !linked_deps.is_empty() {
             let dep_refs: Vec<&str> = linked_deps.iter().map(String::as_str).collect();
-            let _ = ensure_git_info_exclude(&common_dir, &dep_refs);
+            let _ = ensure_git_info_exclude(&pre.common_dir, &dep_refs);
         }
     }
 
@@ -412,89 +471,41 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
 
     Ok(WorktreeCreateResult {
         ok: true,
-        repo_path: main_repo_canon.display().to_string(),
+        repo_path: pre.main_repo_canon.display().to_string(),
         worktree_path: wt_canon_str.clone(),
-        branch: branch.clone(),
+        branch: pre.branch.clone(),
         copied_env_files,
         linked_deps,
         allocated_port,
         repo_trust,
         launched_terminal: None,
-        message: format!("已创建隔离工作区 `{branch}` ({wt_canon_str})"),
+        message: format!("已创建隔离工作区 `{}` ({wt_canon_str})", pre.branch),
     })
 }
 
 pub fn preview_create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCreateResult> {
-    let repo_canon = ensure_valid_git_worktree(&opts.repo_path)?;
-    let branch = validate_branch_slug(&opts.branch)?;
-    let base_ref = match opts.base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => Some(validate_git_ref(r)?),
-        None => None,
-    };
+    let pre = preflight_worktree_create(opts)?;
 
-    let porcelain = list_porcelain_worktrees(&repo_canon);
-    let main_repo = porcelain
-        .first()
-        .map(|w| w.path.clone())
-        .unwrap_or_else(|| repo_canon.clone());
-    let main_repo_canon = fs::canonicalize(&main_repo).unwrap_or(main_repo);
-
-    let slug = branch.replace('/', "-");
-    if slug.is_empty() || slug.contains("..") {
-        return Err(CageError::SafetyBlocked("非法的 worktree 目录名".into()));
-    }
-
-    let wt_root = main_repo_canon.join(".worktrees");
-    if let Ok(meta) = fs::symlink_metadata(&wt_root) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(CageError::SafetyBlocked(format!(
-                "`.worktrees` 必须是普通目录（禁止符号链接）：{}",
-                wt_root.display()
-            )));
-        }
-    }
-    let wt_path = wt_root.join(&slug);
-    if let Ok(meta) = fs::symlink_metadata(&wt_path) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(CageError::SafetyBlocked(format!(
-                "目标工作区路径已存在且非空目录：{}",
-                wt_path.display()
-            )));
-        }
-        let non_empty = fs::read_dir(&wt_path)
-            .map(|mut rd| rd.next().is_some())
-            .unwrap_or(true);
-        if non_empty {
-            return Err(CageError::SafetyBlocked(format!(
-                "目标工作区目录非空，拒绝覆盖：{}",
-                wt_path.display()
-            )));
-        }
-    }
-
-    if porcelain
+    if pre
+        .porcelain
         .iter()
-        .any(|w| !w.is_detached && w.branch == branch)
+        .any(|w| !w.is_detached && w.branch == pre.branch)
     {
         return Err(CageError::Command(format!(
-            "分支 `{branch}` 已在其他工作区检出"
+            "分支 `{}` 已在其他工作区检出",
+            pre.branch
         )));
     }
 
-    let branch_exists = git_safe_cmd(&main_repo_canon)
-        .args([
-            "show-ref",
-            "--verify",
-            "--quiet",
-            &format!("refs/heads/{branch}"),
-        ])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false);
-    if !branch_exists {
-        if let Some(ref b_ref) = base_ref {
-            let base_ok = git_safe_cmd(&main_repo_canon)
-                .args(["rev-parse", "--verify", "--quiet", &format!("{b_ref}^{{commit}}")])
+    if !pre.branch_exists {
+        if let Some(ref b_ref) = pre.base_ref {
+            let base_ok = git_safe_cmd(&pre.main_repo_canon)
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{b_ref}^{{commit}}"),
+                ])
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
@@ -506,51 +517,23 @@ pub fn preview_create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<Wor
         }
     }
 
-    const MAX_COPY_ENV_BYTES: u64 = 4 * 1024 * 1024;
-    let mut copied_env_files: Vec<String> = Vec::new();
-    if opts.copy_env {
-        for rel in collect_worktreeinclude_candidates(&main_repo_canon) {
-            if let Ok(clean_rel) = validate_worktree_relative_path(&main_repo_canon, &rel) {
-                let src = main_repo_canon.join(&clean_rel);
-                let Ok(src_meta) = fs::symlink_metadata(&src) else {
-                    continue;
-                };
-                if src_meta.file_type().is_symlink()
-                    || !src_meta.is_file()
-                    || src_meta.len() > MAX_COPY_ENV_BYTES
-                {
-                    continue;
-                }
-                let Ok(src_canon) = fs::canonicalize(&src) else {
-                    continue;
-                };
-                if src_canon.starts_with(&main_repo_canon) {
-                    copied_env_files.push(clean_rel);
-                }
-            }
-        }
-    }
+    let copied_env_files = if opts.copy_env {
+        collect_copy_env_sources(&pre.main_repo_canon)
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let mut linked_deps: Vec<String> = Vec::new();
-    if opts.link_deps {
-        for dep in ["node_modules", ".venv", "target"] {
-            let src = main_repo_canon.join(dep);
-            let Ok(src_meta) = fs::symlink_metadata(&src) else {
-                continue;
-            };
-            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
-                continue;
-            }
-            let Ok(src_canon) = fs::canonicalize(&src) else {
-                continue;
-            };
-            if src_canon.starts_with(&main_repo_canon)
-                && !path_enters_git_metadata(&main_repo_canon, &src_canon)
-            {
-                linked_deps.push(dep.to_string());
-            }
-        }
-    }
+    let linked_deps = if opts.link_deps {
+        collect_linkable_dep_sources(&pre.main_repo_canon)
+            .into_iter()
+            .map(|(dep, _)| dep.to_string())
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let allocated_port = if opts.allocate_port {
         allocate_free_ephemeral_port()
@@ -558,19 +541,23 @@ pub fn preview_create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<Wor
         None
     };
 
-    let repo_trust = crate::skills_guard::audit_repo_trust(&main_repo_canon.display().to_string())?;
-    let wt_str = wt_path.display().to_string();
+    let repo_trust =
+        crate::skills_guard::audit_repo_trust(&pre.main_repo_canon.display().to_string())?;
+    let wt_str = pre.wt_path.display().to_string();
     Ok(WorktreeCreateResult {
         ok: true,
-        repo_path: main_repo_canon.display().to_string(),
+        repo_path: pre.main_repo_canon.display().to_string(),
         worktree_path: wt_str.clone(),
-        branch: branch.clone(),
+        branch: pre.branch.clone(),
         copied_env_files,
         linked_deps,
         allocated_port,
         repo_trust,
         launched_terminal: None,
-        message: format!("[dry-run] Would create isolated worktree `{branch}` at {wt_str}"),
+        message: format!(
+            "[dry-run] Would create isolated worktree `{}` at {wt_str}",
+            pre.branch
+        ),
     })
 }
 

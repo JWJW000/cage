@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 const MAX_IGNORE_BYTES: u64 = 256 * 1024;
 
@@ -24,7 +24,7 @@ pub(super) fn open_and_read_confined_file(
     }
     let f = crate::system::open_regular_nofollow(&canon)?;
     let meta = f.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
+    if meta.len() > max_bytes {
         return None;
     }
     let mut buf = Vec::new();
@@ -203,18 +203,8 @@ pub(super) fn git_ignored_set(root: &Path, rel_paths: &[String]) -> HashSet<Stri
     if rel_paths.is_empty() || !root.join(".git").exists() {
         return HashSet::new();
     }
-    let Ok(mut child) = Command::new("git")
-        .current_dir(root)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "check-ignore",
-            "-z",
-            "--stdin",
-        ])
+    let Ok(mut child) = crate::system::safe_git_cmd(root)
+        .args(["check-ignore", "-z", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -354,7 +344,7 @@ pub fn apply_claudeignore_diet(
         } else {
             trimmed.to_string()
         };
-        let norm_key = pat.trim_start_matches("./").trim_end_matches('/').to_string();
+        let norm_key = pat.trim_end_matches('/').to_string();
         if existing_set.contains(&norm_key) || !seen_new.insert(norm_key) {
             skipped_patterns.push(pat);
             continue;

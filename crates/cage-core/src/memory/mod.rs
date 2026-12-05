@@ -433,6 +433,7 @@ pub fn invalidate_memory_cache() {
 }
 
 /// Evict cache entries for a single project across BOTH `MEMORY_DETAIL_CACHE` and `CODE_GRAPH_CACHE` (FM-6).
+pub(crate) use discover::collect_repo_rel_paths;
 pub(crate) fn invalidate_project_memory_cache(project_key: &str) {
     if let Ok(mut g) = MEMORY_DETAIL_CACHE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))

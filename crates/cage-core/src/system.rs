@@ -123,6 +123,65 @@ pub(crate) fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args([
+        "--no-optional-locks",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]);
+    cmd
+}
+
+pub(crate) fn run_cmd_stdout_capped(
+    cmd: &mut Command,
+    max_bytes: usize,
+    err_prefix: &str,
+) -> Result<(Vec<u8>, bool)> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr_handle = child.stderr.take().map(|err| {
+        thread::spawn(move || {
+            let mut s = Vec::new();
+            let _ = err.take(8192).read_to_end(&mut s);
+            s
+        })
+    });
+    let mut buf = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        let _ = pipe
+            .take((max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+    }
+    if buf.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_handle.take() {
+            let _ = h.join();
+        }
+        buf.truncate(max_bytes);
+        return Ok((buf, true));
+    }
+    let status = child.wait()?;
+    let err_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(CageError::Command(format!(
+            "{err_prefix}{}",
+            String::from_utf8_lossy(&err_bytes).trim()
+        )));
+    }
+    Ok((buf, false))
+}
+
 pub fn detect_installed_apps_cached() -> Vec<InstalledApp> {
     (*APPS_CACHE.get_or_load(Duration::from_secs(60), false, detect_installed_apps)).clone()
 }

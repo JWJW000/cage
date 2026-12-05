@@ -119,14 +119,6 @@ jobs:
     }
 
     crate::system::ensure_non_symlink_parent_dirs(&wf_path)?;
-    if let Ok(meta) = fs::symlink_metadata(&wf_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(CageError::SafetyBlocked(format!(
-                "拒绝覆盖符号链接或非常规工作流文件：{}",
-                wf_path.display()
-            )));
-        }
-    }
     let tmp_wf = wf_dir.join(format!(".cage-ci.yml.tmp.{}", std::process::id()));
     let _ = fs::remove_file(&tmp_wf);
     {
@@ -138,10 +130,24 @@ jobs:
             opts.custom_flags(libc::O_NOFOLLOW);
         }
         let mut f = opts.open(&tmp_wf)?;
-        f.write_all(yaml.as_bytes())?;
-        f.sync_all()?;
+        if let Err(e) = f.write_all(yaml.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_wf);
+            return Err(CageError::Io(e));
+        }
     }
-    fs::rename(&tmp_wf, &wf_path)?;
+    if let Ok(meta) = fs::symlink_metadata(&wf_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            let _ = fs::remove_file(&tmp_wf);
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝覆盖符号链接或非常规工作流文件：{}",
+                wf_path.display()
+            )));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_wf, &wf_path) {
+        let _ = fs::remove_file(&tmp_wf);
+        return Err(CageError::Io(e));
+    }
     Ok(CiInitResult {
         workflow_path: wf_path.display().to_string(),
         dry_run: false,

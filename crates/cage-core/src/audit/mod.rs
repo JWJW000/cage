@@ -20,7 +20,6 @@ use runtime::{inspect_docker, inspect_live_ai_processes};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -298,23 +297,6 @@ pub(crate) fn assemble_audit_report(
 
 
 pub(super) use crate::system::read_file_prefix_lossy_nofollow as read_regular_file_capped;
-
-pub(super) fn has_symlink_ancestor_under(path: &Path, base: &Path) -> bool {
-    let Ok(rel) = path.strip_prefix(base) else {
-        return false;
-    };
-    let mut cur = base.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        if cur == path {
-            break;
-        }
-        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
-            return true;
-        }
-    }
-    false
-}
 
 /// Execute an external audit/container command with a strict wall-clock timeout and bounded output.
 pub(super) fn run_command_bounded_timeout(

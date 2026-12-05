@@ -12,9 +12,7 @@ use crate::{CageError, Result};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
 /// Capture the entire working tree (tracked + non-ignored untracked files) into a hidden Git ref
@@ -279,58 +277,23 @@ fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiff
     let (cur_tree_sha, changed_files) = changed_files_against_tree(root, &ckpt.tree_sha)?;
 
     let stream_cap = MAX_DIFF_BYTES.saturating_mul(2);
-    let mut child = safe_git_cmd(root)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "diff-tree",
-            "-p",
-            "-r",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-renames",
-            "--no-color",
-            "--unified=3",
-            &ckpt.tree_sha,
-            &cur_tree_sha,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stderr_handle = child.stderr.take().map(|err| {
-        std::thread::spawn(move || {
-            let mut s = Vec::new();
-            let _ = err.take(8192).read_to_end(&mut s);
-            s
-        })
-    });
-    let mut patch_bytes = Vec::new();
-    if let Some(pipe) = child.stdout.take() {
-        let _ = pipe
-            .take((stream_cap as u64).saturating_add(1))
-            .read_to_end(&mut patch_bytes);
-    }
-    let stream_truncated = patch_bytes.len() > stream_cap;
-    if stream_truncated {
-        let _ = child.kill();
-        let _ = child.wait();
-        if let Some(h) = stderr_handle.take() {
-            let _ = h.join();
-        }
-        patch_bytes.truncate(stream_cap);
-    } else {
-        let status = child.wait()?;
-        let err_bytes = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        if !status.success() {
-            return Err(CageError::Command(format!(
-                "生成快照补丁失败：{}",
-                String::from_utf8_lossy(&err_bytes).trim()
-            )));
-        }
-    }
+    let mut cmd = safe_git_cmd(root);
+    cmd.args([
+        "-c",
+        "core.quotePath=false",
+        "diff-tree",
+        "-p",
+        "-r",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--no-color",
+        "--unified=3",
+        &ckpt.tree_sha,
+        &cur_tree_sha,
+    ]);
+    let (patch_bytes, stream_truncated) =
+        crate::system::run_cmd_stdout_capped(&mut cmd, stream_cap, "生成快照补丁失败：")?;
 
     let raw_patch = crate::guard::redact_secrets_in_text(&String::from_utf8_lossy(&patch_bytes));
     let mut additions = 0usize;

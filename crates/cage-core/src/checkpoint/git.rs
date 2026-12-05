@@ -47,17 +47,7 @@ impl Drop for TempIndexGuard {
     }
 }
 
-pub(super) fn safe_git_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir).args([
-        "--no-optional-locks",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-    ]);
-    cmd
-}
+pub(super) use crate::system::safe_git_cmd;
 
 fn collect_local_git_filter_keys(root: &Path) -> Vec<String> {
     let Ok(out) = safe_git_cmd(root)

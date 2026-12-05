@@ -272,9 +272,7 @@ pub fn run_doctor_with_options(
     });
 
     let home_dir = dirs::home_dir();
-    #[allow(unused_mut)]
     let mut cfg_status = "ok";
-    #[allow(unused_mut)]
     let mut cfg_detail = "配置目录与敏感文件权限正常".to_string();
     #[allow(unused_mut)]
     let mut cfg_fixed = false;

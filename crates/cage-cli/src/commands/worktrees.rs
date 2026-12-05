@@ -173,19 +173,22 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             },
                             None => None,
                         };
-                        let eff_agent = match agent {
-                            Some(ref a) => {
-                                let trimmed = a.trim();
-                                if trimmed.is_empty()
-                                    || trimmed.chars().any(|c| matches!(c, '\0' | '\r' | '\n'))
-                                {
-                                    eprintln!("Error: invalid --agent command");
+                        let eff_agent_tokens = match agent {
+                            Some(ref a) => match parse_safe_worktree_agent_tokens(a) {
+                                Ok(toks) => Some(toks),
+                                Err(msg) => {
+                                    eprintln!("Error: {msg}");
                                     process::exit(1);
                                 }
-                                Some(trimmed.to_string())
-                            }
+                            },
                             None => None,
                         };
+                        let eff_agent = eff_agent_tokens.as_ref().map(|toks| {
+                            toks.iter()
+                                .map(|t| shell_quote_cli_arg(t))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        });
                         let repo_dir = repo
                             .or_else(|| path.clone())
                             .or_else(|| cwd.clone())
@@ -235,7 +238,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         };
                         match create_agent_worktree(&opts) {
                             Ok(mut res) => {
-                                if let Some(ref agent_cmd) = eff_agent {
+                                if let Some(ref quoted_agent_cmd) = eff_agent {
                                     let launch_cmd = if let Some(prof_kind) = eff_profile {
                                         let cage_bin = std::env::current_exe()
                                             .ok()
@@ -245,10 +248,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                             "{} run --profile {} -- {}",
                                             shell_quote_cli_arg(&cage_bin),
                                             prof_kind.as_str(),
-                                            agent_cmd
+                                            quoted_agent_cmd
                                         )
                                     } else {
-                                        agent_cmd.clone()
+                                        quoted_agent_cmd.clone()
                                     };
                                     let term_id = eff_terminal
                                         .unwrap_or_else(|| load_config().preferred_terminal);
@@ -683,4 +686,40 @@ fn print_worktree_radar(rep: &cage_core::worktrees::WorktreeRadarReport, eff_doc
             );
         }
     }
+}
+
+fn parse_safe_worktree_agent_tokens(raw: &str) -> std::result::Result<Vec<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | '\\' | '\'' | '"' | '*' | '?'
+                )
+        })
+    {
+        return Err(
+            "invalid --agent command: shell metacharacters, quotes, and control characters are forbidden"
+                .to_string(),
+        );
+    }
+    let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_string).collect();
+    let Some(bin) = tokens.first() else {
+        return Err("invalid --agent command: empty".to_string());
+    };
+    let bin_base = std::path::Path::new(bin)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(bin)
+        .to_ascii_lowercase();
+    if !matches!(
+        bin_base.as_str(),
+        "claude" | "codex" | "opencode" | "gemini" | "aider" | "cursor" | "zsh"
+    ) {
+        return Err(format!(
+            "unsupported --agent executable '{bin}' (expected: claude | codex | opencode | gemini | aider | cursor | zsh)"
+        ));
+    }
+    Ok(tokens)
 }

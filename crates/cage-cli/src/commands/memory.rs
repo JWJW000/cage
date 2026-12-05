@@ -70,6 +70,15 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 })
             };
             if let Some(cid) = restore {
+                if dry_run {
+                    let msg = format!("演练预览：将恢复已忽略的候选记忆 {cid}");
+                    if json {
+                        print_json(&serde_json::json!({ "ok": true, "dry_run": true, "candidate_id": cid, "message": msg }));
+                    } else {
+                        println!("{msg}");
+                    }
+                    return;
+                }
                 match restore_memory_candidate(&cid) {
                     Ok(msg) => {
                         if json {
@@ -143,6 +152,21 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 return;
             }
             if diff_impact {
+                let fail_rank = if let Some(ref thresh) = fail_on {
+                    match thresh.trim().to_ascii_lowercase().as_str() {
+                        "critical" => Some(3u8),
+                        "high" => Some(2u8),
+                        "medium" => Some(1u8),
+                        other => {
+                            eprintln!(
+                                "Unsupported --fail-on threshold: {other} (expected: medium | high | critical)"
+                            );
+                            process::exit(1);
+                        }
+                    }
+                } else {
+                    None
+                };
                 let target_proj = resolve_target(&path);
                 match analyze_git_diff_impact_with_options(&target_proj, base.as_deref(), staged) {
                     Ok(report) => {
@@ -175,14 +199,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 println!("  [doc-hint] {}: {}", h.doc_path, h.reason);
                             }
                         }
-                        if let Some(thresh) = fail_on {
-                            let rank = |lvl: &str| match lvl.to_ascii_lowercase().as_str() {
+                        if let Some(min_rank) = fail_rank {
+                            let rank = match report.overall_risk_level.to_ascii_lowercase().as_str() {
                                 "critical" => 3,
                                 "high" => 2,
                                 "medium" => 1,
                                 _ => 0,
                             };
-                            if rank(&report.overall_risk_level) >= rank(&thresh) {
+                            if rank >= min_rank {
                                 process::exit(2);
                             }
                         }
@@ -370,19 +394,48 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             process::exit(1);
                         }
                     },
-                    "uninstall" => match uninstall_memory_git_hook(&target) {
-                        Ok(res) => {
-                            if json {
-                                print_json(&res);
-                            } else {
-                                println!("{}", res.message);
+                    "uninstall" => {
+                        if dry_run {
+                            match get_memory_git_hook_status(&target) {
+                                Ok(st) => {
+                                    let msg = if st.installed {
+                                        format!("演练预览：将从 {} 移除 Cage 记忆同步钩子", st.hook_path)
+                                    } else {
+                                        "演练预览：未检测到已安装的 post-commit 钩子".into()
+                                    };
+                                    if json {
+                                        print_json(&serde_json::json!({
+                                            "ok": true,
+                                            "installed": st.installed,
+                                            "dry_run": true,
+                                            "hook_path": st.hook_path,
+                                            "message": msg,
+                                        }));
+                                    } else {
+                                        println!("{msg}");
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!("Error: {err}");
+                                    process::exit(1);
+                                }
+                            }
+                        } else {
+                            match uninstall_memory_git_hook(&target) {
+                                Ok(res) => {
+                                    if json {
+                                        print_json(&res);
+                                    } else {
+                                        println!("{}", res.message);
+                                    }
+                                }
+                                Err(err) => {
+                                    eprintln!("Error: {err}");
+                                    process::exit(1);
+                                }
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
-                    },
+                    }
                     other => {
                         eprintln!("Unsupported --hook action: {other} (expected: status | install | uninstall)");
                         process::exit(1);
@@ -396,11 +449,12 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         .map(|d| d.display().to_string())
                         .unwrap_or_else(|| ".".into())
                 });
-                match export_project_graph_report(&target, write) {
+                let eff_write = write && !dry_run;
+                match export_project_graph_report(&target, eff_write) {
                     Ok(res) => {
                         if json {
                             print_json(&res);
-                        } else if write {
+                        } else if eff_write {
                             println!("{}", res.message);
                         } else {
                             println!("{}", res.markdown);
@@ -482,6 +536,15 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 return;
             }
             if let Some(uid) = undo {
+                if dry_run {
+                    let msg = format!("演练预览：将撤销记忆变更 {uid} (force={force})");
+                    if json {
+                        print_json(&serde_json::json!({ "ok": true, "dry_run": true, "undo_id": uid, "force": force, "message": msg }));
+                    } else {
+                        println!("{msg}");
+                    }
+                    return;
+                }
                 match undo_memory_edit_checked(&uid, force) {
                     Ok(res) => {
                         if json {

@@ -947,7 +947,36 @@ pub fn save_config(cfg: &CageConfig) -> Result<()> {
     Ok(())
 }
 
+impl LlmHubConfig {
+    /// Return a copy safe for CLI/IPC output with all API keys, custom auth header values,
+    /// and credentials embedded in URLs masked/redacted.
+    pub fn masked_for_output(&self) -> Self {
+        let mut out = self.clone();
+        for p in &mut out.providers {
+            p.api_key = crate::llm::mask_api_key(&p.api_key);
+            p.base_url = crate::guard::redact_secrets_in_text(&p.base_url);
+            p.endpoint_override = crate::guard::redact_secrets_in_text(&p.endpoint_override);
+            for h in &mut p.custom_headers {
+                if !h.value.trim().is_empty() {
+                    h.value = crate::llm::mask_api_key(&h.value);
+                }
+            }
+        }
+        out
+    }
+}
+
 impl CageConfig {
+    /// Return a copy safe for CLI/IPC output with all legacy and hub LLM API keys,
+    /// custom auth headers, and URL credentials masked/redacted.
+    pub fn masked_for_output(&self) -> Self {
+        let mut out = self.clone();
+        out.llm.api_key = crate::llm::mask_api_key(&out.llm.api_key);
+        out.llm.base_url = crate::guard::redact_secrets_in_text(&out.llm.base_url);
+        out.llm_hub = out.llm_hub.masked_for_output();
+        out
+    }
+
     /// Convert an official USD amount into display currency using relay multiplier & FX rate.
     pub fn effective_amount(&self, official_usd: f64) -> f64 {
         let adjusted_usd = official_usd * self.group_multiplier.max(0.01);

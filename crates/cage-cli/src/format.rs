@@ -537,7 +537,8 @@ pub fn print_guard_verdict(command: &str, verdict: &GuardVerdict) {
         GuardDecision::Warn => " WARN  ".on_yellow().black().bold(),
         GuardDecision::Allow => " ALLOW ".on_green().black().bold(),
     };
-    println!("\n  {}  {}", badge, command.bold());
+    let safe_cmd = cage_core::guard::redact_secrets_in_text(command);
+    println!("\n  {}  {}", badge, safe_cmd.bold());
     if let Some(id) = &verdict.rule_id {
         println!("  Rule:   {}", id.yellow().bold());
     }

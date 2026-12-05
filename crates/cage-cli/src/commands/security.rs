@@ -213,11 +213,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }
             }
             GuardCommands::Hook => {
-                let mut buf = String::new();
-                if let Err(err) = io::stdin().read_to_string(&mut buf) {
-                    eprintln!("cage guard hook stdin error: {err}");
-                    process::exit(0);
-                }
+                let buf = match read_hook_stdin_bounded() {
+                    Ok(s) => s,
+                    Err(msg) => emit_hook_fail_closed(&msg),
+                };
                 if buf.trim().is_empty() {
                     process::exit(0);
                 }
@@ -329,9 +328,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     }
                 } else if agent == "all" {
                     let mut results = Vec::new();
+                    let mut had_error = false;
                     for a in ["claude", "codex", "cursor", "gemini"] {
-                        if let Ok(r) = install_agent_hook(a, dry_run, bin.as_deref()) {
-                            results.push(r);
+                        match install_agent_hook(a, dry_run, bin.as_deref()) {
+                            Ok(r) => results.push(r),
+                            Err(err) => {
+                                had_error = true;
+                                eprintln!("Error installing guard hook ({a}): {err}");
+                            }
                         }
                     }
                     if json {
@@ -340,6 +344,9 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         for r in &results {
                             println!("{}", r.message);
                         }
+                    }
+                    if had_error {
+                        process::exit(1);
                     }
                 } else {
                     match install_agent_hook(&agent, dry_run, bin.as_deref()) {
@@ -364,9 +371,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             } => {
                 if agent == "all" {
                     let mut results = Vec::new();
+                    let mut had_error = false;
                     for a in ["claude", "codex", "cursor", "gemini"] {
-                        if let Ok(r) = uninstall_agent_hook(a, dry_run) {
-                            results.push(r);
+                        match uninstall_agent_hook(a, dry_run) {
+                            Ok(r) => results.push(r),
+                            Err(err) => {
+                                had_error = true;
+                                eprintln!("Error uninstalling guard hook ({a}): {err}");
+                            }
                         }
                     }
                     if json {
@@ -375,6 +387,9 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         for r in &results {
                             println!("{}", r.message);
                         }
+                    }
+                    if had_error {
+                        process::exit(1);
                     }
                 } else {
                     let res = if agent == "claude" {
@@ -431,12 +446,22 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             }
         },
         Commands::Hook { event } => {
-            let mut buf = String::new();
-            if let Err(err) = io::stdin().read_to_string(&mut buf) {
-                eprintln!("cage hook stdin error: {err}");
-                process::exit(0);
-            }
             let ev_trimmed = event.trim();
+            let is_non_blocking_lifecycle = is_post_tool_hook_event(ev_trimmed)
+                || matches!(
+                    ev_trimmed.to_ascii_lowercase().as_str(),
+                    "stop" | "sessionend" | "session_end" | "afteragent" | "agent-turn-complete" | "notification"
+                );
+            let buf = match read_hook_stdin_bounded() {
+                Ok(s) => s,
+                Err(msg) => {
+                    if is_non_blocking_lifecycle {
+                        eprintln!("cage hook stdin warning: {msg}");
+                        process::exit(0);
+                    }
+                    emit_hook_fail_closed(&msg);
+                }
+            };
             if is_post_tool_hook_event(ev_trimmed) {
                 if let Ok(Some(alert)) = ingest_post_tool_hook(&buf, Some(ev_trimmed), None) {
                     let msg = serde_json::json!({
@@ -889,7 +914,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     "  [{}] {} `{}` — {}",
                                     c.decision.to_ascii_uppercase(),
                                     c.kind,
-                                    c.target,
+                                    cage_core::guard::redact_secrets_in_text(&c.target),
                                     c.reason
                                 );
                             }
@@ -996,7 +1021,18 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     process::exit(1);
                                 }
                             };
-                            if let Err(err) = std::fs::write(&safe_out, rendered.as_bytes()) {
+                            if let Some(parent) = safe_out.parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    if let Err(err) = std::fs::create_dir_all(parent) {
+                                        eprintln!("Error creating directory {}: {err}", parent.display());
+                                        process::exit(1);
+                                    }
+                                }
+                            }
+                            if let Err(err) = cage_core::system::write_private_export_file(
+                                &safe_out,
+                                rendered.as_bytes(),
+                            ) {
                                 eprintln!("Error writing {}: {err}", safe_out.display());
                                 process::exit(1);
                             }
@@ -1055,6 +1091,40 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
         },
         _ => unreachable!("routed to wrong command module"),
     }
+}
+
+const MAX_HOOK_STDIN_BYTES: usize = 8 * 1024 * 1024;
+
+fn read_hook_stdin_bounded() -> std::result::Result<String, String> {
+    let mut raw = Vec::new();
+    let cap = (MAX_HOOK_STDIN_BYTES as u64).saturating_add(1);
+    io::stdin()
+        .take(cap)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("读取 hook stdin 失败: {e}"))?;
+    if raw.len() > MAX_HOOK_STDIN_BYTES {
+        return Err(format!(
+            "hook stdin payload 超过安全上限 ({} MiB)，已按 fail-closed 拦截",
+            MAX_HOOK_STDIN_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn emit_hook_fail_closed(reason: &str) -> ! {
+    let deny = serde_json::json!({
+        "decision": "block",
+        "reason": reason,
+        "permission": "deny",
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    });
+    println!("{deny}");
+    eprintln!("[CAGE-HOOK-FAIL-CLOSED] {reason}");
+    process::exit(2);
 }
 
 fn is_post_tool_hook_event(ev: &str) -> bool {

@@ -35,7 +35,8 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
     let cwd = cwd.map(std::path::Path::to_path_buf);
     match cmd {
         Commands::Status { json } => {
-            let snap = collect_status(cwd.as_deref());
+            let mut snap = collect_status(cwd.as_deref());
+            snap.config = snap.config.masked_for_output();
             if json {
                 print_json(&snap);
             } else {
@@ -683,8 +684,24 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }
             }
 
+            let mut eff_command = command;
+            if !dry_run && eff_command.is_empty() {
+                if let Some(ref p) = loaded_preset {
+                    let preset_agent = p.agent.trim();
+                    if !preset_agent.is_empty() {
+                        eff_command.push(preset_agent.to_string());
+                        if !p.prompt_prefix.trim().is_empty() {
+                            eprintln!(
+                                "Note: preset '{}' prompt_prefix is only applied via desktop/interactive templates; launching '{}'",
+                                p.name, preset_agent
+                            );
+                        }
+                    }
+                }
+            }
+
             let ws = cwd.unwrap_or_else(|| PathBuf::from("."));
-            if dry_run || command.is_empty() {
+            if dry_run || eff_command.is_empty() {
                 let preview = preview_sandbox_profile_with_options(
                     kind,
                     &ws,
@@ -699,6 +716,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }
                 return;
             }
+            let command = eff_command;
             if checkpoint {
                 let ws_str = ws.display().to_string();
                 let agent_hint = command.first().map(|s| s.as_str());

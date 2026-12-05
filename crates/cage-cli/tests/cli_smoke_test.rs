@@ -1852,3 +1852,152 @@ fn cli_wave5_checkpoint_trace_doctor_diet_and_policy_end_to_end() {
         "/tmp/extra"
     );
 }
+
+#[test]
+fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+    let cfg_dir = home.path.join(".config").join("cage");
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    // 1 & 2. status --json and llm list --json must mask legacy api_key, hub api_key, custom_headers, and URL creds
+    let raw_key = format!("{}{}", "sk-ant-api03-", "StatusJsonSecret1234567890abcd");
+    let raw_hdr = format!("{}{}", "Bearer ", "HeaderSecretToken9876543210xyz");
+    let raw_url = format!("https://user:{}@api.anthropic.com", "UrlPassSecret99");
+    let cfg_json = serde_json::json!({
+        "llm": {
+            "provider": "anthropic",
+            "base_url": raw_url,
+            "api_key": raw_key,
+            "model": "claude-sonnet-4-5"
+        },
+        "llm_hub": {
+            "providers": [
+                {
+                    "id": "prov-1",
+                    "name": "Anthropic",
+                    "preset": "anthropic",
+                    "protocol": "anthropic",
+                    "base_url": raw_url,
+                    "api_key": raw_key,
+                    "enabled": true,
+                    "custom_headers": [
+                        { "name": "Authorization", "value": raw_hdr }
+                    ],
+                    "models": []
+                }
+            ]
+        }
+    });
+    fs::write(cfg_dir.join("config.json"), cfg_json.to_string()).unwrap();
+
+    let st_out = Command::new(bin)
+        .args(["status", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(st_out.status.success());
+    let st_str = String::from_utf8_lossy(&st_out.stdout);
+    assert!(!st_str.contains("StatusJsonSecret1234567890abcd"));
+    assert!(!st_str.contains("HeaderSecretToken9876543210xyz"));
+    assert!(!st_str.contains("UrlPassSecret99"));
+
+    let llm_out = Command::new(bin)
+        .args(["llm", "list", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(llm_out.status.success());
+    let llm_str = String::from_utf8_lossy(&llm_out.stdout);
+    assert!(!llm_str.contains("StatusJsonSecret1234567890abcd"));
+    assert!(!llm_str.contains("HeaderSecretToken9876543210xyz"));
+    assert!(!llm_str.contains("UrlPassSecret99"));
+
+    // 3. Invalid UTF-8 bytes in hook stdin MUST NOT fail open past deterministic Block rules
+    let mut bad_utf8_payload = br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf / # "#.to_vec();
+    bad_utf8_payload.extend_from_slice(&[0xff, 0xfe]);
+    bad_utf8_payload.extend_from_slice(br#""}}"#);
+    let mut child = Command::new(bin)
+        .args(["guard", "hook"])
+        .env("HOME", &home.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(&bad_utf8_payload).unwrap();
+    let hook_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        hook_out.status.code(),
+        Some(2),
+        "non-UTF-8 hook payload must STILL block (exit 2), got {:?}",
+        hook_out.status.code()
+    );
+
+    // 5. worktrees create --agent rejects shell metacharacters
+    let bad_wt = Command::new(bin)
+        .args(["worktrees", "create", "feat/inj", "--agent", "claude; id", "--profile", "strict", "--dry-run"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(!bad_wt.status.success());
+
+    // 7. guard check & policy check redact secrets from output
+    let chk_out = Command::new(bin)
+        .args(["guard", "check", &format!("echo {raw_key}")])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(chk_out.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&chk_out.stdout).contains("StatusJsonSecret1234567890abcd"));
+
+    let pchk_out = Command::new(bin)
+        .args(["policy", "check", "--cmd", &format!("echo {raw_key}"), "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(pchk_out.status.code(), Some(2));
+    assert!(!String::from_utf8_lossy(&pchk_out.stdout).contains("StatusJsonSecret1234567890abcd"));
+
+    // 6 & 13. cost --json pricing list outputs JSON, and cost --output creates nested dir + 0600
+    let pr_out = Command::new(bin)
+        .args(["cost", "--json", "pricing", "list"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(pr_out.status.success());
+    let _: serde_json::Value = serde_json::from_slice(&pr_out.stdout).expect("pricing list must output JSON");
+
+    let export_dir = home.path.join("exports");
+    fs::create_dir_all(&export_dir).unwrap();
+    let nested_cost = export_dir.join("cost.json");
+    let exp_out = Command::new(bin)
+        .args(["cost", "--export", "json", "--output", &nested_cost.display().to_string()])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(exp_out.status.success(), "cost export failed: {}", String::from_utf8_lossy(&exp_out.stderr));
+    assert!(nested_cost.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&nested_cost).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // 11. memory --diff-impact --fail-on bogus exits 1 (not 2)
+    let bad_fail_on = Command::new(bin)
+        .args(["memory", "--diff-impact", "--fail-on", "bogus"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_fail_on.status.code(), Some(1));
+
+    // 12. llm test unknown provider exits 1 even with --json
+    let bad_llm_test = Command::new(bin)
+        .args(["llm", "test", "nonexistent-provider", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_llm_test.status.code(), Some(1));
+}

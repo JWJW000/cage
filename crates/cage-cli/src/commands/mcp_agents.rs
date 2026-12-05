@@ -586,11 +586,8 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             LlmCommands::List { json } => {
                 let cfg = load_config();
                 if json {
-                    // Never print raw API keys to stdout
-                    let mut masked = cfg.llm_hub.clone();
-                    for p in &mut masked.providers {
-                        p.api_key = mask_api_key(&p.api_key);
-                    }
+                    // Never print raw API keys, auth headers, or URL credentials to stdout
+                    let masked = cfg.llm_hub.masked_for_output();
                     print_json(&masked);
                 } else if cfg.llm_hub.providers.is_empty() {
                     println!("No LLM providers configured. Run `cage llm discover` to import from local apps.");
@@ -602,7 +599,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             if p.enabled { "●" } else { "○" },
                             p.id,
                             p.protocol,
-                            p.base_url,
+                            cage_core::guard::redact_secrets_in_text(&p.base_url),
                             mask_api_key(&p.api_key),
                             enabled_models
                         );
@@ -637,7 +634,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 tag,
                                 it.name,
                                 it.protocol,
-                                it.base_url,
+                                cage_core::guard::redact_secrets_in_text(&it.base_url),
                                 it.key_hint,
                                 it.models.len()
                             );
@@ -670,9 +667,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }
                 match import_local_sources(&picks) {
                     Ok(mut res) => {
-                        for p in &mut res.config.llm_hub.providers {
-                            p.api_key = mask_api_key(&p.api_key);
-                        }
+                        res.config = res.config.masked_for_output();
                         if json {
                             print_json(&res);
                         } else {
@@ -696,23 +691,37 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 json,
             } => {
                 let cfg = load_config();
-                let target_id = provider_id.or_else(|| {
-                    cfg.llm_hub
+                let prov = if let Some(ref explicit_id) = provider_id {
+                    match cfg.llm_hub.providers.iter().find(|p| p.id == *explicit_id) {
+                        Some(p) => p,
+                        None => {
+                            eprintln!("Error: LLM provider '{explicit_id}' not found.");
+                            process::exit(1);
+                        }
+                    }
+                } else {
+                    let default_id = cfg
+                        .llm_hub
                         .default_model
                         .as_ref()
-                        .map(|m| m.provider_id.clone())
-                });
-                let Some(prov) = target_id
-                    .as_deref()
-                    .and_then(|id| cfg.llm_hub.providers.iter().find(|p| p.id == id))
-                    .or_else(|| cfg.llm_hub.providers.iter().find(|p| p.enabled))
-                else {
-                    eprintln!("Error: no matching LLM provider found.");
-                    process::exit(1);
+                        .map(|m| m.provider_id.as_str());
+                    match default_id
+                        .and_then(|id| cfg.llm_hub.providers.iter().find(|p| p.id == id))
+                        .or_else(|| cfg.llm_hub.providers.iter().find(|p| p.enabled))
+                    {
+                        Some(p) => p,
+                        None => {
+                            eprintln!("Error: no matching LLM provider found.");
+                            process::exit(1);
+                        }
+                    }
                 };
                 let res = test_provider_model(prov, model.as_deref());
                 if json {
                     print_json(&res);
+                    if !res.ok {
+                        process::exit(1);
+                    }
                 } else if res.ok {
                     println!(
                         "OK: {} / {} ({} ms) -> {}",

@@ -629,7 +629,7 @@ pub fn evaluate_policy_check(
         };
         checks.push(PolicyCheckItem {
             kind: "command".into(),
-            target: cmd.to_string(),
+            target: crate::guard::redact_secrets_in_text(cmd),
             decision: dec.into(),
             rule_id: v.rule_id,
             reason: v.reason,
@@ -657,7 +657,7 @@ pub fn evaluate_policy_check(
         };
         checks.push(PolicyCheckItem {
             kind: "write".into(),
-            target: wp.to_string(),
+            target: crate::guard::redact_secrets_in_text(wp),
             decision: dec.into(),
             rule_id: final_v.rule_id,
             reason: final_v.reason,
@@ -682,7 +682,7 @@ pub fn evaluate_policy_check(
         if !server_allowed {
             checks.push(PolicyCheckItem {
                 kind: "mcp".into(),
-                target: raw_mcp.to_string(),
+                target: crate::guard::redact_secrets_in_text(raw_mcp),
                 decision: "block".into(),
                 rule_id: Some("REPO-POLICY-MCP".into()),
                 reason: format!("仓级策略 .cage.toml 未授权该 MCP 服务 · {server}"),
@@ -724,7 +724,7 @@ pub fn evaluate_policy_check(
             };
             checks.push(PolicyCheckItem {
                 kind: "mcp".into(),
-                target: raw_mcp.to_string(),
+                target: crate::guard::redact_secrets_in_text(raw_mcp),
                 decision: dec.into(),
                 rule_id,
                 reason,

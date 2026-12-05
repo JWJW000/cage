@@ -57,9 +57,10 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
             }
             if let Some(CostCommands::Pricing { action }) = action {
                 match action {
-                    PricingCommands::List { json } => {
+                    PricingCommands::List { json: sub_json } => {
+                        let eff_json = sub_json || json;
                         let cfg = load_config();
-                        if json {
+                        if eff_json {
                             print_json(&cfg.custom_model_pricing);
                         } else {
                             format::print_pricing_overrides(&cfg.custom_model_pricing);
@@ -71,8 +72,9 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         output,
                         cache_read,
                         cache_write,
-                        json,
+                        json: sub_json,
                     } => {
+                        let eff_json = sub_json || json;
                         let (default_cache_read, default_cache_write) =
                             default_cache_rates_for_pattern(&pattern, input);
                         let entry = ModelPricingOverride {
@@ -84,7 +86,7 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         };
                         match upsert_model_pricing_override(entry) {
                             Ok(updated) => {
-                                if json {
+                                if eff_json {
                                     print_json(&updated.custom_model_pricing);
                                 } else {
                                     format::print_pricing_overrides(&updated.custom_model_pricing);
@@ -96,10 +98,11 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    PricingCommands::Remove { pattern, json } => {
+                    PricingCommands::Remove { pattern, json: sub_json } => {
+                        let eff_json = sub_json || json;
                         match delete_model_pricing_override(&pattern) {
                             Ok(removed) => {
-                                if json {
+                                if eff_json {
                                     print_json(&serde_json::json!({
                                         "pattern": pattern,
                                         "removed": removed,
@@ -173,7 +176,10 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                             process::exit(1);
                         }
                     };
-                    if let Err(err) = std::fs::write(&safe_out, payload.as_bytes()) {
+                    if let Err(err) = cage_core::system::write_private_export_file(
+                        &safe_out,
+                        payload.as_bytes(),
+                    ) {
                         eprintln!("Error writing {}: {err}", safe_out.display());
                         process::exit(1);
                     }

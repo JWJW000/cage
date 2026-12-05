@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use walkdir::WalkDir;
 
 static CLEANER_CACHE: OnceLock<Mutex<Option<(Instant, CleanerReport)>>> = OnceLock::new();
@@ -143,7 +143,7 @@ const CACHE_SPECS: &[CacheSpec] = &[
             "Library/Application Support/Code/CachedExtensionVSIXs",
         ],
         safe_default: true,
-        conflict_process: Some("Electron"),
+        conflict_process: Some("Visual Studio Code"),
         warning: Some("若 VS Code 正在运行，清理后建议重启编辑器"),
         command_mode: None,
     },
@@ -298,7 +298,7 @@ pub fn scan_caches() -> CleanerReport {
         }
     };
 
-    let running = running_process_names();
+    let running = collect_running_procs();
 
     // Scan all cache specs in parallel across threads so large directories (pnpm, cargo, Homebrew)
     // don't serialize wall-clock time.
@@ -312,11 +312,16 @@ pub fn scan_caches() -> CleanerReport {
                     let mut total_bytes = 0u64;
                     let mut total_files = 0usize;
                     let mut existing_paths = Vec::new();
+                    let min_age = (spec.command_mode == Some("older_than_14d"))
+                        .then(|| Duration::from_secs(14 * 86_400));
 
                     for rel in spec.rel_paths {
                         if let Ok(Some(target)) = resolve_confined_cache_dir(canon_home_ref, rel) {
                             existing_paths.push(format!("~/{rel}"));
-                            let (b, f) = dir_size(&target);
+                            let (b, f) = match min_age {
+                                Some(cutoff) => dir_size_older_than(&target, cutoff),
+                                None => dir_size(&target),
+                            };
                             total_bytes = total_bytes.saturating_add(b);
                             total_files += f;
                         }
@@ -327,7 +332,7 @@ pub fn scan_caches() -> CleanerReport {
                     }
 
                     let blocker = spec.conflict_process.and_then(|proc_name| {
-                        if running_ref.contains(&proc_name.to_ascii_lowercase()) {
+                        if is_conflict_process_running(proc_name, running_ref) {
                             Some(proc_name.to_string())
                         } else {
                             None
@@ -396,7 +401,7 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
     let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
     let canon_home = fs::canonicalize(&home)?;
     let requested: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
-    let running = running_process_names();
+    let running = collect_running_procs();
 
     let mut freed_bytes = 0u64;
     let mut cleaned_ids = Vec::new();
@@ -408,7 +413,7 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
         }
 
         if let Some(proc_name) = spec.conflict_process {
-            if running.contains(&proc_name.to_ascii_lowercase()) && spec.id != "vscode_cache" {
+            if is_conflict_process_running(proc_name, &running) && spec.id != "vscode_cache" {
                 skipped.push(format!("{}（请先退出 {} 后再清理）", spec.name, proc_name));
                 continue;
             }
@@ -436,15 +441,19 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
         }
 
         let mut spec_freed = 0u64;
+        let mut had_valid_path = false;
+        let mut had_blocked_path = false;
         for rel in spec.rel_paths {
             let canon = match resolve_confined_cache_dir(&canon_home, rel) {
                 Ok(Some(c)) => c,
                 Ok(None) => continue,
                 Err(_) => {
+                    had_blocked_path = true;
                     skipped.push(format!("{}（安全围栏拦截）", rel));
                     continue;
                 }
             };
+            had_valid_path = true;
 
             if spec.command_mode == Some("older_than_14d") {
                 spec_freed += clean_older_entries(&canon, 14, dry_run);
@@ -454,7 +463,9 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
         }
 
         freed_bytes += spec_freed;
-        cleaned_ids.push(spec.id.into());
+        if had_valid_path || !had_blocked_path {
+            cleaned_ids.push(spec.id.into());
+        }
     }
 
     let message = if dry_run {
@@ -520,23 +531,194 @@ fn resolve_confined_cache_dir(
     }
 
     let canon = fs::canonicalize(&cur).map_err(|_| "canonicalize failed")?;
-    if canon == canon_home || !canon.starts_with(canon_home) || is_blocked_path(&canon) {
+    let rel_under_home = canon
+        .strip_prefix(canon_home)
+        .map_err(|_| "path escaped confinement")?;
+    if canon == canon_home || is_blocked_path(rel_under_home) {
         return Err("path escaped confinement or matched blocklist");
     }
     Ok(Some(canon))
 }
 
-fn is_blocked_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
+fn is_blocked_component_name(name: &str) -> bool {
     BLOCKED_COMPONENTS
         .iter()
-        .any(|b| lower.contains(&b.to_ascii_lowercase()))
+        .any(|b| name.eq_ignore_ascii_case(b))
 }
 
-/// Recursively remove or dry-run a cache entry without following symlinks and
-/// enforcing `is_blocked_path` at every depth. Returns `(freed_bytes, fully_removed)`.
-fn clean_tree_safe(path: &Path, dry_run: bool) -> (u64, bool) {
-    if is_blocked_path(path) {
+fn is_blocked_path(path: &Path) -> bool {
+    path.components().any(|comp| {
+        if let Component::Normal(seg) = comp {
+            is_blocked_component_name(&seg.to_string_lossy())
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(unix)]
+struct FdGuard(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for FdGuard {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(path: &Path) -> Option<FdGuard> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd >= 0 {
+        Some(FdGuard(fd))
+    } else {
+        None
+    }
+}
+
+/// TOCTOU-safe directory-fd recursive cleanup on Unix using `openat(O_NOFOLLOW|O_DIRECTORY)`,
+/// `fstatat(AT_SYMLINK_NOFOLLOW)`, and `unlinkat`. Never follows symlinks and enforces
+/// component-level blocklist & optional leaf-file age cutoff at every depth.
+#[cfg(unix)]
+fn clean_dir_fd_contents(
+    dir_fd: libc::c_int,
+    dry_run: bool,
+    min_age: Option<Duration>,
+    now_secs: i64,
+) -> (u64, bool) {
+    use std::ffi::{CStr, CString};
+
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return (0, false);
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        unsafe {
+            libc::close(dup_fd);
+        }
+        return (0, false);
+    }
+
+    let mut names: Vec<CString> = Vec::new();
+    loop {
+        let dent = unsafe { libc::readdir(dirp) };
+        if dent.is_null() {
+            break;
+        }
+        let cname = unsafe { CStr::from_ptr((*dent).d_name.as_ptr()) };
+        let bytes = cname.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        if let Ok(cs) = CString::new(bytes) {
+            names.push(cs);
+        }
+    }
+    // Close directory stream BEFORE recursing so open FDs stay bounded by tree depth.
+    unsafe {
+        libc::closedir(dirp);
+    }
+
+    let mut freed = 0u64;
+    let mut all_removed = true;
+    for cname in names {
+        let name_str = cname.to_string_lossy();
+        if is_blocked_component_name(&name_str) {
+            all_removed = false;
+            continue;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        };
+        if rc != 0 {
+            all_removed = false;
+            continue;
+        }
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            all_removed = false;
+            continue;
+        }
+        if ftype == libc::S_IFDIR {
+            let child_fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    cname.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child_fd < 0 {
+                all_removed = false;
+                continue;
+            }
+            let child_guard = FdGuard(child_fd);
+            let (child_freed, child_removed) =
+                clean_dir_fd_contents(child_guard.0, dry_run, min_age, now_secs);
+            drop(child_guard);
+            freed = freed.saturating_add(child_freed);
+            if child_removed {
+                if !dry_run {
+                    let rm_rc = unsafe {
+                        libc::unlinkat(dir_fd, cname.as_ptr(), libc::AT_REMOVEDIR)
+                    };
+                    if rm_rc != 0 {
+                        all_removed = false;
+                    }
+                }
+            } else {
+                all_removed = false;
+            }
+        } else if ftype == libc::S_IFREG {
+            if let Some(cutoff) = min_age {
+                let age_secs = now_secs.saturating_sub(st.st_mtime);
+                if age_secs < 0 || (age_secs as u64) < cutoff.as_secs() {
+                    all_removed = false;
+                    continue;
+                }
+            }
+            let sz = st.st_size.max(0) as u64;
+            if dry_run {
+                freed = freed.saturating_add(sz);
+            } else {
+                let rm_rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+                if rm_rc == 0 {
+                    freed = freed.saturating_add(sz);
+                } else {
+                    all_removed = false;
+                }
+            }
+        } else {
+            all_removed = false;
+        }
+    }
+    (freed, all_removed)
+}
+
+#[cfg(not(unix))]
+fn clean_tree_safe_fallback(
+    path: &Path,
+    dry_run: bool,
+    min_age: Option<Duration>,
+    now: std::time::SystemTime,
+) -> (u64, bool) {
+    if path
+        .file_name()
+        .is_some_and(|n| is_blocked_component_name(&n.to_string_lossy()))
+    {
         return (0, false);
     }
     let meta = match fs::symlink_metadata(path) {
@@ -547,6 +729,17 @@ fn clean_tree_safe(path: &Path, dry_run: bool) -> (u64, bool) {
         return (0, false);
     }
     if !meta.is_dir() {
+        if let Some(cutoff) = min_age {
+            let is_old = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .map(|age| age >= cutoff)
+                .unwrap_or(false);
+            if !is_old {
+                return (0, false);
+            }
+        }
         let sz = meta.len();
         if dry_run {
             return (sz, true);
@@ -557,7 +750,6 @@ fn clean_tree_safe(path: &Path, dry_run: bool) -> (u64, bool) {
             (0, false)
         };
     }
-
     let entries = match fs::read_dir(path) {
         Ok(e) => e,
         Err(_) => return (0, false),
@@ -565,7 +757,8 @@ fn clean_tree_safe(path: &Path, dry_run: bool) -> (u64, bool) {
     let mut freed = 0u64;
     let mut all_removed = true;
     for entry in entries.flatten() {
-        let (child_freed, child_removed) = clean_tree_safe(&entry.path(), dry_run);
+        let (child_freed, child_removed) =
+            clean_tree_safe_fallback(&entry.path(), dry_run, min_age, now);
         freed = freed.saturating_add(child_freed);
         if !child_removed {
             all_removed = false;
@@ -578,64 +771,99 @@ fn clean_tree_safe(path: &Path, dry_run: bool) -> (u64, bool) {
 }
 
 fn clean_directory_contents(dir: &Path, dry_run: bool) -> u64 {
-    let mut freed = 0u64;
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return 0,
-    };
-    for entry in entries.flatten() {
-        let (sz, _) = clean_tree_safe(&entry.path(), dry_run);
-        freed = freed.saturating_add(sz);
+    #[cfg(unix)]
+    {
+        let Some(root_fd) = open_dir_nofollow(dir) else {
+            return 0;
+        };
+        let (freed, _) = clean_dir_fd_contents(root_fd.0, dry_run, None, 0);
+        freed
     }
-    freed
+    #[cfg(not(unix))]
+    {
+        let now = std::time::SystemTime::now();
+        let mut freed = 0u64;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let (sz, _) = clean_tree_safe_fallback(&entry.path(), dry_run, None, now);
+                freed = freed.saturating_add(sz);
+            }
+        }
+        freed
+    }
 }
 
 fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
-    let mut freed = 0u64;
-    let cutoff = std::time::Duration::from_secs(max_age_days * 86_400);
-    let now = std::time::SystemTime::now();
-
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return 0,
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if is_blocked_path(&p) {
-            continue;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let is_old = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .map(|age| age >= cutoff)
-                .unwrap_or(false);
-            if !is_old {
-                continue;
-            }
-            let (sz, _) = clean_tree_safe(&p, dry_run);
-            freed = freed.saturating_add(sz);
-        }
+    let cutoff = Duration::from_secs(max_age_days * 86_400);
+    #[cfg(unix)]
+    {
+        let Some(root_fd) = open_dir_nofollow(dir) else {
+            return 0;
+        };
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let (freed, _) = clean_dir_fd_contents(root_fd.0, dry_run, Some(cutoff), now_secs);
+        freed
     }
-    freed
+    #[cfg(not(unix))]
+    {
+        let now = std::time::SystemTime::now();
+        let mut freed = 0u64;
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let (sz, _) = clean_tree_safe_fallback(&entry.path(), dry_run, Some(cutoff), now);
+                freed = freed.saturating_add(sz);
+            }
+        }
+        freed
+    }
 }
 
 pub(crate) fn dir_size(path: &Path) -> (u64, usize) {
+    dir_size_with_age(path, None)
+}
+
+fn dir_size_older_than(path: &Path, min_age: Duration) -> (u64, usize) {
+    dir_size_with_age(path, Some(min_age))
+}
+
+fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
     if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(true)
     {
         return (0, 0);
     }
+    let now = std::time::SystemTime::now();
     let mut bytes = 0u64;
     let mut count = 0usize;
-    for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
-        if entry.file_type().is_file() && !is_blocked_path(entry.path()) {
+    let mut it = WalkDir::new(path).follow_links(false).into_iter();
+    while let Some(entry_res) = it.next() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let rel = entry.path().strip_prefix(path).unwrap_or(entry.path());
+        if !rel.as_os_str().is_empty() && is_blocked_path(rel) {
+            if entry.file_type().is_dir() {
+                it.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_type().is_file() {
             if let Ok(m) = entry.metadata() {
+                if let Some(cutoff) = min_age {
+                    let is_old = m
+                        .modified()
+                        .ok()
+                        .and_then(|mt| now.duration_since(mt).ok())
+                        .map(|age| age >= cutoff)
+                        .unwrap_or(false);
+                    if !is_old {
+                        continue;
+                    }
+                }
                 bytes = bytes.saturating_add(m.len());
                 count += 1;
             }
@@ -644,13 +872,67 @@ pub(crate) fn dir_size(path: &Path) -> (u64, usize) {
     (bytes, count)
 }
 
-fn running_process_names() -> HashSet<String> {
+#[derive(Debug, Clone)]
+struct RunningProcInfo {
+    name: String,
+    argv0: String,
+    full_cmd: String,
+}
+
+fn collect_running_procs() -> Vec<RunningProcInfo> {
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let refresh = ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
     sys.processes()
         .values()
-        .map(|p| p.name().to_string_lossy().to_ascii_lowercase())
+        .map(|p| {
+            let name = p.name().to_string_lossy().to_ascii_lowercase();
+            let argv: Vec<String> = p
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                .collect();
+            let argv0 = argv.first().cloned().unwrap_or_default();
+            let full_cmd = format!("{name} {}", argv.join(" "));
+            RunningProcInfo {
+                name,
+                argv0,
+                full_cmd,
+            }
+        })
         .collect()
+}
+
+fn is_conflict_process_running(conflict_proc: &str, procs: &[RunningProcInfo]) -> bool {
+    procs.iter().any(|p| match conflict_proc {
+        "claude" => {
+            let argv0_base = p.argv0.rsplit('/').next().unwrap_or("");
+            let in_app_bundle = p.argv0.contains(".app/contents/macos/");
+            (!in_app_bundle && (argv0_base == "claude" || (p.argv0.is_empty() && p.name == "claude")))
+                || p.full_cmd.contains("@anthropic-ai/claude-code")
+        }
+        "Claude" => p.argv0.contains("claude.app/") || p.full_cmd.contains("claude.app"),
+        "Cursor" => {
+            p.argv0.contains("cursor.app/")
+                || p.full_cmd.contains("cursor.app")
+                || p.name == "cursor"
+        }
+        "Visual Studio Code" => {
+            p.argv0.contains("visual studio code.app/")
+                || p.full_cmd.contains("visual studio code.app")
+                || p.argv0.contains("/code.app/")
+                || p.argv0.rsplit('/').next() == Some("code")
+        }
+        "Xcode" => {
+            p.argv0.contains("xcode.app/")
+                || p.full_cmd.contains("xcode.app")
+                || p.name == "xcode"
+        }
+        other => {
+            let ol = other.to_ascii_lowercase();
+            p.name == ol || p.argv0.rsplit('/').next() == Some(ol.as_str())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -735,5 +1017,76 @@ mod tests {
         assert_eq!(real, 6144);
         assert!(!dir.join("a.bin").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase9_blocklist_component_matching_age_leaf_cleaning_and_process_blockers() {
+        // 1. Substring in username/crate name must NOT trigger ShipIt blocklist
+        assert!(!is_blocked_path(Path::new("/Users/dev/.cargo/registry/src/shipit-0.1.0")));
+        let home_shipit = std::env::temp_dir().join(format!("cage_cleaner_shipit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home_shipit);
+        fs::create_dir_all(home_shipit.join(".cargo/registry/cache")).unwrap();
+        let canon_shipit = fs::canonicalize(&home_shipit).unwrap();
+        assert!(
+            resolve_confined_cache_dir(&canon_shipit, ".cargo/registry/cache")
+                .unwrap()
+                .is_some(),
+            "username containing 'shipit' must not block valid caches"
+        );
+        let _ = fs::remove_dir_all(&home_shipit);
+
+        // 2. older_than_14d must inspect leaf files and NEVER delete a fresh file inside an old session dir
+        let age_dir = std::env::temp_dir().join(format!("cage_cleaner_age_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&age_dir);
+        let session_dir = age_dir.join("sess-old");
+        fs::create_dir_all(&session_dir).unwrap();
+        let old_file = session_dir.join("old.snap");
+        let fresh_file = session_dir.join("fresh.snap");
+        fs::write(&old_file, vec![1u8; 512]).unwrap();
+        fs::write(&fresh_file, vec![2u8; 256]).unwrap();
+        #[cfg(unix)]
+        {
+            // Backdate `old.snap` and `sess-old` dir mtime to 30 days ago while leaving `fresh.snap` recent
+            let _ = Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(&old_file)
+                .status();
+            let _ = Command::new("touch")
+                .args(["-t", "202001010000"])
+                .arg(&session_dir)
+                .status();
+            let (old_b, old_c) = dir_size_older_than(&age_dir, Duration::from_secs(14 * 86_400));
+            assert_eq!((old_b, old_c), (512, 1), "scan must only count files >= 14d old");
+
+            let freed = clean_older_entries(&age_dir, 14, false);
+            assert_eq!(freed, 512);
+            assert!(!old_file.exists(), "old leaf file should be deleted");
+            assert!(fresh_file.exists(), "fresh leaf file inside old session dir MUST survive");
+        }
+        let _ = fs::remove_dir_all(&age_dir);
+
+        // 3. Process blockers distinguish Claude Desktop vs Claude Code CLI and VS Code vs generic Electron
+        let procs = vec![
+            RunningProcInfo {
+                name: "claude".into(),
+                argv0: "/applications/claude.app/contents/macos/claude".into(),
+                full_cmd: "claude /applications/claude.app/contents/macos/claude".into(),
+            },
+            RunningProcInfo {
+                name: "electron".into(),
+                argv0: "/applications/slack.app/contents/macos/electron".into(),
+                full_cmd: "electron /applications/slack.app/contents/macos/electron".into(),
+            },
+        ];
+        assert!(is_conflict_process_running("Claude", &procs));
+        assert!(!is_conflict_process_running("claude", &procs), "Claude Desktop must not block Claude Code CLI");
+        assert!(!is_conflict_process_running("Visual Studio Code", &procs), "Slack Electron must not block VS Code");
+
+        let cli_node = vec![RunningProcInfo {
+            name: "node".into(),
+            argv0: "/opt/homebrew/bin/node".into(),
+            full_cmd: "node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
+        }];
+        assert!(is_conflict_process_running("claude", &cli_node), "npm Claude Code must trigger claude blocker");
     }
 }

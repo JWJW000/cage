@@ -80,7 +80,7 @@ fn removes_hallucinated_line_safely_with_dry_run_and_backup() {
     let dir = std::env::temp_dir().join(format!("cage_mem_rm_{}", std::process::id()));
     let bak_dir = dir.join("_bak");
     let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(dir.join(".git")).unwrap();
     let md = dir.join("AGENTS.md");
     fs::write(&md, "# Rules\n- Keep this line\n- Delete hallucination\n").unwrap();
 

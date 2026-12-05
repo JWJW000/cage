@@ -512,6 +512,7 @@ impl AppState {
             let collected = collect_all_state(cwd.as_deref(), fresh);
             let _ = tx.send(collected);
         });
+        self.fast_refresh_rx = None;
         self.refresh_rx = Some(rx);
         self.refreshing = true;
         self.last_refresh = Instant::now();
@@ -552,6 +553,7 @@ impl AppState {
                     self.doctor = collected.doctor;
                     self.checkpoints = collected.checkpoints;
                     self.refresh_rx = None;
+                    self.fast_refresh_rx = None;
                     self.refreshing = false;
                     let now = Instant::now();
                     self.last_refresh = now;
@@ -564,6 +566,7 @@ impl AppState {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.refresh_rx = None;
+                    self.fast_refresh_rx = None;
                     self.refreshing = false;
                     self.toast = "Refresh interrupted.".into();
                     changed = true;

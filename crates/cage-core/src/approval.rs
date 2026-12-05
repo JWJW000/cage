@@ -500,6 +500,122 @@ pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32> {
     }
 }
 
+/// Query the connected Unix domain socket peer's PID using kernel credentials.
+pub fn peer_pid(stream: &UnixStream) -> Option<u32> {
+    #[cfg(target_os = "macos")]
+    {
+        let fd = stream.as_raw_fd();
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc == 0 && pid > 0 {
+            Some(pid as u32)
+        } else {
+            None
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let fd = stream.as_raw_fd();
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc == 0 && cred.pid > 0 {
+            Some(cred.pid as u32)
+        } else {
+            None
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+/// Resolve the real current working directory of a same-user process by PID.
+pub fn peer_process_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut vpi: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                (&mut vpi as *mut libc::proc_vnodepathinfo).cast::<libc::c_void>(),
+                size,
+            )
+        };
+        if ret <= 0 {
+            return None;
+        }
+        let raw_bytes = unsafe {
+            std::slice::from_raw_parts(
+                vpi.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&vpi.pvi_cdir.vip_path),
+            )
+        };
+        let end = raw_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(raw_bytes.len());
+        let s = std::str::from_utf8(&raw_bytes[..end]).ok()?.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Verify that a relayed `cwd` claim belongs to the connecting peer's actual workspace hierarchy
+/// (either equal, an ancestor workspace root, or a subdirectory), defeating cross-workspace DoS.
+pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
+    let trimmed = claimed.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let claimed_path = Path::new(trimmed);
+    if !claimed_path.is_absolute() {
+        return false;
+    }
+    let canon_peer = fs::canonicalize(peer_cwd).unwrap_or_else(|_| peer_cwd.to_path_buf());
+    if let Ok(canon_claimed) = fs::canonicalize(claimed_path) {
+        if canon_claimed == Path::new("/") {
+            return canon_peer == Path::new("/");
+        }
+        return canon_claimed.starts_with(&canon_peer) || canon_peer.starts_with(&canon_claimed);
+    }
+    claimed_path == peer_cwd || claimed_path == canon_peer
+}
+
 pub fn bind_approval_listener_at(sock_path: &Path) -> Result<UnixListener> {
     validate_socket_path(sock_path)?;
     verify_socket_parent_safe(sock_path, true)?;

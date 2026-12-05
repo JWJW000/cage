@@ -863,25 +863,52 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
     log_events: bool,
     attn_path: Option<&std::path::Path>,
 ) -> Result<(bool, Option<String>, GuardVerdict)> {
-    let attn_event = match attn_path {
-        Some(p) => crate::attention::try_ingest_hook_payload_at(raw_stdin, event_hint, p)?,
-        None => crate::attention::try_ingest_hook_payload(raw_stdin, event_hint)?,
-    };
-    if let Some(ev) = attn_event {
-        return Ok((
-            false,
-            None,
-            GuardVerdict {
-                decision: GuardDecision::Allow,
-                rule_id: None,
-                reason: format!("已记录提醒事件 · {}", ev.agent),
-                matched_excerpt: None,
-            },
-        ));
-    }
+    let has_exec_fields = serde_json::from_str::<serde_json::Value>(raw_stdin)
+        .ok()
+        .is_some_and(|v| {
+            v.get("command").is_some()
+                || v.get("tool_name").is_some()
+                || v.get("tool").is_some()
+                || v.get("tool_input").is_some()
+                || v.get("arguments").is_some()
+        });
 
     let cfg = load_config();
-    let eval = evaluate_hook_rules_core(raw_stdin, event_hint, &cfg)?;
+    let pre_eval = if has_exec_fields {
+        Some(evaluate_hook_rules_core(raw_stdin, event_hint, &cfg)?)
+    } else {
+        None
+    };
+
+    // Non-bypassable invariant: deterministic Block rules ALWAYS fire on executable payloads,
+    // even if event_hint or JSON event field claims PermissionRequest / approval_wait / Stop.
+    let force_block = pre_eval
+        .as_ref()
+        .is_some_and(|e| e.verdict.decision == GuardDecision::Block);
+
+    if !force_block {
+        let attn_event = match attn_path {
+            Some(p) => crate::attention::try_ingest_hook_payload_at(raw_stdin, event_hint, p)?,
+            None => crate::attention::try_ingest_hook_payload(raw_stdin, event_hint)?,
+        };
+        if let Some(ev) = attn_event {
+            return Ok((
+                false,
+                None,
+                GuardVerdict {
+                    decision: GuardDecision::Allow,
+                    rule_id: None,
+                    reason: format!("已记录提醒事件 · {}", ev.agent),
+                    matched_excerpt: None,
+                },
+            ));
+        }
+    }
+
+    let eval = match pre_eval {
+        Some(e) => e,
+        None => evaluate_hook_rules_core(raw_stdin, event_hint, &cfg)?,
+    };
     let verdict = eval.verdict;
     let effective_tool = eval.effective_tool;
     let is_cursor_hook = eval.is_cursor_hook;

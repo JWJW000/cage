@@ -325,14 +325,16 @@ fn cage_012_allows_benign_source_code_and_blocks_real_inline_secrets() {
 #[test]
 fn permission_request_with_tool_name_records_attention_without_pretooluse_block() {
     let dir = std::env::temp_dir().join(format!("cage-guard-attn-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let attn_path = dir.join("attention-events.jsonl");
 
+    // Non-blocking Warn command records ApprovalWait attention without PreToolUse hard-block
     let perm_payload = json!({
         "hook_event_name": "PermissionRequest",
         "cwd": "/tmp/demo",
         "tool_name": "Bash",
-        "tool_input": { "command": "rm -rf /" },
+        "tool_input": { "command": "npm publish" },
         "message": "Claude Code is waiting for approval"
     })
     .to_string();
@@ -340,12 +342,29 @@ fn permission_request_with_tool_name_records_attention_without_pretooluse_block(
     let (blocked, out_json, verdict) =
         evaluate_hook_payload_with_event_in(&perm_payload, None, false, Some(&attn_path))
             .unwrap();
-    assert!(!blocked, "PermissionRequest must NOT be blocked by PreToolUse");
+    assert!(!blocked, "Warn-only PermissionRequest must record attention without hard-block");
     assert!(out_json.is_none());
     assert_eq!(verdict.decision, GuardDecision::Allow);
     let events = crate::attention::read_attention_events_at(&attn_path, 0);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, crate::attention::AttentionKind::ApprovalWait);
+
+    // Phase 10C: Deterministic Block rules CANNOT be bypassed via PermissionRequest / permission_request / approval_wait!
+    for ev_key in ["PermissionRequest", "permission_request", "approval_wait"] {
+        let spoofed_perm = json!({
+            "event": ev_key,
+            "cwd": "/tmp/demo",
+            "tool_name": "Bash",
+            "tool_input": { "command": "rm -rf /" }
+        })
+        .to_string();
+        let (blk_s, out_s, verdict_s) =
+            evaluate_hook_payload_with_event_in(&spoofed_perm, None, false, Some(&attn_path))
+                .unwrap();
+        assert!(blk_s, "deterministic Block must fire on event={ev_key}");
+        assert_eq!(verdict_s.rule_id.as_deref(), Some("CAGE-001"));
+        assert!(out_s.unwrap().contains("deny"));
+    }
 
     // Regular PreToolUse still blocks rm -rf /
     let pre_payload = json!({

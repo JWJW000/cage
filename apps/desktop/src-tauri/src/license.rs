@@ -57,6 +57,7 @@ pub fn load_license() -> LicenseState {
     if state.active {
         if let Some(grace) = state.offline_grace_until {
             if Utc::now() > grace && state.plan != "pro_eval" {
+                state.active = false;
                 state.message = "Offline verification grace window expired; click Re-verify when online.".into();
             }
         }
@@ -380,10 +381,24 @@ fn validate_creem_api_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if !trimmed.starts_with("https://")
         || trimmed.len() <= 8
-        || trimmed[8..].starts_with('/')
-        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\')
+        })
     {
         return Err("License API URL must use https:// without whitespace or control characters.".into());
+    }
+    let rest = &trimmed[8..];
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("License API URL must specify a valid host without embedded credentials.".into());
+    }
+    let host = if let Some(after) = authority.strip_prefix('[') {
+        after.split_once(']').map(|(v6, _)| v6).unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return Err("License API URL host is invalid.".into());
     }
     Ok(trimmed.to_string())
 }
@@ -451,6 +466,11 @@ mod tests {
         assert!(validate_creem_api_url("http://127.0.0.1:8080/activate").is_err());
         assert!(validate_creem_api_url("file:///etc/passwd").is_err());
         assert!(validate_creem_api_url("https://api.creem.io/v1\nX: 1").is_err());
+        assert!(validate_creem_api_url("https://?x=1").is_err());
+        assert!(validate_creem_api_url("https://#frag").is_err());
+        assert!(validate_creem_api_url("https://user:pass@api.creem.io/v1").is_err());
+        assert!(validate_creem_api_url("https://api.creem.io/v1\"bad").is_err());
+        assert!(validate_creem_api_url("https://api.creem.io/v1\\bad").is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

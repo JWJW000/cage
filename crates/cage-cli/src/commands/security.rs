@@ -27,6 +27,30 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
 
+fn extract_hook_event_name(raw: &str, explicit_hint: Option<&str>) -> Option<String> {
+    if let Some(h) = explicit_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(h.to_string());
+    }
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            v.get("hook_event_name")
+                .or_else(|| v.get("event"))
+                .or_else(|| v.get("hook_event"))
+                .and_then(|s| s.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+        })
+}
+
+fn is_permission_request_event(ev: &str) -> bool {
+    matches!(
+        ev.trim().to_ascii_lowercase().as_str(),
+        "permissionrequest" | "permission_request" | "approval_wait"
+    )
+}
+
 pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
     let cwd = cwd.map(std::path::Path::to_path_buf);
     match cmd {
@@ -220,13 +244,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 if buf.trim().is_empty() {
                     process::exit(0);
                 }
-                let ev_name = serde_json::from_str::<serde_json::Value>(&buf)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("hook_event_name")
-                            .and_then(|s| s.as_str())
-                            .map(|s| s.to_string())
-                    });
+                let ev_name = extract_hook_event_name(&buf, None);
                 if let Some(ref ev) = ev_name {
                     if is_post_tool_hook_event(ev) {
                         if let Ok(Some(alert)) = ingest_post_tool_hook(&buf, Some(ev), None) {
@@ -240,10 +258,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                         process::exit(0);
                     }
-                    if matches!(
-                        ev.to_ascii_lowercase().as_str(),
-                        "permissionrequest" | "permission_request" | "approval_wait"
-                    ) {
+                    if is_permission_request_event(ev) {
                         match evaluate_permission_request_hook(&buf, true) {
                             Ok((true, Some(out_json), verdict)) => {
                                 println!("{out_json}");
@@ -462,8 +477,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     emit_hook_fail_closed(&msg);
                 }
             };
-            if is_post_tool_hook_event(ev_trimmed) {
-                if let Ok(Some(alert)) = ingest_post_tool_hook(&buf, Some(ev_trimmed), None) {
+            let effective_ev = extract_hook_event_name(&buf, Some(ev_trimmed));
+            let ev_ref = effective_ev.as_deref().unwrap_or(ev_trimmed);
+            if is_post_tool_hook_event(ev_ref) {
+                if let Ok(Some(alert)) = ingest_post_tool_hook(&buf, Some(ev_ref), None) {
                     let msg = serde_json::json!({
                         "systemMessage": format!(
                             "[cage loop-breaker] {} — {}",
@@ -474,10 +491,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }
                 process::exit(0);
             }
-            let res = if ev_trimmed.eq_ignore_ascii_case("PermissionRequest") {
+            let res = if is_permission_request_event(ev_ref) {
                 evaluate_permission_request_hook(&buf, true)
             } else {
-                evaluate_hook_payload_with_event(&buf, Some(&event), true)
+                evaluate_hook_payload_with_event(&buf, Some(ev_ref), true)
             };
             match res {
                 Ok((true, Some(out_json), verdict)) => {

@@ -12,13 +12,18 @@ pub(super) fn rect_contains(r: Rect, col: u16, row: u16) -> bool {
 }
 
 pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool {
+    let has_blocking_modal = app.confirm_kill.is_some()
+        || app.confirm_restore.is_some()
+        || app.confirm_prune.is_some()
+        || app.approval_inspect_modal.is_some()
+        || app.help_modal;
     match mouse.kind {
         MouseEventKind::ScrollDown => {
             if let Some(ref mut modal) = app.diff_modal {
                 modal.scroll = modal.scroll.saturating_add(3);
             } else if let Some(ref mut modal) = app.checkpoint_diff_modal {
                 modal.scroll = modal.scroll.saturating_add(3);
-            } else {
+            } else if !has_blocking_modal {
                 app.move_selection(1);
             }
             true
@@ -28,7 +33,7 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                 modal.scroll = modal.scroll.saturating_sub(3);
             } else if let Some(ref mut modal) = app.checkpoint_diff_modal {
                 modal.scroll = modal.scroll.saturating_sub(3);
-            } else {
+            } else if !has_blocking_modal {
                 app.move_selection(-1);
             }
             true

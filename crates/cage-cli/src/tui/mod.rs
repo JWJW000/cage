@@ -47,9 +47,9 @@ pub fn run_tui(cwd: Option<PathBuf>) -> io::Result<()> {
     }));
 
     enable_raw_mode()?;
+    let _guard = TuiTerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let _guard = TuiTerminalGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 

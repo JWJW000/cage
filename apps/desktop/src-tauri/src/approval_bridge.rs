@@ -1,9 +1,10 @@
 use crate::tray::should_send_notification;
 use cage_core::approval::{
-    bind_approval_listener_at, constant_time_eq, default_approval_admin_socket_path,
-    default_approval_admin_token_path, default_approval_socket_path,
-    read_line_bounded_with_deadline, verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage,
-    ApprovalListResponse, ApprovalWireMessage, PendingApprovalRequest, MAX_APPROVAL_LINE_BYTES,
+    bind_approval_listener_at, claimed_cwd_matches_peer, constant_time_eq,
+    default_approval_admin_socket_path, default_approval_admin_token_path,
+    default_approval_socket_path, peer_pid, peer_process_cwd, read_line_bounded_with_deadline,
+    verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage, ApprovalListResponse,
+    ApprovalWireMessage, PendingApprovalRequest, MAX_APPROVAL_LINE_BYTES,
 };
 use cage_core::config::load_config;
 use cage_core::guard::{redact_secrets_in_text, GuardEvent};
@@ -34,7 +35,14 @@ pub(crate) static ACTIVE_ADMIN_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) const MAX_HOOK_WORKERS: usize = 48;
+/// Cap long-lived interactive `Request` handlers below `MAX_HOOK_WORKERS` so at least 16 worker
+/// slots always remain available for short-lived `RecordGuardEvent` / `RecordTraceEvent` relays.
+pub(crate) const MAX_PENDING_REQUEST_WORKERS: usize = 32;
+pub(crate) const MAX_REQUESTS_PER_PEER_PID: usize = 8;
 pub(crate) const MAX_ADMIN_WORKERS: usize = 16;
+pub(crate) static ACTIVE_REQUEST_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_REQUESTS_BY_PID: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
 const MAX_RELAY_TELEMETRY_BYTES: usize = 4 * 1024;
 const MAX_RELAY_EVENTS_PER_WINDOW: usize = 30;
 const RELAY_WINDOW: Duration = Duration::from_secs(10);
@@ -362,6 +370,52 @@ impl Drop for ApprovalWorkerGuard {
     }
 }
 
+struct RequestSlotGuard {
+    peer_pid: Option<u32>,
+}
+
+impl RequestSlotGuard {
+    fn try_acquire(peer_pid: Option<u32>) -> Option<Self> {
+        let prev = ACTIVE_REQUEST_WORKERS.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_PENDING_REQUEST_WORKERS {
+            ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        if let Some(pid) = peer_pid {
+            let map = ACTIVE_REQUESTS_BY_PID.get_or_init(|| Mutex::new(HashMap::new()));
+            let Ok(mut guard) = map.lock() else {
+                ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            };
+            let count = guard.entry(pid).or_insert(0);
+            if *count >= MAX_REQUESTS_PER_PEER_PID {
+                ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            }
+            *count += 1;
+        }
+        Some(Self { peer_pid })
+    }
+}
+
+impl Drop for RequestSlotGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.peer_pid {
+            if let Some(map) = ACTIVE_REQUESTS_BY_PID.get() {
+                if let Ok(mut guard) = map.lock() {
+                    if let Some(c) = guard.get_mut(&pid) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            guard.remove(&pid);
+                        }
+                    }
+                }
+            }
+        }
+        ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub(crate) fn handle_approval_stream(
     mut stream: UnixStream,
     broker: Arc<ApprovalBroker>,
@@ -372,6 +426,7 @@ pub(crate) fn handle_approval_stream(
     if verify_peer_uid(&stream).is_err() {
         return;
     }
+    let conn_peer_pid = peer_pid(&stream);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     // Enforce total wall-clock read deadline (2s) + 64 KiB cap to defeat Slowloris drip attacks.
@@ -399,6 +454,12 @@ pub(crate) fn handle_approval_stream(
                 let _ = stream.flush();
                 return;
             }
+            let Some(_req_slot) = RequestSlotGuard::try_acquire(conn_peer_pid) else {
+                let ack = serde_json::json!({ "ok": false, "error": "approval request concurrency limit reached" });
+                let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                let _ = stream.flush();
+                return;
+            };
             let wait_ms = (payload.expires_at - Utc::now())
                 .num_milliseconds()
                 .clamp(250, 125_000) as u64;
@@ -424,22 +485,48 @@ pub(crate) fn handle_approval_stream(
             let decision_msg = loop {
                 let now = Instant::now();
                 if now >= deadline {
-                    broker.remove_if_present(&req_id);
-                    if let Some(ref handle) = app {
-                        let _ = handle.emit(
-                            "cage://approval-resolved",
-                            ApprovalResolvedEvent {
-                                request_id: req_id.clone(),
+                    if broker.remove_if_present(&req_id) {
+                        if let Some(ref handle) = app {
+                            let _ = handle.emit(
+                                "cage://approval-resolved",
+                                ApprovalResolvedEvent {
+                                    request_id: req_id.clone(),
+                                    decision: ApprovalDecision::Timeout,
+                                    reason: Some("桌面端审批超时".into()),
+                                },
+                            );
+                        }
+                        break ApprovalDecisionMessage {
+                            request_id: req_id,
+                            decision: ApprovalDecision::Timeout,
+                            reason: Some("桌面端审批超时".into()),
+                        };
+                    }
+                    // Another thread already removed & resolved `req_id`; honor committed decision!
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(m) => {
+                            if m.decision == ApprovalDecision::Timeout {
+                                if let Some(ref handle) = app {
+                                    let _ = handle.emit(
+                                        "cage://approval-resolved",
+                                        ApprovalResolvedEvent {
+                                            request_id: m.request_id.clone(),
+                                            decision: ApprovalDecision::Timeout,
+                                            reason: m.reason.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            break m;
+                        }
+                        Err(_) => {
+                            break ApprovalDecisionMessage {
+                                request_id: req_id,
                                 decision: ApprovalDecision::Timeout,
                                 reason: Some("桌面端审批超时".into()),
-                            },
-                        );
+                            };
+                        }
                     }
-                    break ApprovalDecisionMessage {
-                        request_id: req_id,
-                        decision: ApprovalDecision::Timeout,
-                        reason: Some("桌面端审批超时".into()),
-                    };
                 }
                 let slice = (deadline - now).min(Duration::from_millis(200));
                 match rx.recv_timeout(slice) {
@@ -462,18 +549,18 @@ pub(crate) fn handle_approval_stream(
                         let mut probe = [0u8; 1];
                         match stream.read(&mut probe) {
                             Ok(0) => {
-                                // CLI peer disconnected / cancelled before approval finished
                                 peer_closed = true;
-                                broker.remove_if_present(&req_id);
-                                if let Some(ref handle) = app {
-                                    let _ = handle.emit(
-                                        "cage://approval-resolved",
-                                        ApprovalResolvedEvent {
-                                            request_id: req_id.clone(),
-                                            decision: ApprovalDecision::Timeout,
-                                            reason: Some("调用方已取消请求".into()),
-                                        },
-                                    );
+                                if broker.remove_if_present(&req_id) {
+                                    if let Some(ref handle) = app {
+                                        let _ = handle.emit(
+                                            "cage://approval-resolved",
+                                            ApprovalResolvedEvent {
+                                                request_id: req_id.clone(),
+                                                decision: ApprovalDecision::Timeout,
+                                                reason: Some("调用方已取消请求".into()),
+                                            },
+                                        );
+                                    }
                                 }
                                 break ApprovalDecisionMessage {
                                     request_id: req_id,
@@ -484,16 +571,17 @@ pub(crate) fn handle_approval_stream(
                             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                             Err(_) => {
                                 peer_closed = true;
-                                broker.remove_if_present(&req_id);
-                                if let Some(ref handle) = app {
-                                    let _ = handle.emit(
-                                        "cage://approval-resolved",
-                                        ApprovalResolvedEvent {
-                                            request_id: req_id.clone(),
-                                            decision: ApprovalDecision::Timeout,
-                                            reason: Some("审批连接已断开".into()),
-                                        },
-                                    );
+                                if broker.remove_if_present(&req_id) {
+                                    if let Some(ref handle) = app {
+                                        let _ = handle.emit(
+                                            "cage://approval-resolved",
+                                            ApprovalResolvedEvent {
+                                                request_id: req_id.clone(),
+                                                decision: ApprovalDecision::Timeout,
+                                                reason: Some("审批连接已断开".into()),
+                                            },
+                                        );
+                                    }
                                 }
                                 break ApprovalDecisionMessage {
                                     request_id: req_id,
@@ -505,16 +593,17 @@ pub(crate) fn handle_approval_stream(
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        broker.remove_if_present(&req_id);
-                        if let Some(ref handle) = app {
-                            let _ = handle.emit(
-                                "cage://approval-resolved",
-                                ApprovalResolvedEvent {
-                                    request_id: req_id.clone(),
-                                    decision: ApprovalDecision::Timeout,
-                                    reason: Some("桌面端审批通道已关闭".into()),
-                                },
-                            );
+                        if broker.remove_if_present(&req_id) {
+                            if let Some(ref handle) = app {
+                                let _ = handle.emit(
+                                    "cage://approval-resolved",
+                                    ApprovalResolvedEvent {
+                                        request_id: req_id.clone(),
+                                        decision: ApprovalDecision::Timeout,
+                                        reason: Some("桌面端审批通道已关闭".into()),
+                                    },
+                                );
+                            }
                         }
                         break ApprovalDecisionMessage {
                             request_id: req_id,
@@ -574,6 +663,8 @@ pub(crate) fn handle_approval_stream(
                 return;
             }
             let resp = ApprovalListResponse {
+                ok: Some(true),
+                error: None,
                 pending: broker.list_pending(),
             };
             if let Ok(json_line) = serde_json::to_string(&resp) {
@@ -616,7 +707,19 @@ pub(crate) fn handle_approval_stream(
                     // forbid operator-only `reset` barriers AND `ok` noise that could flood
                     // past the 128-line tail window in active_loop_alert_for_pretool_at.
                     let st_lower = ev.status.trim().to_ascii_lowercase();
-                    if st_lower != "error" && st_lower != "blocked" {
+                    let fp_ok = !ev.args_fingerprint.trim().is_empty();
+                    let peer_cwd = conn_peer_pid.and_then(peer_process_cwd);
+                    let cwd_ok = match (&ev.cwd, &peer_cwd) {
+                        (Some(claimed), Some(real_cwd)) => {
+                            claimed_cwd_matches_peer(claimed, real_cwd)
+                        }
+                        (None, Some(real_cwd)) => {
+                            ev.cwd = Some(real_cwd.to_string_lossy().into_owned());
+                            true
+                        }
+                        (_, None) => true,
+                    };
+                    if (st_lower != "error" && st_lower != "blocked") || !fp_ok || !cwd_ok {
                         false
                     } else {
                         ev.status = st_lower;

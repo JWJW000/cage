@@ -387,7 +387,7 @@ pub fn inspect_worktree_diff(
             || raw_patch.contains("\nGIT binary patch")
             || raw_patch.as_bytes()[..raw_patch.len().min(8192)].contains(&0);
 
-        let display_path = sanitize_diff_text(&rel_path);
+        let display_path = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&rel_path));
         if is_binary {
             files.push(WorktreeDiffFile {
                 path: display_path,
@@ -435,7 +435,7 @@ pub fn inspect_worktree_diff(
         if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
-        let display_path = sanitize_diff_text(rel_path);
+        let display_path = crate::guard::redact_secrets_in_text(&sanitize_diff_text(rel_path));
         const MAX_UNTRACKED_READ: u64 = 256 * 1024;
         let file_exceeded_cap = meta.len() > MAX_UNTRACKED_READ;
         let mut bytes = Vec::with_capacity(meta.len().min(MAX_UNTRACKED_READ) as usize);
@@ -505,6 +505,7 @@ pub fn inspect_worktree_diff(
     secret_scan.mode = crate::guard::redact_secrets_in_text(&secret_scan.mode);
     for finding in &mut secret_scan.findings {
         finding.file = crate::guard::redact_secrets_in_text(&finding.file);
+        finding.masked_preview = crate::guard::redact_secrets_in_text(&finding.masked_preview);
     }
 
     let mut diff_impact = crate::memory_graph::analyze_git_diff_impact_with_options(
@@ -514,8 +515,18 @@ pub fn inspect_worktree_diff(
     )
     .ok();
     if let Some(ref mut impact) = diff_impact {
+        impact.project_path = crate::guard::redact_secrets_in_text(&impact.project_path);
         impact.base_ref = crate::guard::redact_secrets_in_text(&impact.base_ref);
         impact.risk_summary = crate::guard::redact_secrets_in_text(&impact.risk_summary);
+        for cf in &mut impact.changed_files {
+            cf.path = crate::guard::redact_secrets_in_text(&cf.path);
+        }
+        for n in &mut impact.direct_dependents {
+            n.path = crate::guard::redact_secrets_in_text(&n.path);
+        }
+        for n in &mut impact.transitive_dependents {
+            n.path = crate::guard::redact_secrets_in_text(&n.path);
+        }
         for rf in &mut impact.related_facts {
             rf.title = crate::guard::redact_secrets_in_text(&rf.title);
             rf.source_label = crate::guard::redact_secrets_in_text(&rf.source_label);
@@ -527,10 +538,12 @@ pub fn inspect_worktree_diff(
     }
 
     let eff_base = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&eff_base));
+    let safe_wt_str = crate::guard::redact_secrets_in_text(&wt_str);
+    let safe_branch = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&branch));
 
     Ok(WorktreeDiffReport {
-        worktree_path: wt_str,
-        branch,
+        worktree_path: safe_wt_str,
+        branch: safe_branch,
         base_ref: eff_base,
         total_files,
         total_additions,

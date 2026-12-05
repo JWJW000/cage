@@ -22,6 +22,107 @@ pub fn invalidate_autostart_cache() {
     AUTOSTART_CACHE.invalidate();
 }
 
+fn escape_xml_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
+        }
+        let is_os_root_symlink =
+            cur == Path::new("/tmp") || cur == Path::new("/var") || cur == Path::new("/etc");
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝经符号链接父目录写入：{}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(CageError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
+        }
+        let is_os_root_symlink =
+            cur == Path::new("/tmp") || cur == Path::new("/var") || cur == Path::new("/etc");
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝经符号链接父目录写入：{}",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() && !is_os_root_symlink {
+                    return Err(CageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("父路径不是目录：{}", cur.display()),
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(CageError::SafetyBlocked(format!(
+                            "拒绝经符号链接父目录写入：{}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(ce) => return Err(CageError::Io(ce)),
+            },
+            Err(e) => return Err(CageError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
 pub fn detect_installed_apps_cached() -> Vec<InstalledApp> {
     (*APPS_CACHE.get_or_load(Duration::from_secs(60), false, detect_installed_apps)).clone()
 }
@@ -297,10 +398,14 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
         ));
     }
 
-    if let Some(parent) = plist.parent() {
-        fs::create_dir_all(parent)?;
+    ensure_non_symlink_parent_dirs(&plist)?;
+    if fs::symlink_metadata(&plist).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(CageError::SafetyBlocked(
+            "拒绝覆写符号链接形式的启动项配置文件".into(),
+        ));
     }
 
+    let escaped_exe = escape_xml_text(&exe_str);
     let xml = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -312,7 +417,7 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
     <string>{LAUNCH_AGENT_LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{exe_str}</string>
+        <string>{escaped_exe}</string>
         <string>--minimized</string>
     </array>
     <key>RunAtLoad</key>
@@ -328,9 +433,29 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
 "#
     );
 
-    let tmp = plist.with_extension("plist.tmp");
-    fs::write(&tmp, xml)?;
-    fs::rename(&tmp, &plist)?;
+    let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tmp = plist.with_file_name(format!(
+        ".{LAUNCH_AGENT_LABEL}.{}.{stamp}.plist.tmp",
+        std::process::id()
+    ));
+    {
+        use std::io::Write;
+        #[cfg(unix)]
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        opts.mode(0o644);
+        let mut f = opts.open(&tmp)?;
+        if let Err(e) = f.write_all(xml.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(CageError::Io(e));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, &plist) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CageError::Io(e));
+    }
 
     // Only clear any historical disabled override — DO NOT bootstrap now (avoids duplicate launch)
     let _ = Command::new("/bin/launchctl")
@@ -1015,6 +1140,7 @@ pub(crate) fn resolve_preferred_terminal_from(
 /// the open file descriptor BEFORE writing bytes so pre-existing permissive files never leak.
 pub fn write_private_export_file(dest: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
+    verify_no_symlink_ancestors(dest)?;
     let mut opts = fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -1193,30 +1319,71 @@ end run
                 let home = dirs::home_dir()
                     .ok_or_else(|| CageError::NotFound("无法定位用户主目录".into()))?;
                 let launch_dir = home.join(".config/cage/launch");
-                fs::create_dir_all(&launch_dir)?;
+                ensure_non_symlink_parent_dirs(&launch_dir.join("probe"))?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(&launch_dir, fs::Permissions::from_mode(0o700));
                 }
-                let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
-                let script_path =
-                    launch_dir.join(format!("launch-{stamp}-{}.command", std::process::id()));
+                if let Ok(rd) = fs::read_dir(&launch_dir) {
+                    let cutoff = std::time::SystemTime::now()
+                        .checked_sub(std::time::Duration::from_secs(24 * 3600));
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        let name_ok = p
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.starts_with("launch-") && n.ends_with(".command"));
+                        if !name_ok {
+                            continue;
+                        }
+                        if let Ok(meta) = fs::symlink_metadata(&p) {
+                            if !meta.file_type().is_symlink() && meta.is_file() {
+                                if let (Some(c), Ok(mtime)) = (cutoff, meta.modified()) {
+                                    if mtime < c {
+                                        let _ = fs::remove_file(&p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let script_body = format!(
                     "#!/bin/zsh\ncd {} || exit 1\n{}\n",
                     shell_single_quote(&cwd_str),
                     clean_cmd
                 );
-                {
+                static WARP_SCRIPT_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let mut script_path = PathBuf::new();
+                let mut created = false;
+                for _ in 0..16 {
+                    let stamp = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                    let seq = WARP_SCRIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let cand = launch_dir.join(format!(
+                        "launch-{stamp}-{}-{seq}.command",
+                        std::process::id()
+                    ));
                     use std::io::Write;
                     #[cfg(unix)]
                     use std::os::unix::fs::OpenOptionsExt;
                     let mut opts = fs::OpenOptions::new();
-                    opts.create(true).write(true).truncate(true);
+                    opts.create_new(true).write(true);
                     #[cfg(unix)]
-                    opts.mode(0o700);
-                    let mut f = opts.open(&script_path)?;
-                    f.write_all(script_body.as_bytes())?;
+                    opts.mode(0o700).custom_flags(libc::O_NOFOLLOW);
+                    match opts.open(&cand) {
+                        Ok(mut f) => {
+                            f.write_all(script_body.as_bytes())?;
+                            script_path = cand;
+                            created = true;
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => return Err(CageError::Io(e)),
+                    }
+                }
+                if !created {
+                    return Err(CageError::Command("无法创建唯一 Warp 启动脚本".into()));
                 }
                 let status = Command::new("/usr/bin/open")
                     .args(["-a", &app.app_path])
@@ -2026,7 +2193,22 @@ mod tests {
             std::os::unix::fs::symlink(&fpath, &sym).unwrap();
             assert!(write_private_export_file(&sym, b"overwrite").is_err());
             assert_eq!(fs::read_to_string(&fpath).unwrap(), "secret-free");
+
+            // write_private_export_file requires existing non-symlink parent dir and rejects symlink ancestors
+            let missing_nested = base.join("exports").join("2026").join("cost.csv");
+            assert!(write_private_export_file(&missing_nested, b"a,b\n").is_err());
+            let real_exports = base.join("exports");
+            fs::create_dir_all(&real_exports).unwrap();
+            let sym_dir = base.join("sym_dir");
+            std::os::unix::fs::symlink(&real_exports, &sym_dir).unwrap();
+            assert!(write_private_export_file(&sym_dir.join("x.csv"), b"x").is_err());
         }
+
+        // XML escaping for LaunchAgent plist prevents injection
+        assert_eq!(
+            escape_xml_text("/Applications/Cage & <App> \"'1.app"),
+            "/Applications/Cage &amp; &lt;App&gt; &quot;&apos;1.app"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

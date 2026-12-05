@@ -1329,6 +1329,88 @@ mod tests {
         assert_eq!(sent_to_ui.llm_hub.providers[0].api_key, raw_key);
         assert_eq!(sent_to_ui.llm_hub.providers[0].custom_headers[0].value, raw_hdr);
 
+        // Phase 10C: RecordTraceEvent rejects empty args_fingerprint and forged cross-workspace cwd
+        let empty_fp_msg = ApprovalWireMessage::RecordTraceEvent {
+            event: serde_json::json!({
+                "timestamp": Utc::now().to_rfc3339(),
+                "source": "hook",
+                "agent": "claude",
+                "server": "local",
+                "tool": "Bash",
+                "status": "error",
+                "args_fingerprint": "",
+                "excerpt": "err",
+                "cwd": std::env::current_dir().unwrap().display().to_string()
+            }),
+        };
+        let mut s_empty = UnixStream::connect(&hook_sock).unwrap();
+        s_empty
+            .write_all(format!("{}\n", serde_json::to_string(&empty_fp_msg).unwrap()).as_bytes())
+            .unwrap();
+        s_empty.flush().unwrap();
+        let mut resp_empty = String::new();
+        BufReader::new(s_empty).read_line(&mut resp_empty).unwrap();
+        let v_empty: serde_json::Value = serde_json::from_str(resp_empty.trim()).unwrap();
+        assert_eq!(
+            v_empty["ok"], false,
+            "empty args_fingerprint relay must be rejected"
+        );
+
+        let forged_cwd_msg = ApprovalWireMessage::RecordTraceEvent {
+            event: serde_json::json!({
+                "timestamp": Utc::now().to_rfc3339(),
+                "source": "hook",
+                "agent": "claude",
+                "server": "local",
+                "tool": "Bash",
+                "status": "error",
+                "args_fingerprint": "fp-cross-ws",
+                "excerpt": "err",
+                "cwd": "/etc"
+            }),
+        };
+        let mut s_forged = UnixStream::connect(&hook_sock).unwrap();
+        s_forged
+            .write_all(format!("{}\n", serde_json::to_string(&forged_cwd_msg).unwrap()).as_bytes())
+            .unwrap();
+        s_forged.flush().unwrap();
+        let mut resp_forged = String::new();
+        BufReader::new(s_forged).read_line(&mut resp_forged).unwrap();
+        let v_forged: serde_json::Value = serde_json::from_str(resp_forged.trim()).unwrap();
+        assert_eq!(
+            v_forged["ok"], false,
+            "forged cross-workspace cwd relay must be rejected"
+        );
+
+        // Request concurrency saturation MUST leave telemetry relay workers unstarved
+        let prev_req = approval_bridge::ACTIVE_REQUEST_WORKERS
+            .swap(approval_bridge::MAX_PENDING_REQUEST_WORKERS, Ordering::SeqCst);
+        let req_when_full = ApprovalWireMessage::Request {
+            payload: PendingApprovalRequest {
+                request_id: "sat-req-1".into(),
+                agent: "Claude".into(),
+                project: "demo".into(),
+                cwd: None,
+                tool_name: "Bash".into(),
+                summary: "echo hi".into(),
+                rule_verdict: None,
+                created_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::seconds(10),
+            },
+        };
+        let mut s_full = UnixStream::connect(&hook_sock).unwrap();
+        s_full
+            .write_all(format!("{}\n", serde_json::to_string(&req_when_full).unwrap()).as_bytes())
+            .unwrap();
+        s_full.flush().unwrap();
+        let mut resp_full = String::new();
+        BufReader::new(s_full).read_line(&mut resp_full).unwrap();
+        assert!(
+            resp_full.contains("concurrency limit"),
+            "Request must be bounded below MAX_HOOK_WORKERS: {resp_full}"
+        );
+        approval_bridge::ACTIVE_REQUEST_WORKERS.store(prev_req, Ordering::SeqCst);
+
         let _ = fs::remove_dir_all(&base);
     }
 }

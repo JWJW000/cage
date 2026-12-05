@@ -787,7 +787,9 @@ fn read_scoped_traces_for_loop_check(
             e.status != "loop_blocked"
                 && e.cwd.as_deref() == clean_cwd
                 && e.agent.eq_ignore_ascii_case(clean_agent)
-                && !(e.source == "hook-relay" && e.status != "error" && e.status != "blocked")
+                && !(e.source == "hook-relay"
+                    && ((e.status != "error" && e.status != "blocked")
+                        || e.args_fingerprint.trim().is_empty()))
         })
         .collect();
     if per_partition_limit > 0 && scoped.len() > per_partition_limit {
@@ -819,11 +821,25 @@ pub fn active_loop_alert_for_pretool_at(
     if scoped.is_empty() {
         return None;
     }
+    // Untrusted `hook-relay` events may only trigger exact-args loop breaks, never wildcard
+    // empty-fingerprint tool-wide lockouts.
+    let only_hook_relay_for_tool = scoped
+        .iter()
+        .filter(|e| {
+            e.server.eq_ignore_ascii_case(&clean_srv)
+                && e.tool == clean_tool
+                && (e.status == "error" || e.status == "blocked")
+        })
+        .all(|e| e.source == "hook-relay");
+
     detect_loop_alerts(&scoped, 300).into_iter().find(|a| {
         if a.kind == "repeated_failure" {
-            a.server.eq_ignore_ascii_case(&clean_srv)
-                && a.tool == clean_tool
-                && (a.args_fingerprint.is_empty() || a.args_fingerprint == args_fp)
+            let fp_matches = if a.args_fingerprint.is_empty() {
+                !only_hook_relay_for_tool
+            } else {
+                a.args_fingerprint == args_fp
+            };
+            a.server.eq_ignore_ascii_case(&clean_srv) && a.tool == clean_tool && fp_matches
         } else if a.kind == "ping_pong_cycle" {
             ping_pong_matches(a, &clean_srv, &clean_tool)
         } else {
@@ -1617,6 +1633,81 @@ mod tests {
             );
             assert!(res.is_err(), "symlinked trace.lock must fail closed");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase10c_hook_relay_cannot_trigger_empty_fingerprint_wildcard_lockout() {
+        let dir = std::env::temp_dir().join(format!("cage_trace_p10c_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tool-trace.jsonl");
+        let now = Utc::now();
+
+        // 5 hook-relay errors with distinct args_fingerprints must NOT wildcard-block unrelated args
+        for i in 0..5 {
+            append_tool_trace_at(
+                &path,
+                &ToolTraceEvent {
+                    timestamp: now - ChronoDuration::seconds(10 - i),
+                    source: "hook-relay".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "error".into(),
+                    latency_ms: 10,
+                    response_tokens_est: 5,
+                    args_fingerprint: format!("fp-{i}"),
+                    excerpt: "err".into(),
+                    cwd: Some("/tmp/ws-relay".into()),
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            active_loop_alert_for_pretool_at(
+                &path,
+                Some("/tmp/ws-relay"),
+                "Claude Code",
+                "local",
+                "Bash",
+                "completely-different-fp"
+            )
+            .is_none(),
+            "hook-relay must never cause wildcard empty-fingerprint lockout on unrelated args"
+        );
+
+        // 4 hook-relay errors with empty args_fingerprint must also be ignored
+        let path2 = dir.join("tool-trace-empty.jsonl");
+        for i in 0..4 {
+            append_tool_trace_at(
+                &path2,
+                &ToolTraceEvent {
+                    timestamp: now - ChronoDuration::seconds(10 - i),
+                    source: "hook-relay".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "error".into(),
+                    latency_ms: 10,
+                    response_tokens_est: 5,
+                    args_fingerprint: String::new(),
+                    excerpt: "err".into(),
+                    cwd: Some("/tmp/ws-relay".into()),
+                },
+            )
+            .unwrap();
+        }
+        assert!(active_loop_alert_for_pretool_at(
+            &path2,
+            Some("/tmp/ws-relay"),
+            "Claude Code",
+            "local",
+            "Bash",
+            "any-fp"
+        )
+        .is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

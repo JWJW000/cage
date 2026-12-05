@@ -5,7 +5,6 @@ use cage_core::checkpoint::{
     create_checkpoint, diff_checkpoint, list_checkpoints, prune_checkpoints, restore_checkpoint,
 };
 use cage_core::config::load_config;
-use cage_core::guard::redact_secrets_in_text;
 use cage_core::ports::scan_ports;
 use cage_core::sandbox::SandboxProfileKind;
 use cage_core::skills_guard::audit_repo_trust;
@@ -56,31 +55,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         json: sub_json,
                     } => {
                         match inspect_worktree_diff(&wt_path, base.as_deref(), !no_untracked) {
-                            Ok(mut rep) => {
-                                rep.worktree_path = redact_secrets_in_text(&rep.worktree_path);
-                                rep.branch = redact_secrets_in_text(&rep.branch);
-                                for f in &mut rep.files {
-                                    f.path = redact_secrets_in_text(&f.path);
-                                    f.patch = redact_secrets_in_text(&f.patch);
-                                }
-                                for finding in &mut rep.secret_scan.findings {
-                                    finding.file = redact_secrets_in_text(&finding.file);
-                                    finding.masked_preview =
-                                        redact_secrets_in_text(&finding.masked_preview);
-                                }
-                                if let Some(ref mut impact) = rep.diff_impact {
-                                    impact.project_path =
-                                        redact_secrets_in_text(&impact.project_path);
-                                    for cf in &mut impact.changed_files {
-                                        cf.path = redact_secrets_in_text(&cf.path);
-                                    }
-                                    for n in &mut impact.direct_dependents {
-                                        n.path = redact_secrets_in_text(&n.path);
-                                    }
-                                    for n in &mut impact.transitive_dependents {
-                                        n.path = redact_secrets_in_text(&n.path);
-                                    }
-                                }
+                            Ok(rep) => {
                                 if sub_json || json {
                                     print_json(&rep);
                                 } else {

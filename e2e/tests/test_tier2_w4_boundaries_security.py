@@ -82,10 +82,10 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
         fn_body = _extract_rust_fn_body(lib_rs, "export_cost_report")
         self.assertTrue(fn_body, "Missing fn export_cost_report( in lib.rs")
         val_pos = fn_body.find("validate_safe_export_path")
-        write_pos = fn_body.find("fs::write")
+        write_pos = fn_body.find("write_private_export_file")
         self.assertNotEqual(val_pos, -1, "export_cost_report must call validate_safe_export_path")
-        self.assertNotEqual(write_pos, -1, "export_cost_report must contain fs::write")
-        self.assertLess(val_pos, write_pos, "validate_safe_export_path must execute before fs::write")
+        self.assertNotEqual(write_pos, -1, "export_cost_report must write via write_private_export_file")
+        self.assertLess(val_pos, write_pos, "validate_safe_export_path must execute before write_private_export_file")
 
         # CLI boundary check on invalid export format / path
         bad = self.cage(["cost", "--export", "xml"])

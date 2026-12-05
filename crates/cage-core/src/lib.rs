@@ -221,24 +221,21 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
         system::invalidate_autostart_cache();
     }
 
-    // Stage 1: Run all independent scans in parallel across CPU cores (single-flight shared caches!)
+    // Dependency-driven single-scope DAG: overlap Stage 2 (audit, memory, MCP, agents)
+    // immediately as their inputs (ports / cost+hooks) finish, instead of blocking on
+    // independent slow scans like `sample_system_metrics` (~100ms CPU sample) or `cleaner`.
+    let cfg_ref = &cfg;
     let (
         sys_metrics,
-        all_ports,
-        cost_tuple,
         cleaner_report,
-        agent_hooks,
         guard_rules,
         guard_events,
         installed_apps,
         autostart_enabled,
+        (all_ports, dev_port_count, total_dev_memory_bytes, audit_report, memory_overview),
+        (cost_tuple, agent_hooks, mcp_overview, detected_agents),
     ) = std::thread::scope(|s| {
         let h_sys = s.spawn(system::sample_system_metrics);
-        let h_ports = s.spawn(|| {
-            ports::scan_ports_cached(false, std::time::Duration::from_secs(3)).unwrap_or_default()
-        });
-        let cfg_ref = &cfg;
-        let h_cost = s.spawn(move || cost::analyze_cost_windows(cfg_ref));
         let h_cleaner = s.spawn(|| {
             if force_fresh {
                 cleaner::scan_caches()
@@ -246,99 +243,143 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
                 cleaner::scan_caches_cached(std::time::Duration::from_secs(120))
             }
         });
-        let h_hooks = s.spawn(guard::list_agent_hooks);
         let h_rules = s.spawn(guard::list_guard_rules);
         let h_events = s.spawn(|| guard::read_guard_events(30));
         let h_apps = s.spawn(system::detect_installed_apps_cached);
         let h_auto = s.spawn(system::autostart_status_cached);
 
+        // Branch A: ports -> workspace_dirs -> audit + memory in parallel
+        let h_ports_branch = s.spawn(move || {
+            let all_ports =
+                ports::scan_ports_cached(false, std::time::Duration::from_secs(3))
+                    .unwrap_or_default();
+            let dev_ports: Vec<&ports::PortEntry> =
+                all_ports.iter().filter(|p| p.is_dev).collect();
+            let dev_port_count = dev_ports.len();
+
+            let mut seen_pids = HashSet::new();
+            let mut total_dev_memory_bytes = 0u64;
+            let mut workspace_dirs: Vec<PathBuf> = Vec::new();
+            let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+
+            if let Some(c) = cwd {
+                if c != Path::new("/") && seen_dirs.insert(c.to_path_buf()) {
+                    workspace_dirs.push(c.to_path_buf());
+                }
+            }
+
+            for p in dev_ports {
+                if seen_pids.insert(p.pid) {
+                    total_dev_memory_bytes = total_dev_memory_bytes.saturating_add(p.memory_bytes);
+                }
+                if let Some(ref dir) = p.cwd {
+                    let pb = PathBuf::from(dir);
+                    if pb != Path::new("/") && pb.exists() && seen_dirs.insert(pb.clone()) {
+                        workspace_dirs.push(pb);
+                    }
+                }
+            }
+
+            let ws_ref = &workspace_dirs;
+            let (audit_report, memory_overview) = std::thread::scope(|s2| {
+                let h_audit = s2.spawn(move || audit::run_audit_multi(ws_ref));
+                let h_memory = s2.spawn(move || {
+                    if force_fresh {
+                        memory::get_memory_overview(ws_ref)
+                    } else {
+                        memory::get_memory_overview_cached(
+                            ws_ref,
+                            std::time::Duration::from_secs(90),
+                        )
+                    }
+                });
+                (
+                    h_audit.join().unwrap_or_else(|_| audit::run_audit_multi(ws_ref)),
+                    h_memory.join().unwrap_or_else(|_| memory::MemoryOverview {
+                        projects: vec![],
+                        total_projects: 0,
+                        total_sources: 0,
+                        total_hallucinations: 0,
+                        total_conflicts: 0,
+                    }),
+                )
+            });
+
+            (
+                all_ports,
+                dev_port_count,
+                total_dev_memory_bytes,
+                audit_report,
+                memory_overview,
+            )
+        });
+
+        // Branch B: cost + hooks -> budget cache + MCP overview -> local agents discovery
+        let h_cost_branch = s.spawn(move || {
+            let (cost_tuple, agent_hooks) = std::thread::scope(|s2| {
+                let h_cost = s2.spawn(move || cost::analyze_cost_windows(cfg_ref));
+                let h_hooks = s2.spawn(guard::list_agent_hooks);
+                (
+                    h_cost.join().unwrap_or_else(|_| cost::analyze_cost_windows(cfg_ref)),
+                    h_hooks.join().unwrap_or_default(),
+                )
+            });
+            guard::write_budget_cache_snapshot_full(
+                cost_tuple.0.total.cost_usd,
+                if cost_tuple.3.active {
+                    cost_tuple.3.cost_usd
+                } else {
+                    0.0
+                },
+                cost_tuple.2.total.cost_usd,
+            );
+            let mcp_overview =
+                mcp::get_mcp_overview_with_turns(Some(cost_tuple.2.total.turns), Some(cfg_ref));
+            let detected_agents =
+                agents::discover_local_agents_with(&mcp_overview.servers, &agent_hooks);
+            (cost_tuple, agent_hooks, mcp_overview, detected_agents)
+        });
+
         (
             h_sys.join().unwrap_or_else(|_| system::sample_system_metrics()),
-            h_ports.join().unwrap_or_default(),
-            h_cost.join().unwrap_or_else(|_| cost::analyze_cost_windows(cfg_ref)),
             h_cleaner.join().unwrap_or_else(|_| cleaner::CleanerReport {
                 total_reclaimable_bytes: 0,
                 safe_reclaimable_bytes: 0,
                 categories: vec![],
                 items: vec![],
             }),
-            h_hooks.join().unwrap_or_default(),
             h_rules.join().unwrap_or_default(),
             h_events.join().unwrap_or_default(),
             h_apps.join().unwrap_or_default(),
             h_auto.join().unwrap_or(false),
+            h_ports_branch.join().unwrap_or_else(|_| {
+                let empty_ws: Vec<PathBuf> = cwd.map(|c| vec![c.to_path_buf()]).unwrap_or_default();
+                (
+                    vec![],
+                    0,
+                    0,
+                    audit::run_audit_multi(&empty_ws),
+                    memory::MemoryOverview {
+                        projects: vec![],
+                        total_projects: 0,
+                        total_sources: 0,
+                        total_hallucinations: 0,
+                        total_conflicts: 0,
+                    },
+                )
+            }),
+            h_cost_branch.join().unwrap_or_else(|_| {
+                let ct = cost::analyze_cost_windows(cfg_ref);
+                let hooks = guard::list_agent_hooks();
+                let mcp_ov = mcp::get_mcp_overview_with_turns(Some(ct.2.total.turns), Some(cfg_ref));
+                let det = agents::discover_local_agents_with(&mcp_ov.servers, &hooks);
+                (ct, hooks, mcp_ov, det)
+            }),
         )
     });
 
     let (cost_today, cost_7d, cost_30d, active_block_5h) = cost_tuple;
-    // Keep budget-cache.json perpetually warm for sub-ms PreToolUse hook circuit breaker checks.
-    guard::write_budget_cache_snapshot_full(
-        cost_today.total.cost_usd,
-        if active_block_5h.active {
-            active_block_5h.cost_usd
-        } else {
-            0.0
-        },
-        cost_30d.total.cost_usd,
-    );
-    // Reuse 30d turn count so MCP overview never triggers a duplicate 17-tool disk scan.
-    let mcp_overview = mcp::get_mcp_overview_with_turns(Some(cost_30d.total.turns), Some(&cfg));
-    let dev_ports: Vec<&ports::PortEntry> = all_ports.iter().filter(|p| p.is_dev).collect();
-    let dev_port_count = dev_ports.len();
-
-    let mut seen_pids = HashSet::new();
-    let mut total_dev_memory_bytes = 0u64;
-    let mut workspace_dirs: Vec<PathBuf> = Vec::new();
-    let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
-
-    if let Some(c) = cwd {
-        if c != Path::new("/") && seen_dirs.insert(c.to_path_buf()) {
-            workspace_dirs.push(c.to_path_buf());
-        }
-    }
-
-    for p in dev_ports {
-        if seen_pids.insert(p.pid) {
-            total_dev_memory_bytes = total_dev_memory_bytes.saturating_add(p.memory_bytes);
-        }
-        if let Some(ref dir) = p.cwd {
-            let pb = PathBuf::from(dir);
-            if pb != Path::new("/") && pb.exists() && seen_dirs.insert(pb.clone()) {
-                workspace_dirs.push(pb);
-            }
-        }
-    }
-
     let guard_installed = agent_hooks.iter().any(|h| h.installed);
-
-    // Stage 2: Run audit, agents (reusing MCP + hooks), and memory overview in parallel
-    let (audit_report, detected_agents, memory_overview) = std::thread::scope(|s| {
-        let ws_ref = &workspace_dirs;
-        let mcp_servers_ref = &mcp_overview.servers;
-        let hooks_ref = &agent_hooks;
-
-        let h_audit = s.spawn(move || audit::run_audit_multi(ws_ref));
-        let h_agents = s.spawn(move || agents::discover_local_agents_with(mcp_servers_ref, hooks_ref));
-        let h_memory = s.spawn(move || {
-            if force_fresh {
-                memory::get_memory_overview(ws_ref)
-            } else {
-                memory::get_memory_overview_cached(ws_ref, std::time::Duration::from_secs(90))
-            }
-        });
-
-        (
-            h_audit.join().unwrap_or_else(|_| audit::run_audit_multi(ws_ref)),
-            h_agents.join().unwrap_or_default(),
-            h_memory.join().unwrap_or_else(|_| memory::MemoryOverview {
-                projects: vec![],
-                total_projects: 0,
-                total_sources: 0,
-                total_hallucinations: 0,
-                total_conflicts: 0,
-            }),
-        )
-    });
 
     StatusSnapshot {
         generated_at: Utc::now(),

@@ -83,13 +83,54 @@ struct CheckpointMeta {
     worktree_root: Option<String>,
 }
 
-struct TempIndexGuard(PathBuf);
+struct TempIndexGuard {
+    dir: PathBuf,
+    index_path: PathBuf,
+}
+
+impl TempIndexGuard {
+    fn create(prefix: &str) -> Result<Self> {
+        let seq = CHECKPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now = Utc::now();
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}_{}_{}_{}",
+            std::process::id(),
+            now.timestamp_nanos_opt().unwrap_or(0),
+            seq
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            fs::create_dir(&dir)?;
+        }
+        let index_path = dir.join("index");
+        Ok(Self { dir, index_path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.index_path
+    }
+}
 
 impl Drop for TempIndexGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-        let _ = fs::remove_file(self.0.with_extension("lock"));
+        let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn safe_git_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir).args([
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+    ]);
+    cmd
 }
 
 fn resolve_git_root(path: &str) -> Result<PathBuf> {
@@ -100,8 +141,7 @@ fn resolve_git_root(path: &str) -> Result<PathBuf> {
             raw.display()
         )));
     }
-    let out = Command::new("git")
-        .current_dir(&raw)
+    let out = safe_git_cmd(&raw)
         .args(["rev-parse", "--show-toplevel"])
         .output()?;
     if !out.status.success() {
@@ -137,11 +177,10 @@ struct RepoLockGuard {
 }
 
 #[cfg(unix)]
-fn acquire_repo_lock(root: &Path) -> Option<RepoLockGuard> {
+fn acquire_repo_lock(root: &Path) -> Result<RepoLockGuard> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
-    let git_dir = Command::new("git")
-        .current_dir(root)
+    let git_dir = safe_git_cmd(root)
         .args(["rev-parse", "--git-common-dir"])
         .output()
         .ok()
@@ -155,7 +194,10 @@ fn acquire_repo_lock(root: &Path) -> Option<RepoLockGuard> {
     let lock_path = git_dir.join("cage-checkpoint.lock");
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
+            return Err(CageError::SafetyBlocked(format!(
+                "安全拦截：快照锁文件不是普通文件 {}",
+                lock_path.display()
+            )));
         }
     }
     let file = fs::OpenOptions::new()
@@ -165,14 +207,17 @@ fn acquire_repo_lock(root: &Path) -> Option<RepoLockGuard> {
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .ok()?;
-    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc == 0 {
-        Some(RepoLockGuard { _file: file })
-    } else {
-        None
+        .open(&lock_path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(RepoLockGuard { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(CageError::Io(err));
+        }
     }
 }
 
@@ -239,8 +284,7 @@ fn validate_relative_file_path(
 }
 
 fn git_branch_and_head(root: &Path) -> (String, String) {
-    let branch = Command::new("git")
-        .current_dir(root)
+    let branch = safe_git_cmd(root)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()
@@ -248,8 +292,7 @@ fn git_branch_and_head(root: &Path) -> (String, String) {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty() && s != "HEAD")
         .or_else(|| {
-            Command::new("git")
-                .current_dir(root)
+            safe_git_cmd(root)
                 .args(["symbolic-ref", "--short", "HEAD"])
                 .output()
                 .ok()
@@ -258,8 +301,7 @@ fn git_branch_and_head(root: &Path) -> (String, String) {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "HEAD".into());
-    let head_sha = Command::new("git")
-        .current_dir(root)
+    let head_sha = safe_git_cmd(root)
         .args(["rev-parse", "--short", "HEAD"])
         .output()
         .ok()
@@ -270,8 +312,7 @@ fn git_branch_and_head(root: &Path) -> (String, String) {
 }
 
 fn check_oversized_dirty_files(root: &Path) -> Result<()> {
-    let out = Command::new("git")
-        .current_dir(root)
+    let out = safe_git_cmd(root)
         .args(["ls-files", "--others", "--modified", "--exclude-standard", "-z"])
         .output()?;
     if !out.status.success() {
@@ -296,8 +337,7 @@ fn check_oversized_dirty_files(root: &Path) -> Result<()> {
 }
 
 fn count_dirty_files(root: &Path) -> usize {
-    Command::new("git")
-        .current_dir(root)
+    safe_git_cmd(root)
         .args(["status", "--porcelain=v1", "-z"])
         .output()
         .ok()
@@ -350,6 +390,31 @@ fn parse_ls_tree_non_gitlink_paths(bytes: &[u8]) -> HashSet<String> {
     set
 }
 
+fn parse_diff_tree_raw_non_gitlink_paths(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = bytes.split(|b| *b == 0);
+    while let Some(header) = it.next() {
+        if header.is_empty() {
+            continue;
+        }
+        let Some(path_bytes) = it.next() else {
+            break;
+        };
+        let header_s = String::from_utf8_lossy(header);
+        let mut parts = header_s.trim_start_matches(':').split_whitespace();
+        let old_mode = parts.next().unwrap_or("");
+        let new_mode = parts.next().unwrap_or("");
+        if old_mode == "160000" || new_mode == "160000" {
+            continue;
+        }
+        let path = String::from_utf8_lossy(path_bytes).into_owned();
+        if !path.is_empty() {
+            out.push(path);
+        }
+    }
+    out
+}
+
 fn prune_empty_parent_dirs(root: &Path, removed_file: &Path) {
     let mut cur = removed_file.parent();
     while let Some(dir) = cur {
@@ -369,13 +434,19 @@ fn prune_empty_parent_dirs(root: &Path, removed_file: &Path) {
     }
 }
 
-/// Remove untracked forbidden credential files (e.g. `.env`, private keys) from a temporary
-/// checkpoint index so deleting/editing `.gitignore` can never archive secrets into `.git/objects`
-/// or schedule them for deletion on restore.
-fn strip_untracked_forbidden_credentials_from_index(root: &Path, idx_path: &Path, has_head: bool) {
+/// Build a Git tree SHA for the current working tree inside an isolated `0700` temp index,
+/// filtering out untracked forbidden credentials BEFORE invoking `git add` so plaintext secrets
+/// are never hashed or written into `.git/objects/`.
+fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) -> Result<String> {
+    let idx_guard = TempIndexGuard::create(prefix)?;
+    let idx_path = idx_guard.path();
+
     let head_files: HashSet<String> = if has_head {
-        Command::new("git")
-            .current_dir(root)
+        let _ = safe_git_cmd(root)
+            .env("GIT_INDEX_FILE", idx_path)
+            .args(["read-tree", "HEAD"])
+            .output();
+        safe_git_cmd(root)
             .args(["ls-tree", "-r", "--name-only", "-z", "HEAD"])
             .output()
             .ok()
@@ -385,52 +456,126 @@ fn strip_untracked_forbidden_credentials_from_index(root: &Path, idx_path: &Path
     } else {
         HashSet::new()
     };
-    let Ok(idx_out) = Command::new("git")
-        .current_dir(root)
-        .env("GIT_INDEX_FILE", idx_path)
-        .args(["ls-files", "-z"])
-        .output()
-    else {
-        return;
-    };
-    if !idx_out.status.success() {
-        return;
-    }
-    let to_drop: Vec<String> = parse_nul_paths(&idx_out.stdout)
-        .into_iter()
-        .filter(|p| {
-            !head_files.contains(p) && crate::git_gate::is_forbidden_credential_file(p).is_some()
-        })
-        .collect();
-    if to_drop.is_empty() {
-        return;
-    }
-    let Ok(mut child) = Command::new("git")
-        .current_dir(root)
+
+    let cand_out = safe_git_cmd(root)
         .env("GIT_INDEX_FILE", idx_path)
         .args([
-            "--literal-pathspecs",
-            "rm",
-            "--cached",
-            "-q",
-            "--ignore-unmatch",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
+            "ls-files",
+            "--others",
+            "--modified",
+            "--deleted",
+            "--exclude-standard",
+            "-z",
         ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return;
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        for p in &to_drop {
-            let _ = stdin.write_all(p.as_bytes());
-            let _ = stdin.write_all(&[0]);
+        .output()?;
+    if !cand_out.status.success() {
+        return Err(CageError::Command(format!(
+            "枚举工作区文件变更失败：{}",
+            String::from_utf8_lossy(&cand_out.stderr).trim()
+        )));
+    }
+
+    let mut seen = HashSet::new();
+    let mut to_remove = Vec::new();
+    let mut to_add = Vec::new();
+    for path in parse_nul_paths(&cand_out.stdout) {
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let in_head = head_files.contains(&path);
+        if !in_head && crate::git_gate::is_forbidden_credential_file(&path).is_some() {
+            continue;
+        }
+        let full = root.join(&path);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                // File in HEAD replaced by a directory on disk: drop file entry from index;
+                // files inside the directory appear separately in `--others`.
+                if in_head {
+                    to_remove.push(path);
+                }
+            }
+            Ok(_) => {
+                to_add.push(path);
+            }
+            Err(_) => {
+                if in_head {
+                    to_remove.push(path);
+                }
+            }
         }
     }
-    let _ = child.wait();
+
+    if !to_remove.is_empty() {
+        let mut child = safe_git_cmd(root)
+            .env("GIT_INDEX_FILE", idx_path)
+            .args([
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-q",
+                "--ignore-unmatch",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            for p in &to_remove {
+                stdin.write_all(p.as_bytes())?;
+                stdin.write_all(&[0])?;
+            }
+        }
+        let rm_out = child.wait_with_output()?;
+        if !rm_out.status.success() {
+            return Err(CageError::Command(format!(
+                "更新影子快照删除索引失败：{}",
+                String::from_utf8_lossy(&rm_out.stderr).trim()
+            )));
+        }
+    }
+
+    if !to_add.is_empty() {
+        let mut child = safe_git_cmd(root)
+            .env("GIT_INDEX_FILE", idx_path)
+            .args([
+                "--literal-pathspecs",
+                "add",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            for p in &to_add {
+                stdin.write_all(p.as_bytes())?;
+                stdin.write_all(&[0])?;
+            }
+        }
+        let add_out = child.wait_with_output()?;
+        if !add_out.status.success() {
+            return Err(CageError::Command(format!(
+                "构建影子快照索引失败：{}",
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            )));
+        }
+    }
+
+    let tree_out = safe_git_cmd(root)
+        .env("GIT_INDEX_FILE", idx_path)
+        .args(["write-tree"])
+        .output()?;
+    if !tree_out.status.success() {
+        return Err(CageError::Command(format!(
+            "写入影子快照树失败：{}",
+            String::from_utf8_lossy(&tree_out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&tree_out.stdout).trim().to_string())
 }
 
 /// Capture the entire working tree (tracked + non-ignored untracked files) into a hidden Git ref
@@ -443,63 +588,30 @@ pub fn create_checkpoint(
     dedup_if_unchanged: bool,
 ) -> Result<CheckpointCreateResult> {
     let root = resolve_git_root(repo_path)?;
-    let root_str = root.display().to_string();
     #[cfg(unix)]
-    let _repo_lock = acquire_repo_lock(&root);
+    let _repo_lock = acquire_repo_lock(&root)?;
+    create_checkpoint_locked(&root, label, agent, dedup_if_unchanged)
+}
 
-    check_oversized_dirty_files(&root)?;
+fn create_checkpoint_locked(
+    root: &Path,
+    label: Option<&str>,
+    agent: Option<&str>,
+    dedup_if_unchanged: bool,
+) -> Result<CheckpointCreateResult> {
+    let root_str = root.display().to_string();
+    check_oversized_dirty_files(root)?;
 
     let seq = CHECKPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
     let now = Utc::now();
-    let idx_path = std::env::temp_dir().join(format!(
-        "cage_ckpt_idx_{}_{}_{}",
-        std::process::id(),
-        now.timestamp_nanos_opt().unwrap_or(0),
-        seq
-    ));
-    let _idx_guard = TempIndexGuard(idx_path.clone());
 
-    // Pre-seed temporary index from HEAD if present (best-effort; empty repo also works)
-    let has_head = Command::new("git")
-        .current_dir(&root)
+    let has_head = safe_git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    if has_head {
-        let _ = Command::new("git")
-            .current_dir(&root)
-            .env("GIT_INDEX_FILE", &idx_path)
-            .args(["read-tree", "HEAD"])
-            .output();
-    }
 
-    // Stage all working-tree changes + non-ignored untracked files into the isolated temp index
-    let add_out = Command::new("git")
-        .current_dir(&root)
-        .env("GIT_INDEX_FILE", &idx_path)
-        .args(["add", "-A"])
-        .output()?;
-    if !add_out.status.success() {
-        return Err(CageError::Command(format!(
-            "构建影子快照索引失败：{}",
-            String::from_utf8_lossy(&add_out.stderr).trim()
-        )));
-    }
-    strip_untracked_forbidden_credentials_from_index(&root, &idx_path, has_head);
-
-    let tree_out = Command::new("git")
-        .current_dir(&root)
-        .env("GIT_INDEX_FILE", &idx_path)
-        .args(["write-tree"])
-        .output()?;
-    if !tree_out.status.success() {
-        return Err(CageError::Command(format!(
-            "写入影子快照树失败：{}",
-            String::from_utf8_lossy(&tree_out.stderr).trim()
-        )));
-    }
-    let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    let tree_sha = build_working_tree_sha(root, "cage_ckpt_idx", has_head)?;
 
     if dedup_if_unchanged {
         if let Ok(existing) = list_checkpoints(&root_str) {
@@ -517,8 +629,8 @@ pub fn create_checkpoint(
         }
     }
 
-    let (branch, head_sha) = git_branch_and_head(&root);
-    let changed_files = count_dirty_files(&root);
+    let (branch, head_sha) = git_branch_and_head(root);
+    let changed_files = count_dirty_files(root);
     let clean_label = crate::guard::redact_secrets_in_text(
         label
             .map(str::trim)
@@ -552,14 +664,13 @@ pub fn create_checkpoint(
     };
     let commit_msg = serde_json::to_string(&meta)?;
 
-    let mut commit_cmd = Command::new("git");
+    let mut commit_cmd = safe_git_cmd(root);
     commit_cmd
-        .current_dir(&root)
         .env("GIT_AUTHOR_NAME", "Cage Checkpoint")
         .env("GIT_AUTHOR_EMAIL", "checkpoint@cage.local")
         .env("GIT_COMMITTER_NAME", "Cage Checkpoint")
         .env("GIT_COMMITTER_EMAIL", "checkpoint@cage.local")
-        .arg("commit-tree")
+        .args(["-c", "commit.gpgsign=false", "commit-tree", "--no-gpg-sign"])
         .arg(&tree_sha);
     if has_head {
         commit_cmd.arg("-p").arg("HEAD");
@@ -577,8 +688,7 @@ pub fn create_checkpoint(
         .to_string();
 
     let zero_oid = "0".repeat(commit_sha.len().max(40));
-    let upd_out = Command::new("git")
-        .current_dir(&root)
+    let upd_out = safe_git_cmd(root)
         .args(["update-ref", &ref_name, &commit_sha, &zero_oid])
         .output()?;
     if !upd_out.status.success() {
@@ -613,8 +723,7 @@ pub fn create_checkpoint(
 pub fn list_checkpoints(repo_path: &str) -> Result<Vec<CheckpointItem>> {
     let root = resolve_git_root(repo_path)?;
     let root_str = root.display().to_string();
-    let out = Command::new("git")
-        .current_dir(&root)
+    let out = safe_git_cmd(&root)
         .args([
             "for-each-ref",
             "--sort=-creatordate",
@@ -687,6 +796,10 @@ pub fn list_checkpoints(repo_path: &str) -> Result<Vec<CheckpointItem>> {
 /// Compare a shadow checkpoint against the current working tree (including untracked non-ignored files).
 pub fn diff_checkpoint(repo_path: &str, checkpoint_id: &str) -> Result<CheckpointDiffResult> {
     let root = resolve_git_root(repo_path)?;
+    diff_checkpoint_in(&root, checkpoint_id)
+}
+
+fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiffResult> {
     let root_str = root.display().to_string();
     let clean_id = validate_checkpoint_id(checkpoint_id)?;
     let ckpt = list_checkpoints(&root_str)?
@@ -694,64 +807,21 @@ pub fn diff_checkpoint(repo_path: &str, checkpoint_id: &str) -> Result<Checkpoin
         .find(|c| c.id == clean_id)
         .ok_or_else(|| CageError::NotFound(format!("未找到影子快照：`{clean_id}`")))?;
 
-    // Guard against multi-GB untracked binaries and pre-seed HEAD like create_checkpoint
-    check_oversized_dirty_files(&root)?;
+    check_oversized_dirty_files(root)?;
 
-    // Build a temporary tree of current working tree so untracked files also appear accurately in diff
-    let now = Utc::now();
-    let seq = CHECKPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
-    let idx_path = std::env::temp_dir().join(format!(
-        "cage_ckpt_diff_{}_{}_{}",
-        std::process::id(),
-        now.timestamp_nanos_opt().unwrap_or(0),
-        seq
-    ));
-    let _idx_guard = TempIndexGuard(idx_path.clone());
-    let has_head = Command::new("git")
-        .current_dir(&root)
+    let has_head = safe_git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    if has_head {
-        let _ = Command::new("git")
-            .current_dir(&root)
-            .env("GIT_INDEX_FILE", &idx_path)
-            .args(["read-tree", "HEAD"])
-            .output();
-    }
-    let add_out = Command::new("git")
-        .current_dir(&root)
-        .env("GIT_INDEX_FILE", &idx_path)
-        .args(["add", "-A"])
-        .output()?;
-    if !add_out.status.success() {
-        return Err(CageError::Command(format!(
-            "计算当前工作区差异索引失败：{}",
-            String::from_utf8_lossy(&add_out.stderr).trim()
-        )));
-    }
-    strip_untracked_forbidden_credentials_from_index(&root, &idx_path, has_head);
-    let cur_tree = Command::new("git")
-        .current_dir(&root)
-        .env("GIT_INDEX_FILE", &idx_path)
-        .args(["write-tree"])
-        .output()?;
-    if !cur_tree.status.success() {
-        return Err(CageError::Command(format!(
-            "写入当前工作区差异树失败：{}",
-            String::from_utf8_lossy(&cur_tree.stderr).trim()
-        )));
-    }
-    let cur_tree_sha = String::from_utf8_lossy(&cur_tree.stdout).trim().to_string();
+    let cur_tree_sha = build_working_tree_sha(root, "cage_ckpt_diff", has_head)?;
 
-    let name_out = Command::new("git")
-        .current_dir(&root)
+    let name_out = safe_git_cmd(root)
         .args([
             "diff-tree",
             "-r",
+            "--raw",
             "--no-renames",
-            "--name-only",
             "-z",
             &ckpt.tree_sha,
             &cur_tree_sha,
@@ -763,10 +833,9 @@ pub fn diff_checkpoint(repo_path: &str, checkpoint_id: &str) -> Result<Checkpoin
             String::from_utf8_lossy(&name_out.stderr).trim()
         )));
     }
-    let changed_files = parse_nul_paths(&name_out.stdout);
+    let changed_files = parse_diff_tree_raw_non_gitlink_paths(&name_out.stdout);
 
-    let patch_out = Command::new("git")
-        .current_dir(&root)
+    let patch_out = safe_git_cmd(root)
         .args([
             "-c",
             "core.quotePath=false",
@@ -816,6 +885,40 @@ pub fn diff_checkpoint(repo_path: &str, checkpoint_id: &str) -> Result<Checkpoin
     })
 }
 
+fn run_git_restore_worktree(root: &Path, commit_sha: &str, paths: &[String]) -> Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut child = safe_git_cmd(root)
+        .args([
+            "--literal-pathspecs",
+            "restore",
+            "--source",
+            commit_sha,
+            "--worktree",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for f in paths {
+            stdin.write_all(f.as_bytes())?;
+            stdin.write_all(&[0])?;
+        }
+    }
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(CageError::Command(format!(
+            "从快照恢复文件失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 /// Restore the entire working tree or specific files from a shadow checkpoint.
 /// Always creates an automatic `pre-restore` safety checkpoint before modifying files (when `dry_run == false`)
 /// and NEVER deletes `.gitignored` files such as `.env`, `node_modules/`, or `target/`.
@@ -828,14 +931,20 @@ pub fn restore_checkpoint(
     let root = resolve_git_root(repo_path)?;
     let root_str = root.display().to_string();
     let clean_id = validate_checkpoint_id(checkpoint_id)?;
+    #[cfg(unix)]
+    let _repo_lock = if !dry_run {
+        Some(acquire_repo_lock(&root)?)
+    } else {
+        None
+    };
+
     let ckpt = list_checkpoints(&root_str)?
         .into_iter()
         .find(|c| c.id == clean_id)
         .ok_or_else(|| CageError::NotFound(format!("未找到影子快照：`{clean_id}`")))?;
 
     // Compute exact non-gitlink files present in checkpoint tree using NUL-delimited ls-tree
-    let tree_files_out = Command::new("git")
-        .current_dir(&root)
+    let tree_files_out = safe_git_cmd(&root)
         .args(["ls-tree", "-r", "-z", &ckpt.tree_sha])
         .output()?;
     if !tree_files_out.status.success() {
@@ -846,7 +955,7 @@ pub fn restore_checkpoint(
     }
     let tree_set = parse_ls_tree_non_gitlink_paths(&tree_files_out.stdout);
 
-    let diff = diff_checkpoint(&root_str, &clean_id)?;
+    let diff = diff_checkpoint_in(&root, &clean_id)?;
     let changed_set: HashSet<&str> = diff.changed_files.iter().map(String::as_str).collect();
     let mut restored_files = Vec::new();
     let mut removed_files = Vec::new();
@@ -865,8 +974,7 @@ pub fn restore_checkpoint(
                     removed_files.push(probe_clean);
                 }
             } else {
-                let is_ignored = Command::new("git")
-                    .current_dir(&root)
+                let is_ignored = safe_git_cmd(&root)
                     .args(["check-ignore", "-q", "--", &probe_clean])
                     .status()
                     .map(|s| s.success())
@@ -906,9 +1014,9 @@ pub fn restore_checkpoint(
         });
     }
 
-    // Fail-closed: create automatic safety checkpoint BEFORE touching any file on disk
-    let safety_ckpt = create_checkpoint(
-        &root_str,
+    // Fail-closed: create automatic safety checkpoint BEFORE touching any file on disk (while holding repo lock)
+    let safety_ckpt = create_checkpoint_locked(
+        &root,
         Some(&format!("pre-restore:{clean_id}")),
         Some("cage"),
         true,
@@ -916,48 +1024,30 @@ pub fn restore_checkpoint(
     .map_err(|e| CageError::Command(format!("创建回滚前安全快照失败，已中止回滚：{e}")))?;
     let safety_id = Some(safety_ckpt.checkpoint.id);
 
-    #[cfg(unix)]
-    let _repo_lock = acquire_repo_lock(&root);
+    // Phase 1: Restore `.gitignore` files first so post-restore `check-ignore` reflects checkpoint ignore rules.
+    let (gitignore_restores, remaining_restores): (Vec<String>, Vec<String>) = restored_files
+        .iter()
+        .cloned()
+        .partition(|p| {
+            Path::new(p)
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".gitignore"))
+        });
+    run_git_restore_worktree(&root, &ckpt.commit_sha, &gitignore_restores)?;
 
-    // Use `git --literal-pathspecs restore --worktree --source <sha>` with NUL-delimited pathspecs
-    // so glob magic chars are treated literally and the user's real `.git/index` is NEVER mutated!
-    if !restored_files.is_empty() {
-        let mut child = Command::new("git")
-            .current_dir(&root)
-            .args([
-                "--literal-pathspecs",
-                "restore",
-                "--source",
-                &ckpt.commit_sha,
-                "--worktree",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            for f in &restored_files {
-                stdin.write_all(f.as_bytes())?;
-                stdin.write_all(&[0])?;
-            }
-        }
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
-            return Err(CageError::Command(format!(
-                "从快照恢复文件失败：{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-    }
-
+    // Phase 2: Remove post-checkpoint additions and prune empty dirs BEFORE restoring remaining files.
+    // This prevents case-only rename data loss on macOS case-insensitive APFS (e.g. App.tsx -> app.tsx)
+    // and resolves file <-> directory replacements cleanly without partial restore failure.
     let mut actually_removed = Vec::new();
     for rel in &removed_files {
+        if gitignore_restores
+            .iter()
+            .any(|g| g.eq_ignore_ascii_case(rel))
+        {
+            continue;
+        }
         let safe_rel = validate_relative_file_path(&root, rel, true)?;
-        // Re-check `.gitignore` AFTER restoring files (e.g. if `.gitignore` itself was restored)
-        let ignored_after_restore = Command::new("git")
-            .current_dir(&root)
+        let ignored_after_restore = safe_git_cmd(&root)
             .args(["check-ignore", "-q", "--", &safe_rel])
             .status()
             .map(|s| s.success())
@@ -967,15 +1057,26 @@ pub fn restore_checkpoint(
         }
         let full = root.join(&safe_rel);
         if let Ok(meta) = fs::symlink_metadata(&full) {
-            // Safely unlink both regular files and untracked leaf symlinks (never dereferencing symlinks)
             if meta.file_type().is_symlink() || meta.is_file() {
-                let _ = fs::remove_file(&full);
-                prune_empty_parent_dirs(&root, &full);
-                actually_removed.push(safe_rel);
+                match fs::remove_file(&full) {
+                    Ok(()) => {
+                        prune_empty_parent_dirs(&root, &full);
+                        actually_removed.push(safe_rel);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(CageError::Command(format!(
+                            "移除快照后新增文件 `{safe_rel}` 失败：{e}"
+                        )));
+                    }
+                }
             }
         }
     }
     removed_files = actually_removed;
+
+    // Phase 3: Restore remaining checkpoint files cleanly without clobbering real `.git/index`.
+    run_git_restore_worktree(&root, &ckpt.commit_sha, &remaining_restores)?;
 
     Ok(CheckpointRestoreResult {
         ok: true,
@@ -1006,7 +1107,7 @@ pub fn prune_checkpoints(
     let root = resolve_git_root(repo_path)?;
     let root_str = root.display().to_string();
     #[cfg(unix)]
-    let _repo_lock = acquire_repo_lock(&root);
+    let _repo_lock = acquire_repo_lock(&root)?;
 
     let all = list_checkpoints(&root_str)?;
     if all.len() <= keep {
@@ -1025,8 +1126,7 @@ pub fn prune_checkpoints(
         removed_ids = to_remove.iter().map(|c| c.id.clone()).collect();
     } else {
         for c in to_remove {
-            let out = Command::new("git")
-                .current_dir(&root)
+            let out = safe_git_cmd(&root)
                 .args(["update-ref", "-d", &c.ref_name])
                 .output()?;
             if !out.status.success() {
@@ -1082,7 +1182,7 @@ pub fn maybe_auto_checkpoint(
     if created.created {
         let cap = keep_auto.clamp(5, 200);
         #[cfg(unix)]
-        let _repo_lock = acquire_repo_lock(&root);
+        let _repo_lock = acquire_repo_lock(&root).ok()?;
         if let Ok(all) = list_checkpoints(&root_str) {
             let auto_only: Vec<&CheckpointItem> = all
                 .iter()
@@ -1090,8 +1190,7 @@ pub fn maybe_auto_checkpoint(
                 .collect();
             if auto_only.len() > cap {
                 for old in &auto_only[cap..] {
-                    let _ = Command::new("git")
-                        .current_dir(&root)
+                    let _ = safe_git_cmd(&root)
                         .args(["update-ref", "-d", &old.ref_name])
                         .output();
                 }
@@ -1393,6 +1492,102 @@ mod tests {
             .args(["worktree", "remove", "--force", &wt.display().to_string()])
             .output();
         let _ = fs::remove_dir_all(&wt);
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn phase9_hardening_case_rename_file_dir_swap_gpgsign_and_zero_env_blob_leak() {
+        let repo = init_temp_repo("p9_hardening");
+        let repo_s = repo.display().to_string();
+
+        // 1. commit.gpgsign=true + malicious gpg.program must NOT break or execute during create_checkpoint
+        let gpg_marker = repo.join("gpg_ran");
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "--local", "commit.gpgsign", "true"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "config",
+                "--local",
+                "gpg.program",
+                &format!("sh -c 'echo GPG > \"{}\"; exit 1'", gpg_marker.display()),
+            ])
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        // Create untracked App.tsx and file `swap_target`
+        fs::write(repo.join("App.tsx"), "export const App = 1;\n").unwrap();
+        fs::write(repo.join("swap_target"), "original file\n").unwrap();
+        let c1 = create_checkpoint(&repo_s, Some("p9-base"), Some("user"), false).unwrap();
+        assert!(!gpg_marker.exists(), "gpg.program must never execute");
+
+        // 2. Case-only rename (App.tsx -> app.tsx) must NOT lose App.tsx on macOS case-insensitive APFS
+        fs::rename(repo.join("App.tsx"), repo.join("app.tsx")).unwrap();
+        // 3. File replaced by directory with nested file must restore cleanly
+        fs::remove_file(repo.join("swap_target")).unwrap();
+        fs::create_dir_all(repo.join("swap_target")).unwrap();
+        fs::write(repo.join("swap_target/nested.txt"), "nested\n").unwrap();
+        // 4. Delete .gitignore and place unique secret in untracked .env: MUST NOT create a git blob in .git/objects!
+        fs::remove_file(repo.join(".gitignore")).unwrap();
+        let unique_env_marker = "UNIQUE_ENV_BLOB_MUST_NOT_ENTER_GIT_OBJECTS_9A2";
+        fs::write(repo.join(".env"), format!("{unique_env_marker}\n")).unwrap();
+
+        let res = restore_checkpoint(&repo_s, &c1.checkpoint.id, &[], false).unwrap();
+        assert!(res.ok);
+        assert_eq!(
+            fs::read_to_string(repo.join("App.tsx")).unwrap(),
+            "export const App = 1;\n",
+            "case-only renamed file must survive restore on case-insensitive filesystems"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("swap_target")).unwrap(),
+            "original file\n",
+            "file replaced by directory must restore cleanly"
+        );
+        assert!(
+            fs::read_to_string(repo.join(".env"))
+                .unwrap()
+                .contains(unique_env_marker),
+            ".env must survive on disk"
+        );
+
+        // Verify .env content was NEVER hashed into .git/objects/
+        let hash_out = Command::new("git")
+            .current_dir(&repo)
+            .args(["hash-object", ".env"])
+            .output()
+            .unwrap();
+        let env_blob_sha = String::from_utf8_lossy(&hash_out.stdout).trim().to_string();
+        let cat_out = Command::new("git")
+            .current_dir(&repo)
+            .args(["cat-file", "-e", &env_blob_sha])
+            .output()
+            .unwrap();
+        assert!(
+            !cat_out.status.success(),
+            "untracked .env blob {env_blob_sha} must NEVER be written into .git/objects/"
+        );
+
+        // 5. Symlinked lockfile must fail closed
+        #[cfg(unix)]
+        {
+            let lock_path = repo.join(".git/cage-checkpoint.lock");
+            let _ = fs::remove_file(&lock_path);
+            std::os::unix::fs::symlink("/tmp/nonexistent-lock", &lock_path).unwrap();
+            assert!(
+                create_checkpoint(&repo_s, Some("blocked"), Some("user"), false).is_err(),
+                "symlinked cage-checkpoint.lock must fail closed"
+            );
+            let _ = fs::remove_file(&lock_path);
+        }
+
         let _ = fs::remove_dir_all(&repo);
     }
 }

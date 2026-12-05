@@ -271,7 +271,7 @@ monthly_usd = 9999.0
     }
 
     #[test]
-    fn phase11a_disjoint_nested_allowed_mcp_servers_fails_closed_and_wildcard_narrows() {
+    fn disjoint_nested_allowed_mcp_servers_fails_closed_and_wildcard_narrows() {
         let base = std::env::temp_dir().join(format!("cage_policy_disjoint_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let root = base.join("repo");
@@ -299,7 +299,6 @@ monthly_usd = 9999.0
         assert!(!eff.is_mcp_server_allowed("slack"));
         assert!(!eff.is_mcp_server_allowed("evil"));
 
-        // Wildcard parent + narrow child -> narrows cleanly to child list
         fs::write(
             root.join(".cage.toml"),
             "[mcp]\nallowed_servers = [\"*\"]\n",

@@ -355,6 +355,7 @@ mod tests;
 
 pub(crate) use context::resolve_session_context_in;
 pub use export::export_session_transcript;
+pub(crate) use export::{dynamic_md_fence, sanitize_inline_md};
 #[cfg(test)]
 pub(crate) use export::export_session_transcript_in;
 pub use replay::replay_session_transcript;

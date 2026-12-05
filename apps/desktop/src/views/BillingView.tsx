@@ -60,10 +60,6 @@ function fmtQuotaCountdown(secs: number): string {
   return `${m}m 后重置`;
 }
 
-function triggerFileDownload(filename: string, mime: string, content: string) {
-  downloadTextFile(filename, content, mime);
-}
-
 export function BillingView({
   status,
   costWindow,
@@ -138,10 +134,10 @@ export function BillingView({
       return `${d.date ?? ""},${Number(u.turns || 0)},${Number(u.input_tokens || 0)},${Number(u.output_tokens || 0)},${Number(u.cache_read_tokens || 0)},${Number(u.cache_write_tokens || 0)},${Number(u.cost_usd || 0).toFixed(6)},${Number(u.cache_savings_usd || 0).toFixed(6)}`;
     });
     const stamp = new Date().toISOString().slice(0, 10);
-    triggerFileDownload(
+    downloadTextFile(
       `cage-billing-${windowLabel}-${stamp}.csv`,
-      "text/csv;charset=utf-8",
-      `${header}\n${rows.join("\n")}\n`
+      `${header}\n${rows.join("\n")}\n`,
+      "text/csv;charset=utf-8"
     );
   };
 
@@ -151,10 +147,10 @@ export function BillingView({
       return;
     }
     const stamp = new Date().toISOString().slice(0, 10);
-    triggerFileDownload(
+    downloadTextFile(
       `cage-billing-${windowLabel}-${stamp}.json`,
-      "application/json;charset=utf-8",
-      `${JSON.stringify(activeCost, null, 2)}\n`
+      `${JSON.stringify(activeCost, null, 2)}\n`,
+      "application/json;charset=utf-8"
     );
   };
 

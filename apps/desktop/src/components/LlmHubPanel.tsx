@@ -566,6 +566,7 @@ export function LlmHubPanel({
 
           {activeProvider && (
             <LlmProviderDetailPane
+              key={activeProvider.id}
               hub={hub}
               activeProvider={activeProvider}
               activeTest={activeTest}

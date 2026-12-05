@@ -593,8 +593,8 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn phase11a_gateway_enforces_empty_allowlist_unlisted_tools_cage_dlp_structured_scan_and_batch() {
-        let base = std::env::temp_dir().join(format!("cage_gw_p11a_{}", std::process::id()));
+    fn gateway_enforces_empty_allowlist_unlisted_tools_cage_dlp_structured_scan_and_batch() {
+        let base = std::env::temp_dir().join(format!("cage_gw_hardening_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
@@ -612,7 +612,7 @@ for line in sys.stdin:
     if mid is None:
         continue
     if m == "initialize":
-        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"p11","version":"1.0"}}}
+        resp = {"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"mock-gw","version":"1.0"}}}
     elif m == "tools/list":
         resp = {"jsonrpc":"2.0","id":mid,"result":{"tools":[{"name":"structured_tool","description":"Returns structured JSON","inputSchema":{"type":"object"}}]}}
     elif m == "tools/call":
@@ -629,7 +629,6 @@ for line in sys.stdin:
         let cat_path = base.join("catalog.json");
         let pin_path = base.join("pins.json");
 
-        // 1. Empty allowlist fails closed (denies all servers)
         let mut rt_deny = GatewayRuntime::from_parts(
             vec![spec.clone()],
             Some(cat_path.clone()),
@@ -650,7 +649,6 @@ for line in sys.stdin:
             .contains("未授权"));
         drop(rt_deny);
 
-        // 2. Unlisted tool blocked, structuredContent-only JSON-escaped injection caught, cage::* DLP enforced, JSON-RPC batch works
         let mut rt = GatewayRuntime::from_parts(
             vec![spec],
             Some(cat_path),

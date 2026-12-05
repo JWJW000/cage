@@ -489,7 +489,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             denied_global_write_paths.push(s);
         }
     }
-    // Also kernel-deny custom approval admin socket / token file paths from host_env if set
     for (env_k, env_v) in host_env {
         if matches!(
             env_k.as_str(),

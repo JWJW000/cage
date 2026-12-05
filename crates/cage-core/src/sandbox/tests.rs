@@ -661,8 +661,8 @@ use std::process::Command;
     }
 
     #[test]
-    fn phase11b_sandbox_denies_docker_sock_in_workspace_approval_in_offline_and_hijack_env() {
-        let base = std::env::temp_dir().join(format!("cage_sb_p11b_{}", std::process::id()));
+    fn sandbox_denies_docker_sock_in_workspace_approval_in_offline_and_hijack_env() {
+        let base = std::env::temp_dir().join(format!("cage_sb_hardening_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let fake_home = base.join("home");
         let ws = base.join("ws");
@@ -689,7 +689,6 @@ use std::process::Command;
             ("SAFE_VAR".into(), "ok".into()),
         ];
 
-        // 1. Workspace profile MUST deny Docker daemon sockets via unix-socket network-outbound rule
         let ws_preview = preview_sandbox_profile_in_with_env_and_denies(
             &fake_home,
             SandboxProfileKind::Workspace,
@@ -707,7 +706,6 @@ use std::process::Command;
         assert!(ws_preview.seatbelt_sbpl.contains("/tmp/custom-admin.sock"));
         assert!(ws_preview.seatbelt_sbpl.contains("/tmp/custom-admin.token"));
 
-        // 2. Offline profile MUST deny approval.sock connect AND Strict denies expanded agent/worktree configs
         let off_preview = preview_sandbox_profile_in_with_env_and_denies(
             &fake_home,
             SandboxProfileKind::Offline,
@@ -727,7 +725,6 @@ use std::process::Command;
         assert!(off_preview.seatbelt_sbpl.contains(".cursor/mcp.json"));
         assert!(off_preview.seatbelt_sbpl.contains(".vscode/settings.json"));
 
-        // 3. scrub_environment strips all hijack, bypass, and *_DATABASE_URL/*_DSN/*_WEBHOOK_URL vars
         let (kept, stripped) = scrub_environment(&host_env, SandboxEnvPolicy::Scrub, &[]);
         assert!(kept.iter().any(|(k, _)| k == "SAFE_VAR"));
         for must_strip in [

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -59,6 +59,16 @@ interface HeaderDraftRow {
   dirty: boolean;
 }
 
+function buildHeaderDraftRows(headers: LlmProviderConfig["custom_headers"]): HeaderDraftRow[] {
+  return headers.map((h) => ({
+    key: h.key,
+    origKey: h.key,
+    value: "",
+    savedHint: h.value,
+    dirty: false,
+  }));
+}
+
 function originOfUrl(raw: string): string {
   const s = raw.trim().replace(/#$/, "");
   if (!s) return "";
@@ -98,61 +108,20 @@ export function LlmProviderDetailPane({
   onDeleteProvider,
   onOpenExternalUrl,
 }: Props) {
-  const [baseUrlDraft, setBaseUrlDraft] = useState(activeProvider.base_url);
-  const [baseUrlDirty, setBaseUrlDirty] = useState(false);
+  const [baseUrlDraftOverride, setBaseUrlDraftOverride] = useState<string | null>(null);
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [apiKeyDirty, setApiKeyDirty] = useState(false);
   const [clearSavedKey, setClearSavedKey] = useState(false);
-  const [headersDraft, setHeadersDraft] = useState<HeaderDraftRow[]>(() =>
-    activeProvider.custom_headers.map((h) => ({
-      key: h.key,
-      origKey: h.key,
-      value: "",
-      savedHint: h.value,
-      dirty: false,
-    }))
-  );
-  const [headersDirty, setHeadersDirty] = useState(false);
+  const [headersDraftOverride, setHeadersDraftOverride] = useState<HeaderDraftRow[] | null>(null);
 
-  const savedHeadersSig = JSON.stringify(activeProvider.custom_headers);
+  const baseUrlDraft = baseUrlDraftOverride ?? activeProvider.base_url;
+  const baseUrlDirty = baseUrlDraftOverride !== null && baseUrlDraftOverride !== activeProvider.base_url;
+  const headersDraft = headersDraftOverride ?? buildHeaderDraftRows(activeProvider.custom_headers);
+  const headersDirty = headersDraftOverride !== null;
 
-  useEffect(() => {
-    setBaseUrlDraft(activeProvider.base_url);
-    setBaseUrlDirty(false);
-    setApiKeyDraft("");
-    setApiKeyDirty(false);
-    setClearSavedKey(false);
-    setHeadersDraft(
-      activeProvider.custom_headers.map((h) => ({
-        key: h.key,
-        origKey: h.key,
-        value: "",
-        savedHint: h.value,
-        dirty: false,
-      }))
-    );
-    setHeadersDirty(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeProvider.id]);
-
-  useEffect(() => {
-    if (!baseUrlDirty) setBaseUrlDraft(activeProvider.base_url);
-  }, [activeProvider.base_url, baseUrlDirty]);
-
-  useEffect(() => {
-    if (!headersDirty) {
-      setHeadersDraft(
-        activeProvider.custom_headers.map((h) => ({
-          key: h.key,
-          origKey: h.key,
-          value: "",
-          savedHint: h.value,
-          dirty: false,
-        }))
-      );
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [savedHeadersSig, headersDirty]);
+  const mutateHeadersDraft = (fn: (rows: HeaderDraftRow[]) => HeaderDraftRow[]) => {
+    setHeadersDraftOverride((prev) => fn(prev ?? buildHeaderDraftRows(activeProvider.custom_headers)));
+  };
 
   const savedKeyHint = activeProvider.api_key.trim();
   const hasSavedKey = savedKeyHint.length > 0 && !clearSavedKey;
@@ -192,29 +161,19 @@ export function LlmProviderDetailPane({
   const commitConnectionDraft = () => {
     if (!hasConnectionDraft || needsKeyForOriginChange) return;
     updateProvider(activeProvider.id, buildDraftPatch());
-    setBaseUrlDirty(false);
+    setBaseUrlDraftOverride(null);
     setApiKeyDraft("");
     setApiKeyDirty(false);
     setClearSavedKey(false);
-    setHeadersDirty(false);
+    setHeadersDraftOverride(null);
   };
 
   const resetConnectionDraft = () => {
-    setBaseUrlDraft(activeProvider.base_url);
-    setBaseUrlDirty(false);
+    setBaseUrlDraftOverride(null);
     setApiKeyDraft("");
     setApiKeyDirty(false);
     setClearSavedKey(false);
-    setHeadersDraft(
-      activeProvider.custom_headers.map((h) => ({
-        key: h.key,
-        origKey: h.key,
-        value: "",
-        savedHint: h.value,
-        dirty: false,
-      }))
-    );
-    setHeadersDirty(false);
+    setHeadersDraftOverride(null);
   };
 
   return (
@@ -354,8 +313,8 @@ export function LlmProviderDetailPane({
             title="末尾加 # 可强制原样请求，不自动追加路径"
             value={baseUrlDraft}
             onChange={(e) => {
-              setBaseUrlDraft(e.target.value);
-              setBaseUrlDirty(e.target.value !== activeProvider.base_url);
+              const val = e.target.value;
+              setBaseUrlDraftOverride(val === activeProvider.base_url ? null : val);
             }}
             onKeyDown={(e) => {
               if (e.key === "Enter") commitConnectionDraft();
@@ -636,11 +595,10 @@ export function LlmProviderDetailPane({
                   <button
                     className="btn sm"
                     onClick={() => {
-                      setHeadersDraft((prev) => [
+                      mutateHeadersDraft((prev) => [
                         ...prev,
                         { key: "", origKey: "", value: "", savedHint: "", dirty: true },
                       ]);
-                      setHeadersDirty(true);
                     }}
                   >
                     <Plus size={11} /> 添加
@@ -656,10 +614,9 @@ export function LlmProviderDetailPane({
                     value={h.key}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setHeadersDraft((prev) =>
+                      mutateHeadersDraft((prev) =>
                         prev.map((item, i) => (i === idx ? { ...item, key: val } : item))
                       );
-                      setHeadersDirty(true);
                     }}
                   />
                   <input
@@ -673,19 +630,17 @@ export function LlmProviderDetailPane({
                     value={h.value}
                     onChange={(e) => {
                       const val = e.target.value;
-                      setHeadersDraft((prev) =>
+                      mutateHeadersDraft((prev) =>
                         prev.map((item, i) =>
                           i === idx ? { ...item, value: val, dirty: true } : item
                         )
                       );
-                      setHeadersDirty(true);
                     }}
                   />
                   <button
                     className="icon-btn"
                     onClick={() => {
-                      setHeadersDraft((prev) => prev.filter((_, i) => i !== idx));
-                      setHeadersDirty(true);
+                      mutateHeadersDraft((prev) => prev.filter((_, i) => i !== idx));
                     }}
                   >
                     <X size={12} />

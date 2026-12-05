@@ -233,8 +233,7 @@ fn phase6_trailing_slash_symlink_skill_unlinks_safely_and_inventory_redacts_secr
 }
 
 #[test]
-fn phase11a_toml_editor_preserves_comments_enabled_tools_multiline_and_headers() {
-    // 1. Inline comment on header + enabled_tools must NOT be overwritten when toggling `enabled`
+fn toml_editor_preserves_comments_enabled_tools_multiline_and_headers() {
     let src = "# User header comment\n[mcp_servers.alpha] # keep comment\ncommand = \"node\"\nenabled_tools = [\"read\"]\n\n[mcp_servers.beta]\ncommand = \"python3\"\n";
     let disabled = set_toml_mcp_enabled_preserving_comments(src, "alpha", false);
     assert!(disabled.contains("# User header comment"));
@@ -247,11 +246,9 @@ fn phase11a_toml_editor_preserves_comments_enabled_tools_multiline_and_headers()
         Some("read")
     );
 
-    // 2. Removing a non-existent section MUST preserve comments instead of re-serializing AST
     let untouched = remove_toml_mcp_section_preserving_comments(src, "nonexistent");
     assert_eq!(untouched, src);
 
-    // 3. Non-bare server name (dots/spaces) gets properly quoted & validates as TOML
     let appended =
         append_toml_mcp_section_preserving_comments(src, "my.srv/v1", "/opt/bin/cage", &["mcp", "serve"]);
     let parsed_app: toml::Value = appended.parse().unwrap();
@@ -260,7 +257,6 @@ fn phase11a_toml_editor_preserves_comments_enabled_tools_multiline_and_headers()
         Some("/opt/bin/cage")
     );
 
-    // 4. Headers & httpUrl preserved in JSON -> TOML and OpenCode conversions
     let remote = json!({
         "httpUrl": "https://mcp.example.com/v1",
         "headers": { "X-Api": "abc" }
@@ -274,10 +270,9 @@ fn phase11a_toml_editor_preserves_comments_enabled_tools_multiline_and_headers()
     assert_eq!(t["url"].as_str(), Some("https://mcp.example.com/v1"));
     assert_eq!(t["http_headers"]["X-Api"].as_str(), Some("abc"));
 
-    // 5. Symlinked ancestor directory (~/.claude -> outside) MUST block skill uninstall
     #[cfg(unix)]
     {
-        let base = std::env::temp_dir().join(format!("cage_mcp_p11c_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cage_mcp_hardening_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let fake_home = base.join("home");
         let outside = base.join("outside_dir");
@@ -291,7 +286,6 @@ fn phase11a_toml_editor_preserves_comments_enabled_tools_multiline_and_headers()
         assert!(err.is_err(), "symlinked ~/.claude ancestor must be rejected");
         assert!(outside.join("skills/target/SKILL.md").exists());
 
-        // 6. Toggle enable=true flips inline `"enabled": false` in mcpServers
         let cfg_path = base.join("cursor_mcp.json");
         fs::write(
             &cfg_path,

@@ -88,7 +88,7 @@ pub(crate) fn export_session_transcript_in(
     })
 }
 
-fn sanitize_inline_md(raw: &str) -> String {
+pub(crate) fn sanitize_inline_md(raw: &str) -> String {
     raw.chars()
         .map(|c| match c {
             '\r' | '\n' | '\t' => ' ',
@@ -101,7 +101,7 @@ fn sanitize_inline_md(raw: &str) -> String {
         .to_string()
 }
 
-fn dynamic_md_fence(body: &str) -> String {
+pub(crate) fn dynamic_md_fence(body: &str) -> String {
     let mut max_run = 0usize;
     let mut cur = 0usize;
     for b in body.bytes() {

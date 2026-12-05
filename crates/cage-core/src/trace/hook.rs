@@ -2,7 +2,7 @@ use super::*;
 use super::store::{append_tool_trace_sanitized_at, read_scoped_traces_for_loop_check};
 
 /// Canonical hook `cwd` extractor shared between PreToolUse (`guard/hook_eval.rs`) and
-/// PostToolUse (`trace.rs`) so omitted/empty `cwd` never breaks loop-breaker partition matching.
+/// PostToolUse (`trace/hook.rs`) so omitted/empty `cwd` never breaks loop-breaker partition matching.
 pub(crate) fn extract_hook_cwd(payload: &serde_json::Value) -> Option<String> {
     payload
         .get("cwd")

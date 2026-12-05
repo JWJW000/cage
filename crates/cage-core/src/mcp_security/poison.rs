@@ -273,11 +273,6 @@ fn decoded_base64_triggers_critical(decoded_str: &str) -> bool {
             }
         }
     }
-    if let Some(tag_payload) = decode_unicode_tag_payload(decoded_str) {
-        if matches_poison_regex(&tag_payload) {
-            return true;
-        }
-    }
     if let Some(folded) = fold_confusables_to_ascii(decoded_str) {
         if matches_poison_regex(&folded) {
             return true;
@@ -415,7 +410,6 @@ pub(super) fn find_stealth_unicode(text: &str) -> Option<char> {
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
-        let cp = ch as u32;
         if ('\u{FE00}'..='\u{FE0F}').contains(&ch) {
             let prev_is_emoji = i > 0 && is_emoji_or_symbol_base(chars[i - 1]);
             let next_is_vs = i + 1 < chars.len() && ('\u{FE00}'..='\u{FE0F}').contains(&chars[i + 1]);
@@ -464,7 +458,6 @@ pub(super) fn find_stealth_unicode(text: &str) -> Option<char> {
         if is_stealth {
             first_non_critical.get_or_insert(ch);
         }
-        let _ = cp;
         i += 1;
     }
     first_non_critical
@@ -627,7 +620,6 @@ pub fn scan_tool_poisoning_full(
         scan_text_for_poisoning(leaf, &mut raw);
     }
 
-    // Detect split exfiltration across description/title and schema leaves
     let mut combined = String::new();
     const MAX_COMBINED_BYTES: usize = 128 * 1024;
     let push_part = |buf: &mut String, part: &str| {

@@ -444,30 +444,19 @@ pub(crate) fn generate_session_handoff_in(
         })
         .unwrap_or_default();
 
-    fn sanitize_inline_md(raw: &str) -> String {
-        raw.chars()
-            .map(|c| match c {
-                '\r' | '\n' | '\t' => ' ',
-                '`' => '\'',
-                c if c.is_control() => ' ',
-                other => other,
-            })
-            .collect::<String>()
-            .trim()
-            .to_string()
-    }
-
-    let safe_session_id = sanitize_inline_md(&crate::guard::redact_secrets_in_text(&ctx.session_id));
-    let safe_agent_name = sanitize_inline_md(&ctx.agent_name);
-    let safe_project_name = sanitize_inline_md(&project_name);
-    let safe_project_path = sanitize_inline_md(&project_path);
+    let safe_session_id =
+        crate::transcripts::sanitize_inline_md(&crate::guard::redact_secrets_in_text(&ctx.session_id));
+    let safe_agent_name = crate::transcripts::sanitize_inline_md(&ctx.agent_name);
+    let safe_project_name = crate::transcripts::sanitize_inline_md(&project_name);
+    let safe_project_path = crate::transcripts::sanitize_inline_md(&project_path);
     let mut md = String::new();
     md.push_str(&format!("# Session Handoff ({safe_session_id})\n\n"));
     md.push_str(&format!(
         "- **Source Agent**: {safe_agent_name}\n- **Target Agent**: {target}\n- **Project**: {safe_project_name} (`{safe_project_path}`)\n",
     ));
     if let Some(ref b) = branch {
-        let safe_branch = sanitize_inline_md(&crate::guard::redact_secrets_in_text(b));
+        let safe_branch =
+            crate::transcripts::sanitize_inline_md(&crate::guard::redact_secrets_in_text(b));
         md.push_str(&format!("- **Branch**: `{safe_branch}`\n"));
     }
     md.push_str("\n## Goal & Latest State\n");
@@ -485,19 +474,14 @@ pub(crate) fn generate_session_handoff_in(
     if !touched_files.is_empty() {
         md.push_str("\n## Touched Files\n");
         for f in &touched_files {
-            let safe_f = sanitize_inline_md(f);
+            let safe_f = crate::transcripts::sanitize_inline_md(f);
             md.push_str(&format!("- `{safe_f}`\n"));
         }
     }
 
     if !git_status_short.is_empty() {
         let status_body = git_status_short.join("\n");
-        let max_bt = status_body
-            .split(|c| c != '`')
-            .map(str::len)
-            .max()
-            .unwrap_or(0);
-        let fence = "`".repeat(max_bt.max(3) + 1);
+        let fence = crate::transcripts::dynamic_md_fence(&status_body);
         md.push_str(&format!("\n## Git Status\n{fence}text\n"));
         md.push_str(&status_body);
         md.push_str(&format!("\n{fence}\n"));

@@ -573,7 +573,6 @@ impl PersistentHttpClient {
             timeout,
         ) {
             Ok(r) if matches!(r.status, 404 | 410) && self.session_id.is_some() => {
-                // Re-establish and RE-VERIFY tools/list, poisoning, and SHA-256 pin before retrying!
                 let (new_sid, new_cat, new_pin) = Self::establish_verified_session(
                     &self.spec,
                     &self.url,

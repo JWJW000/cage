@@ -543,8 +543,8 @@ fn phase5_worktree_hardening_toplevel_nested_git_redaction_and_link_deps() {
 }
 
 #[test]
-fn phase11b_worktree_git_safe_cmd_blocks_hooks_pathspec_magic_and_unborn_head_unstage() {
-    let base = std::env::temp_dir().join(format!("cage_wt_p11b_{}", std::process::id()));
+fn worktree_git_safe_cmd_blocks_hooks_pathspec_magic_and_unborn_head_unstage() {
+    let base = std::env::temp_dir().join(format!("cage_wt_hardening_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     let repo = base.join("repo");
     fs::create_dir_all(&repo).unwrap();
@@ -557,7 +557,6 @@ fn phase11b_worktree_git_safe_cmd_blocks_hooks_pathspec_magic_and_unborn_head_un
     run(&repo, &["config", "user.email", "t@t.local"]);
     run(&repo, &["config", "user.name", "Test"]);
 
-    // 1. Unborn HEAD + pre-commit gate block MUST unstage via `git rm -r --cached`
     let fake_tok = format!("{}{}", "sk-ant-api03-", "UnbornHeadSecret1234567890abcdef");
     fs::write(repo.join("leak.txt"), format!("KEY={fake_tok}\n")).unwrap();
     let blocked = commit_worktree(&repo.display().to_string(), "init", true, false).unwrap();
@@ -574,7 +573,6 @@ fn phase11b_worktree_git_safe_cmd_blocks_hooks_pathspec_magic_and_unborn_head_un
     );
     fs::remove_file(repo.join("leak.txt")).unwrap();
 
-    // 2. Leading `:` pathspec magic MUST be rejected
     fs::write(repo.join("a.txt"), "hello\n").unwrap();
     run(&repo, &["add", "a.txt"]);
     run(&repo, &["commit", "-m", "init"]);
@@ -582,7 +580,6 @@ fn phase11b_worktree_git_safe_cmd_blocks_hooks_pathspec_magic_and_unborn_head_un
         discard_worktree_changes(&repo.display().to_string(), &[":(glob)*".into()], false).is_err()
     );
 
-    // 3. Hostile post-checkout hook MUST NOT execute during create_agent_worktree
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

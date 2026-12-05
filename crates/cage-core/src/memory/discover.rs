@@ -369,8 +369,6 @@ fn inspect_project_memory_with_mode(
     let name_ref = name.as_str();
     let path_ref = path_str.as_str();
 
-    // Fast path for summary overview: collect lightweight repo/Claude memory docs first so
-    // repos with zero memory sources skip expensive `git ls-files` / `git log` / `WalkDir` truth builds!
     if summary_only && !include_deep_sources {
         let mut raw_docs = collect_repo_memory_docs(root);
         let mut timeline = Vec::new();

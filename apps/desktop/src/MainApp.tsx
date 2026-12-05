@@ -306,7 +306,6 @@ export function MainApp({
           setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
         }
       } catch {
-        // Best-effort flush before targeted config mutation
       } finally {
         configSaveInFlightCountRef.current = Math.max(0, configSaveInFlightCountRef.current - 1);
       }

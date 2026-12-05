@@ -27,6 +27,14 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+struct ToolCallTraceMeta<'a> {
+    server: &'a str,
+    tool_name: &'a str,
+    latency_ms: u64,
+    args_fp: String,
+    serialized_args: String,
+}
+
 pub struct GatewayRuntime {
     specs: HashMap<String, McpServerSpec>,
     catalog: GatewayCatalogStore,
@@ -142,7 +150,6 @@ impl GatewayRuntime {
                 specs.insert(s.name.to_ascii_lowercase(), s);
             }
         }
-        // Prune removed, disabled, or source-drifted upstream servers from the loaded cold catalog
         catalog.servers.retain(|k, srv| {
             k == "cage"
                 || specs
@@ -724,7 +731,6 @@ impl GatewayRuntime {
             }
         }
 
-        // Stage 3 (pre-connect check): Outbound DLP scan on arguments (including object keys & key-context values)
         let dlp_hits = scan_json_value_dlp_hits(&tool_args, &serialized_args);
         if !dlp_hits.is_empty() {
             let labels: Vec<String> = dlp_hits
@@ -775,12 +781,14 @@ impl GatewayRuntime {
                         "isError": false
                     });
                     let finalized = self.finalize_tool_result(
-                        "cage",
-                        tool_name,
+                        ToolCallTraceMeta {
+                            server: "cage",
+                            tool_name,
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            args_fp,
+                            serialized_args,
+                        },
                         result_val,
-                        started.elapsed().as_millis() as u64,
-                        args_fp,
-                        serialized_args,
                         active_loop_alert,
                     );
                     Ok(finalized)
@@ -811,7 +819,6 @@ impl GatewayRuntime {
         // Lazily spawn / connect upstream
         self.ensure_upstream_connected(&skey)?;
 
-        // Stage 1 & Stage 2: Runtime SHA-256 Pin Verification + Unlisted Tool & Poisoning Gate
         let mut evict_tampered = false;
         let security_block: Option<(String, &'static str, String)> = {
             let client = self
@@ -952,28 +959,32 @@ impl GatewayRuntime {
             })
         });
         let finalized = self.finalize_tool_result(
-            server,
-            tool_name,
+            ToolCallTraceMeta {
+                server,
+                tool_name,
+                latency_ms,
+                args_fp,
+                serialized_args,
+            },
             result_val,
-            latency_ms,
-            args_fp,
-            serialized_args,
             active_loop_alert,
         );
         Ok(finalized)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finalize_tool_result(
         &mut self,
-        server: &str,
-        tool_name: &str,
+        meta: ToolCallTraceMeta<'_>,
         mut result_val: Value,
-        latency_ms: u64,
-        args_fp: String,
-        serialized_args: String,
         active_loop_alert: Option<crate::trace::LoopAlert>,
     ) -> Value {
+        let ToolCallTraceMeta {
+            server,
+            tool_name,
+            latency_ms,
+            args_fp,
+            serialized_args,
+        } = meta;
         redact_json_value_in_place(&mut result_val);
         let result_is_err = result_val
             .get("isError")
@@ -1060,7 +1071,6 @@ impl GatewayRuntime {
             });
         }
 
-        // Stage 4: Inbound response indirect prompt-injection scan on unescaped JSON string leaves
         fn collect_leaves<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
             match val {
                 Value::String(s) if !s.is_empty() => out.push(s.as_str()),

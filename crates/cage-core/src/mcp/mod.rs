@@ -499,9 +499,7 @@ fn parse_toml_header_inner(line: &str) -> Option<&str> {
     }
 }
 
-/// Update multiline TOML string / bracket depth state across `line`, returning whether `line`
-/// started outside any multiline string or array.
-fn advance_toml_multiline_state(line: &str, in_ml_delim: &mut Option<&'static str>, bracket_depth: &mut usize) -> bool {
+fn consume_toml_line_and_was_top_level(line: &str, in_ml_delim: &mut Option<&'static str>, bracket_depth: &mut usize) -> bool {
     let started_top_level = in_ml_delim.is_none() && *bracket_depth == 0;
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -576,7 +574,6 @@ pub(super) fn toml_section_matches_mcp(header_line: &str, server_name: &str) -> 
     if toml_key_segment_matches(rest, server_name) {
         return true;
     }
-    // Check subtables: `[mcp_servers.<name>.env]` or `[mcp_servers."<name>".env]`
     if let Some(quoted_end) = if let Some(inner_d) = rest.strip_prefix('"') {
         let mut esc = false;
         inner_d.char_indices().find_map(|(i, c)| {
@@ -622,7 +619,7 @@ pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, e
     let mut bracket_depth = 0usize;
     let mut hdr_idx_opt: Option<usize> = None;
     for (idx, line) in lines.iter().enumerate() {
-        let top = advance_toml_multiline_state(line, &mut in_ml_delim, &mut bracket_depth);
+        let top = consume_toml_line_and_was_top_level(line, &mut in_ml_delim, &mut bracket_depth);
         if top && toml_header_is_exact_mcp_server(line, name) {
             hdr_idx_opt = Some(idx);
             break;
@@ -634,7 +631,7 @@ pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, e
         let mut ml: Option<&'static str> = None;
         let mut bd = 0usize;
         for (i, line) in lines.iter_mut().enumerate().skip(hdr_idx + 1) {
-            let top = advance_toml_multiline_state(line, &mut ml, &mut bd);
+            let top = consume_toml_line_and_was_top_level(line, &mut ml, &mut bd);
             if !top {
                 insert_at = i + 1;
                 continue;
@@ -662,7 +659,6 @@ pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, e
             return candidate;
         }
     }
-    // Fallback if server was defined inline under [mcp_servers] or line edit produced invalid TOML
     if let Ok(mut doc) = text.parse::<toml::Value>() {
         if let Some(srv) = doc
             .get_mut("mcp_servers")
@@ -686,7 +682,7 @@ pub(super) fn remove_toml_mcp_section_preserving_comments(text: &str, name: &str
     let mut in_ml_delim: Option<&'static str> = None;
     let mut bracket_depth = 0usize;
     for line in text.lines() {
-        let top = advance_toml_multiline_state(line, &mut in_ml_delim, &mut bracket_depth);
+        let top = consume_toml_line_and_was_top_level(line, &mut in_ml_delim, &mut bracket_depth);
         if top && parse_toml_header_inner(line).is_some() {
             if toml_section_matches_mcp(line, name) {
                 skipping = true;

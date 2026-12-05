@@ -1,0 +1,332 @@
+    use super::*;
+    use std::fs;
+    use std::io::Cursor;
+
+    #[test]
+    fn mcp_stdio_roundtrip_initialize_list_and_tools_call() {
+        let root = std::env::temp_dir().join(format!("cage_mcp_srv_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Rules\n- Always keep `src/core.rs` backwards compatible.\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/core.rs"),
+            "pub struct EngineState { pub ready: bool }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app.rs"),
+            "use crate::core;\npub fn boot() { let _ = core::EngineState { ready: true }; }\n",
+        )
+        .unwrap();
+
+        let p = root.display().to_string();
+        let input_lines = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}).to_string(),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string(),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"trace_impact","arguments":{"project_path":p,"target":"EngineState"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"query_project_memory","arguments":{"project_path":p,"query":"backwards compatible"}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"verify_project_memory","arguments":{"project_path":p}}}).to_string(),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_repo_policy","arguments":{"project_path":p}}}).to_string(),
+        ]
+        .join("\n")
+            + "\n";
+
+        let mut reader = Cursor::new(input_lines.into_bytes());
+        let mut out_buf: Vec<u8> = Vec::new();
+        serve_reader_writer(&mut reader, &mut out_buf).unwrap();
+
+        let out_str = String::from_utf8(out_buf).unwrap();
+        let responses: Vec<Value> = out_str
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        // Notification produced no response -> 6 responses total
+        assert_eq!(responses.len(), 6);
+        assert_eq!(responses[0]["result"]["serverInfo"]["name"], "cage");
+        assert_eq!(responses[1]["result"]["tools"].as_array().unwrap().len(), 26);
+
+        let impact_txt = responses[2]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(impact_txt.contains("src/core.rs"));
+        assert!(impact_txt.contains("src/app.rs"));
+        assert_eq!(responses[2]["result"]["isError"], false);
+
+        let qa_txt = responses[3]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(qa_txt.contains("AGENTS.md"));
+
+        let verify_txt = responses[4]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(verify_txt.contains("Trust Score"));
+
+        let policy_txt = responses[5]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(policy_txt.contains("Repo Policy"));
+
+        // Verify Content-Length case-insensitive framing echoes Content-Length header back
+        let ping_body = json!({"jsonrpc":"2.0","id":9,"method":"ping"}).to_string();
+        let framed_in = format!("CONTENT-LENGTH: {}\r\n\r\n{}", ping_body.len(), ping_body);
+        let mut cl_reader = Cursor::new(framed_in.into_bytes());
+        let mut cl_out = Vec::new();
+        serve_reader_writer(&mut cl_reader, &mut cl_out).unwrap();
+        let cl_text = String::from_utf8(cl_out).unwrap();
+        assert!(
+            cl_text.starts_with("Content-Length: ") && cl_text.contains("\r\n\r\n{"),
+            "expected Content-Length framed response, got: {cl_text}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mcp_symmetric_memory_correction_cas_conflict_and_undo_roundtrip() {
+        let root = std::env::temp_dir().join(format!("cage_mcp_corr_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let agents_md = root.join("AGENTS.md");
+        fs::write(
+            &agents_md,
+            "# Rules\n- Core logic lives in `src/missing_old.rs`.\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/new_core.rs"), "pub fn init() {}\n").unwrap();
+
+        let p = root.display().to_string();
+        let src_p = agents_md.display().to_string();
+
+        // 1. Fresh verify surfaces fact_id, sha256, and drift
+        let verify = execute_tool(
+            "verify_project_memory",
+            &json!({"project_path": p, "fresh": true}),
+        )
+        .unwrap();
+        assert!(verify.contains("from_cache=false"));
+        assert!(verify.contains("sha256=`"));
+        assert!(verify.contains("src/missing_old.rs"));
+
+        // 2. Dry-run edit previews diff without modifying disk
+        let preview = execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": p,
+                "source_path": src_p,
+                "line_number": 2,
+                "new_line": "- Core logic lives in `src/new_core.rs`.",
+                "expected_old_line": "- Core logic lives in `src/missing_old.rs`.",
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+        assert!(preview.contains("dry_run=true"));
+        assert!(fs::read_to_string(&agents_md).unwrap().contains("src/missing_old.rs"));
+
+        // 3. Stale CAS returns structured CageError::Conflict
+        let conflict = execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": p,
+                "source_path": src_p,
+                "line_number": 2,
+                "new_line": "- Core logic lives in `src/new_core.rs`.",
+                "expected_old_line": "- WRONG OLD LINE",
+                "dry_run": false
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(conflict, CageError::Conflict { line_number: 2, .. }));
+
+        // 4. Real apply mutates disk and returns Undo ID; Undo restores cleanly!
+        let applied = execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": p,
+                "source_path": src_p,
+                "line_number": 2,
+                "new_line": "- Core logic lives in `src/new_core.rs`.",
+                "expected_old_line": "- Core logic lives in `src/missing_old.rs`.",
+                "dry_run": false
+            }),
+        )
+        .unwrap();
+        assert!(fs::read_to_string(&agents_md).unwrap().contains("src/new_core.rs"));
+        let uid = applied
+            .lines()
+            .find_map(|l| l.strip_prefix("- Undo ID: `").and_then(|s| s.strip_suffix('`')))
+            .expect("Undo ID in MCP response");
+
+        let undone = execute_tool(
+            "manage_memory_state_and_undo",
+            &json!({"action": "undo", "undo_id": uid, "force": false}),
+        )
+        .unwrap();
+        assert!(undone.contains("OK"));
+        assert!(fs::read_to_string(&agents_md).unwrap().contains("src/missing_old.rs"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase5_mcp_utf8_framing_header_order_and_egress_redaction() {
+        // 1. Multibyte UTF-8 at byte offset 15 in NDJSON must NOT panic
+        let cjk_req = "{\"id\":\"中文测试\",\"method\":\"ping\",\"jsonrpc\":\"2.0\"}\n";
+        let mut out = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(cjk_req.as_bytes()), &mut out).unwrap();
+        let reply = String::from_utf8(out).unwrap();
+        assert!(reply.contains("\"id\":\"中文测试\""), "reply={reply}");
+
+        // 2. Content-Type header BEFORE Content-Length must parse as a single valid framed response
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let framed = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut out2 = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(framed.as_bytes()), &mut out2).unwrap();
+        let reply2 = String::from_utf8(out2).unwrap();
+        assert!(reply2.starts_with("Content-Length:"), "reply2={reply2}");
+        assert!(reply2.contains("\"id\":7"), "reply2={reply2}");
+        assert!(!reply2.contains("-32700"), "unexpected parse error: {reply2}");
+
+        // 3. Malformed Content-Length returns framed -32600 instead of silently desyncing
+        let bad_cl = "Content-Length: invalid\r\n\r\n{}";
+        let mut out3 = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(bad_cl.as_bytes()), &mut out3).unwrap();
+        let reply3 = String::from_utf8(out3).unwrap();
+        assert!(reply3.contains("-32600"), "reply3={reply3}");
+
+        // 4. Truncated EOF after huge Content-Length exits cleanly without OOM or error
+        let trunc = "Content-Length: 16777216\r\n";
+        let mut out4 = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(trunc.as_bytes()), &mut out4).unwrap();
+        assert!(out4.is_empty());
+
+        // 5. Egress DLP redaction covers both Ok and CageError::Conflict payloads
+        let root = std::env::temp_dir().join(format!(
+            "cage_mcp_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "McpEgressSecret998877665544332211");
+        let agents_md = root.join("AGENTS.md");
+        fs::write(&agents_md, format!("# Rules\n- token is {fake_ant}\n")).unwrap();
+
+        let resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "edit_project_memory_line",
+                "arguments": {
+                    "project_path": root.to_str().unwrap(),
+                    "source_path": agents_md.to_str().unwrap(),
+                    "line_number": 2,
+                    "new_line": "- clean",
+                    "expected_old_line": "- MISMATCH",
+                    "dry_run": false
+                }
+            }
+        }))
+        .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("McpEgressSecret998877665544332211"),
+            "Conflict error leaked raw secret: {text}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase7_mcp_duplicate_cl_batches_handoff_boundaries_and_indent_preservation() {
+        // M2a: Duplicate Content-Length header rejected with -32600
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let dup_cl = format!(
+            "Content-Length: 5\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut out = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(dup_cl.as_bytes()), &mut out).unwrap();
+        let reply = String::from_utf8(out).unwrap();
+        assert!(reply.contains("-32600"), "duplicate Content-Length must error: {reply}");
+
+        // M2b: Empty batch & non-object return -32600; valid batch returns array response
+        let empty_batch = handle_jsonrpc_message(&json!([])).unwrap();
+        assert_eq!(empty_batch["error"]["code"], -32600);
+        let scalar = handle_jsonrpc_message(&json!(123)).unwrap();
+        assert_eq!(scalar["error"]["code"], -32600);
+        let batch_resp = handle_jsonrpc_message(&json!([
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 11, "method": "ping"}
+        ]))
+        .unwrap();
+        let arr = batch_resp.as_array().expect("batch must return JSON array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], 10);
+        assert_eq!(arr[1]["id"], 11);
+
+        // M1: Project boundary matching rejects empty, root, and sibling prefixes
+        assert!(!crate::transcripts::path_matches_project_boundary("", "/work/app"));
+        assert!(!crate::transcripts::path_matches_project_boundary("/work/app-secret", "/work/app"));
+        assert!(!crate::transcripts::path_matches_project_boundary("/", "/work/app"));
+        assert!(crate::transcripts::path_matches_project_boundary("/work/app", "/work/app"));
+        assert!(crate::transcripts::path_matches_project_boundary("/work/app/sub", "/work/app"));
+
+        // M1b: 14-day recency fallback resolves matching project transcript
+        let home = std::env::temp_dir().join(format!("cage_mcp_p7_m1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let proj_dir = home.join(".claude/projects/demo");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(
+            proj_dir.join("sess-target.jsonl"),
+            "{\"sessionId\":\"sess-target\",\"cwd\":\"/work/target-repo\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::transcripts::find_latest_session_id_for_project_in(&home, Some("/work/target-repo"), 14)
+                .as_deref(),
+            Some("sess-target")
+        );
+        assert!(
+            crate::transcripts::find_latest_session_id_for_project_in(&home, Some("/work/target-repo-other"), 14)
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&home);
+
+        // M3: edit_project_memory_line preserves leading indentation in new_line
+        let root = std::env::temp_dir().join(format!("cage_mcp_p7_m3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let doc = root.join("AGENTS.md");
+        fs::write(&doc, "# Rules\n  - old nested bullet\n").unwrap();
+        let edit_resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "edit_project_memory_line",
+                "arguments": {
+                    "project_path": root.to_str().unwrap(),
+                    "source_path": doc.to_str().unwrap(),
+                    "line_number": 2,
+                    "new_line": "  - preserved nested bullet",
+                    "dry_run": false
+                }
+            }
+        }))
+        .unwrap();
+        assert!(edit_resp.get("error").is_none());
+        let updated = fs::read_to_string(&doc).unwrap();
+        assert!(
+            updated.contains("\n  - preserved nested bullet\n"),
+            "leading indentation was stripped: {updated:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }

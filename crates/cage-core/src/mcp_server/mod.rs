@@ -1,0 +1,404 @@
+mod dispatch_memory;
+mod dispatch_ops;
+mod dispatch_read;
+mod tools;
+
+#[cfg(test)]
+mod tests;
+
+pub use tools::mcp_tool_definitions;
+
+use crate::guard::redact_secrets_in_text;
+use crate::{CageError, Result};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Read, Write};
+
+const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
+pub(crate) const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a single newline-terminated line while bounding memory to `max_bytes` so a hostile
+/// peer omitting `\n` cannot trigger an unbounded heap allocation (OOM DoS).
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let cap = max_bytes.saturating_add(1) as u64;
+    let n = reader.take(cap).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("MCP frame line exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+/// Run the Cage local stdio MCP server until EOF on stdin.
+/// Protocol frames are written strictly to `stdout`; any diagnostics go only to `stderr`.
+pub fn serve_stdio() -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(stdout.lock());
+    serve_reader_writer(&mut reader, &mut writer)
+}
+
+pub fn serve_reader_writer<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<()> {
+    serve_jsonrpc_loop(reader, writer, handle_jsonrpc_message)
+}
+
+pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Option<Value>>(
+    reader: &mut R,
+    writer: &mut W,
+    mut handler: F,
+) -> Result<()> {
+    loop {
+        let line = match read_bounded_line(reader, MAX_MCP_FRAME_BYTES) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                let resp = jsonrpc_error(Value::Null, -32600, &err.to_string());
+                write_framed_json(writer, &resp, false)?;
+                break;
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Support both LSP-style Content-Length framed transport (case-insensitive headers, any order)
+        // and standard newline-delimited JSON, echoing responses in the matching framing.
+        fn parse_content_length_header(line: &str) -> Option<std::result::Result<usize, ()>> {
+            line.get(..15)
+                .filter(|p| p.eq_ignore_ascii_case("content-length:"))
+                .map(|_| {
+                    line.get(15..)
+                        .map(str::trim)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or(())
+                })
+        }
+
+        let mut use_content_length = false;
+        let first_cl = parse_content_length_header(trimmed);
+        let is_ct_header = trimmed
+            .get(..13)
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-type:"));
+        let payload = if first_cl.is_some() || is_ct_header {
+            use_content_length = true;
+            let mut content_length: Option<usize> = None;
+            let mut invalid_cl = false;
+            match first_cl {
+                Some(Ok(n)) => content_length = Some(n),
+                Some(Err(())) => invalid_cl = true,
+                None => {}
+            }
+            const MAX_HEADERS: usize = 32;
+            let mut header_count = 1usize;
+            let mut eof_in_headers = false;
+            let mut header_err: Option<String> = None;
+            loop {
+                match read_bounded_line(reader, 16 * 1024) {
+                    Ok(None) => {
+                        eof_in_headers = true;
+                        break;
+                    }
+                    Ok(Some(hl)) => {
+                        let ht = hl.trim();
+                        if ht.is_empty() {
+                            break;
+                        }
+                        header_count += 1;
+                        if header_count > MAX_HEADERS {
+                            header_err = Some("Too many MCP headers".into());
+                            break;
+                        }
+                        match parse_content_length_header(ht) {
+                            Some(Ok(n)) => {
+                                if content_length.is_some() {
+                                    invalid_cl = true;
+                                } else {
+                                    content_length = Some(n);
+                                }
+                            }
+                            Some(Err(())) => invalid_cl = true,
+                            None => {}
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        header_err = Some(err.to_string());
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+            if let Some(msg) = header_err {
+                let resp = jsonrpc_error(Value::Null, -32600, &msg);
+                write_framed_json(writer, &resp, true)?;
+                break;
+            }
+            if eof_in_headers {
+                break;
+            }
+            if invalid_cl {
+                let resp = jsonrpc_error(Value::Null, -32600, "Invalid Content-Length header");
+                write_framed_json(writer, &resp, true)?;
+                break;
+            }
+            let Some(len) = content_length else {
+                let resp = jsonrpc_error(Value::Null, -32600, "Missing Content-Length header");
+                write_framed_json(writer, &resp, true)?;
+                break;
+            };
+            if len > MAX_MCP_FRAME_BYTES {
+                let resp = jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    &format!("Content-Length {len} exceeds 16 MiB limit"),
+                );
+                write_framed_json(writer, &resp, true)?;
+                break;
+            }
+            let mut buf = Vec::with_capacity(len.min(64 * 1024));
+            reader.take(len as u64).read_to_end(&mut buf)?;
+            if buf.len() < len {
+                break;
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        } else {
+            trimmed.to_string()
+        };
+
+        let req: Value = match serde_json::from_str(&payload) {
+            Ok(v) => v,
+            Err(err) => {
+                let resp = jsonrpc_error(Value::Null, -32700, &format!("Parse error: {err}"));
+                write_framed_json(writer, &resp, use_content_length)?;
+                continue;
+            }
+        };
+
+        if let Some(resp) = handler(&req) {
+            write_framed_json(writer, &resp, use_content_length)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_framed_json<W: Write>(
+    writer: &mut W,
+    val: &Value,
+    use_content_length: bool,
+) -> Result<()> {
+    let text = serde_json::to_string(val)?;
+    if use_content_length {
+        write!(writer, "Content-Length: {}\r\n\r\n", text.len())?;
+        writer.write_all(text.as_bytes())?;
+    } else {
+        writer.write_all(text.as_bytes())?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+pub(crate) fn jsonrpc_ok(id: Value, result: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+pub(crate) fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message,
+        }
+    })
+}
+
+/// Process a JSON-RPC 2.0 MCP message (single request or batch array).
+/// Returns `None` for notifications (no `id`) or all-notification batches.
+pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
+    if let Some(batch) = req.as_array() {
+        if batch.is_empty() {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: empty JSON-RPC batch",
+            ));
+        }
+        const MAX_BATCH_ITEMS: usize = 64;
+        if batch.len() > MAX_BATCH_ITEMS {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC batch exceeds 64 items",
+            ));
+        }
+        let mut responses = Vec::new();
+        for item in batch {
+            if !item.is_object() {
+                responses.push(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: batch element must be a JSON-RPC object",
+                ));
+                continue;
+            }
+            if let Some(resp) = handle_single_jsonrpc_object(item) {
+                responses.push(resp);
+            }
+        }
+        return (!responses.is_empty()).then_some(Value::Array(responses));
+    }
+    if !req.is_object() {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON-RPC object",
+        ));
+    }
+    handle_single_jsonrpc_object(req)
+}
+
+fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    // Notifications without `id` expect no response
+    let id = req.get("id")?.clone();
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => {
+            let client_ver = params
+                .get("protocolVersion")
+                .and_then(|v| v.as_str())
+                .filter(|v| v.starts_with("202"))
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "protocolVersion": client_ver,
+                    "capabilities": {
+                        "tools": {
+                            "listChanged": false
+                        }
+                    },
+                    "serverInfo": {
+                        "name": "cage",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "instructions": "Cage local code-graph and verified project memory MCP server. Use get_architecture_map, get_god_nodes, trace_impact, query_project_memory, and verify_project_memory before editing unfamiliar modules to save tokens and avoid architectural drift."
+                }),
+            ))
+        }
+        "ping" => Some(jsonrpc_ok(id, json!({}))),
+        "tools/list" => Some(jsonrpc_ok(id, json!({ "tools": mcp_tool_definitions() }))),
+        "tools/call" => {
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match execute_tool(name, &args) {
+                Ok(text) => {
+                    let safe_text = redact_secrets_in_text(&text);
+                    Some(jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": safe_text
+                                }
+                            ],
+                            "isError": false
+                        }),
+                    ))
+                }
+                Err(err) => {
+                    let raw_err_text = match &err {
+                        CageError::Conflict { .. } => {
+                            format!(
+                                "Error: {err}\n\n```json\n{}\n```",
+                                serde_json::to_string_pretty(&err.to_error_json())
+                                    .unwrap_or_default()
+                            )
+                        }
+                        _ => format!("Error: {err}"),
+                    };
+                    let safe_err_text = redact_secrets_in_text(&raw_err_text);
+                    Some(jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": safe_err_text
+                                }
+                            ],
+                            "isError": true
+                        }),
+                    ))
+                }
+            }
+        }
+        _ => Some(jsonrpc_error(
+            id,
+            -32601,
+            &format!("Method not found: {method}"),
+        )),
+    }
+}
+
+
+pub(super) fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CageError::Command(format!("Missing required string argument: {key}")))
+}
+
+pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
+    match name {
+        "list_projects"
+        | "get_architecture_map"
+        | "get_god_nodes"
+        | "trace_impact"
+        | "query_project_memory"
+        | "verify_project_memory"
+        | "analyze_git_diff_impact"
+        | "get_worktree_collisions"
+        | "search_past_sessions" => dispatch_read::execute(name, args),
+        "list_checkpoints"
+        | "get_tool_trace_summary"
+        | "analyze_context_diet"
+        | "get_repo_policy"
+        | "create_checkpoint"
+        | "diff_checkpoint"
+        | "run_pre_commit_gate"
+        | "get_session_handoff" => dispatch_ops::execute(name, args),
+        "refresh_project_memory"
+        | "edit_project_memory_line"
+        | "remove_project_memory_line"
+        | "batch_fix_project_memory"
+        | "resolve_memory_conflict"
+        | "promote_project_memory"
+        | "curate_memory_candidates"
+        | "sync_project_rules"
+        | "manage_memory_state_and_undo" => dispatch_memory::execute(name, args),
+        other => Err(CageError::NotFound(format!("Unknown MCP tool: {other}"))),
+    }
+}

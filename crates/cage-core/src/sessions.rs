@@ -1157,6 +1157,15 @@ pub(crate) fn scan_live_sessions_in(
 
 /// Focus the macOS terminal/IDE window corresponding to a live coding-agent session.
 pub fn focus_live_session(agent_name: &str, project_path: &str) -> Result<String> {
+    let trimmed = project_path.trim();
+    if !trimmed.is_empty() {
+        let p = Path::new(trimmed);
+        if p.exists() && !p.is_dir() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝聚焦非目录会话路径: {trimmed}"
+            )));
+        }
+    }
     focus_attention_target(agent_name, Some(project_path))
 }
 
@@ -1341,6 +1350,22 @@ fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>
     (branch, status_lines)
 }
 
+fn path_has_symlink_component(root: &Path, target: &Path) -> bool {
+    let Ok(rel) = target.strip_prefix(root) else {
+        return true;
+    };
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn add_cage_git_exclude_if_applicable(target_path: &Path) {
     let Some(parent) = target_path.parent() else {
         return;
@@ -1351,8 +1376,30 @@ fn add_cage_git_exclude_if_applicable(target_path: &Path) {
     let Some(repo_dir) = parent.parent() else {
         return;
     };
+    let Ok(repo_canon) = fs::canonicalize(repo_dir) else {
+        return;
+    };
+    // Verify `repo_dir` is itself the Git worktree toplevel so ancestor repos are never mutated.
+    let Ok(top_out) = Command::new("git")
+        .current_dir(&repo_canon)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+    else {
+        return;
+    };
+    if !top_out.status.success() {
+        return;
+    }
+    let top_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let Ok(top_canon) = fs::canonicalize(PathBuf::from(top_raw)) else {
+        return;
+    };
+    if top_canon != repo_canon {
+        return;
+    }
+
     let Ok(out) = Command::new("git")
-        .current_dir(repo_dir)
+        .current_dir(&repo_canon)
         .args(["rev-parse", "--git-common-dir"])
         .output()
     else {
@@ -1366,19 +1413,96 @@ fn add_cage_git_exclude_if_applicable(target_path: &Path) {
         return;
     }
     let p = PathBuf::from(raw);
-    let common_dir = if p.is_absolute() { p } else { repo_dir.join(p) };
-    let info_dir = common_dir.join("info");
-    if fs::create_dir_all(&info_dir).is_err() {
+    let common_dir = if p.is_absolute() {
+        p
+    } else {
+        repo_canon.join(p)
+    };
+    // Reject symlinked `.git` / `common_dir` / `info` / `exclude`, and keep non-worktree `.git` confined.
+    if let Ok(meta) = fs::symlink_metadata(&common_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    } else {
         return;
     }
-    let exclude = info_dir.join("exclude");
-    let mut existing = fs::read_to_string(&exclude).unwrap_or_default();
-    if !existing.lines().any(|l| l.trim() == ".cage/") {
-        if !existing.is_empty() && !existing.ends_with('\n') {
-            existing.push('\n');
+    if common_dir.starts_with(&repo_canon) && path_has_symlink_component(&repo_canon, &common_dir) {
+        return;
+    }
+    let Ok(common_canon) = fs::canonicalize(&common_dir) else {
+        return;
+    };
+    // If `.git` is a directory inside `repo_canon`, require `common_canon` to remain inside `repo_canon`.
+    if let Ok(dot_git_meta) = fs::symlink_metadata(repo_canon.join(".git")) {
+        if dot_git_meta.file_type().is_symlink() {
+            return;
         }
-        existing.push_str(".cage/\n");
-        let _ = fs::write(&exclude, existing);
+        if dot_git_meta.is_dir() && !common_canon.starts_with(&repo_canon) {
+            return;
+        }
+    }
+
+    let info_dir = common_canon.join("info");
+    if let Ok(meta) = fs::symlink_metadata(&info_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    } else if fs::create_dir(&info_dir).is_err() {
+        return;
+    }
+
+    let exclude = info_dir.join("exclude");
+    if let Ok(meta) = fs::symlink_metadata(&exclude) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
+    }
+
+    use std::io::{Read, Write};
+    let mut existing_bytes = Vec::new();
+    let mut read_opts = fs::OpenOptions::new();
+    read_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        read_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    match read_opts.open(&exclude) {
+        Ok(mut f) => {
+            if f.read_to_end(&mut existing_bytes).is_err() {
+                return;
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+
+    let already_excluded = existing_bytes.split(|&b| b == b'\n').any(|line| {
+        let trimmed = line
+            .iter()
+            .copied()
+            .skip_while(|b| b.is_ascii_whitespace())
+            .collect::<Vec<_>>();
+        let end = trimmed
+            .iter()
+            .rposition(|b| !b.is_ascii_whitespace())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        &trimmed[..end] == b".cage/"
+    });
+    if !already_excluded {
+        let mut write_opts = fs::OpenOptions::new();
+        write_opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            write_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(mut f) = write_opts.open(&exclude) {
+            let needs_nl = !existing_bytes.is_empty() && !existing_bytes.ends_with(b"\n");
+            let suffix = if needs_nl { b"\n.cage/\n".as_slice() } else { b".cage/\n".as_slice() };
+            let _ = f.write_all(suffix);
+        }
     }
 }
 
@@ -1439,7 +1563,9 @@ pub(crate) fn generate_session_handoff_in(
         (Some(first), _) => first.clone(),
         _ => "Continue work in the current workspace.".to_string(),
     };
-    let goal_summary = sanitize_untrusted_excerpt(&raw_goal.chars().take(1200).collect::<String>());
+    let redacted_goal = crate::guard::redact_secrets_in_text(&raw_goal);
+    let goal_summary =
+        sanitize_untrusted_excerpt(&redacted_goal.chars().take(1200).collect::<String>());
 
     let mut touched_files: Vec<String> = ctx
         .touched_files
@@ -1473,11 +1599,15 @@ pub(crate) fn generate_session_handoff_in(
     let assistant_note = ctx
         .assistant_summaries
         .last()
-        .map(|s| sanitize_untrusted_excerpt(&s.chars().take(800).collect::<String>()))
+        .map(|s| {
+            let redacted = crate::guard::redact_secrets_in_text(s);
+            sanitize_untrusted_excerpt(&redacted.chars().take(800).collect::<String>())
+        })
         .unwrap_or_default();
 
+    let safe_session_id = crate::guard::redact_secrets_in_text(&ctx.session_id);
     let mut md = String::new();
-    md.push_str(&format!("# Session Handoff ({})\n\n", ctx.session_id));
+    md.push_str(&format!("# Session Handoff ({safe_session_id})\n\n"));
     md.push_str(&format!(
         "- **Source Agent**: {}\n- **Target Agent**: {}\n- **Project**: {} (`{}`)\n",
         ctx.agent_name, target, project_name, project_path
@@ -1537,34 +1667,21 @@ pub(crate) fn generate_session_handoff_in(
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
             {
-                if parent.to_string_lossy().contains(".config/cage") {
+                let cage_cfg_dir = home.join(".config").join("cage");
+                if parent.starts_with(&cage_cfg_dir) {
                     use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&cage_cfg_dir, fs::Permissions::from_mode(0o700));
                     let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                 }
             }
         }
         add_cage_git_exclude_if_applicable(&dest);
-        {
-            use std::io::Write;
-            #[cfg(unix)]
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = fs::OpenOptions::new();
-            opts.create(true).write(true).truncate(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            let mut f = opts.open(&dest)?;
-            f.write_all(prompt_markdown.as_bytes())?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
-        }
+        crate::system::write_private_export_file(&dest, prompt_markdown.as_bytes())?;
         written_path = Some(dest.display().to_string());
     }
 
     Ok(SessionHandoffReport {
-        session_id: ctx.session_id,
+        session_id: safe_session_id,
         source_agent: ctx.agent_id,
         target_agent: target,
         project_name,
@@ -1614,6 +1731,16 @@ pub(crate) fn build_resume_command_in(home: &Path, session_ref: &str) -> Result<
             ctx.raw_id
         )));
     }
+    if ctx.project_path.chars().any(|c| c.is_control()) {
+        return Err(CageError::SafetyBlocked(
+            "会话工作目录包含非法控制字符".into(),
+        ));
+    }
+    let safe_cwd = if Path::new(&ctx.project_path).is_absolute() {
+        ctx.project_path
+    } else {
+        String::new()
+    };
 
     let (argv, supported, note) = match ctx.agent_id.as_str() {
         "claude" => (
@@ -1647,7 +1774,7 @@ pub(crate) fn build_resume_command_in(home: &Path, session_ref: &str) -> Result<
     Ok(ResumePlan {
         session_id: ctx.session_id,
         agent_id: ctx.agent_id,
-        cwd: ctx.project_path,
+        cwd: safe_cwd,
         argv,
         shell_command,
         supported,
@@ -2024,5 +2151,105 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn phase5_sessions_hardening_git_exclude_boundary_redaction_and_resume_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sess_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let repo = home.join("repo");
+        fs::create_dir_all(repo.join(".cage")).unwrap();
+        let st = Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // 1. add_cage_git_exclude_if_applicable must NOT follow symlinked .git/info/exclude or clobber non-UTF-8
+        #[cfg(unix)]
+        {
+            let victim = home.join("victim.txt");
+            fs::write(&victim, "DO_NOT_TOUCH\n").unwrap();
+            let exclude = repo.join(".git/info/exclude");
+            let _ = fs::remove_file(&exclude);
+            std::os::unix::fs::symlink(&victim, &exclude).unwrap();
+            add_cage_git_exclude_if_applicable(&repo.join(".cage/handoff.md"));
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_TOUCH\n");
+            let _ = fs::remove_file(&exclude);
+
+            // Non-UTF-8 exclude file must be preserved (append only, never truncated)
+            fs::write(&exclude, b"# legacy \xff\xfe comment\n*.bak\n").unwrap();
+            add_cage_git_exclude_if_applicable(&repo.join(".cage/handoff.md"));
+            let raw = fs::read(&exclude).unwrap();
+            assert!(raw.starts_with(b"# legacy \xff\xfe comment\n*.bak\n"));
+            assert!(raw.ends_with(b".cage/\n"));
+        }
+
+        // 2. Boundary secret crossing 1200-char goal & 300-char error must be redacted BEFORE truncation
+        let claude_dir = home.join(".claude/projects/-repo");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let db_secret = format!(
+            "postgres://admin:{}@prod.db:5432/app",
+            "BoundaryPass998877"
+        );
+        let long_goal = format!("{} {db_secret}", "x".repeat(1185));
+        let long_err = format!("Error: {} {db_secret}", "e".repeat(280));
+        let line1 = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-boundary-1",
+            "cwd": repo.display().to_string(),
+            "message": {
+                "content": [
+                    {"type": "text", "text": long_goal},
+                    {"type": "tool_result", "is_error": true, "content": long_err}
+                ]
+            }
+        });
+        fs::write(
+            claude_dir.join("sess-boundary-1.jsonl"),
+            format!("{line1}\n"),
+        )
+        .unwrap();
+
+        let handoff = generate_session_handoff_in(
+            &home,
+            "claude:sess-boundary-1",
+            "codex",
+            6000,
+            None,
+        )
+        .unwrap();
+        assert!(!handoff.goal_summary.contains("BoundaryPass998877"));
+        assert!(handoff.recent_errors.iter().all(|e| !e.contains("BoundaryPass998877")));
+        assert!(!handoff.prompt_markdown.contains("BoundaryPass998877"));
+
+        // 3. Control chars in resume cwd must be rejected
+        let bad_cwd_line = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-ctrl-cwd",
+            "cwd": "/tmp/bad\x03dir",
+            "message": {"content": "hello"}
+        });
+        fs::write(
+            claude_dir.join("sess-ctrl-cwd.jsonl"),
+            format!("{bad_cwd_line}\n"),
+        )
+        .unwrap();
+        assert!(build_resume_command_in(&home, "claude:sess-ctrl-cwd").is_err());
+
+        // 4. focus_live_session refuses non-directory script files
+        let script = home.join("run.command");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        assert!(focus_live_session("Claude Code", &script.display().to_string()).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

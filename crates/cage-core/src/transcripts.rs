@@ -9,13 +9,80 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
 const MAX_TURN_TEXT_CHARS: usize = 3_500;
 const MAX_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap against giant screenshot tool_result lines
+const MAX_GEMINI_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read one newline-delimited line without allocating beyond `max_bytes`.
+/// Returns `Ok(Some(true))` for a line within limit, `Ok(Some(false))` if skipped
+/// because it exceeded `max_bytes`, or `Ok(None)` at EOF.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut exceeded = false;
+    let mut any_bytes = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(if any_bytes { Some(!exceeded) } else { None });
+        }
+        any_bytes = true;
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len() + nl > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&avail[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            if !exceeded && buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(!exceeded));
+        }
+        let n = avail.len();
+        if !exceeded {
+            if buf.len() + n > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> Result<String> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Err(CageError::SafetyBlocked(format!(
+            "会话文件超过安全大小上限 ({} MB)：{}",
+            max_bytes / (1024 * 1024),
+            path.display()
+        )));
+    }
+    let f = File::open(path)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(CageError::SafetyBlocked(format!(
+            "会话文件超过安全大小上限：{}",
+            path.display()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSearchHit {
@@ -149,7 +216,10 @@ fn extract_search_terms(query: &str) -> Vec<String> {
 }
 
 fn build_focused_snippet(text: &str, terms: &[String], max_chars: usize) -> String {
-    let collapsed = text
+    // Always redact BEFORE collapsing newlines or slicing so multi-line PEM blocks and boundary
+    // secrets can never lose their DLP regex anchors.
+    let redacted = redact_secrets_in_text(text);
+    let collapsed = redacted
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -269,7 +339,7 @@ fn collect_transcript_files(
     files
 }
 
-fn extract_claude_content_text_and_tools(content: &Value) -> (String, Vec<String>) {
+fn extract_claude_content_text_and_tools(content: &Value, redact: bool) -> (String, Vec<String>) {
     let mut parts = Vec::new();
     let mut tools = Vec::new();
     if let Some(s) = content.as_str() {
@@ -290,7 +360,12 @@ fn extract_claude_content_text_and_tools(content: &Value) -> (String, Vec<String
                 }
                 "tool_result" => {
                     if let Some(t) = blk.get("content").and_then(|x| x.as_str()) {
-                        let snippet: String = t.chars().take(400).collect();
+                        let safe = if redact {
+                            redact_secrets_in_text(t)
+                        } else {
+                            t.to_string()
+                        };
+                        let snippet: String = safe.chars().take(400).collect();
                         if !snippet.trim().is_empty() {
                             parts.push(snippet);
                         }
@@ -311,7 +386,7 @@ fn search_single_jsonl_file(
     project_filter: Option<&str>,
 ) -> Option<SessionSearchHit> {
     let f = File::open(&cand.path).ok()?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
 
     let mut session_id = cand
         .path
@@ -327,16 +402,20 @@ fn search_single_jsonl_file(
     let mut best_snippet = String::new();
     let mut best_line_score = 0u32;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
             continue;
         };
-        if line.len() > MAX_LINE_BYTES || line.trim().is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
         // Extract lightweight metadata from first lines without deserializing everything
         if project.is_empty() && (line.contains("\"cwd\"") || line.contains("\"session_meta\"")) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if let Some(c) = v
                     .get("cwd")
                     .or_else(|| v.get("payload").and_then(|p| p.get("cwd")))
@@ -365,7 +444,7 @@ fn search_single_jsonl_file(
             continue;
         }
 
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()) {
@@ -393,7 +472,8 @@ fn search_single_jsonl_file(
 
         // Extract visible text from Claude or Codex entry
         let text = if let Some(msg) = v.get("message") {
-            let (t, _) = extract_claude_content_text_and_tools(msg.get("content").unwrap_or(&Value::Null));
+            let (t, _) =
+                extract_claude_content_text_and_tools(msg.get("content").unwrap_or(&Value::Null), true);
             t
         } else if v.get("type").and_then(|x| x.as_str()) == Some("response_item") {
             let p = v.get("payload").unwrap_or(&Value::Null);
@@ -412,7 +492,7 @@ fn search_single_jsonl_file(
             continue;
         };
 
-        let cleaned = strip_injected_xml_blocks(&text);
+        let cleaned = redact_secrets_in_text(&strip_injected_xml_blocks(&text));
         let lc_clean = cleaned.to_ascii_lowercase();
         let hit_terms = terms
             .iter()
@@ -442,6 +522,7 @@ fn search_single_jsonl_file(
             .unwrap_or("unknown")
             .to_string();
     }
+    let project = redact_secrets_in_text(&project);
     if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         if !project.to_ascii_lowercase().contains(&pf) {
             return None;
@@ -449,7 +530,7 @@ fn search_single_jsonl_file(
     }
 
     Some(SessionSearchHit {
-        session_id: format!("{}:{session_id}", cand.agent_id),
+        session_id: redact_secrets_in_text(&format!("{}:{session_id}", cand.agent_id)),
         agent_id: cand.agent_id.into(),
         agent_name: cand.agent_name.into(),
         project,
@@ -458,7 +539,7 @@ fn search_single_jsonl_file(
         matched_turns,
         score,
         snippet: best_snippet,
-        source_path: cand.path.display().to_string(),
+        source_path: redact_secrets_in_text(&cand.path.display().to_string()),
     })
 }
 
@@ -467,7 +548,7 @@ fn search_gemini_json_file(
     terms: &[String],
     project_filter: Option<&str>,
 ) -> Option<SessionSearchHit> {
-    let raw = fs::read_to_string(&cand.path).ok()?;
+    let raw = read_file_to_string_bounded(&cand.path, MAX_GEMINI_JSON_BYTES).ok()?;
     let lc_raw = raw.to_ascii_lowercase();
     if !terms.iter().any(|t| lc_raw.contains(t.as_str())) {
         return None;
@@ -482,25 +563,26 @@ fn search_gemini_json_file(
             .get("content")
             .and_then(|c| c.as_str())
             .unwrap_or("");
-        let lc = text.to_ascii_lowercase();
+        let redacted_text = redact_secrets_in_text(text);
+        let lc = redacted_text.to_ascii_lowercase();
         let hits = terms.iter().filter(|t| lc.contains(t.as_str())).count() as u32;
         if hits > 0 {
             matched_turns += 1;
             score = score.saturating_add(hits * 10);
             if best_snippet.is_empty() {
-                best_snippet = build_focused_snippet(text, terms, 200);
+                best_snippet = build_focused_snippet(&redacted_text, terms, 200);
             }
         }
     }
     if matched_turns == 0 {
         return None;
     }
-    let project = val
-        .get("projectHash")
-        .or_else(|| val.get("cwd"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("gemini")
-        .to_string();
+    let project = redact_secrets_in_text(
+        val.get("projectHash")
+            .or_else(|| val.get("cwd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("gemini"),
+    );
     if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
         if !project.to_ascii_lowercase().contains(&pf) {
             return None;
@@ -518,7 +600,7 @@ fn search_gemini_json_file(
                 .to_string()
         });
     Some(SessionSearchHit {
-        session_id: format!("gemini:{sid}"),
+        session_id: redact_secrets_in_text(&format!("gemini:{sid}")),
         agent_id: "gemini".into(),
         agent_name: "Gemini CLI".into(),
         project,
@@ -527,7 +609,7 @@ fn search_gemini_json_file(
         matched_turns,
         score,
         snippet: best_snippet,
-        source_path: cand.path.display().to_string(),
+        source_path: redact_secrets_in_text(&cand.path.display().to_string()),
     })
 }
 
@@ -629,7 +711,8 @@ fn search_opencode_db(
                     .map(|s| s.to_string())
             })
             .unwrap_or_else(|| raw_data.to_string());
-        let lc = visible_text.to_ascii_lowercase();
+        let safe_visible = redact_secrets_in_text(&visible_text);
+        let lc = safe_visible.to_ascii_lowercase();
         let hit_terms = terms.iter().filter(|t| lc.contains(t.as_str())).count() as u32;
         if hit_terms == 0 {
             continue;
@@ -641,16 +724,16 @@ fn search_opencode_db(
         let entry = by_sid
             .entry(sid.to_string())
             .or_insert_with(|| SessionSearchHit {
-                session_id: format!("opencode:{sid}"),
+                session_id: redact_secrets_in_text(&format!("opencode:{sid}")),
                 agent_id: "opencode".into(),
                 agent_name: "OpenCode".into(),
-                project: dir.to_string(),
+                project: redact_secrets_in_text(dir),
                 model: None,
                 timestamp: ts.clone(),
                 matched_turns: 0,
                 score: 0,
-                snippet: build_focused_snippet(&visible_text, terms, 200),
-                source_path: db_path.display().to_string(),
+                snippet: build_focused_snippet(&safe_visible, terms, 200),
+                source_path: redact_secrets_in_text(&db_path.display().to_string()),
             });
         entry.matched_turns += 1;
         entry.score = entry.score.saturating_add(hit_terms * 12);
@@ -712,8 +795,12 @@ fn search_cursor_db(
             .and_then(|v| v.get("name"))
             .and_then(|s| s.as_str())
             .unwrap_or("Cursor Composer");
+        let safe_name = redact_secrets_in_text(name);
+        let safe_val = redact_secrets_in_text(val_str);
         if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-            if !name.to_ascii_lowercase().contains(&pf) && !val_str.to_ascii_lowercase().contains(&pf) {
+            if !safe_name.to_ascii_lowercase().contains(&pf)
+                && !safe_val.to_ascii_lowercase().contains(&pf)
+            {
                 continue;
             }
         }
@@ -725,16 +812,16 @@ fn search_cursor_db(
             .unwrap_or_else(Utc::now)
             .to_rfc3339();
         hits.push(SessionSearchHit {
-            session_id: format!("cursor:{sid}"),
+            session_id: redact_secrets_in_text(&format!("cursor:{sid}")),
             agent_id: "cursor".into(),
             agent_name: "Cursor".into(),
-            project: name.to_string(),
+            project: safe_name,
             model: None,
             timestamp: ts,
             matched_turns: 1,
             score: 12,
-            snippet: build_focused_snippet(val_str, terms, 200),
-            source_path: db_path.display().to_string(),
+            snippet: build_focused_snippet(&safe_val, terms, 200),
+            source_path: redact_secrets_in_text(&db_path.display().to_string()),
         });
     }
     hits
@@ -952,7 +1039,7 @@ fn replay_claude_jsonl(
     max_turns: usize,
 ) -> Result<SessionReplayReport> {
     let f = File::open(path)?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
 
     let mut session_id = path
         .file_stem()
@@ -962,17 +1049,22 @@ fn replay_claude_jsonl(
     let mut project = String::new();
     let mut last_model: Option<String> = None;
     let mut turns: Vec<ReplayTurn> = Vec::new();
+    let mut raw_assistant_texts: Vec<Option<String>> = Vec::new();
     // Coalesce streaming assistant lines sharing the same `message.id` into a single turn.
     let mut msg_id_to_turn_idx: HashMap<String, usize> = HashMap::new();
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            continue;
-        };
-        if line.len() > MAX_LINE_BYTES || line.trim().is_empty() {
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if let Some(sid) = v.get("sessionId").and_then(|x| x.as_str()) {
@@ -996,7 +1088,7 @@ fn replay_claude_jsonl(
                 .get("message")
                 .and_then(|m| m.get("content"))
                 .unwrap_or(&Value::Null);
-            let (raw_text, _) = extract_claude_content_text_and_tools(content);
+            let (raw_text, _) = extract_claude_content_text_and_tools(content, redact);
             let text = sanitize_turn_text(&raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
             if text.is_empty() {
                 continue;
@@ -1020,6 +1112,7 @@ fn replay_claude_jsonl(
                 cache_waste_usd: 0.0,
                 cache_waste_hint: None,
             });
+            raw_assistant_texts.push(None);
         } else if etype == "assistant" {
             let Some(msg) = v.get("message") else {
                 continue;
@@ -1033,9 +1126,13 @@ fn replay_claude_jsonl(
             if let Some(ref m) = model {
                 last_model = Some(m.clone());
             }
-            let (raw_text, tools) =
-                extract_claude_content_text_and_tools(msg.get("content").unwrap_or(&Value::Null));
-            let text = sanitize_turn_text(&raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
+            // Accumulate unredacted raw chunks per `msg_id`, then sanitize/redact once after
+            // coalescing so split-chunk secrets (e.g. multi-line PEM blocks) are always caught.
+            let (raw_text, tools) = extract_claude_content_text_and_tools(
+                msg.get("content").unwrap_or(&Value::Null),
+                redact,
+            );
+            let raw_trimmed = raw_text.trim();
 
             let (inp, out, cr, cw, cost) = if let Some(u) = msg.get("usage") {
                 let inp = u.get("input_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
@@ -1073,12 +1170,13 @@ fn replay_claude_jsonl(
             if !msg_id.is_empty() {
                 if let Some(&idx) = msg_id_to_turn_idx.get(msg_id) {
                     let existing = &mut turns[idx];
-                    if !text.is_empty() {
-                        if existing.text.is_empty() {
-                            existing.text = text;
-                        } else if !existing.text.contains(&text) {
-                            existing.text.push('\n');
-                            existing.text.push_str(&text);
+                    if !raw_trimmed.is_empty() {
+                        let slot = raw_assistant_texts[idx].get_or_insert_with(String::new);
+                        if slot.is_empty() {
+                            *slot = raw_trimmed.to_string();
+                        } else if !slot.contains(raw_trimmed) {
+                            slot.push('\n');
+                            slot.push_str(raw_trimmed);
                         }
                     }
                     for t in tools {
@@ -1100,7 +1198,7 @@ fn replay_claude_jsonl(
                 }
             }
 
-            if text.is_empty() && tools.is_empty() && cost == 0.0 {
+            if raw_trimmed.is_empty() && tools.is_empty() && cost == 0.0 {
                 continue;
             }
             let idx = turns.len();
@@ -1112,7 +1210,7 @@ fn replay_claude_jsonl(
                 role: "assistant".into(),
                 timestamp: ts,
                 model: model.or_else(|| last_model.clone()),
-                text,
+                text: String::new(),
                 tools_called: tools,
                 input_tokens: inp,
                 cache_read_tokens: cr,
@@ -1123,6 +1221,13 @@ fn replay_claude_jsonl(
                 cache_waste_usd: 0.0,
                 cache_waste_hint: None,
             });
+            raw_assistant_texts.push(Some(raw_trimmed.to_string()));
+        }
+    }
+
+    for (turn, raw_opt) in turns.iter_mut().zip(raw_assistant_texts) {
+        if let Some(raw) = raw_opt {
+            turn.text = sanitize_turn_text(&raw, redact, anonymize, MAX_TURN_TEXT_CHARS);
         }
     }
 
@@ -1139,9 +1244,20 @@ fn replay_claude_jsonl(
     } else if anonymize {
         project = anonymize_home_paths(&project);
     }
+    let mut source_path = if anonymize {
+        anonymize_home_paths(&path.display().to_string())
+    } else {
+        path.display().to_string()
+    };
+    let mut full_sid = format!("claude:{session_id}");
+    if redact {
+        project = redact_secrets_in_text(&project);
+        source_path = redact_secrets_in_text(&source_path);
+        full_sid = redact_secrets_in_text(&full_sid);
+    }
 
     Ok(SessionReplayReport {
-        session_id: format!("claude:{session_id}"),
+        session_id: full_sid,
         agent_id: "claude".into(),
         agent_name: "Claude Code".into(),
         project,
@@ -1153,11 +1269,7 @@ fn replay_claude_jsonl(
         total_wasted_usd,
         cache_hit_pct,
         redacted: redact,
-        source_path: if anonymize {
-            anonymize_home_paths(&path.display().to_string())
-        } else {
-            path.display().to_string()
-        },
+        source_path,
         turns,
     })
 }
@@ -1170,7 +1282,7 @@ fn replay_codex_jsonl(
     max_turns: usize,
 ) -> Result<SessionReplayReport> {
     let f = File::open(path)?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
 
     let mut session_id = path
         .file_stem()
@@ -1184,14 +1296,18 @@ fn replay_codex_jsonl(
     let mut prev_total_cr = 0u64;
     let mut prev_total_out = 0u64;
 
-    for line_res in reader.lines() {
-        let Ok(line) = line_res else {
-            continue;
-        };
-        if line.len() > MAX_LINE_BYTES || line.trim().is_empty() {
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let ts = v
@@ -1359,9 +1475,20 @@ fn replay_codex_jsonl(
     } else if anonymize {
         project = anonymize_home_paths(&project);
     }
+    let mut source_path = if anonymize {
+        anonymize_home_paths(&path.display().to_string())
+    } else {
+        path.display().to_string()
+    };
+    let mut full_sid = format!("codex:{session_id}");
+    if redact {
+        project = redact_secrets_in_text(&project);
+        source_path = redact_secrets_in_text(&source_path);
+        full_sid = redact_secrets_in_text(&full_sid);
+    }
 
     Ok(SessionReplayReport {
-        session_id: format!("codex:{session_id}"),
+        session_id: full_sid,
         agent_id: "codex".into(),
         agent_name: "Codex CLI".into(),
         project,
@@ -1373,11 +1500,7 @@ fn replay_codex_jsonl(
         total_wasted_usd,
         cache_hit_pct,
         redacted: redact,
-        source_path: if anonymize {
-            anonymize_home_paths(&path.display().to_string())
-        } else {
-            path.display().to_string()
-        },
+        source_path,
         turns,
     })
 }
@@ -1408,7 +1531,7 @@ fn replay_opencode_session(
     };
     let esc_sid = raw_sid.replace('\'', "''");
     let sql = format!(
-        "SELECT s.directory AS dir, m.data AS data, m.time_created AS tc FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE s.id = '{esc_sid}' ORDER BY m.time_created ASC LIMIT {};",
+        "SELECT s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 32000) AS data, m.time_created AS tc FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE s.id = '{esc_sid}' ORDER BY m.time_created ASC LIMIT {};",
         max_turns.clamp(1, 300)
     );
     let out = Command::new("sqlite3")
@@ -1481,8 +1604,19 @@ fn replay_opencode_session(
     }
     let started_at = turns.first().and_then(|t| t.timestamp.clone());
     let ended_at = turns.last().and_then(|t| t.timestamp.clone());
+    let mut source_path = if anonymize {
+        anonymize_home_paths(&db_path.display().to_string())
+    } else {
+        db_path.display().to_string()
+    };
+    let mut full_sid = format!("opencode:{raw_sid}");
+    if redact {
+        project = redact_secrets_in_text(&project);
+        source_path = redact_secrets_in_text(&source_path);
+        full_sid = redact_secrets_in_text(&full_sid);
+    }
     Ok(SessionReplayReport {
-        session_id: format!("opencode:{raw_sid}"),
+        session_id: full_sid,
         agent_id: "opencode".into(),
         agent_name: "OpenCode".into(),
         project,
@@ -1494,11 +1628,7 @@ fn replay_opencode_session(
         total_wasted_usd: 0.0,
         cache_hit_pct: 0,
         redacted: redact,
-        source_path: if anonymize {
-            anonymize_home_paths(&db_path.display().to_string())
-        } else {
-            db_path.display().to_string()
-        },
+        source_path,
         turns,
     })
 }
@@ -1704,12 +1834,21 @@ fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<String> {
         }
         return None;
     }
-    let reader = BufReader::new(f);
-    for line in reader.lines().take(25).flatten() {
-        if line.len() > MAX_LINE_BYTES || line.trim().is_empty() {
+    let mut reader = BufReader::new(f);
+    let mut line_buf = Vec::new();
+    for _ in 0..25 {
+        match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => continue,
+            _ => break,
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if let Some(sid) = v.get("sessionId").and_then(|x| x.as_str()) {
@@ -1734,7 +1873,7 @@ fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<String> {
 
 fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext> {
     let f = File::open(path)?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
     let mut raw_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1747,11 +1886,18 @@ fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext>
     let mut touched_files: Vec<String> = Vec::new();
     let mut recent_errors: Vec<String> = Vec::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if line.len() > MAX_LINE_BYTES || line.trim().is_empty() {
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         if let Some(sid) = v.get("sessionId").and_then(|x| x.as_str()) {
@@ -1786,9 +1932,10 @@ fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext>
                             .and_then(|c| c.as_str())
                             .unwrap_or("");
                         if (is_err || looks_like_error_text(res_text)) && !res_text.trim().is_empty() {
+                            let redacted = redact_secrets_in_text(res_text);
                             push_unique_capped(
                                 &mut recent_errors,
-                                res_text.chars().take(300).collect(),
+                                redacted.chars().take(300).collect(),
                                 8,
                             );
                         }
@@ -1828,9 +1975,10 @@ fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext>
                     }
                 }
                 if !text_parts.is_empty() {
+                    let redacted = redact_secrets_in_text(&text_parts.join("\n"));
                     push_unique_capped(
                         &mut assistant_summaries,
-                        text_parts.join("\n").chars().take(500).collect(),
+                        redacted.chars().take(500).collect(),
                         8,
                     );
                 }
@@ -1858,7 +2006,7 @@ fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext>
 
 fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> {
     let f = File::open(path)?;
-    let reader = BufReader::new(f);
+    let mut reader = BufReader::new(f);
     let mut raw_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1871,11 +2019,18 @@ fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> 
     let mut touched_files: Vec<String> = Vec::new();
     let mut recent_errors: Vec<String> = Vec::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if line.len() > MAX_LINE_BYTES || line.trim().is_empty() {
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let etype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
@@ -1920,9 +2075,10 @@ fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> 
                     if ptype == "user_message" {
                         push_unique_capped(&mut user_prompts, txt.trim().to_string(), 12);
                     } else if ptype == "agent_message" {
+                        let redacted = redact_secrets_in_text(txt.trim());
                         push_unique_capped(
                             &mut assistant_summaries,
-                            txt.trim().chars().take(500).collect(),
+                            redacted.chars().take(500).collect(),
                             8,
                         );
                     }
@@ -1947,9 +2103,10 @@ fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> 
                         if role == "user" {
                             push_unique_capped(&mut user_prompts, text, 12);
                         } else if role == "assistant" {
+                            let redacted = redact_secrets_in_text(&text);
                             push_unique_capped(
                                 &mut assistant_summaries,
-                                text.chars().take(500).collect(),
+                                redacted.chars().take(500).collect(),
                                 8,
                             );
                         }
@@ -1964,9 +2121,10 @@ fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> 
                         .and_then(|x| x.as_str())
                         .unwrap_or("");
                     if looks_like_error_text(out_txt) {
+                        let redacted = redact_secrets_in_text(out_txt);
                         push_unique_capped(
                             &mut recent_errors,
-                            out_txt.chars().take(300).collect(),
+                            redacted.chars().take(300).collect(),
                             8,
                         );
                     }
@@ -1995,7 +2153,7 @@ fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> 
 }
 
 fn extract_gemini_session_context(path: &Path) -> Result<ResolvedSessionContext> {
-    let raw = fs::read_to_string(path)?;
+    let raw = read_file_to_string_bounded(path, MAX_GEMINI_JSON_BYTES)?;
     let v: Value = serde_json::from_str(&raw)?;
     let raw_id = v
         .get("sessionId")
@@ -2037,9 +2195,10 @@ fn extract_gemini_session_context(path: &Path) -> Result<ResolvedSessionContext>
                 if role.eq_ignore_ascii_case("user") {
                     push_unique_capped(&mut user_prompts, text.trim().to_string(), 12);
                 } else {
+                    let redacted = redact_secrets_in_text(text.trim());
                     push_unique_capped(
                         &mut assistant_summaries,
-                        text.trim().chars().take(500).collect(),
+                        redacted.chars().take(500).collect(),
                         8,
                     );
                 }
@@ -2048,7 +2207,8 @@ fn extract_gemini_session_context(path: &Path) -> Result<ResolvedSessionContext>
                 for call in tc {
                     collect_file_paths_from_json(call.get("args").unwrap_or(&Value::Null), &mut touched_files);
                     if let Some(err) = call.get("error").and_then(|x| x.as_str()) {
-                        push_unique_capped(&mut recent_errors, err.chars().take(300).collect(), 8);
+                        let redacted = redact_secrets_in_text(err);
+                        push_unique_capped(&mut recent_errors, redacted.chars().take(300).collect(), 8);
                     }
                 }
             }
@@ -2138,14 +2298,16 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
             if role == "user" {
                 push_unique_capped(&mut user_prompts, txt.trim().to_string(), 12);
             } else {
+                let redacted = redact_secrets_in_text(txt.trim());
                 push_unique_capped(
                     &mut assistant_summaries,
-                    txt.trim().chars().take(500).collect(),
+                    redacted.chars().take(500).collect(),
                     8,
                 );
             }
             if looks_like_error_text(txt) {
-                push_unique_capped(&mut recent_errors, txt.chars().take(300).collect(), 8);
+                let redacted = redact_secrets_in_text(txt);
+                push_unique_capped(&mut recent_errors, redacted.chars().take(300).collect(), 8);
             }
         }
     }
@@ -2358,7 +2520,7 @@ pub(crate) fn export_session_transcript_in(
                 fs::create_dir_all(parent)?;
             }
         }
-        fs::write(&path, &content)?;
+        crate::system::write_private_export_file(&path, content.as_bytes())?;
         Some(path.display().to_string())
     } else {
         None
@@ -2871,5 +3033,114 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn phase5_transcripts_hardening_redaction_boundaries_coalescing_and_export_0600() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_tx_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let claude_dir = home.join(".claude/projects/-demo");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let cfg = CageConfig::default();
+
+        // 1. Search snippet must redact BEFORE slicing (multi-line PEM block + boundary DB URI)
+        let pem_head = format!("{} {} {}", "-----BEGIN", "RSA PRIVATE", "KEY-----");
+        let pem_tail = format!("{} {} {}", "-----END", "RSA PRIVATE", "KEY-----");
+        let pem_body = "MIIEBOUNDARYSECRETKEYBODY1234567890ABCDEF";
+        let snippet = build_focused_snippet(
+            &format!("{pem_head}\n{pem_body}\n{pem_tail}\nDeployment finished cleanly"),
+            &["deployment".into()],
+            80,
+        );
+        assert!(
+            !snippet.contains(pem_body),
+            "snippet must redact multi-line PEM before slicing: {snippet}"
+        );
+
+        // 2. Replay must redact tool_result BEFORE 400-char cap AND coalesce streaming assistant chunks BEFORE redacting
+        let db_secret = format!("postgres://admin:{}@prod.db:5432/app", "ToolResPass9988");
+        let tool_content = format!("{} {db_secret}", "z".repeat(380));
+        let l1 = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-p5-replay",
+            "cwd": "/work/proj",
+            "message": {
+                "content": [
+                    {"type": "tool_result", "content": tool_content}
+                ]
+            }
+        });
+        let l2 = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-p5-replay",
+            "message": {
+                "id": "msg_split_1",
+                "content": [{"type": "text", "text": pem_head}]
+            }
+        });
+        let l3 = serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-p5-replay",
+            "message": {
+                "id": "msg_split_1",
+                "content": [{"type": "text", "text": format!("{pem_body}\n{pem_tail}")}]
+            }
+        });
+        fs::write(
+            claude_dir.join("sess-p5-replay.jsonl"),
+            format!("{l1}\n{l2}\n{l3}\n"),
+        )
+        .unwrap();
+
+        let replay =
+            replay_session_transcript_in(&home, &cfg, "claude:sess-p5-replay", true, true, 50)
+                .unwrap();
+        for t in &replay.turns {
+            assert!(!t.text.contains("ToolResPass9988"), "tool_result secret leaked: {}", t.text);
+            assert!(!t.text.contains(pem_body), "split-chunk PEM secret leaked: {}", t.text);
+        }
+
+        // 3. Export writes with 0600 permissions and skips oversized lines without allocating beyond cap
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let out_md = home.join("exported.md");
+            let exp = export_session_transcript_in(
+                &home,
+                &cfg,
+                "claude:sess-p5-replay",
+                "markdown",
+                true,
+                true,
+                Some(&out_md),
+            )
+            .unwrap();
+            assert!(exp.written_path.is_some());
+            let mode = fs::metadata(&out_md).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let body = fs::read_to_string(&out_md).unwrap();
+            assert!(!body.contains("ToolResPass9988"));
+            assert!(!body.contains(pem_body));
+        }
+
+        // 4. read_bounded_line skips lines exceeding max_bytes cleanly
+        let data = b"ok1\n0123456789abcdef\nok2\n";
+        let mut cur = BufReader::new(&data[..]);
+        let mut buf = Vec::new();
+        assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), Some(true));
+        assert_eq!(buf, b"ok1");
+        assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), Some(false));
+        assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), Some(true));
+        assert_eq!(buf, b"ok2");
+        assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), None);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

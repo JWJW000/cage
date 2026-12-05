@@ -147,6 +147,12 @@ pub fn open_dir_in_app(bundle_id: &str, dir: &str) -> Result<String> {
         return Err(CageError::NotFound(format!("目录不存在: {dir}")));
     }
     let canon = fs::canonicalize(&pb)?;
+    if !canon.is_dir() {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝将非目录路径传递给终端或编辑器: {}",
+            canon.display()
+        )));
+    }
     let canon_str = canon.to_string_lossy().into_owned();
 
     // Strict allowlist of bundle IDs
@@ -959,6 +965,27 @@ pub(crate) fn resolve_preferred_terminal_from(
         .cloned()
 }
 
+/// Write an exported/handoff file safely: refuse symlinks (`O_NOFOLLOW`), enforce `0600` on
+/// the open file descriptor BEFORE writing bytes so pre-existing permissive files never leak.
+pub(crate) fn write_private_export_file(dest: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(dest)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(content)?;
+    Ok(())
+}
+
 pub(crate) fn validate_terminal_launch_inputs(cwd: &Path, command: &str) -> Result<(PathBuf, String)> {
     if !cwd.is_dir() {
         return Err(CageError::NotFound(format!(
@@ -967,16 +994,18 @@ pub(crate) fn validate_terminal_launch_inputs(cwd: &Path, command: &str) -> Resu
         )));
     }
     let cwd_canon = fs::canonicalize(cwd)?;
+    if cwd_canon.to_string_lossy().chars().any(|c| c.is_control()) {
+        return Err(CageError::SafetyBlocked(
+            "工作目录路径包含非法控制字符".into(),
+        ));
+    }
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err(CageError::SafetyBlocked("启动命令不能为空".into()));
     }
-    if trimmed
-        .chars()
-        .any(|c| matches!(c, '\0' | '\r' | '\n'))
-    {
+    if trimmed.chars().any(|c| c.is_control()) {
         return Err(CageError::SafetyBlocked(
-            "启动命令包含非法换行或空字符".into(),
+            "启动命令包含非法控制字符".into(),
         ));
     }
     Ok((cwd_canon, trimmed.to_string()))
@@ -1816,5 +1845,50 @@ mod tests {
 
             let _ = fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn phase5_open_dir_rejects_files_and_terminal_launch_blocks_control_chars() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sys_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let script = base.join("evil.command");
+        fs::write(&script, "#!/bin/sh\necho pwned\n").unwrap();
+
+        // open_dir_in_app must refuse files (.command scripts)
+        let err = open_dir_in_app("com.apple.Terminal", &script.display().to_string()).unwrap_err();
+        assert!(matches!(err, CageError::SafetyBlocked(_)));
+
+        // validate_terminal_launch_inputs must reject control chars in command AND cwd
+        assert!(validate_terminal_launch_inputs(&base, "echo ok\x03id").is_err());
+        #[cfg(unix)]
+        {
+            let ctrl_dir = base.join("dir_ctrl_\x03_x");
+            if fs::create_dir_all(&ctrl_dir).is_ok() {
+                assert!(validate_terminal_launch_inputs(&ctrl_dir, "echo ok").is_err());
+            }
+
+            // write_private_export_file enforces 0600 on pre-existing 0644 files and refuses symlinks
+            use std::os::unix::fs::PermissionsExt;
+            let fpath = base.join("out.md");
+            fs::write(&fpath, "old").unwrap();
+            fs::set_permissions(&fpath, fs::Permissions::from_mode(0o644)).unwrap();
+            write_private_export_file(&fpath, b"secret-free").unwrap();
+            let mode = fs::metadata(&fpath).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let sym = base.join("sym.md");
+            std::os::unix::fs::symlink(&fpath, &sym).unwrap();
+            assert!(write_private_export_file(&sym, b"overwrite").is_err());
+            assert_eq!(fs::read_to_string(&fpath).unwrap(), "secret-free");
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

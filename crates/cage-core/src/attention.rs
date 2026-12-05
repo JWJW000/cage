@@ -508,7 +508,7 @@ pub fn focus_attention_target(agent: &str, cwd: Option<&str>) -> Result<String> 
     let apps = detect_installed_apps_cached();
     let bundle_id = pick_focus_bundle_id(agent, &apps);
     if let Some(dir) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
-        if Path::new(dir).exists() {
+        if Path::new(dir).is_dir() {
             return open_dir_in_app(&bundle_id, dir);
         }
     }

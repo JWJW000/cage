@@ -7,8 +7,11 @@ use crate::memory_fix::{
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static HOOK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SYNC_DOC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HOOK_FILE_BYTES: usize = 256 * 1024;
@@ -116,6 +119,20 @@ const CANONICAL_CANDIDATES: &[&str] = &[
     "GEMINI.md",
 ];
 
+fn normalize_rel_prefix(raw: &str) -> String {
+    let mut s = raw.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix('/') {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("./") {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s.to_string()
+}
+
 fn pick_canonical_rel(root: &Path, requested: Option<&str>) -> (String, Vec<String>) {
     let mut available: Vec<String> = CANONICAL_CANDIDATES
         .iter()
@@ -124,7 +141,7 @@ fn pick_canonical_rel(root: &Path, requested: Option<&str>) -> (String, Vec<Stri
         .collect();
 
     if let Some(req) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        let clean = req.trim_start_matches("./").trim_start_matches('/').to_string();
+        let clean = normalize_rel_prefix(req);
         if !available.contains(&clean) && root.join(&clean).is_file() {
             available.insert(0, clean.clone());
         }
@@ -159,27 +176,29 @@ fn build_managed_block(canonical_rel: &str, canonical_body: &str) -> String {
 }
 
 /// Locate a managed `<!-- CAGE:SYNC:START ... -->` .. `<!-- CAGE:SYNC:END -->` block
-/// strictly on standalone trimmed lines so inline references in rule text never split the block.
+/// strictly on standalone trimmed lines outside Markdown code fences, stopping at the first
+/// matching end marker so custom user content (or later fenced examples) is never wiped.
 pub(crate) fn find_managed_sync_block_span(text: &str) -> Option<(usize, usize)> {
     let mut start_offset: Option<usize> = None;
-    let mut last_end_offset: Option<usize> = None;
+    let mut in_fence = false;
     let mut offset = 0usize;
     for segment in text.split_inclusive('\n') {
         let line_no_nl = segment.trim_end_matches(['\r', '\n']);
         let trimmed = line_no_nl.trim();
-        if start_offset.is_none() {
-            if trimmed.starts_with(SYNC_START_PREFIX) && trimmed.ends_with("-->") {
-                start_offset = Some(offset);
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        } else if !in_fence {
+            if start_offset.is_none() {
+                if trimmed.starts_with(SYNC_START_PREFIX) && trimmed.ends_with("-->") {
+                    start_offset = Some(offset);
+                }
+            } else if trimmed == SYNC_END_MARKER {
+                return Some((start_offset?, offset + line_no_nl.len()));
             }
-        } else if trimmed == SYNC_END_MARKER {
-            last_end_offset = Some(offset + line_no_nl.len());
         }
         offset += segment.len();
     }
-    match (start_offset, last_end_offset) {
-        (Some(s), Some(e)) if e >= s => Some((s, e)),
-        _ => None,
-    }
+    None
 }
 
 fn render_synced_target_content(
@@ -457,9 +476,12 @@ pub(crate) fn stage_canonical_rule_sync_from_body(
             "安全护栏：主规则文件 `{canonical_rel}` 包含疑似敏感密钥，已阻止同步扩散至其他 Agent 规则文件"
         )));
     }
+    let clean_canonical_rel = normalize_rel_prefix(canonical_rel);
+    let canonical_target_full =
+        ensure_repo_relative_memory_path_confined(root, &clean_canonical_rel)?;
     let mut staged = Vec::new();
     for def in SYNC_TARGETS {
-        if def.rel_path.eq_ignore_ascii_case(canonical_rel) {
+        if def.rel_path.eq_ignore_ascii_case(&clean_canonical_rel) {
             continue;
         }
         if !target_ids.is_empty()
@@ -470,10 +492,13 @@ pub(crate) fn stage_canonical_rule_sync_from_body(
             continue;
         }
         let target_full = ensure_repo_relative_memory_path_confined(root, def.rel_path)?;
+        if target_full == canonical_target_full {
+            continue;
+        }
         let existing = read_confined_text_capped(&target_full, MAX_SYNC_DOC_BYTES)?;
         let next = render_synced_target_content(
             existing.as_deref(),
-            canonical_rel,
+            &clean_canonical_rel,
             canonical_body,
             def.is_cursor_mdc,
         );
@@ -510,8 +535,29 @@ pub(crate) fn resolve_git_dir_pub(root: &Path) -> Option<PathBuf> {
 // Git `post-commit` Auto-Refresh Hook
 // ---------------------------------------------------------------------------
 
+/// Verify a linked-worktree `.git` file's bidirectional backlink:
+/// `<gitdir>/gitdir` must be a non-symlink regular file resolving back to `<root_canon>/.git`.
+fn verify_gitdir_backlink(root_canon: &Path, gitdir_canon: &Path) -> bool {
+    let expected_dot_git = root_canon.join(".git");
+    let backlink_file = gitdir_canon.join("gitdir");
+    if let Ok(Some(back_txt)) = read_confined_text_capped(&backlink_file, 4096) {
+        let raw = back_txt.trim();
+        if !raw.is_empty() {
+            let p = PathBuf::from(raw);
+            let abs = if p.is_absolute() { p } else { gitdir_canon.join(p) };
+            if let Ok(resolved) = fs::canonicalize(&abs) {
+                if resolved == expected_dot_git {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
-    let dot_git = root.join(".git");
+    let root_canon = fs::canonicalize(root).ok()?;
+    let dot_git = root_canon.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
     if meta.file_type().is_symlink() {
         return None;
@@ -523,10 +569,13 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
         let content = read_confined_text_capped(&dot_git, 4096).ok().flatten()?;
         let rel = content.trim().strip_prefix("gitdir:")?.trim();
         let p = PathBuf::from(rel);
-        let candidate = if p.is_absolute() { p } else { root.join(p) };
+        let candidate = if p.is_absolute() { p } else { root_canon.join(p) };
         let cm = fs::symlink_metadata(&candidate).ok()?;
         if !cm.file_type().is_symlink() && cm.is_dir() && candidate.join("HEAD").is_file() {
-            return Some(candidate);
+            let cand_canon = fs::canonicalize(&candidate).ok()?;
+            if verify_gitdir_backlink(&root_canon, &cand_canon) {
+                return Some(cand_canon);
+            }
         }
     }
     None
@@ -559,24 +608,57 @@ fn ensure_no_symlink_components_under(base_canon: &Path, candidate: &Path) -> Re
 }
 
 /// Resolve and confine the effective Git hooks directory for `root`:
-/// - Rejects symlinked `.git`, symlinked `hooks` directories, and external `core.hooksPath` / forged `gitdir:` escapes
-/// - Allows valid repository-local hooks (`<repo>/.git/hooks`, `<repo>/.husky`, etc.) and linked-worktree `<git-common-dir>/hooks`.
+/// - Requires `<root>/.git` directly in `root` (no parent walk into an enclosing repo)
+/// - Rejects symlinked `.git`, forged `.git/commondir`, forged `gitdir:` without bidirectional backlink,
+///   symlinked `hooks` directories, and external `core.hooksPath`
+/// - Allows valid repository-local hooks (`<repo>/.git/hooks`, `<repo>/.husky`, etc.) and verified linked-worktree `<git-common-dir>/hooks`.
 fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
-    let dot_git = root.join(".git");
-    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-        if meta.file_type().is_symlink() {
+    let root_canon = fs::canonicalize(root)?;
+    let dot_git = root_canon.join(".git");
+    let dot_git_meta = match fs::symlink_metadata(&dot_git) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CageError::Io(e)),
+    };
+    if dot_git_meta.file_type().is_symlink() {
+        return Err(CageError::SafetyBlocked(
+            "安全护栏：拒绝操作符号链接 .git 目录".into(),
+        ));
+    }
+
+    let is_dot_git_dir = dot_git_meta.is_dir();
+    if !is_dot_git_dir {
+        if !dot_git_meta.is_file() {
+            return Ok(None);
+        }
+        // Forged `.git` file pointing at another repo without a bidirectional backlink MUST be rejected.
+        let content = read_confined_text_capped(&dot_git, 4096)?.unwrap_or_default();
+        let Some(rel) = content.trim().strip_prefix("gitdir:").map(str::trim) else {
             return Err(CageError::SafetyBlocked(
-                "安全护栏：拒绝操作符号链接 .git 目录".into(),
+                "安全护栏：.git 文件缺少合法 gitdir 指向，已拒绝操作".into(),
+            ));
+        };
+        let p = PathBuf::from(rel);
+        let candidate = if p.is_absolute() { p } else { root_canon.join(p) };
+        let cm = fs::symlink_metadata(&candidate).map_err(|_| {
+            CageError::SafetyBlocked("安全护栏：.git 指向的 gitdir 不存在，已拒绝操作".into())
+        })?;
+        if cm.file_type().is_symlink() || !cm.is_dir() {
+            return Err(CageError::SafetyBlocked(
+                "安全护栏：.git 指向了符号链接或非目录目标，已拒绝操作".into(),
+            ));
+        }
+        let gitdir_canon = fs::canonicalize(&candidate)?;
+        if !verify_gitdir_backlink(&root_canon, &gitdir_canon) {
+            return Err(CageError::SafetyBlocked(
+                "安全护栏：.git 指向外部仓库且缺少双向工作树回链，已拒绝越界修改钩子".into(),
             ));
         }
     }
-    let root_canon = fs::canonicalize(root)?;
+
     let fallback_local_git_hooks = || -> Result<Option<PathBuf>> {
-        let local_dot_git = root_canon.join(".git");
-        if fs::symlink_metadata(&local_dot_git)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-        {
-            let hooks = local_dot_git.join("hooks");
+        if is_dot_git_dir {
+            let hooks = dot_git.join("hooks");
             ensure_no_symlink_components_under(&root_canon, &hooks)?;
             return Ok(Some(hooks));
         }
@@ -584,7 +666,7 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
     };
     let common_out = std::process::Command::new("git")
         .current_dir(&root_canon)
-        .args(["rev-parse", "--git-common-dir"])
+        .args(["-c", "core.fsmonitor=false", "rev-parse", "--git-common-dir"])
         .output();
     let Ok(common_out) = common_out else {
         return fallback_local_git_hooks();
@@ -604,9 +686,17 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
     };
     let common_canon = fs::canonicalize(&common_abs)?;
 
+    // For a regular `.git/` directory, reject forged `.git/commondir` redirecting to another repo!
+    if is_dot_git_dir && common_canon != dot_git {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：.git 目录的 git-common-dir ({}) 与当前仓库不匹配（疑似伪造 commondir），已拒绝操作",
+            common_canon.display()
+        )));
+    }
+
     let hooks_out = std::process::Command::new("git")
         .current_dir(&root_canon)
-        .args(["rev-parse", "--git-path", "hooks"])
+        .args(["-c", "core.fsmonitor=false", "rev-parse", "--git-path", "hooks"])
         .output()?;
     if !hooks_out.status.success() {
         return Ok(None);
@@ -687,7 +777,108 @@ fn read_hook_file_nofollow(hook_path: &Path) -> Result<Option<String>> {
             hook_path.display()
         )));
     }
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| {
+            CageError::SafetyBlocked(format!(
+                "安全护栏：现有 Git 钩子包含非 UTF-8 内容，拒绝修改以防损坏：{}",
+                hook_path.display()
+            ))
+        })
+}
+
+/// Ensure an existing hook file uses a POSIX shell shebang (or has no shebang) before splicing
+/// shell snippets into it, so Python `pre-commit`, Node, or Ruby hooks are never corrupted.
+fn ensure_posix_shell_hook(existing: &str, hook_path: &Path) -> Result<()> {
+    let Some(first_line) = existing.lines().next() else {
+        return Ok(());
+    };
+    let Some(shebang_body) = first_line.strip_prefix("#!") else {
+        return Ok(());
+    };
+    let mut parts = shebang_body.split_whitespace();
+    let Some(interp) = parts.next() else {
+        return Ok(());
+    };
+    let interp_base = Path::new(interp)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(interp);
+    let effective_shell = if interp_base == "env" {
+        let mut next_tok = parts.next();
+        while let Some(tok) = next_tok {
+            if tok.starts_with('-') {
+                next_tok = parts.next();
+            } else {
+                break;
+            }
+        }
+        next_tok
+            .and_then(|t| Path::new(t).file_name().and_then(|s| s.to_str()))
+            .unwrap_or("")
+    } else {
+        interp_base
+    };
+    if matches!(
+        effective_shell,
+        "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash" | "mksh"
+    ) {
+        return Ok(());
+    }
+    Err(CageError::SafetyBlocked(format!(
+        "安全护栏：现有 Git 钩子 {} 使用非 POSIX Shell 解释器（{}），已拒绝注入以避免破坏原钩子",
+        hook_path.display(),
+        first_line.trim()
+    )))
+}
+
+/// Atomically write an executable Git hook with `0o755` applied to the temp file BEFORE rename
+/// (no post-rename non-executable window and no symlink-following `chmod`).
+fn atomic_write_executable_hook(path: &Path, content: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全护栏：拒绝覆写符号链接 Git 钩子 {}",
+                path.display()
+            )));
+        }
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let orig_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hook");
+    let pid = std::process::id();
+    let seq = HOOK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{orig_name}.{pid}.{seq}.cage.tmp"));
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o755);
+        }
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CageError::Io(err));
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CageError::Io(err));
+    }
+    Ok(())
 }
 
 fn has_closed_marker_block(raw: &str, start_marker: &str, end_marker: &str) -> bool {
@@ -820,6 +1011,7 @@ pub fn install_memory_git_hook(
     })?;
     let hook_path = hooks_dir.join("post-commit");
     let existing = read_hook_file_nofollow(&hook_path)?.unwrap_or_default();
+    ensure_posix_shell_hook(&existing, &hook_path)?;
     let cli_bin = crate::guard::resolve_cage_cli_bin()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "cage".to_string());
@@ -852,13 +1044,7 @@ pub fn install_memory_git_hook(
         "{HOOK_START_MARKER}\nREPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\nif [ -x {q_bin} ]; then\n  {q_bin} memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nelif command -v cage >/dev/null 2>&1; then\n  cage memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nfi\n{HOOK_END_MARKER}"
     );
     let next = format!("{base}\n\n{block}\n");
-    atomic_write_text(&hook_path, &next)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755));
-    }
+    atomic_write_executable_hook(&hook_path, &next)?;
 
     Ok(MemoryGitHookResult {
         ok: true,
@@ -903,12 +1089,7 @@ pub fn uninstall_memory_git_hook(project_path: &str) -> Result<MemoryGitHookResu
     if !has_remaining_code {
         fs::remove_file(&hook_path)?;
     } else {
-        atomic_write_text(&hook_path, &format!("{}\n", cleaned.trim_end()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755));
-        }
+        atomic_write_executable_hook(&hook_path, &format!("{}\n", cleaned.trim_end()))?;
     }
 
     Ok(MemoryGitHookResult {
@@ -983,6 +1164,7 @@ pub fn install_pre_commit_git_hook(
     })?;
     let hook_path = hooks_dir.join("pre-commit");
     let existing = read_hook_file_nofollow(&hook_path)?.unwrap_or_default();
+    ensure_posix_shell_hook(&existing, &hook_path)?;
     let cli_bin = crate::guard::resolve_cage_cli_bin()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "cage".to_string());
@@ -1013,13 +1195,7 @@ pub fn install_pre_commit_git_hook(
         "{PRE_COMMIT_START_MARKER}\nif [ \"${{CAGE_SKIP_HOOK:-0}}\" != \"1\" ]; then\n  REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n  if [ -x {q_bin} ]; then\n    {q_bin} gate pre-commit --path \"$REPO_ROOT\"{mem_flag} || exit $?\n  elif command -v cage >/dev/null 2>&1; then\n    cage gate pre-commit --path \"$REPO_ROOT\"{mem_flag} || exit $?\n  fi\nfi\n{PRE_COMMIT_END_MARKER}"
     );
     let next = prepend_block_after_shebang(&cleaned, &block);
-    atomic_write_text(&hook_path, &next)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755));
-    }
+    atomic_write_executable_hook(&hook_path, &next)?;
 
     Ok(MemoryGitHookResult {
         ok: true,
@@ -1062,12 +1238,7 @@ pub fn uninstall_pre_commit_git_hook(project_path: &str) -> Result<MemoryGitHook
     if !has_remaining_code {
         fs::remove_file(&hook_path)?;
     } else {
-        atomic_write_text(&hook_path, &format!("{}\n", cleaned.trim_end()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755));
-        }
+        atomic_write_executable_hook(&hook_path, &format!("{}\n", cleaned.trim_end()))?;
     }
     Ok(MemoryGitHookResult {
         ok: true,
@@ -1342,6 +1513,76 @@ mod tests {
             Err(CageError::SafetyBlocked(_))
         ));
         assert!(!outside.join("hooks/post-commit").exists());
+
+        // Phase 10 P0 #3: Forged `.git` file pointing to ANOTHER real git repo MUST be blocked!
+        let victim_repo = base.join("victim_repo");
+        fs::create_dir_all(&victim_repo).unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&victim_repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        let evil_dir = base.join("evil_cross_repo");
+        fs::create_dir_all(&evil_dir).unwrap();
+        fs::write(
+            evil_dir.join(".git"),
+            format!("gitdir: {}\n", victim_repo.join(".git").display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            install_pre_commit_git_hook(evil_dir.to_str().unwrap(), false, false),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        assert!(!victim_repo.join(".git/hooks/pre-commit").exists());
+
+        // Phase 10 P0 #3b: Forged `.git/commondir` pointing to victim_repo MUST be blocked!
+        let evil_commondir = base.join("evil_commondir");
+        fs::create_dir_all(&evil_commondir).unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&evil_commondir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            evil_commondir.join(".git/commondir"),
+            format!("{}\n", victim_repo.join(".git").display()),
+        )
+        .unwrap();
+        assert!(matches!(
+            install_pre_commit_git_hook(evil_commondir.to_str().unwrap(), false, false),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        assert!(!victim_repo.join(".git/hooks/pre-commit").exists());
+
+        // Phase 10 P0 #3c: Non-git subdirectory inside a real repo MUST NOT mutate parent repo's hooks
+        let nested_sub = victim_repo.join("sub/dir");
+        fs::create_dir_all(&nested_sub).unwrap();
+        assert!(matches!(
+            install_pre_commit_git_hook(nested_sub.to_str().unwrap(), false, false),
+            Err(CageError::SafetyBlocked(_))
+        ));
+
+        // Phase 10 P1 #9: Non-POSIX-shell Python hook MUST NOT be corrupted
+        let py_hook = victim_repo.join(".git/hooks/pre-commit");
+        fs::write(&py_hook, "#!/usr/bin/env python3\nprint('ok')\n").unwrap();
+        assert!(matches!(
+            install_pre_commit_git_hook(victim_repo.to_str().unwrap(), false, false),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&py_hook).unwrap(),
+            "#!/usr/bin/env python3\nprint('ok')\n"
+        );
+
+        // Phase 10 P1 #8: Fenced SYNC_END_MARKER later in doc must NOT delete custom content between blocks
+        let doc_with_fence = "<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->\nold\n<!-- CAGE:SYNC:END -->\n\n## Custom User Rules\nKeep me!\n```md\n<!-- CAGE:SYNC:END -->\n```\n";
+        let rendered = render_synced_target_content(Some(doc_with_fence), "AGENTS.md", "new rule", false);
+        assert!(
+            rendered.contains("## Custom User Rules\nKeep me!"),
+            "custom user rules between sync block and fenced example must survive:\n{rendered}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

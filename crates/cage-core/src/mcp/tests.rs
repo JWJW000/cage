@@ -1,0 +1,232 @@
+use super::discover::json_entry_to_managed;
+use super::manage::sync_mcp_between_paths;
+use super::*;
+
+#[test]
+fn toggles_json_mcp_server_losslessly_with_backup() {
+    let dir = std::env::temp_dir().join(format!("cage_mcp_json_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = dir.join("mcp.json");
+    fs::write(
+        &cfg,
+        r#"{"mcpServers":{"demo":{"command":"node","args":["server.js"]}}}"#,
+    )
+    .unwrap();
+
+    let dis = toggle_mcp_at_path(&cfg, "Cursor", false, "demo", false, false).unwrap();
+    assert!(!dis.enabled);
+    assert!(dis.backup_path.is_some());
+
+    let text = fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains("_cage_disabled_mcpServers"));
+
+    let ena = toggle_mcp_at_path(&cfg, "Cursor", false, "demo", true, false).unwrap();
+    assert!(ena.enabled);
+    let text2 = fs::read_to_string(&cfg).unwrap();
+    let v: Value = serde_json::from_str(&text2).unwrap();
+    assert!(v["mcpServers"]["demo"].is_object());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn syncs_missing_mcp_servers_without_overwriting() {
+    let dir = std::env::temp_dir().join(format!("cage_mcp_sync_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let src_path = dir.join("claude.json");
+    let dst_path = dir.join("codex.toml");
+    fs::write(
+        &src_path,
+        r#"{"mcpServers":{"alpha":{"command":"npx","args":["-y","alpha"]},"beta":{"url":"http://127.0.0.1:4000/mcp"}}}"#,
+    )
+    .unwrap();
+    fs::write(&dst_path, "[mcp_servers.alpha]\ncommand = \"custom\"\n").unwrap();
+
+    let from = SourceSpec {
+        id: "claude",
+        label: "Claude Code",
+        path: src_path,
+        is_toml: false,
+    };
+    let to = SourceSpec {
+        id: "codex",
+        label: "Codex CLI",
+        path: dst_path.clone(),
+        is_toml: true,
+    };
+
+    let res = sync_mcp_between_paths(&from, &to, false).unwrap();
+    assert_eq!(res.added, vec!["beta".to_string()]);
+    assert_eq!(res.skipped_existing, vec!["alpha".to_string()]);
+    let out = fs::read_to_string(&dst_path).unwrap();
+    assert!(out.contains("command = \"custom\""));
+    assert!(out.contains("http://127.0.0.1:4000/mcp"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uninstalls_mcp_across_json_opencode_zcode_and_toml_with_backup() {
+    let dir = std::env::temp_dir().join(format!("cage_mcp_uninstall_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Standard JSON (both active and disabled)
+    let std_cfg = dir.join("claude.json");
+    fs::write(
+        &std_cfg,
+        r#"{"mcpServers":{"keep":{"command":"node"},"rm_active":{"command":"npx"}},"_cage_disabled_mcpServers":{"rm_disabled":{"command":"py"}}}"#,
+    )
+    .unwrap();
+    let dry = uninstall_mcp_at_path(&std_cfg, "claude", "Claude Code", false, "rm_active", true).unwrap();
+    assert!(dry.dry_run);
+    assert!(fs::read_to_string(&std_cfg).unwrap().contains("rm_active"));
+
+    let res1 = uninstall_mcp_at_path(&std_cfg, "claude", "Claude Code", false, "rm_active", false).unwrap();
+    assert!(res1.backup_path.is_some());
+    let res2 = uninstall_mcp_at_path(&std_cfg, "claude", "Claude Code", false, "rm_disabled", false).unwrap();
+    assert_eq!(res2.removed_from, vec!["_cage_disabled_mcpServers".to_string()]);
+    let v: Value = serde_json::from_str(&fs::read_to_string(&std_cfg).unwrap()).unwrap();
+    assert!(v["mcpServers"]["keep"].is_object());
+    assert!(v["mcpServers"].get("rm_active").is_none());
+    assert!(v["_cage_disabled_mcpServers"].get("rm_disabled").is_none());
+
+    // 2. OpenCode (`mcp`)
+    let oc_cfg = dir.join("opencode.json");
+    fs::write(&oc_cfg, r#"{"mcp":{"a":{"command":["npx","a"]},"b":{"command":["npx","b"]}}}"#).unwrap();
+    uninstall_mcp_at_path(&oc_cfg, "opencode", "OpenCode", false, "a", false).unwrap();
+    let ov: Value = serde_json::from_str(&fs::read_to_string(&oc_cfg).unwrap()).unwrap();
+    assert!(ov["mcp"].get("a").is_none());
+    assert!(ov["mcp"].get("b").is_some());
+
+    // 3. ZCode (`mcp.servers`)
+    let zc_cfg = dir.join("zcode.json");
+    fs::write(&zc_cfg, r#"{"mcp":{"servers":{"x":{"command":"x"},"y":{"command":"y"}}}}"#).unwrap();
+    uninstall_mcp_at_path(&zc_cfg, "zcode", "ZCode", false, "x", false).unwrap();
+    let zv: Value = serde_json::from_str(&fs::read_to_string(&zc_cfg).unwrap()).unwrap();
+    assert!(zv["mcp"]["servers"].get("x").is_none());
+    assert!(zv["mcp"]["servers"].get("y").is_some());
+
+    // 4. Codex TOML (`[mcp_servers.<name>]` + nested `.env`)
+    let toml_cfg = dir.join("config.toml");
+    fs::write(
+        &toml_cfg,
+        "[mcp_servers.keep]\ncommand = \"node\"\n\n[mcp_servers.remove_me]\ncommand = \"npx\"\n\n[mcp_servers.remove_me.env]\nFOO = \"bar\"\n",
+    )
+    .unwrap();
+    uninstall_mcp_at_path(&toml_cfg, "codex", "Codex CLI", true, "remove_me", false).unwrap();
+    let parsed: toml::Value = fs::read_to_string(&toml_cfg).unwrap().parse().unwrap();
+    let tbl = parsed["mcp_servers"].as_table().unwrap();
+    assert!(tbl.contains_key("keep"));
+    assert!(!tbl.contains_key("remove_me"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn uninstalls_real_skill_symlink_skill_and_blocks_unsafe_paths() {
+    let fake_home = std::env::temp_dir().join(format!("cage_skill_home_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&fake_home);
+
+    // Setup real skill, shared skill target, symlinked skill, and rule file
+    let real_skill = fake_home.join(".claude").join("skills").join("my-skill");
+    let shared_skill = fake_home.join(".agents").join("skills").join("shared-skill");
+    let sym_skill = fake_home.join(".claude").join("skills").join("shared-skill");
+    let rule_file = fake_home.join(".gemini").join("config").join("rules").join("custom.md");
+    let secret_file = fake_home.join(".ssh").join("id_ed25519");
+
+    fs::create_dir_all(&real_skill).unwrap();
+    fs::create_dir_all(&shared_skill).unwrap();
+    fs::create_dir_all(rule_file.parent().unwrap()).unwrap();
+    fs::create_dir_all(secret_file.parent().unwrap()).unwrap();
+    fs::write(real_skill.join("SKILL.md"), "# My Skill\ndescription: test\n").unwrap();
+    fs::write(shared_skill.join("SKILL.md"), "# Shared Skill\n").unwrap();
+    fs::write(&rule_file, "# Rule\n").unwrap();
+    fs::write(&secret_file, "PRIVATE").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&shared_skill, &sym_skill).unwrap();
+
+    // Dry run keeps real skill intact
+    let dry = uninstall_skill_at_path(&real_skill.join("SKILL.md"), &fake_home, true).unwrap();
+    assert!(dry.dry_run);
+    assert!(real_skill.exists());
+
+    // Real uninstall moves skill dir to trash
+    let res = uninstall_skill_at_path(&real_skill.join("SKILL.md"), &fake_home, false).unwrap();
+    assert!(!real_skill.exists());
+    assert!(PathBuf::from(res.trash_path.unwrap()).join("SKILL.md").exists());
+
+    // Symlink uninstall ONLY removes symlink, NEVER deletes shared target!
+    #[cfg(unix)]
+    {
+        let sres = uninstall_skill_at_path(&sym_skill.join("SKILL.md"), &fake_home, false).unwrap();
+        assert!(sres.is_symlink);
+        assert!(fs::symlink_metadata(&sym_skill).is_err());
+        assert!(shared_skill.join("SKILL.md").exists());
+    }
+
+    // Rule uninstall moves single rule file to trash, keeping rules/ dir intact
+    let rres = uninstall_skill_at_path(&rule_file, &fake_home, false).unwrap();
+    assert!(!rule_file.exists());
+    assert!(rule_file.parent().unwrap().exists());
+    assert!(PathBuf::from(rres.trash_path.unwrap()).exists());
+
+    // Safety blocks: secret file, root skills dir, traversal, builtin skills
+    assert!(uninstall_skill_at_path(&secret_file, &fake_home, false).is_err());
+    assert!(uninstall_skill_at_path(&fake_home.join(".claude").join("skills"), &fake_home, false).is_err());
+    assert!(uninstall_skill_at_path(&fake_home.join(".claude/skills/../CLAUDE.md"), &fake_home, false).is_err());
+    assert!(uninstall_skill_at_path(
+        &fake_home.join(".gemini/antigravity/builtin/skills/plugin/SKILL.md"),
+        &fake_home,
+        false
+    )
+    .is_err());
+
+    let _ = fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn phase6_trailing_slash_symlink_skill_unlinks_safely_and_inventory_redacts_secrets() {
+    let fake_home = std::env::temp_dir().join(format!("cage_mcp_p6_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&fake_home);
+    let shared = fake_home.join(".agents/skills/shared");
+    let link = fake_home.join(".claude/skills/shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    fs::write(shared.join("SKILL.md"), "# Keep me\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&shared, &link).unwrap();
+        // Trailing `/` on symlink path must still be detected as symlink and NEVER trash target!
+        let with_slash = PathBuf::from(format!("{}/", link.display()));
+        let res = uninstall_skill_at_path(&with_slash, &fake_home, false).unwrap();
+        assert!(res.is_symlink, "trailing slash must not hide symlink: {res:?}");
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert!(shared.join("SKILL.md").exists(), "symlink target must remain intact");
+    }
+
+    // Inventory must redact inline secrets in command_or_url
+    let secret = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+    let spec = SourceSpec {
+        id: "claude",
+        label: "Claude Code",
+        path: fake_home.join(".claude.json"),
+        is_toml: false,
+    };
+    let entry = json_entry_to_managed(
+        &spec,
+        "secret_srv",
+        &json!({ "command": "npx", "args": ["some-mcp", format!("--api-key={secret}")] }),
+        true,
+    );
+    assert!(
+        !entry.command_or_url.contains(&secret),
+        "ManagedMcpServer.command_or_url must redact inline secrets: {}",
+        entry.command_or_url
+    );
+
+    let _ = fs::remove_dir_all(&fake_home);
+}

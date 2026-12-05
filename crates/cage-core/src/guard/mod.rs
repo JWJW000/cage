@@ -141,14 +141,21 @@ pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
 pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<()> {
     const MAX_GUARD_LOG_LINES: usize = 2000;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(CageError::SafetyBlocked(format!(
-                "拒绝写入符号链接护栏日志：{}",
-                path.display()
-            )));
+        if !parent.as_os_str().is_empty() {
+            let is_os_tmp = parent == Path::new("/tmp") || parent == Path::new("/var");
+            if !is_os_tmp && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝写入符号链接护栏日志目录：{}",
+                    parent.display()
+                )));
+            }
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            if !is_os_tmp {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
         }
     }
 
@@ -157,12 +164,19 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let lock_path = path.with_file_name("guard-events.jsonl.lock");
+        if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝使用符号链接护栏锁文件：{}",
+                lock_path.display()
+            )));
+        }
         let lf = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)?;
         let fd = lf.as_raw_fd();
         loop {
@@ -177,14 +191,38 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
         lf
     };
 
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝写入符号链接护栏日志：{}",
+                path.display()
+            )));
+        }
+    }
+
     let mut open_opts = OpenOptions::new();
     open_opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600);
+        open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = open_opts.open(path)?;
+    let mut file = open_opts.open(path).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return CageError::SafetyBlocked(format!(
+                "拒绝写入符号链接护栏日志：{}",
+                path.display()
+            ));
+        }
+        CageError::Io(e)
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝写入非常规护栏日志文件：{}",
+            path.display()
+        )));
+    }
     let clamp = |s: &str, max: usize| -> String {
         if s.chars().count() <= max {
             s.to_string()

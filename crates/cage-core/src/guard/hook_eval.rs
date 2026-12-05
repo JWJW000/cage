@@ -61,7 +61,8 @@ pub(super) fn evaluate_apply_patch(
             continue;
         }
         if let Some(rest) = line.strip_prefix('+') {
-            if !line.starts_with("+++") {
+            let is_diff_header = !in_add_file && (line == "+++" || line.starts_with("+++ "));
+            if !is_diff_header {
                 added_lines.push(rest);
             }
         } else if in_add_file && !trimmed.starts_with("@@") && !line.starts_with('-') {
@@ -106,6 +107,11 @@ pub(super) fn collect_json_dlp_inputs_depth(
     out: &mut Vec<String>,
 ) {
     if depth > 8 {
+        let fallback = val.to_string();
+        if !fallback.is_empty() {
+            let capped: String = fallback.chars().take(65_536).collect();
+            out.push(capped);
+        }
         return;
     }
     match val {
@@ -136,6 +142,9 @@ pub(super) fn collect_json_dlp_inputs_depth(
         }
         Value::Object(map) => {
             for (k, v) in map {
+                if !k.trim().is_empty() {
+                    out.push(k.clone());
+                }
                 collect_json_dlp_inputs_depth(v, Some(k.as_str()), depth + 1, out);
             }
         }
@@ -455,6 +464,53 @@ pub(super) fn evaluate_hook_rules_core(
                     .unwrap_or("");
                 evaluate_file_tool_with_dlp(tool_name, input, path, cwd, cfg, repo_policy.as_ref())
             }
+            "Grep" | "grep_search" | "search_file_content" | "Glob" | "read_many_files" => {
+                let mut targets: Vec<&str> = Vec::new();
+                for key in ["path", "file_path", "directory", "dir_path", "SearchPath", "TargetFile"] {
+                    if let Some(p) = input
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        targets.push(p);
+                    }
+                }
+                if let Some(arr) = input.get("paths").and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            targets.push(p);
+                        }
+                    }
+                }
+                let mut first_warn: Option<(GuardVerdict, String)> = None;
+                let mut blocked_res: Option<(GuardVerdict, String)> = None;
+                for t in targets {
+                    let v = evaluate_file_access_with_cfg(t, cwd, cfg);
+                    if v.decision == GuardDecision::Block {
+                        blocked_res = Some((v, truncate_excerpt(t, 120)));
+                        break;
+                    }
+                    if v.decision == GuardDecision::Warn && first_warn.is_none() {
+                        first_warn = Some((v, truncate_excerpt(t, 120)));
+                    }
+                }
+                if let Some(b) = blocked_res {
+                    b
+                } else if let Some(w) = first_warn {
+                    w
+                } else {
+                    (
+                        GuardVerdict {
+                            decision: GuardDecision::Allow,
+                            rule_id: None,
+                            reason: format!("工具 '{tool_name}' 放行。"),
+                            matched_excerpt: None,
+                        },
+                        String::new(),
+                    )
+                }
+            }
             "apply_patch" | "ApplyPatch" => {
                 let patch = input
                     .as_str()
@@ -648,7 +704,7 @@ pub(super) fn evaluate_hook_rules_core(
         .unwrap_or(false);
     let global_budget_active = !cfg.budget_guard_mode.eq_ignore_ascii_case("off");
 
-    if verdict.decision == GuardDecision::Allow && (global_budget_active || has_repo_budget) {
+    if verdict.decision != GuardDecision::Block && (global_budget_active || has_repo_budget) {
         let (today_usd, block_usd, month_usd) = cached_budget_spend_snapshot_full(cfg);
         if global_budget_active {
             let session_usd = if cfg.session_cost_warn_usd > 0.0 {
@@ -665,10 +721,12 @@ pub(super) fn evaluate_hook_rules_core(
                 month_usd,
                 session_usd,
             ) {
-                verdict = bv;
+                if bv.decision == GuardDecision::Block || verdict.decision == GuardDecision::Allow {
+                    verdict = bv;
+                }
             }
         }
-        if verdict.decision == GuardDecision::Allow {
+        if verdict.decision != GuardDecision::Block {
             if let Some((_, ref spec, _)) = repo_policy {
                 let repo_dec = if cfg.budget_guard_mode.eq_ignore_ascii_case("block") {
                     GuardDecision::Block
@@ -676,7 +734,9 @@ pub(super) fn evaluate_hook_rules_core(
                     GuardDecision::Warn
                 };
                 if let Some(daily_cap) = spec.daily_budget_usd.filter(|v| *v > 0.0) {
-                    if today_usd >= daily_cap {
+                    if today_usd >= daily_cap
+                        && (repo_dec == GuardDecision::Block || verdict.decision == GuardDecision::Allow)
+                    {
                         verdict = GuardVerdict {
                             decision: repo_dec,
                             rule_id: Some("REPO-POLICY-BUDGET".into()),
@@ -689,9 +749,12 @@ pub(super) fn evaluate_hook_rules_core(
                         };
                     }
                 }
-                if verdict.decision == GuardDecision::Allow {
+                if verdict.decision != GuardDecision::Block {
                     if let Some(monthly_cap) = spec.monthly_budget_usd.filter(|v| *v > 0.0) {
-                        if month_usd >= monthly_cap {
+                        if month_usd >= monthly_cap
+                            && (repo_dec == GuardDecision::Block
+                                || verdict.decision == GuardDecision::Allow)
+                        {
                             verdict = GuardVerdict {
                                 decision: repo_dec,
                                 rule_id: Some("REPO-POLICY-BUDGET".into()),
@@ -712,7 +775,7 @@ pub(super) fn evaluate_hook_rules_core(
     // Active PreToolUse Loop-Breaker (`CAGE-LOOP-BREAK`): halts runaway retry storms or
     // A↔B ping-pong cycles BEFORE burning another turn (obeying `cfg.loop_guard_mode`).
     let loop_mode = cfg.loop_guard_mode.trim().to_ascii_lowercase();
-    if verdict.decision == GuardDecision::Allow
+    if verdict.decision != GuardDecision::Block
         && !matches!(loop_mode.as_str(), "off" | "disabled" | "none")
         && !matches!(
             effective_event_name.as_str(),
@@ -784,24 +847,28 @@ pub(super) fn evaluate_hook_rules_core(
             } else {
                 GuardDecision::Warn
             };
-            verdict = GuardVerdict {
-                decision: dec,
-                rule_id: Some("CAGE-LOOP-BREAK".into()),
-                reason: format!(
-                    "死循环熔断 · {} · 请修正参数或运行 cage trace reset 解除",
-                    alert.detail
-                ),
-                matched_excerpt: Some(format!(
-                    "{}::{} × {}",
-                    alert.server, alert.tool, alert.repeat_count
-                )),
-            };
+            if dec == GuardDecision::Block || verdict.decision == GuardDecision::Allow {
+                verdict = GuardVerdict {
+                    decision: dec,
+                    rule_id: Some("CAGE-LOOP-BREAK".into()),
+                    reason: format!(
+                        "死循环熔断 · {} · 请修正参数或运行 cage trace reset 解除",
+                        alert.detail
+                    ),
+                    matched_excerpt: Some(format!(
+                        "{}::{} × {}",
+                        alert.server, alert.tool, alert.repeat_count
+                    )),
+                };
+            }
         }
     }
 
     let redacted_raw = redact_secrets_in_text(&raw_excerpt);
-    let safe_source = if verdict.decision != GuardDecision::Allow && redacted_raw == raw_excerpt {
-        let norm = normalize_shell_words(&raw_excerpt);
+    let safe_source = if verdict.decision != GuardDecision::Allow
+        && raw_excerpt.contains(['\'', '"', '\\'])
+    {
+        let norm = normalize_shell_words(&redacted_raw);
         let red_norm = redact_secrets_in_text(&norm);
         if red_norm != norm {
             red_norm

@@ -229,15 +229,31 @@ pub fn resolve_cage_cli_bin() -> Option<PathBuf> {
     )
 }
 
+pub(super) fn format_hook_bin_for_shell(raw_bin: &str) -> Result<String> {
+    let bin = raw_bin.trim();
+    if bin.is_empty() || bin.chars().any(|c| c.is_control()) {
+        return Err(CageError::SafetyBlocked(
+            "拒绝包含空值或控制字符的护栏命令路径".into(),
+        ));
+    }
+    if bin
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b':'))
+    {
+        Ok(bin.to_string())
+    } else {
+        Ok(format!("'{}'", bin.replace('\'', "'\\''")))
+    }
+}
+
 /// Resolve an absolute executable command for `cage guard hook` so agent subshells never hit PATH errors.
 pub fn resolve_cage_cli_command() -> String {
     match resolve_cage_cli_bin() {
         Some(p) => {
             let s = p.display().to_string();
-            if s.contains(' ') {
-                format!("\"{s}\" guard hook")
-            } else {
-                format!("{s} guard hook")
+            match format_hook_bin_for_shell(&s) {
+                Ok(quoted) => format!("{quoted} guard hook"),
+                Err(_) => "cage guard hook".to_string(),
             }
         }
         None => "cage guard hook".to_string(),
@@ -245,10 +261,13 @@ pub fn resolve_cage_cli_command() -> String {
 }
 
 pub(super) fn looks_like_cage_binary(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    use std::io::Read;
+    const MAX_BIN_SCAN_BYTES: u64 = 32 * 1024 * 1024;
+    let Ok(f) = fs::File::open(path) else {
         return false;
     };
-    if bytes.is_empty() {
+    let mut bytes = Vec::new();
+    if f.take(MAX_BIN_SCAN_BYTES).read_to_end(&mut bytes).is_err() || bytes.is_empty() {
         return false;
     }
     let has_needle = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
@@ -543,7 +562,7 @@ pub(super) fn build_agent_hook_spec(
                     (
                         "PreToolUse",
                         json!({
-                            "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|mcp__.*",
+                            "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*",
                             "hooks": [{ "type": "command", "command": hook_command, "timeout": 30 }]
                         }),
                     ),
@@ -672,7 +691,7 @@ pub(super) fn build_agent_hook_spec(
                     (
                         "BeforeTool",
                         json!({
-                            "matcher": "run_shell_command|read_file|write_file|replace|mcp_.*",
+                            "matcher": "run_shell_command|read_file|read_many_files|write_file|replace|grep_search|search_file_content|mcp_.*",
                             "sequential": true,
                             "hooks": [{ "name": "cage-guard", "type": "command", "command": hook_command, "timeout": 30000 }]
                         }),
@@ -724,14 +743,30 @@ pub(crate) fn install_agent_hook_in(
     cage_bin_path: Option<&str>,
 ) -> Result<HookInstallResult> {
     let hook_command = match cage_bin_path {
-        Some(bin) => format!("{bin} guard hook"),
+        Some(bin) => format!("{} guard hook", format_hook_bin_for_shell(bin)?),
         None => resolve_cage_cli_command(),
     };
 
     let spec = build_agent_hook_spec(agent_id, home, &hook_command)?;
     let display_path = spec.path.display().to_string();
+    if let Ok(meta) = fs::symlink_metadata(&spec.path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝修改符号链接形态的 Agent 配置文件：{}",
+                spec.path.display()
+            )));
+        }
+    }
     let mut root: Value = if spec.path.exists() {
-        let text = fs::read_to_string(&spec.path)?;
+        if let Ok(meta) = fs::symlink_metadata(&spec.path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝卸载符号链接形态的 Agent 配置文件：{}",
+                spec.path.display()
+            )));
+        }
+    }
+    let text = fs::read_to_string(&spec.path)?;
         if text.trim().is_empty() {
             json!({})
         } else {
@@ -800,18 +835,9 @@ pub(crate) fn install_agent_hook_in(
     let backup_path = if spec.path.exists() {
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
         let bak_dir = home.join(".config").join("cage").join("backups");
-        let _ = fs::create_dir_all(&bak_dir);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&bak_dir, fs::Permissions::from_mode(0o700));
-        }
         let bak = bak_dir.join(format!("{agent_id}-hooks.{stamp}.bak"));
-        if let Ok(raw) = fs::read(&spec.path) {
-            crate::config::write_private_atomic_file(&bak, &raw)?;
-        } else {
-            fs::copy(&spec.path, &bak)?;
-        }
+        let raw = fs::read(&spec.path)?;
+        crate::config::write_private_atomic_file(&bak, &raw)?;
         Some(bak.display().to_string())
     } else {
         None
@@ -891,6 +917,14 @@ pub(crate) fn uninstall_agent_hook_in(
         });
     }
 
+    if let Ok(meta) = fs::symlink_metadata(&spec.path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝卸载符号链接形态的 Agent 配置文件：{}",
+                spec.path.display()
+            )));
+        }
+    }
     let text = fs::read_to_string(&spec.path)?;
     let mut root: Value = serde_json::from_str(&text)?;
     let existing = spec
@@ -924,9 +958,9 @@ pub(crate) fn uninstall_agent_hook_in(
 
     let stamp = Utc::now().format("%Y%m%d%H%M%S");
     let bak_dir = home.join(".config").join("cage").join("backups");
-    let _ = fs::create_dir_all(&bak_dir);
     let bak = bak_dir.join(format!("{agent_id}-hooks-uninstall.{stamp}.bak"));
-    fs::copy(&spec.path, &bak)?;
+    let raw = fs::read(&spec.path)?;
+    crate::config::write_private_atomic_file(&bak, &raw)?;
 
     if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
         for (event_key, _) in &spec.events {

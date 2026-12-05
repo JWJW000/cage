@@ -387,7 +387,7 @@ const DLP_PATTERNS: [&str; 17] = [
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\n|\r?\n|\s)+[A-Za-z0-9+/=]{16,})*", // cage-allow-secret
     r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
     r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
-    r#"(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,
+    r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,
     r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,}{)\]&()\[\\$]{6,})(?:\\?["'])?"#,
     r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,}{)\]&()\[\\]{16,})((?:\\?["'])?)"#,
 ];
@@ -710,15 +710,20 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
 
     let mut out: Vec<DlpMatch> = Vec::new();
     for hit in raw_hits {
-        if let Some(prev) = out.last_mut() {
+        let mut suppressed = false;
+        while let Some(prev) = out.last() {
             if hit.start < prev.end {
-                if prio(&hit.rule_id) < prio(&prev.rule_id) && hit.start == prev.start {
-                    *prev = hit;
+                if prio(&hit.rule_id) < prio(&prev.rule_id) {
+                    out.pop();
+                    continue;
                 }
-                continue;
+                suppressed = true;
             }
+            break;
         }
-        out.push(hit);
+        if !suppressed {
+            out.push(hit);
+        }
     }
     out
 }

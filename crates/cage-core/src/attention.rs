@@ -304,6 +304,12 @@ pub fn try_ingest_hook_payload_at(
         serde_json::from_str(raw_stdin)?
     };
 
+    let has_exec_fields = payload.get("command").is_some()
+        || payload.get("tool_name").is_some()
+        || payload.get("tool").is_some()
+        || payload.get("tool_input").is_some()
+        || payload.get("arguments").is_some();
+
     let raw_event = event_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -312,7 +318,7 @@ pub fn try_ingest_hook_payload_at(
                 .get("hook_event_name")
                 .or_else(|| payload.get("event"))
                 .or_else(|| payload.get("hook_event"))
-                .or_else(|| payload.get("type"))
+                .or_else(|| if has_exec_fields { None } else { payload.get("type") })
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -321,10 +327,7 @@ pub fn try_ingest_hook_payload_at(
     let inferred_cursor_stop = raw_event.is_none()
         && payload.get("conversation_id").is_some()
         && (payload.get("status").is_some() || payload.get("loop_count").is_some())
-        && payload.get("command").is_none()
-        && payload.get("tool_name").is_none()
-        && payload.get("tool").is_none()
-        && payload.get("arguments").is_none();
+        && !has_exec_fields;
 
     let Some(ev_name) = raw_event.or(if inferred_cursor_stop {
         Some("stop")
@@ -341,7 +344,17 @@ pub fn try_ingest_hook_payload_at(
         return Ok(None);
     }
 
-    let kind = match ev_name.to_ascii_lowercase().as_str() {
+    let ev_lower = ev_name.to_ascii_lowercase();
+    // Never let lifecycle attention events short-circuit an active executable tool/command payload
+    // unless `event_hint` explicitly requested lifecycle ingestion or the event is PermissionRequest.
+    if has_exec_fields
+        && event_hint.is_none()
+        && !matches!(ev_lower.as_str(), "permissionrequest" | "permission_request" | "approval_wait")
+    {
+        return Ok(None);
+    }
+
+    let kind = match ev_lower.as_str() {
         "permissionrequest" | "permission_request" | "approval_wait" => AttentionKind::ApprovalWait,
         "notification" => {
             let notif_type = payload

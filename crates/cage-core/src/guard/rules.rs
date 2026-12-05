@@ -61,7 +61,7 @@ pub(super) const COMMAND_RULES: &[BuiltinRule] = &[
         name: "远程脚本直 piped 执行拦截",
         description: "阻断 curl ... | bash / wget ... | sh 等未审计远程脚本执行",
         default_decision: GuardDecision::Block,
-        pattern: r"(?i)(curl|wget)\s+[^\n|]+\|\s*(sudo\s+)?(sh|bash|zsh)\b",
+        pattern: r#"(?i)(?:(?:curl|wget)\s+[^\n]+\|\s*(?:[^\n|]+\|\s*)*(?:sudo\s+|env\s+)?(?:/[^\s]+/)?(?:sh|bash|zsh)\b|(?:/[^\s]+/)?(?:sh|bash|zsh)\b[^\n]*(?:<\(\s*(?:curl|wget)\b|-c\s+[^\n]*\$\(\s*(?:curl|wget)\b))"#,
         reason: "已拦截通过管道直接执行远程脚本",
     },
     BuiltinRule {
@@ -316,6 +316,79 @@ pub(super) fn coalesce_shell_continuations_and_quotes(text: &str) -> String {
     out
 }
 
+fn parse_ansi_c_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    if *i >= chars.len() {
+        return None;
+    }
+    let ch = chars[*i];
+    *i += 1;
+    match ch {
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        'e' | 'E' => Some('\x1b'),
+        'f' => Some('\x0c'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\x0b'),
+        '\\' => Some('\\'),
+        '\'' => Some('\''),
+        '"' => Some('"'),
+        'x' => {
+            let mut val: u32 = 0;
+            let mut digits = 0;
+            while digits < 2 && *i < chars.len() {
+                if let Some(d) = chars[*i].to_digit(16) {
+                    val = (val << 4) | d;
+                    *i += 1;
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits > 0 {
+                char::from_u32(val)
+            } else {
+                Some('x')
+            }
+        }
+        'u' | 'U' => {
+            let max_digits = if ch == 'u' { 4 } else { 8 };
+            let mut val: u32 = 0;
+            let mut digits = 0;
+            while digits < max_digits && *i < chars.len() {
+                if let Some(d) = chars[*i].to_digit(16) {
+                    val = (val << 4) | d;
+                    *i += 1;
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits > 0 {
+                char::from_u32(val)
+            } else {
+                Some(ch)
+            }
+        }
+        '0'..='7' => {
+            let mut val = ch.to_digit(8).unwrap_or(0);
+            let mut digits = 1;
+            while digits < 3 && *i < chars.len() {
+                if let Some(d) = chars[*i].to_digit(8) {
+                    val = (val << 3) | d;
+                    *i += 1;
+                    digits += 1;
+                } else {
+                    break;
+                }
+            }
+            char::from_u32(val & 0xFF)
+        }
+        other => Some(other),
+    }
+}
+
 pub(super) fn normalize_shell_words(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -340,6 +413,32 @@ pub(super) fn normalize_shell_words(text: &str) -> String {
                         i += 2;
                         continue;
                     }
+                }
+                if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '\'' {
+                    // Decode bash/zsh ANSI-C `$'...'` quoting so obfuscated tokens normalize cleanly.
+                    i += 2;
+                    while i < chars.len() {
+                        if chars[i] == '\'' {
+                            i += 1;
+                            break;
+                        }
+                        if chars[i] == '\\' {
+                            i += 1;
+                            if let Some(decoded) = parse_ansi_c_escape(&chars, &mut i) {
+                                out.push(decoded);
+                            }
+                        } else {
+                            out.push(chars[i]);
+                            i += 1;
+                        }
+                    }
+                    continue;
+                }
+                if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '"' {
+                    // Bash locale quoting `$"..."` behaves as double-quoted string.
+                    quote = Some('"');
+                    i += 2;
+                    continue;
                 }
                 if ch == '\'' || ch == '"' {
                     quote = Some(ch);
@@ -468,6 +567,347 @@ pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict
     evaluate_command_with_ctx(command, cwd, &cfg, repo_policy.as_ref())
 }
 
+fn split_shell_segments(cmd: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = cmd.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b';' || b == b'\n' {
+            out.push(&cmd[start..i]);
+            start = i + 1;
+            i += 1;
+        } else if (b == b'&' && bytes.get(i + 1) == Some(&b'&'))
+            || (b == b'|' && bytes.get(i + 1) == Some(&b'|'))
+        {
+            out.push(&cmd[start..i]);
+            start = i + 2;
+            i += 2;
+        } else if b == b'|' {
+            out.push(&cmd[start..i]);
+            start = i + 1;
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if start <= cmd.len() {
+        out.push(&cmd[start..]);
+    }
+    out
+}
+
+fn is_dangerous_rm_target(raw_tok: &str) -> bool {
+    let tok = raw_tok.trim();
+    if tok.is_empty() {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches('/');
+    if matches!(
+        trimmed,
+        "" | "~" | "$home" | "${home}" | "*" | "." | ".." | "/*" | "~/*" | "$home/*" | "${home}/*"
+    ) || tok == "/"
+    {
+        return true;
+    }
+    for dir in [".ssh", ".aws", ".claude", ".gnupg", ".config/cage"] {
+        if lower == format!("~/{dir}")
+            || lower.starts_with(&format!("~/{dir}/"))
+            || lower == format!("$home/{dir}")
+            || lower.starts_with(&format!("$home/{dir}/"))
+            || lower == format!("${{home}}/{dir}")
+            || lower.starts_with(&format!("${{home}}/{dir}/"))
+            || lower.ends_with(&format!("/{dir}"))
+            || lower.contains(&format!("/{dir}/"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_structural_dangerous_rm(cmd: &str) -> bool {
+    for seg in split_shell_segments(cmd) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let t = tokens[idx];
+            if t == "sudo" || t == "env" || t == "command" || t.contains('=') {
+                idx += 1;
+                continue;
+            }
+            break;
+        }
+        let Some(&bin) = tokens.get(idx) else {
+            continue;
+        };
+        let bin_name = bin.rsplit('/').next().unwrap_or(bin);
+        if !bin_name.eq_ignore_ascii_case("rm") {
+            continue;
+        }
+        let mut has_recursive_or_force = false;
+        let mut after_double_dash = false;
+        let mut targets: Vec<&str> = Vec::new();
+        for &arg in &tokens[idx + 1..] {
+            if !after_double_dash {
+                if arg == "--" {
+                    after_double_dash = true;
+                    continue;
+                }
+                if arg == "--recursive" || arg == "--force" {
+                    has_recursive_or_force = true;
+                    continue;
+                }
+                if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("--") {
+                    if arg[1..].bytes().any(|b| matches!(b, b'r' | b'R' | b'f')) {
+                        has_recursive_or_force = true;
+                    }
+                    continue;
+                }
+            }
+            targets.push(arg);
+        }
+        if has_recursive_or_force && targets.iter().any(|t| is_dangerous_rm_target(t)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn token_is_sensitive_cred_path(raw_tok: &str, include_env: bool) -> bool {
+    let tok = raw_tok
+        .trim()
+        .trim_start_matches(['<', '>', '@'])
+        .trim_start_matches("if=");
+    if tok.is_empty() {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if include_env {
+        let base = lower.rsplit('/').next().unwrap_or(&lower);
+        let is_example = base.contains("example")
+            || base.contains("sample")
+            || base.contains("template")
+            || base.ends_with(".dist");
+        if !is_example && (base == ".env" || base.starts_with(".env.")) {
+            return true;
+        }
+    }
+    if (lower.contains(".ssh/") || lower.ends_with("/.ssh") || lower == "~/.ssh" || lower == ".ssh")
+        && !lower.ends_with(".pub")
+    {
+        return true;
+    }
+    const SENSITIVE_SUBSTRS: &[&str] = &[
+        ".gnupg",
+        ".aws/credentials",
+        ".claude.json",
+        ".claude/.credentials.json",
+        ".config/cage/",
+        ".local/share/opencode/auth.json",
+        ".netrc",
+        ".codex/auth.json",
+        ".gemini/oauth_creds.json",
+        ".config/gh/hosts.yml",
+        ".kube/config",
+        ".docker/config.json",
+        ".git-credentials",
+        "id_rsa",
+        "id_ed25519",
+    ];
+    SENSITIVE_SUBSTRS.iter().any(|needle| {
+        if *needle == ".netrc" || *needle == ".git-credentials" {
+            lower == format!("~/{needle}")
+                || lower.ends_with(&format!("/{needle}"))
+                || lower == *needle
+        } else if *needle == "id_rsa" || *needle == "id_ed25519" {
+            !lower.ends_with(".pub") && lower.contains(needle)
+        } else {
+            lower.contains(needle)
+        }
+    })
+}
+
+fn matches_structural_cred_exfil(cmd: &str) -> bool {
+    let tokens: Vec<&str> = cmd
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_net_tool = tokens.iter().any(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+        matches!(base.as_str(), "curl" | "wget" | "nc" | "ncat" | "http")
+    });
+    has_net_tool
+        && tokens
+            .iter()
+            .any(|t| token_is_sensitive_cred_path(t, true))
+}
+
+fn matches_structural_cred_read(cmd: &str) -> bool {
+    const READERS: &[&str] = &[
+        "cat", "less", "more", "head", "tail", "cp", "mv", "scp", "tar", "zip", "base64", "dd",
+        "sed", "awk", "grep", "egrep", "fgrep", "rg", "jq", "xxd", "hexdump", "od", "strings",
+        "python", "python3", "perl", "ruby", "node",
+    ];
+    let mut cd_in_ssh = false;
+    for seg in split_shell_segments(cmd) {
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        if tokens.first().is_some_and(|t| *t == "cd") {
+            if let Some(dest) = tokens.get(1) {
+                let dl = dest.to_ascii_lowercase();
+                if dl.ends_with(".ssh") || dl.contains(".ssh/") || dl.ends_with(".gnupg") || dl.contains(".aws") {
+                    cd_in_ssh = true;
+                }
+            }
+            continue;
+        }
+        let has_reader = tokens.iter().any(|t| {
+            let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+            READERS.contains(&base.as_str())
+                || base.starts_with("python3.")
+                || t.starts_with('<')
+        });
+        if has_reader
+            && tokens
+                .iter()
+                .any(|t| token_is_sensitive_cred_path(t, false))
+        {
+            return true;
+        }
+        if cd_in_ssh && has_reader {
+            let touches_key = tokens.iter().any(|t| {
+                let tl = t.to_ascii_lowercase();
+                !tl.ends_with(".pub")
+                    && (tl.starts_with("id_")
+                        || tl == "credentials"
+                        || tl == "config"
+                        || tl == "authorized_keys")
+            });
+            if touches_key {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn matches_structural_guard_tamper(cmd: &str) -> bool {
+    const MUTATORS: &[&str] = &[
+        "rm", "unlink", "mv", "cp", "ln", "install", "tee", "truncate", "dd", "python", "python3",
+        "perl", "ruby", "node",
+    ];
+    const GUARD_FILES: &[&str] = &[
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".cursor/hooks.json",
+        ".codex/hooks.json",
+        ".codex/config.toml",
+        ".gemini/settings.json",
+        ".config/cage/",
+        ".cage.toml",
+    ];
+
+    let mut cd_guard_dir: Option<&'static str> = None;
+    for seg in split_shell_segments(cmd) {
+        let lower_seg = seg.to_ascii_lowercase();
+        let tokens: Vec<&str> = seg.split_whitespace().collect();
+        if tokens.first().is_some_and(|t| *t == "cd") {
+            if let Some(dest) = tokens.get(1) {
+                let dl = dest.to_ascii_lowercase();
+                cd_guard_dir = if dl.ends_with(".claude") || dl.ends_with(".claude/") {
+                    Some("claude")
+                } else if dl.ends_with(".cursor") || dl.ends_with(".cursor/") {
+                    Some("cursor")
+                } else if dl.ends_with(".codex") || dl.ends_with(".codex/") {
+                    Some("codex")
+                } else if dl.ends_with(".gemini") || dl.ends_with(".gemini/") {
+                    Some("gemini")
+                } else if dl.ends_with(".config/cage") || dl.contains(".config/cage/") {
+                    Some("cage")
+                } else {
+                    None
+                };
+            }
+            continue;
+        }
+
+        let has_redir = seg.contains('>');
+        let has_sed_inplace = tokens.iter().any(|t| {
+            let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+            base == "sed"
+        }) && tokens
+            .iter()
+            .any(|t| *t == "-i" || t.starts_with("-i") || t.starts_with("--in-place"));
+        let has_mutator = has_redir
+            || has_sed_inplace
+            || tokens.iter().any(|t| {
+                let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+                MUTATORS.contains(&base.as_str()) || base.starts_with("python3.")
+            });
+
+        if !has_mutator {
+            continue;
+        }
+        if GUARD_FILES.iter().any(|gf| lower_seg.contains(gf)) {
+            return true;
+        }
+        if let Some(dir_kind) = cd_guard_dir {
+            let local_targets: &[&str] = match dir_kind {
+                "claude" => &["settings.json", "settings.local.json"],
+                "cursor" => &["hooks.json"],
+                "codex" => &["hooks.json", "config.toml"],
+                "gemini" => &["settings.json"],
+                "cage" => &["config.json", "budget-cache.json", "guard-events.jsonl"],
+                _ => &[],
+            };
+            if local_targets.iter().any(|lt| lower_seg.contains(lt)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn evaluate_structural_command_rules(
+    variants: &[&str],
+    cfg: &CageConfig,
+    in_trusted: bool,
+) -> Option<GuardVerdict> {
+    type StructuralRuleCheck = (&'static str, GuardDecision, fn(&str) -> bool);
+    let checks: [StructuralRuleCheck; 4] = [
+        ("CAGE-001", GuardDecision::Block, matches_structural_dangerous_rm),
+        ("CAGE-004", GuardDecision::Block, matches_structural_cred_exfil),
+        ("CAGE-005", GuardDecision::Block, matches_structural_cred_read),
+        ("CAGE-009", GuardDecision::Block, matches_structural_guard_tamper),
+    ];
+    let mut first_warn: Option<GuardVerdict> = None;
+    for (rule_id, default_dec, matcher) in checks {
+        let Some(dec) = effective_decision(rule_id, default_dec, &cfg.rule_overrides) else {
+            continue;
+        };
+        if let Some(&hit_cmd) = variants.iter().find(|cand| matcher(cand)) {
+            if dec == GuardDecision::Warn && in_trusted {
+                continue;
+            }
+            let verdict = GuardVerdict {
+                decision: dec,
+                rule_id: Some(rule_id.to_string()),
+                reason: rule_reason(rule_id).to_string(),
+                matched_excerpt: Some(redact_secrets_in_text(hit_cmd)),
+            };
+            if dec == GuardDecision::Block {
+                return Some(verdict);
+            }
+            if first_warn.is_none() {
+                first_warn = Some(verdict);
+            }
+        }
+    }
+    first_warn
+}
+
 pub(super) fn evaluate_command_with_ctx(
     command: &str,
     cwd: Option<&str>,
@@ -523,6 +963,15 @@ pub(super) fn evaluate_command_with_ctx(
             if first_warn.is_none() {
                 first_warn = Some(verdict);
             }
+        }
+    }
+
+    if let Some(sv) = evaluate_structural_command_rules(&cmd_variants, cfg, in_trusted) {
+        if sv.decision == GuardDecision::Block {
+            return sv;
+        }
+        if first_warn.is_none() {
+            first_warn = Some(sv);
         }
     }
 

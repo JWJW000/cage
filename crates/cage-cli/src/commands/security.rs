@@ -241,7 +241,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                         process::exit(0);
                     }
-                    if ev.eq_ignore_ascii_case("PermissionRequest") {
+                    if matches!(
+                        ev.to_ascii_lowercase().as_str(),
+                        "permissionrequest" | "permission_request" | "approval_wait"
+                    ) {
                         match evaluate_permission_request_hook(&buf, true) {
                             Ok((true, Some(out_json), verdict)) => {
                                 println!("{out_json}");

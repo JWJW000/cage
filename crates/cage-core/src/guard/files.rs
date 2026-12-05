@@ -363,17 +363,6 @@ pub(super) fn check_target_repo_protected_write(
     } else {
         target_path.parent()?
     };
-    if let Some((cwd_root, _, _)) = cwd_policy {
-        let cwd_root_norm = normalize_lexical_path(
-            &fs::canonicalize(cwd_root)
-                .unwrap_or_else(|_| cwd_root.clone())
-                .display()
-                .to_string(),
-        );
-        if target_canon == cwd_root_norm || target_canon.starts_with(&format!("{cwd_root_norm}/")) {
-            return None;
-        }
-    }
     let (target_root, target_spec, _) = crate::policy::load_effective_policy_for_cwd(probe_dir)?;
     check_repo_protected_write(raw_path, cwd, &target_root, &target_spec.protected_write_paths)
 }
@@ -385,8 +374,11 @@ pub(super) fn extract_mcp_server_and_tool(
 ) -> (Option<String>, Option<String>) {
     // 1. Unwrap `cage-gateway` (`call_tool` / `describe_tool`) so repo MCP allowlists & ACLs
     // apply to the real upstream server + tool rather than blindly allowing `cage-gateway`.
-    let is_gateway_tool = tool_name.starts_with("mcp__cage-gateway__")
-        || tool_name.starts_with("mcp__cage_gateway__")
+    let tool_lower = tool_name.to_ascii_lowercase();
+    let is_gateway_tool = tool_lower.starts_with("mcp__cage-gateway__")
+        || tool_lower.starts_with("mcp__cage_gateway__")
+        || tool_lower.starts_with("mcp_cage-gateway_")
+        || tool_lower.starts_with("mcp_cage_gateway_")
         || payload
             .get("server")
             .or_else(|| payload.get("server_name"))

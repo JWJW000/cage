@@ -600,9 +600,18 @@ pub(crate) fn write_private_atomic_file(path: &Path, content: &[u8]) -> Result<(
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
+            let is_os_tmp_symlink = parent == Path::new("/tmp") || parent == Path::new("/var");
+            if !is_os_tmp_symlink
+                && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+            {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝写入符号链接父目录：{}",
+                    parent.display()
+                )));
+            }
             fs::create_dir_all(parent)?;
             #[cfg(unix)]
-            {
+            if !is_os_tmp_symlink {
                 let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }

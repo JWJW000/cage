@@ -30,9 +30,6 @@ pub(super) fn budget_cache_path() -> Option<PathBuf> {
 pub fn write_budget_cache_snapshot_full(today_usd: f64, block_usd: f64, month_usd: f64) {
     let now_secs = Utc::now().timestamp();
     if let Some(cache_path) = budget_cache_path() {
-        if let Some(parent) = cache_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let snap = BudgetCacheSnapshot {
             updated_at_secs: now_secs,
             today_usd,
@@ -40,14 +37,7 @@ pub fn write_budget_cache_snapshot_full(today_usd: f64, block_usd: f64, month_us
             month_usd,
         };
         if let Ok(json_str) = serde_json::to_string(&snap) {
-            let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-            let tmp = cache_path.with_file_name(format!(
-                "budget-cache.{}.{stamp}.tmp",
-                std::process::id()
-            ));
-            if fs::write(&tmp, json_str).is_ok() {
-                let _ = fs::rename(&tmp, &cache_path);
-            }
+            let _ = crate::config::write_private_atomic_file(&cache_path, json_str.as_bytes());
         }
     }
     if let Ok(mut g) = BUDGET_BREAKER_CACHE
@@ -116,17 +106,29 @@ pub(super) fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, 
 
 pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Option<f64> {
     use std::io::{Read, Seek, SeekFrom};
-    if !path.is_file() {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let mut f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).ok()?;
+    let fd_meta = f.metadata().ok()?;
+    if !fd_meta.is_file() {
+        return None;
+    }
+    let len = fd_meta.len();
     const MAX_TAIL: u64 = 512 * 1024;
-    if len > MAX_TAIL {
-        let _ = f.seek(SeekFrom::End(-(MAX_TAIL as i64)));
+    if len > MAX_TAIL && f.seek(SeekFrom::End(-(MAX_TAIL as i64))).is_err() {
+        return None;
     }
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).ok()?;
+    f.take(MAX_TAIL).read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
 
     // Track last/max cost per Claude streaming `message.id` so early low-output chunks don't undercount cost.

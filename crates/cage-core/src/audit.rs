@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::thread;
+use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use walkdir::WalkDir;
 
@@ -279,6 +281,113 @@ pub fn fix_file_permissions(target: &str) -> Result<String> {
     fix_file_permissions_in_home(target, &home)
 }
 
+/// Read a regular, non-symlink file with a hard byte cap (`O_NOFOLLOW` on Unix).
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    let fd_meta = file.metadata().ok()?;
+    if !fd_meta.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn has_symlink_ancestor_under(path: &Path, base: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(base) else {
+        return false;
+    };
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if cur == path {
+            break;
+        }
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Execute an external audit/container command with a strict wall-clock timeout and bounded output.
+fn run_command_bounded_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> std::io::Result<(bool, Vec<u8>, Vec<u8>)> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let t_out = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe {
+            let _ = p.take(max_bytes as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let t_err = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut succeeded = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                succeeded = status.success();
+                break;
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                let poll_ms = if now.saturating_duration_since(started) < Duration::from_millis(30) {
+                    1
+                } else {
+                    5
+                };
+                thread::sleep(Duration::from_millis(poll_ms));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    Ok((succeeded, stdout, stderr))
+}
+
 /// Testable helper for fixing file permissions relative to a specific home directory.
 pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String> {
     let expanded = if let Some(rest) = target.strip_prefix("~/") {
@@ -293,6 +402,18 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
     {
         return Err(CageError::SafetyBlocked(format!(
             "Refusing chmod on path with parent traversal: {}",
+            expanded.display()
+        )));
+    }
+
+    if has_symlink_ancestor_under(&expanded, home)
+        || expanded
+            .parent()
+            .filter(|p| *p != Path::new("/tmp") && *p != Path::new("/var"))
+            .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing chmod through symlinked ancestor directory: {}",
             expanded.display()
         )));
     }
@@ -314,6 +435,30 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
         )));
     }
     if !meta.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing chmod on non-regular file: {}",
+            expanded.display()
+        )));
+    }
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open_opts.open(&expanded).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            CageError::SafetyBlocked(format!(
+                "Refusing chmod on symlink: {}",
+                expanded.display()
+            ))
+        } else {
+            CageError::Io(e)
+        }
+    })?;
+    if !file.metadata()?.is_file() {
         return Err(CageError::SafetyBlocked(format!(
             "Refusing chmod on non-regular file: {}",
             expanded.display()
@@ -345,9 +490,11 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
     let is_private_key_ext = matches!(
         expanded.extension().and_then(|s| s.to_str()),
         Some("pem" | "key")
-    ) && fs::read_to_string(&expanded)
-        .map(|t| t.contains("PRIVATE KEY"))
-        .unwrap_or(false);
+    ) && {
+        let mut head = Vec::new();
+        let _ = (&file).take(64 * 1024).read_to_end(&mut head);
+        String::from_utf8_lossy(&head).contains("PRIVATE KEY")
+    };
 
     if !allowed_exact.contains(&expanded) && !is_ssh_privkey && !is_private_key_ext {
         return Err(CageError::SafetyBlocked(format!(
@@ -357,8 +504,62 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
     }
 
     let perms = fs::Permissions::from_mode(0o600);
-    fs::set_permissions(&expanded, perms)?;
+    file.set_permissions(perms)?;
     Ok(format!("已收紧文件权限：{}", display_home_path(&expanded, home)))
+}
+
+fn open_gitignore_safely_for_append(gitignore: &Path) -> Result<(String, fs::File)> {
+    const MAX_GITIGNORE_BYTES: u64 = 256 * 1024;
+    if let Ok(meta) = fs::symlink_metadata(gitignore) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "Refusing to modify symlinked .gitignore: {}",
+                gitignore.display()
+            )));
+        }
+        if !meta.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "Refusing to modify non-regular .gitignore: {}",
+                gitignore.display()
+            )));
+        }
+    }
+
+    let existing = if gitignore.exists() {
+        read_regular_file_capped(gitignore, MAX_GITIGNORE_BYTES).ok_or_else(|| {
+            CageError::SafetyBlocked(format!(
+                "Refusing to read unsafe .gitignore: {}",
+                gitignore.display()
+            ))
+        })?
+    } else {
+        String::new()
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(gitignore).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            CageError::SafetyBlocked(format!(
+                "Refusing to modify symlinked .gitignore: {}",
+                gitignore.display()
+            ))
+        } else {
+            CageError::Io(e)
+        }
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing to modify non-regular .gitignore: {}",
+            gitignore.display()
+        )));
+    }
+    Ok((existing, file))
 }
 
 fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
@@ -383,7 +584,7 @@ pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
     })?;
 
     let gitignore = repo_dir.join(".gitignore");
-    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
     let has_exact_env = existing.lines().any(|l| {
         matches!(
             l.trim(),
@@ -400,7 +601,6 @@ pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
         return Ok(format!(".env is already ignored in {}", gitignore.display()));
     }
 
-    let mut file = OpenOptions::new().create(true).append(true).open(&gitignore)?;
     if !existing.is_empty() && !existing.ends_with('\n') {
         writeln!(file)?;
     }
@@ -428,14 +628,13 @@ pub fn fix_gitignore_keys(target: &str) -> Result<String> {
     })?;
 
     let gitignore = repo_dir.join(".gitignore");
-    let existing = fs::read_to_string(&gitignore).unwrap_or_default();
+    let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
     let has_pem = existing.lines().any(|l| matches!(l.trim(), "*.pem" | "/*.pem"));
     let has_key = existing.lines().any(|l| matches!(l.trim(), "*.key" | "/*.key"));
     if has_pem && has_key {
         return Ok(format!("Key patterns already ignored in {}", gitignore.display()));
     }
 
-    let mut file = OpenOptions::new().create(true).append(true).open(&gitignore)?;
     if !existing.is_empty() && !existing.ends_with('\n') {
         writeln!(file)?;
     }
@@ -467,6 +666,8 @@ pub fn docker_container_action(id: &str, action: &str) -> Result<String> {
     let clean_id = id.trim();
     if clean_id.is_empty()
         || clean_id.len() > 64
+        || clean_id.starts_with('-')
+        || !clean_id.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
         || !clean_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
     {
         return Err(CageError::SafetyBlocked("Invalid container ID".into()));
@@ -475,13 +676,12 @@ pub fn docker_container_action(id: &str, action: &str) -> Result<String> {
         return Err(CageError::SafetyBlocked(format!("Unsupported Docker action: {action}")));
     }
 
-    let output = Command::new("docker")
-        .args([action, clean_id])
-        .output()
-        .map_err(|e| CageError::Command(format!("Failed to invoke docker: {e}")))?;
+    let (ok, _stdout, stderr_bytes) =
+        run_command_bounded_timeout("docker", &[action, clean_id], Duration::from_secs(10), 64 * 1024)
+            .map_err(|e| CageError::Command(format!("Failed to invoke docker: {e}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !ok {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(CageError::Command(format!("docker {action} failed: {}", stderr.trim())));
     }
     Ok(format!("Docker container {clean_id}: {action} succeeded."))
@@ -489,15 +689,18 @@ pub fn docker_container_action(id: &str, action: &str) -> Result<String> {
 
 /// Prune stopped Docker containers safely (`docker container prune -f`).
 pub fn docker_prune_stopped() -> Result<String> {
-    let output = Command::new("docker")
-        .args(["container", "prune", "-f"])
-        .output()
-        .map_err(|e| CageError::Command(format!("Failed to invoke docker: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let (ok, stdout_bytes, stderr_bytes) = run_command_bounded_timeout(
+        "docker",
+        &["container", "prune", "-f"],
+        Duration::from_secs(10),
+        256 * 1024,
+    )
+    .map_err(|e| CageError::Command(format!("Failed to invoke docker: {e}")))?;
+    if !ok {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(CageError::Command(format!("docker prune failed: {}", stderr.trim())));
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let summary = stdout
         .lines()
         .rev()
@@ -637,9 +840,10 @@ fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
         });
     };
 
+    const MAX_DOTFILE_BYTES: u64 = 256 * 1024;
     // 1. ~/.git-credentials
     let git_cred = home.join(".git-credentials");
-    if let Ok(text) = fs::read_to_string(&git_cred) {
+    if let Some(text) = read_regular_file_capped(&git_cred, MAX_DOTFILE_BYTES) {
         if let Some(cap) = re_git_url.captures(&text) {
             if let Some(m) = cap.get(1) {
                 if is_dotfile_literal_secret(m.as_str()) {
@@ -656,7 +860,7 @@ fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
 
     // 2. ~/.npmrc
     let npmrc = home.join(".npmrc");
-    if let Ok(text) = fs::read_to_string(&npmrc) {
+    if let Some(text) = read_regular_file_capped(&npmrc, MAX_DOTFILE_BYTES) {
         if let Some(cap) = re_npmrc.captures(&text) {
             if let Some(m) = cap.get(1) {
                 if is_dotfile_literal_secret(m.as_str()) {
@@ -673,7 +877,7 @@ fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
 
     // 3. ~/.pypirc
     let pypirc = home.join(".pypirc");
-    if let Ok(text) = fs::read_to_string(&pypirc) {
+    if let Some(text) = read_regular_file_capped(&pypirc, MAX_DOTFILE_BYTES) {
         if let Some(cap) = re_pypirc.captures(&text) {
             if let Some(m) = cap.get(1) {
                 if is_dotfile_literal_secret(m.as_str()) {
@@ -690,7 +894,7 @@ fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
 
     // 4. ~/.netrc
     let netrc = home.join(".netrc");
-    if let Ok(text) = fs::read_to_string(&netrc) {
+    if let Some(text) = read_regular_file_capped(&netrc, MAX_DOTFILE_BYTES) {
         if let Some(cap) = re_netrc.captures(&text) {
             if let Some(m) = cap.get(1) {
                 if is_dotfile_literal_secret(m.as_str()) {
@@ -707,7 +911,7 @@ fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
 
     // 5. ~/.docker/config.json
     let docker_cfg = home.join(".docker").join("config.json");
-    if let Ok(text) = fs::read_to_string(&docker_cfg) {
+    if let Some(text) = read_regular_file_capped(&docker_cfg, MAX_DOTFILE_BYTES) {
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
             let has_store = val.get("credsStore").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
                 || val.get("credHelpers").and_then(|v| v.as_object()).map(|m| !m.is_empty()).unwrap_or(false);
@@ -733,7 +937,7 @@ fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
 
     // 6. ~/.config/gh/hosts.yml
     let gh_hosts = home.join(".config").join("gh").join("hosts.yml");
-    if let Ok(text) = fs::read_to_string(&gh_hosts) {
+    if let Some(text) = read_regular_file_capped(&gh_hosts, MAX_DOTFILE_BYTES) {
         if let Some(cap) = re_gh_oauth.captures(&text) {
             if let Some(m) = cap.get(1) {
                 if is_dotfile_literal_secret(m.as_str()) {
@@ -750,7 +954,7 @@ fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFinding>) {
 
     // 7. ~/.kube/config
     let kube_cfg = home.join(".kube").join("config");
-    if let Ok(text) = fs::read_to_string(&kube_cfg) {
+    if let Some(text) = read_regular_file_capped(&kube_cfg, MAX_DOTFILE_BYTES) {
         if let Some(cap) = re_kube_secret.captures(&text) {
             if let Some(m) = cap.get(1) {
                 if is_dotfile_literal_secret(m.as_str()) {
@@ -795,19 +999,44 @@ fn glob_match_segment(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn collapse_glob_segments<'a>(pat: &'a str) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    for seg in pat.split('/').filter(|s| !s.is_empty()) {
+        if seg == "**" && out.last() == Some(&"**") {
+            continue;
+        }
+        out.push(seg);
+    }
+    out
+}
+
 fn match_path_segments(p_segs: &[&str], t_segs: &[&str]) -> bool {
-    if p_segs.is_empty() && t_segs.is_empty() {
-        return true;
+    // Iterative two-pointer / DP avoids exponential recursion on repeated `**` globs.
+    let pn = p_segs.len();
+    let tn = t_segs.len();
+    let mut dp = vec![false; tn + 1];
+    dp[0] = true;
+    for &p in p_segs {
+        let mut next = vec![false; tn + 1];
+        if p == "**" {
+            let mut seen_true = false;
+            for j in 0..=tn {
+                if dp[j] {
+                    seen_true = true;
+                }
+                next[j] = seen_true;
+            }
+        } else {
+            for j in 0..tn {
+                if dp[j] && glob_match_segment(p, t_segs[j]) {
+                    next[j + 1] = true;
+                }
+            }
+        }
+        dp = next;
+        let _ = pn;
     }
-    if p_segs.first() == Some(&"**") {
-        // `**` matches zero or more path segments
-        return match_path_segments(&p_segs[1..], t_segs)
-            || (!t_segs.is_empty() && match_path_segments(p_segs, &t_segs[1..]));
-    }
-    if p_segs.is_empty() || t_segs.is_empty() {
-        return false;
-    }
-    glob_match_segment(p_segs[0], t_segs[0]) && match_path_segments(&p_segs[1..], &t_segs[1..])
+    dp[tn]
 }
 
 fn is_path_gitignored(gitignore_content: &str, rel_path: &str, file_name: &str) -> bool {
@@ -833,7 +1062,7 @@ fn is_path_gitignored(gitignore_content: &str, rel_path: &str, file_name: &str) 
         }
 
         let matched = if dir_only {
-            let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+            let p_segs = collapse_glob_segments(pat);
             if p_segs.len() == 1 && !anchored {
                 rel_segs
                     .iter()
@@ -844,7 +1073,7 @@ fn is_path_gitignored(gitignore_content: &str, rel_path: &str, file_name: &str) 
                 (1..rel_segs.len()).any(|prefix_len| match_path_segments(&p_segs, &rel_segs[..prefix_len]))
             }
         } else if pat.contains('/') {
-            let p_segs: Vec<&str> = pat.split('/').filter(|s| !s.is_empty()).collect();
+            let p_segs = collapse_glob_segments(pat);
             match_path_segments(&p_segs, &rel_segs)
         } else if anchored {
             rel_segs.len() == 1 && glob_match_segment(pat, rel_segs[0])
@@ -875,8 +1104,8 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
     let repo_root = find_git_repo_root(cwd);
     let gitignore_content = repo_root
         .as_ref()
-        .and_then(|r| fs::read_to_string(r.join(".gitignore")).ok())
-        .or_else(|| fs::read_to_string(cwd.join(".gitignore")).ok())
+        .and_then(|r| read_regular_file_capped(&r.join(".gitignore"), 256 * 1024))
+        .or_else(|| read_regular_file_capped(&cwd.join(".gitignore"), 256 * 1024))
         .unwrap_or_default();
     let in_git_repo = repo_root.is_some();
 
@@ -1147,7 +1376,7 @@ pub fn discover_and_audit_mcp_in(
 
     // 3. TOML-based Codex config (`~/.codex/config.toml`)
     let codex_cfg = home.join(".codex").join("config.toml");
-    if let Ok(text) = fs::read_to_string(&codex_cfg) {
+    if let Some(text) = read_regular_file_capped(&codex_cfg, 512 * 1024) {
         if let Ok(val) = text.parse::<toml::Value>() {
             if let Some(map) = val.get("mcp_servers").and_then(|v| v.as_table()) {
                 for (name, cfg) in map {
@@ -1223,7 +1452,7 @@ fn collect_audit_json_mcp(
     findings: &mut Vec<AuditFinding>,
     servers: &mut Vec<McpServerInfo>,
 ) {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some(text) = read_regular_file_capped(path, 512 * 1024) else {
         return;
     };
     let Ok(val) = serde_json::from_str::<Value>(&text) else {
@@ -1730,15 +1959,22 @@ fn collect_established_sockets_for_pids(pids: &[u32]) -> HashMap<u32, Vec<String
         .collect::<Vec<_>>()
         .join(",");
     let mut map: HashMap<u32, HashSet<String>> = HashMap::new();
-    let output = match Command::new("lsof")
-        .args(["-n", "-P", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"])
-        .output()
-    {
+    let lsof_bin = if Path::new("/usr/sbin/lsof").is_file() {
+        "/usr/sbin/lsof"
+    } else {
+        "lsof"
+    };
+    let (_, stdout_bytes, _) = match run_command_bounded_timeout(
+        lsof_bin,
+        &["-b", "-w", "-n", "-P", "-a", "-p", &pid_arg, "-iTCP", "-sTCP:ESTABLISHED", "-F", "pn"],
+        Duration::from_secs(5),
+        2 * 1024 * 1024,
+    ) {
         Ok(o) => o,
         Err(_) => return HashMap::new(),
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut cur_pid: Option<u32> = None;
 
     for line in stdout.lines() {
@@ -1791,16 +2027,18 @@ pub(crate) fn detect_telemetry_host(endpoint: &str) -> Option<&'static str> {
 }
 
 fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
-    let out = match Command::new("docker")
-        .args([
+    let (ok, stdout_bytes, _) = match run_command_bounded_timeout(
+        "docker",
+        &[
             "ps",
             "-a",
             "--format",
             "{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Status}}\t{{.Ports}}",
-        ])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
+        ],
+        Duration::from_secs(5),
+        2 * 1024 * 1024,
+    ) {
+        Ok(res) if res.0 => res,
         _ => {
             return DockerSummary {
                 available: false,
@@ -1810,8 +2048,8 @@ fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
             }
         }
     };
-
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    let _ = ok;
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut running = 0usize;
     let mut stopped = 0usize;
     let mut containers = Vec::new();
@@ -2294,6 +2532,51 @@ mod tests {
         );
         let mode = fs::metadata(&victim).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644, "symlink target permissions must stay untouched");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fix_gitignore_and_chmod_reject_symlink_targets_and_ancestors_and_docker_rejects_flags() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("cage_audit_hardening_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        let home = root.join("home");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let victim_cfg = outside.join("settings.json");
+        fs::write(&victim_cfg, "{\"hooks\":{}}\n").unwrap();
+        symlink(&victim_cfg, repo.join(".gitignore")).unwrap();
+
+        assert!(fix_gitignore_env(&repo.display().to_string()).is_err());
+        assert!(fix_gitignore_keys(&repo.display().to_string()).is_err());
+        assert_eq!(fs::read_to_string(&victim_cfg).unwrap(), "{\"hooks\":{}}\n");
+
+        // Symlinked ancestor under home (~/.kube -> outside) must be blocked on chmod.
+        let outside_kube = outside.join("config");
+        fs::write(&outside_kube, "apiVersion: v1\n").unwrap();
+        fs::set_permissions(&outside_kube, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&outside, home.join(".kube")).unwrap();
+        assert!(fix_file_permissions_in_home("~/.kube/config", &home).is_err());
+        assert_eq!(
+            fs::metadata(&outside_kube).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        // Docker action must reject flag-like container IDs.
+        assert!(docker_container_action("--help", "start").is_err());
+        assert!(docker_container_action("-f", "stop").is_err());
+
+        // Repeated ** segments must terminate immediately without exponential backtracking.
+        let evil_gi = format!("{}secret.env\n", "**/".repeat(32));
+        assert!(!is_path_gitignored(&evil_gi, "a/b/c/d/e/f/g/h/i/j/k/other.txt", "other.txt"));
+        assert!(is_path_gitignored(&evil_gi, "a/b/c/d/secret.env", "secret.env"));
 
         let _ = fs::remove_dir_all(&root);
     }

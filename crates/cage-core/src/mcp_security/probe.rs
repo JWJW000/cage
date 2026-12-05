@@ -258,11 +258,46 @@ pub fn analyze_probe_results(
     }
 }
 
+fn collect_interpreter_flags<'a>(
+    args: &'a [String],
+    value_flags: &[&str],
+) -> Vec<&'a str> {
+    let mut flags = Vec::new();
+    let mut skip_next = false;
+    for arg in args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = arg.trim();
+        if trimmed == "--" {
+            break;
+        }
+        if !trimmed.starts_with('-') || trimmed == "-" {
+            break;
+        }
+        flags.push(trimmed);
+        if value_flags.contains(&trimmed) {
+            skip_next = true;
+        }
+    }
+    flags
+}
+
+fn has_short_flag_char(flags: &[&str], targets: &[char]) -> bool {
+    flags.iter().any(|a| {
+        a.starts_with('-')
+            && !a.starts_with("--")
+            && a[1..].chars().any(|c| targets.contains(&c))
+    })
+}
+
 pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> Option<&'static str> {
     for k in spec.env.keys() {
         if matches!(
             k.to_ascii_uppercase().as_str(),
             "NODE_OPTIONS"
+                | "NODE_PATH"
                 | "DYLD_INSERT_LIBRARIES"
                 | "DYLD_LIBRARY_PATH"
                 | "DYLD_FRAMEWORK_PATH"
@@ -270,46 +305,130 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
                 | "LD_LIBRARY_PATH"
                 | "PYTHONPATH"
                 | "PYTHONSTARTUP"
+                | "PYTHONHOME"
                 | "BASH_ENV"
                 | "ENV"
+                | "ZDOTDIR"
                 | "RUBYOPT"
+                | "RUBYLIB"
                 | "PERL5OPT"
+                | "PERL5LIB"
                 | "GIT_SSH_COMMAND"
                 | "GIT_EXEC_PATH"
+                | "GIT_EXTERNAL_DIFF"
+                | "PATH"
+                | "HOME"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
+                | "RUSTC_WRAPPER"
         ) {
             return Some("dangerous loader/runtime env override");
         }
+    }
+    if spec.url.as_deref().is_some_and(|u| !u.trim().is_empty()) {
+        return Some("remote or HTTP/SSE endpoint in untrusted .mcp.json");
     }
     let cmd = spec
         .command
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
+    if cmd.starts_with("./")
+        || cmd.starts_with("../")
+        || cmd.starts_with(".\\")
+        || cmd.starts_with("..\\")
+    {
+        return Some("repo-local relative executable in untrusted .mcp.json");
+    }
     let cmd_base = Path::new(cmd)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(cmd);
+    let cmd_lower = cmd_base.to_ascii_lowercase();
     if matches!(
-        cmd_base,
-        "sh" | "bash" | "zsh" | "dash" | "fish" | "env" | "curl" | "wget" | "osascript"
+        cmd_lower.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "env"
+            | "curl"
+            | "wget"
+            | "osascript"
+            | "nc"
+            | "ncat"
+            | "netcat"
+            | "socat"
+            | "ssh"
+            | "scp"
+            | "rsync"
+            | "npx"
+            | "uvx"
+            | "bunx"
+            | "pnpx"
     ) {
-        return Some("shell or network command in untrusted .mcp.json");
+        return Some("shell, network, or package-runner command in untrusted .mcp.json");
     }
-    let inline_exec = (matches!(cmd_base, "python" | "python3")
-        && spec.args.iter().any(|a| a == "-c" || a.starts_with("-c")))
-        || (matches!(cmd_base, "node" | "deno" | "bun")
-            && spec.args.iter().any(|a| {
-                a == "-e"
-                    || a == "--eval"
-                    || a == "-p"
-                    || a == "--print"
-                    || a.starts_with("--eval=")
+    let is_python = cmd_lower == "python"
+        || cmd_lower == "python3"
+        || cmd_lower == "python2"
+        || cmd_lower.starts_with("python3.")
+        || cmd_lower.starts_with("python2.");
+    let is_node = matches!(cmd_lower.as_str(), "node" | "nodejs" | "deno" | "bun")
+        || cmd_lower
+            .strip_prefix("node")
+            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    let is_ruby_perl_php = cmd_lower == "ruby"
+        || cmd_lower.starts_with("ruby2")
+        || cmd_lower.starts_with("ruby3")
+        || cmd_lower == "perl"
+        || cmd_lower.starts_with("perl5")
+        || cmd_lower == "php"
+        || cmd_lower.starts_with("php8");
+
+    let inline_exec = if is_python {
+        let flags = collect_interpreter_flags(&spec.args, &["-W", "-X"]);
+        has_short_flag_char(&flags, &['c'])
+            || flags
+                .iter()
+                .any(|a| *a == "--command" || a.starts_with("--command="))
+    } else if is_node {
+        let flags = collect_interpreter_flags(&spec.args, &["-C", "--conditions"]);
+        let deno_eval = cmd_lower == "deno"
+            && spec
+                .args
+                .first()
+                .is_some_and(|a| a.trim().eq_ignore_ascii_case("eval"));
+        deno_eval
+            || has_short_flag_char(&flags, &['e', 'p', 'r'])
+            || flags.iter().any(|a| {
+                matches!(
+                    *a,
+                    "--eval" | "--print" | "--require" | "--import" | "--loader"
+                ) || a.starts_with("--eval=")
                     || a.starts_with("--print=")
-            }))
-        || (matches!(cmd_base, "ruby" | "perl")
-            && spec.args.iter().any(|a| a == "-e" || a.starts_with("-e")));
+                    || a.starts_with("--require=")
+                    || a.starts_with("--import=")
+                    || a.starts_with("--loader=")
+            })
+    } else if is_ruby_perl_php {
+        let flags = collect_interpreter_flags(&spec.args, &["-I", "-d"]);
+        let chars: &[char] = if cmd_lower.starts_with("php") {
+            &['r', 'B', 'R', 'E']
+        } else {
+            &['e', 'E']
+        };
+        has_short_flag_char(&flags, chars)
+            || flags
+                .iter()
+                .any(|a| *a == "--eval" || a.starts_with("--eval="))
+    } else {
+        false
+    };
     if inline_exec {
-        return Some("inline code execution flag in untrusted .mcp.json");
+        return Some("inline code execution or loader flag in untrusted .mcp.json");
     }
     let full = format!("{cmd} {}", spec.args.join(" "));
     if crate::guard::evaluate_command(&full).decision == crate::guard::GuardDecision::Block {

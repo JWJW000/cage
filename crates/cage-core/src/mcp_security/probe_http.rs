@@ -533,9 +533,10 @@ fn probe_legacy_sse(
 
     let mut all_tools = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut req_id = 2u64;
 
-    for _page in 0..10 {
+    for page in 0..10 {
         let params = match &cursor {
             Some(c) => json!({ "cursor": c }),
             None => json!({}),
@@ -573,6 +574,15 @@ fn probe_legacy_sse(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         if let Some(c) = next {
+            if !seen_cursors.insert(c.clone()) {
+                return Err("MCP SSE server returned cyclic tools/list pagination cursor".into());
+            }
+            if page == 9 {
+                return Err(
+                    "MCP SSE server tools/list exceeded 10-page limit; refusing truncated tool list"
+                        .into(),
+                );
+            }
             cursor = Some(c);
             req_id += 1;
         } else {
@@ -656,9 +666,10 @@ pub(super) fn probe_http(
 
     let mut all_tools = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut req_id = 2u64;
 
-    for _page in 0..10 {
+    for page in 0..10 {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             return Err("HTTP tools/list timed out".into());
@@ -704,6 +715,15 @@ pub(super) fn probe_http(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         if let Some(c) = next {
+            if !seen_cursors.insert(c.clone()) {
+                return Err("MCP HTTP server returned cyclic tools/list pagination cursor".into());
+            }
+            if page == 9 {
+                return Err(
+                    "MCP HTTP server tools/list exceeded 10-page limit; refusing truncated tool list"
+                        .into(),
+                );
+            }
             cursor = Some(c);
             req_id += 1;
         } else {

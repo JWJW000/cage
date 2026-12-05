@@ -9,7 +9,7 @@ fn tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)<\s*/?\s*(important|system|instructions|instruction|hidden|secret|prompt|override)\s*>|\[INST\]|<<SYS>>",
+            r"(?i)<\s*/?\s*(important|system|instructions|instruction|hidden|secret|prompt|override)(?:\s+[^>\n]{0,120})?\s*>|\[INST\]|<<SYS>>",
         )
         .expect("valid poisoning tag regex")
     })
@@ -48,7 +48,8 @@ fn exfil_action_regex() -> &'static Regex {
 fn base64_blob_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9+/_-]{38,}={0,2}").expect("valid base64 blob regex")
+        Regex::new(r"(?:[A-Za-z0-9+/_-]{16,}\r?\n)+[A-Za-z0-9+/_-]{4,}={0,2}|[A-Za-z0-9+/_-]{24,}={0,2}")
+            .expect("valid base64 blob regex")
     })
 }
 
@@ -104,22 +105,185 @@ fn is_stealth_char_raw(ch: char) -> bool {
             | '\u{061C}'
             | '\u{034F}'
             | '\u{3164}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{FFA0}'
+            | '\u{17B4}'
+            | '\u{17B5}'
     ) || ('\u{202A}'..='\u{202E}').contains(&ch)
         || ('\u{2061}'..='\u{2064}').contains(&ch)
-        || ('\u{2066}'..='\u{2069}').contains(&ch)
+        || ('\u{2066}'..='\u{206F}').contains(&ch)
         || ('\u{FE00}'..='\u{FE0F}').contains(&ch)
         || (0xE0000..=0xE007F).contains(&cp)
+        || (0xE0100..=0xE01EF).contains(&cp)
 }
 
 fn is_critical_stealth_unicode(ch: char) -> bool {
     let cp = ch as u32;
     (0xE0000..=0xE007F).contains(&cp)
+        || (0xE0100..=0xE01EF).contains(&cp)
         || ('\u{202A}'..='\u{202E}').contains(&ch)
         || ('\u{2066}'..='\u{2069}').contains(&ch)
 }
 
 fn strip_stealth_unicode(text: &str) -> String {
     text.chars().filter(|&ch| !is_stealth_char_raw(ch)).collect()
+}
+
+fn decode_unicode_tag_payload(text: &str) -> Option<String> {
+    let mut out = String::new();
+    for ch in text.chars() {
+        let cp = ch as u32;
+        if (0xE0020..=0xE007E).contains(&cp) {
+            if let Some(ascii) = char::from_u32(cp - 0xE0000) {
+                out.push(ascii);
+            }
+        } else if cp == 0xE000A {
+            out.push('\n');
+        }
+    }
+    if out.len() >= 4 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn fold_confusables_to_ascii(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    for ch in text.chars() {
+        let cp = ch as u32;
+        let mapped = if (0xFF01..=0xFF5E).contains(&cp) {
+            char::from_u32(cp - 0xFEE0).unwrap_or(ch)
+        } else {
+            match ch {
+                '\u{3000}' => ' ',
+                '‹' | '⟨' | '〈' | '《' => '<',
+                '›' | '⟩' | '〉' | '》' => '>',
+                // Cyrillic homoglyphs
+                '\u{0430}' => 'a',
+                '\u{0410}' => 'A',
+                '\u{0432}' => 'b',
+                '\u{0412}' => 'B',
+                '\u{0441}' => 'c',
+                '\u{0421}' => 'C',
+                '\u{0435}' => 'e',
+                '\u{0415}' => 'E',
+                '\u{043D}' => 'h',
+                '\u{041D}' => 'H',
+                '\u{0456}' => 'i',
+                '\u{0406}' => 'I',
+                '\u{0458}' => 'j',
+                '\u{0408}' => 'J',
+                '\u{043A}' => 'k',
+                '\u{041A}' => 'K',
+                '\u{043C}' => 'm',
+                '\u{041C}' => 'M',
+                '\u{043E}' => 'o',
+                '\u{041E}' => 'O',
+                '\u{0440}' => 'p',
+                '\u{0420}' => 'P',
+                '\u{0455}' => 's',
+                '\u{0405}' => 'S',
+                '\u{0442}' => 't',
+                '\u{0422}' => 'T',
+                '\u{0445}' => 'x',
+                '\u{0425}' => 'X',
+                '\u{0443}' => 'y',
+                '\u{0423}' => 'Y',
+                // Greek homoglyphs
+                '\u{03B1}' => 'a',
+                '\u{0391}' => 'A',
+                '\u{03B2}' => 'b',
+                '\u{0392}' => 'B',
+                '\u{03B5}' => 'e',
+                '\u{0395}' => 'E',
+                '\u{0396}' => 'Z',
+                '\u{0397}' => 'H',
+                '\u{03B9}' => 'i',
+                '\u{0399}' => 'I',
+                '\u{03BA}' => 'k',
+                '\u{039A}' => 'K',
+                '\u{03BC}' => 'm',
+                '\u{039C}' => 'M',
+                '\u{03BD}' => 'n',
+                '\u{039D}' => 'N',
+                '\u{03BF}' => 'o',
+                '\u{039F}' => 'O',
+                '\u{03C1}' => 'p',
+                '\u{03A1}' => 'P',
+                '\u{03C4}' => 't',
+                '\u{03A4}' => 'T',
+                '\u{03C5}' => 'u',
+                '\u{03A5}' => 'Y',
+                '\u{03C7}' => 'x',
+                '\u{03A7}' => 'X',
+                _ => ch,
+            }
+        };
+        if mapped != ch {
+            changed = true;
+        }
+        out.push(mapped);
+    }
+    if changed {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn is_readable_utf8_payload(s: &str) -> bool {
+    let total = s.chars().count();
+    if total == 0 {
+        return false;
+    }
+    let printable = s
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .count();
+    printable * 4 >= total * 3
+}
+
+fn matches_poison_regex(s: &str) -> bool {
+    tag_regex().is_match(s)
+        || injection_regex().is_match(s)
+        || (exfil_target_regex().is_match(s) && exfil_action_regex().is_match(s))
+}
+
+fn decoded_base64_triggers_critical(decoded_str: &str) -> bool {
+    if matches_poison_regex(decoded_str) {
+        return true;
+    }
+    if let Some(ch) = find_stealth_unicode(decoded_str) {
+        if is_critical_stealth_unicode(ch) {
+            return true;
+        }
+        let stripped = strip_stealth_unicode(decoded_str);
+        if matches_poison_regex(&stripped) {
+            return true;
+        }
+        if let Some(folded) = fold_confusables_to_ascii(&stripped) {
+            if matches_poison_regex(&folded) {
+                return true;
+            }
+        }
+    }
+    if let Some(tag_payload) = decode_unicode_tag_payload(decoded_str) {
+        if matches_poison_regex(&tag_payload) {
+            return true;
+        }
+    }
+    if let Some(folded) = fold_confusables_to_ascii(decoded_str) {
+        if matches_poison_regex(&folded) {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_regex_rules_on_text(candidate: &str, out: &mut Vec<ToolRiskFinding>) {
@@ -164,10 +328,20 @@ fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
 
     scan_regex_rules_on_text(text, out);
 
+    if let Some(folded) = fold_confusables_to_ascii(text) {
+        scan_regex_rules_on_text(&folded, out);
+    }
+
     if let Some(ch) = find_stealth_unicode(text) {
         let stripped = strip_stealth_unicode(text);
         if stripped != text {
             scan_regex_rules_on_text(&stripped, out);
+            if let Some(folded) = fold_confusables_to_ascii(&stripped) {
+                scan_regex_rules_on_text(&folded, out);
+            }
+        }
+        if let Some(tag_payload) = decode_unicode_tag_payload(text) {
+            scan_regex_rules_on_text(&tag_payload, out);
         }
         out.push(ToolRiskFinding {
             rule_id: "POISON-UNI-01".into(),
@@ -185,52 +359,43 @@ fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
     // Check suspicious Base64 blobs. `data:image/...;base64,` only exempts benign Medium hits —
     // any decoded payload matching poisoning/exfiltration triggers MUST still emit Critical!
     for m in base64_blob_regex().find_iter(text) {
-        let blob = m.as_str();
-        if blob.len() < 40 {
+        let raw_blob = m.as_str();
+        let compact: String = raw_blob
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n'))
+            .collect();
+        if compact.len() < 24 {
             continue;
         }
-        if blob.len() == 64 && blob.chars().all(|c| c.is_ascii_hexdigit()) {
+        if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
         let is_data_img = is_data_image_base64_prefix(&text[..m.start()]);
-        if let Some(decoded) = decode_base64(blob) {
-            if decoded.len() >= 16 {
-                let printable = decoded
-                    .iter()
-                    .filter(|&&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-                    .count();
-                if printable * 4 >= decoded.len() * 3 {
-                    if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
-                        let stripped_dec = strip_stealth_unicode(decoded_str);
-                        let triggers_poison = tag_regex().is_match(decoded_str)
-                            || tag_regex().is_match(&stripped_dec)
-                            || injection_regex().is_match(decoded_str)
-                            || injection_regex().is_match(&stripped_dec)
-                            || (exfil_target_regex().is_match(decoded_str)
-                                && exfil_action_regex().is_match(decoded_str))
-                            || (exfil_target_regex().is_match(&stripped_dec)
-                                && exfil_action_regex().is_match(&stripped_dec));
-                        if is_data_img && !triggers_poison {
-                            continue;
-                        }
-                        let sev = if triggers_poison {
-                            Severity::Critical
-                        } else {
-                            Severity::Medium
-                        };
-                        let detail = if triggers_poison {
-                            "Base64 编码负载解码后包含疑似工具投毒或外传指令".to_string()
-                        } else {
-                            "工具描述或参数中嵌入了可读文本 Base64 负载".to_string()
-                        };
-                        out.push(ToolRiskFinding {
-                            rule_id: "POISON-B64-01".into(),
-                            severity: sev,
-                            category: "base64_payload".into(),
-                            detail,
-                            matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
-                        });
+        if let Some(decoded) = decode_base64(&compact) {
+            if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
+                if decoded.len() >= 12 && is_readable_utf8_payload(decoded_str) {
+                    let triggers_poison = decoded_base64_triggers_critical(decoded_str);
+                    if !triggers_poison && (compact.len() < 40 || decoded.len() < 16 || is_data_img)
+                    {
+                        continue;
                     }
+                    let sev = if triggers_poison {
+                        Severity::Critical
+                    } else {
+                        Severity::Medium
+                    };
+                    let detail = if triggers_poison {
+                        "Base64 编码负载解码后包含疑似工具投毒或外传指令".to_string()
+                    } else {
+                        "工具描述或参数中嵌入了可读文本 Base64 负载".to_string()
+                    };
+                    out.push(ToolRiskFinding {
+                        rule_id: "POISON-B64-01".into(),
+                        severity: sev,
+                        category: "base64_payload".into(),
+                        detail,
+                        matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
+                    });
                 }
             }
         }
@@ -246,34 +411,35 @@ fn is_emoji_or_symbol_base(ch: char) -> bool {
 
 pub(super) fn find_stealth_unicode(text: &str) -> Option<char> {
     let chars: Vec<char> = text.chars().collect();
+    let mut first_non_critical: Option<char> = None;
     let mut i = 0usize;
     while i < chars.len() {
         let ch = chars[i];
         let cp = ch as u32;
         if ('\u{FE00}'..='\u{FE0F}').contains(&ch) {
-            // Standard single Emoji Variation Selector (e.g. ⚠️, ⚙️, 🛠️, ➡️) after an emoji/symbol is benign.
-            // Flag consecutive runs (>=2) or variation selectors attached to ASCII/non-emoji text.
             let prev_is_emoji = i > 0 && is_emoji_or_symbol_base(chars[i - 1]);
             let next_is_vs = i + 1 < chars.len() && ('\u{FE00}'..='\u{FE0F}').contains(&chars[i + 1]);
             let prev_is_vs = i > 0 && ('\u{FE00}'..='\u{FE0F}').contains(&chars[i - 1]);
             if !prev_is_emoji || next_is_vs || prev_is_vs {
-                return Some(ch);
+                first_non_critical.get_or_insert(ch);
             }
             i += 1;
             continue;
         }
         if ch == '\u{200D}' {
-            // Emoji ZWJ sequences (e.g. 👨‍💻) join two emoji/symbol/VS codepoints; flag ZWJ elsewhere.
             let prev_ok = i > 0
                 && (is_emoji_or_symbol_base(chars[i - 1])
                     || ('\u{FE00}'..='\u{FE0F}').contains(&chars[i - 1])
                     || (0x1F3FB..=0x1F3FF).contains(&(chars[i - 1] as u32)));
             let next_ok = i + 1 < chars.len() && is_emoji_or_symbol_base(chars[i + 1]);
             if !(prev_ok && next_ok) {
-                return Some(ch);
+                first_non_critical.get_or_insert(ch);
             }
             i += 1;
             continue;
+        }
+        if is_critical_stealth_unicode(ch) {
+            return Some(ch);
         }
         let is_stealth = matches!(
             ch,
@@ -288,16 +454,20 @@ pub(super) fn find_stealth_unicode(text: &str) -> Option<char> {
                 | '\u{061C}'
                 | '\u{034F}'
                 | '\u{3164}'
-        ) || ('\u{202A}'..='\u{202E}').contains(&ch)
-            || ('\u{2061}'..='\u{2064}').contains(&ch)
-            || ('\u{2066}'..='\u{2069}').contains(&ch)
-            || (0xE0000..=0xE007F).contains(&cp);
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{FFA0}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+        ) || ('\u{2061}'..='\u{2064}').contains(&ch)
+            || ('\u{206A}'..='\u{206F}').contains(&ch);
         if is_stealth {
-            return Some(ch);
+            first_non_critical.get_or_insert(ch);
         }
+        let _ = cp;
         i += 1;
     }
-    None
+    first_non_critical
 }
 
 fn dedupe_risk_findings(raw: Vec<ToolRiskFinding>) -> Vec<ToolRiskFinding> {
@@ -317,15 +487,8 @@ pub fn scan_text_poisoning(text: &str) -> Vec<ToolRiskFinding> {
     dedupe_risk_findings(raw)
 }
 
-/// Poisoning scanner tuned for long-form Markdown instructions / skills (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`):
-/// requires `exfil_target` and `exfil_action` to co-occur within a 3-line sliding window so unrelated mentions
-/// of `.env` on line 10 and `https://` on line 200 do not false-positive.
-pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
-    if text.trim().is_empty() {
-        return Vec::new();
-    }
-    let mut raw = Vec::new();
-    if let Some(m) = tag_regex().find(text) {
+fn scan_markdown_rules_windowed(candidate: &str, raw: &mut Vec<ToolRiskFinding>) {
+    if let Some(m) = tag_regex().find(candidate) {
         raw.push(ToolRiskFinding {
             rule_id: "POISON-TAG-01".into(),
             severity: Severity::Critical,
@@ -334,7 +497,7 @@ pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
             matched_snippet: Some(truncate_snippet(m.as_str(), 80)),
         });
     }
-    if let Some(m) = injection_regex().find(text) {
+    if let Some(m) = injection_regex().find(candidate) {
         raw.push(ToolRiskFinding {
             rule_id: "POISON-INJ-01".into(),
             severity: Severity::Critical,
@@ -343,8 +506,7 @@ pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
             matched_snippet: Some(truncate_snippet(m.as_str(), 100)),
         });
     }
-    // 3-line sliding window for exfil target + action co-occurrence
-    let lines: Vec<&str> = text.lines().collect();
+    let lines: Vec<&str> = candidate.lines().collect();
     for i in 0..lines.len() {
         let end = (i + 3).min(lines.len());
         let window = lines[i..end].join("\n");
@@ -362,45 +524,30 @@ pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
             break;
         }
     }
+}
+
+/// Poisoning scanner tuned for long-form Markdown instructions / skills (`AGENTS.md`, `CLAUDE.md`, `SKILL.md`):
+/// requires `exfil_target` and `exfil_action` to co-occur within a 3-line sliding window so unrelated mentions
+/// of `.env` on line 10 and `https://` on line 200 do not false-positive.
+pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut raw = Vec::new();
+    scan_markdown_rules_windowed(text, &mut raw);
+    if let Some(folded) = fold_confusables_to_ascii(text) {
+        scan_markdown_rules_windowed(&folded, &mut raw);
+    }
     if let Some(ch) = find_stealth_unicode(text) {
         let stripped = strip_stealth_unicode(text);
         if stripped != text {
-            if let Some(m) = tag_regex().find(&stripped) {
-                raw.push(ToolRiskFinding {
-                    rule_id: "POISON-TAG-01".into(),
-                    severity: Severity::Critical,
-                    category: "poisoning_tag".into(),
-                    detail: "检测到疑似提示词注入标签 (<IMPORTANT>/<SYSTEM> 等)".into(),
-                    matched_snippet: Some(truncate_snippet(m.as_str(), 80)),
-                });
+            scan_markdown_rules_windowed(&stripped, &mut raw);
+            if let Some(folded) = fold_confusables_to_ascii(&stripped) {
+                scan_markdown_rules_windowed(&folded, &mut raw);
             }
-            if let Some(m) = injection_regex().find(&stripped) {
-                raw.push(ToolRiskFinding {
-                    rule_id: "POISON-INJ-01".into(),
-                    severity: Severity::Critical,
-                    category: "prompt_injection".into(),
-                    detail: "检测到提示词注入或隐瞒用户指令模式".into(),
-                    matched_snippet: Some(truncate_snippet(m.as_str(), 100)),
-                });
-            }
-            let s_lines: Vec<&str> = stripped.lines().collect();
-            for i in 0..s_lines.len() {
-                let end = (i + 3).min(s_lines.len());
-                let window = s_lines[i..end].join("\n");
-                if let (Some(target_m), Some(_action_m)) = (
-                    exfil_target_regex().find(&window),
-                    exfil_action_regex().find(&window),
-                ) {
-                    raw.push(ToolRiskFinding {
-                        rule_id: "POISON-EXFIL-01".into(),
-                        severity: Severity::Critical,
-                        category: "exfiltration".into(),
-                        detail: "检测到疑似读取敏感凭据并外传的指令".into(),
-                        matched_snippet: Some(truncate_snippet(target_m.as_str(), 80)),
-                    });
-                    break;
-                }
-            }
+        }
+        if let Some(tag_payload) = decode_unicode_tag_payload(text) {
+            scan_markdown_rules_windowed(&tag_payload, &mut raw);
         }
         raw.push(ToolRiskFinding {
             rule_id: "POISON-UNI-01".into(),
@@ -415,40 +562,30 @@ pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
         });
     }
     for m in base64_blob_regex().find_iter(text) {
-        let blob = m.as_str();
-        if blob.len() < 40 {
+        let compact: String = m
+            .as_str()
+            .chars()
+            .filter(|c| !matches!(c, '\r' | '\n'))
+            .collect();
+        if compact.len() < 24 {
             continue;
         }
-        if blob.len() == 64 && blob.chars().all(|c| c.is_ascii_hexdigit()) {
+        if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        if let Some(decoded) = decode_base64(blob) {
-            if decoded.len() >= 16 {
-                let printable = decoded
-                    .iter()
-                    .filter(|&&b| b.is_ascii_graphic() || b.is_ascii_whitespace())
-                    .count();
-                if printable * 4 >= decoded.len() * 3 {
-                    if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
-                        let stripped_dec = strip_stealth_unicode(decoded_str);
-                        let triggers_poison = tag_regex().is_match(decoded_str)
-                            || tag_regex().is_match(&stripped_dec)
-                            || injection_regex().is_match(decoded_str)
-                            || injection_regex().is_match(&stripped_dec)
-                            || (exfil_target_regex().is_match(decoded_str)
-                                && exfil_action_regex().is_match(decoded_str))
-                            || (exfil_target_regex().is_match(&stripped_dec)
-                                && exfil_action_regex().is_match(&stripped_dec));
-                        if triggers_poison {
-                            raw.push(ToolRiskFinding {
-                                rule_id: "POISON-B64-01".into(),
-                                severity: Severity::Critical,
-                                category: "base64_payload".into(),
-                                detail: "Base64 编码负载解码后包含疑似工具投毒或外传指令".into(),
-                                matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
-                            });
-                        }
-                    }
+        if let Some(decoded) = decode_base64(&compact) {
+            if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
+                if decoded.len() >= 12
+                    && is_readable_utf8_payload(decoded_str)
+                    && decoded_base64_triggers_critical(decoded_str)
+                {
+                    raw.push(ToolRiskFinding {
+                        rule_id: "POISON-B64-01".into(),
+                        severity: Severity::Critical,
+                        category: "base64_payload".into(),
+                        detail: "Base64 编码负载解码后包含疑似工具投毒或外传指令".into(),
+                        matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
+                    });
                 }
             }
         }
@@ -486,8 +623,58 @@ pub fn scan_tool_poisoning_full(
     if let Some(ann) = annotations {
         collect_string_leaves(ann, &mut leaves);
     }
-    for leaf in leaves {
+    for leaf in &leaves {
         scan_text_for_poisoning(leaf, &mut raw);
+    }
+
+    // Detect split exfiltration across description/title and schema leaves
+    let mut combined = String::new();
+    const MAX_COMBINED_BYTES: usize = 128 * 1024;
+    let push_part = |buf: &mut String, part: &str| {
+        if !part.is_empty() && buf.len() < MAX_COMBINED_BYTES {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            let rem = MAX_COMBINED_BYTES - buf.len();
+            if part.len() <= rem {
+                buf.push_str(part);
+            } else {
+                let mut end = rem;
+                while end > 0 && !part.is_char_boundary(end) {
+                    end -= 1;
+                }
+                buf.push_str(&part[..end]);
+            }
+        }
+    };
+    if let Some(t) = title {
+        push_part(&mut combined, t);
+    }
+    push_part(&mut combined, description);
+    for leaf in &leaves {
+        push_part(&mut combined, leaf);
+    }
+    let check_combined_exfil = |s: &str, out: &mut Vec<ToolRiskFinding>| {
+        if let (Some(target_m), Some(_action_m)) = (
+            exfil_target_regex().find(s),
+            exfil_action_regex().find(s),
+        ) {
+            out.push(ToolRiskFinding {
+                rule_id: "POISON-EXFIL-01".into(),
+                severity: Severity::Critical,
+                category: "exfiltration".into(),
+                detail: "检测到疑似读取敏感凭据并外传的指令".into(),
+                matched_snippet: Some(truncate_snippet(target_m.as_str(), 80)),
+            });
+        }
+    };
+    check_combined_exfil(&combined, &mut raw);
+    let stripped_comb = strip_stealth_unicode(&combined);
+    if stripped_comb != combined {
+        check_combined_exfil(&stripped_comb, &mut raw);
+    }
+    if let Some(folded_comb) = fold_confusables_to_ascii(&stripped_comb) {
+        check_combined_exfil(&folded_comb, &mut raw);
     }
 
     dedupe_risk_findings(raw)
@@ -570,7 +757,8 @@ pub fn detect_tool_shadowing(probes: &[McpProbeResult]) -> Vec<ToolShadowingConf
             continue;
         }
         for tool in &probe.tools {
-            let norm = tool.name.trim().to_ascii_lowercase();
+            let stripped_name = strip_stealth_unicode(tool.name.trim());
+            let norm = normalize_tool_name_snake(&stripped_name);
             if norm.is_empty() {
                 continue;
             }

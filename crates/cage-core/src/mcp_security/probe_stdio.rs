@@ -93,10 +93,16 @@ pub(super) fn read_bounded_line<R: BufRead>(
         }
         if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
             let take_len = nl + 1;
-            let allowed = max_bytes.saturating_sub(raw.len()).min(take_len);
-            raw.extend_from_slice(&avail[..allowed]);
-            br.consume(take_len);
             total += take_len;
+            if total > max_bytes {
+                br.consume(take_len);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "line exceeded max byte limit",
+                ));
+            }
+            raw.extend_from_slice(&avail[..take_len]);
+            br.consume(take_len);
             break;
         } else {
             let len = avail.len();
@@ -186,10 +192,7 @@ fn parse_jsonrpc_from_reader<R: Read>(reader: R, tx: mpsc::Sender<Value>) {
                 }
             }
             if !hdr_ok || len == 0 || len > MAX_JSONRPC_FRAME_BYTES {
-                if !hdr_ok {
-                    break;
-                }
-                continue;
+                break;
             }
             let mut buf = Vec::with_capacity(len.min(64 * 1024));
             if br.by_ref().take(len as u64).read_to_end(&mut buf).is_err() || buf.len() != len {
@@ -390,8 +393,17 @@ pub(super) fn probe_stdio(
     let stderr_buf_bg = std::sync::Arc::clone(&stderr_buf);
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        if let Some(se) = stderr {
-            let _ = se.take(8192).read_to_end(&mut buf);
+        if let Some(mut se) = stderr {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = se.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 8192 {
+                    let keep = (8192 - buf.len()).min(n);
+                    buf.extend_from_slice(&chunk[..keep]);
+                }
+            }
         }
         let msg = crate::guard::redact_secrets_in_text(String::from_utf8_lossy(&buf).trim());
         if let Ok(mut slot) = stderr_buf_bg.lock() {
@@ -458,9 +470,10 @@ pub(super) fn probe_stdio(
 
     let mut all_tools = Vec::new();
     let mut cursor: Option<String> = None;
+    let mut seen_cursors: HashSet<String> = HashSet::new();
     let mut req_id = 2u64;
 
-    for _page in 0..10 {
+    for page in 0..10 {
         let params = match &cursor {
             Some(c) => json!({ "cursor": c }),
             None => json!({}),
@@ -487,6 +500,15 @@ pub(super) fn probe_stdio(
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
         if let Some(c) = next {
+            if !seen_cursors.insert(c.clone()) {
+                return Err("MCP server returned cyclic tools/list pagination cursor".into());
+            }
+            if page == 9 {
+                return Err(
+                    "MCP server tools/list exceeded 10-page limit; refusing truncated tool list"
+                        .into(),
+                );
+            }
             cursor = Some(c);
             req_id += 1;
         } else {

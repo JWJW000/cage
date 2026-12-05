@@ -10,7 +10,33 @@ pub fn count_pinned_mcp_servers() -> usize {
         .unwrap_or(0)
 }
 
+const MAX_PIN_STORE_BYTES: usize = 4 * 1024 * 1024;
+
+fn encode_pin_key_component(raw: &str) -> String {
+    if !raw.bytes().any(|b| matches!(b, b'%' | b'@' | b':')) {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '@' => out.push_str("%40"),
+            ':' => out.push_str("%3A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn pin_key(source_id: &str, server_name: &str) -> String {
+    format!(
+        "{}::{}",
+        encode_pin_key_component(source_id),
+        encode_pin_key_component(server_name)
+    )
+}
+
+fn legacy_pin_key(source_id: &str, server_name: &str) -> String {
     format!("{source_id}::{server_name}")
 }
 
@@ -34,10 +60,24 @@ pub(super) fn canonical_scope_opt(raw: Option<&str>) -> Option<String> {
 fn scoped_pin_key(source_id: &str, scope_path: Option<&str>, server_name: &str) -> String {
     if is_project_scoped_source(source_id) {
         if let Some(sc) = canonical_scope_opt(scope_path) {
-            return format!("{source_id}@{sc}::{server_name}");
+            return format!(
+                "{}@{}::{}",
+                encode_pin_key_component(source_id),
+                encode_pin_key_component(&sc),
+                encode_pin_key_component(server_name)
+            );
         }
     }
     pin_key(source_id, server_name)
+}
+
+fn legacy_scoped_pin_key(source_id: &str, scope_path: Option<&str>, server_name: &str) -> String {
+    if is_project_scoped_source(source_id) {
+        if let Some(sc) = canonical_scope_opt(scope_path) {
+            return format!("{source_id}@{sc}::{server_name}");
+        }
+    }
+    legacy_pin_key(source_id, server_name)
 }
 
 
@@ -47,21 +87,34 @@ struct PinStoreLockGuard {
 }
 
 fn acquire_pin_store_lock(store_path: &Path) -> Result<PinStoreLockGuard> {
-    if let Some(parent) = store_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    let lock_path = store_path.with_file_name("mcp-pins.lock");
+    crate::system::ensure_non_symlink_parent_dirs(&lock_path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
-        let lock_path = store_path.with_file_name("mcp-pins.lock");
+        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "MCP pin lock at {} is a symlink or non-regular file",
+                    lock_path.display()
+                )));
+            }
+        }
         let lf = fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)?;
+        if !lf.metadata()?.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "MCP pin lock at {} is not a regular file",
+                lock_path.display()
+            )));
+        }
         loop {
             let rc = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
             if rc == 0 {
@@ -101,7 +154,40 @@ pub fn try_load_pin_store_at(store_path: &Path) -> Result<McpPinStore> {
             store_path.display()
         )));
     }
-    let text = fs::read_to_string(store_path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(store_path).map_err(|e| {
+        CageError::Command(format!(
+            "MCP pin store unreadable at {}: {e}",
+            store_path.display()
+        ))
+    })?;
+    if !file.metadata()?.is_file() {
+        return Err(CageError::Command(format!(
+            "MCP pin store at {} is not a regular file",
+            store_path.display()
+        )));
+    }
+    let mut raw = Vec::new();
+    file.take((MAX_PIN_STORE_BYTES as u64).saturating_add(1))
+        .read_to_end(&mut raw)?;
+    if raw.len() > MAX_PIN_STORE_BYTES {
+        return Err(CageError::Command(format!(
+            "MCP pin store at {} exceeds 4 MiB safety limit",
+            store_path.display()
+        )));
+    }
+    let text = String::from_utf8(raw).map_err(|e| {
+        CageError::Command(format!(
+            "MCP pin store corrupted (invalid UTF-8) at {}: {e}",
+            store_path.display()
+        ))
+    })?;
     if text.trim().is_empty() {
         return Err(CageError::Command(format!(
             "MCP pin store at {} is empty or corrupted",
@@ -562,8 +648,11 @@ pub fn unpin_mcp_server_in(
         let explicit_scope = cwd.and_then(|c| canonical_scope_opt(Some(&c.display().to_string())));
         if let Some(ref sc) = explicit_scope {
             let scoped_k = scoped_pin_key(&norm_src, Some(sc), server_name);
+            let legacy_k = legacy_scoped_pin_key(&norm_src, Some(sc), server_name);
             if store.pins.contains_key(&scoped_k) {
                 Some(scoped_k)
+            } else if store.pins.contains_key(&legacy_k) {
+                Some(legacy_k)
             } else {
                 store
                     .pins
@@ -624,10 +713,16 @@ pub fn unpin_mcp_server_in(
     } else {
         let key_exact = pin_key(trimmed_src, server_name);
         let key_norm = pin_key(&norm_src, server_name);
+        let legacy_exact = legacy_pin_key(trimmed_src, server_name);
+        let legacy_norm = legacy_pin_key(&norm_src, server_name);
         if store.pins.contains_key(&key_exact) {
             Some(key_exact)
         } else if store.pins.contains_key(&key_norm) {
             Some(key_norm)
+        } else if store.pins.contains_key(&legacy_exact) {
+            Some(legacy_exact)
+        } else if store.pins.contains_key(&legacy_norm) {
+            Some(legacy_norm)
         } else {
             store
                 .pins
@@ -684,22 +779,42 @@ fn lookup_pin_for_probe<'a>(
             scoped_pin_key(&norm_id, probe.scope_path.as_deref(), &probe.server_name);
         let key_scoped_src_norm =
             scoped_pin_key(&norm_src_id, probe.scope_path.as_deref(), &probe.server_name);
+        let legacy_scoped = legacy_scoped_pin_key(
+            &probe.source_id,
+            probe.scope_path.as_deref(),
+            &probe.server_name,
+        );
+        let legacy_scoped_norm =
+            legacy_scoped_pin_key(&norm_id, probe.scope_path.as_deref(), &probe.server_name);
+        let legacy_scoped_src_norm =
+            legacy_scoped_pin_key(&norm_src_id, probe.scope_path.as_deref(), &probe.server_name);
         store
             .pins
             .get(&key_scoped)
             .or_else(|| store.pins.get(&key_scoped_norm))
             .or_else(|| store.pins.get(&key_scoped_src_norm))
+            .or_else(|| store.pins.get(&legacy_scoped))
+            .or_else(|| store.pins.get(&legacy_scoped_norm))
+            .or_else(|| store.pins.get(&legacy_scoped_src_norm))
     } else {
         let key_primary = pin_key(&probe.source_id, &probe.server_name);
         let key_fallback = pin_key(&probe.source, &probe.server_name);
         let key_norm = pin_key(&norm_id, &probe.server_name);
         let key_src_norm = pin_key(&norm_src_id, &probe.server_name);
+        let legacy_primary = legacy_pin_key(&probe.source_id, &probe.server_name);
+        let legacy_fallback = legacy_pin_key(&probe.source, &probe.server_name);
+        let legacy_norm = legacy_pin_key(&norm_id, &probe.server_name);
+        let legacy_src_norm = legacy_pin_key(&norm_src_id, &probe.server_name);
         store
             .pins
             .get(&key_primary)
             .or_else(|| store.pins.get(&key_fallback))
             .or_else(|| store.pins.get(&key_norm))
             .or_else(|| store.pins.get(&key_src_norm))
+            .or_else(|| store.pins.get(&legacy_primary))
+            .or_else(|| store.pins.get(&legacy_fallback))
+            .or_else(|| store.pins.get(&legacy_norm))
+            .or_else(|| store.pins.get(&legacy_src_norm))
     }
 }
 

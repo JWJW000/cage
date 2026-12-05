@@ -37,7 +37,7 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -71,7 +71,7 @@ fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
+pub(crate) fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };

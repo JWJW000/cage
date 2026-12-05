@@ -384,7 +384,7 @@ const DLP_PATTERNS: [&str; 17] = [
     r"(?:^|[^A-Za-z0-9])(xox[bpas]-[0-9A-Za-z-]{10,})\b",
     r"(?:^|[^A-Za-z0-9])((?:sk|rk)_live_[0-9A-Za-z]{16,})\b",
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----", // cage-allow-secret
-    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\n|\r?\n|\s)+[A-Za-z0-9+/=]{16,})*", // cage-allow-secret
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+[A-Za-z0-9+/=]{16,})*", // cage-allow-secret
     r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
     r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
     r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,

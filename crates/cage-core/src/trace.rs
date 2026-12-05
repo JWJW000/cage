@@ -18,54 +18,83 @@ struct TraceLockGuard {
 }
 
 #[cfg(unix)]
-fn acquire_trace_lock(trace_path: &Path, exclusive: bool) -> Option<TraceLockGuard> {
+fn acquire_trace_lock(trace_path: &Path, exclusive: bool) -> Result<Option<TraceLockGuard>> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     let lock_path = trace_path.with_extension("lock");
     if !exclusive && !lock_path.exists() {
-        return None;
+        return Ok(None);
     }
     if let Some(parent) = lock_path.parent() {
         if let Ok(pmeta) = fs::symlink_metadata(parent) {
             if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return None;
+                return if exclusive {
+                    Err(CageError::SafetyBlocked(
+                        "拒绝在符号链接或非目录配置路径中创建追踪锁".into(),
+                    ))
+                } else {
+                    Ok(None)
+                };
             }
         } else if exclusive {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         } else {
-            return None;
+            return Ok(None);
         }
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if exclusive {
+            if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
         }
     }
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
+            return if exclusive {
+                Err(CageError::SafetyBlocked(
+                    "安全拦截：tool-trace.lock 不是普通文件".into(),
+                ))
+            } else {
+                Ok(None)
+            };
         }
     }
     let mut opts = OpenOptions::new();
-    opts.read(true).write(true).truncate(false);
+    opts.read(true);
     if exclusive {
-        opts.create(true);
+        opts.write(true).create(true).truncate(false).mode(0o600);
     }
-    opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    let file = opts.open(&lock_path).ok()?;
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = match opts.open(&lock_path) {
+        Ok(f) => f,
+        Err(e) if !exclusive => {
+            let _ = e;
+            return Ok(None);
+        }
+        Err(e) => return Err(CageError::Io(e)),
+    };
     if exclusive {
-        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
     let op = if exclusive {
         libc::LOCK_EX
     } else {
         libc::LOCK_SH
     };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
-    if rc == 0 {
-        Some(TraceLockGuard { _file: file })
-    } else {
-        None
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(Some(TraceLockGuard { _file: file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return if exclusive {
+                Err(CageError::Io(err))
+            } else {
+                Ok(None)
+            };
+        }
     }
 }
 
@@ -150,17 +179,23 @@ pub fn fingerprint_text(raw: &str) -> String {
 }
 
 fn coalesce_split_quotes_for_dlp(raw: &str) -> String {
-    raw.replace("\\\"", "\"")
+    raw.replace("\\r\\n", "\n")
         .replace("\\n", "\n")
+        .replace("\\r", "\r")
+        .replace("\\\"", "\"")
         .replace("''", "")
         .replace("\"\"", "")
+        .replace("'\"", "")
+        .replace("\"'", "")
         .replace("\\\n", "")
 }
 
 fn sanitize_excerpt(raw: &str, max_chars: usize) -> String {
-    let red_direct = crate::guard::redact_secrets_in_text(raw);
-    let coalesced = coalesce_split_quotes_for_dlp(&red_direct);
-    let red = crate::guard::redact_secrets_in_text(&coalesced);
+    // Normalize escaped newlines/CRLF and adjacent shell quote boundaries BEFORE DLP redaction
+    // so CRLF PEM private key bodies and `'sk-proj-'"..."` split-quote tokens are fully redacted.
+    let coalesced = coalesce_split_quotes_for_dlp(raw);
+    let red_coalesced = crate::guard::redact_secrets_in_text(&coalesced);
+    let red = crate::guard::redact_secrets_in_text(&coalesce_split_quotes_for_dlp(&red_coalesced));
     let collapsed = red.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = collapsed.chars().take(max_chars).collect();
     if collapsed.chars().count() > max_chars {
@@ -251,7 +286,7 @@ pub(crate) fn append_tool_trace_sanitized_at(
     }
 
     #[cfg(unix)]
-    let _lock = acquire_trace_lock(path, true);
+    let _lock = acquire_trace_lock(path, true)?;
 
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -271,30 +306,55 @@ pub(crate) fn append_tool_trace_sanitized_at(
         open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = open_opts.open(path)?;
-    writeln!(file, "{line}")?;
+    // Single write_all call under O_APPEND prevents two-syscall newline interleaving.
+    let payload = format!("{line}\n");
+    file.write_all(payload.as_bytes())?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     drop(file);
 
-    // Bounded rotation with hysteresis — lossy UTF-8 decode ensures 1 bad byte never stalls rotation
+    // Bounded rotation with O_NOFOLLOW and byte budget so multibyte UTF-8 never thrashes rotation.
     if file_len > ROTATE_CHECK_BYTES {
-        if let Ok(bytes) = fs::read(path) {
-            let raw = String::from_utf8_lossy(&bytes);
-            let valid_lines: Vec<&str> = raw
-                .lines()
-                .filter(|l| serde_json::from_str::<ToolTraceEvent>(l).is_ok())
-                .collect();
-            let raw_line_count = raw.lines().filter(|l| !l.trim().is_empty()).count();
-            if valid_lines.len() > MAX_TRACE_LINES
-                || raw_line_count != valid_lines.len()
-                || file_len > ROTATE_CHECK_BYTES * 2
-            {
-                let start = valid_lines.len().saturating_sub(KEEP_TRACE_LINES);
-                let rotated = if valid_lines.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}\n", valid_lines[start..].join("\n"))
-                };
-                let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
+        let mut r_opts = OpenOptions::new();
+        r_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            r_opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        if let Ok(rf) = r_opts.open(path) {
+            let mut bytes = Vec::new();
+            if rf.take(MAX_SUMMARY_READ_BYTES).read_to_end(&mut bytes).is_ok() {
+                let raw = String::from_utf8_lossy(&bytes);
+                let valid_lines: Vec<&str> = raw
+                    .lines()
+                    .filter(|l| serde_json::from_str::<ToolTraceEvent>(l).is_ok())
+                    .collect();
+                let raw_line_count = raw.lines().filter(|l| !l.trim().is_empty()).count();
+                if valid_lines.len() > MAX_TRACE_LINES
+                    || raw_line_count != valid_lines.len()
+                    || file_len > ROTATE_CHECK_BYTES * 2
+                {
+                    let mut kept_rev: Vec<&str> = Vec::new();
+                    let mut kept_bytes = 0usize;
+                    let byte_budget = ROTATE_CHECK_BYTES as usize;
+                    for &l in valid_lines.iter().rev() {
+                        if kept_rev.len() >= KEEP_TRACE_LINES {
+                            break;
+                        }
+                        if !kept_rev.is_empty() && kept_bytes + l.len() + 1 > byte_budget {
+                            break;
+                        }
+                        kept_bytes += l.len() + 1;
+                        kept_rev.push(l);
+                    }
+                    kept_rev.reverse();
+                    let rotated = if kept_rev.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", kept_rev.join("\n"))
+                    };
+                    let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
+                }
             }
         }
     }
@@ -316,7 +376,7 @@ pub fn read_tool_traces_at(path: &Path, limit: usize) -> Vec<ToolTraceEvent> {
         return Vec::new();
     }
     #[cfg(unix)]
-    let _lock = acquire_trace_lock(path, false);
+    let _lock = acquire_trace_lock(path, false).ok().flatten();
 
     let mut open_opts = OpenOptions::new();
     open_opts.read(true);
@@ -377,25 +437,33 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
     let now = Utc::now();
     let cutoff = now - ChronoDuration::seconds(window_secs.max(30));
 
-    // Identify latest global or cwd-scoped reset timestamps so `cage trace reset` cleanly clears alerts
-    let mut global_reset_ts: Option<DateTime<Utc>> = None;
-    let mut cwd_reset_ts: HashMap<String, DateTime<Utc>> = HashMap::new();
+    // Identify latest operator reset timestamps scoped by (cwd, agent), honoring `*`/empty wildcards.
+    struct ResetBarrier {
+        cwd: Option<String>,
+        agent: Option<String>,
+        ts: DateTime<Utc>,
+    }
+    let mut reset_barriers: Vec<ResetBarrier> = Vec::new();
     for ev in events_newest_first {
         if ev.timestamp < cutoff {
             continue;
         }
-        if ev.status == "reset" {
+        if ev.status == "reset" && ev.source == "operator" {
             let c = ev.cwd.as_deref().unwrap_or("").trim();
-            if c.is_empty() || c == "*" {
-                if global_reset_ts.is_none_or(|t| ev.timestamp > t) {
-                    global_reset_ts = Some(ev.timestamp);
-                }
-            } else {
-                let entry = cwd_reset_ts.entry(c.to_string()).or_insert(ev.timestamp);
-                if ev.timestamp > *entry {
-                    *entry = ev.timestamp;
-                }
-            }
+            let a = ev.agent.trim();
+            reset_barriers.push(ResetBarrier {
+                cwd: if c.is_empty() || c == "*" {
+                    None
+                } else {
+                    Some(c.to_string())
+                },
+                agent: if a.is_empty() || a == "*" {
+                    None
+                } else {
+                    Some(a.to_string())
+                },
+                ts: ev.timestamp,
+            });
         }
     }
 
@@ -408,16 +476,15 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
             if matches!(e.status.as_str(), "loop_blocked" | "reset") {
                 return false;
             }
-            if let Some(gt) = global_reset_ts {
-                if e.timestamp <= gt {
+            let e_cwd = e.cwd.as_deref().map(str::trim).unwrap_or("");
+            for b in &reset_barriers {
+                if e.timestamp <= b.ts
+                    && b.cwd.as_deref().is_none_or(|rc| rc == e_cwd)
+                    && b.agent
+                        .as_deref()
+                        .is_none_or(|ra| ra.eq_ignore_ascii_case(&e.agent))
+                {
                     return false;
-                }
-            }
-            if let Some(ref c) = e.cwd {
-                if let Some(ct) = cwd_reset_ts.get(c.trim()) {
-                    if e.timestamp <= *ct {
-                        return false;
-                    }
                 }
             }
             true
@@ -645,6 +712,97 @@ fn ping_pong_matches(alert: &LoopAlert, server: &str, tool: &str) -> bool {
     }
 }
 
+/// Canonical hook `cwd` extractor shared between PreToolUse (`guard/hook_eval.rs`) and
+/// PostToolUse (`trace.rs`) so omitted/empty `cwd` never breaks loop-breaker partition matching.
+pub(crate) fn extract_hook_cwd(payload: &serde_json::Value) -> Option<String> {
+    payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            payload
+                .get("workspace_roots")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.iter().find_map(|x| x.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|p| p.display().to_string())
+        })
+}
+
+/// Canonical `(server, tool)` extractor shared between PreToolUse and PostToolUse hooks.
+pub(crate) fn extract_hook_server_and_tool(
+    payload: &serde_json::Value,
+    tool_name: &str,
+    is_cursor_shell: bool,
+) -> (String, String) {
+    if is_cursor_shell {
+        return ("local".to_string(), "Bash".to_string());
+    }
+    let explicit_server = payload
+        .get("server")
+        .or_else(|| payload.get("server_name"))
+        .or_else(|| payload.get("mcp_server"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(s) = explicit_server {
+        (s.to_string(), tool_name.to_string())
+    } else if let Some(rest) = tool_name.strip_prefix("mcp__") {
+        let mut parts = rest.splitn(2, "__");
+        let s = parts.next().unwrap_or("mcp").to_string();
+        let t = parts.next().unwrap_or(rest).to_string();
+        (s, t)
+    } else if let Some(rest) = tool_name.strip_prefix("mcp_") {
+        let mut parts = rest.splitn(2, '_');
+        let s = parts.next().unwrap_or("mcp").to_string();
+        let t = parts.next().unwrap_or(rest).to_string();
+        (s, t)
+    } else {
+        ("local".to_string(), tool_name.to_string())
+    }
+}
+
+fn read_scoped_traces_for_loop_check(
+    path: &Path,
+    clean_cwd: Option<&str>,
+    clean_agent: &str,
+    window_secs: i64,
+    per_partition_limit: usize,
+) -> Vec<ToolTraceEvent> {
+    let all = read_tool_traces_at(path, 0);
+    if all.is_empty() {
+        return Vec::new();
+    }
+    let cutoff = Utc::now() - ChronoDuration::seconds(window_secs.max(30));
+    let mut scoped: Vec<ToolTraceEvent> = all
+        .into_iter()
+        .filter(|e| {
+            if e.timestamp < cutoff {
+                return false;
+            }
+            if e.status == "reset" && e.source == "operator" {
+                return true;
+            }
+            e.status != "loop_blocked"
+                && e.cwd.as_deref() == clean_cwd
+                && e.agent.eq_ignore_ascii_case(clean_agent)
+                && !(e.source == "hook-relay" && e.status != "error" && e.status != "blocked")
+        })
+        .collect();
+    if per_partition_limit > 0 && scoped.len() > per_partition_limit {
+        scoped.truncate(per_partition_limit);
+    }
+    scoped
+}
+
 pub fn active_loop_alert_for_pretool_at(
     path: &Path,
     cwd: Option<&str>,
@@ -653,24 +811,21 @@ pub fn active_loop_alert_for_pretool_at(
     tool: &str,
     args_fp: &str,
 ) -> Option<LoopAlert> {
-    let recent = read_tool_traces_at(path, 128);
-    if recent.is_empty() {
-        return None;
-    }
     let clean_cwd = cwd.map(|c| sanitize_excerpt(c, 160));
     let clean_agent = sanitize_excerpt(agent, 48);
     let clean_srv = sanitize_excerpt(server, 64);
     let clean_tool = sanitize_excerpt(tool, 80);
 
-    let scoped: Vec<ToolTraceEvent> = recent
-        .into_iter()
-        .filter(|e| {
-            e.status == "reset"
-                || (e.cwd == clean_cwd
-                    && e.agent.eq_ignore_ascii_case(&clean_agent)
-                    && !(e.source == "hook-relay" && e.status != "error" && e.status != "blocked"))
-        })
-        .collect();
+    let scoped = read_scoped_traces_for_loop_check(
+        path,
+        clean_cwd.as_deref(),
+        &clean_agent,
+        300,
+        128,
+    );
+    if scoped.is_empty() {
+        return None;
+    }
     detect_loop_alerts(&scoped, 300).into_iter().find(|a| {
         if a.kind == "repeated_failure" {
             a.server.eq_ignore_ascii_case(&clean_srv)
@@ -711,16 +866,7 @@ pub fn ingest_post_tool_hook(
             .unwrap_or("unknown")
             .to_string()
     };
-    let cwd = val
-        .get("cwd")
-        .and_then(|x| x.as_str())
-        .or_else(|| {
-            val.get("workspace_roots")
-                .and_then(|r| r.as_array())
-                .and_then(|a| a.first())
-                .and_then(|v| v.as_str())
-        })
-        .map(|s| s.to_string());
+    let cwd = extract_hook_cwd(&val);
     let agent = if val.get("conversation_id").is_some()
         || hook_ev.eq_ignore_ascii_case("afterShellExecution")
         || hook_ev.eq_ignore_ascii_case("afterMCPExecution")
@@ -734,29 +880,7 @@ pub fn ingest_post_tool_hook(
         "Claude Code"
     };
 
-    let explicit_server = val
-        .get("server")
-        .or_else(|| val.get("server_name"))
-        .or_else(|| val.get("mcp_server"))
-        .and_then(|x| x.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let (server, clean_tool) = if let Some(s) = explicit_server {
-        (s.to_string(), tool.clone())
-    } else if let Some(rest) = tool.strip_prefix("mcp__") {
-        let mut parts = rest.splitn(2, "__");
-        let s = parts.next().unwrap_or("mcp").to_string();
-        let t = parts.next().unwrap_or(rest).to_string();
-        (s, t)
-    } else if let Some(rest) = tool.strip_prefix("mcp_") {
-        let mut parts = rest.splitn(2, '_');
-        let s = parts.next().unwrap_or("mcp").to_string();
-        let t = parts.next().unwrap_or(rest).to_string();
-        (s, t)
-    } else {
-        ("local".to_string(), tool.clone())
-    };
+    let (server, clean_tool) = extract_hook_server_and_tool(&val, &tool, is_cursor_shell);
 
     let input_str = if is_cursor_shell {
         val.get("command")
@@ -847,13 +971,13 @@ pub fn ingest_post_tool_hook(
         }
         Err(err) => return Err(err),
     };
-    let recent = read_tool_traces_at(&path, 50);
-    let scoped: Vec<ToolTraceEvent> = recent
-        .into_iter()
-        .filter(|e| {
-            e.status == "reset" || (e.cwd == clean.cwd && e.agent == clean.agent)
-        })
-        .collect();
+    let scoped = read_scoped_traces_for_loop_check(
+        &path,
+        clean.cwd.as_deref(),
+        &clean.agent,
+        300,
+        128,
+    );
     let alerts = detect_loop_alerts(&scoped, 300);
     Ok(alerts.into_iter().find(|a| {
         if a.kind == "ping_pong_cycle" {
@@ -1382,6 +1506,144 @@ mod tests {
             .is_some(),
             "relayed ok filler events must not defeat CAGE-LOOP-BREAK"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase9_hardening_window_eviction_crlf_pem_split_quotes_and_agent_scoped_reset() {
+        let dir = std::env::temp_dir().join(format!("cage_trace_p9_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trace.jsonl");
+        let now = Utc::now();
+
+        // 1. 150 cross-workspace + loop_blocked noise events MUST NOT evict an active 4-error streak
+        for i in 0..4 {
+            append_tool_trace_at(
+                &path,
+                &ToolTraceEvent {
+                    timestamp: now + ChronoDuration::seconds(i),
+                    source: "hook".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "error".into(),
+                    latency_ms: 1,
+                    response_tokens_est: 1,
+                    args_fingerprint: "evict-fp".into(),
+                    excerpt: "err".into(),
+                    cwd: Some("/tmp/ws".into()),
+                },
+            )
+            .unwrap();
+        }
+        for i in 0..150 {
+            append_tool_trace_at(
+                &path,
+                &ToolTraceEvent {
+                    timestamp: now + ChronoDuration::seconds(10 + i),
+                    source: "hook-relay".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: if i % 2 == 0 { "loop_blocked".into() } else { "error".into() },
+                    latency_ms: 1,
+                    response_tokens_est: 1,
+                    args_fingerprint: "noise".into(),
+                    excerpt: "noise".into(),
+                    cwd: Some(if i % 2 == 0 { "/tmp/ws".into() } else { "/tmp/noise".into() }),
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            active_loop_alert_for_pretool_at(
+                &path,
+                Some("/tmp/ws"),
+                "Claude Code",
+                "local",
+                "Bash",
+                "evict-fp"
+            )
+            .is_some(),
+            "150 noise/loop_blocked events must NOT evict active streak from loop-breaker window"
+        );
+
+        // 2. Agent-scoped reset for Cursor MUST NOT clear Claude Code's loop alert in the same cwd
+        record_loop_reset_marker_at(&path, Some("/tmp/ws"), Some("Cursor")).unwrap();
+        assert!(
+            active_loop_alert_for_pretool_at(
+                &path,
+                Some("/tmp/ws"),
+                "Claude Code",
+                "local",
+                "Bash",
+                "evict-fp"
+            )
+            .is_some(),
+            "resetting Cursor must not clear Claude Code's active alert"
+        );
+        record_loop_reset_marker_at(&path, Some("/tmp/ws"), Some("Claude Code")).unwrap();
+        assert!(
+            active_loop_alert_for_pretool_at(
+                &path,
+                Some("/tmp/ws"),
+                "Claude Code",
+                "local",
+                "Bash",
+                "evict-fp"
+            )
+            .is_none(),
+            "resetting Claude Code must clear Claude Code's alert"
+        );
+
+        // 3. CRLF PEM private key body AND split-quote `'"` token must NEVER leak into trace excerpt
+        let pem_body = "MIIEpAIBAAKCAQEA7x9K2mN4pQ8rT1vW3yZ5bC6dF8gH0jL2nP4qR6sU8wX0yA2cE";
+        let pem_hdr = format!("{}RSA PRIVATE {}-----", "-----BEGIN ", "KEY");
+        let crlf_pem = format!("\"{pem_hdr}\\r\\n{pem_body}\"");
+        let red_pem = sanitize_excerpt(&crlf_pem, 120);
+        assert!(
+            !red_pem.contains("MIIEpAIBAAKCAQEA"),
+            "CRLF PEM key body must be fully redacted: {red_pem}"
+        );
+
+        let split_tok = format!(
+            "echo '{}{}'\"{}\"",
+            "sk-", "proj-", "AbCdEf1234567890GhIjKlMnOpQrStUvWxYz"
+        );
+        let red_split = sanitize_excerpt(&split_tok, 120);
+        assert!(
+            !red_split.contains("AbCdEf1234567890"),
+            "split-quote secret must be fully redacted: {red_split}"
+        );
+
+        // 4. Symlinked tool-trace.lock must fail closed on append
+        #[cfg(unix)]
+        {
+            let sym_dir = dir.join("sym_lock_test");
+            fs::create_dir_all(&sym_dir).unwrap();
+            let sym_trace = sym_dir.join("trace.jsonl");
+            std::os::unix::fs::symlink("/tmp/nonexistent-trace-lock", sym_dir.join("trace.lock"))
+                .unwrap();
+            let res = append_tool_trace_at(
+                &sym_trace,
+                &ToolTraceEvent {
+                    timestamp: now,
+                    source: "hook".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "ok".into(),
+                    latency_ms: 1,
+                    response_tokens_est: 1,
+                    args_fingerprint: "x".into(),
+                    excerpt: "ok".into(),
+                    cwd: Some("/tmp/ws".into()),
+                },
+            );
+            assert!(res.is_err(), "symlinked trace.lock must fail closed");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

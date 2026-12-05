@@ -374,26 +374,7 @@ pub(super) fn evaluate_hook_rules_core(
     } else {
         serde_json::from_str(raw_stdin)?
     };
-    let cwd_owned: Option<String> = payload
-        .get("cwd")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            payload
-                .get("workspace_roots")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.iter().find_map(|x| x.as_str()))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .or_else(|| {
-            std::env::current_dir()
-                .ok()
-                .map(|p| p.display().to_string())
-        });
+    let cwd_owned = crate::trace::extract_hook_cwd(&payload);
     let cwd = cwd_owned.as_deref();
     let tool_name = payload
         .get("tool_name")
@@ -805,23 +786,8 @@ pub(super) fn evaluate_hook_rules_core(
                 .map(|v| v.to_string())
                 .unwrap_or_default()
         };
-        let (trace_srv, trace_tool) = if is_cursor_shell {
-            ("local".to_string(), "Bash".to_string())
-        } else if let Some(rest) = effective_tool.strip_prefix("mcp__") {
-            let mut parts = rest.splitn(2, "__");
-            (
-                parts.next().unwrap_or("mcp").to_string(),
-                parts.next().unwrap_or(rest).to_string(),
-            )
-        } else if let Some(rest) = effective_tool.strip_prefix("mcp_") {
-            let mut parts = rest.splitn(2, '_');
-            (
-                parts.next().unwrap_or("mcp").to_string(),
-                parts.next().unwrap_or(rest).to_string(),
-            )
-        } else {
-            ("local".to_string(), effective_tool.clone())
-        };
+        let (trace_srv, trace_tool) =
+            crate::trace::extract_hook_server_and_tool(&payload, &effective_tool, is_cursor_shell);
         let args_fp = crate::trace::fingerprint_text(&input_for_fp);
         let trace_override = std::env::var_os("CAGE_TOOL_TRACE_FILE").map(PathBuf::from);
         let loop_hit = match trace_override.as_deref() {

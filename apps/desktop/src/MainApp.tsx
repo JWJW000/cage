@@ -246,6 +246,8 @@ export function MainApp({
   const toastTimer = useRef<number | null>(null);
   const configSaveTimer = useRef<number | null>(null);
   const configWriteSeqRef = useRef(0);
+  const memoryLoadSeqRef = useRef(0);
+  const traceSeqRef = useRef(0);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const refreshInFlightRef = useRef(false);
   const doctorLoadedRef = useRef(false);
@@ -287,11 +289,21 @@ export function MainApp({
     []
   );
 
+  const cancelPendingConfigSave = useCallback(() => {
+    if (configSaveTimer.current) {
+      window.clearTimeout(configSaveTimer.current);
+      configSaveTimer.current = null;
+    }
+    configWriteSeqRef.current += 1;
+  }, []);
+
   const loadProjectMemory = useCallback(
     async (projectPath: string, forceRefresh = false) => {
       if (!projectPath) return;
+      const seq = ++memoryLoadSeqRef.current;
       if (IS_DEMO) {
         const mod = await loadDemoData();
+        if (memoryLoadSeqRef.current !== seq) return;
         setMemoryDetail(mod.DEMO_MEMORY_DETAIL);
         return;
       }
@@ -302,11 +314,16 @@ export function MainApp({
           projectPath,
           forceRefresh,
         });
+        if (memoryLoadSeqRef.current !== seq) return;
         setMemoryDetail(d);
       } catch (e) {
-        showToast(`读取项目记忆失败：${String(e)}`, "err");
+        if (memoryLoadSeqRef.current === seq) {
+          showToast(`读取项目记忆失败：${String(e)}`, "err");
+        }
       } finally {
-        setMemoryLoading(false);
+        if (memoryLoadSeqRef.current === seq) {
+          setMemoryLoading(false);
+        }
       }
     },
     [showToast]
@@ -322,9 +339,14 @@ export function MainApp({
       if (refreshInFlightRef.current) return;
       refreshInFlightRef.current = true;
       if (!silent) setRefreshing(true);
+      const seqBefore = configWriteSeqRef.current;
       try {
         const bundle = await invoke<DashboardBundle>("get_dashboard_bundle", { forceRefresh });
-        setStatus(bundle.status);
+        setStatus((prev) =>
+          prev && (configSaveTimer.current !== null || configWriteSeqRef.current !== seqBefore)
+            ? { ...bundle.status, config: prev.config }
+            : bundle.status
+        );
         setLicense(bundle.license);
         setAttentionEvents(bundle.attention_events);
         setPendingApprovals(bundle.pending_approvals ?? []);
@@ -341,7 +363,9 @@ export function MainApp({
         }
         if (costWindowRef.current === "all") {
           const allCost = await invoke<CostReport>("get_cost", { days: null });
-          setAllCostReport(allCost);
+          if (costWindowRef.current === "all") {
+            setAllCostReport(allCost);
+          }
         }
       } catch (e) {
         if (!silent) showToast(`刷新失败：${String(e)}`, "err");
@@ -382,6 +406,7 @@ export function MainApp({
   } = useMemoryActions({
     status,
     selectedProjectPath,
+    selectedProjectPathRef,
     memoryDetail,
     setSelectedProjectPath,
     setMemoryDetail,
@@ -443,6 +468,8 @@ export function MainApp({
     mcpSecurity,
     selectedProjectPath,
     traceHoursRef,
+    traceSeqRef,
+    cancelPendingConfigSave,
     setStatus,
     setCageMcpStatus,
     setRegisteringCageMcp,
@@ -515,6 +542,7 @@ export function MainApp({
     pendingApprovals,
     worktreeRadar,
     selectedProjectPath,
+    cancelPendingConfigSave,
     setStatus,
     setOrphans,
     setAttentionEvents,
@@ -559,6 +587,7 @@ export function MainApp({
     allCostReport,
     configSaveTimer,
     configWriteSeqRef,
+    cancelPendingConfigSave,
     setStatus,
     setCostWindow,
     setAllCostReport,
@@ -580,6 +609,7 @@ export function MainApp({
     selectedProjectPath,
     viewRef,
     traceHoursRef,
+    traceSeqRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,

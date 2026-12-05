@@ -1,4 +1,4 @@
-import { useEffect, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
+import { useEffect, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { IS_DEMO, IS_TAURI, isGlobalMemoryPath } from "../lib/demoDlp";
@@ -31,6 +31,7 @@ export interface UseMainAppSubscriptionsDeps {
   selectedProjectPath: string;
   viewRef: MutableRefObject<ViewId>;
   traceHoursRef: MutableRefObject<number>;
+  traceSeqRef: MutableRefObject<number>;
   notifyFilterRef: MutableRefObject<string | undefined>;
   doctorLoadedRef: MutableRefObject<boolean>;
   refresh: (silent?: boolean, forceMemory?: boolean) => Promise<void>;
@@ -69,6 +70,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     selectedProjectPath,
     viewRef,
     traceHoursRef,
+    traceSeqRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,
@@ -99,6 +101,8 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     setGatewayError,
     setCageCliPath,
   } = deps;
+
+  const attentionSeqRef = useRef(0);
 
   useEffect(() => {
     if (!IS_TAURI) return;
@@ -144,8 +148,13 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
         showToast(`${ev.payload.agent} · ${ev.payload.message}`, "info");
       }),
       listen<number>("cage://attention-changed", () => {
+        const seq = ++attentionSeqRef.current;
         invoke<AttentionEvent[]>("get_attention_events", { limit: 20 })
-          .then((events) => setAttentionEvents(events))
+          .then((events) => {
+            if (!cancelled && attentionSeqRef.current === seq) {
+              setAttentionEvents(events);
+            }
+          })
           .catch(() => {});
       }),
       listen<GuardEvent>("cage://guard-event", (ev) => {
@@ -190,13 +199,16 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
       }),
       listen("cage://trace-updated", () => {
         if (viewRef.current === "guard") {
+          const seq = ++traceSeqRef.current;
           invoke<ToolTraceReport>("get_tool_trace_cmd", {
             hours: traceHoursRef.current,
             limit: 40,
           })
             .then((rep) => {
-              setToolTrace(rep);
-              setLoopAlerts(rep.loop_alerts ?? []);
+              if (!cancelled && traceSeqRef.current === seq) {
+                setToolTrace(rep);
+                setLoopAlerts(rep.loop_alerts ?? []);
+              }
             })
             .catch(() => {});
         }
@@ -223,6 +235,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     setToolTrace,
     showToast,
     traceHoursRef,
+    traceSeqRef,
     viewRef,
   ]);
 
@@ -236,18 +249,26 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
 
   // Load selected project memory & git hook status whenever switching to MemoryView or picking a project
   useEffect(() => {
+    let cancelled = false;
     if (view === "memory" && selectedProjectPath) {
       loadProjectMemory(selectedProjectPath);
       if (!IS_DEMO && IS_TAURI && !isGlobalMemoryPath(selectedProjectPath)) {
         invoke<MemoryGitHookStatus>("get_memory_git_hook_status", {
           projectPath: selectedProjectPath,
         })
-          .then(setGitHookStatus)
-          .catch(() => setGitHookStatus(null));
+          .then((st) => {
+            if (!cancelled) setGitHookStatus(st);
+          })
+          .catch(() => {
+            if (!cancelled) setGitHookStatus(null);
+          });
       } else if (isGlobalMemoryPath(selectedProjectPath)) {
         setGitHookStatus(null);
       }
     }
+    return () => {
+      cancelled = true;
+    };
   }, [view, selectedProjectPath, loadProjectMemory, setGitHookStatus]);
 
   // Poll live sessions across ALL views when visible (initial load comes from get_dashboard_bundle)
@@ -267,20 +288,24 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
   // Load view-specific telemetry (doctor, tool trace, cache waste, Cage MCP, gateway, CLI path)
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
+    let cancelled = false;
     if (view === "overview" && !doctorLoadedRef.current) {
       invoke<DoctorReport>("run_doctor_cmd", { fix: false })
         .then((rep) => {
+          if (cancelled) return;
           doctorLoadedRef.current = true;
           setDoctorReport(rep);
         })
         .catch(() => {});
     }
     if (view === "guard") {
+      const traceSeq = ++traceSeqRef.current;
       invoke<ToolTraceReport>("get_tool_trace_cmd", {
         hours: traceHoursRef.current,
         limit: 40,
       })
         .then((rep) => {
+          if (cancelled || traceSeqRef.current !== traceSeq) return;
           setToolTrace(rep);
           setLoopAlerts(rep.loop_alerts ?? []);
         })
@@ -289,32 +314,45 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     if (view === "billing") {
       const days = costWindow === "7" ? 7 : costWindow === "all" ? 365 : 30;
       invoke<CacheWasteReport>("get_cache_waste_report", { days })
-        .then(setCacheWaste)
+        .then((rep) => {
+          if (!cancelled) setCacheWaste(rep);
+        })
         .catch(() => {});
     }
     if (view === "mcp" || view === "memory") {
       invoke<CageMcpStatusOverview>("get_cage_mcp_status")
-        .then(setCageMcpStatus)
+        .then((st) => {
+          if (!cancelled) setCageMcpStatus(st);
+        })
         .catch(() => {});
     }
     if (view === "mcp") {
       invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", { sourceFilter: null })
         .then((gw) => {
+          if (cancelled) return;
           setMcpGateway(gw);
           setGatewayError(null);
         })
-        .catch((e) => setGatewayError(String(e)));
+        .catch((e) => {
+          if (!cancelled) setGatewayError(String(e));
+        });
     }
     if (view === "settings") {
       invoke<string | null>("get_cage_cli_path")
-        .then(setCageCliPath)
+        .then((p) => {
+          if (!cancelled) setCageCliPath(p);
+        })
         .catch(() => {});
     }
+    return () => {
+      cancelled = true;
+    };
   }, [
     view,
     costWindow,
     doctorLoadedRef,
     traceHoursRef,
+    traceSeqRef,
     setDoctorReport,
     setToolTrace,
     setLoopAlerts,
@@ -329,6 +367,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
     let unsub: (() => void) | null = null;
+    let cancelled = false;
     listen<string>("cage://navigate", (ev) => {
       const raw = String(ev.payload || "").trim();
       const [base, sub] = raw.split(":");
@@ -353,10 +392,15 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
       }
     })
       .then((fn) => {
-        unsub = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unsub = fn;
+        }
       })
       .catch(() => {});
     return () => {
+      cancelled = true;
       unsub?.();
     };
   }, [

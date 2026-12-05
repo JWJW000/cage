@@ -1,4 +1,4 @@
-import { useCallback, type Dispatch, type SetStateAction, type MutableRefObject } from "react";
+import { useCallback, useRef, type Dispatch, type SetStateAction, type MutableRefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../demoLoader";
 import { IS_DEMO, IS_TAURI, isGlobalMemoryPath, findOpenAiGenericSecret } from "../lib/demoDlp";
@@ -7,6 +7,7 @@ import type { McpSubTab } from "../views/McpSkillsView";
 import type {
   AgentUninstallPlan,
   AgentUninstallResult,
+  CageConfig,
   CageMcpStatusOverview,
   ClaudeIgnoreApplyResult,
   ContextDietReport,
@@ -47,6 +48,8 @@ export interface SecurityActionsDeps {
   mcpSecurity: McpSecurityReport | null;
   selectedProjectPath: string;
   traceHoursRef: MutableRefObject<number>;
+  traceSeqRef: MutableRefObject<number>;
+  cancelPendingConfigSave: () => void;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCageMcpStatus: Dispatch<SetStateAction<CageMcpStatusOverview | null>>;
   setRegisteringCageMcp: Dispatch<SetStateAction<boolean>>;
@@ -77,6 +80,8 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
     mcpSecurity,
     selectedProjectPath,
     traceHoursRef,
+    traceSeqRef,
+    cancelPendingConfigSave,
     setStatus,
     setCageMcpStatus,
     setRegisteringCageMcp,
@@ -100,6 +105,10 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
     refresh,
     showToast,
   } = deps;
+
+  const probeSeqRef = useRef(0);
+  const inFlightPinKeysRef = useRef<Set<string>>(new Set());
+  const gatewayOpInFlightRef = useRef(false);
 
   const handleRegisterCageMcp = useCallback(
     async (agentId: string) => {
@@ -239,8 +248,10 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
 
 
   const handleProbeMcpServers = useCallback(async () => {
+    const seq = ++probeSeqRef.current;
     if (IS_DEMO) {
       const mod = await loadDemoData();
+      if (probeSeqRef.current !== seq) return;
       setMcpSecurity((prev) => prev ?? mod.DEMO_MCP_SECURITY_REPORT);
       const count = (mcpSecurity ?? mod.DEMO_MCP_SECURITY_REPORT).probes.length;
       showToast(`探测完成 · ${count} 个 MCP 服务`);
@@ -250,12 +261,17 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
     setProbingMcp(true);
     try {
       const report = await invoke<McpSecurityReport>("probe_mcp_servers", { cwd: null });
+      if (probeSeqRef.current !== seq) return;
       setMcpSecurity(report);
       showToast(`探测完成 · ${report.probes.length} 个 MCP 服务`);
     } catch (e) {
-      showToast(`探测 MCP 失败：${String(e)}`, "err");
+      if (probeSeqRef.current === seq) {
+        showToast(`探测 MCP 失败：${String(e)}`, "err");
+      }
     } finally {
-      setProbingMcp(false);
+      if (probeSeqRef.current === seq) {
+        setProbingMcp(false);
+      }
     }
   }, [mcpSecurity, showToast]);
 
@@ -296,9 +312,11 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      if (inFlightPinKeysRef.current.has(key)) return;
       const matchedProbe = mcpSecurity?.probes.find(
         (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
       );
+      inFlightPinKeysRef.current.add(key);
       setPinningKey(key);
       try {
         await invoke<McpPinRecord>("pin_mcp_server", {
@@ -311,7 +329,9 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
       } catch (e) {
         showToast(`锁定工具定义失败：${String(e)}`, "err");
       } finally {
-        setPinningKey(null);
+        inFlightPinKeysRef.current.delete(key);
+        const remaining = inFlightPinKeysRef.current.values().next().value as string | undefined;
+        setPinningKey(remaining ?? null);
       }
     },
     [handleProbeMcpServers, mcpSecurity, showToast]
@@ -338,9 +358,11 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      if (inFlightPinKeysRef.current.has(key)) return;
       const matchedProbe = mcpSecurity?.probes.find(
         (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
       );
+      inFlightPinKeysRef.current.add(key);
       setPinningKey(key);
       try {
         await invoke<boolean>("unpin_mcp_server", {
@@ -353,7 +375,9 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
       } catch (e) {
         showToast(`解除锁定失败：${String(e)}`, "err");
       } finally {
-        setPinningKey(null);
+        inFlightPinKeysRef.current.delete(key);
+        const remaining = inFlightPinKeysRef.current.values().next().value as string | undefined;
+        setPinningKey(remaining ?? null);
       }
     },
     [handleProbeMcpServers, mcpSecurity, showToast]
@@ -687,15 +711,19 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         showToast(`已更新规则 ${ruleId} 策略`);
         return;
       }
+      cancelPendingConfigSave();
       try {
         const rules = await invoke<GuardRuleInfo[]>("update_guard_rule_mode", { ruleId, mode });
-        setStatus((prev) => (prev ? { ...prev, guard_rules: rules } : prev));
+        const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
+        setStatus((prev) =>
+          prev ? { ...prev, guard_rules: rules, ...(freshCfg ? { config: freshCfg } : {}) } : prev
+        );
         showToast(`已更新规则 ${ruleId} 为「${mode === "block" ? "拦截" : mode === "warn" ? "告警" : "关闭"}」`);
       } catch (e) {
         showToast(`更新规则失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [cancelPendingConfigSave, showToast]
   );
 
 
@@ -717,6 +745,7 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         showToast(`已添加自定义规则「${nextRule.name}」`);
         return;
       }
+      cancelPendingConfigSave();
       try {
         const rules = await invoke<GuardRuleInfo[]>("create_custom_guard_rule", {
           name,
@@ -724,13 +753,16 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
           decision,
           reason,
         });
-        setStatus((prev) => (prev ? { ...prev, guard_rules: rules } : prev));
+        const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
+        setStatus((prev) =>
+          prev ? { ...prev, guard_rules: rules, ...(freshCfg ? { config: freshCfg } : {}) } : prev
+        );
         showToast(`已添加自定义规则「${name}」`);
       } catch (e) {
         showToast(`添加规则失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [cancelPendingConfigSave, showToast]
   );
 
 
@@ -745,15 +777,19 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         showToast(`已删除规则 ${ruleId}`);
         return;
       }
+      cancelPendingConfigSave();
       try {
         const rules = await invoke<GuardRuleInfo[]>("remove_custom_guard_rule", { ruleId });
-        setStatus((prev) => (prev ? { ...prev, guard_rules: rules } : prev));
+        const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
+        setStatus((prev) =>
+          prev ? { ...prev, guard_rules: rules, ...(freshCfg ? { config: freshCfg } : {}) } : prev
+        );
         showToast(`已删除自定义规则 ${ruleId}`);
       } catch (e) {
         showToast(`删除规则失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [cancelPendingConfigSave, showToast]
   );
 
 
@@ -934,6 +970,8 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         return res;
       }
       if (!IS_TAURI) return null;
+      if (gatewayOpInFlightRef.current) return null;
+      gatewayOpInFlightRef.current = true;
       setRegisteringGateway(true);
       try {
         const res = await invoke<GatewayMigrateResult>("migrate_mcp_gateway_cmd", {
@@ -954,6 +992,7 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         showToast(`${rollback ? "回滚直连" : "迁移至网关"}失败：${String(e)}`, "err");
         return null;
       } finally {
+        gatewayOpInFlightRef.current = false;
         setRegisteringGateway(false);
       }
     },
@@ -1041,18 +1080,21 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
       try {
         await invoke<boolean>("reset_tool_trace_loop_cmd", { cwd: cwd ?? null });
         setLoopAlerts([]);
+        const seq = ++traceSeqRef.current;
         const rep = await invoke<ToolTraceReport>("get_tool_trace_cmd", {
           hours: traceHoursRef.current,
           limit: 40,
         });
-        setToolTrace(rep);
-        setLoopAlerts(rep.loop_alerts ?? []);
+        if (traceSeqRef.current === seq) {
+          setToolTrace(rep);
+          setLoopAlerts(rep.loop_alerts ?? []);
+        }
         showToast("已解除死循环熔断");
       } catch (e) {
         showToast(`解除熔断失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [showToast, traceHoursRef, traceSeqRef]
   );
 
 
@@ -1147,6 +1189,8 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      if (gatewayOpInFlightRef.current) return;
+      gatewayOpInFlightRef.current = true;
       setRegisteringGateway(true);
       try {
         await invoke<McpActionResult[]>("register_mcp_gateway_cmd", {
@@ -1157,14 +1201,16 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
           sourceFilter: null,
         });
         setMcpGateway(next);
+        await refresh(true);
         showToast(agentId === "all" ? "已接入全部支持网关的客户端" : `已接入 ${agentId}`);
       } catch (e) {
         showToast(`接入 MCP 网关失败：${String(e)}`, "err");
       } finally {
+        gatewayOpInFlightRef.current = false;
         setRegisteringGateway(false);
       }
     },
-    [showToast]
+    [refresh, showToast]
   );
 
 
@@ -1364,8 +1410,10 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
   const handleRefreshToolTrace = useCallback(
     async (hours = 24) => {
       traceHoursRef.current = hours;
+      const seq = ++traceSeqRef.current;
       if (IS_DEMO) {
         const mod = await loadDemoData();
+        if (traceSeqRef.current !== seq) return;
         setToolTrace({ ...mod.DEMO_TOOL_TRACE, hours_window: hours });
         showToast("工具调用追踪已刷新");
         return;
@@ -1374,15 +1422,20 @@ export function useSecurityActions(deps: SecurityActionsDeps) {
       setLoadingToolTrace(true);
       try {
         const rep = await invoke<ToolTraceReport>("get_tool_trace_cmd", { hours, limit: 40 });
+        if (traceSeqRef.current !== seq) return;
         setToolTrace(rep);
         setLoopAlerts(rep.loop_alerts ?? []);
       } catch (e) {
-        showToast(`读取工具追踪失败：${String(e)}`, "err");
+        if (traceSeqRef.current === seq) {
+          showToast(`读取工具追踪失败：${String(e)}`, "err");
+        }
       } finally {
-        setLoadingToolTrace(false);
+        if (traceSeqRef.current === seq) {
+          setLoadingToolTrace(false);
+        }
       }
     },
-    [showToast]
+    [showToast, traceHoursRef, traceSeqRef]
   );
 
 

@@ -246,7 +246,7 @@ export function RuntimeInspectorDrawer({
             ) : (
               <button
                 className="btn danger sm"
-                title={`向 PID ${selected.data.pid} 发送 SIGTERM`}
+                title={`终止进程 PID ${selected.data.pid}`}
                 onClick={() => setConfirmDrawerAction("ai-kill")}
               >
                 结束进程

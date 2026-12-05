@@ -235,7 +235,7 @@ export function MenuBarPopover({
       return;
     }
     try {
-      await invoke<boolean>("resolve_approval_request_cmd", {
+      const resolved = await invoke<boolean>("resolve_approval_request_cmd", {
         requestId: req.request_id,
         allow,
         reason: null,
@@ -250,7 +250,13 @@ export function MenuBarPopover({
             }
           : prev
       );
-      flashNotice(allow ? `已放行 · ${req.agent}` : `已拒绝 · ${req.agent}`);
+      flashNotice(
+        resolved
+          ? allow
+            ? `已放行 · ${req.agent}`
+            : `已拒绝 · ${req.agent}`
+          : "该审批请求已过期或已处理"
+      );
       await loadPopover(true);
     } catch (e) {
       flashNotice(`审批处理失败 · ${String(e)}`);

@@ -43,7 +43,7 @@ pub(crate) async fn export_weekly_report(
         };
         let default_name = format!(
             "~/Downloads/cage-weekly-report-{}.{ext}",
-            chrono::Local::now().format("%Y%m%d-%H%M")
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
         );
         let raw_target = out_path
             .map(|s| s.trim().to_string())

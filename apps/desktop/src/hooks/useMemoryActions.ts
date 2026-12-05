@@ -1,4 +1,4 @@
-import { useCallback, useRef, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useRef, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../demoLoader";
 import { IS_DEMO, IS_TAURI, isGlobalMemoryPath } from "../lib/demoDlp";
@@ -27,6 +27,7 @@ import type {
 export interface MemoryActionsDeps {
   status: StatusSnapshot | null;
   selectedProjectPath: string;
+  selectedProjectPathRef: MutableRefObject<string>;
   memoryDetail: ProjectMemoryDetail | null;
   setSelectedProjectPath: Dispatch<SetStateAction<string>>;
   setMemoryDetail: Dispatch<SetStateAction<ProjectMemoryDetail | null>>;
@@ -43,6 +44,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
   const {
     status,
     selectedProjectPath,
+    selectedProjectPathRef,
     memoryDetail,
     setSelectedProjectPath,
     setMemoryDetail,
@@ -56,6 +58,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
   } = deps;
 
   const demoUndoSnapshotsRef = useRef<Record<string, ProjectMemoryDetail>>({});
+  const inFlightRef = useRef<Set<string>>(new Set());
 
   const recomputeDemoDetail = useCallback((d: ProjectMemoryDetail): ProjectMemoryDetail => {
     const active = d.facts.filter((f) => !f.dismissed);
@@ -88,6 +91,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
 
   const handlePinFact = useCallback(
     async (factId: string, pinned: boolean) => {
+      const targetProj = selectedProjectPath;
+      const prevPinned = memoryDetail?.facts.find((f) => f.id === factId)?.pinned ?? !pinned;
       setMemoryDetail((prev) =>
         prev
           ? {
@@ -103,17 +108,33 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       try {
         const msg = await invoke<string>("pin_memory_fact", { factId, pinned });
         showToast(msg);
-        if (selectedProjectPath) await loadProjectMemory(selectedProjectPath);
+        if (targetProj && selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj);
+        }
       } catch (e) {
+        if (selectedProjectPathRef.current === targetProj) {
+          setMemoryDetail((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  facts: prev.facts.map((f) =>
+                    f.id === factId ? { ...f, pinned: prevPinned } : f
+                  ),
+                }
+              : prev
+          );
+        }
         showToast(`操作失败：${String(e)}`, "err");
       }
     },
-    [loadProjectMemory, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail?.facts, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
   const handleDismissFact = useCallback(
     async (factId: string, dismissed: boolean) => {
+      const targetProj = selectedProjectPath;
+      const prevDismissed = memoryDetail?.facts.find((f) => f.id === factId)?.dismissed ?? !dismissed;
       setMemoryDetail((prev) =>
         prev
           ? {
@@ -129,34 +150,55 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       try {
         const msg = await invoke<string>("dismiss_memory_fact", { factId, dismissed });
         showToast(msg);
-        if (selectedProjectPath) await loadProjectMemory(selectedProjectPath);
+        if (targetProj && selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj);
+        }
       } catch (e) {
+        if (selectedProjectPathRef.current === targetProj) {
+          setMemoryDetail((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  facts: prev.facts.map((f) =>
+                    f.id === factId ? { ...f, dismissed: prevDismissed } : f
+                  ),
+                }
+              : prev
+          );
+        }
         showToast(`操作失败：${String(e)}`, "err");
       }
     },
-    [loadProjectMemory, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail?.facts, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
   const handleDistillWithLlm = useCallback(async () => {
-    if (!selectedProjectPath) return;
+    const targetProj = selectedProjectPath;
+    if (!targetProj) return;
     if (IS_DEMO) {
       showToast("已展示 AI 深度提炼后的关键记忆", "info");
       return;
     }
+    const opKey = `distill:${targetProj}`;
+    if (inFlightRef.current.has(opKey)) return;
+    inFlightRef.current.add(opKey);
     setDistilling(true);
     try {
       const updated = await invoke<ProjectMemoryDetail>("distill_project_memory", {
-        projectPath: selectedProjectPath,
+        projectPath: targetProj,
       });
-      setMemoryDetail(updated);
+      if (selectedProjectPathRef.current === targetProj) {
+        setMemoryDetail(updated);
+      }
       showToast("AI 深度提炼与语义验真已完成，结果已缓存到本地");
     } catch (e) {
       showToast(`AI 提炼失败：${String(e)}`, "err");
     } finally {
+      inFlightRef.current.delete(opKey);
       setDistilling(false);
     }
-  }, [selectedProjectPath, showToast]);
+  }, [selectedProjectPath, selectedProjectPathRef, showToast]);
 
 
   const handleRemoveMemoryLine = useCallback(
@@ -200,25 +242,26 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         }
         return;
       }
+      const targetProj = selectedProjectPath;
       try {
         const res = await invoke<MemoryLineEditResult>("remove_memory_fact_line", {
           sourcePath,
           lineNumber,
           dryRun,
-          projectPath: selectedProjectPath || null,
+          projectPath: targetProj || null,
           expectedOldLine: expectedOldLine ?? null,
           expectedFileSha256: expectedFileSha256 ?? null,
         });
         showToast(res.message, dryRun ? "info" : "ok", dryRun ? undefined : (res.undo_id ?? undefined));
-        if (!dryRun && selectedProjectPath) {
-          await loadProjectMemory(selectedProjectPath, true);
+        if (!dryRun && targetProj && selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj, true);
           await refresh(true);
         }
       } catch (e) {
         showToast(`删除行失败：${String(e)}`, "err");
       }
     },
-    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -339,9 +382,10 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         );
         return true;
       }
+      const targetProj = selectedProjectPath;
       try {
         const res = await invoke<MemoryMutationResult>("replace_memory_fact_line", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           sourcePath,
           lineNumber,
           newLine,
@@ -351,7 +395,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           expectedFileSha256: expectedFileSha256 ?? null,
         });
         showToast(res.message, "ok", res.undo_id ?? undefined);
-        await loadProjectMemory(selectedProjectPath, true);
+        if (selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj, true);
+        }
         await refresh(true);
         return true;
       } catch (e) {
@@ -359,7 +405,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return false;
       }
     },
-    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -465,9 +511,10 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           message: `已更新 ${loser.source_label}`,
         };
       }
+      const targetProj = selectedProjectPath;
       try {
         const res = await invoke<MemoryMutationResult>("resolve_memory_conflict_cmd", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           winnerFactId,
           loserFactId,
           customReplacement,
@@ -475,7 +522,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         });
         if (!dryRun) {
           showToast(res.message, "ok", res.undo_id ?? undefined);
-          await loadProjectMemory(selectedProjectPath);
+          if (selectedProjectPathRef.current === targetProj) {
+            await loadProjectMemory(targetProj);
+          }
           await refresh(true);
         }
         return res;
@@ -484,7 +533,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return null;
       }
     },
-    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -539,14 +588,17 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         showToast(`已批量修复 ${items.length} 处记忆`, "ok", uid);
         return true;
       }
+      const targetProj = selectedProjectPath;
       try {
         const res = await invoke<MemoryMutationResult>("batch_fix_memory_facts", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           items,
           dryRun: false,
         });
         showToast(res.message, "ok", res.undo_id ?? undefined);
-        await loadProjectMemory(selectedProjectPath);
+        if (selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj);
+        }
         await refresh(true);
         return true;
       } catch (e) {
@@ -554,7 +606,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return false;
       }
     },
-    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -767,24 +819,32 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         showToast(`已写入 ${targetRelPath}`, "ok", uid);
         return true;
       }
+      const targetProj = selectedProjectPath;
+      const opKey = `promote:${targetProj}:${targetRelPath}`;
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<MemoryMutationResult>("promote_memory_fact_to_doc", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           targetRelPath,
           contentLine,
           dismissFactId,
           dryRun: false,
         });
         showToast(res.message, "ok", res.undo_id ?? undefined);
-        await loadProjectMemory(selectedProjectPath);
+        if (selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj);
+        }
         await refresh(true);
         return true;
       } catch (e) {
         showToast(`写入文档失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
-    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -812,20 +872,21 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         }
         return false;
       }
+      const targetProj = selectedProjectPath;
       try {
         const res = await invoke<MemoryMutationResult>("undo_memory_mutation", { undoId });
         showToast(res.message);
-        if (selectedProjectPath) {
-          await loadProjectMemory(selectedProjectPath);
-          await refresh(true);
+        if (targetProj && selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj);
         }
+        await refresh(true);
         return true;
       } catch (e) {
         showToast(`撤销失败：${String(e)}`, "err");
         return false;
       }
     },
-    [loadProjectMemory, memoryDetail, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, memoryDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -926,9 +987,10 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         }
         return { markdown: md, written_path: writeToRepo ? "GRAPH_REPORT.md" : null, message: "ok" };
       }
+      const targetProj = selectedProjectPath;
       try {
         const res = await invoke<GraphReportExportResult>("export_project_graph_report", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           writeToRepo,
         });
         if (!writeToRepo) {
@@ -936,7 +998,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           showToast("已复制图谱报告");
         } else {
           showToast(res.message);
-          loadProjectMemory(selectedProjectPath);
+          if (selectedProjectPathRef.current === targetProj) {
+            loadProjectMemory(targetProj);
+          }
         }
         return res;
       } catch (e) {
@@ -944,7 +1008,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return null;
       }
     },
-    [selectedProjectPath, showToast, loadProjectMemory]
+    [selectedProjectPath, selectedProjectPathRef, showToast, loadProjectMemory]
   );
 
 
@@ -1109,56 +1173,71 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         showToast(`已从 ${canonicalRelPath ?? "AGENTS.md"} 同步 ${targetIds.length} 份规则文件`);
         return true;
       }
+      const targetProj = selectedProjectPath;
+      const opKey = `rule-sync:${targetProj}`;
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<MemoryMutationResult>("apply_rule_sync", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           canonicalRelPath,
           targetIds,
           dryRun,
         });
         showToast(res.message, "ok", res.undo_id ?? undefined);
-        await loadProjectMemory(selectedProjectPath);
+        if (selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj);
+        }
         await refresh(true);
         return true;
       } catch (e) {
         showToast(`规则同步失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
-    [loadProjectMemory, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
   const handleToggleGitHook = useCallback(
     async (install: boolean) => {
-      if (!selectedProjectPath) return;
+      const targetProj = selectedProjectPath;
+      if (!targetProj) return;
       if (IS_DEMO) {
         setGitHookStatus((prev) => (prev ? { ...prev, installed: install } : prev));
         showToast(install ? "已安装 post-commit 自动刷新钩子" : "已移除 post-commit 钩子");
         return;
       }
+      const opKey = `git-hook:${targetProj}`;
+      if (inFlightRef.current.has(opKey)) return;
+      inFlightRef.current.add(opKey);
       setTogglingGitHook(true);
       try {
         const res = install
           ? await invoke<MemoryGitHookResult>("install_memory_git_hook", {
-              projectPath: selectedProjectPath,
+              projectPath: targetProj,
               dryRun: false,
             })
           : await invoke<MemoryGitHookResult>("uninstall_memory_git_hook", {
-              projectPath: selectedProjectPath,
+              projectPath: targetProj,
             });
         showToast(res.message);
         const st = await invoke<MemoryGitHookStatus>("get_memory_git_hook_status", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
         });
-        setGitHookStatus(st);
+        if (selectedProjectPathRef.current === targetProj) {
+          setGitHookStatus(st);
+        }
       } catch (e) {
         showToast(`操作 Git 钩子失败：${String(e)}`, "err");
       } finally {
+        inFlightRef.current.delete(opKey);
         setTogglingGitHook(false);
       }
     },
-    [selectedProjectPath, showToast]
+    [selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -1239,16 +1318,19 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         showToast(`已写入 ${targetRelPath} 并同步至全 Agent`);
         return true;
       }
+      const targetProj = selectedProjectPath;
       try {
         const res = await invoke<CandidateApproveResult>("approve_project_memory_candidate", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           candidateId,
           targetRelPath,
           contentLine,
           alsoSyncAll,
         });
         showToast(res.message, "ok", res.undo_id ?? undefined);
-        await loadProjectMemory(selectedProjectPath);
+        if (selectedProjectPathRef.current === targetProj) {
+          await loadProjectMemory(targetProj);
+        }
         await refresh(true);
         return true;
       } catch (e) {
@@ -1256,7 +1338,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return false;
       }
     },
-    [loadProjectMemory, refresh, selectedProjectPath, showToast]
+    [loadProjectMemory, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 

@@ -1,4 +1,4 @@
-import { useCallback, useMemo, type Dispatch, type SetStateAction, type MutableRefObject } from "react";
+import { useCallback, useMemo, useRef, type Dispatch, type SetStateAction, type MutableRefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../demoLoader";
 import { IS_DEMO, IS_TAURI } from "../lib/demoDlp";
@@ -31,6 +31,7 @@ export interface BillingSettingsActionsDeps {
   allCostReport: CostReport | null;
   configSaveTimer: MutableRefObject<number | null>;
   configWriteSeqRef: MutableRefObject<number>;
+  cancelPendingConfigSave: () => void;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCostWindow: Dispatch<SetStateAction<string>>;
   setAllCostReport: Dispatch<SetStateAction<CostReport | null>>;
@@ -53,6 +54,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     allCostReport,
     configSaveTimer,
     configWriteSeqRef,
+    cancelPendingConfigSave,
     setStatus,
     setCostWindow,
     setAllCostReport,
@@ -67,6 +69,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     refresh,
     showToast,
   } = deps;
+
+  const allCostSeqRef = useRef(0);
+  const inFlightRef = useRef<Set<string>>(new Set());
 
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
@@ -118,6 +123,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      const opKey = dryRun ? "install-update:dry" : "install-update:apply";
+      if (inFlightRef.current.has(opKey)) return;
+      inFlightRef.current.add(opKey);
       setInstallingUpdate(true);
       try {
         const res = await invoke<AppUpdateInstallResult>("install_app_update", { dryRun });
@@ -125,6 +133,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       } catch (e) {
         showToast(`更新失败：${String(e)}`, "err");
       } finally {
+        inFlightRef.current.delete(opKey);
         setInstallingUpdate(false);
       }
     },
@@ -173,10 +182,12 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
 
   const handleWindowChange = useCallback(
     async (win: string) => {
+      const seq = ++allCostSeqRef.current;
       setCostWindow(win);
       if (win === "all") {
         if (IS_DEMO) {
           const mod = await loadDemoData();
+          if (allCostSeqRef.current !== seq) return;
           setAllCostReport(mod.DEMO_COST_ALL);
           return;
         }
@@ -184,11 +195,16 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
           setLoadingAllCost(true);
           try {
             const allCost = await invoke<CostReport>("get_cost", { days: null });
+            if (allCostSeqRef.current !== seq) return;
             setAllCostReport(allCost);
           } catch (e) {
-            showToast(`读取全部历史失败：${String(e)}`, "err");
+            if (allCostSeqRef.current === seq) {
+              showToast(`读取全部历史失败：${String(e)}`, "err");
+            }
           } finally {
-            setLoadingAllCost(false);
+            if (allCostSeqRef.current === seq) {
+              setLoadingAllCost(false);
+            }
           }
         }
       }
@@ -201,7 +217,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     async (format: "csv" | "json") => {
       if (!IS_TAURI || IS_DEMO) return;
       const win = costWindow === "all" ? "all" : `${costWindow}d`;
-      const stamp = new Date().toISOString().slice(0, 10);
+      const now = new Date();
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
       const outputPath = `~/Downloads/cage-cost-${win}-${stamp}.${format}`;
       try {
         const res = await invoke<CostExportResult>("export_cost_report", {
@@ -226,6 +244,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       if (configSaveTimer.current) window.clearTimeout(configSaveTimer.current);
       if (IS_DEMO) {
         configSaveTimer.current = window.setTimeout(() => {
+          configSaveTimer.current = null;
           if (configWriteSeqRef.current === seq) {
             showToast("已更新偏好配置");
           }
@@ -233,6 +252,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       configSaveTimer.current = window.setTimeout(async () => {
+        configSaveTimer.current = null;
         try {
           const saved = await invoke<CageConfig>("update_config", { config: next });
           if (configWriteSeqRef.current === seq) {
@@ -242,6 +262,13 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         } catch (e) {
           if (configWriteSeqRef.current === seq) {
             showToast(`保存配置失败：${String(e)}`, "err");
+            invoke<CageConfig>("get_config")
+              .then((fresh) => {
+                if (configWriteSeqRef.current === seq) {
+                  setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
+                }
+              })
+              .catch(() => {});
           }
         }
       }, 350);
@@ -298,12 +325,17 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         );
         return;
       }
+      const opKey = dryRun ? "clean-caches:dry" : "clean-caches:apply";
+      if (inFlightRef.current.has(opKey)) return;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<CleanResult>("clean_dev_caches", { ids, dryRun });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`缓存清理失败：${String(e)}`, "err");
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -338,6 +370,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      cancelPendingConfigSave();
       try {
         const cfg = await invoke<CageConfig>("upsert_model_pricing_override", {
           overrideEntry: entry,
@@ -349,7 +382,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         showToast(`保存定价失败：${String(e)}`, "err");
       }
     },
-    [refresh, showToast]
+    [cancelPendingConfigSave, refresh, showToast]
   );
 
 
@@ -373,6 +406,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      cancelPendingConfigSave();
       try {
         const cfg = await invoke<CageConfig>("delete_model_pricing_override", { modelPattern });
         setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
@@ -382,7 +416,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         showToast(`删除定价失败：${String(e)}`, "err");
       }
     },
-    [refresh, showToast]
+    [cancelPendingConfigSave, refresh, showToast]
   );
 
 
@@ -452,6 +486,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         };
       }
       if (!IS_TAURI) return null;
+      cancelPendingConfigSave();
       try {
         const res = await invoke<LocalImportResult>("import_local_llm_sources", { picks });
         setStatus((prev) => (prev ? { ...prev, config: res.config } : prev));
@@ -467,7 +502,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return null;
       }
     },
-    [showToast, status]
+    [cancelPendingConfigSave, showToast, status]
   );
 
 
@@ -598,7 +633,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         const res = await invoke<WeeklyReportResult>("export_weekly_report", {
           days,
           format,
-          outPath: `~/Downloads/${filename}`,
+          outPath: null,
         });
         showToast(`已保存至 ${res.written_path ?? `~/Downloads/${filename}`} · ${res.summary}`);
       } catch (e) {

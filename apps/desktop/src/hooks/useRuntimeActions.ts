@@ -43,6 +43,7 @@ export interface RuntimeActionsDeps {
   pendingApprovals: PendingApprovalRequest[];
   worktreeRadar: WorktreeRadarReport | null;
   selectedProjectPath: string;
+  cancelPendingConfigSave: () => void;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setOrphans: Dispatch<SetStateAction<OrphanProcess[]>>;
   setAttentionEvents: Dispatch<SetStateAction<AttentionEvent[]>>;
@@ -68,6 +69,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
     pendingApprovals,
     worktreeRadar,
     selectedProjectPath,
+    cancelPendingConfigSave,
     setStatus,
     setOrphans,
     setAttentionEvents,
@@ -87,6 +89,10 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
 
   const demoDiscardedDiffFilesRef = useRef<Record<string, Set<string>>>({});
   const demoCheckpointsRef = useRef<CheckpointItem[] | null>(null);
+  const inFlightOpsRef = useRef<Set<string>>(new Set());
+  const worktreeSeqRef = useRef(0);
+  const sessionSearchSeqRef = useRef(0);
+  const replaySeqRef = useRef(0);
 
   const handleToggleAutostart = useCallback(
     async (enabled: boolean) => {
@@ -139,12 +145,17 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         }
         return;
       }
+      const opKey = dryRun ? `kill-port-dry:${port}` : `kill-port:${port}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<KillResult>("release_port", { port, dryRun, force });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`释放端口失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -202,12 +213,17 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         showToast(`已向 PID ${pid} 发送终止信号`);
         return;
       }
+      const opKey = `kill-pid:${pid}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const msg = await invoke<string>("kill_process_pid", { pid });
         showToast(msg);
         await refresh(true);
       } catch (e) {
         showToast(`终止进程失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -240,6 +256,9 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         showToast(`已清理 ${targets.length} 个孤儿进程`);
         return;
       }
+      const opKey = dryRun ? "cleanup-orphans:dry" : "cleanup-orphans:apply";
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<OrphanCleanupResult>("cleanup_orphan_processes", {
           pids: pids ?? null,
@@ -249,6 +268,8 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`清理孤儿进程失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [orphans, refresh, showToast]
@@ -408,6 +429,9 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         showToast(`已终止会话进程 PID ${pid}`);
         return;
       }
+      const opKey = `kill-session:${pid}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const msg = await invoke<string>("terminate_live_session_cmd", { pid, force: false });
         showToast(msg);
@@ -416,6 +440,8 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
           .catch(() => {});
       } catch (e) {
         showToast(`终止会话失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [showToast]
@@ -519,16 +545,25 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      const opKey = `resolve-approval:${requestId}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
-        await invoke<boolean>("resolve_approval_request_cmd", {
+        const resolved = await invoke<boolean>("resolve_approval_request_cmd", {
           requestId,
           allow,
           reason: reason ?? null,
         });
         setPendingApprovals((prev) => prev.filter((p) => p.request_id !== requestId));
-        showToast(allow ? `已放行 · ${agentLabel}` : `已拒绝 · ${agentLabel}`);
+        if (resolved) {
+          showToast(allow ? `已放行 · ${agentLabel}` : `已拒绝 · ${agentLabel}`);
+        } else {
+          showToast("该审批请求已过期或已处理", "info");
+        }
       } catch (e) {
         showToast(`审批处理失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [pendingApprovals, showToast]
@@ -683,6 +718,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         return true;
       }
       if (!IS_TAURI) return false;
+      cancelPendingConfigSave();
       try {
         const nextCfg = await invoke<CageConfig>("upsert_launch_preset_cmd", { preset });
         setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
@@ -693,7 +729,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         return false;
       }
     },
-    [showToast]
+    [cancelPendingConfigSave, showToast]
   );
 
 
@@ -716,6 +752,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      cancelPendingConfigSave();
       try {
         const nextCfg = await invoke<CageConfig>("delete_launch_preset_cmd", { name });
         setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
@@ -724,14 +761,16 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         showToast(`删除预设失败：${String(e)}`, "err");
       }
     },
-    [showToast]
+    [cancelPendingConfigSave, showToast]
   );
 
 
   const handleRefreshWorktrees = useCallback(
     async (includeBloat: boolean) => {
+      const seq = ++worktreeSeqRef.current;
       if (IS_DEMO) {
         const mod = await loadDemoData();
+        if (worktreeSeqRef.current !== seq) return;
         setWorktreeRadar(mod.DEMO_WORKTREE_RADAR);
         showToast(includeBloat ? "Worktree 缓存诊断已完成" : "Worktree 冲突雷达已刷新");
         return;
@@ -740,6 +779,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
       setLoadingWorktrees(true);
       try {
         const rep = await invoke<WorktreeRadarReport>("scan_worktrees_radar_cmd", { includeBloat });
+        if (worktreeSeqRef.current !== seq) return;
         setWorktreeRadar(rep);
         showToast(
           rep.collision_count > 0
@@ -747,9 +787,13 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
             : `扫描完成 · ${rep.total_worktrees} 个 Worktree 无冲突`
         );
       } catch (e) {
-        showToast(`Worktree 扫描失败：${String(e)}`, "err");
+        if (worktreeSeqRef.current === seq) {
+          showToast(`Worktree 扫描失败：${String(e)}`, "err");
+        }
       } finally {
-        setLoadingWorktrees(false);
+        if (worktreeSeqRef.current === seq) {
+          setLoadingWorktrees(false);
+        }
       }
     },
     [showToast]
@@ -1009,8 +1053,10 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
 
   const handleSearchSessions = useCallback(
     async (query: string, agent?: string, days?: number) => {
+      const seq = ++sessionSearchSeqRef.current;
       if (IS_DEMO) {
         const mod = await loadDemoData();
+        if (sessionSearchSeqRef.current !== seq) return;
         const q = query.trim().toLowerCase();
         const filtered = mod.DEMO_SESSION_SEARCH.hits.filter((h) => {
           if (agent && h.agent_id !== agent) return false;
@@ -1039,11 +1085,16 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
           days: days ?? null,
           limit: 40,
         });
+        if (sessionSearchSeqRef.current !== seq) return;
         setSessionSearch(rep);
       } catch (e) {
-        showToast(`检索历史会话失败：${String(e)}`, "err");
+        if (sessionSearchSeqRef.current === seq) {
+          showToast(`检索历史会话失败：${String(e)}`, "err");
+        }
       } finally {
-        setSearchingSessions(false);
+        if (sessionSearchSeqRef.current === seq) {
+          setSearchingSessions(false);
+        }
       }
     },
     [showToast]
@@ -1053,8 +1104,10 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
   const handleReplaySession = useCallback(
     async (sessionRef: string, redact = true, anonymizePaths = false) => {
       if (!sessionRef) return;
+      const seq = ++replaySeqRef.current;
       if (IS_DEMO) {
         const mod = await loadDemoData();
+        if (replaySeqRef.current !== seq) return;
         setActiveReplay({
           ...mod.DEMO_SESSION_REPLAY,
           session_id: sessionRef.includes("/") ? mod.DEMO_SESSION_REPLAY.session_id : sessionRef,
@@ -1071,11 +1124,16 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
           anonymizePaths,
           limit: 150,
         });
+        if (replaySeqRef.current !== seq) return;
         setActiveReplay(rep);
       } catch (e) {
-        showToast(`加载会话回放失败：${String(e)}`, "err");
+        if (replaySeqRef.current === seq) {
+          showToast(`加载会话回放失败：${String(e)}`, "err");
+        }
       } finally {
-        setLoadingReplay(false);
+        if (replaySeqRef.current === seq) {
+          setLoadingReplay(false);
+        }
       }
     },
     [showToast]
@@ -1116,7 +1174,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
           format,
           redact,
           anonymizePaths,
-          outPath: `~/Downloads/${filename}`,
+          outPath: null,
         });
         showToast(`已导出至 ${res.written_path ?? filename}`);
       } catch (e) {
@@ -1240,7 +1298,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
           safety_checkpoint_id: "pre-restore-demo",
           restored_files: files.length > 0 ? files : ["crates/crawler/src/scheduler.rs"],
           removed_files: [],
-          message: "已回滚并自动保存 pre-restore 安全快照",
+          message: "已回滚并自动保存恢复前快照",
         };
         showToast(res.message);
         return res;
@@ -1283,6 +1341,9 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
         return res;
       }
       if (!IS_TAURI) return null;
+      const opKey = `prune-checkpoints:${repoPath}`;
+      if (inFlightOpsRef.current.has(opKey)) return null;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<CheckpointPruneResult>("prune_checkpoints_cmd", {
           repoPath,
@@ -1294,6 +1355,8 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
       } catch (e) {
         showToast(`清理快照失败：${String(e)}`, "err");
         return null;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [showToast]
@@ -1311,7 +1374,7 @@ export function useRuntimeActions(deps: RuntimeActionsDeps) {
       setView("runtime");
       return;
     }
-    await handleCreateCheckpoint(repo, "loop-alert 自动安全点");
+    await handleCreateCheckpoint(repo, "循环告警自动快照");
   }, [handleCreateCheckpoint, liveSessions?.sessions, status?.memory_overview.projects]);
 
 

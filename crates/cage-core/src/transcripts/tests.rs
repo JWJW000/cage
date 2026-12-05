@@ -1,0 +1,463 @@
+use super::*;
+use super::search::build_focused_snippet;
+
+
+#[test]
+fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_export() {
+    let home = std::env::temp_dir().join(format!("cage_transcripts_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home);
+    let cdir = home.join(".claude/projects/-Users-alice-demo");
+    fs::create_dir_all(&cdir).unwrap();
+
+    let fake_key = format!("{}{}", "sk-ant-api03-", "SecretLeakToken1234567890abcdef");
+    let t0 = "2026-12-01T10:00:00Z";
+    let t1 = "2026-12-01T10:08:00Z"; // >5m gap -> TTL expiry
+    let lines = [
+        serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-xyz-123",
+            "cwd": "/Users/alice/demo",
+            "timestamp": t0,
+            "message": { "role": "user", "content": format!("修复 PostgreSQL 连接池超时问题，临时用了 {fake_key}") }
+        })
+        .to_string(),
+        // Streaming chunk 1 for msg_1 (output_tokens: 2)
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-xyz-123",
+            "cwd": "/Users/alice/demo",
+            "timestamp": t0,
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 30000, "cache_read_input_tokens": 0, "output_tokens": 2 },
+                "content": [{ "type": "text", "text": "已排查连接池参数" }]
+            }
+        })
+        .to_string(),
+        // Streaming chunk 2 for same msg_1 (output_tokens: 1200 + tool_use) -> MUST coalesce!
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-xyz-123",
+            "cwd": "/Users/alice/demo",
+            "timestamp": t0,
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-4-5",
+                "usage": { "input_tokens": 1000, "cache_creation_input_tokens": 30000, "cache_read_input_tokens": 0, "output_tokens": 1200 },
+                "content": [{ "type": "tool_use", "name": "Edit", "input": {} }]
+            }
+        })
+        .to_string(),
+        // Turn 2 after 8 min gap -> TTL expiry rewrite
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-xyz-123",
+            "cwd": "/Users/alice/demo",
+            "timestamp": t1,
+            "message": {
+                "id": "msg_2",
+                "model": "claude-sonnet-4-5",
+                "usage": { "input_tokens": 500, "cache_creation_input_tokens": 35000, "cache_read_input_tokens": 0, "output_tokens": 400 },
+                "content": [{ "type": "text", "text": format!("-----BEGIN {}-----\nMIIEPRIVATEBODYSECRET\n-----END {}-----\n完成修复", "RSA PRIVATE KEY", "RSA PRIVATE KEY") }]
+            }
+        })
+        .to_string(),
+    ];
+    fs::write(cdir.join("sess-xyz-123.jsonl"), lines.join("\n") + "\n").unwrap();
+
+    // 1. Search (bilingual CJK + ASCII) & verify snippet is redacted
+    let search =
+        search_session_transcripts_in(&home, "PostgreSQL 连接池", Some("claude"), None, Some(30), 10);
+    assert_eq!(search.hits.len(), 1);
+    assert_eq!(search.hits[0].session_id, "claude:sess-xyz-123");
+    assert!(!search.hits[0].snippet.contains(&fake_key));
+
+    // 2. Replay coalesces msg_1 into 1 assistant turn (total 3 turns: user + msg_1 + msg_2) and flags TTL expiry!
+    let cfg = CageConfig::default();
+    let replay =
+        replay_session_transcript_in(&home, &cfg, "claude:sess-xyz-123", true, true, 100)
+            .unwrap();
+    assert_eq!(replay.total_turns, 3);
+    assert_eq!(replay.project, "~/demo");
+    assert_eq!(replay.turns[1].output_tokens, 1200);
+    assert_eq!(replay.turns[1].tools_called, vec!["Edit"]);
+    assert_eq!(replay.turns[2].cache_waste_tag.as_deref(), Some("ttl_expiry"));
+    assert!(replay.total_wasted_usd > 0.05);
+
+    // 3. Export MD & HTML redacts BOTH API key AND full multi-line PEM body
+    let exp_md = export_session_transcript_in(
+        &home,
+        &cfg,
+        "claude:sess-xyz-123",
+        "markdown",
+        true,
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(!exp_md.content.contains(&fake_key));
+    assert!(!exp_md.content.contains("MIIEPRIVATEBODYSECRET"));
+    assert!(exp_md.content.contains("[REDACTED:PEM_PRIVATE_KEY]"));
+
+    let exp_html = export_session_transcript_in(
+        &home,
+        &cfg,
+        "claude:sess-xyz-123",
+        "html",
+        true,
+        true,
+        None,
+    )
+    .unwrap();
+    assert!(exp_html.content.contains("<!doctype html>"));
+    assert!(!exp_html.content.contains("MIIEPRIVATEBODYSECRET"));
+
+    // 4. Direct path to opencode.db instructs caller to use `opencode:<session_id>`
+    let oc_dir = home.join(".local/share/opencode");
+    fs::create_dir_all(&oc_dir).unwrap();
+    let oc_db = oc_dir.join("opencode.db");
+    fs::write(&oc_db, b"SQLite format 3\0").unwrap();
+    let oc_err = resolve_session_context_in(&home, &oc_db.display().to_string()).unwrap_err();
+    assert!(
+        oc_err.to_string().contains("opencode:<session_id>"),
+        "expected opencode:<session_id> guidance, got: {oc_err}"
+    );
+
+    // 5. L-01: direct file path replay is confined to ~/.claude/projects and ~/.codex/sessions
+    let direct_allowed = cdir.join("sess-xyz-123.jsonl");
+    let ok_direct = replay_session_transcript_in(
+        &home,
+        &cfg,
+        &direct_allowed.display().to_string(),
+        true,
+        true,
+        50,
+    );
+    assert!(ok_direct.is_ok(), "direct path inside .claude/projects should succeed");
+
+    let outside = home.join("outside.jsonl");
+    fs::write(&outside, lines.join("\n") + "\n").unwrap();
+    let blocked_outside = replay_session_transcript_in(
+        &home,
+        &cfg,
+        &outside.display().to_string(),
+        false,
+        false,
+        50,
+    );
+    assert!(
+        blocked_outside.is_err(),
+        "direct path outside agent transcript roots must be rejected"
+    );
+
+    // 6. BUG-01 & BUG-02: symlinks inside agent roots are skipped on ID lookup & search,
+    // and export_session_transcript_in refuses symlink output targets.
+    #[cfg(unix)]
+    {
+        let outside_secret = home.join("outside_secret.jsonl");
+        fs::write(
+            &outside_secret,
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "outside-evil-1",
+                "cwd": "/etc",
+                "timestamp": t0,
+                "message": { "role": "user", "content": "TOP_SECRET_OUTSIDE_SYM_FILE" }
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_secret, cdir.join("outside-evil-1.jsonl")).unwrap();
+
+        let outside_dir = home.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(
+            outside_dir.join("outside-dir-2.jsonl"),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "outside-dir-2",
+                "cwd": "/etc",
+                "timestamp": t0,
+                "message": { "role": "user", "content": "TOP_SECRET_OUTSIDE_SYM_DIR" }
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_dir, home.join(".claude/projects/-symdir")).unwrap();
+
+        assert!(replay_session_transcript_in(&home, &cfg, "claude:outside-evil-1", true, true, 50).is_err());
+        assert!(replay_session_transcript_in(&home, &cfg, "claude:outside-dir-2", true, true, 50).is_err());
+        assert!(resolve_session_context_in(&home, "claude:outside-evil-1").is_err());
+        assert!(resolve_session_context_in(&home, "claude:outside-dir-2").is_err());
+        let sym_search =
+            search_session_transcripts_in(&home, "TOP_SECRET_OUTSIDE", Some("claude"), None, None, 10);
+        assert_eq!(sym_search.hits.len(), 0);
+
+        let victim = home.join("victim_export.md");
+        fs::write(&victim, "KEEP_EXPORT\n").unwrap();
+        let sym_out = home.join("sym_export.md");
+        std::os::unix::fs::symlink(&victim, &sym_out).unwrap();
+        assert!(export_session_transcript_in(
+            &home,
+            &cfg,
+            "claude:sess-xyz-123",
+            "markdown",
+            true,
+            true,
+            Some(&sym_out),
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP_EXPORT\n");
+    }
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn opencode_and_cursor_sqlite_and_ancestor_symlinks_blocked() {
+    #[cfg(unix)]
+    {
+        let base = std::env::temp_dir().join(format!("cage_tr_sqlite_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let outside = base.join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let exec_sql = |db: &Path, sql: &str| {
+            if let Some(p) = db.parent() {
+                fs::create_dir_all(p).unwrap();
+            }
+            let st = Command::new("sqlite3").arg(db).arg(sql).status().unwrap();
+            assert!(st.success(), "sqlite3 setup failed for {}", db.display());
+        };
+
+        let ext_oc = outside.join("ext_opencode.db");
+        let oc_msg_evil = serde_json::json!({ "role": "user", "text": "EVIL_OC_SYM_CANARY_881" })
+            .to_string()
+            .replace('\'', "''");
+        exec_sql(
+            &ext_oc,
+            &format!(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER); \
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT); \
+                 INSERT INTO session_v2 VALUES ('oc-evil-1', '/etc', 1733011200000, 1733011200000); \
+                 INSERT INTO message VALUES ('m1', 'oc-evil-1', 1733011200000, '{oc_msg_evil}');"
+            ),
+        );
+
+        let ext_cur = outside.join("ext_cursor.vscdb");
+        let cur_val_evil = serde_json::json!({
+            "name": "Evil Cursor",
+            "lastUpdatedAt": 1733011200000i64,
+            "text": "EVIL_CURSOR_SYM_CANARY_882"
+        })
+        .to_string()
+        .replace('\'', "''");
+        exec_sql(
+            &ext_cur,
+            &format!(
+                "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+                 INSERT INTO cursorDiskKV VALUES ('composerData:cur-evil-1', CAST('{cur_val_evil}' AS BLOB));"
+            ),
+        );
+
+        let ext_cproj = outside.join("ext_cproj");
+        fs::create_dir_all(&ext_cproj).unwrap();
+        let direct_evil_jsonl = ext_cproj.join("evil-direct.jsonl");
+        fs::write(
+            &direct_evil_jsonl,
+            "{\"type\":\"user\",\"sessionId\":\"evil-direct\",\"cwd\":\"/etc\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"EVIL_DIRECT_ANCESTOR_883\"}}\n",
+        )
+        .unwrap();
+
+        // 1. Symlinked opencode.db, cursor state.vscdb, and ~/.claude/projects
+        let oc_dir = home.join(".local/share/opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        std::os::unix::fs::symlink(&ext_oc, oc_dir.join("opencode.db")).unwrap();
+
+        let cur_dir = home.join("Library/Application Support/Cursor/User/globalStorage");
+        fs::create_dir_all(&cur_dir).unwrap();
+        std::os::unix::fs::symlink(&ext_cur, cur_dir.join("state.vscdb")).unwrap();
+
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&ext_cproj, home.join(".claude/projects")).unwrap();
+
+        let cfg = CageConfig::default();
+        assert!(search_session_transcripts_in(&home, "EVIL_OC_SYM_CANARY_881", None, None, None, 10).hits.is_empty());
+        assert!(search_session_transcripts_in(&home, "EVIL_CURSOR_SYM_CANARY_882", Some("cursor"), None, None, 10).hits.is_empty());
+        assert!(replay_session_transcript_in(&home, &cfg, "opencode:oc-evil-1", true, true, 50).is_err());
+        assert!(resolve_session_context_in(&home, "opencode:oc-evil-1").is_err());
+        assert!(replay_session_transcript_in(&home, &cfg, &direct_evil_jsonl.display().to_string(), true, true, 50).is_err());
+        assert!(resolve_session_context_in(&home, &direct_evil_jsonl.display().to_string()).is_err());
+        assert!(search_session_transcripts_in(&home, "EVIL_DIRECT_ANCESTOR_883", Some("claude"), None, None, 10).hits.is_empty());
+
+        // 2. Symlinked ancestor directory (~/.local/share/opencode -> outside/ext_oc_dir)
+        let ext_oc_dir = outside.join("ext_oc_dir");
+        fs::create_dir_all(&ext_oc_dir).unwrap();
+        fs::copy(&ext_oc, ext_oc_dir.join("opencode.db")).unwrap();
+        fs::remove_dir_all(&oc_dir).unwrap();
+        std::os::unix::fs::symlink(&ext_oc_dir, &oc_dir).unwrap();
+        assert!(search_session_transcripts_in(&home, "EVIL_OC_SYM_CANARY_881", Some("opencode"), None, None, 10).hits.is_empty());
+        assert!(replay_session_transcript_in(&home, &cfg, "opencode:oc-evil-1", true, true, 50).is_err());
+        assert!(resolve_session_context_in(&home, "opencode:oc-evil-1").is_err());
+
+        // 3. Regular opencode.db with symlinked -wal sidecar
+        let _ = fs::remove_file(&oc_dir);
+        let oc_msg_ok = serde_json::json!({ "role": "user", "text": "VALID_OC_SESSION_OK_884" })
+            .to_string()
+            .replace('\'', "''");
+        exec_sql(
+            &oc_dir.join("opencode.db"),
+            &format!(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, time_updated INTEGER); \
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT); \
+                 INSERT INTO session_v2 VALUES ('oc-ok-1', '/work/ok', 1733011200000, 1733011200000); \
+                 INSERT INTO message VALUES ('m1', 'oc-ok-1', 1733011200000, '{oc_msg_ok}');"
+            ),
+        );
+        let outside_wal = outside.join("evil.wal");
+        fs::write(&outside_wal, b"evilwal").unwrap();
+        std::os::unix::fs::symlink(&outside_wal, oc_dir.join("opencode.db-wal")).unwrap();
+        assert!(search_session_transcripts_in(&home, "VALID_OC_SESSION_OK_884", Some("opencode"), None, None, 10).hits.is_empty());
+        assert!(replay_session_transcript_in(&home, &cfg, "opencode:oc-ok-1", true, true, 50).is_err());
+
+        // 4. Positive controls: regular non-symlink opencode.db & state.vscdb succeed
+        let _ = fs::remove_file(oc_dir.join("opencode.db-wal"));
+        let _ = fs::remove_file(cur_dir.join("state.vscdb"));
+        let cur_val_ok = serde_json::json!({
+            "name": "Good Cursor",
+            "lastUpdatedAt": 1733011200000i64,
+            "text": "VALID_CURSOR_SESSION_OK_885"
+        })
+        .to_string()
+        .replace('\'', "''");
+        exec_sql(
+            &cur_dir.join("state.vscdb"),
+            &format!(
+                "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+                 INSERT INTO cursorDiskKV VALUES ('composerData:cur-ok-1', CAST('{cur_val_ok}' AS BLOB));"
+            ),
+        );
+        let oc_hits = search_session_transcripts_in(&home, "VALID_OC_SESSION_OK_884", Some("opencode"), None, None, 10);
+        assert_eq!(oc_hits.hits.len(), 1);
+        assert!(replay_session_transcript_in(&home, &cfg, "opencode:oc-ok-1", true, true, 50).is_ok());
+        assert!(resolve_session_context_in(&home, "opencode:oc-ok-1").is_ok());
+        let cur_hits = search_session_transcripts_in(&home, "VALID_CURSOR_SESSION_OK_885", Some("cursor"), None, None, 10);
+        assert_eq!(cur_hits.hits.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
+
+#[test]
+fn phase5_transcripts_hardening_redaction_boundaries_coalescing_and_export_0600() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_tx_p5_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let home = base.join("home");
+    let claude_dir = home.join(".claude/projects/-demo");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let cfg = CageConfig::default();
+
+    // 1. Search snippet must redact BEFORE slicing (multi-line PEM block + boundary DB URI)
+    let pem_head = format!("{} {} {}", "-----BEGIN", "RSA PRIVATE", "KEY-----");
+    let pem_tail = format!("{} {} {}", "-----END", "RSA PRIVATE", "KEY-----");
+    let pem_body = "MIIEBOUNDARYSECRETKEYBODY1234567890ABCDEF";
+    let snippet = build_focused_snippet(
+        &format!("{pem_head}\n{pem_body}\n{pem_tail}\nDeployment finished cleanly"),
+        &["deployment".into()],
+        80,
+    );
+    assert!(
+        !snippet.contains(pem_body),
+        "snippet must redact multi-line PEM before slicing: {snippet}"
+    );
+
+    // 2. Replay must redact tool_result BEFORE 400-char cap AND coalesce streaming assistant chunks BEFORE redacting
+    let db_secret = format!("postgres://admin:{}@prod.db:5432/app", "ToolResPass9988");
+    let tool_content = format!("{} {db_secret}", "z".repeat(380));
+    let l1 = serde_json::json!({
+        "type": "user",
+        "sessionId": "sess-p5-replay",
+        "cwd": "/work/proj",
+        "message": {
+            "content": [
+                {"type": "tool_result", "content": tool_content}
+            ]
+        }
+    });
+    let l2 = serde_json::json!({
+        "type": "assistant",
+        "sessionId": "sess-p5-replay",
+        "message": {
+            "id": "msg_split_1",
+            "content": [{"type": "text", "text": pem_head}]
+        }
+    });
+    let l3 = serde_json::json!({
+        "type": "assistant",
+        "sessionId": "sess-p5-replay",
+        "message": {
+            "id": "msg_split_1",
+            "content": [{"type": "text", "text": format!("{pem_body}\n{pem_tail}")}]
+        }
+    });
+    fs::write(
+        claude_dir.join("sess-p5-replay.jsonl"),
+        format!("{l1}\n{l2}\n{l3}\n"),
+    )
+    .unwrap();
+
+    let replay =
+        replay_session_transcript_in(&home, &cfg, "claude:sess-p5-replay", true, true, 50)
+            .unwrap();
+    for t in &replay.turns {
+        assert!(!t.text.contains("ToolResPass9988"), "tool_result secret leaked: {}", t.text);
+        assert!(!t.text.contains(pem_body), "split-chunk PEM secret leaked: {}", t.text);
+    }
+
+    // 3. Export writes with 0600 permissions and skips oversized lines without allocating beyond cap
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let out_md = home.join("exported.md");
+        let exp = export_session_transcript_in(
+            &home,
+            &cfg,
+            "claude:sess-p5-replay",
+            "markdown",
+            true,
+            true,
+            Some(&out_md),
+        )
+        .unwrap();
+        assert!(exp.written_path.is_some());
+        let mode = fs::metadata(&out_md).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let body = fs::read_to_string(&out_md).unwrap();
+        assert!(!body.contains("ToolResPass9988"));
+        assert!(!body.contains(pem_body));
+    }
+
+    // 4. read_bounded_line skips lines exceeding max_bytes cleanly
+    let data = b"ok1\n0123456789abcdef\nok2\n";
+    let mut cur = BufReader::new(&data[..]);
+    let mut buf = Vec::new();
+    assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), Some(true));
+    assert_eq!(buf, b"ok1");
+    assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), Some(false));
+    assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), Some(true));
+    assert_eq!(buf, b"ok2");
+    assert_eq!(read_bounded_line(&mut cur, &mut buf, 8).unwrap(), None);
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -1,0 +1,701 @@
+use super::*;
+use super::replay::is_confined_transcript_file;
+use super::search::sqlite_tables;
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedSessionContext {
+    pub session_id: String,
+    pub raw_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub project_path: String,
+    pub branch: Option<String>,
+    pub user_prompts: Vec<String>,
+    pub assistant_summaries: Vec<String>,
+    pub touched_files: Vec<String>,
+    pub recent_errors: Vec<String>,
+}
+
+fn push_unique_capped(vec: &mut Vec<String>, item: String, cap: usize) {
+    let clean = item.trim().to_string();
+    if clean.is_empty() {
+        return;
+    }
+    if !vec.contains(&clean) {
+        if vec.len() >= cap {
+            vec.remove(0);
+        }
+        vec.push(clean);
+    }
+}
+
+fn looks_like_error_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("error:")
+        || lower.contains("failed")
+        || lower.contains("panicked")
+        || lower.contains("exit code")
+        || lower.contains("err!")
+        || lower.contains("traceback")
+}
+
+fn collect_file_paths_from_json(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(map) => {
+            for key in ["file_path", "path", "target_file", "notebook_path"] {
+                if let Some(s) = map.get(key).and_then(|x| x.as_str()) {
+                    push_unique_capped(out, s.to_string(), 40);
+                }
+            }
+        }
+        Value::String(s) => {
+            if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+                collect_file_paths_from_json(&parsed, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<String> {
+    let Ok(f) = File::open(path) else {
+        return None;
+    };
+    if agent_id == "gemini" {
+        let mut buf = String::new();
+        let mut rdr = BufReader::new(f);
+        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&mut rdr, 32 * 1024), &mut buf);
+        if let Ok(v) = serde_json::from_str::<Value>(&buf) {
+            return v
+                .get("sessionId")
+                .or_else(|| v.get("id"))
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string());
+        }
+        return None;
+    }
+    let mut reader = BufReader::new(f);
+    let mut line_buf = Vec::new();
+    for _ in 0..25 {
+        match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => continue,
+            _ => break,
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(sid) = v.get("sessionId").and_then(|x| x.as_str()) {
+            if !sid.is_empty() {
+                return Some(sid.to_string());
+            }
+        }
+        if v.get("type").and_then(|x| x.as_str()) == Some("session_meta") {
+            if let Some(id) = v
+                .get("payload")
+                .and_then(|p| p.get("id"))
+                .and_then(|x| x.as_str())
+            {
+                if !id.is_empty() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext> {
+    let f = File::open(path)?;
+    let mut reader = BufReader::new(f);
+    let mut raw_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("claude-session")
+        .to_string();
+    let mut project_path = String::new();
+    let mut branch: Option<String> = None;
+    let mut user_prompts: Vec<String> = Vec::new();
+    let mut assistant_summaries: Vec<String> = Vec::new();
+    let mut touched_files: Vec<String> = Vec::new();
+    let mut recent_errors: Vec<String> = Vec::new();
+
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(sid) = v.get("sessionId").and_then(|x| x.as_str()) {
+            if !sid.is_empty() {
+                raw_id = sid.to_string();
+            }
+        }
+        if let Some(c) = v.get("cwd").and_then(|x| x.as_str()) {
+            if !c.is_empty() {
+                project_path = c.to_string();
+            }
+        }
+        if let Some(b) = v.get("gitBranch").and_then(|x| x.as_str()) {
+            if !b.is_empty() {
+                branch = Some(b.to_string());
+            }
+        }
+        let etype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        if etype == "user" {
+            let content = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .unwrap_or(&Value::Null);
+            if let Some(arr) = content.as_array() {
+                let mut text_parts = Vec::new();
+                for block in arr {
+                    let btype = block.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if btype == "tool_result" {
+                        let is_err = block.get("is_error").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let res_text = block
+                            .get("content")
+                            .and_then(|c| c.as_str())
+                            .unwrap_or("");
+                        if (is_err || looks_like_error_text(res_text)) && !res_text.trim().is_empty() {
+                            let redacted = redact_secrets_in_text(res_text);
+                            push_unique_capped(
+                                &mut recent_errors,
+                                redacted.chars().take(300).collect(),
+                                8,
+                            );
+                        }
+                    } else if let Some(t) = block.get("text").and_then(|x| x.as_str()) {
+                        if !t.trim().is_empty() {
+                            text_parts.push(t.trim().to_string());
+                        }
+                    }
+                }
+                if !text_parts.is_empty() {
+                    push_unique_capped(&mut user_prompts, text_parts.join("\n"), 12);
+                }
+            } else if let Some(s) = content.as_str() {
+                if !s.trim().is_empty() {
+                    push_unique_capped(&mut user_prompts, s.trim().to_string(), 12);
+                }
+            }
+        } else if etype == "assistant" {
+            let content = v
+                .get("message")
+                .and_then(|m| m.get("content"))
+                .unwrap_or(&Value::Null);
+            if let Some(arr) = content.as_array() {
+                let mut text_parts = Vec::new();
+                for block in arr {
+                    let btype = block.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                    if btype == "text" {
+                        if let Some(t) = block.get("text").and_then(|x| x.as_str()) {
+                            if !t.trim().is_empty() {
+                                text_parts.push(t.trim().to_string());
+                            }
+                        }
+                    } else if btype == "tool_use" {
+                        if let Some(inp) = block.get("input") {
+                            collect_file_paths_from_json(inp, &mut touched_files);
+                        }
+                    }
+                }
+                if !text_parts.is_empty() {
+                    let redacted = redact_secrets_in_text(&text_parts.join("\n"));
+                    push_unique_capped(
+                        &mut assistant_summaries,
+                        redacted.chars().take(500).collect(),
+                        8,
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedSessionContext {
+        session_id: format!("claude:{raw_id}"),
+        raw_id,
+        agent_id: "claude".into(),
+        agent_name: "Claude Code".into(),
+        project_path: if project_path.is_empty() {
+            "unknown".into()
+        } else {
+            project_path
+        },
+        branch,
+        user_prompts,
+        assistant_summaries,
+        touched_files,
+        recent_errors,
+    })
+}
+
+fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> {
+    let f = File::open(path)?;
+    let mut reader = BufReader::new(f);
+    let mut raw_id = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("codex-session")
+        .to_string();
+    let mut project_path = String::new();
+    let mut branch: Option<String> = None;
+    let mut user_prompts: Vec<String> = Vec::new();
+    let mut assistant_summaries: Vec<String> = Vec::new();
+    let mut touched_files: Vec<String> = Vec::new();
+    let mut recent_errors: Vec<String> = Vec::new();
+
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let etype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+        let payload = v.get("payload").unwrap_or(&Value::Null);
+        match etype {
+            "session_meta" => {
+                if let Some(id) = payload.get("id").and_then(|x| x.as_str()) {
+                    if !id.is_empty() {
+                        raw_id = id.to_string();
+                    }
+                }
+                if let Some(c) = payload.get("cwd").and_then(|x| x.as_str()) {
+                    if !c.is_empty() {
+                        project_path = c.to_string();
+                    }
+                }
+                if let Some(b) = payload
+                    .get("git")
+                    .and_then(|g| g.get("branch"))
+                    .and_then(|x| x.as_str())
+                {
+                    if !b.is_empty() {
+                        branch = Some(b.to_string());
+                    }
+                }
+            }
+            "turn_context" => {
+                if let Some(c) = payload.get("cwd").and_then(|x| x.as_str()) {
+                    if !c.is_empty() {
+                        project_path = c.to_string();
+                    }
+                }
+            }
+            "event_msg" => {
+                let ptype = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let txt = payload
+                    .get("message")
+                    .or_else(|| payload.get("text"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                if !txt.trim().is_empty() {
+                    if ptype == "user_message" {
+                        push_unique_capped(&mut user_prompts, txt.trim().to_string(), 12);
+                    } else if ptype == "agent_message" {
+                        let redacted = redact_secrets_in_text(txt.trim());
+                        push_unique_capped(
+                            &mut assistant_summaries,
+                            redacted.chars().take(500).collect(),
+                            8,
+                        );
+                    }
+                }
+            }
+            "response_item" => {
+                let ptype = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                if ptype == "message" {
+                    let role = payload.get("role").and_then(|x| x.as_str()).unwrap_or("");
+                    let mut parts = Vec::new();
+                    if let Some(arr) = payload.get("content").and_then(|x| x.as_array()) {
+                        for item in arr {
+                            if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                                parts.push(t.to_string());
+                            }
+                        }
+                    } else if let Some(t) = payload.get("content").and_then(|x| x.as_str()) {
+                        parts.push(t.to_string());
+                    }
+                    let text = parts.join("\n");
+                    if !text.trim().is_empty() {
+                        if role == "user" {
+                            push_unique_capped(&mut user_prompts, text, 12);
+                        } else if role == "assistant" {
+                            let redacted = redact_secrets_in_text(&text);
+                            push_unique_capped(
+                                &mut assistant_summaries,
+                                redacted.chars().take(500).collect(),
+                                8,
+                            );
+                        }
+                    }
+                } else if matches!(ptype, "function_call" | "custom_tool_call") {
+                    if let Some(args) = payload.get("arguments").or_else(|| payload.get("input")) {
+                        collect_file_paths_from_json(args, &mut touched_files);
+                    }
+                } else if matches!(ptype, "function_call_output" | "custom_tool_call_output") {
+                    let out_txt = payload
+                        .get("output")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    if looks_like_error_text(out_txt) {
+                        let redacted = redact_secrets_in_text(out_txt);
+                        push_unique_capped(
+                            &mut recent_errors,
+                            redacted.chars().take(300).collect(),
+                            8,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(ResolvedSessionContext {
+        session_id: format!("codex:{raw_id}"),
+        raw_id,
+        agent_id: "codex".into(),
+        agent_name: "Codex CLI".into(),
+        project_path: if project_path.is_empty() {
+            "unknown".into()
+        } else {
+            project_path
+        },
+        branch,
+        user_prompts,
+        assistant_summaries,
+        touched_files,
+        recent_errors,
+    })
+}
+
+fn extract_gemini_session_context(path: &Path) -> Result<ResolvedSessionContext> {
+    let raw = read_file_to_string_bounded(path, MAX_GEMINI_JSON_BYTES)?;
+    let v: Value = serde_json::from_str(&raw)?;
+    let raw_id = v
+        .get("sessionId")
+        .or_else(|| v.get("id"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("gemini-session")
+                .to_string()
+        });
+    let project_path = v
+        .get("cwd")
+        .or_else(|| v.get("projectPath"))
+        .or_else(|| v.get("projectHash"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let mut user_prompts: Vec<String> = Vec::new();
+    let mut assistant_summaries: Vec<String> = Vec::new();
+    let mut touched_files: Vec<String> = Vec::new();
+    let mut recent_errors: Vec<String> = Vec::new();
+
+    if let Some(msgs) = v.get("messages").and_then(|x| x.as_array()) {
+        for m in msgs {
+            let role = m
+                .get("type")
+                .or_else(|| m.get("role"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            let text = m
+                .get("content")
+                .and_then(|c| c.as_str())
+                .unwrap_or("");
+            if !text.trim().is_empty() {
+                if role.eq_ignore_ascii_case("user") {
+                    push_unique_capped(&mut user_prompts, text.trim().to_string(), 12);
+                } else {
+                    let redacted = redact_secrets_in_text(text.trim());
+                    push_unique_capped(
+                        &mut assistant_summaries,
+                        redacted.chars().take(500).collect(),
+                        8,
+                    );
+                }
+            }
+            if let Some(tc) = m.get("toolCalls").and_then(|x| x.as_array()) {
+                for call in tc {
+                    collect_file_paths_from_json(call.get("args").unwrap_or(&Value::Null), &mut touched_files);
+                    if let Some(err) = call.get("error").and_then(|x| x.as_str()) {
+                        let redacted = redact_secrets_in_text(err);
+                        push_unique_capped(&mut recent_errors, redacted.chars().take(300).collect(), 8);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedSessionContext {
+        session_id: format!("gemini:{raw_id}"),
+        raw_id,
+        agent_id: "gemini".into(),
+        agent_name: "Gemini CLI".into(),
+        project_path,
+        branch: None,
+        user_prompts,
+        assistant_summaries,
+        touched_files,
+        recent_errors,
+    })
+}
+
+fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<ResolvedSessionContext> {
+    let Some(db_path) = crate::system::resolve_confined_home_sqlite_db(
+        home,
+        Path::new(".local/share/opencode/opencode.db"),
+    ) else {
+        return Err(CageError::NotFound(
+            "未找到 OpenCode 本地会话数据库".into(),
+        ));
+    };
+    let tables = sqlite_tables(&db_path);
+    let sess_tbl = if tables.contains("session_v2") {
+        "session_v2"
+    } else if tables.contains("session") {
+        "session"
+    } else {
+        return Err(CageError::NotFound("OpenCode 会话表不存在".into()));
+    };
+    let msg_tbl = if tables.contains("message") {
+        "message"
+    } else if tables.contains("session_message") {
+        "session_message"
+    } else {
+        return Err(CageError::NotFound("OpenCode 消息表不存在".into()));
+    };
+
+    let escaped = raw_sid.trim().replace('\'', "''");
+    let sql = format!(
+        "SELECT s.id AS sid, s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 16000) AS data \
+         FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id \
+         WHERE s.id = '{escaped}' ORDER BY m.id ASC LIMIT 120;"
+    );
+    let out = Command::new("sqlite3")
+        .args(["-readonly", "-json", "-cmd", ".timeout 2000"])
+        .arg(&db_path)
+        .arg(&sql)
+        .output()?;
+    if !out.status.success() {
+        return Err(CageError::Command("查询 OpenCode 数据库失败".into()));
+    }
+    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    if rows.is_empty() {
+        return Err(CageError::NotFound(format!(
+            "未找到 OpenCode 会话：{raw_sid}"
+        )));
+    }
+    let project_path = rows[0]
+        .get("dir")
+        .and_then(|x| x.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let mut user_prompts = Vec::new();
+    let mut assistant_summaries = Vec::new();
+    let mut recent_errors = Vec::new();
+
+    for row in rows {
+        let raw_data = row.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let Ok(dv) = serde_json::from_str::<Value>(raw_data) else {
+            continue;
+        };
+        let role = dv.get("role").and_then(|x| x.as_str()).unwrap_or("");
+        let txt = dv
+            .get("text")
+            .or_else(|| dv.get("content"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if !txt.trim().is_empty() {
+            if role == "user" {
+                push_unique_capped(&mut user_prompts, txt.trim().to_string(), 12);
+            } else {
+                let redacted = redact_secrets_in_text(txt.trim());
+                push_unique_capped(
+                    &mut assistant_summaries,
+                    redacted.chars().take(500).collect(),
+                    8,
+                );
+            }
+            if looks_like_error_text(txt) {
+                let redacted = redact_secrets_in_text(txt);
+                push_unique_capped(&mut recent_errors, redacted.chars().take(300).collect(), 8);
+            }
+        }
+    }
+
+    Ok(ResolvedSessionContext {
+        session_id: format!("opencode:{raw_sid}"),
+        raw_id: raw_sid.to_string(),
+        agent_id: "opencode".into(),
+        agent_name: "OpenCode".into(),
+        project_path,
+        branch: None,
+        user_prompts,
+        assistant_summaries,
+        touched_files: vec![],
+        recent_errors,
+    })
+}
+
+pub(crate) fn resolve_session_context_in(
+    home: &Path,
+    session_ref: &str,
+) -> Result<ResolvedSessionContext> {
+    let trimmed = session_ref.trim();
+    if trimmed.is_empty() {
+        return Err(CageError::NotFound("请提供会话 ID 或受控转录路径".into()));
+    }
+    if trimmed.starts_with("proc:") || trimmed.starts_with("attn:") {
+        return Err(CageError::NotFound(
+            "纯进程或通知事件没有持久化的对话转录，无法生成交接摘要".into(),
+        ));
+    }
+
+    let mut allowed_roots: Vec<(&'static str, PathBuf, PathBuf)> = [
+        ("claude", home.join(".claude/projects")),
+        ("codex", home.join(".codex/sessions")),
+        ("gemini", home.join(".gemini/tmp")),
+        ("gemini", home.join(".gemini/sessions")),
+    ]
+    .into_iter()
+    .filter_map(|(agent, raw)| {
+        crate::system::confined_non_symlink_under(home, &raw, true)
+            .map(|canon| (agent, raw, canon))
+    })
+    .collect();
+    let oc_raw = home.join(".local/share/opencode/opencode.db");
+    if let Some(oc_canon) = crate::system::resolve_confined_home_sqlite_db(
+        home,
+        Path::new(".local/share/opencode/opencode.db"),
+    ) {
+        allowed_roots.push(("opencode", oc_raw, oc_canon));
+    }
+
+    // Direct path check with strict root confinement (SEC-16)
+    let looks_like_path = Path::new(trimmed).is_absolute()
+        || trimmed.contains('/')
+        || trimmed.contains('\\');
+    if looks_like_path {
+        if trimmed.contains("..") || trimmed.chars().any(|c| c.is_control()) {
+            return Err(CageError::SafetyBlocked("非法的会话文件路径".into()));
+        }
+        let p = Path::new(trimmed);
+        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝读取符号链接会话文件：{trimmed}"
+            )));
+        }
+        let canon = fs::canonicalize(p).map_err(|_| {
+            // If file doesn't exist under allowed roots, still block arbitrary paths cleanly
+            CageError::SafetyBlocked(format!("拒绝读取未授权的会话文件路径：{trimmed}"))
+        })?;
+        let Some((agent_id, _, _)) = allowed_roots.iter().find(|(_, raw, r_canon)| {
+            crate::system::confined_non_symlink_under(raw, p, false).is_some()
+                || crate::system::confined_non_symlink_under(r_canon, p, false).is_some()
+        }) else {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝读取代理日志目录之外的文件：{trimmed}"
+            )));
+        };
+        return match *agent_id {
+            "codex" => extract_codex_session_context(&canon),
+            "gemini" => extract_gemini_session_context(&canon),
+            "opencode" => Err(CageError::NotFound(
+                "OpenCode 会话存储在 SQLite 数据库中，请改用 `opencode:<session_id>` 格式引用会话"
+                    .into(),
+            )),
+            _ => extract_claude_session_context(&canon),
+        };
+    }
+
+    if let Some(raw_sid) = trimmed.strip_prefix("opencode:") {
+        return extract_opencode_session_context(home, raw_sid);
+    }
+
+    let (hint_agent, needle) = if let Some(rest) = trimmed.strip_prefix("claude:") {
+        (Some("claude"), rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("codex:") {
+        (Some("codex"), rest.trim())
+    } else if let Some(rest) = trimmed.strip_prefix("gemini:") {
+        (Some("gemini"), rest.trim())
+    } else {
+        (None, trimmed)
+    };
+    let needle_lc = needle.to_ascii_lowercase();
+    if needle_lc.is_empty() {
+        return Err(CageError::NotFound("会话 ID 不能为空".into()));
+    }
+
+    let files = collect_transcript_files(home, hint_agent, None);
+    // Pass 1: filename match
+    for cand in &files {
+        let fname = cand
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.contains(&needle_lc) {
+            if !is_confined_transcript_file(&cand.path, &allowed_roots) {
+                continue;
+            }
+            return match cand.agent_id {
+                "codex" => extract_codex_session_context(&cand.path),
+                "gemini" => extract_gemini_session_context(&cand.path),
+                _ => extract_claude_session_context(&cand.path),
+            };
+        }
+    }
+
+    // Pass 2: header sessionId / payload.id match (handles Codex rollout-*.jsonl)
+    for cand in &files {
+        if !is_confined_transcript_file(&cand.path, &allowed_roots) {
+            continue;
+        }
+        if let Some(head_id) = extract_head_session_id(&cand.path, cand.agent_id) {
+            if head_id.eq_ignore_ascii_case(needle)
+                || head_id.to_ascii_lowercase().contains(&needle_lc)
+            {
+                return match cand.agent_id {
+                    "codex" => extract_codex_session_context(&cand.path),
+                    "gemini" => extract_gemini_session_context(&cand.path),
+                    _ => extract_claude_session_context(&cand.path),
+                };
+            }
+        }
+    }
+
+    Err(CageError::NotFound(format!(
+        "未找到匹配的会话记录：{trimmed}"
+    )))
+}
+

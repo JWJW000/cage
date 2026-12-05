@@ -1,0 +1,622 @@
+use super::*;
+use std::collections::HashSet;
+use std::time::Instant;
+
+fn extract_search_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = HashSet::new();
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return terms;
+    }
+    for part in trimmed.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，' | '；')) {
+        let lc = part.trim().to_ascii_lowercase();
+        if lc.chars().count() >= 2 && seen.insert(lc.clone()) {
+            terms.push(lc);
+        }
+    }
+    if terms.is_empty() {
+        terms.push(trimmed.to_ascii_lowercase());
+    }
+    terms
+}
+
+pub(super) fn build_focused_snippet(text: &str, terms: &[String], max_chars: usize) -> String {
+    // Always redact BEFORE collapsing newlines or slicing so multi-line PEM blocks and boundary
+    // secrets can never lose their DLP regex anchors.
+    let redacted = redact_secrets_in_text(text);
+    let collapsed = redacted
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let lower = collapsed.to_ascii_lowercase();
+    let match_byte = terms
+        .iter()
+        .filter_map(|t| lower.find(t.as_str()))
+        .min()
+        .unwrap_or(0);
+    // Walk back ~40 chars safely on char boundaries
+    let chars: Vec<(usize, char)> = collapsed.char_indices().collect();
+    let match_ci = chars
+        .iter()
+        .position(|(b, _)| *b >= match_byte)
+        .unwrap_or(0);
+    let start_ci = match_ci.saturating_sub(36);
+    let end_ci = (start_ci + max_chars).min(chars.len());
+    let start_b = chars.get(start_ci).map(|(b, _)| *b).unwrap_or(0);
+    let end_b = chars
+        .get(end_ci)
+        .map(|(b, _)| *b)
+        .unwrap_or(collapsed.len());
+    let mut out = collapsed[start_b..end_b].trim().to_string();
+    if start_ci > 0 {
+        out.insert(0, '…');
+    }
+    if end_ci < chars.len() {
+        out.push('…');
+    }
+    redact_secrets_in_text(&out)
+}
+
+
+fn search_single_jsonl_file(
+    cand: &CandidateTranscriptFile,
+    terms: &[String],
+    project_filter: Option<&str>,
+) -> Option<SessionSearchHit> {
+    let f = File::open(&cand.path).ok()?;
+    let mut reader = BufReader::new(f);
+
+    let mut session_id = cand
+        .path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("session")
+        .to_string();
+    let mut project = String::new();
+    let mut model: Option<String> = None;
+    let mut last_ts: Option<String> = None;
+    let mut matched_turns = 0usize;
+    let mut score = 0u32;
+    let mut best_snippet = String::new();
+    let mut best_line_score = 0u32;
+
+    let mut line_buf = Vec::new();
+    while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+        if !within_limit {
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&line_buf) else {
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        // Extract lightweight metadata from first lines without deserializing everything
+        if project.is_empty() && (line.contains("\"cwd\"") || line.contains("\"session_meta\"")) {
+            if let Ok(v) = serde_json::from_str::<Value>(line) {
+                if let Some(c) = v
+                    .get("cwd")
+                    .or_else(|| v.get("payload").and_then(|p| p.get("cwd")))
+                    .and_then(|x| x.as_str())
+                {
+                    if !c.is_empty() {
+                        project = c.to_string();
+                    }
+                }
+                if let Some(sid) = v
+                    .get("sessionId")
+                    .or_else(|| v.get("payload").and_then(|p| p.get("id")))
+                    .and_then(|x| x.as_str())
+                {
+                    if !sid.is_empty() {
+                        session_id = sid.to_string();
+                    }
+                }
+            }
+        }
+
+        // Fast raw-string pre-filter BEFORE JSON deserialization!
+        let lc_raw = line.to_ascii_lowercase();
+        let raw_hits = terms.iter().filter(|t| lc_raw.contains(t.as_str())).count();
+        if raw_hits == 0 {
+            continue;
+        }
+
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let Some(ts) = v.get("timestamp").and_then(|x| x.as_str()) {
+            last_ts = Some(ts.to_string());
+        }
+        if let Some(c) = v
+            .get("cwd")
+            .or_else(|| v.get("payload").and_then(|p| p.get("cwd")))
+            .and_then(|x| x.as_str())
+        {
+            if !c.is_empty() {
+                project = c.to_string();
+            }
+        }
+        if let Some(m) = v
+            .get("message")
+            .and_then(|m| m.get("model"))
+            .or_else(|| v.get("payload").and_then(|p| p.get("model")))
+            .and_then(|x| x.as_str())
+        {
+            if !m.is_empty() && m != "<synthetic>" {
+                model = Some(m.to_string());
+            }
+        }
+
+        // Extract visible text from Claude or Codex entry
+        let text = if let Some(msg) = v.get("message") {
+            let (t, _) =
+                extract_claude_content_text_and_tools(msg.get("content").unwrap_or(&Value::Null), true);
+            t
+        } else if v.get("type").and_then(|x| x.as_str()) == Some("response_item") {
+            let p = v.get("payload").unwrap_or(&Value::Null);
+            let mut buf = Vec::new();
+            if let Some(arr) = p.get("content").and_then(|x| x.as_array()) {
+                for item in arr {
+                    if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
+                        buf.push(t.to_string());
+                    }
+                }
+            } else if let Some(args) = p.get("arguments").and_then(|x| x.as_str()) {
+                buf.push(args.to_string());
+            }
+            buf.join("\n")
+        } else {
+            continue;
+        };
+
+        let cleaned = redact_secrets_in_text(&strip_injected_xml_blocks(&text));
+        let lc_clean = cleaned.to_ascii_lowercase();
+        let hit_terms = terms
+            .iter()
+            .filter(|t| lc_clean.contains(t.as_str()))
+            .count() as u32;
+        if hit_terms == 0 {
+            continue;
+        }
+        matched_turns += 1;
+        let line_score = hit_terms * 10 + if hit_terms as usize == terms.len() { 25 } else { 0 };
+        score = score.saturating_add(line_score);
+        if line_score > best_line_score {
+            best_line_score = line_score;
+            best_snippet = build_focused_snippet(&cleaned, terms, 200);
+        }
+    }
+
+    if matched_turns == 0 {
+        return None;
+    }
+    if project.is_empty() {
+        project = cand
+            .path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+    }
+    let project = redact_secrets_in_text(&project);
+    if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if !project.to_ascii_lowercase().contains(&pf) {
+            return None;
+        }
+    }
+
+    Some(SessionSearchHit {
+        session_id: redact_secrets_in_text(&format!("{}:{session_id}", cand.agent_id)),
+        agent_id: cand.agent_id.into(),
+        agent_name: cand.agent_name.into(),
+        project,
+        model,
+        timestamp: last_ts.unwrap_or_else(|| cand.mtime.to_rfc3339()),
+        matched_turns,
+        score,
+        snippet: best_snippet,
+        source_path: redact_secrets_in_text(&cand.path.display().to_string()),
+    })
+}
+
+fn search_gemini_json_file(
+    cand: &CandidateTranscriptFile,
+    terms: &[String],
+    project_filter: Option<&str>,
+) -> Option<SessionSearchHit> {
+    let raw = read_file_to_string_bounded(&cand.path, MAX_GEMINI_JSON_BYTES).ok()?;
+    let lc_raw = raw.to_ascii_lowercase();
+    if !terms.iter().any(|t| lc_raw.contains(t.as_str())) {
+        return None;
+    }
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let msgs = val.get("messages").and_then(|v| v.as_array())?;
+    let mut matched_turns = 0usize;
+    let mut score = 0u32;
+    let mut best_snippet = String::new();
+    for m in msgs {
+        let text = m
+            .get("content")
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        let redacted_text = redact_secrets_in_text(text);
+        let lc = redacted_text.to_ascii_lowercase();
+        let hits = terms.iter().filter(|t| lc.contains(t.as_str())).count() as u32;
+        if hits > 0 {
+            matched_turns += 1;
+            score = score.saturating_add(hits * 10);
+            if best_snippet.is_empty() {
+                best_snippet = build_focused_snippet(&redacted_text, terms, 200);
+            }
+        }
+    }
+    if matched_turns == 0 {
+        return None;
+    }
+    let project = redact_secrets_in_text(
+        val.get("projectHash")
+            .or_else(|| val.get("cwd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("gemini"),
+    );
+    if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+        if !project.to_ascii_lowercase().contains(&pf) {
+            return None;
+        }
+    }
+    let sid = val
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            cand.path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("gemini")
+                .to_string()
+        });
+    Some(SessionSearchHit {
+        session_id: redact_secrets_in_text(&format!("gemini:{sid}")),
+        agent_id: "gemini".into(),
+        agent_name: "Gemini CLI".into(),
+        project,
+        model: None,
+        timestamp: cand.mtime.to_rfc3339(),
+        matched_turns,
+        score,
+        snippet: best_snippet,
+        source_path: redact_secrets_in_text(&cand.path.display().to_string()),
+    })
+}
+
+pub(super) fn sqlite_tables(db_path: &Path) -> HashSet<String> {
+    let Ok(out) = Command::new("sqlite3")
+        .args(["-readonly", "-json", "-cmd", ".timeout 1500"])
+        .arg(db_path)
+        .arg("SELECT name FROM sqlite_master WHERE type='table';")
+        .output()
+    else {
+        return HashSet::new();
+    };
+    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return HashSet::new();
+    }
+    serde_json::from_slice::<Vec<Value>>(&out.stdout)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(|s| s.to_string()))
+        .collect()
+}
+
+fn search_opencode_db(
+    home: &Path,
+    terms: &[String],
+    project_filter: Option<&str>,
+    cutoff: Option<DateTime<Utc>>,
+) -> Vec<SessionSearchHit> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let Some(db_path) = crate::system::resolve_confined_home_sqlite_db(
+        home,
+        Path::new(".local/share/opencode/opencode.db"),
+    ) else {
+        return Vec::new();
+    };
+    let tables = sqlite_tables(&db_path);
+    let sess_tbl = if tables.contains("session_v2") {
+        "session_v2"
+    } else if tables.contains("session") {
+        "session"
+    } else {
+        return Vec::new();
+    };
+    let msg_tbl = if tables.contains("message") {
+        "message"
+    } else if tables.contains("session_message") {
+        "session_message"
+    } else {
+        return Vec::new();
+    };
+
+    let primary = terms[0]
+        .replace('\'', "''")
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let cutoff_clause = cutoff
+        .map(|c| format!(" AND s.time_updated >= {}", c.timestamp_millis()))
+        .unwrap_or_default();
+    let sql = format!(
+        "SELECT s.id AS sid, s.directory AS dir, s.time_updated AS tu, substr(CAST(m.data AS TEXT), 1, 8000) AS data FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE lower(CAST(m.data AS TEXT)) LIKE '%{primary}%' ESCAPE '\\'{cutoff_clause} ORDER BY s.time_updated DESC LIMIT 60;"
+    );
+
+    let Ok(out) = Command::new("sqlite3")
+        .args(["-readonly", "-json", "-cmd", ".timeout 2000"])
+        .arg(&db_path)
+        .arg(&sql)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return Vec::new();
+    }
+    let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+        return Vec::new();
+    };
+
+    let mut by_sid: HashMap<String, SessionSearchHit> = HashMap::new();
+    for row in rows {
+        let Some(sid) = row.get("sid").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let dir = row.get("dir").and_then(|v| v.as_str()).unwrap_or("unknown");
+        if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            if !dir.to_ascii_lowercase().contains(&pf) {
+                continue;
+            }
+        }
+        let raw_data = row.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let visible_text = serde_json::from_str::<Value>(raw_data)
+            .ok()
+            .and_then(|dv| {
+                dv.get("text")
+                    .or_else(|| dv.get("content"))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| raw_data.to_string());
+        let safe_visible = redact_secrets_in_text(&visible_text);
+        let lc = safe_visible.to_ascii_lowercase();
+        let hit_terms = terms.iter().filter(|t| lc.contains(t.as_str())).count() as u32;
+        if hit_terms == 0 {
+            continue;
+        }
+        let tu = row.get("tu").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ts = DateTime::from_timestamp_millis(tu)
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339();
+        let entry = by_sid
+            .entry(sid.to_string())
+            .or_insert_with(|| SessionSearchHit {
+                session_id: redact_secrets_in_text(&format!("opencode:{sid}")),
+                agent_id: "opencode".into(),
+                agent_name: "OpenCode".into(),
+                project: redact_secrets_in_text(dir),
+                model: None,
+                timestamp: ts.clone(),
+                matched_turns: 0,
+                score: 0,
+                snippet: build_focused_snippet(&safe_visible, terms, 200),
+                source_path: redact_secrets_in_text(&db_path.display().to_string()),
+            });
+        entry.matched_turns += 1;
+        entry.score = entry.score.saturating_add(hit_terms * 12);
+    }
+    by_sid.into_values().collect()
+}
+
+fn search_cursor_db(
+    home: &Path,
+    terms: &[String],
+    project_filter: Option<&str>,
+) -> Vec<SessionSearchHit> {
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let Some(db_path) = crate::system::resolve_confined_home_sqlite_db(
+        home,
+        Path::new("Library/Application Support/Cursor/User/globalStorage/state.vscdb"),
+    ) else {
+        return Vec::new();
+    };
+    let tables = sqlite_tables(&db_path);
+    if !tables.contains("cursorDiskKV") {
+        return Vec::new();
+    }
+    let primary = terms[0]
+        .replace('\'', "''")
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    // Bounded metadata-first query so >1GB state.vscdb never OOMs stdout.
+    let sql = format!(
+        "SELECT key, substr(CAST(value AS TEXT), 1, 16000) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%' AND lower(substr(CAST(value AS TEXT), 1, 16000)) LIKE '%{primary}%' ESCAPE '\\' LIMIT 25;"
+    );
+    let Ok(out) = Command::new("sqlite3")
+        .args(["-readonly", "-json", "-cmd", ".timeout 1500"])
+        .arg(&db_path)
+        .arg(&sql)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return Vec::new();
+    }
+    let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for row in rows {
+        let Some(key) = row.get("key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let sid = key.strip_prefix("composerData:").unwrap_or(key);
+        let val_str = row.get("val").and_then(|v| v.as_str()).unwrap_or("");
+        let parsed = serde_json::from_str::<Value>(val_str).ok();
+        let name = parsed
+            .as_ref()
+            .and_then(|v| v.get("name"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("Cursor Composer");
+        let safe_name = redact_secrets_in_text(name);
+        let safe_val = redact_secrets_in_text(val_str);
+        if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            if !safe_name.to_ascii_lowercase().contains(&pf)
+                && !safe_val.to_ascii_lowercase().contains(&pf)
+            {
+                continue;
+            }
+        }
+        let ts = parsed
+            .as_ref()
+            .and_then(|v| v.get("lastUpdatedAt").or_else(|| v.get("createdAt")))
+            .and_then(|n| n.as_i64())
+            .and_then(DateTime::from_timestamp_millis)
+            .unwrap_or_else(Utc::now)
+            .to_rfc3339();
+        hits.push(SessionSearchHit {
+            session_id: redact_secrets_in_text(&format!("cursor:{sid}")),
+            agent_id: "cursor".into(),
+            agent_name: "Cursor".into(),
+            project: safe_name,
+            model: None,
+            timestamp: ts,
+            matched_turns: 1,
+            score: 12,
+            snippet: build_focused_snippet(&safe_val, terms, 200),
+            source_path: redact_secrets_in_text(&db_path.display().to_string()),
+        });
+    }
+    hits
+}
+
+/// Parallel full-text search across Claude Code, Codex CLI, OpenCode, Gemini CLI, and Cursor
+/// session transcripts without duplicating unredacted secrets into an extra index DB.
+pub fn search_session_transcripts(
+    query: &str,
+    agent_filter: Option<&str>,
+    project_filter: Option<&str>,
+    days: Option<u32>,
+    limit: usize,
+) -> SessionSearchReport {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    search_session_transcripts_in(&home, query, agent_filter, project_filter, days, limit)
+}
+
+pub(crate) fn search_session_transcripts_in(
+    home: &Path,
+    query: &str,
+    agent_filter: Option<&str>,
+    project_filter: Option<&str>,
+    days: Option<u32>,
+    limit: usize,
+) -> SessionSearchReport {
+    let t0 = Instant::now();
+    let terms = extract_search_terms(query);
+    if terms.is_empty() {
+        return SessionSearchReport {
+            query: query.into(),
+            total_files_scanned: 0,
+            total_hits: 0,
+            latency_ms: 0,
+            hits: Vec::new(),
+        };
+    }
+
+    let cutoff = days.map(|d| Utc::now() - chrono::Duration::days(d.clamp(1, 365) as i64));
+    let files = collect_transcript_files(home, agent_filter, cutoff);
+    let total_files_scanned = files.len();
+
+    let norm_agent = agent_filter
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty() && a != "all");
+    let allow_opencode = norm_agent.as_deref().is_none_or(|f| f == "opencode");
+    let allow_cursor = norm_agent.as_deref().is_none_or(|f| f == "cursor");
+
+    let chunk_size = (files.len() / 4).max(1);
+    let mut hits: Vec<SessionSearchHit> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for chunk in files.chunks(chunk_size) {
+            let terms_ref = &terms;
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                for cand in chunk {
+                    let hit = if cand.agent_id == "gemini" {
+                        search_gemini_json_file(cand, terms_ref, project_filter)
+                    } else {
+                        search_single_jsonl_file(cand, terms_ref, project_filter)
+                    };
+                    if let Some(h) = hit {
+                        local.push(h);
+                    }
+                }
+                local
+            }));
+        }
+        let h_oc = if allow_opencode {
+            let terms_ref = &terms;
+            Some(s.spawn(move || search_opencode_db(home, terms_ref, project_filter, cutoff)))
+        } else {
+            None
+        };
+        let h_cur = if allow_cursor {
+            let terms_ref = &terms;
+            Some(s.spawn(move || search_cursor_db(home, terms_ref, project_filter)))
+        } else {
+            None
+        };
+
+        let mut all = Vec::new();
+        for h in handles {
+            if let Ok(v) = h.join() {
+                all.extend(v);
+            }
+        }
+        if let Some(h) = h_oc {
+            if let Ok(v) = h.join() {
+                all.extend(v);
+            }
+        }
+        if let Some(h) = h_cur {
+            if let Ok(v) = h.join() {
+                all.extend(v);
+            }
+        }
+        all
+    });
+
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(b.timestamp.cmp(&a.timestamp))
+    });
+    let total_hits = hits.len();
+    hits.truncate(limit.clamp(1, 50));
+
+    SessionSearchReport {
+        query: query.into(),
+        total_files_scanned,
+        total_hits,
+        latency_ms: t0.elapsed().as_millis() as u64,
+        hits,
+    }
+}
+

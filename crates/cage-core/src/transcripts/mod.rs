@@ -1,0 +1,344 @@
+use crate::config::{load_config, CageConfig};
+use crate::cost::lookup_model_rates_with_config;
+use crate::guard::redact_secrets_in_text;
+use crate::memory_distill::strip_injected_xml_blocks;
+use crate::report::escape_html;
+use crate::{CageError, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub(super) const MAX_TURN_TEXT_CHARS: usize = 3_500;
+pub(super) const MAX_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap against giant screenshot tool_result lines
+pub(super) const MAX_GEMINI_JSON_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read one newline-delimited line without allocating beyond `max_bytes`.
+/// Returns `Ok(Some(true))` for a line within limit, `Ok(Some(false))` if skipped
+/// because it exceeded `max_bytes`, or `Ok(None)` at EOF.
+pub(super) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<bool>> {
+    buf.clear();
+    let mut exceeded = false;
+    let mut any_bytes = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(if any_bytes { Some(!exceeded) } else { None });
+        }
+        any_bytes = true;
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len() + nl > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&avail[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            if !exceeded && buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(!exceeded));
+        }
+        let n = avail.len();
+        if !exceeded {
+            if buf.len() + n > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(n);
+    }
+}
+
+pub(super) fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> Result<String> {
+    let meta = fs::metadata(path)?;
+    if meta.len() > max_bytes {
+        return Err(CageError::SafetyBlocked(format!(
+            "会话文件超过安全大小上限 ({} MB)：{}",
+            max_bytes / (1024 * 1024),
+            path.display()
+        )));
+    }
+    let f = File::open(path)?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(CageError::SafetyBlocked(format!(
+            "会话文件超过安全大小上限：{}",
+            path.display()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub project: String,
+    pub model: Option<String>,
+    pub timestamp: String,
+    pub matched_turns: usize,
+    pub score: u32,
+    pub snippet: String,
+    pub source_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSearchReport {
+    pub query: String,
+    pub total_files_scanned: usize,
+    pub total_hits: usize,
+    pub latency_ms: u64,
+    pub hits: Vec<SessionSearchHit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayTurn {
+    pub turn_index: usize,
+    /// "user" | "assistant" | "tool"
+    pub role: String,
+    pub timestamp: Option<String>,
+    pub model: Option<String>,
+    pub text: String,
+    pub tools_called: Vec<String>,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub output_tokens: u64,
+    pub turn_cost_usd: f64,
+    /// "ttl_expiry" | "thrash" | "uncompacted_tail"
+    pub cache_waste_tag: Option<String>,
+    pub cache_waste_usd: f64,
+    pub cache_waste_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionReplayReport {
+    pub session_id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub project: String,
+    pub model: Option<String>,
+    pub started_at: Option<String>,
+    pub ended_at: Option<String>,
+    pub total_turns: usize,
+    pub total_cost_usd: f64,
+    pub total_wasted_usd: f64,
+    pub cache_hit_pct: u8,
+    pub redacted: bool,
+    pub source_path: String,
+    pub turns: Vec<ReplayTurn>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionExportResult {
+    pub session_id: String,
+    pub format: String,
+    pub redacted: bool,
+    pub anonymized_paths: bool,
+    pub written_path: Option<String>,
+    pub content: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct CandidateTranscriptFile {
+    agent_id: &'static str,
+    agent_name: &'static str,
+    path: PathBuf,
+    mtime: DateTime<Utc>,
+}
+
+pub(super) fn anonymize_home_paths(text: &str) -> String {
+    let mut out = text.to_string();
+    if let Some(home) = dirs::home_dir() {
+        let hs = home.display().to_string();
+        if hs.len() > 2 {
+            out = out.replace(&hs, "~");
+        }
+    }
+    // Also anonymize generic `/Users/<name>/` patterns
+    static RE_USER_PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE_USER_PATH
+        .get_or_init(|| regex::Regex::new(r"/(?:Users|home)/[A-Za-z0-9._-]+").unwrap());
+    re.replace_all(&out, "~").into_owned()
+}
+
+pub(super) fn sanitize_turn_text(raw: &str, redact: bool, anonymize: bool, max_chars: usize) -> String {
+    let cleaned = strip_injected_xml_blocks(raw);
+    let mut s = cleaned.trim().to_string();
+    if redact {
+        s = redact_secrets_in_text(&s);
+    }
+    if anonymize {
+        s = anonymize_home_paths(&s);
+    }
+    if s.chars().count() > max_chars {
+        let truncated: String = s.chars().take(max_chars).collect();
+        format!("{truncated}\n…（内容已截断）")
+    } else {
+        s
+    }
+}
+
+
+pub(super) fn collect_transcript_files(
+    home: &Path,
+    agent_filter: Option<&str>,
+    cutoff: Option<DateTime<Utc>>,
+) -> Vec<CandidateTranscriptFile> {
+    let norm_agent = agent_filter
+        .map(|a| a.trim().to_ascii_lowercase())
+        .filter(|a| !a.is_empty() && a != "all");
+    let allow_agent = |id: &str| norm_agent.as_deref().is_none_or(|f| f == id || id.contains(f));
+
+    let mut files = Vec::new();
+    let mut walk_ext = |rel: &str,
+                        max_depth: usize,
+                        ext: &str,
+                        agent_id: &'static str,
+                        agent_name: &'static str| {
+        let Some(canon_root) =
+            crate::system::confined_non_symlink_under(home, &home.join(rel), true)
+        else {
+            return;
+        };
+        let mut stack = vec![(canon_root.clone(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    if depth < max_depth {
+                        stack.push((p, depth + 1));
+                    }
+                } else if meta.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some(ext)
+                {
+                    // Fast pre-cutoff mtime check BEFORE canonicalize/re-stat
+                    let Some(mt) = meta.modified().ok().map(DateTime::<Utc>::from) else {
+                        continue;
+                    };
+                    if let Some(c) = cutoff {
+                        if mt < c {
+                            continue;
+                        }
+                    }
+                    let Ok(canon_p) = fs::canonicalize(&p) else {
+                        continue;
+                    };
+                    if !canon_p.starts_with(&canon_root) {
+                        continue;
+                    }
+                    files.push(CandidateTranscriptFile {
+                        agent_id,
+                        agent_name,
+                        path: canon_p,
+                        mtime: mt,
+                    });
+                }
+            }
+        }
+    };
+
+    if allow_agent("claude") {
+        walk_ext(".claude/projects", 3, "jsonl", "claude", "Claude Code");
+    }
+    if allow_agent("codex") {
+        walk_ext(".codex/sessions", 5, "jsonl", "codex", "Codex CLI");
+    }
+    if allow_agent("gemini") {
+        walk_ext(".gemini/tmp", 4, "json", "gemini", "Gemini CLI");
+        walk_ext(".gemini/sessions", 3, "json", "gemini", "Gemini CLI");
+    }
+
+    files.sort_by_key(|a| std::cmp::Reverse(a.mtime));
+    // Keep up to 1500 files when unfiltered so older sessions remain resolvable by ID/handoff
+    let cap = if cutoff.is_none() { 1500 } else { 500 };
+    files.truncate(cap);
+    files
+}
+
+pub(super) fn extract_claude_content_text_and_tools(content: &Value, redact: bool) -> (String, Vec<String>) {
+    let mut parts = Vec::new();
+    let mut tools = Vec::new();
+    if let Some(s) = content.as_str() {
+        parts.push(s.to_string());
+    } else if let Some(arr) = content.as_array() {
+        for blk in arr {
+            let btype = blk.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            match btype {
+                "text" => {
+                    if let Some(t) = blk.get("text").and_then(|x| x.as_str()) {
+                        parts.push(t.to_string());
+                    }
+                }
+                "tool_use" => {
+                    if let Some(name) = blk.get("name").and_then(|x| x.as_str()) {
+                        tools.push(name.to_string());
+                    }
+                }
+                "tool_result" => {
+                    if let Some(t) = blk.get("content").and_then(|x| x.as_str()) {
+                        let safe = if redact {
+                            redact_secrets_in_text(t)
+                        } else {
+                            t.to_string()
+                        };
+                        let snippet: String = safe.chars().take(400).collect();
+                        if !snippet.trim().is_empty() {
+                            parts.push(snippet);
+                        }
+                    }
+                }
+                // Drop base64 image blocks cleanly
+                "image" => {}
+                _ => {}
+            }
+        }
+    }
+    (parts.join("\n"), tools)
+}
+
+
+
+mod context;
+mod export;
+mod replay;
+mod search;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use context::resolve_session_context_in;
+pub use export::export_session_transcript;
+#[cfg(test)]
+pub(crate) use export::export_session_transcript_in;
+pub use replay::replay_session_transcript;
+#[cfg(test)]
+pub(crate) use replay::replay_session_transcript_in;
+pub use search::search_session_transcripts;
+#[cfg(test)]
+pub(crate) use search::search_session_transcripts_in;

@@ -1,0 +1,295 @@
+use super::chat::*;
+use super::http::*;
+use super::import::strip_json_comments;
+use super::importers::*;
+use super::*;
+use crate::config::{CageConfig, LlmHubConfig, LlmProviderConfig};
+use serde_json::{json, Value};
+use std::fs;
+
+#[test]
+fn resolves_endpoints_across_all_four_protocols_and_hash_escape() {
+    let mut p = LlmProviderConfig {
+        protocol: "openai_chat".into(),
+        base_url: "https://api.deepseek.com".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_chat_endpoint(&p, "deepseek-chat"),
+        "https://api.deepseek.com/v1/chat/completions"
+    );
+
+    p.base_url = "https://open.bigmodel.cn/api/paas/v4".into();
+    assert_eq!(
+        resolve_chat_endpoint(&p, "glm-4.5-air"),
+        "https://open.bigmodel.cn/api/paas/v4/chat/completions"
+    );
+
+    // `#` suffix forces verbatim URL without appending `/v1/chat/completions`
+    p.base_url = "https://custom.relay.local/my/completions#".into();
+    assert_eq!(
+        resolve_chat_endpoint(&p, "m1"),
+        "https://custom.relay.local/my/completions"
+    );
+
+    p.protocol = "openai_responses".into();
+    p.base_url = "https://api.openai.com/v1".into();
+    assert_eq!(
+        resolve_chat_endpoint(&p, "gpt-5"),
+        "https://api.openai.com/v1/responses"
+    );
+
+    p.protocol = "anthropic".into();
+    p.base_url = "https://api.anthropic.com".into();
+    assert_eq!(
+        resolve_chat_endpoint(&p, "claude-sonnet-4-5"),
+        "https://api.anthropic.com/v1/messages"
+    );
+
+    p.protocol = "gemini".into();
+    p.base_url = "https://generativelanguage.googleapis.com".into();
+    assert_eq!(
+        resolve_chat_endpoint(&p, "gemini-2.5-flash"),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+    );
+}
+
+#[test]
+fn parses_models_across_openai_ollama_and_gemini_formats() {
+    let openai = r#"{"data":[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"}]}"#;
+    assert_eq!(
+        parse_models_response(openai),
+        vec!["deepseek-chat", "deepseek-reasoner"]
+    );
+
+    let ollama = r#"{"models":[{"name":"qwen2.5:14b"},{"name":"deepseek-r1:14b"}]}"#;
+    assert_eq!(
+        parse_models_response(ollama),
+        vec!["deepseek-r1:14b", "qwen2.5:14b"]
+    );
+
+    let gemini = r#"{"models":[{"name":"models/gemini-2.5-flash"}]}"#;
+    assert_eq!(parse_models_response(gemini), vec!["gemini-2.5-flash"]);
+}
+
+#[test]
+fn parses_magpie_claude_and_codex_local_configs_and_masks_keys() {
+    let dir = std::env::temp_dir().join(format!("cage_llm_imp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let magpie_file = dir.join("providers.json");
+    fs::write(
+        &magpie_file,
+        r#"{
+          "providers": [
+            {
+              "id": "ds",
+              "name": "DeepSeek Main",
+              "chat": "https://api.deepseek.com/v1",
+              "key": "sk-1234567890abcdef",
+              "models": ["deepseek-chat", "deepseek-reasoner"]
+            },
+            {
+              "id": "hidden-one",
+              "name": "Hidden",
+              "hidden": true,
+              "chat": "https://example.com/v1",
+              "key": "sk-hidden"
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+    let m_entries = read_magpie_providers(&magpie_file).unwrap();
+    assert_eq!(m_entries.len(), 1);
+    assert_eq!(m_entries[0].provider.preset, "deepseek");
+    assert_eq!(m_entries[0].provider.models.len(), 2);
+    assert_eq!(mask_api_key(&m_entries[0].provider.api_key), "sk-1••••cdef");
+
+    let fake_ant_tok = format!("{}{}", "sk-ant-", "abcdef123456");
+    let claude_file = dir.join("settings.json");
+    fs::write(
+        &claude_file,
+        format!(
+            r#"{{
+          // JSONC comment supported
+          "env": {{
+            "ANTHROPIC_BASE_URL": "https://relay.example.com",
+            "ANTHROPIC_AUTH_TOKEN": "{fake_ant_tok}",
+            "ANTHROPIC_MODEL": "claude-sonnet-4-5"
+          }}
+        }}"#
+        ),
+    )
+    .unwrap();
+    let c_entries = read_claude_settings(&claude_file).unwrap();
+    assert_eq!(c_entries.len(), 1);
+    assert_eq!(c_entries[0].provider.protocol, "anthropic");
+    assert_eq!(c_entries[0].provider.models[0].id, "claude-sonnet-4-5");
+
+    let fake_codex_tok = format!("{}{}", "sk-codex-", "99887766");
+    let codex_file = dir.join("config.toml");
+    fs::write(
+        &codex_file,
+        format!(
+            r#"
+model_provider = "myrelay"
+model = "gpt-5-codex"
+
+[model_providers.myrelay]
+name = "My Codex Relay"
+base_url = "https://codex.relay.dev/v1"
+experimental_bearer_token = "{fake_codex_tok}"
+wire_api = "responses"
+
+[model_providers.myrelay.http_headers]
+X-Tenant = "team-a"
+"#
+        ),
+    )
+    .unwrap();
+    let x_entries = read_codex_config(&codex_file).unwrap();
+    assert_eq!(x_entries.len(), 1);
+    assert_eq!(x_entries[0].provider.protocol, "openai_responses");
+    assert_eq!(x_entries[0].provider.custom_headers.len(), 1);
+    assert_eq!(x_entries[0].provider.models[0].id, "gpt-5-codex");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn migrates_legacy_llm_config_automatically() {
+    let mut cfg = CageConfig::default();
+    cfg.llm.enabled = true;
+    cfg.llm.base_url = "https://api.deepseek.com/v1".into();
+    cfg.llm.model = "deepseek-chat".into();
+    cfg.llm.api_key = format!("{}{}", "sk-legacy-", "123456");
+    cfg.normalize_llm_hub();
+
+    assert_eq!(cfg.llm_hub.providers.len(), 1);
+    assert_eq!(cfg.llm_hub.providers[0].id, "deepseek");
+    assert_eq!(
+        cfg.llm_hub.default_model.as_ref().map(|m| m.model_id.as_str()),
+        Some("deepseek-chat")
+    );
+}
+
+#[test]
+fn sanitizes_headers_and_rejects_unsafe_curl_urls() {
+    assert_eq!(
+        sanitize_header_value("sk-test\\\"abc\r\n\0\x07"),
+        "sk-testabc"
+    );
+    assert!(sanitize_http_url("http://127.0.0.1:11434/v1/models").is_ok());
+    assert!(sanitize_http_url("https://api.deepseek.com/v1").is_ok());
+    assert!(sanitize_http_url("file:///etc/passwd").is_err());
+    assert!(sanitize_http_url("https://attacker.invalid/\\").is_err());
+    assert!(sanitize_http_url("https://attacker.invalid/\"\nheader=\"X:1").is_err());
+    assert!(curl_request("GET", "file:///etc/passwd", &[], None, false, 1, 2).is_err());
+    assert!(curl_request("GET", "https://attacker.invalid/\\", &[], None, false, 1, 2).is_err());
+}
+
+#[test]
+fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
+    // 1. Exact loopback & IPv6 host_of / is_local_endpoint checks
+    assert_eq!(host_of("http://[::1]:11434/v1"), "::1");
+    assert_eq!(host_of("https://user:pass@api.openai.com/v1"), "api.openai.com");
+    assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
+    assert!(is_local_endpoint("http://localhost:1234/v1"));
+    assert!(is_local_endpoint("http://[::1]:11434/v1"));
+    assert!(!is_local_endpoint("https://localhost.attacker.example/v1"));
+    assert!(!is_local_endpoint("https://127.0.0.1.attacker.example/v1"));
+    assert!(!is_local_endpoint("https://127.0.0.1@attacker.example/v1"));
+    assert!(!is_local_endpoint("https://attacker.example/?x=http://127.0.0.1"));
+
+    // 2. Reject userinfo@ in sanitize_http_url and strip query in display URL
+    assert!(sanitize_http_url("https://user:pass@api.openai.com/v1").is_err());
+    assert_eq!(
+        redact_display_url("https://generativelanguage.googleapis.com/v1beta/models?key=secret"),
+        "https://generativelanguage.googleapis.com/v1beta/models"
+    );
+
+    // 3. Validate model_id when interpolated into URL path templates
+    let mut gem = LlmProviderConfig {
+        id: "gem".into(),
+        name: "Gemini".into(),
+        preset: "gemini".into(),
+        protocol: "gemini".into(),
+        base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+        endpoint_override: String::new(),
+        api_key: String::new(),
+        enabled: true,
+        use_proxy: false,
+        timeout_secs: 30,
+        custom_headers: Vec::new(),
+        models: Vec::new(),
+        source_tag: String::new(),
+        website: String::new(),
+    };
+    assert!(validate_model_id_for_url(&gem, "gemini-2.5-flash").is_ok());
+    assert!(validate_model_id_for_url(&gem, "gemini-[1-5000]").is_err());
+    assert!(validate_model_id_for_url(&gem, "../../v1/admin?foo=bar").is_err());
+    gem.protocol = "openai_chat".into();
+    gem.endpoint_override = "https://relay.example/v1/{model}/chat".into();
+    assert!(validate_model_id_for_url(&gem, "gpt-4o{1,2}").is_err());
+
+    // 4. strip_json_comments preserves CJK UTF-8 inside strings without mojibake
+    let jsonc = r#"{
+        // comment with 中文
+        "name": "智谱 GLM · 测试" /* inline */
+    }"#;
+    let stripped = strip_json_comments(jsonc);
+    let parsed: Value = serde_json::from_str(&stripped).unwrap();
+    assert_eq!(parsed["name"].as_str(), Some("智谱 GLM · 测试"));
+
+    // 5. extract_non_null_error_field ignores `"error": null` but catches real errors
+    let ok_null_err = json!({"code": 0, "message": "success", "error": null, "choices": []});
+    assert!(extract_non_null_error_field(&ok_null_err).is_none());
+    let fake_ant = format!("{}{}", "sk-ant-api03-", "LeakedKey123456789012345678901234");
+    let real_err = json!({"error": {"message": format!("Incorrect key {fake_ant}")}});
+    let msg = extract_non_null_error_field(&real_err).unwrap();
+    assert!(!msg.contains("LeakedKey123456789012345678901234"));
+
+    // 6. resolve_role_target skips enabled provider with empty models and finds next provider
+    let hub = LlmHubConfig {
+        providers: vec![
+            LlmProviderConfig {
+                id: "empty-local".into(),
+                name: "LM Studio".into(),
+                preset: "lmstudio".into(),
+                protocol: "openai_chat".into(),
+                base_url: "http://127.0.0.1:1234/v1".into(),
+                endpoint_override: String::new(),
+                api_key: String::new(),
+                enabled: true,
+                use_proxy: false,
+                timeout_secs: 60,
+                custom_headers: Vec::new(),
+                models: Vec::new(),
+                source_tag: String::new(),
+                website: String::new(),
+            },
+            LlmProviderConfig {
+                id: "deepseek".into(),
+                name: "DeepSeek".into(),
+                preset: "deepseek".into(),
+                protocol: "openai_chat".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                endpoint_override: String::new(),
+                api_key: "sk-test".into(),
+                enabled: true,
+                use_proxy: false,
+                timeout_secs: 60,
+                custom_headers: Vec::new(),
+                models: vec![make_model_item("deepseek-chat")],
+                source_tag: String::new(),
+                website: String::new(),
+            },
+        ],
+        ..Default::default()
+    };
+    let (picked_p, picked_m) = resolve_role_target(&hub, "default").unwrap();
+    assert_eq!(picked_p.id, "deepseek");
+    assert_eq!(picked_m, "deepseek-chat");
+}

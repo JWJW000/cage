@@ -1,11 +1,12 @@
-use super::assemble::{assemble_project_detail, empty_project_detail};
+use super::assemble::{assemble_project_detail, empty_project_detail, AssembleProjectInput};
 use super::sources::{
     collect_antigravity_memories, collect_claude_project_memory,
     collect_codex_memories_and_threads, collect_git_memory_timeline, collect_repo_memory_docs,
     read_markdown_doc,
 };
 use super::{
-    ProjectMemoryDetail, ProjectTruthAnchor, RawSourceDoc, RepoTruth, GLOBAL_PROJECT_PATH,
+    ProjectMemoryDetail, ProjectMemorySummary, ProjectTruthAnchor, RawSourceDoc, RepoTruth,
+    GLOBAL_PROJECT_PATH,
 };
 use crate::config::load_config;
 use crate::memory_fix::sample_git_renames;
@@ -322,16 +323,100 @@ pub(super) fn inspect_global_memory() -> ProjectMemoryDetail {
         renamed_paths: HashMap::new(),
     };
 
-    assemble_project_detail(
-        GLOBAL_PROJECT_PATH,
-        "全局跨项目记忆",
-        true,
-        false,
-        false,
+    assemble_project_detail(AssembleProjectInput {
+        project_path: GLOBAL_PROJECT_PATH,
+        project_name: "全局跨项目记忆",
+        is_global: true,
+        is_git: false,
+        include_architecture: false,
+        summary_only: false,
         raw_docs,
         truth,
-        vec![],
-    )
+        timeline: vec![],
+    })
+}
+
+pub(super) fn inspect_global_memory_summary() -> Option<ProjectMemorySummary> {
+    dirs::home_dir()?;
+    let raw_docs = collect_global_raw_docs();
+    if raw_docs.is_empty() {
+        return None;
+    }
+    let truth = RepoTruth {
+        root: None,
+        anchor: ProjectTruthAnchor {
+            package_manager: None,
+            tech_stack: vec!["跨 Agent 全局规则与常驻记忆".into()],
+            declared_deps_count: 0,
+            real_files_count: 0,
+            top_dirs: vec![],
+            recent_hot_dirs: vec![],
+            git_branch: None,
+            last_commit_at: None,
+        },
+        rel_paths: HashSet::new(),
+        basenames: HashSet::new(),
+        top_dirs_all: HashSet::new(),
+        package_managers: HashSet::new(),
+        deps: HashSet::new(),
+        scripts: HashSet::new(),
+        last_commit_dt: None,
+        hot_dirs: HashSet::new(),
+        renamed_paths: HashMap::new(),
+    };
+    let detail = assemble_project_detail(AssembleProjectInput {
+        project_path: GLOBAL_PROJECT_PATH,
+        project_name: "全局跨项目记忆",
+        is_global: true,
+        is_git: false,
+        include_architecture: false,
+        summary_only: true,
+        raw_docs,
+        truth,
+        timeline: vec![],
+    });
+    if detail.summary.total_sources > 0 {
+        Some(detail.summary)
+    } else {
+        None
+    }
+}
+
+pub(super) fn inspect_project_summary(root: &Path) -> ProjectMemorySummary {
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| root.display().to_string());
+    let path_str = root.display().to_string();
+    let is_git = root.join(".git").exists();
+
+    let (truth, mut raw_docs) = std::thread::scope(|s| {
+        let h_truth = s.spawn(|| build_repo_truth_with_options(root, is_git, false));
+        let h_docs = s.spawn(|| collect_repo_memory_docs(root));
+        (
+            h_truth
+                .join()
+                .unwrap_or_else(|_| build_repo_truth_with_options(root, is_git, false)),
+            h_docs.join().unwrap_or_default(),
+        )
+    });
+    let mut timeline = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        collect_claude_project_memory(&home, root, &mut raw_docs, &mut timeline, false);
+    }
+
+    assemble_project_detail(AssembleProjectInput {
+        project_path: &path_str,
+        project_name: &name,
+        is_global: false,
+        is_git,
+        include_architecture: false,
+        summary_only: true,
+        raw_docs,
+        truth,
+        timeline,
+    })
+    .summary
 }
 
 pub(super) fn inspect_project_memory_internal(root: &Path, include_deep_sources: bool) -> ProjectMemoryDetail {
@@ -343,10 +428,12 @@ pub(super) fn inspect_project_memory_internal(root: &Path, include_deep_sources:
     let is_git = root.join(".git").exists();
 
     let (truth, mut raw_docs) = std::thread::scope(|s| {
-        let h_truth = s.spawn(|| build_repo_truth(root, is_git));
+        let h_truth = s.spawn(|| build_repo_truth_with_options(root, is_git, true));
         let h_docs = s.spawn(|| collect_repo_memory_docs(root));
         (
-            h_truth.join().unwrap_or_else(|_| build_repo_truth(root, is_git)),
+            h_truth
+                .join()
+                .unwrap_or_else(|_| build_repo_truth_with_options(root, is_git, true)),
             h_docs.join().unwrap_or_default(),
         )
     });
@@ -364,19 +451,24 @@ pub(super) fn inspect_project_memory_internal(root: &Path, include_deep_sources:
         }
     }
 
-    assemble_project_detail(
-        &path_str,
-        &name,
-        false,
+    assemble_project_detail(AssembleProjectInput {
+        project_path: &path_str,
+        project_name: &name,
+        is_global: false,
         is_git,
-        include_deep_sources,
+        include_architecture: include_deep_sources,
+        summary_only: false,
         raw_docs,
         truth,
         timeline,
-    )
+    })
 }
 
-pub(super) fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
+fn build_repo_truth_with_options(
+    root: &Path,
+    is_git: bool,
+    include_detail_git: bool,
+) -> RepoTruth {
     let mut rel_paths = HashSet::new();
     let mut basenames = HashSet::new();
     let mut top_dirs = Vec::new();
@@ -415,8 +507,14 @@ pub(super) fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
                     .ok()
                     .filter(|o| o.status.success())
             });
-            let h_act = s.spawn(|| sample_git_activity(root));
-            let h_ren = s.spawn(|| sample_git_renames(root));
+            let h_act = s.spawn(|| sample_git_activity(root, include_detail_git));
+            let h_ren = s.spawn(|| {
+                if include_detail_git {
+                    sample_git_renames(root)
+                } else {
+                    HashMap::new()
+                }
+            });
             (
                 h_ls.join().ok().flatten(),
                 h_act.join().unwrap_or_else(|_| (None, None, HashSet::new())),
@@ -501,24 +599,19 @@ pub(super) fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     }
 
     let mut package_managers = HashSet::new();
-    if root.join("pnpm-lock.yaml").exists()
-        || rel_paths.iter().any(|p| p == "pnpm-lock.yaml" || p.ends_with("/pnpm-lock.yaml"))
-    {
+    if basenames.contains("pnpm-lock.yaml") || root.join("pnpm-lock.yaml").exists() {
         package_managers.insert("pnpm".to_string());
     }
-    if root.join("package-lock.json").exists()
-        || rel_paths.iter().any(|p| p == "package-lock.json" || p.ends_with("/package-lock.json"))
-    {
+    if basenames.contains("package-lock.json") || root.join("package-lock.json").exists() {
         package_managers.insert("npm".to_string());
     }
-    if root.join("yarn.lock").exists()
-        || rel_paths.iter().any(|p| p == "yarn.lock" || p.ends_with("/yarn.lock"))
-    {
+    if basenames.contains("yarn.lock") || root.join("yarn.lock").exists() {
         package_managers.insert("yarn".to_string());
     }
-    if root.join("bun.lock").exists()
+    if basenames.contains("bun.lock")
+        || basenames.contains("bun.lockb")
+        || root.join("bun.lock").exists()
         || root.join("bun.lockb").exists()
-        || rel_paths.iter().any(|p| p.ends_with("bun.lock") || p.ends_with("bun.lockb"))
     {
         package_managers.insert("bun".to_string());
     }
@@ -631,9 +724,24 @@ pub(super) fn build_repo_truth(root: &Path, is_git: bool) -> RepoTruth {
     }
 }
 
-fn sample_git_activity(root: &Path) -> (Option<String>, Option<DateTime<Utc>>, HashSet<String>) {
+fn sample_git_activity(
+    root: &Path,
+    include_branch: bool,
+) -> (Option<String>, Option<DateTime<Utc>>, HashSet<String>) {
     let (branch, log_out) = std::thread::scope(|s| {
         let h_br = s.spawn(|| {
+            if !include_branch {
+                return None;
+            }
+            if let Some(git_dir) = crate::memory_sync::resolve_git_dir_pub(root) {
+                if let Ok(head_txt) = fs::read_to_string(git_dir.join("HEAD")) {
+                    if let Some(b) = head_txt.trim().strip_prefix("ref: refs/heads/") {
+                        if !b.is_empty() {
+                            return Some(b.to_string());
+                        }
+                    }
+                }
+            }
             Command::new("git")
                 .current_dir(root)
                 .args(["rev-parse", "--abbrev-ref", "HEAD"])

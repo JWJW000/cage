@@ -64,21 +64,43 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
     let target_pids: Vec<Pid> = dedup.keys().map(|(_, pid)| Pid::from_u32(*pid)).collect();
     let mut sys = System::new();
     if !target_pids.is_empty() {
-        let refresh = ProcessRefreshKind::nothing()
+        let mut refresh = ProcessRefreshKind::nothing()
             .with_memory()
             .with_cpu()
             .with_cmd(UpdateKind::Always)
             .with_cwd(UpdateKind::Always)
             .with_exe(UpdateKind::Always);
+        #[cfg(unix)]
+        {
+            refresh = refresh.with_user(UpdateKind::Always);
+        }
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&target_pids), true, refresh);
     }
 
-    let mut results = Vec::with_capacity(dedup.len());
-    let mut cwd_cache: HashMap<u32, Option<String>> = HashMap::new();
+    #[cfg(unix)]
+    let current_uid = unsafe { libc::geteuid() };
+
+    struct RawPortRow {
+        port: u16,
+        address: String,
+        pid: u32,
+        process_name: String,
+        framework: String,
+        is_dev: bool,
+        memory_bytes: u64,
+        cpu_percent: f32,
+        cwd: Option<String>,
+        command: String,
+        needs_lsof_cwd: bool,
+    }
+
+    let mut rows = Vec::with_capacity(dedup.len());
+    let mut lsof_cwd_pids: Vec<u32> = Vec::new();
+    let mut seen_lsof_pids = std::collections::HashSet::new();
 
     for ((port, pid), (lsof_name, address)) in dedup {
         let spid = Pid::from_u32(pid);
-        let (process_name, memory_bytes, cpu_percent, command, mut cwd, exe_is_system) =
+        let (process_name, memory_bytes, cpu_percent, command, cwd, exe_is_system, same_uid) =
             if let Some(proc_info) = sys.process(spid) {
                 let name = proc_info.name().to_string_lossy().into_owned();
                 let mem = proc_info.memory();
@@ -91,6 +113,13 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
                     .join(" ");
                 let c = proc_info.cwd().map(|p| p.to_string_lossy().into_owned());
                 let sys_exe = proc_info.exe().is_some_and(is_system_exe_path);
+                #[cfg(unix)]
+                let uid_ok = proc_info
+                    .user_id()
+                    .map(|u| **u == current_uid)
+                    .unwrap_or(true);
+                #[cfg(not(unix))]
+                let uid_ok = true;
                 (
                     if name.is_empty() { lsof_name } else { name },
                     mem,
@@ -98,9 +127,10 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
                     cmd,
                     c,
                     sys_exe,
+                    uid_ok,
                 )
             } else {
-                (lsof_name, 0, 0.0, String::new(), None, false)
+                (lsof_name, 0, 0.0, String::new(), None, false, true)
             };
 
         let (framework, is_dev) = classify_process(&process_name, &command, port);
@@ -109,17 +139,13 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
             continue;
         }
 
-        if cwd.is_none() && !exe_is_system && !is_protected_system_process(&process_name) {
-            cwd = cwd_cache
-                .entry(pid)
-                .or_insert_with(|| lookup_cwd_via_lsof(pid))
-                .clone();
+        let needs_lsof_cwd =
+            cwd.is_none() && same_uid && !exe_is_system && !is_protected_system_process(&process_name);
+        if needs_lsof_cwd && seen_lsof_pids.insert(pid) {
+            lsof_cwd_pids.push(pid);
         }
 
-        let git_repo = cwd.as_deref().and_then(detect_git_repo_name);
-        let safe_command = sanitize_port_command(&command);
-
-        results.push(PortEntry {
+        rows.push(RawPortRow {
             port,
             address,
             pid,
@@ -128,6 +154,37 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
             is_dev,
             memory_bytes,
             cpu_percent,
+            cwd,
+            command,
+            needs_lsof_cwd,
+        });
+    }
+
+    let lsof_cwds = if lsof_cwd_pids.is_empty() {
+        HashMap::new()
+    } else {
+        lookup_cwds_via_lsof_batch(&lsof_cwd_pids)
+    };
+
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let cwd = if row.needs_lsof_cwd {
+            lsof_cwds.get(&row.pid).cloned()
+        } else {
+            row.cwd
+        };
+        let git_repo = cwd.as_deref().and_then(detect_git_repo_name);
+        let safe_command = sanitize_port_command(&row.command);
+
+        results.push(PortEntry {
+            port: row.port,
+            address: row.address,
+            pid: row.pid,
+            process_name: row.process_name,
+            framework: row.framework,
+            is_dev: row.is_dev,
+            memory_bytes: row.memory_bytes,
+            cpu_percent: row.cpu_percent,
             cwd,
             git_repo,
             command: safe_command,
@@ -482,17 +539,24 @@ fn run_command_stdout_bounded(
         buf
     });
 
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
                 }
-                thread::sleep(Duration::from_millis(10));
+                let poll_ms = if now.saturating_duration_since(started) < Duration::from_millis(30) {
+                    1
+                } else {
+                    5
+                };
+                thread::sleep(Duration::from_millis(poll_ms));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -515,23 +579,37 @@ fn run_lsof_listen() -> Result<String> {
     )
 }
 
-fn lookup_cwd_via_lsof(pid: u32) -> Option<String> {
-    let pid_str = pid.to_string();
-    let stdout = run_command_stdout_bounded(
+fn lookup_cwds_via_lsof_batch(pids: &[u32]) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    if pids.is_empty() {
+        return out;
+    }
+    let pid_list = pids
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(stdout) = run_command_stdout_bounded(
         lsof_binary(),
-        &["-b", "-w", "-a", "-d", "cwd", "-p", &pid_str, "-Fn"],
+        &["-b", "-w", "-a", "-d", "cwd", "-p", &pid_list, "-F", "pn"],
         Duration::from_millis(1500),
-        64 * 1024,
-    )
-    .ok()?;
+        256 * 1024,
+    ) else {
+        return out;
+    };
+    let mut cur_pid: Option<u32> = None;
     for line in stdout.lines() {
-        if let Some(path) = line.strip_prefix('n') {
-            if !path.is_empty() {
-                return Some(path.to_string());
+        if let Some(pid_str) = line.strip_prefix('p') {
+            cur_pid = pid_str.parse::<u32>().ok();
+        } else if let Some(path) = line.strip_prefix('n') {
+            if let Some(pid) = cur_pid {
+                if !path.is_empty() {
+                    out.entry(pid).or_insert_with(|| path.to_string());
+                }
             }
         }
     }
-    None
+    out
 }
 
 /// Parse `lsof -F pcn` output into (pid, process_name, address, port).

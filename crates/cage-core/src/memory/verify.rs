@@ -14,17 +14,28 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct FactExtractCtx<'a> {
+    pub(super) truth: &'a RepoTruth,
+    pub(super) is_global: bool,
+    pub(super) doc_stale: bool,
+    pub(super) doc_exempt_paths: &'a HashSet<String>,
+    pub(super) path_re: &'a Regex,
+    pub(super) script_re: &'a Regex,
+    pub(super) user_state: &'a MemoryUserState,
+    pub(super) include_suggested_fix: bool,
+}
+
 pub(super) fn extract_facts_from_doc(
     doc: &RawSourceDoc,
-    truth: &RepoTruth,
-    is_global: bool,
-    doc_stale: bool,
-    doc_exempt_paths: &HashSet<String>,
-    path_re: &Regex,
-    script_re: &Regex,
-    user_state: &MemoryUserState,
+    ctx: &FactExtractCtx<'_>,
 ) -> Vec<MemoryFact> {
+    let truth = ctx.truth;
+    let is_global = ctx.is_global;
+    let doc_stale = ctx.doc_stale;
+    let doc_exempt_paths = ctx.doc_exempt_paths;
+    let path_re = ctx.path_re;
+    let script_re = ctx.script_re;
+    let user_state = ctx.user_state;
     let all_lines: Vec<&str> = doc.content.lines().collect();
     let doc_sha256 = sha256_text(&doc.content);
     let mut out = Vec::new();
@@ -176,19 +187,21 @@ pub(super) fn extract_facts_from_doc(
             .collect();
 
         let editable = is_writable_memory_doc(Path::new(&doc.path));
-        let suggested_fix = if editable && (status == "hallucinated" || status == "stale") {
-            compute_suggested_fix(
-                all_lines[idx],
-                &ref_paths,
-                &truth.rel_paths,
-                &truth.renamed_paths,
-                &truth.package_managers,
-                &truth.scripts,
-                script_re,
-            )
-        } else {
-            None
-        };
+        let suggested_fix =
+            if ctx.include_suggested_fix && editable && (status == "hallucinated" || status == "stale")
+            {
+                compute_suggested_fix(
+                    all_lines[idx],
+                    &ref_paths,
+                    &truth.rel_paths,
+                    &truth.renamed_paths,
+                    &truth.package_managers,
+                    &truth.scripts,
+                    script_re,
+                )
+            } else {
+                None
+            };
 
         let confidence = confidence_for_fact(&status, "deterministic", &evidence);
 

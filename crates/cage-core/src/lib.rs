@@ -225,6 +225,8 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
     // immediately as their inputs (ports / cost+hooks) finish, instead of blocking on
     // independent slow scans like `sample_system_metrics` (~100ms CPU sample) or `cleaner`.
     let cfg_ref = &cfg;
+    let home_dir = dirs::home_dir();
+    let home_ref = home_dir.as_deref();
     let (
         sys_metrics,
         cleaner_report,
@@ -232,7 +234,8 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
         guard_events,
         installed_apps,
         autostart_enabled,
-        (all_ports, dev_port_count, total_dev_memory_bytes, audit_report, memory_overview),
+        audit_runtime_parts,
+        (all_ports, dev_port_count, total_dev_memory_bytes, audit_fs_part, memory_overview),
         (cost_tuple, agent_hooks, mcp_overview, detected_agents),
     ) = std::thread::scope(|s| {
         let h_sys = s.spawn(system::sample_system_metrics);
@@ -247,8 +250,10 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
         let h_events = s.spawn(|| guard::read_guard_events(30));
         let h_apps = s.spawn(system::detect_installed_apps_cached);
         let h_auto = s.spawn(system::autostart_status_cached);
+        // Live AI processes and Docker ps do not depend on port-discovered workspace_dirs; overlap them at t=0.
+        let h_audit_rt = s.spawn(|| audit::run_audit_runtime_parts(true, true));
 
-        // Branch A: ports -> workspace_dirs -> audit + memory in parallel
+        // Branch A: ports -> workspace_dirs -> audit FS + memory overview in parallel
         let h_ports_branch = s.spawn(move || {
             let all_ports =
                 ports::scan_ports_cached(false, std::time::Duration::from_secs(3))
@@ -281,8 +286,8 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
             }
 
             let ws_ref = &workspace_dirs;
-            let (audit_report, memory_overview) = std::thread::scope(|s2| {
-                let h_audit = s2.spawn(move || audit::run_audit_multi(ws_ref));
+            let (audit_fs_part, memory_overview) = std::thread::scope(|s2| {
+                let h_audit_fs = s2.spawn(move || audit::run_audit_fs_part(home_ref, ws_ref));
                 let h_memory = s2.spawn(move || {
                     if force_fresh {
                         memory::get_memory_overview(ws_ref)
@@ -294,7 +299,9 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
                     }
                 });
                 (
-                    h_audit.join().unwrap_or_else(|_| audit::run_audit_multi(ws_ref)),
+                    h_audit_fs
+                        .join()
+                        .unwrap_or_else(|_| audit::run_audit_fs_part(home_ref, ws_ref)),
                     h_memory.join().unwrap_or_else(|_| memory::MemoryOverview {
                         projects: vec![],
                         total_projects: 0,
@@ -309,7 +316,7 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
                 all_ports,
                 dev_port_count,
                 total_dev_memory_bytes,
-                audit_report,
+                audit_fs_part,
                 memory_overview,
             )
         });
@@ -352,13 +359,14 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
             h_events.join().unwrap_or_default(),
             h_apps.join().unwrap_or_default(),
             h_auto.join().unwrap_or(false),
+            h_audit_rt.join().unwrap_or_default(),
             h_ports_branch.join().unwrap_or_else(|_| {
                 let empty_ws: Vec<PathBuf> = cwd.map(|c| vec![c.to_path_buf()]).unwrap_or_default();
                 (
                     vec![],
                     0,
                     0,
-                    audit::run_audit_multi(&empty_ws),
+                    audit::run_audit_fs_part(home_ref, &empty_ws),
                     memory::MemoryOverview {
                         projects: vec![],
                         total_projects: 0,
@@ -377,6 +385,8 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
             }),
         )
     });
+
+    let audit_report = audit::assemble_audit_report(audit_fs_part, audit_runtime_parts);
 
     let (cost_today, cost_7d, cost_30d, active_block_5h) = cost_tuple;
     let guard_installed = agent_hooks.iter().any(|h| h.installed);

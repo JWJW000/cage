@@ -74,13 +74,7 @@ pub fn sample_system_metrics() -> SystemMetrics {
         0.0
     };
 
-    let disks = Disks::new_with_refreshed_list();
-    let (disk_total_bytes, disk_free_bytes) = disks
-        .iter()
-        .find(|d| d.mount_point() == Path::new("/"))
-        .or_else(|| disks.iter().next())
-        .map(|d| (d.total_space(), d.available_space()))
-        .unwrap_or((0, 0));
+    let (disk_total_bytes, disk_free_bytes) = sample_root_disk_space();
     let disk_used_bytes = disk_total_bytes.saturating_sub(disk_free_bytes);
 
     SystemMetrics {
@@ -93,6 +87,34 @@ pub fn sample_system_metrics() -> SystemMetrics {
         disk_free_bytes,
         uptime_secs: System::uptime(),
     }
+}
+
+fn sample_root_disk_space() -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // Direct statvfs("/") avoids enumerating every APFS volume via DiskArbitration (~0.03ms vs ~55ms).
+        let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut st) };
+        if rc == 0 {
+            let block_size = if st.f_frsize > 0 {
+                st.f_frsize as u64
+            } else {
+                st.f_bsize as u64
+            };
+            let total = (st.f_blocks as u64).saturating_mul(block_size);
+            let avail = (st.f_bavail as u64).saturating_mul(block_size);
+            if total > 0 {
+                return (total, avail);
+            }
+        }
+    }
+    let disks = Disks::new_with_refreshed_list();
+    disks
+        .iter()
+        .find(|d| d.mount_point() == Path::new("/"))
+        .or_else(|| disks.iter().next())
+        .map(|d| (d.total_space(), d.available_space()))
+        .unwrap_or((0, 0))
 }
 
 /// Detect installed developer editors and terminals on macOS using exact verified CFBundleIdentifiers.

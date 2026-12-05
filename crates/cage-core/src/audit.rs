@@ -131,25 +131,73 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
         }
     }
 
-    let (fs_res, ai_res, docker_res) = std::thread::scope(|s| {
+    let (fs_res, rt_parts) = std::thread::scope(|s| {
         let home_ref = opts.home_dir.as_deref();
         let cwds_ref = &unique_cwds;
-        let h_fs = s.spawn(move || {
-            let mut fs_findings = Vec::new();
-            if let Some(home) = home_ref {
-                audit_sensitive_dotfiles(home, &mut fs_findings);
-            }
-            for dir in cwds_ref {
-                audit_workspace_files(dir, &mut fs_findings);
-            }
-            let mcp_servers = match home_ref {
-                Some(home) => discover_and_audit_mcp_in(home, cwds_ref, &mut fs_findings),
-                None => Vec::new(),
-            };
-            (fs_findings, mcp_servers)
-        });
+        let h_fs = s.spawn(move || run_audit_fs_part(home_ref, cwds_ref));
+        let h_rt = s.spawn(|| run_audit_runtime_parts(opts.scan_processes, opts.scan_docker));
+        let fs = h_fs.join().unwrap_or_else(|_| (vec![], vec![]));
+        let rt = h_rt.join().unwrap_or_default();
+        (fs, rt)
+    });
+    assemble_audit_report(fs_res, rt_parts)
+}
+
+pub(crate) struct AuditRuntimeParts {
+    pub(crate) ai_processes: Vec<LiveAiProcess>,
+    pub(crate) ai_findings: Vec<AuditFinding>,
+    pub(crate) docker: DockerSummary,
+    pub(crate) docker_findings: Vec<AuditFinding>,
+}
+
+impl Default for AuditRuntimeParts {
+    fn default() -> Self {
+        Self {
+            ai_processes: vec![],
+            ai_findings: vec![],
+            docker: DockerSummary {
+                available: false,
+                running_containers: 0,
+                stopped_containers: 0,
+                containers: vec![],
+            },
+            docker_findings: vec![],
+        }
+    }
+}
+
+pub(crate) fn run_audit_fs_part(
+    home_ref: Option<&Path>,
+    cwds: &[PathBuf],
+) -> (Vec<AuditFinding>, Vec<McpServerInfo>) {
+    let mut checked_roots: HashSet<PathBuf> = HashSet::new();
+    let mut unique_cwds: Vec<PathBuf> = Vec::new();
+    for dir in cwds {
+        if dir != Path::new("/") && checked_roots.insert(dir.clone()) {
+            unique_cwds.push(dir.clone());
+        }
+    }
+    let mut findings = Vec::new();
+    if let Some(home) = home_ref {
+        audit_sensitive_dotfiles(home, &mut findings);
+    }
+    for dir in &unique_cwds {
+        audit_workspace_files(dir, &mut findings);
+    }
+    let mcp_servers = match home_ref {
+        Some(home) => discover_and_audit_mcp_in(home, &unique_cwds, &mut findings),
+        None => Vec::new(),
+    };
+    (findings, mcp_servers)
+}
+
+pub(crate) fn run_audit_runtime_parts(
+    scan_processes: bool,
+    scan_docker: bool,
+) -> AuditRuntimeParts {
+    let ((ai_processes, ai_findings), (docker, docker_findings)) = std::thread::scope(|s| {
         let h_ai = s.spawn(|| {
-            if !opts.scan_processes {
+            if !scan_processes {
                 return (vec![], vec![]);
             }
             let mut ai_findings = Vec::new();
@@ -157,7 +205,7 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
             (procs, ai_findings)
         });
         let h_docker = s.spawn(|| {
-            if !opts.scan_docker {
+            if !scan_docker {
                 return (
                     DockerSummary {
                         available: false,
@@ -173,7 +221,6 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
             (summary, docker_findings)
         });
         (
-            h_fs.join().unwrap_or_else(|_| (vec![], vec![])),
             h_ai.join().unwrap_or_else(|_| (vec![], vec![])),
             h_docker.join().unwrap_or_else(|_| {
                 (
@@ -188,11 +235,21 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
             }),
         )
     });
+    AuditRuntimeParts {
+        ai_processes,
+        ai_findings,
+        docker,
+        docker_findings,
+    }
+}
+
+pub(crate) fn assemble_audit_report(
+    fs_res: (Vec<AuditFinding>, Vec<McpServerInfo>),
+    rt_parts: AuditRuntimeParts,
+) -> AuditReport {
     let (mut findings, mcp_servers) = fs_res;
-    let (ai_processes, ai_findings) = ai_res;
-    let (docker, docker_findings) = docker_res;
-    findings.extend(ai_findings);
-    findings.extend(docker_findings);
+    findings.extend(rt_parts.ai_findings);
+    findings.extend(rt_parts.docker_findings);
 
     findings.sort_by_key(|a| std::cmp::Reverse(a.severity));
 
@@ -211,8 +268,8 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
         grade,
         findings,
         mcp_servers,
-        ai_processes,
-        docker,
+        ai_processes: rt_parts.ai_processes,
+        docker: rt_parts.docker,
     }
 }
 

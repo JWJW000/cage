@@ -2,7 +2,7 @@ use super::graph::build_memory_graph;
 use super::sources::batch_check_gitignored;
 use super::verify::{
     check_path_exists, describes_expected_absent_path, detect_cross_doc_conflicts,
-    extract_facts_from_doc,
+    extract_facts_from_doc, FactExtractCtx,
 };
 use super::{
     confidence_for_fact, llm_cache_path, load_user_state, project_cache_fingerprint, stable_hash,
@@ -47,17 +47,30 @@ pub(super) fn collect_doc_expected_absent_paths(doc: &RawSourceDoc, path_re: &Re
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn assemble_project_detail(
-    project_path: &str,
-    project_name: &str,
-    is_global: bool,
-    is_git: bool,
-    include_architecture: bool,
-    raw_docs: Vec<RawSourceDoc>,
-    truth: RepoTruth,
-    mut timeline: Vec<MemoryTimelineEvent>,
-) -> ProjectMemoryDetail {
+pub(super) struct AssembleProjectInput<'a> {
+    pub(super) project_path: &'a str,
+    pub(super) project_name: &'a str,
+    pub(super) is_global: bool,
+    pub(super) is_git: bool,
+    pub(super) include_architecture: bool,
+    pub(super) summary_only: bool,
+    pub(super) raw_docs: Vec<RawSourceDoc>,
+    pub(super) truth: RepoTruth,
+    pub(super) timeline: Vec<MemoryTimelineEvent>,
+}
+
+pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> ProjectMemoryDetail {
+    let AssembleProjectInput {
+        project_path,
+        project_name,
+        is_global,
+        is_git,
+        include_architecture,
+        summary_only,
+        raw_docs,
+        truth,
+        mut timeline,
+    } = input;
     let project_id = stable_hash(project_path);
     let user_state = load_user_state();
 
@@ -80,16 +93,17 @@ pub(super) fn assemble_project_detail(
     for doc in &raw_docs {
         let stale = is_doc_stale(doc.updated_at, truth.last_commit_dt, &truth.hot_dirs, &doc.content);
         let doc_exempt_paths = collect_doc_expected_absent_paths(doc, path_re);
-        let extracted = extract_facts_from_doc(
-            doc,
-            &truth,
+        let ctx = FactExtractCtx {
+            truth: &truth,
             is_global,
-            stale,
-            &doc_exempt_paths,
+            doc_stale: stale,
+            doc_exempt_paths: &doc_exempt_paths,
             path_re,
             script_re,
-            &user_state,
-        );
+            user_state: &user_state,
+            include_suggested_fix: !summary_only,
+        };
+        let extracted = extract_facts_from_doc(doc, &ctx);
         let line_count = doc.content.lines().count();
         sources.push(MemorySourceItem {
             id: doc.id.clone(),
@@ -245,7 +259,7 @@ pub(super) fn assemble_project_detail(
     let mut facts = kept;
 
     // Graphify-style deterministic code structure, clustering & God Node analysis (on detail inspect)
-    let mut architecture = if include_architecture && !is_global {
+    let mut architecture = if !summary_only && include_architecture && !is_global {
         truth
             .root
             .as_deref()
@@ -321,14 +335,21 @@ pub(super) fn assemble_project_detail(
         })
         .collect();
 
-    let graph = build_memory_graph(
-        project_name,
-        &truth.anchor,
-        &sources,
-        &facts,
-        &conflicts,
-        architecture.as_ref(),
-    );
+    let graph = if summary_only {
+        MemoryGraph {
+            nodes: vec![],
+            edges: vec![],
+        }
+    } else {
+        build_memory_graph(
+            project_name,
+            &truth.anchor,
+            &sources,
+            &facts,
+            &conflicts,
+            architecture.as_ref(),
+        )
+    };
 
     if let Some(ref mut arch) = architecture {
         let mut cs = crate::memory_graph::EdgeConfidenceSummary::default();
@@ -360,6 +381,25 @@ pub(super) fn assemble_project_detail(
         llm_distilled_at,
         source_buckets,
     };
+
+    if summary_only {
+        return ProjectMemoryDetail {
+            summary,
+            truth_anchor: truth.anchor,
+            sources: vec![],
+            facts: vec![],
+            conflicts: vec![],
+            timeline: vec![],
+            graph,
+            llm_summary,
+            undo_history: vec![],
+            auto_fixable_count: 0,
+            topics: vec![],
+            architecture: None,
+            scanned_at: Some(Utc::now().to_rfc3339()),
+            from_cache: false,
+        };
+    }
 
     let auto_fixable_count = facts
         .iter()

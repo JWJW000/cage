@@ -20,7 +20,10 @@ use crate::memory_fix::{
 };
 use crate::{CageError, Result};
 use chrono::{DateTime, Utc};
-use discover::{inspect_global_memory, inspect_project_memory_internal};
+use discover::{
+    inspect_global_memory, inspect_global_memory_summary, inspect_project_memory_internal,
+    inspect_project_summary,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -629,14 +632,7 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
     let mut summaries = Vec::new();
 
     let (global_summary, repo_summaries) = std::thread::scope(|s| {
-        let h_global = s.spawn(|| {
-            let detail = inspect_global_memory();
-            if detail.summary.total_sources > 0 {
-                Some(detail.summary)
-            } else {
-                None
-            }
-        });
+        let h_global = s.spawn(inspect_global_memory_summary);
 
         let chunk_size = projects_paths.len().div_ceil(6).max(1);
         let mut handles = Vec::new();
@@ -644,9 +640,9 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
             handles.push(s.spawn(move || {
                 let mut part = Vec::new();
                 for root in chunk {
-                    let detail = inspect_project_memory_internal(root, false);
-                    if detail.summary.total_sources > 0 {
-                        part.push(detail.summary);
+                    let summary = inspect_project_summary(root);
+                    if summary.total_sources > 0 {
+                        part.push(summary);
                     }
                 }
                 part

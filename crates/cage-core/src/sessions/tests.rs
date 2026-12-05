@@ -1,0 +1,604 @@
+use super::handoff::{
+    add_cage_git_exclude_if_applicable, parse_porcelain_touched_path, unwrap_opencode_model_name,
+};
+use super::*;
+use crate::attention::{AttentionEvent, AttentionKind};
+use chrono::Utc;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+    use chrono::Duration;
+
+    #[test]
+    fn scans_claude_codex_procs_and_approval_wait_overlay() {
+        let home = std::env::temp_dir().join(format!("cage_sessions_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let now = Utc::now();
+        let t_recent = (now - Duration::seconds(20)).to_rfc3339();
+        let t_stalled = (now - Duration::seconds(420)).to_rfc3339();
+
+        let claude_dir = home.join(".claude/projects/-Users-dev-moves");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let claude_log = format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-claude-1",
+                "cwd": "/Users/dev/moves",
+                "gitBranch": "main",
+                "timestamp": t_recent,
+                "message": {
+                    "model": "claude-sonnet-4-5",
+                    "stop_reason": "tool_use",
+                    "usage": {
+                        "input_tokens": 12000,
+                        "cache_read_input_tokens": 88000,
+                        "cache_creation_input_tokens": 0
+                    },
+                    "content": [
+                        { "type": "tool_use", "name": "Bash", "input": { "command": "cargo test" } }
+                    ]
+                }
+            })
+        );
+        fs::write(claude_dir.join("sess-claude-1.jsonl"), claude_log).unwrap();
+
+        let codex_dir = home.join(".codex/sessions/2026/12/01");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_log = [
+            serde_json::json!({
+                "timestamp": t_stalled,
+                "type": "session_meta",
+                "payload": { "id": "sess-codex-1", "cwd": "/Users/dev/api", "git": { "branch": "feat/auth" } }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": t_stalled,
+                "type": "turn_context",
+                "payload": { "model": "gpt-5.3-codex", "cwd": "/Users/dev/api" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": t_stalled,
+                "type": "response_item",
+                "payload": { "type": "function_call", "name": "exec_command" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": t_stalled,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "model_context_window": 200000,
+                        "last_token_usage": { "input_tokens": 10000, "cached_input_tokens": 130000, "total_tokens": 140000 }
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(codex_dir.join("rollout-1.jsonl"), codex_log).unwrap();
+
+        let procs = vec![RunningAgentProc {
+            agent_id: "claude".into(),
+            agent_name: "Claude Code".into(),
+            pid: 42424,
+            cwd: Some("/Users/dev/moves".into()),
+            memory_bytes: 256 * 1024 * 1024,
+            uptime_secs: 600,
+        }];
+        let attn = vec![AttentionEvent {
+            id: "att-1".into(),
+            agent: "claude".into(),
+            event_type: AttentionKind::ApprovalWait,
+            project: "moves".into(),
+            message: "Waiting approval for Bash".into(),
+            cwd: Some("/Users/dev/moves".into()),
+            timestamp: now - Duration::seconds(10),
+            acknowledged: false,
+        }];
+
+        let report = scan_live_sessions_in(&home, now, 60, &procs, &attn);
+        assert_eq!(report.total_count, 2);
+        assert_eq!(report.waiting_count, 1);
+        assert_eq!(report.stalled_count, 1);
+
+        let first = &report.sessions[0];
+        assert_eq!(first.agent_id, "claude");
+        assert_eq!(first.state, "waiting_approval");
+        assert_eq!(first.context_pct, 50);
+        assert_eq!(first.last_tool.as_deref(), Some("Bash"));
+        assert_eq!(first.pid, Some(42424));
+
+        let second = &report.sessions[1];
+        assert_eq!(second.agent_id, "codex");
+        assert_eq!(second.state, "stalled");
+        assert_eq!(second.context_pct, 70);
+        assert_eq!(second.last_tool.as_deref(), Some("exec_command"));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn wave3_hardening_agent_classifier_and_stale_approval_filtering() {
+        // Must exclude Claude Desktop GUI & unrelated Python scripts mentioning "aider"
+        assert!(classify_running_agent(
+            "Claude",
+            "/Applications/Claude.app/Contents/MacOS/Claude --type=renderer"
+        )
+        .is_none());
+        assert!(classify_running_agent("python3", "python3 /tmp/raider_docs.py").is_none());
+        // Must allow real Claude CLI whose prompt mentions "cage "
+        assert_eq!(
+            classify_running_agent("claude", "/opt/homebrew/bin/claude fix cage bug"),
+            Some(("claude", "Claude Code"))
+        );
+        assert_eq!(
+            classify_running_agent("python3", "python3 -m aider --model sonnet"),
+            Some(("aider", "Aider"))
+        );
+
+        // Stale unacknowledged approval event (> max_age_mins) must NOT haunt live sessions
+        let now = Utc::now();
+        let home = std::env::temp_dir().join(format!("cage_sess_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let old_attn = vec![AttentionEvent {
+            id: "att-old".into(),
+            agent: "claude".into(),
+            event_type: AttentionKind::ApprovalWait,
+            project: "old".into(),
+            message: "Old approval".into(),
+            cwd: Some("/tmp/old".into()),
+            timestamp: now - Duration::hours(12),
+            acknowledged: false,
+        }];
+        let rep = scan_live_sessions_in(&home, now, 60, &[], &old_attn);
+        assert_eq!(rep.waiting_count, 0);
+        assert_eq!(rep.total_count, 0);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn w4_f4_handoff_redacts_secrets_confines_roots_and_builds_safe_resume_plans() {
+        let home = std::env::temp_dir().join(format!("cage_sess_handoff_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let proj = home.join("proj");
+        let claude_dir = home.join(".claude/projects/-Users-dev-proj");
+        let codex_dir = home.join(".codex/sessions/2026/12/02");
+        let gemini_dir = home.join(".gemini/tmp/proj");
+        let ssh_dir = home.join(".ssh");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::write(ssh_dir.join("id_rsa"), "PRIVATE").unwrap();
+
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+        let claude_lines = [
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "sess-cl-1",
+                "cwd": proj.display().to_string(),
+                "gitBranch": "feat/handoff",
+                "message": { "role": "user", "content": format!("Fix auth bug with key {fake_ant}") }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-cl-1",
+                "cwd": proj.display().to_string(),
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "Inspecting auth.rs" },
+                        { "type": "tool_use", "name": "Edit", "input": { "file_path": "src/auth.rs" } }
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "sess-cl-1",
+                "message": {
+                    "content": [
+                        { "type": "tool_result", "is_error": true, "content": format!("error: auth failed with {fake_ant}") }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(claude_dir.join("sess-cl-1.jsonl"), claude_lines.join("\n") + "\n").unwrap();
+
+        // Codex rollout file where filename does NOT contain session ID
+        let codex_lines = [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "codex-uuid-99", "cwd": proj.display().to_string(), "git": { "branch": "main" } }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "event_msg",
+                "payload": { "type": "user_message", "message": "Refactor worktrees" }
+            })
+            .to_string(),
+        ];
+        fs::write(codex_dir.join("rollout-2026.jsonl"), codex_lines.join("\n") + "\n").unwrap();
+
+        // Codex with invalid characters in session_meta.payload.id
+        let bad_codex = [serde_json::json!({
+            "type": "session_meta",
+            "payload": { "id": "bad; rm -rf /", "cwd": proj.display().to_string() }
+        })
+        .to_string()];
+        fs::write(codex_dir.join("rollout-bad.jsonl"), bad_codex.join("\n") + "\n").unwrap();
+
+        // Gemini JSON session
+        let gemini_json = serde_json::json!({
+            "sessionId": "gem-1",
+            "cwd": proj.display().to_string(),
+            "messages": [
+                { "type": "user", "content": "Review diff" },
+                { "type": "gemini", "content": "Looks clean" }
+            ]
+        });
+        fs::write(gemini_dir.join("gem-1.json"), gemini_json.to_string()).unwrap();
+
+        // 1. Root confinement rejects /etc/passwd and ~/.ssh/id_rsa
+        assert!(generate_session_handoff_in(&home, "/etc/passwd", "codex", 6000, None).is_err());
+        assert!(
+            generate_session_handoff_in(
+                &home,
+                &ssh_dir.join("id_rsa").display().to_string(),
+                "codex",
+                6000,
+                None
+            )
+            .is_err()
+        );
+
+        // 2. Claude handoff redacts all secrets, frames <telemetry_context>, writes 0600 file
+        let out_file = home.join(".config/cage/handoffs/sess-cl-1.md");
+        let handoff = generate_session_handoff_in(
+            &home,
+            "claude:sess-cl-1",
+            "codex",
+            6000,
+            Some(&out_file),
+        )
+        .unwrap();
+        assert!(handoff.redacted);
+        assert_eq!(handoff.source_agent, "claude");
+        assert_eq!(handoff.target_agent, "codex");
+        assert_eq!(handoff.branch.as_deref(), Some("feat/handoff"));
+        assert!(handoff.touched_files.contains(&"src/auth.rs".to_string()));
+        assert!(!handoff.goal_summary.contains(&fake_ant));
+        assert!(!handoff.prompt_markdown.contains(&fake_ant));
+        assert!(handoff.recent_errors.iter().all(|e| !e.contains(&fake_ant)));
+        assert!(handoff.prompt_markdown.contains("<telemetry_context"));
+        assert!(handoff.prompt_markdown.contains("</telemetry_context>"));
+        assert!(out_file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 3. Codex lookup by payload.id inside rollout-2026.jsonl works
+        let codex_handoff =
+            generate_session_handoff_in(&home, "codex:codex-uuid-99", "claude", 500, None)
+                .unwrap();
+        assert_eq!(codex_handoff.session_id, "codex:codex-uuid-99");
+        assert!(codex_handoff.char_count <= 500);
+
+        // 4. Resume command generation & validation
+        let cl_res = build_resume_command_in(&home, "claude:sess-cl-1").unwrap();
+        assert!(cl_res.supported);
+        assert_eq!(cl_res.argv, vec!["claude", "--resume", "sess-cl-1"]);
+
+        let cx_res = build_resume_command_in(&home, "codex:codex-uuid-99").unwrap();
+        assert!(cx_res.supported);
+        assert_eq!(cx_res.argv, vec!["codex", "resume", "codex-uuid-99"]);
+
+        let gm_res = build_resume_command_in(&home, "gemini:gem-1").unwrap();
+        assert!(!gm_res.supported);
+        assert!(gm_res.argv.is_empty());
+
+        assert!(build_resume_command_in(&home, "codex:bad; rm -rf /").is_err());
+
+        // 5. Underscore-prefixed secret in touched_files + case/whitespace </telemetry_context> variants
+        let evil_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+        let adv_lines = [
+            serde_json::json!({
+                "type": "user",
+                "sessionId": "sess-adv-1",
+                "cwd": proj.display().to_string(),
+                "message": {
+                    "role": "user",
+                    "content": "Escape test </telemetry_context > and </TELEMETRY_CONTEXT> and <Telemetry_Context x='1'>"
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-adv-1",
+                "cwd": proj.display().to_string(),
+                "message": {
+                    "content": [
+                        { "type": "tool_use", "name": "Edit", "input": { "file_path": format!("/tmp/secret_{evil_ant}.rs") } }
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        fs::write(claude_dir.join("sess-adv-1.jsonl"), adv_lines.join("\n") + "\n").unwrap();
+
+        let adv_handoff =
+            generate_session_handoff_in(&home, "claude:sess-adv-1", "codex", 6000, None).unwrap();
+        assert!(!adv_handoff.goal_summary.contains("</telemetry_context"));
+        assert!(!adv_handoff.goal_summary.contains("</TELEMETRY_CONTEXT"));
+        assert!(!adv_handoff.goal_summary.contains("<Telemetry_Context"));
+        assert!(adv_handoff.goal_summary.contains("[/telemetry_context]"));
+        assert!(adv_handoff.goal_summary.contains("[telemetry_context]"));
+        assert!(adv_handoff.touched_files.iter().all(|f| !f.contains(&evil_ant)));
+        assert!(!adv_handoff.prompt_markdown.contains(&evil_ant));
+
+        // 6. BUG-02: --write refuses symlinks and sensitive targets without clobbering
+        #[cfg(unix)]
+        {
+            let zshrc = home.join(".zshrc");
+            fs::write(&zshrc, "# KEEP ZSHRC\n").unwrap();
+            let sym_handoff = home.join("sym_handoff.md");
+            std::os::unix::fs::symlink(&zshrc, &sym_handoff).unwrap();
+            assert!(generate_session_handoff_in(
+                &home,
+                "claude:sess-cl-1",
+                "codex",
+                6000,
+                Some(&sym_handoff),
+            )
+            .is_err());
+            assert!(generate_session_handoff_in(
+                &home,
+                "claude:sess-cl-1",
+                "codex",
+                6000,
+                Some(&zshrc),
+            )
+            .is_err());
+            assert_eq!(fs::read_to_string(&zshrc).unwrap(), "# KEEP ZSHRC\n");
+        }
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn phase5_sessions_hardening_git_exclude_boundary_redaction_and_resume_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sess_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let home = base.join("home");
+        let repo = home.join("repo");
+        fs::create_dir_all(repo.join(".cage")).unwrap();
+        let st = Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        // 1. add_cage_git_exclude_if_applicable must NOT follow symlinked .git/info/exclude or clobber non-UTF-8
+        #[cfg(unix)]
+        {
+            let victim = home.join("victim.txt");
+            fs::write(&victim, "DO_NOT_TOUCH\n").unwrap();
+            let exclude = repo.join(".git/info/exclude");
+            let _ = fs::remove_file(&exclude);
+            std::os::unix::fs::symlink(&victim, &exclude).unwrap();
+            add_cage_git_exclude_if_applicable(&repo.join(".cage/handoff.md"));
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_TOUCH\n");
+            let _ = fs::remove_file(&exclude);
+
+            // Non-UTF-8 exclude file must be preserved (append only, never truncated)
+            fs::write(&exclude, b"# legacy \xff\xfe comment\n*.bak\n").unwrap();
+            add_cage_git_exclude_if_applicable(&repo.join(".cage/handoff.md"));
+            let raw = fs::read(&exclude).unwrap();
+            assert!(raw.starts_with(b"# legacy \xff\xfe comment\n*.bak\n"));
+            assert!(raw.ends_with(b".cage/\n"));
+        }
+
+        // 2. Boundary secret crossing 1200-char goal & 300-char error must be redacted BEFORE truncation
+        let claude_dir = home.join(".claude/projects/-repo");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let db_secret = format!(
+            "postgres://admin:{}@prod.db:5432/app",
+            "BoundaryPass998877"
+        );
+        let long_goal = format!("{} {db_secret}", "x".repeat(1185));
+        let long_err = format!("Error: {} {db_secret}", "e".repeat(280));
+        let line1 = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-boundary-1",
+            "cwd": repo.display().to_string(),
+            "message": {
+                "content": [
+                    {"type": "text", "text": long_goal},
+                    {"type": "tool_result", "is_error": true, "content": long_err}
+                ]
+            }
+        });
+        fs::write(
+            claude_dir.join("sess-boundary-1.jsonl"),
+            format!("{line1}\n"),
+        )
+        .unwrap();
+
+        let handoff = generate_session_handoff_in(
+            &home,
+            "claude:sess-boundary-1",
+            "codex",
+            6000,
+            None,
+        )
+        .unwrap();
+        assert!(!handoff.goal_summary.contains("BoundaryPass998877"));
+        assert!(handoff.recent_errors.iter().all(|e| !e.contains("BoundaryPass998877")));
+        assert!(!handoff.prompt_markdown.contains("BoundaryPass998877"));
+
+        // 3. Control chars in resume cwd must be rejected
+        let bad_cwd_line = serde_json::json!({
+            "type": "user",
+            "sessionId": "sess-ctrl-cwd",
+            "cwd": "/tmp/bad\x03dir",
+            "message": {"content": "hello"}
+        });
+        fs::write(
+            claude_dir.join("sess-ctrl-cwd.jsonl"),
+            format!("{bad_cwd_line}\n"),
+        )
+        .unwrap();
+        assert!(build_resume_command_in(&home, "claude:sess-ctrl-cwd").is_err());
+
+        // 4. focus_live_session refuses non-directory script files
+        let script = home.join("run.command");
+        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+        assert!(focus_live_session("Claude Code", &script.display().to_string()).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase8_sessions_agent_classifier_porcelain_exclude_codex_and_approval_hardening() {
+        // C3: Claude Desktop helpers & arbitrary CLI tools referencing agent names must NOT match
+        assert!(classify_running_agent_argv(
+            "Claude Helper (Renderer)",
+            &[
+                "/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)".into(),
+                "--type=renderer".into(),
+            ],
+            Some(Path::new("/Applications/Claude.app/Contents/Frameworks/Claude Helper (Renderer).app/Contents/MacOS/Claude Helper (Renderer)")),
+        )
+        .is_none());
+        assert!(classify_running_agent("vim", "vim /Users/dev/claude").is_none());
+        assert!(classify_running_agent("git", "git checkout codex").is_none());
+        assert!(classify_running_agent("ssh", "ssh gemini").is_none());
+        assert_eq!(
+            classify_running_agent("node", "node /opt/homebrew/bin/claude --resume abc"),
+            Some(("claude", "Claude Code"))
+        );
+
+        // H4: porcelain parser safely rejects multibyte/branch headers without panicking
+        assert_eq!(parse_porcelain_touched_path(" M src/main.rs"), Some("src/main.rs"));
+        assert_eq!(parse_porcelain_touched_path("## main...origin/main"), None);
+        assert_eq!(parse_porcelain_touched_path("中文文件"), None);
+
+        // M4: OpenCode JSON model unwrapping
+        assert_eq!(
+            unwrap_opencode_model_name(&serde_json::json!(r#"{"id":"claude-sonnet-4-5"}"#)).as_deref(),
+            Some("claude-sonnet-4-5")
+        );
+
+        // M3 & M5: approval overlay keeps newest message & does not cross-contaminate same-basename repos;
+        // Codex split-legacy total_token_usage computes uncached cost & cache_hit_pct accurately
+        let base = std::env::temp_dir().join(format!("cage_sess_p8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let now = Utc::now();
+        let t1 = (now - Duration::seconds(20)).to_rfc3339();
+        let codex_dir = base.join(".codex/sessions/2026/12/05");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let codex_log = [
+            serde_json::json!({
+                "timestamp": t1,
+                "type": "session_meta",
+                "payload": { "id": "cx-split", "cwd": "/Users/dev/work/api" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": t1,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 10_000,
+                            "cached_input_tokens": 90_000,
+                            "output_tokens": 1_000
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(codex_dir.join("rollout-split.jsonl"), codex_log).unwrap();
+
+        let attn = vec![
+            AttentionEvent {
+                id: "new-alert".into(),
+                agent: "codex".into(),
+                event_type: AttentionKind::ApprovalWait,
+                project: "api".into(),
+                message: "NEWEST_ALERT".into(),
+                cwd: Some("/Users/dev/work/api".into()),
+                timestamp: now - Duration::seconds(5),
+                acknowledged: false,
+            },
+            AttentionEvent {
+                id: "old-alert".into(),
+                agent: "codex".into(),
+                event_type: AttentionKind::ApprovalWait,
+                project: "api".into(),
+                message: "OLDER_ALERT".into(),
+                cwd: Some("/Users/dev/work/api".into()),
+                timestamp: now - Duration::seconds(30),
+                acknowledged: false,
+            },
+            AttentionEvent {
+                id: "other-repo".into(),
+                agent: "codex".into(),
+                event_type: AttentionKind::ApprovalWait,
+                project: "api".into(),
+                message: "OTHER_REPO_ALERT".into(),
+                cwd: Some("/Users/dev/personal/api".into()),
+                timestamp: now - Duration::seconds(3),
+                acknowledged: false,
+            },
+        ];
+
+        let report = scan_live_sessions_in(&base, now, 60, &[], &attn);
+        let work_api = report
+            .sessions
+            .iter()
+            .find(|s| s.project_path == "/Users/dev/work/api")
+            .expect("work/api session found");
+        assert_eq!(work_api.attention_message.as_deref(), Some("NEWEST_ALERT"));
+        assert_eq!(work_api.cache_hit_pct, 90);
+        assert!(work_api.session_cost_usd > 0.0);
+
+        // H5: crafted .git file pointing to external fake git dir without worktree ownership MUST NOT write info/exclude
+        let outside_git = base.join("outside_git");
+        let fake_repo = base.join("fake_repo");
+        fs::create_dir_all(outside_git.join("objects")).unwrap();
+        fs::create_dir_all(outside_git.join("refs")).unwrap();
+        fs::write(outside_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(fake_repo.join(".cage")).unwrap();
+        fs::write(
+            fake_repo.join(".git"),
+            format!("gitdir: {}\n", outside_git.display()),
+        )
+        .unwrap();
+        add_cage_git_exclude_if_applicable(&fake_repo.join(".cage/handoff.md"));
+        assert!(!outside_git.join("info/exclude").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }

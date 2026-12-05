@@ -2,7 +2,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 struct CacheState<T> {
-    value: Option<(Instant, Arc<T>)>,
+    /// `(load_started_at, load_completed_at, value)`
+    value: Option<(Instant, Instant, Arc<T>)>,
     in_flight: bool,
     generation: u64,
 }
@@ -66,11 +67,11 @@ impl<T> SingleFlightTtlCache<T> {
         let start_gen;
         let started_at;
         loop {
-            if let Some((ts, ref val)) = state.value {
-                let fresh = if force {
-                    ts >= entered_at
+            if let Some((load_started, completed_at, ref val)) = state.value {
+                let fresh = if force || ttl.is_zero() {
+                    load_started >= entered_at
                 } else {
-                    ts.elapsed() < ttl
+                    completed_at.elapsed() < ttl
                 };
                 if fresh {
                     return Arc::clone(val);
@@ -92,10 +93,11 @@ impl<T> SingleFlightTtlCache<T> {
             armed: true,
         };
         let loaded = Arc::new(loader());
+        let completed_at = Instant::now();
 
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if state.generation == start_gen {
-            state.value = Some((started_at, Arc::clone(&loaded)));
+            state.value = Some((started_at, completed_at, Arc::clone(&loaded)));
         }
         state.in_flight = false;
         guard.armed = false;
@@ -112,11 +114,11 @@ impl<T> SingleFlightTtlCache<T> {
         let start_gen;
         let started_at;
         loop {
-            if let Some((ts, ref val)) = state.value {
-                let fresh = if force {
-                    ts >= entered_at
+            if let Some((load_started, completed_at, ref val)) = state.value {
+                let fresh = if force || ttl.is_zero() {
+                    load_started >= entered_at
                 } else {
-                    ts.elapsed() < ttl
+                    completed_at.elapsed() < ttl
                 };
                 if fresh {
                     return Ok(Arc::clone(val));
@@ -138,6 +140,7 @@ impl<T> SingleFlightTtlCache<T> {
             armed: true,
         };
         let res = loader();
+        let completed_at = Instant::now();
 
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight = false;
@@ -146,7 +149,7 @@ impl<T> SingleFlightTtlCache<T> {
             Ok(v) => {
                 let arc = Arc::new(v);
                 if state.generation == start_gen {
-                    state.value = Some((started_at, Arc::clone(&arc)));
+                    state.value = Some((started_at, completed_at, Arc::clone(&arc)));
                 }
                 Ok(arc)
             }
@@ -157,9 +160,10 @@ impl<T> SingleFlightTtlCache<T> {
     }
 
     pub fn store(&self, val: T) {
+        let now = Instant::now();
         let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
-        state.value = Some((Instant::now(), Arc::new(val)));
+        state.value = Some((now, now, Arc::new(val)));
     }
 
     pub fn invalidate(&self) {
@@ -252,5 +256,27 @@ mod tests {
         // Next lookup MUST NOT see the stale value 100 — must invoke loader for fresh 200!
         let fresh = *cache.get_or_load(Duration::from_secs(60), false, || 200usize);
         assert_eq!(fresh, 200);
+    }
+
+    #[test]
+    fn phase13_ttl_measured_from_completion_not_load_start() {
+        let cache = SingleFlightTtlCache::<usize>::new();
+        let calls = AtomicUsize::new(0);
+        let ttl = Duration::from_millis(40);
+        // Loader takes 60ms (> ttl 40ms); immediately after completion, TTL must still be fresh!
+        let v1 = *cache.get_or_load(ttl, false, || {
+            std::thread::sleep(Duration::from_millis(60));
+            calls.fetch_add(1, Ordering::SeqCst) + 1
+        });
+        assert_eq!(v1, 1);
+        let v2 = *cache.get_or_load(ttl, false, || calls.fetch_add(1, Ordering::SeqCst) + 1);
+        assert_eq!(v2, 1, "completed value should not be immediately expired");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Zero TTL must bypass cached value and reload
+        let v3 = *cache.get_or_load(Duration::ZERO, false, || {
+            calls.fetch_add(1, Ordering::SeqCst) + 1
+        });
+        assert_eq!(v3, 2);
     }
 }

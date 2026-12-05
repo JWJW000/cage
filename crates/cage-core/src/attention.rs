@@ -38,7 +38,7 @@ pub struct AttentionEvent {
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_ATTENTION_READ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ATTENTION_ROTATE_BYTES: u64 = 512 * 1024;
-const MAX_ATTENTION_EVENTS: usize = 1500;
+const MAX_ATTENTION_KEPT_BYTES: usize = 256 * 1024;
 const KEEP_ATTENTION_EVENTS: usize = 800;
 
 fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
@@ -54,17 +54,9 @@ fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
 }
 
 fn ensure_private_parent_dir(path: &Path) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    reject_symlink_path(parent, "目录")?;
-    fs::create_dir_all(parent)?;
-    reject_symlink_path(parent, "目录")?;
+    crate::system::ensure_non_symlink_parent_dirs(path)?;
     #[cfg(unix)]
-    {
+    if let Some(parent) = path.parent() {
         use std::os::unix::fs::PermissionsExt;
         let is_cage_dir = parent
             .file_name()
@@ -231,10 +223,23 @@ pub fn append_attention_event_at(path: &Path, event: &AttentionEvent) -> Result<
     if file.metadata().map(|m| m.len()).unwrap_or(0) > MAX_ATTENTION_ROTATE_BYTES {
         drop(file);
         if let Ok(events) = read_all_chronological_checked(path) {
-            if events.len() > KEEP_ATTENTION_EVENTS || events.len() > MAX_ATTENTION_EVENTS {
-                let keep_start = events.len().saturating_sub(KEEP_ATTENTION_EVENTS);
-                let _ = rewrite_atomic(path, &events[keep_start..]);
+            let mut keep_start = events.len().saturating_sub(KEEP_ATTENTION_EVENTS);
+            let mut kept_bytes = 0usize;
+            let mut byte_start = events.len();
+            for (idx, ev) in events[keep_start..].iter().enumerate().rev() {
+                let line_len = serde_json::to_string(ev)
+                    .map(|s| s.len() + 1)
+                    .unwrap_or(256);
+                if kept_bytes > 0 && kept_bytes + line_len > MAX_ATTENTION_KEPT_BYTES {
+                    break;
+                }
+                kept_bytes += line_len;
+                byte_start = keep_start + idx;
             }
+            if byte_start < events.len() {
+                keep_start = byte_start;
+            }
+            let _ = rewrite_atomic(path, &events[keep_start..]);
         }
     }
     Ok(())
@@ -655,10 +660,16 @@ pub fn focus_attention_target(agent: &str, cwd: Option<&str>) -> Result<String> 
             return open_dir_in_app(&bundle_id, dir);
         }
     }
-    Command::new("/usr/bin/open")
+    let status = Command::new("/usr/bin/open")
         .args(["-b", &bundle_id])
-        .spawn()
+        .status()
         .map_err(|e| CageError::Command(format!("聚焦目标应用失败: {e}")))?;
+    if !status.success() {
+        return Err(CageError::Command(format!(
+            "聚焦目标应用失败 (exit {:?})",
+            status.code()
+        )));
+    }
     Ok(format!("已聚焦 {bundle_id}"))
 }
 
@@ -1009,6 +1020,30 @@ mod tests {
         let after = read_attention_events_at(&path, 10);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, "keep-me-unacked");
+
+        // Phase 13: Rotation compacts corrupt bloat even when valid event count <= KEEP_ATTENTION_EVENTS
+        let bloat_path = dir.join("bloat.jsonl");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&bloat_path)
+            .unwrap();
+        let junk = format!("{}\n", "X".repeat(4096));
+        for _ in 0..140 {
+            f.write_all(junk.as_bytes()).unwrap();
+        }
+        drop(f);
+        assert!(fs::metadata(&bloat_path).unwrap().len() > MAX_ATTENTION_ROTATE_BYTES);
+        append_attention_event_at(&bloat_path, &unacked).unwrap();
+        let compacted_len = fs::metadata(&bloat_path).unwrap().len();
+        assert!(
+            compacted_len <= MAX_ATTENTION_KEPT_BYTES as u64,
+            "rotation failed to compact corrupt bloat: {compacted_len} bytes"
+        );
+        let kept = read_attention_events_at(&bloat_path, 10);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, "keep-me-unacked");
 
         let _ = fs::remove_dir_all(&dir);
     }

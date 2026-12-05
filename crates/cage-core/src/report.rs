@@ -7,7 +7,6 @@ use crate::orphans::scan_orphan_processes;
 use crate::Result;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
@@ -190,11 +189,7 @@ pub fn generate_weekly_report(
     };
 
     let written_path = if let Some(path) = safe_out {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        crate::system::ensure_non_symlink_parent_dirs(&path)?;
         crate::system::write_private_export_file(&path, content.as_bytes())?;
         Some(path.display().to_string())
     } else {
@@ -454,6 +449,7 @@ fn render_html_report(ctx: &ReportRenderCtx<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn renders_markdown_and_escaped_html_reports() {

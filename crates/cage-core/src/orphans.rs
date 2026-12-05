@@ -83,12 +83,30 @@ fn is_script_or_pkg_runtime(name: &str) -> bool {
 }
 
 fn has_explicit_mcp_arg(cmd_lower: &str) -> bool {
-    cmd_lower.contains("mcp-server")
-        || cmd_lower.contains("mcp_server")
-        || cmd_lower.contains("@modelcontextprotocol")
-        || cmd_lower.contains("modelcontextprotocol")
-        || cmd_lower.contains("fastmcp")
-        || cmd_lower.contains("mcp-proxy")
+    cmd_lower.split_whitespace().any(|raw_tok| {
+        let tok = raw_tok.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ',' | ')' | '('));
+        if tok.is_empty() {
+            return false;
+        }
+        if tok.starts_with("@modelcontextprotocol/") || tok.contains("/@modelcontextprotocol/") {
+            return true;
+        }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        let base_no_ext = base
+            .strip_suffix(".js")
+            .or_else(|| base.strip_suffix(".mjs"))
+            .or_else(|| base.strip_suffix(".cjs"))
+            .or_else(|| base.strip_suffix(".ts"))
+            .or_else(|| base.strip_suffix(".py"))
+            .unwrap_or(base);
+        base_no_ext.contains("mcp-server")
+            || base_no_ext.contains("mcp_server")
+            || base_no_ext.contains("modelcontextprotocol")
+            || base_no_ext == "fastmcp"
+            || base_no_ext.starts_with("fastmcp.")
+            || base_no_ext == "mcp-proxy"
+            || base_no_ext.starts_with("mcp-proxy-")
+    })
 }
 
 fn has_cli_flag(cmd_lower: &str, flag: &str) -> bool {
@@ -114,7 +132,7 @@ fn is_orphan_process_candidate_with_exe(
     is_orphan_process_candidate_detailed(pid, ppid, name, cmd, exe, None)
 }
 
-fn is_orphan_process_candidate_detailed(
+pub(crate) fn is_orphan_process_candidate_detailed(
     pid: u32,
     ppid: u32,
     name: &str,
@@ -993,6 +1011,35 @@ mod tests {
                 "python3 /Users/dev/chrome-headless-shell/app.py",
             ),
             None
+        );
+        // Phase 13: parent directory named `my-mcp-server` or `fastmcp` must NOT match unrelated script
+        assert_eq!(
+            is_orphan_process_candidate(
+                41009,
+                1,
+                "python3",
+                "python3 /Users/dev/my-mcp-server/web.py",
+            ),
+            None
+        );
+        assert_eq!(
+            is_orphan_process_candidate(
+                41010,
+                1,
+                "node",
+                "node /Users/dev/fastmcp/src/server.js",
+            ),
+            None
+        );
+        // Authentic scoped MCP server under node_modules must still match
+        assert_eq!(
+            is_orphan_process_candidate(
+                41011,
+                1,
+                "node",
+                "node /Users/dev/node_modules/@modelcontextprotocol/server-github/dist/index.js",
+            ),
+            Some("MCP Server")
         );
     }
 }

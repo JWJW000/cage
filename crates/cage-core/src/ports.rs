@@ -245,7 +245,7 @@ pub(crate) fn is_system_exe_path(path: &Path) -> bool {
         || lower.starts_with("/sbin/")
 }
 
-fn is_self_or_cage_process(pid: u32, name: &str, cmd: &str, exe: Option<&Path>) -> bool {
+pub(crate) fn is_self_or_cage_process(pid: u32, name: &str, cmd: &str, exe: Option<&Path>) -> bool {
     if pid == std::process::id() {
         return true;
     }
@@ -307,13 +307,16 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
             continue;
         }
         let fresh_start = p.start_time();
-        let Some(orig_start) = scanned_start else {
-            already_gone.insert(e.pid);
-            continue;
-        };
-        if fresh_start != *orig_start {
-            already_gone.insert(e.pid);
-            continue;
+        match scanned_start {
+            Some(orig_start) if fresh_start != *orig_start => {
+                already_gone.insert(e.pid);
+                continue;
+            }
+            None if !pid_still_listening_on_port(e.pid, port)? => {
+                already_gone.insert(e.pid);
+                continue;
+            }
+            _ => {}
         }
         let fresh_name = p.name().to_string_lossy().into_owned();
         let exe = p.exe().map(Path::to_path_buf);
@@ -381,14 +384,14 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         let Some(&expected_start) = target_start_times.get(&e.pid) else {
             continue;
         };
-        if !pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh)
-            || !pid_still_listening_on_port(e.pid, port)
-        {
-            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh)
-                || !pid_still_listening_on_port(e.pid, port)
-            {
+        if !pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh) {
+            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
                 terminated.push(e.pid);
             }
+            continue;
+        }
+        if !pid_still_listening_on_port(e.pid, port)? {
+            terminated.push(e.pid);
             continue;
         }
 
@@ -425,7 +428,6 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         if !exited
             && force
             && pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh)
-            && pid_still_listening_on_port(e.pid, port)
         {
             match send_signal_to_pid(e.pid, SignalKind::Kill) {
                 SignalOutcome::Sent => {
@@ -485,31 +487,72 @@ pub(crate) enum SignalKind {
     Kill,
 }
 
-fn pid_still_listening_on_port(pid: u32, port: u16) -> bool {
-    let Ok(out) = Command::new("lsof")
-        .args([
-            "-b",
-            "-w",
-            "-nP",
-            "-a",
-            "-p",
-            &pid.to_string(),
-            &format!("-iTCP:{port}"),
-            "-sTCP:LISTEN",
-            "-F",
-            "p",
-        ])
-        .output()
-    else {
-        return false;
+fn pid_still_listening_on_port(pid: u32, port: u16) -> Result<bool> {
+    let pid_str = pid.to_string();
+    let port_arg = format!("-iTCP:{port}");
+    let args = [
+        "-b",
+        "-w",
+        "-nP",
+        "-a",
+        "-p",
+        pid_str.as_str(),
+        port_arg.as_str(),
+        "-sTCP:LISTEN",
+        "-F",
+        "p",
+    ];
+    let mut child = Command::new(lsof_binary())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| CageError::Command(format!("Failed to verify port {port} listener with lsof: {e}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let reader = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
     };
-    if !out.status.success() {
-        return false;
+
+    let bytes = reader.join().unwrap_or_default();
+    let Some(status) = status else {
+        return Err(CageError::Command(format!(
+            "Timed out verifying whether PID {pid} is still listening on port {port}"
+        )));
+    };
+    if !status.success() && bytes.is_empty() {
+        return Ok(false);
     }
     let want = format!("p{pid}");
-    String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&bytes)
         .lines()
-        .any(|l| l.trim() == want)
+        .any(|l| l.trim() == want))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

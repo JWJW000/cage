@@ -6,7 +6,9 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
-use sysinfo::{Disks, Pid, ProcessRefreshKind, ProcessesToUpdate, Signal, System, UpdateKind};
+use sysinfo::{
+    Disks, Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System, UpdateKind,
+};
 
 static PERSISTENT_SYS: OnceLock<Mutex<(System, bool)>> = OnceLock::new();
 static APPS_CACHE: crate::cache::SingleFlightTtlCache<Vec<InstalledApp>> =
@@ -359,17 +361,29 @@ pub fn open_dir_in_app(bundle_id: &str, dir: &str) -> Result<String> {
     if bundle_id == "dev.warp.Warp-Stable" {
         let encoded = percent_encode_path(&canon_str);
         let uri = format!("warp://action/new_tab?path={encoded}");
-        Command::new("/usr/bin/open")
+        let status = Command::new("/usr/bin/open")
             .arg(&uri)
-            .spawn()
+            .status()
             .map_err(|e| CageError::Command(format!("打开 Warp 失败: {e}")))?;
+        if !status.success() {
+            return Err(CageError::Command(format!(
+                "打开 Warp 失败 (exit {:?})",
+                status.code()
+            )));
+        }
         return Ok(format!("已在 Warp 中打开 {canon_str}"));
     }
 
-    Command::new("/usr/bin/open")
+    let status = Command::new("/usr/bin/open")
         .args(["-b", bundle_id, &canon_str])
-        .spawn()
+        .status()
         .map_err(|e| CageError::Command(format!("打开应用失败: {e}")))?;
+    if !status.success() {
+        return Err(CageError::Command(format!(
+            "打开应用失败 (exit {:?})",
+            status.code()
+        )));
+    }
     Ok(format!("已打开目录 {canon_str}"))
 }
 
@@ -717,9 +731,9 @@ pub(crate) fn validate_safe_export_path_in(
     };
 
     if let Ok(meta) = fs::symlink_metadata(&abs_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(
-                "拒绝写入符号链接或目录目标路径".into(),
+                "拒绝写入符号链接、目录或非常规目标路径".into(),
             ));
         }
     }
@@ -814,9 +828,9 @@ pub(crate) fn validate_safe_export_path_in(
     }
 
     if let Ok(meta) = fs::symlink_metadata(&canon_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(
-                "拒绝写入符号链接或目录目标路径".into(),
+                "拒绝写入符号链接、目录或非常规目标路径".into(),
             ));
         }
     }
@@ -920,9 +934,9 @@ pub(crate) fn validate_safe_cli_export_path_in(
     };
 
     if let Ok(meta) = fs::symlink_metadata(&abs_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(
-                "拒绝写入符号链接或目录目标路径".into(),
+                "拒绝写入符号链接、目录或非常规目标路径".into(),
             ));
         }
     }
@@ -1005,9 +1019,9 @@ pub(crate) fn validate_safe_cli_export_path_in(
     }
 
     if let Ok(meta) = fs::symlink_metadata(&canon_path) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
+        if meta.file_type().is_symlink() || !meta.is_file() {
             return Err(CageError::SafetyBlocked(
-                "拒绝写入符号链接或目录目标路径".into(),
+                "拒绝写入符号链接、目录或非常规目标路径".into(),
             ));
         }
     }
@@ -1042,10 +1056,15 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
     let proc_info = sys
         .process(sys_pid)
         .ok_or_else(|| CageError::NotFound(format!("未找到运行中的进程 PID {pid}")))?;
+    if matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+        return Err(CageError::NotFound(format!("进程 PID {pid} 已退出")));
+    }
+    let expected_start = proc_info.start_time();
 
     #[cfg(unix)]
+    let current_uid = unsafe { libc::geteuid() };
+    #[cfg(unix)]
     {
-        let current_uid = unsafe { libc::geteuid() };
         if !proc_info
             .user_id()
             .map(|u| **u == current_uid)
@@ -1088,7 +1107,7 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         }
     }
 
-    if matches!(name_lower.as_str(), "cage" | "cage-desktop") {
+    if crate::ports::is_self_or_cage_process(pid, &name, &cmd, proc_info.exe()) {
         return Err(CageError::SafetyBlocked(format!(
             "拒绝终止 Cage 控制平面进程 `{name}` (PID {pid})"
         )));
@@ -1104,8 +1123,7 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
     }
 
     let is_agent_or_ai =
-        crate::sessions::classify_running_agent_argv(&name, &argv, proc_info.exe()).is_some()
-            || crate::audit::classify_ai_process(&name, &cmd).is_some();
+        crate::sessions::classify_running_agent_argv(&name, &argv, proc_info.exe()).is_some();
 
     if (cmd_lower.contains(".app/contents/macos/") || exe_lower.contains(".app/contents/macos/"))
         && !name_lower.contains("helper")
@@ -1117,7 +1135,15 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
     }
 
     let is_managed = is_agent_or_ai
-        || crate::orphans::is_orphan_process_candidate(pid, ppid, &name, &cmd).is_some()
+        || crate::orphans::is_orphan_process_candidate_detailed(
+            pid,
+            ppid,
+            &name,
+            &cmd,
+            proc_info.exe(),
+            argv.first().map(String::as_str),
+        )
+        .is_some()
         || crate::ports::scan_ports(true)
             .unwrap_or_default()
             .iter()
@@ -1129,7 +1155,47 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         )));
     }
 
-    let killed = proc_info.kill_with(Signal::Term).unwrap_or(false);
+    // Re-verify process identity (PID + start_time + UID + protections) right before signaling
+    // because `scan_ports(true)` above spawns `lsof` and a fast-exiting PID could be recycled.
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);
+    let fresh = sys
+        .process(sys_pid)
+        .ok_or_else(|| CageError::NotFound(format!("进程 PID {pid} 已退出")))?;
+    if matches!(fresh.status(), ProcessStatus::Zombie | ProcessStatus::Dead)
+        || fresh.start_time() != expected_start
+    {
+        return Err(CageError::NotFound(format!(
+            "进程 PID {pid} 已退出或 PID 已被复用，已取消终止"
+        )));
+    }
+    #[cfg(unix)]
+    {
+        if !fresh
+            .user_id()
+            .map(|u| **u == current_uid)
+            .unwrap_or(false)
+        {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝终止非当前用户拥有的进程 (PID {pid})"
+            )));
+        }
+    }
+    let fresh_name = fresh.name().to_string_lossy().to_string();
+    let fresh_cmd = fresh
+        .cmd()
+        .iter()
+        .map(|s| s.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if crate::ports::is_protected_system_process(&fresh_name)
+        || crate::ports::is_self_or_cage_process(pid, &fresh_name, &fresh_cmd, fresh.exe())
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝终止受保护进程 `{fresh_name}` (PID {pid})"
+        )));
+    }
+
+    let killed = fresh.kill_with(Signal::Term).unwrap_or(false);
     if killed {
         crate::ports::invalidate_ports_cache();
         crate::orphans::invalidate_orphans_cache();
@@ -1195,25 +1261,70 @@ pub(crate) fn resolve_preferred_terminal_from(
         .cloned()
 }
 
-/// Write an exported/handoff file safely: refuse symlinks (`O_NOFOLLOW`), enforce `0600` on
-/// the open file descriptor BEFORE writing bytes so pre-existing permissive files never leak.
+/// Write an exported/handoff file safely: reject symlinks and non-regular targets (FIFOs,
+/// devices, dirs), write atomically via a private `0600` `create_new` sibling temp file with
+/// `O_NOFOLLOW`, `sync_all`, re-verify target before `rename`.
 pub fn write_private_export_file(dest: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static EXPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
     verify_no_symlink_ancestors(dest)?;
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CageError::SafetyBlocked(
+                "拒绝写入符号链接、目录或非常规目标路径".into(),
+            ));
+        }
+    }
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let seq = EXPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{fname}.cage-exp-{}-{seq}.tmp", std::process::id()));
+
     let mut opts = fs::OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut f = opts.open(dest)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let mut f = opts.open(&tmp)?;
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(content)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    f.write_all(content)?;
+
+    if let Ok(meta) = fs::symlink_metadata(dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            let _ = fs::remove_file(&tmp);
+            return Err(CageError::SafetyBlocked(
+                "拒绝覆盖符号链接、目录或非常规目标路径".into(),
+            ));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CageError::Io(e));
+    }
     Ok(())
 }
 
@@ -2266,6 +2377,27 @@ mod tests {
             escape_xml_text("/Applications/Cage & <App> \"'1.app"),
             "/Applications/Cage &amp; &lt;App&gt; &quot;&apos;1.app"
         );
+
+        #[cfg(unix)]
+        {
+            // Named pipe (FIFO) must be rejected by both validator and write_private_export_file without blocking
+            let fifo = base.join("pipe.md");
+            let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed");
+            assert!(matches!(
+                validate_safe_export_path_in(&fifo, &["md"], None, &base),
+                Err(CageError::SafetyBlocked(_))
+            ));
+            assert!(matches!(
+                validate_safe_cli_export_path_in(&fifo, &["md"], None, &base, false),
+                Err(CageError::SafetyBlocked(_))
+            ));
+            assert!(matches!(
+                write_private_export_file(&fifo, b"nope"),
+                Err(CageError::SafetyBlocked(_))
+            ));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

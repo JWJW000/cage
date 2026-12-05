@@ -737,6 +737,7 @@ fn json_entry_to_managed(
     } else {
         probe_mcp_health(&transport, &command_or_url, cmd)
     };
+    let safe_command_or_url = crate::guard::redact_secrets_in_text(&command_or_url);
 
     ManagedMcpServer {
         source: spec.label.to_string(),
@@ -744,7 +745,7 @@ fn json_entry_to_managed(
         config_path: spec.path.display().to_string(),
         name: name.to_string(),
         transport,
-        command_or_url,
+        command_or_url: safe_command_or_url,
         enabled,
         risk_flags,
         estimated_tokens,
@@ -807,13 +808,14 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
             } else {
                 probe_mcp_health(&transport, &command_or_url, cmd)
             };
+            let safe_command_or_url = crate::guard::redact_secrets_in_text(&command_or_url);
             out.push(ManagedMcpServer {
                 source: spec.label.to_string(),
                 source_id: spec.id.to_string(),
                 config_path: spec.path.display().to_string(),
                 name: name.clone(),
                 transport,
-                command_or_url,
+                command_or_url: safe_command_or_url,
                 enabled,
                 risk_flags,
                 estimated_tokens,
@@ -990,7 +992,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
         entry.insert("enabled".into(), json!(enable));
         let backup = create_backup(path)?;
         let pretty = serde_json::to_string_pretty(&root)?;
-        fs::write(path, format!("{pretty}\n"))?;
+        atomic_write_text(path, &format!("{pretty}\n"))?;
         return Ok(McpActionResult {
             source: source_label.into(),
             name: name.into(),
@@ -1073,7 +1075,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
 
     let backup = create_backup(path)?;
     let pretty = serde_json::to_string_pretty(&root)?;
-    fs::write(path, format!("{pretty}\n"))?;
+    atomic_write_text(path, &format!("{pretty}\n"))?;
 
     Ok(McpActionResult {
         source: source_label.into(),
@@ -1257,7 +1259,7 @@ pub(crate) fn uninstall_mcp_at_path(
     }
 
     let pretty = serde_json::to_string_pretty(&root)?;
-    fs::write(path, format!("{pretty}\n"))?;
+    atomic_write_text(path, &format!("{pretty}\n"))?;
 
     Ok(McpUninstallResult {
         source: source_label.into(),
@@ -1373,7 +1375,7 @@ fn sync_mcp_between_paths(
 
         let rendered = toml::to_string_pretty(&doc)
             .map_err(|e| CageError::Command(format!("Failed to serialize TOML: {e}")))?;
-        fs::write(&to_spec.path, rendered)?;
+        atomic_write_text(&to_spec.path, &rendered)?;
 
         return Ok(McpSyncResult {
             from: from_spec.label.into(),
@@ -2293,8 +2295,18 @@ pub fn enable_claude_tool_search(dry_run: bool) -> Result<String> {
         .ok_or_else(|| CageError::Command("`env` in settings.json is not an object".into()))?;
     env_obj.insert("ENABLE_TOOL_SEARCH".into(), json!("true"));
 
-    fs::write(&path, format!("{}\n", serde_json::to_string_pretty(&root)?))?;
+    atomic_write_text(&path, &format!("{}\n", serde_json::to_string_pretty(&root)?))?;
     Ok("已开启 Claude Code 按需加载工具 · 已备份原配置".into())
+}
+
+/// Strip trailing `/` and `.` segments so `symlink_metadata(lstat)` inspects the link itself
+/// instead of following a symlinked directory.
+fn normalize_no_trailing_slash(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => parent.join(name),
+        (_, Some(name)) => PathBuf::from(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Compute recursive size of a file or directory without following symlinks.
@@ -2320,6 +2332,8 @@ pub(crate) fn path_size_bytes(path: &Path) -> u64 {
 /// Safely quarantine a file or directory into `~/.config/cage/trash/<category>/` instead of permanent deletion.
 /// Uses atomic `fs::rename` on the same volume, with macOS `ditto` / copy fallback across volumes.
 pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Result<PathBuf> {
+    let clean_path = normalize_no_trailing_slash(path);
+    let path = clean_path.as_path();
     let meta = fs::symlink_metadata(path).map_err(|e| {
         CageError::NotFound(format!("无法访问待移入回收站的目标 {}: {e}", path.display()))
     })?;
@@ -2352,7 +2366,7 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
         return Ok(dest);
     }
 
-    // Cross-volume fallback (preserve macOS .app bundles & symlinks cleanly via /usr/bin/ditto, or cp -a on Linux)
+    // Cross-volume fallback (preserve macOS .app bundles & symlinks cleanly via /usr/bin/ditto, or cp -a -- on Linux)
     if meta.is_dir() {
         #[cfg(target_os = "macos")]
         let status = Command::new("/usr/bin/ditto")
@@ -2362,7 +2376,7 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
             .map_err(|e| CageError::Command(format!("调用 ditto 迁移失败: {e}")))?;
         #[cfg(not(target_os = "macos"))]
         let status = Command::new("cp")
-            .arg("-a")
+            .args(["-a", "--"])
             .arg(path)
             .arg(&dest)
             .status()
@@ -2587,29 +2601,31 @@ pub(crate) fn uninstall_skill_at_path(
         ));
     }
 
-    // If caller passed `.../skills/<name>/SKILL.md`, resolve to the skill folder `.../skills/<name>`
-    let (target, kind) = if raw_path
+    // Normalize away trailing `/` or `/.` BEFORE allowlist & symlink_metadata checks so
+    // `lstat(2)` on a symlinked skill dir never silently follows the symlink!
+    let clean_raw = normalize_no_trailing_slash(raw_path);
+    let (raw_target, kind) = if clean_raw
         .file_name()
         .map(|n| n.eq_ignore_ascii_case("SKILL.md"))
         .unwrap_or(false)
     {
-        let parent = raw_path
+        let parent = clean_raw
             .parent()
             .ok_or_else(|| CageError::SafetyBlocked("无法解析技能目录".into()))?;
-        (parent.to_path_buf(), "skill")
+        (normalize_no_trailing_slash(parent), "skill")
     } else {
         // Check if target is a direct child of a known skill directory or rule file/directory
         let in_skill_dir = known_skill_dirs(home)
             .into_iter()
-            .any(|(_, dir)| raw_path.parent() == Some(dir.as_path()));
-        (raw_path.to_path_buf(), if in_skill_dir { "skill" } else { "rule" })
+            .any(|(_, dir)| clean_raw.parent() == Some(dir.as_path()));
+        (clean_raw, if in_skill_dir { "skill" } else { "rule" })
     };
 
     // Strict allowlist check: target MUST be either
     // 1) a direct non-hidden child of one of known_skill_dirs,
     // 2) a direct .md/.mdc child of one of known_rule_dirs, OR
     // 3) one of the exact known_global_rule_files.
-    let target_name = target
+    let target_name = raw_target
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -2617,6 +2633,20 @@ pub(crate) fn uninstall_skill_at_path(
         return Err(CageError::SafetyBlocked(
             "安全拦截：不允许卸载隐藏目录或根目录".into(),
         ));
+    }
+    let target_parent = raw_target
+        .parent()
+        .ok_or_else(|| CageError::SafetyBlocked("无法解析目标父目录".into()))?;
+    // Reconstruct target without any trailing slash or dot component.
+    let target = target_parent.join(&target_name);
+    if fs::symlink_metadata(target_parent)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全拦截：白名单父目录 {} 为符号链接，已拒绝卸载",
+            target_parent.display()
+        )));
     }
 
     let allowed = if kind == "skill" {
@@ -3175,6 +3205,50 @@ mod tests {
             false
         )
         .is_err());
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[test]
+    fn phase6_trailing_slash_symlink_skill_unlinks_safely_and_inventory_redacts_secrets() {
+        let fake_home = std::env::temp_dir().join(format!("cage_mcp_p6_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fake_home);
+        let shared = fake_home.join(".agents/skills/shared");
+        let link = fake_home.join(".claude/skills/shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        fs::write(shared.join("SKILL.md"), "# Keep me\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&shared, &link).unwrap();
+            // Trailing `/` on symlink path must still be detected as symlink and NEVER trash target!
+            let with_slash = PathBuf::from(format!("{}/", link.display()));
+            let res = uninstall_skill_at_path(&with_slash, &fake_home, false).unwrap();
+            assert!(res.is_symlink, "trailing slash must not hide symlink: {res:?}");
+            assert!(fs::symlink_metadata(&link).is_err());
+            assert!(shared.join("SKILL.md").exists(), "symlink target must remain intact");
+        }
+
+        // Inventory must redact inline secrets in command_or_url
+        let secret = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let spec = SourceSpec {
+            id: "claude",
+            label: "Claude Code",
+            path: fake_home.join(".claude.json"),
+            is_toml: false,
+        };
+        let entry = json_entry_to_managed(
+            &spec,
+            "secret_srv",
+            &json!({ "command": "npx", "args": ["some-mcp", format!("--api-key={secret}")] }),
+            true,
+        );
+        assert!(
+            !entry.command_or_url.contains(&secret),
+            "ManagedMcpServer.command_or_url must redact inline secrets: {}",
+            entry.command_or_url
+        );
 
         let _ = fs::remove_dir_all(&fake_home);
     }

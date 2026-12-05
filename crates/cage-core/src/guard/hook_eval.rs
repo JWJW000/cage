@@ -5,7 +5,7 @@ use super::budget::{
 use super::dlp::redact_secrets_in_text;
 use super::files::{
     check_repo_allowed_mcp, check_target_repo_protected_write, evaluate_file_access_with_cfg,
-    extract_mcp_server_and_tool, normalize_lexical_path,
+    mcp_server_tool_candidates,
 };
 use super::rules::{
     evaluate_command_with_ctx, evaluate_secret_dlp_with_cfg, normalize_shell_words,
@@ -29,6 +29,8 @@ pub(super) fn evaluate_apply_patch(
     let mut first_warn: Option<(GuardVerdict, String)> = None;
     let mut added_lines: Vec<&str> = Vec::new();
     let mut in_add_file = false;
+    let mut in_codex_section = false;
+    let mut in_hunk = false;
 
     for line in patch_text.lines() {
         let trimmed = line.trim();
@@ -40,32 +42,42 @@ pub(super) fn evaluate_apply_patch(
             .map(|s| s.trim());
         if let Some(path) = target {
             in_add_file = trimmed.starts_with("*** Add File:");
+            in_codex_section = true;
+            in_hunk = false;
             if path.is_empty() {
                 continue;
             }
-            let norm_path = normalize_lexical_path(path);
-            let v = evaluate_file_access_with_cfg(&norm_path, cwd, cfg);
+            let v = evaluate_file_access_with_cfg(path, cwd, cfg);
             if v.decision == GuardDecision::Block {
-                return (v, truncate_excerpt(&norm_path, 120));
+                return (v, truncate_excerpt(path, 120));
             }
-            if let Some(pv) = check_target_repo_protected_write(&norm_path, cwd, repo_policy) {
-                return (pv, truncate_excerpt(&norm_path, 120));
+            if let Some(pv) = check_target_repo_protected_write(path, cwd, repo_policy) {
+                return (pv, truncate_excerpt(path, 120));
             }
             if v.decision == GuardDecision::Warn && first_warn.is_none() {
-                first_warn = Some((v, truncate_excerpt(&norm_path, 120)));
+                first_warn = Some((v, truncate_excerpt(path, 120)));
             }
             continue;
         }
         if trimmed.starts_with("*** ") {
             in_add_file = false;
+            in_codex_section = false;
+            in_hunk = false;
+            continue;
+        }
+        if trimmed.starts_with("@@") {
+            in_hunk = true;
             continue;
         }
         if let Some(rest) = line.strip_prefix('+') {
-            let is_diff_header = !in_add_file && (line == "+++" || line.starts_with("+++ "));
+            let is_diff_header = !in_add_file
+                && !in_codex_section
+                && !in_hunk
+                && (line == "+++" || line.starts_with("+++ "));
             if !is_diff_header {
                 added_lines.push(rest);
             }
-        } else if in_add_file && !trimmed.starts_with("@@") && !line.starts_with('-') {
+        } else if in_add_file && !line.starts_with('-') {
             added_lines.push(line);
         }
     }
@@ -404,187 +416,136 @@ pub(super) fn evaluate_hook_rules_core(
             cmd.to_string(),
         )
     } else {
-        let input = payload
+        let raw_input = payload
             .get("tool_input")
             .or_else(|| payload.get("arguments"))
             .or_else(|| payload.get("input"))
             .unwrap_or(&Value::Null);
-        let (v, ex) = match tool_name {
-            "Bash" | "bash" | "shell" | "run_command" | "run_shell_command" => {
-                let cmd = input
-                    .get("command")
-                    .or_else(|| input.get("cmd"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                (
-                    evaluate_command_with_ctx(cmd, cwd, cfg, repo_policy.as_ref()),
-                    cmd.to_string(),
-                )
-            }
-            "Read"
-            | "read_file"
-            | "Write"
-            | "write_file"
-            | "create_file"
-            | "write_to_file"
-            | "Edit"
-            | "edit_file"
-            | "MultiEdit"
-            | "replace"
-            | "replace_file_content"
-            | "multi_replace_file_content"
-            | "NotebookEdit"
-            | "notebook_edit" => {
-                let path = input
-                    .get("file_path")
-                    .or_else(|| input.get("path"))
-                    .or_else(|| input.get("notebook_path"))
-                    .or_else(|| input.get("TargetFile"))
-                    .or_else(|| input.get("target_file"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                evaluate_file_tool_with_dlp(tool_name, input, path, cwd, cfg, repo_policy.as_ref())
-            }
-            "Grep" | "grep_search" | "search_file_content" | "Glob" | "read_many_files" => {
-                let mut targets: Vec<&str> = Vec::new();
-                for key in ["path", "file_path", "directory", "dir_path", "SearchPath", "TargetFile"] {
-                    if let Some(p) = input
-                        .get(key)
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        targets.push(p);
+        let parsed_string_input: Option<Value> = raw_input
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+        let input = parsed_string_input.as_ref().unwrap_or(raw_input);
+
+        let is_explicit_mcp_event = effective_event_name.eq_ignore_ascii_case("beforeMCPExecution")
+            || ["server", "server_name", "mcp_server", "mcpServer"]
+                .iter()
+                .any(|k| payload.get(*k).is_some())
+            || tool_name.starts_with("mcp__")
+            || tool_name.starts_with("mcp_")
+            || tool_name.eq_ignore_ascii_case("use_mcp_tool")
+            || tool_name.eq_ignore_ascii_case("call_mcp_tool");
+
+        let (v, ex) = if is_explicit_mcp_event {
+            let eff = if tool_name.is_empty() {
+                "Cursor:beforeMCPExecution"
+            } else {
+                tool_name
+            };
+            let candidates = mcp_server_tool_candidates(eff, &payload, input);
+            let mut mcp_verdict: Option<(GuardVerdict, String)> = None;
+
+            if let Some((_, ref spec, _)) = repo_policy {
+                if spec.has_mcp_server_allowlist() {
+                    let allows_wildcard = spec
+                        .allowed_mcp_servers
+                        .iter()
+                        .any(|a| a.trim() == "*");
+                    if !candidates.is_empty() {
+                        let any_allowed = candidates
+                            .iter()
+                            .any(|(srv, _)| check_repo_allowed_mcp(srv, eff, spec).is_none());
+                        if !any_allowed {
+                            if let Some(mv) = check_repo_allowed_mcp(&candidates[0].0, eff, spec) {
+                                mcp_verdict = Some((mv, truncate_excerpt(eff, 120)));
+                            }
+                        }
+                    } else if !allows_wildcard {
+                        mcp_verdict = Some((
+                            GuardVerdict {
+                                decision: GuardDecision::Block,
+                                rule_id: Some("REPO-POLICY-MCP".into()),
+                                reason: "仓级策略 .cage.toml 限制了 MCP 白名单，但无法识别目标 MCP 服务名"
+                                    .into(),
+                                matched_excerpt: Some(truncate_excerpt(eff, 120)),
+                            },
+                            truncate_excerpt(eff, 120),
+                        ));
                     }
                 }
-                if let Some(arr) = input.get("paths").and_then(|v| v.as_array()) {
-                    for item in arr {
-                        if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                            targets.push(p);
+            }
+
+            if mcp_verdict.is_none() && !candidates.is_empty() {
+                let repo_rules: &[String] = repo_policy
+                    .as_ref()
+                    .map(|(_, s, _)| s.mcp_tool_rules.as_slice())
+                    .unwrap_or(&[]);
+                if !cfg.mcp_tool_rules.is_empty() || !repo_rules.is_empty() {
+                    let mut strictest: Option<(
+                        crate::policy::McpToolRuleMatch,
+                        String,
+                    )> = None;
+                    for (srv, tool_opt) in &candidates {
+                        let tool_label = tool_opt.as_deref().unwrap_or(eff);
+                        let m = crate::policy::evaluate_mcp_tool_rule(
+                            srv,
+                            tool_label,
+                            &cfg.mcp_tool_rules,
+                            repo_rules,
+                        );
+                        let target = format!("{srv}::{tool_label}");
+                        let replace = match &strictest {
+                            None => true,
+                            Some((prev, _)) => match (m.action, prev.action) {
+                                (crate::policy::McpToolRuleAction::Deny, prev_a)
+                                    if prev_a != crate::policy::McpToolRuleAction::Deny =>
+                                {
+                                    true
+                                }
+                                (
+                                    crate::policy::McpToolRuleAction::Approve,
+                                    crate::policy::McpToolRuleAction::Allow,
+                                ) => true,
+                                _ => false,
+                            },
+                        };
+                        if replace {
+                            strictest = Some((m, target));
                         }
                     }
-                }
-                let mut first_warn: Option<(GuardVerdict, String)> = None;
-                let mut blocked_res: Option<(GuardVerdict, String)> = None;
-                for t in targets {
-                    let v = evaluate_file_access_with_cfg(t, cwd, cfg);
-                    if v.decision == GuardDecision::Block {
-                        blocked_res = Some((v, truncate_excerpt(t, 120)));
-                        break;
-                    }
-                    if v.decision == GuardDecision::Warn && first_warn.is_none() {
-                        first_warn = Some((v, truncate_excerpt(t, 120)));
-                    }
-                }
-                if let Some(b) = blocked_res {
-                    b
-                } else if let Some(w) = first_warn {
-                    w
-                } else {
-                    (
-                        GuardVerdict {
-                            decision: GuardDecision::Allow,
-                            rule_id: None,
-                            reason: format!("工具 '{tool_name}' 放行。"),
-                            matched_excerpt: None,
-                        },
-                        String::new(),
-                    )
-                }
-            }
-            "apply_patch" | "ApplyPatch" => {
-                let patch = input
-                    .as_str()
-                    .or_else(|| input.get("input").and_then(|v| v.as_str()))
-                    .or_else(|| input.get("patch").and_then(|v| v.as_str()))
-                    .unwrap_or("");
-                evaluate_apply_patch(patch, cwd, cfg, repo_policy.as_ref())
-            }
-            _ if tool_name.starts_with("mcp__")
-                || tool_name.starts_with("mcp_")
-                || tool_name.eq_ignore_ascii_case("use_mcp_tool")
-                || tool_name.eq_ignore_ascii_case("call_mcp_tool")
-                || payload.get("arguments").is_some()
-                || input.get("arguments").is_some()
-                || input.get("tool_arguments").is_some()
-                || input.get("params").is_some() =>
-            {
-                let eff = if tool_name.is_empty() {
-                    "Cursor:beforeMCPExecution"
-                } else {
-                    tool_name
-                };
-                let (srv_opt, mcp_tool_opt) = extract_mcp_server_and_tool(eff, &payload, input);
-                let mut blocked_mcp: Option<(GuardVerdict, String)> = None;
-
-                if let Some((_, ref spec, _)) = repo_policy {
-                    if spec.has_mcp_server_allowlist() {
-                        let allows_wildcard = spec
-                            .allowed_mcp_servers
-                            .iter()
-                            .any(|a| a.trim() == "*");
-                        if let Some(ref srv) = srv_opt {
-                            if let Some(mv) = check_repo_allowed_mcp(srv, eff, spec) {
-                                blocked_mcp = Some((mv, truncate_excerpt(eff, 120)));
-                            }
-                        } else if !allows_wildcard {
-                            blocked_mcp = Some((
+                    if let Some((m, target)) = strictest {
+                        if m.action == crate::policy::McpToolRuleAction::Deny {
+                            mcp_verdict = Some((
                                 GuardVerdict {
                                     decision: GuardDecision::Block,
-                                    rule_id: Some("REPO-POLICY-MCP".into()),
-                                    reason: "仓级策略 .cage.toml 限制了 MCP 白名单，但无法识别目标 MCP 服务名"
-                                        .into(),
-                                    matched_excerpt: Some(truncate_excerpt(eff, 120)),
+                                    rule_id: Some("CAGE-GW-TOOL-DENY".into()),
+                                    reason: format!(
+                                        "命中 MCP 工具级防火墙拦截规则 · {}",
+                                        m.matched_rule.as_deref().unwrap_or(&target)
+                                    ),
+                                    matched_excerpt: Some(truncate_excerpt(&target, 120)),
                                 },
-                                truncate_excerpt(eff, 120),
+                                truncate_excerpt(&target, 120),
                             ));
-                        }
-                    }
-                }
-
-                if blocked_mcp.is_none() {
-                    if let Some(ref srv) = srv_opt {
-                        let tool_label = mcp_tool_opt.as_deref().unwrap_or(eff);
-                        let repo_rules: &[String] = repo_policy
-                            .as_ref()
-                            .map(|(_, s, _)| s.mcp_tool_rules.as_slice())
-                            .unwrap_or(&[]);
-                        if !cfg.mcp_tool_rules.is_empty() || !repo_rules.is_empty() {
-                            let m = crate::policy::evaluate_mcp_tool_rule(
-                                srv,
-                                tool_label,
-                                &cfg.mcp_tool_rules,
-                                repo_rules,
-                            );
-                            if m.action == crate::policy::McpToolRuleAction::Deny {
-                                let target = format!("{srv}::{tool_label}");
-                                blocked_mcp = Some((
+                        } else if m.action == crate::policy::McpToolRuleAction::Approve {
+                            let rule_desc = m.matched_rule.as_deref().unwrap_or(&target);
+                            if effective_event_name.eq_ignore_ascii_case("PermissionRequest") {
+                                mcp_verdict = Some((
                                     GuardVerdict {
-                                        decision: GuardDecision::Block,
-                                        rule_id: Some("CAGE-GW-TOOL-DENY".into()),
+                                        decision: GuardDecision::Warn,
+                                        rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
                                         reason: format!(
-                                            "命中 MCP 工具级防火墙拦截规则 · {}",
-                                            m.matched_rule.as_deref().unwrap_or(&target)
+                                            "命中 MCP 工具审批规则 · {rule_desc} · 需人工审批确认"
                                         ),
                                         matched_excerpt: Some(truncate_excerpt(&target, 120)),
                                     },
                                     truncate_excerpt(&target, 120),
                                 ));
-                            } else if m.action == crate::policy::McpToolRuleAction::Approve {
-                                let target = format!("{srv}::{tool_label}");
-                                let rule_desc = m.matched_rule.as_deref().unwrap_or(&target);
-                                if effective_event_name.eq_ignore_ascii_case("PermissionRequest") {
-                                    blocked_mcp = Some((
-                                        GuardVerdict {
-                                            decision: GuardDecision::Warn,
-                                            rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
-                                            reason: format!(
-                                                "命中 MCP 工具审批规则 · {rule_desc} · 需人工审批确认"
-                                            ),
-                                            matched_excerpt: Some(truncate_excerpt(&target, 120)),
-                                        },
-                                        truncate_excerpt(&target, 120),
-                                    ));
+                            } else {
+                                // Run deterministic DLP BEFORE prompting for interactive approval so
+                                // secret exfiltration is blocked outright without prompting.
+                                let dlp_pre = evaluate_mcp_tool_args_with_dlp(eff, input, cfg);
+                                if dlp_pre.0.decision == GuardDecision::Block {
+                                    mcp_verdict = Some(dlp_pre);
                                 } else {
                                     let approved = if cfg.interactive_approval {
                                         let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
@@ -629,7 +590,7 @@ pub(super) fn evaluate_hook_rules_core(
                                         false
                                     };
                                     if !approved {
-                                        blocked_mcp = Some((
+                                        mcp_verdict = Some((
                                             GuardVerdict {
                                                 decision: GuardDecision::Block,
                                                 rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
@@ -648,12 +609,145 @@ pub(super) fn evaluate_hook_rules_core(
                         }
                     }
                 }
+            }
 
-                if let Some(b) = blocked_mcp {
-                    b
+            if let Some(b) = mcp_verdict.as_ref().filter(|(v, _)| v.decision == GuardDecision::Block) {
+                b.clone()
+            } else {
+                let dlp = evaluate_mcp_tool_args_with_dlp(eff, input, cfg);
+                if dlp.0.decision == GuardDecision::Block {
+                    dlp
+                } else if let Some(w) = mcp_verdict {
+                    w
                 } else {
-                    evaluate_mcp_tool_args_with_dlp(eff, input, cfg)
+                    dlp
                 }
+            }
+        } else {
+        match tool_name {
+            "Bash" | "bash" | "shell" | "run_command" | "run_shell_command" => {
+                let cmd = input
+                    .get("command")
+                    .or_else(|| input.get("cmd"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                (
+                    evaluate_command_with_ctx(cmd, cwd, cfg, repo_policy.as_ref()),
+                    cmd.to_string(),
+                )
+            }
+            "Read"
+            | "read"
+            | "read_file"
+            | "Write"
+            | "write"
+            | "write_file"
+            | "create_file"
+            | "write_to_file"
+            | "Edit"
+            | "edit"
+            | "edit_file"
+            | "MultiEdit"
+            | "replace"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "NotebookEdit"
+            | "notebook_edit" => {
+                let path = input
+                    .get("file_path")
+                    .or_else(|| input.get("absolute_path"))
+                    .or_else(|| input.get("path"))
+                    .or_else(|| input.get("notebook_path"))
+                    .or_else(|| input.get("TargetFile"))
+                    .or_else(|| input.get("target_file"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                evaluate_file_tool_with_dlp(tool_name, input, path, cwd, cfg, repo_policy.as_ref())
+            }
+            "Grep" | "grep" | "grep_search" | "search_file_content" | "Glob" | "glob" | "read_many_files" => {
+                let mut targets: Vec<&str> = Vec::new();
+                for key in [
+                    "path",
+                    "file_path",
+                    "absolute_path",
+                    "directory",
+                    "dir_path",
+                    "SearchPath",
+                    "TargetFile",
+                    "pattern",
+                ] {
+                    if let Some(p) = input
+                        .get(key)
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if key != "pattern"
+                            || p.contains('/')
+                            || p.contains('\\')
+                            || p.starts_with('.')
+                            || p.starts_with('~')
+                        {
+                            targets.push(p);
+                        }
+                    }
+                }
+                for arr_key in ["paths", "include"] {
+                    if let Some(arr) = input.get(arr_key).and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                targets.push(p);
+                            }
+                        }
+                    }
+                }
+                let mut first_warn: Option<(GuardVerdict, String)> = None;
+                let mut blocked_res: Option<(GuardVerdict, String)> = None;
+                for t in targets {
+                    let v = evaluate_file_access_with_cfg(t, cwd, cfg);
+                    if v.decision == GuardDecision::Block {
+                        blocked_res = Some((v, truncate_excerpt(t, 120)));
+                        break;
+                    }
+                    if v.decision == GuardDecision::Warn && first_warn.is_none() {
+                        first_warn = Some((v, truncate_excerpt(t, 120)));
+                    }
+                }
+                if let Some(b) = blocked_res {
+                    b
+                } else if let Some(w) = first_warn {
+                    w
+                } else {
+                    (
+                        GuardVerdict {
+                            decision: GuardDecision::Allow,
+                            rule_id: None,
+                            reason: format!("工具 '{tool_name}' 放行。"),
+                            matched_excerpt: None,
+                        },
+                        String::new(),
+                    )
+                }
+            }
+            "apply_patch" | "ApplyPatch" => {
+                let patch = raw_input
+                    .as_str()
+                    .or_else(|| input.get("input").and_then(|v| v.as_str()))
+                    .or_else(|| input.get("patch").and_then(|v| v.as_str()))
+                    .unwrap_or("");
+                evaluate_apply_patch(patch, cwd, cfg, repo_policy.as_ref())
+            }
+            _ if payload.get("arguments").is_some()
+                || input.get("arguments").is_some()
+                || input.get("tool_arguments").is_some()
+                || input.get("params").is_some() =>
+            {
+                let eff = if tool_name.is_empty() {
+                    "Cursor:beforeMCPExecution"
+                } else {
+                    tool_name
+                };
+                evaluate_mcp_tool_args_with_dlp(eff, input, cfg)
             }
             _ => (
                 GuardVerdict {
@@ -664,6 +758,7 @@ pub(super) fn evaluate_hook_rules_core(
                 },
                 String::new(),
             ),
+        }
         };
         let eff_name = if tool_name.is_empty() {
             "Cursor:beforeMCPExecution".to_string()

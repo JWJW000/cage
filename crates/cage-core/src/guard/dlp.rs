@@ -282,8 +282,12 @@ pub(super) fn has_residual_real_secret_material(trimmed: &str, structured: bool)
 }
 
 pub(super) fn is_placeholder_or_benign(token: &str, require_complexity: bool) -> bool {
+    is_placeholder_or_benign_min(token, require_complexity, 8)
+}
+
+fn is_placeholder_or_benign_min(token: &str, require_complexity: bool, min_len: usize) -> bool {
     let trimmed = token.trim();
-    if trimmed.len() < 8 {
+    if trimmed.len() < min_len {
         return true;
     }
     if trimmed.starts_with("-----BEGIN") {
@@ -291,6 +295,29 @@ pub(super) fn is_placeholder_or_benign(token: &str, require_complexity: bool) ->
     }
 
     let lower = trimmed.to_ascii_lowercase();
+    if min_len < 8
+        && matches!(
+            lower.as_str(),
+            "pass"
+                | "password"
+                | "passwd"
+                | "postgres"
+                | "mysql"
+                | "redis"
+                | "admin"
+                | "root"
+                | "user"
+                | "test"
+                | "secret"
+                | "local"
+                | "dev"
+                | "1234"
+                | "12345"
+                | "123456"
+        )
+    {
+        return true;
+    }
     if trimmed.starts_with('/')
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
@@ -346,7 +373,7 @@ pub(super) fn is_placeholder_or_benign(token: &str, require_complexity: bool) ->
     }
 
     let distinct: HashSet<char> = trimmed.chars().collect();
-    if distinct.len() < 5 {
+    if distinct.len() < min_len.min(5) {
         return true;
     }
 
@@ -383,7 +410,7 @@ const DLP_PATTERNS: [&str; 17] = [
     r"(?:^|[^A-Za-z0-9])(xox[bpas]-[0-9A-Za-z-]{10,})\b",
     r"(?:^|[^A-Za-z0-9])((?:sk|rk)_live_[0-9A-Za-z_]{16,})\b",
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----", // cage-allow-secret
-    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+[A-Za-z0-9+/=]{16,})*", // cage-allow-secret
+    r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+(?:Proc-Type:\s*[^\r\n]+|DEK-Info:\s*[^\r\n]+|[A-Za-z0-9+/=]{16,}))*", // cage-allow-secret
     r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
     r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
     r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,
@@ -625,7 +652,7 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
             for caps in dlp_regex(14).captures_iter(text) {
                 if let Some(m) = caps.get(1) {
                     let pwd = m.as_str();
-                    if !is_placeholder_or_benign(pwd, false) && !pwd.starts_with('$') {
+                    if !is_placeholder_or_benign_min(pwd, false, 4) && !pwd.starts_with('$') {
                         push_hit("CAGE-012", "Database URI Credentials", m.start(), m.end(), pwd);
                     }
                 }
@@ -637,7 +664,7 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
         for caps in dlp_regex(15).captures_iter(text) {
             if let Some(m) = caps.get(1) {
                 let pwd = m.as_str();
-                if !is_placeholder_or_benign(pwd, false) {
+                if !is_placeholder_or_benign_min(pwd, false, 6) {
                     push_hit("CAGE-012", "Database Password", m.start(), m.end(), pwd);
                 }
             }
@@ -708,12 +735,31 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
     });
 
     let mut out: Vec<DlpMatch> = Vec::new();
-    for hit in raw_hits {
+    for mut hit in raw_hits {
         let mut suppressed = false;
-        while let Some(prev) = out.last() {
+        while let Some(prev) = out.last_mut() {
             if hit.start < prev.end {
+                // Never allow a narrower inner match (e.g. accidental base64 substring inside
+                // a PEM Private Key or JWT) to shrink an enclosing match. When a generic CAGE-012
+                // assignment encloses a specific CAGE-010/011 token (e.g. `api_key="pfx_ghp_..."`),
+                // upgrade attribution to the higher-priority rule while keeping the full span.
+                if prev.start <= hit.start && prev.end >= hit.end {
+                    if prio(&hit.rule_id) < prio(&prev.rule_id)
+                        && (prev.rule_id == "CAGE-012"
+                            || (prev.start == hit.start && prev.end == hit.end))
+                    {
+                        prev.rule_id = hit.rule_id.clone();
+                        prev.label = hit.label.clone();
+                    }
+                    suppressed = true;
+                    break;
+                }
                 if prio(&hit.rule_id) < prio(&prev.rule_id) {
+                    let prev_start = prev.start;
+                    let prev_end = prev.end;
                     out.pop();
+                    hit.start = hit.start.min(prev_start);
+                    hit.end = hit.end.max(prev_end);
                     continue;
                 }
                 suppressed = true;

@@ -77,6 +77,9 @@ pub(super) fn matches_sensitive_dir_target(lower: &str, rel: &str) -> bool {
 }
 
 pub(super) fn resolve_deepest_existing_canonical(raw_path: &str, cwd: Option<&str>) -> Option<String> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return None;
@@ -96,17 +99,77 @@ pub(super) fn resolve_deepest_existing_canonical(raw_path: &str, cwd: Option<&st
             std::env::current_dir().ok()?.join(p)
         }
     };
-    if let Ok(canon) = fs::canonicalize(&expanded) {
+
+    // Walk component-by-component expanding symlinks (including dangling symlinks and
+    // `symlink/..` prefixes) in POSIX order so non-existent targets still resolve to
+    // their true destination before guardrail checks.
+    let mut queue: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let mut is_abs = false;
+    for comp in expanded.components() {
+        match comp {
+            Component::RootDir => is_abs = true,
+            Component::Prefix(p) => {
+                is_abs = true;
+                queue.push_back(p.as_os_str().to_os_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => queue.push_back(std::ffi::OsString::from("..")),
+            Component::Normal(s) => queue.push_back(s.to_os_string()),
+        }
+    }
+
+    let mut cur = if is_abs {
+        PathBuf::from("/")
+    } else {
+        PathBuf::new()
+    };
+    let mut hops = 0usize;
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    while let Some(seg) = queue.pop_front() {
+        if seg == ".." {
+            cur.pop();
+            continue;
+        }
+        cur.push(&seg);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() && hops < MAX_SYMLINK_HOPS {
+                if let Ok(target) = fs::read_link(&cur) {
+                    hops += 1;
+                    let mut target_segs: Vec<std::ffi::OsString> = Vec::new();
+                    let target_abs = target.is_absolute();
+                    for comp in target.components() {
+                        match comp {
+                            Component::RootDir | Component::CurDir => {}
+                            Component::Prefix(p) => target_segs.push(p.as_os_str().to_os_string()),
+                            Component::ParentDir => target_segs.push(std::ffi::OsString::from("..")),
+                            Component::Normal(s) => target_segs.push(s.to_os_string()),
+                        }
+                    }
+                    if target_abs {
+                        cur = PathBuf::from("/");
+                    } else {
+                        cur.pop();
+                    }
+                    for s in target_segs.into_iter().rev() {
+                        queue.push_front(s);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(canon) = fs::canonicalize(&cur) {
         return Some(normalize_lexical_path(&canon.display().to_string()));
     }
-    let mut cur = expanded;
+    let mut probe = cur.clone();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(name) = cur.file_name() {
+    while let Some(name) = probe.file_name() {
         tail.push(name.to_os_string());
-        if !cur.pop() {
+        if !probe.pop() {
             break;
         }
-        if let Ok(base) = fs::canonicalize(&cur) {
+        if let Ok(base) = fs::canonicalize(&probe) {
             let mut out = base;
             for seg in tail.into_iter().rev() {
                 out.push(seg);
@@ -114,7 +177,7 @@ pub(super) fn resolve_deepest_existing_canonical(raw_path: &str, cwd: Option<&st
             return Some(normalize_lexical_path(&out.display().to_string()));
         }
     }
-    None
+    Some(normalize_lexical_path(&cur.display().to_string()))
 }
 
 pub fn evaluate_file_access(file_path: &str) -> GuardVerdict {
@@ -191,6 +254,7 @@ pub(super) fn evaluate_file_access_single(p: &str, cfg: &CageConfig) -> GuardVer
             ".codex/hooks.json",
             ".codex/config.toml",
             ".gemini/settings.json",
+            ".git/config",
             ".cage.toml",
         ];
         if guardrail_files
@@ -459,6 +523,50 @@ pub(super) fn extract_mcp_server_and_tool(
         }
     }
     (None, tool_out)
+}
+
+pub(super) fn mcp_server_tool_candidates(
+    tool_name: &str,
+    payload: &serde_json::Value,
+    input: &serde_json::Value,
+) -> Vec<(String, Option<String>)> {
+    let (primary_srv, primary_tool) = extract_mcp_server_and_tool(tool_name, payload, input);
+    if !tool_name.starts_with("mcp__") {
+        if let Some(rest) = tool_name.strip_prefix("mcp_") {
+            // Explicit payload server key takes precedence; otherwise enumerate every `_` split
+            // so underscored Gemini server names like `mcp_my_github_delete_repo` cannot bypass rules.
+            let has_explicit_srv = ["server", "server_name", "mcp_server", "mcpServer"]
+                .iter()
+                .any(|k| {
+                    input
+                        .get(*k)
+                        .or_else(|| payload.get(*k))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty())
+                });
+            if !has_explicit_srv {
+                let mut splits = Vec::new();
+                for (idx, _) in rest.match_indices('_') {
+                    let s = rest[..idx].trim();
+                    let t = rest[idx + 1..].trim();
+                    if !s.is_empty() {
+                        splits.push((
+                            s.to_string(),
+                            if t.is_empty() { None } else { Some(t.to_string()) },
+                        ));
+                    }
+                }
+                if !splits.is_empty() {
+                    return splits;
+                }
+            }
+        }
+    }
+    match primary_srv {
+        Some(s) => vec![(s, primary_tool)],
+        None => Vec::new(),
+    }
 }
 
 pub(super) fn check_repo_allowed_mcp(

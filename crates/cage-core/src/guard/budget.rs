@@ -72,7 +72,7 @@ pub(super) fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, 
 
     let now_secs = Utc::now().timestamp();
     if let Some(cache_path) = budget_cache_path() {
-        if let Ok(raw) = fs::read_to_string(&cache_path) {
+        if let Some(raw) = crate::system::read_file_capped_nofollow(&cache_path, 64 * 1024) {
             if let Ok(snap) = serde_json::from_str::<BudgetCacheSnapshot>(&raw) {
                 let age = (now_secs - snap.updated_at_secs).abs();
                 // Stale-while-revalidate: serve cache up to 180s old in <1ms so PreToolUse hooks
@@ -123,13 +123,19 @@ pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Opt
         return None;
     }
     let len = fd_meta.len();
-    const MAX_TAIL: u64 = 512 * 1024;
-    if len > MAX_TAIL && f.seek(SeekFrom::End(-(MAX_TAIL as i64))).is_err() {
-        return None;
+    const MAX_TAIL: u64 = 4 * 1024 * 1024;
+    let mut head_prefix = String::new();
+    if len > MAX_TAIL {
+        let mut head_buf = Vec::new();
+        let _ = f.by_ref().take(8 * 1024).read_to_end(&mut head_buf);
+        head_prefix = String::from_utf8_lossy(&head_buf).into_owned();
+        if f.seek(SeekFrom::End(-(MAX_TAIL as i64))).is_err() {
+            return None;
+        }
     }
     let mut buf = Vec::new();
     f.take(MAX_TAIL).read_to_end(&mut buf).ok()?;
-    let text = String::from_utf8_lossy(&buf);
+    let tail_text = String::from_utf8_lossy(&buf);
 
     // Track last/max cost per Claude streaming `message.id` so early low-output chunks don't undercount cost.
     let mut claude_msg_costs: std::collections::HashMap<String, f64> =
@@ -138,7 +144,7 @@ pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Opt
     let mut codex_max_usd = 0.0f64;
     let mut codex_model = "gpt-5-codex".to_string();
 
-    for line in text.lines() {
+    for line in head_prefix.lines().chain(tail_text.lines()) {
         // Fast raw-string pre-filter before JSON deserialization on hot path.
         if !line.contains("\"usage\"")
             && !line.contains("token_count")

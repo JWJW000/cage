@@ -472,7 +472,41 @@ pub(super) fn hook_event_needs_upgrade(agent_id: &str, event_key: &str, existing
 }
 
 pub(super) fn is_cage_hook_command(cmd: &str) -> bool {
-    cmd.contains("cage") && (cmd.contains("guard hook") || cmd.contains(" hook"))
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let (exe_raw, rest) = if let Some(after_q) = trimmed.strip_prefix('\'') {
+        let Some((exe, tail)) = after_q.split_once('\'') else {
+            return false;
+        };
+        (exe, tail.trim_start())
+    } else if let Some(after_q) = trimmed.strip_prefix('"') {
+        let Some((exe, tail)) = after_q.split_once('"') else {
+            return false;
+        };
+        (exe, tail.trim_start())
+    } else {
+        match trimmed.split_once(char::is_whitespace) {
+            Some((exe, tail)) => (exe, tail.trim_start()),
+            None => return false,
+        }
+    };
+    let exe_base = std::path::Path::new(exe_raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_cage_bin =
+        exe_base == "cage" || exe_base == "cage.exe" || exe_base.starts_with("cage-");
+    if !is_cage_bin {
+        return false;
+    }
+    let mut parts = rest.split_whitespace();
+    matches!(
+        (parts.next(), parts.next()),
+        (Some("guard"), Some("hook")) | (Some("hook"), _)
+    )
 }
 
 pub(super) fn remove_cage_entries_from_event(root: &mut Value, event_key: &str) {
@@ -482,27 +516,42 @@ pub(super) fn remove_cage_entries_from_event(root: &mut Value, event_key: &str) 
         .and_then(|h| h.get_mut(event_key))
         .and_then(|v| v.as_array_mut())
     {
-        arr.retain(|item| {
+        arr.retain_mut(|item| {
             let direct = item
                 .get("command")
                 .and_then(|c| c.as_str())
                 .map(is_cage_hook_command)
                 .unwrap_or(false);
-            let nested = item
-                .get("hooks")
-                .and_then(|v| v.as_array())
-                .map(|sub| {
-                    sub.iter().any(|h| {
-                        h.get("command")
-                            .and_then(|c| c.as_str())
-                            .map(is_cage_hook_command)
-                            .unwrap_or(false)
-                    })
-                })
-                .unwrap_or(false);
-            !direct && !nested
+            if direct {
+                return false;
+            }
+            if let Some(sub) = item.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+                let had_entries = !sub.is_empty();
+                sub.retain(|h| {
+                    !h.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(is_cage_hook_command)
+                        .unwrap_or(false)
+                });
+                if had_entries && sub.is_empty() {
+                    return false;
+                }
+            }
+            true
         });
     }
+}
+
+fn entry_hook_command(entry: &Value) -> Option<&str> {
+    if let Some(c) = entry.get("command").and_then(|v| v.as_str()) {
+        return Some(c);
+    }
+    entry
+        .get("hooks")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|h| h.get("command"))
+        .and_then(|v| v.as_str())
 }
 
 pub(super) fn find_existing_cage_hook(val: &Value, event_key: &str) -> Option<String> {
@@ -749,6 +798,7 @@ pub(crate) fn install_agent_hook_in(
 
     let spec = build_agent_hook_spec(agent_id, home, &hook_command)?;
     let display_path = spec.path.display().to_string();
+    crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
     if let Ok(meta) = fs::symlink_metadata(&spec.path) {
         if meta.file_type().is_symlink() {
             return Err(CageError::SafetyBlocked(format!(
@@ -758,15 +808,13 @@ pub(crate) fn install_agent_hook_in(
         }
     }
     let mut root: Value = if spec.path.exists() {
-        if let Ok(meta) = fs::symlink_metadata(&spec.path) {
-        if meta.file_type().is_symlink() {
-            return Err(CageError::SafetyBlocked(format!(
-                "拒绝卸载符号链接形态的 Agent 配置文件：{}",
-                spec.path.display()
-            )));
-        }
-    }
-    let text = fs::read_to_string(&spec.path)?;
+        let text = crate::system::read_file_capped_nofollow(&spec.path, 4 * 1024 * 1024)
+            .ok_or_else(|| {
+                CageError::SafetyBlocked(format!(
+                    "无法安全读取 Agent 配置文件（疑似符号链接、非常规文件或超过 4 MB）：{}",
+                    spec.path.display()
+                ))
+            })?;
         if text.trim().is_empty() {
             json!({})
         } else {
@@ -783,7 +831,9 @@ pub(crate) fn install_agent_hook_in(
             if existing_cmd.is_none() {
                 existing_cmd = Some(found.clone());
             }
-            if hook_event_needs_upgrade(agent_id, event_key, &found) {
+            let explicit_bin_differs = cage_bin_path.is_some()
+                && entry_hook_command(&entry).is_some_and(|expected| expected != found);
+            if hook_event_needs_upgrade(agent_id, event_key, &found) || explicit_bin_differs {
                 pending_events.push((event_key, entry, true));
             }
         } else {
@@ -793,7 +843,7 @@ pub(crate) fn install_agent_hook_in(
 
     if pending_events.is_empty() {
         if agent_id == "codex" && !dry_run {
-            let _ = ensure_codex_hooks_feature_enabled(&home.join(".codex").join("config.toml"));
+            ensure_codex_hooks_feature_enabled(&home.join(".codex").join("config.toml"))?;
         }
         return Ok(HookInstallResult {
             settings_path: display_path,
@@ -828,16 +878,19 @@ pub(crate) fn install_agent_hook_in(
             )));
         }
     }
-    if let Some(parent) = spec.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
 
     let backup_path = if spec.path.exists() {
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
         let bak_dir = home.join(".config").join("cage").join("backups");
         let bak = bak_dir.join(format!("{agent_id}-hooks.{stamp}.bak"));
-        let raw = fs::read(&spec.path)?;
-        crate::config::write_private_atomic_file(&bak, &raw)?;
+        let raw = crate::system::read_file_capped_nofollow(&spec.path, 4 * 1024 * 1024)
+            .ok_or_else(|| {
+                CageError::SafetyBlocked(format!(
+                    "拒绝备份符号链接或异常 Agent 配置文件：{}",
+                    spec.path.display()
+                ))
+            })?;
+        crate::config::write_private_atomic_file(&bak, raw.as_bytes())?;
         Some(bak.display().to_string())
     } else {
         None
@@ -879,9 +932,8 @@ pub(crate) fn install_agent_hook_in(
     let serialized = format!("{}\n", serde_json::to_string_pretty(&root)?);
     crate::config::write_private_atomic_file(&spec.path, serialized.as_bytes())?;
 
-    // For Codex CLI, also ensure `[features] codex_hooks = true` is enabled without stripping user comments.
     if agent_id == "codex" {
-        let _ = ensure_codex_hooks_feature_enabled(&home.join(".codex").join("config.toml"));
+        ensure_codex_hooks_feature_enabled(&home.join(".codex").join("config.toml"))?;
     }
 
     Ok(HookInstallResult {
@@ -906,26 +958,42 @@ pub(crate) fn uninstall_agent_hook_in(
 ) -> Result<HookInstallResult> {
     let spec = build_agent_hook_spec(agent_id, home, "cage guard hook")?;
     let display_path = spec.path.display().to_string();
-    if !spec.path.exists() {
-        return Ok(HookInstallResult {
-            settings_path: display_path,
-            dry_run,
-            already_installed: false,
-            backup_path: None,
-            hook_command: String::new(),
-            message: format!("{agent_id} 配置文件不存在，无需卸载。"),
-        });
-    }
-
-    if let Ok(meta) = fs::symlink_metadata(&spec.path) {
-        if meta.file_type().is_symlink() {
-            return Err(CageError::SafetyBlocked(format!(
-                "拒绝卸载符号链接形态的 Agent 配置文件：{}",
-                spec.path.display()
-            )));
+    crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
+    match fs::symlink_metadata(&spec.path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝卸载符号链接形态的 Agent 配置文件：{}",
+                    spec.path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝卸载非常规文件形态的 Agent 配置文件：{}",
+                    spec.path.display()
+                )));
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HookInstallResult {
+                settings_path: display_path,
+                dry_run,
+                already_installed: false,
+                backup_path: None,
+                hook_command: String::new(),
+                message: format!("{agent_id} 配置文件不存在，无需卸载。"),
+            });
+        }
+        Err(e) => return Err(CageError::Io(e)),
     }
-    let text = fs::read_to_string(&spec.path)?;
+    let text = crate::system::read_file_capped_nofollow(&spec.path, 4 * 1024 * 1024).ok_or_else(
+        || {
+            CageError::SafetyBlocked(format!(
+                "无法安全读取 Agent 配置文件（疑似符号链接或超过 4 MB）：{}",
+                spec.path.display()
+            ))
+        },
+    )?;
     let mut root: Value = serde_json::from_str(&text)?;
     let existing = spec
         .events
@@ -959,34 +1027,10 @@ pub(crate) fn uninstall_agent_hook_in(
     let stamp = Utc::now().format("%Y%m%d%H%M%S");
     let bak_dir = home.join(".config").join("cage").join("backups");
     let bak = bak_dir.join(format!("{agent_id}-hooks-uninstall.{stamp}.bak"));
-    let raw = fs::read(&spec.path)?;
-    crate::config::write_private_atomic_file(&bak, &raw)?;
+    crate::config::write_private_atomic_file(&bak, text.as_bytes())?;
 
-    if let Some(hooks_obj) = root.get_mut("hooks").and_then(|v| v.as_object_mut()) {
-        for (event_key, _) in &spec.events {
-            if let Some(arr) = hooks_obj.get_mut(*event_key).and_then(|v| v.as_array_mut()) {
-                arr.retain(|item| {
-                    let direct = item
-                        .get("command")
-                        .and_then(|c| c.as_str())
-                        .map(is_cage_hook_command)
-                        .unwrap_or(false);
-                    let nested = item
-                        .get("hooks")
-                        .and_then(|v| v.as_array())
-                        .map(|sub| {
-                            sub.iter().any(|h| {
-                                h.get("command")
-                                    .and_then(|c| c.as_str())
-                                    .map(is_cage_hook_command)
-                                    .unwrap_or(false)
-                            })
-                        })
-                        .unwrap_or(false);
-                    !direct && !nested
-                });
-            }
-        }
+    for (event_key, _) in &spec.events {
+        remove_cage_entries_from_event(&mut root, event_key);
     }
 
     let serialized = format!("{}\n", serde_json::to_string_pretty(&root)?);
@@ -1009,32 +1053,80 @@ pub(super) fn strip_toml_inline_comment(line: &str) -> &str {
     }
 }
 
+fn is_toml_section_header(line: &str) -> bool {
+    let t = strip_toml_inline_comment(line);
+    if !t.starts_with('[') || !t.ends_with(']') {
+        return false;
+    }
+    let inner = t.trim_start_matches('[').trim_end_matches(']').trim();
+    !inner.is_empty() && !inner.contains(',')
+}
+
 pub(super) fn ensure_codex_hooks_feature_enabled(config_path: &PathBuf) -> Result<()> {
-    let existing = if config_path.is_file() {
-        fs::read_to_string(config_path)?
+    crate::system::ensure_non_symlink_parent_dirs(config_path)?;
+    match fs::symlink_metadata(config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝向符号链接或非常规 Codex 配置文件写入：{}",
+                    config_path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CageError::Io(e)),
+    }
+    let existing = if config_path.exists() {
+        crate::system::read_file_capped_nofollow(config_path, 1024 * 1024).ok_or_else(|| {
+            CageError::SafetyBlocked(format!(
+                "无法安全读取 Codex 配置文件：{}",
+                config_path.display()
+            ))
+        })?
     } else {
         String::new()
     };
+
+    if let Ok(parsed) = toml::from_str::<toml::Value>(&existing) {
+        if parsed
+            .get("features")
+            .and_then(|f| f.get("codex_hooks"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            return Ok(());
+        }
+    }
+
     let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
-    if let Some(feat_idx) = lines
-        .iter()
-        .position(|l| strip_toml_inline_comment(l) == "[features]")
-    {
+    let mut in_ml_basic = false;
+    let mut in_ml_literal = false;
+    let mut feat_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if !in_ml_basic && !in_ml_literal && strip_toml_inline_comment(line) == "[features]" {
+            feat_idx = Some(idx);
+            break;
+        }
+        if !in_ml_literal && line.matches("\"\"\"").count() % 2 == 1 {
+            in_ml_basic = !in_ml_basic;
+        }
+        if !in_ml_basic && line.matches("'''").count() % 2 == 1 {
+            in_ml_literal = !in_ml_literal;
+        }
+    }
+
+    let candidate_body = if let Some(f_idx) = feat_idx {
         let mut replaced = false;
-        let mut insert_at = feat_idx + 1;
-        for (i, line) in lines.iter_mut().enumerate().skip(feat_idx + 1) {
+        let mut insert_at = f_idx + 1;
+        for (i, line) in lines.iter_mut().enumerate().skip(f_idx + 1) {
             let t = strip_toml_inline_comment(line);
-            if t.starts_with('[') {
+            if is_toml_section_header(line) {
                 insert_at = i;
                 break;
             }
             if let Some(rest) = t.strip_prefix("codex_hooks") {
                 let rest_trimmed = rest.trim_start();
                 if rest_trimmed.starts_with('=') {
-                    let val = rest_trimmed.trim_start_matches('=').trim();
-                    if val == "true" {
-                        return Ok(());
-                    }
                     *line = "codex_hooks = true".to_string();
                     replaced = true;
                     break;
@@ -1045,25 +1137,39 @@ pub(super) fn ensure_codex_hooks_feature_enabled(config_path: &PathBuf) -> Resul
         if !replaced {
             lines.insert(insert_at, "codex_hooks = true".to_string());
         }
+        format!("{}\n", lines.join("\n"))
     } else {
         if !lines.is_empty() && !lines.last().map(|l| l.is_empty()).unwrap_or(true) {
             lines.push(String::new());
         }
         lines.push("[features]".to_string());
         lines.push("codex_hooks = true".to_string());
-    }
-    if let Ok(meta) = fs::symlink_metadata(config_path) {
-        if meta.file_type().is_symlink() {
-            return Err(CageError::SafetyBlocked(format!(
-                "拒绝向符号链接形态的 Codex 配置文件写入：{}",
-                config_path.display()
-            )));
-        }
-    }
-    if let Some(parent) = config_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let body = format!("{}\n", lines.join("\n"));
-    crate::config::write_private_atomic_file(config_path, body.as_bytes())?;
+        format!("{}\n", lines.join("\n"))
+    };
+
+    // Validate the line-patched TOML; if an inline `features = { ... }` table caused a duplicate-table
+    // conflict, fall back to a structured `toml::Value` update so Codex config.toml is never corrupted.
+    let final_body = if toml::from_str::<toml::Value>(&candidate_body).is_ok() {
+        candidate_body
+    } else if let Ok(mut doc) = toml::from_str::<toml::Value>(&existing) {
+        let root_tbl = doc
+            .as_table_mut()
+            .ok_or_else(|| CageError::Command("Codex config.toml 顶层不是合法 TOML 表".into()))?;
+        let feat_tbl = root_tbl
+            .entry("features")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+            .as_table_mut()
+            .ok_or_else(|| CageError::Command("Codex config.toml 的 features 字段不是表".into()))?;
+        feat_tbl.insert("codex_hooks".into(), toml::Value::Boolean(true));
+        toml::to_string_pretty(&doc)
+            .map_err(|e| CageError::Command(format!("序列化 Codex config.toml 失败：{e}")))?
+    } else {
+        return Err(CageError::Command(format!(
+            "Codex 配置文件 {} 包含无效 TOML，已拒绝修改以避免损坏配置",
+            config_path.display()
+        )));
+    };
+
+    crate::config::write_private_atomic_file(config_path, final_body.as_bytes())?;
     Ok(())
 }

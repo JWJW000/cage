@@ -352,6 +352,7 @@ export function OverviewAlertsSection({
                               }))
                             }
                             onKeyDown={(e) => {
+                              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                               if (e.key === "Enter" && !busy) {
                                 e.preventDefault();
                                 handleResolveClick(req.request_id, false, reasonDraft);

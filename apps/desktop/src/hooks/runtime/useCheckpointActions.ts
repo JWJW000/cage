@@ -129,6 +129,9 @@ export function useCheckpointActions(deps: RuntimeActionsDeps) {
         return res;
       }
       if (!IS_TAURI) return null;
+      const opKey = dryRun ? null : `restore-ckpt:${repoPath}`;
+      if (opKey && inFlightOpsRef.current.has(opKey)) return null;
+      if (opKey) inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<CheckpointRestoreResult>("restore_checkpoint_cmd", {
           repoPath,
@@ -141,6 +144,8 @@ export function useCheckpointActions(deps: RuntimeActionsDeps) {
       } catch (e) {
         showToast(`回滚快照失败：${String(e)}`, "err");
         return null;
+      } finally {
+        if (opKey) inFlightOpsRef.current.delete(opKey);
       }
     },
     [showToast]

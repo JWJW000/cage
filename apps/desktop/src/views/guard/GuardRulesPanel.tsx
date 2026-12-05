@@ -156,6 +156,7 @@ export function GuardRulesPanel({
             value={cmdInput}
             onChange={(e) => setCmdInput(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") onCheckCommand(cmdInput);
             }}
             placeholder="输入命令测试拦截规则..."

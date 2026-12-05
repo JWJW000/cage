@@ -121,6 +121,10 @@ export function MemoryFactInspectorDrawer({
   const [promoteDismiss, setPromoteDismiss] = useState(false);
   const [savingPromote, setSavingPromote] = useState(false);
 
+  const activeFactIdRef = useRef(activeFact.id);
+  activeFactIdRef.current = activeFact.id;
+  const aiReqSeqRef = useRef(0);
+
   const activeSuggested = activeFact.suggested_fix ?? null;
   const activeOriginalLine = getFactOriginalLine(activeFact);
   const effectiveNewToken = chosenAltToken ?? activeSuggested?.new_token ?? "";
@@ -159,6 +163,7 @@ export function MemoryFactInspectorDrawer({
 
   const handleApplyQuickFix = async () => {
     if (!activeFact || !activeFact.line_number || !effectiveSuggestedLine) return;
+    const targetFactId = activeFact.id;
     setSavingLine(true);
     try {
       const chosenSyncs: CrossFileSyncItem[] = syncCandidates
@@ -177,12 +182,12 @@ export function MemoryFactInspectorDrawer({
         activeFact.raw_line ?? activeOriginalLine,
         activeFact.file_sha256 ?? null
       );
-      if (ok) {
+      if (ok && activeFactIdRef.current === targetFactId) {
         setEditingLine(false);
         setAiDraftMeta(null);
       }
     } finally {
-      setSavingLine(false);
+      if (activeFactIdRef.current === targetFactId) setSavingLine(false);
     }
   };
 
@@ -190,6 +195,7 @@ export function MemoryFactInspectorDrawer({
     if (!activeFact || !activeFact.line_number) return;
     const normalized = draftLine.replace(/[\r\n]+/g, " ").trimEnd();
     if (!normalized.trim() || normalized === activeOriginalLine) return;
+    const targetFactId = activeFact.id;
     setSavingLine(true);
     try {
       const ok = await onReplaceLine(
@@ -200,12 +206,12 @@ export function MemoryFactInspectorDrawer({
         activeFact.raw_line ?? activeOriginalLine,
         activeFact.file_sha256 ?? null
       );
-      if (ok) {
+      if (ok && activeFactIdRef.current === targetFactId) {
         setEditingLine(false);
         setAiDraftMeta(null);
       }
     } finally {
-      setSavingLine(false);
+      if (activeFactIdRef.current === targetFactId) setSavingLine(false);
     }
   };
 
@@ -214,15 +220,20 @@ export function MemoryFactInspectorDrawer({
       onOpenLlmSettings();
       return;
     }
+    const seq = ++aiReqSeqRef.current;
+    const targetFactId = fact.id;
     setAnalyzingAi(true);
     setConfirmDeleteLine(false);
     try {
       const res = await onAnalyzeFact(fact.id);
+      if (activeFactIdRef.current !== targetFactId || aiReqSeqRef.current !== seq) return;
       if (res) {
         setAiAnalysis(res);
       }
     } finally {
-      setAnalyzingAi(false);
+      if (activeFactIdRef.current === targetFactId && aiReqSeqRef.current === seq) {
+        setAnalyzingAi(false);
+      }
     }
   };
 
@@ -233,6 +244,8 @@ export function MemoryFactInspectorDrawer({
     }
     const instr = (instructionOverride ?? feedbackInput).trim();
     if (!instr) return;
+    const seq = ++aiReqSeqRef.current;
+    const targetFactId = fact.id;
     setDraftingAi(true);
     setConfirmDeleteLine(false);
     try {
@@ -242,6 +255,7 @@ export function MemoryFactInspectorDrawer({
         aiReviewDraft?.suggested_line ?? null,
         aiAnalysis ? `${aiAnalysis.zh_translation}\n${aiAnalysis.analysis}` : null
       );
+      if (activeFactIdRef.current !== targetFactId || aiReqSeqRef.current !== seq) return;
       if (draft) {
         setAiReviewDraft(draft);
         setReviewRound((r) => r + 1);
@@ -249,7 +263,9 @@ export function MemoryFactInspectorDrawer({
         setEditingLine(false);
       }
     } finally {
-      setDraftingAi(false);
+      if (activeFactIdRef.current === targetFactId && aiReqSeqRef.current === seq) {
+        setDraftingAi(false);
+      }
     }
   };
 
@@ -258,6 +274,7 @@ export function MemoryFactInspectorDrawer({
     const normalized = aiReviewDraft.suggested_line.replace(/[\r\n]+/g, " ").trimEnd();
     if (!normalized.trim()) return;
     if (canEditActiveLine && activeFact.line_number) {
+      const targetFactId = activeFact.id;
       setSavingLine(true);
       try {
         const ok = await onReplaceLine(
@@ -268,14 +285,14 @@ export function MemoryFactInspectorDrawer({
           activeFact.raw_line ?? activeOriginalLine,
           activeFact.file_sha256 ?? null
         );
-        if (ok) {
+        if (ok && activeFactIdRef.current === targetFactId) {
           setAiReviewDraft(null);
           setAiAnalysis(null);
           setReviewRound(0);
           setFeedbackInput("");
         }
       } finally {
-        setSavingLine(false);
+        if (activeFactIdRef.current === targetFactId) setSavingLine(false);
       }
     } else if (detail && !detail.summary.is_global) {
       setPromoteText(normalized.replace(/^[-*]\s*/, ""));
@@ -292,6 +309,8 @@ export function MemoryFactInspectorDrawer({
       onOpenLlmSettings();
       return;
     }
+    const seq = ++aiReqSeqRef.current;
+    const targetFactId = fact.id;
     setDraftingAi(true);
     try {
       const draft = await onDraftRewrite(
@@ -300,6 +319,7 @@ export function MemoryFactInspectorDrawer({
         null,
         aiAnalysis ? `${aiAnalysis.zh_translation}\n${aiAnalysis.analysis}` : null
       );
+      if (activeFactIdRef.current !== targetFactId || aiReqSeqRef.current !== seq) return;
       if (draft) {
         setDraftLine(draft.suggested_line);
         setAiDraftMeta({
@@ -311,7 +331,9 @@ export function MemoryFactInspectorDrawer({
         setConfirmDeleteLine(false);
       }
     } finally {
-      setDraftingAi(false);
+      if (activeFactIdRef.current === targetFactId && aiReqSeqRef.current === seq) {
+        setDraftingAi(false);
+      }
     }
   };
 
@@ -319,25 +341,32 @@ export function MemoryFactInspectorDrawer({
     if (!activeFact) return;
     const clean = promoteText.replace(/[\r\n]+/g, " ").trim();
     if (!clean) return;
+    const targetFactId = activeFact.id;
+    const shouldDismiss = promoteDismiss;
     setSavingPromote(true);
     try {
       const ok = await onPromoteToDoc(
         promoteTarget,
         clean,
-        promoteDismiss ? activeFact.id : null
+        shouldDismiss ? targetFactId : null
       );
-      if (ok) {
+      if (ok && activeFactIdRef.current === targetFactId) {
         setPromoting(false);
-        if (promoteDismiss) onClose();
+        if (shouldDismiss) onClose();
       }
     } finally {
-      setSavingPromote(false);
+      if (activeFactIdRef.current === targetFactId) setSavingPromote(false);
     }
   };
 
   useEffect(() => {
+    aiReqSeqRef.current += 1;
     setConfirmDeleteLine(false);
     setEditingLine(false);
+    setSavingLine(false);
+    setAnalyzingAi(false);
+    setDraftingAi(false);
+    setSavingPromote(false);
     setDraftLine("");
     setAiDraftMeta(null);
     setAiAnalysis(null);

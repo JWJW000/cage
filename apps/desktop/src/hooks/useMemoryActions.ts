@@ -872,6 +872,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         }
         return false;
       }
+      const opKey = "undo-memory";
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       const targetProj = selectedProjectPath;
       try {
         const res = await invoke<MemoryMutationResult>("undo_memory_mutation", { undoId });
@@ -884,6 +887,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       } catch (e) {
         showToast(`撤销失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [loadProjectMemory, memoryDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]

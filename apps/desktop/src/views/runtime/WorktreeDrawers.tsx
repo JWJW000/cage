@@ -236,6 +236,7 @@ export function WorktreeDiffDrawer({
           value={commitMessage}
           onChange={(e) => setCommitMessage(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key !== "Enter") return;
             e.preventDefault();
             void handleCommit();

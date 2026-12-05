@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { History, Plus, RefreshCw } from "lucide-react";
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import type {
@@ -46,6 +46,7 @@ export function CheckpointsTab({
   const [checkpoints, setCheckpoints] = useState<CheckpointItem[]>([]);
   const [loadingCkpts, setLoadingCkpts] = useState(false);
   const [creatingCkpt, setCreatingCkpt] = useState(false);
+  const [pruningCkpts, setPruningCkpts] = useState(false);
   const [confirmPruneCkpts, setConfirmPruneCkpts] = useState(false);
   const [activeCkptDiff, setActiveCkptDiff] = useState<CheckpointDiffResult | null>(null);
   const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
@@ -54,6 +55,13 @@ export function CheckpointsTab({
   const [confirmRestoreFile, setConfirmRestoreFile] = useState<string | null>(null);
   const [selectedCkptFiles, setSelectedCkptFiles] = useState<string[]>([]);
   const [restoringCkptId, setRestoringCkptId] = useState<string | null>(null);
+
+  const ckptRepoRef = useRef(ckptRepo);
+  ckptRepoRef.current = ckptRepo;
+  const ckptLoadSeqRef = useRef(0);
+  const ckptDiffSeqRef = useRef(0);
+  const restorePreviewSeqRef = useRef(0);
+  const anyRestoreBusy = restoringCkptId !== null || previewingRestoreId !== null || pruningCkpts;
 
   useEffect(() => {
     if (clearDiffToken > 0) {
@@ -84,27 +92,34 @@ export function CheckpointsTab({
   }, [ckptRepo, ckptRepoOptions]);
 
   const reloadCheckpoints = async (repoPath: string) => {
-    if (!repoPath.trim() || !onListCheckpoints) return;
+    const trimmed = repoPath.trim();
+    if (!trimmed || !onListCheckpoints) return;
+    const seq = ++ckptLoadSeqRef.current;
     setLoadingCkpts(true);
     try {
-      const list = await onListCheckpoints(repoPath.trim());
+      const list = await onListCheckpoints(trimmed);
+      if (ckptLoadSeqRef.current !== seq || ckptRepoRef.current.trim() !== trimmed) return;
       setCheckpoints(list);
     } finally {
-      setLoadingCkpts(false);
+      if (ckptLoadSeqRef.current === seq) setLoadingCkpts(false);
     }
   };
 
   useEffect(() => {
     if (!visible || !ckptRepo.trim() || !onListCheckpoints) return;
+    const targetRepo = ckptRepo.trim();
     let cancelled = false;
     const delayMs = ckptCustomPathMode ? 300 : 0;
     const timer = window.setTimeout(async () => {
+      const seq = ++ckptLoadSeqRef.current;
       setLoadingCkpts(true);
       try {
-        const list = await onListCheckpoints(ckptRepo.trim());
-        if (!cancelled) setCheckpoints(list);
+        const list = await onListCheckpoints(targetRepo);
+        if (!cancelled && ckptLoadSeqRef.current === seq && ckptRepoRef.current.trim() === targetRepo) {
+          setCheckpoints(list);
+        }
       } finally {
-        if (!cancelled) setLoadingCkpts(false);
+        if (!cancelled && ckptLoadSeqRef.current === seq) setLoadingCkpts(false);
       }
     }, delayMs);
     return () => {
@@ -113,17 +128,29 @@ export function CheckpointsTab({
     };
   }, [visible, ckptRepo, ckptCustomPathMode, onListCheckpoints]);
 
+  const resetRepoTransientState = () => {
+    ckptDiffSeqRef.current += 1;
+    restorePreviewSeqRef.current += 1;
+    setActiveCkptDiff(null);
+    setSelectedCkptFiles([]);
+    setConfirmRestoreFile(null);
+    setConfirmRestoreId(null);
+    setRestorePreview(null);
+    setConfirmPruneCkpts(false);
+  };
+
   const handleCreateCheckpoint = async () => {
-    if (!onCreateCheckpoint || creatingCkpt || !ckptRepo.trim()) return;
+    const targetRepo = ckptRepo.trim();
+    if (!onCreateCheckpoint || creatingCkpt || !targetRepo) return;
     setCreatingCkpt(true);
     try {
       const created = await onCreateCheckpoint(
-        ckptRepo.trim(),
+        targetRepo,
         ckptLabel.trim() || undefined
       );
-      if (created) {
+      if (created && ckptRepoRef.current.trim() === targetRepo) {
         setCkptLabel("");
-        await reloadCheckpoints(ckptRepo);
+        await reloadCheckpoints(targetRepo);
       }
     } finally {
       setCreatingCkpt(false);
@@ -148,9 +175,7 @@ export function CheckpointsTab({
                 options={ckptRepoOptions}
                 onChange={(next) => {
                   setCkptRepo(next);
-                  setActiveCkptDiff(null);
-                  setConfirmRestoreId(null);
-                  setRestorePreview(null);
+                  resetRepoTransientState();
                 }}
               />
             ) : (
@@ -161,9 +186,7 @@ export function CheckpointsTab({
                 value={ckptRepo}
                 onChange={(e) => {
                   setCkptRepo(e.target.value);
-                  setActiveCkptDiff(null);
-                  setConfirmRestoreId(null);
-                  setRestorePreview(null);
+                  resetRepoTransientState();
                 }}
               />
             )}
@@ -191,17 +214,30 @@ export function CheckpointsTab({
                   <button
                     type="button"
                     className="btn danger sm"
+                    disabled={anyRestoreBusy}
                     onClick={async () => {
-                      await onPruneCheckpoints(ckptRepo.trim(), 10);
-                      setConfirmPruneCkpts(false);
-                      await reloadCheckpoints(ckptRepo);
+                      const targetRepo = ckptRepo.trim();
+                      if (!targetRepo || anyRestoreBusy) return;
+                      setPruningCkpts(true);
+                      try {
+                        const res = await onPruneCheckpoints(targetRepo, 10);
+                        if (res?.ok) {
+                          setConfirmPruneCkpts(false);
+                          if (ckptRepoRef.current.trim() === targetRepo) {
+                            await reloadCheckpoints(targetRepo);
+                          }
+                        }
+                      } finally {
+                        setPruningCkpts(false);
+                      }
                     }}
                   >
-                    确认清理旧快照
+                    {pruningCkpts ? "清理中" : "确认清理旧快照"}
                   </button>
                   <button
                     type="button"
                     className="btn ghost sm"
+                    disabled={pruningCkpts}
                     onClick={() => setConfirmPruneCkpts(false)}
                   >
                     取消
@@ -229,6 +265,7 @@ export function CheckpointsTab({
               value={ckptLabel}
               onChange={(e) => setCkptLabel(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key !== "Enter") return;
                 e.preventDefault();
                 void handleCreateCheckpoint();
@@ -274,7 +311,16 @@ export function CheckpointsTab({
                     type="button"
                     className="btn ghost sm"
                     onClick={async () => {
-                      const d = await onDiffCheckpoint(ckptRepo.trim(), cp.id);
+                      const targetRepo = ckptRepo.trim();
+                      if (!targetRepo) return;
+                      const seq = ++ckptDiffSeqRef.current;
+                      const d = await onDiffCheckpoint(targetRepo, cp.id);
+                      if (
+                        ckptDiffSeqRef.current !== seq ||
+                        ckptRepoRef.current.trim() !== targetRepo
+                      ) {
+                        return;
+                      }
                       if (d) {
                         onClearDrawers();
                         setSelectedCkptFiles([]);
@@ -297,7 +343,9 @@ export function CheckpointsTab({
                       <button
                         type="button"
                         className="btn ghost sm"
+                        disabled={restoringCkptId !== null}
                         onClick={() => {
+                          restorePreviewSeqRef.current += 1;
                           setConfirmRestoreId(null);
                           setRestorePreview(null);
                         }}
@@ -307,15 +355,21 @@ export function CheckpointsTab({
                       <button
                         type="button"
                         className="btn danger sm"
-                        disabled={restoringCkptId === cp.id}
+                        disabled={anyRestoreBusy}
                         onClick={async () => {
+                          const targetRepo = ckptRepo.trim();
+                          if (!targetRepo || anyRestoreBusy) return;
                           setRestoringCkptId(cp.id);
                           try {
-                            await onRestoreCheckpoint(ckptRepo.trim(), cp.id, [], false);
-                            setConfirmRestoreId(null);
-                            setRestorePreview(null);
-                            setActiveCkptDiff(null);
-                            await reloadCheckpoints(ckptRepo);
+                            const res = await onRestoreCheckpoint(targetRepo, cp.id, [], false);
+                            if (res?.ok && ckptRepoRef.current.trim() === targetRepo) {
+                              setConfirmRestoreId(null);
+                              setRestorePreview(null);
+                              setActiveCkptDiff(null);
+                              setSelectedCkptFiles([]);
+                              setConfirmRestoreFile(null);
+                              await reloadCheckpoints(targetRepo);
+                            }
                           } finally {
                             setRestoringCkptId(null);
                           }
@@ -328,21 +382,32 @@ export function CheckpointsTab({
                     <button
                       type="button"
                       className="btn sm"
-                      disabled={previewingRestoreId === cp.id}
+                      disabled={anyRestoreBusy}
                       onClick={async () => {
+                        const targetRepo = ckptRepo.trim();
+                        if (!targetRepo || anyRestoreBusy) return;
+                        const seq = ++restorePreviewSeqRef.current;
                         setConfirmRestoreId(cp.id);
                         setRestorePreview(null);
                         setPreviewingRestoreId(cp.id);
                         try {
                           const preview = await onRestoreCheckpoint(
-                            ckptRepo.trim(),
+                            targetRepo,
                             cp.id,
                             [],
                             true
                           );
-                          if (preview) setRestorePreview(preview);
+                          if (
+                            restorePreviewSeqRef.current === seq &&
+                            ckptRepoRef.current.trim() === targetRepo &&
+                            preview
+                          ) {
+                            setRestorePreview(preview);
+                          }
                         } finally {
-                          setPreviewingRestoreId(null);
+                          if (restorePreviewSeqRef.current === seq) {
+                            setPreviewingRestoreId(null);
+                          }
                         }
                       }}
                     >
@@ -386,24 +451,36 @@ export function CheckpointsTab({
                     <button
                       type="button"
                       className="btn danger sm"
-                      disabled={restoringCkptId === activeCkptDiff.checkpoint_id}
+                      disabled={anyRestoreBusy}
                       onClick={async () => {
-                        setRestoringCkptId(activeCkptDiff.checkpoint_id);
+                        const targetRepo = ckptRepo.trim();
+                        const targetCkptId = activeCkptDiff.checkpoint_id;
+                        if (!targetRepo || anyRestoreBusy) return;
+                        setRestoringCkptId(targetCkptId);
                         try {
-                          await onRestoreCheckpoint(
-                            ckptRepo.trim(),
-                            activeCkptDiff.checkpoint_id,
+                          const res = await onRestoreCheckpoint(
+                            targetRepo,
+                            targetCkptId,
                             selectedCkptFiles,
                             false
                           );
-                          setSelectedCkptFiles([]);
-                          setConfirmRestoreFile(null);
-                          const refreshed = await onDiffCheckpoint?.(
-                            ckptRepo.trim(),
-                            activeCkptDiff.checkpoint_id
-                          );
-                          if (refreshed) setActiveCkptDiff(refreshed);
-                          await reloadCheckpoints(ckptRepo);
+                          if (res?.ok && ckptRepoRef.current.trim() === targetRepo) {
+                            setSelectedCkptFiles([]);
+                            setConfirmRestoreFile(null);
+                            const seq = ++ckptDiffSeqRef.current;
+                            const refreshed = await onDiffCheckpoint?.(
+                              targetRepo,
+                              targetCkptId
+                            );
+                            if (
+                              refreshed &&
+                              ckptDiffSeqRef.current === seq &&
+                              ckptRepoRef.current.trim() === targetRepo
+                            ) {
+                              setActiveCkptDiff(refreshed);
+                            }
+                            await reloadCheckpoints(targetRepo);
+                          }
                         } finally {
                           setRestoringCkptId(null);
                         }
@@ -453,24 +530,36 @@ export function CheckpointsTab({
                         <button
                           type="button"
                           className="btn danger sm"
-                          disabled={restoringCkptId === activeCkptDiff.checkpoint_id}
+                          disabled={anyRestoreBusy}
                           onClick={async () => {
-                            setRestoringCkptId(activeCkptDiff.checkpoint_id);
+                            const targetRepo = ckptRepo.trim();
+                            const targetCkptId = activeCkptDiff.checkpoint_id;
+                            if (!targetRepo || anyRestoreBusy) return;
+                            setRestoringCkptId(targetCkptId);
                             try {
-                              await onRestoreCheckpoint(
-                                ckptRepo.trim(),
-                                activeCkptDiff.checkpoint_id,
+                              const res = await onRestoreCheckpoint(
+                                targetRepo,
+                                targetCkptId,
                                 [fp],
                                 false
                               );
-                              setConfirmRestoreFile(null);
-                              setSelectedCkptFiles((prev) => prev.filter((x) => x !== fp));
-                              const refreshed = await onDiffCheckpoint?.(
-                                ckptRepo.trim(),
-                                activeCkptDiff.checkpoint_id
-                              );
-                              if (refreshed) setActiveCkptDiff(refreshed);
-                              await reloadCheckpoints(ckptRepo);
+                              if (res?.ok && ckptRepoRef.current.trim() === targetRepo) {
+                                setConfirmRestoreFile(null);
+                                setSelectedCkptFiles((prev) => prev.filter((x) => x !== fp));
+                                const seq = ++ckptDiffSeqRef.current;
+                                const refreshed = await onDiffCheckpoint?.(
+                                  targetRepo,
+                                  targetCkptId
+                                );
+                                if (
+                                  refreshed &&
+                                  ckptDiffSeqRef.current === seq &&
+                                  ckptRepoRef.current.trim() === targetRepo
+                                ) {
+                                  setActiveCkptDiff(refreshed);
+                                }
+                                await reloadCheckpoints(targetRepo);
+                              }
                             } finally {
                               setRestoringCkptId(null);
                             }
@@ -481,6 +570,7 @@ export function CheckpointsTab({
                         <button
                           type="button"
                           className="btn ghost sm"
+                          disabled={restoringCkptId !== null}
                           onClick={() => setConfirmRestoreFile(null)}
                         >
                           取消

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, FolderOpen, GitBranch, Plus, RefreshCw, Trash2 } from "lucide-react";
 import type { WorktreeRadarReport } from "../../types";
 import { fmtBytes } from "../../utils";
@@ -34,12 +34,18 @@ export function WorktreesTab({
   onOpenFolder,
 }: Props) {
   const [confirmPruneWt, setConfirmPruneWt] = useState<string | null>(null);
+  const autoLoadedRef = useRef(false);
 
   useEffect(() => {
-    if (visible && !worktreeRadar && !loadingWorktrees && onRefreshWorktrees) {
-      onRefreshWorktrees(false);
+    if (!visible) {
+      autoLoadedRef.current = false;
+      return;
     }
-  }, [visible, worktreeRadar, loadingWorktrees, onRefreshWorktrees]);
+    if (!worktreeRadar && !autoLoadedRef.current && onRefreshWorktrees) {
+      autoLoadedRef.current = true;
+      void onRefreshWorktrees(false);
+    }
+  }, [visible, worktreeRadar, onRefreshWorktrees]);
 
   if (!visible) return null;
 

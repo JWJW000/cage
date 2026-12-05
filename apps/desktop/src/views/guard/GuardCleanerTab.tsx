@@ -240,14 +240,19 @@ export function GuardCleanerTab({
                     className="row-actions-hover"
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      title={`在访达中打开 ${item.path_display}`}
-                      onClick={() => onOpenPath(item.path_display)}
-                    >
-                      <FolderOpen size={13} />
-                    </button>
+                    {(() => {
+                      const primaryOpenPath = item.path_display.split(" · ")[0].trim();
+                      return (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={`在访达中打开 ${primaryOpenPath}`}
+                          onClick={() => onOpenPath(primaryOpenPath)}
+                        >
+                          <FolderOpen size={13} />
+                        </button>
+                      );
+                    })()}
                   </span>
                   <span className="mono" style={{ fontWeight: 600, minWidth: 68, textAlign: "right" }}>
                     {fmtBytes(item.size_bytes)}

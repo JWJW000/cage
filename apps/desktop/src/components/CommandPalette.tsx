@@ -21,6 +21,7 @@ interface Props {
 export function CommandPalette({ open, onClose, actions, placeholder, emptyText }: Props) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
+  const boxRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -36,11 +37,11 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
   }, [actions, query]);
 
   useEffect(() => {
-    if (open) {
-      setQuery("");
-      setSelected(0);
-      setTimeout(() => inputRef.current?.focus(), 10);
-    }
+    if (!open) return;
+    setQuery("");
+    setSelected(0);
+    const t = window.setTimeout(() => inputRef.current?.focus(), 10);
+    return () => window.clearTimeout(t);
   }, [open]);
 
   useEscapeLayer(open, ESCAPE_PRIORITY.PALETTE, onClose);
@@ -60,7 +61,40 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
 
   return (
     <div className="palette-backdrop" onClick={onClose}>
-      <div className="palette-box" onClick={(e) => e.stopPropagation()}>
+      <div
+        ref={boxRef}
+        className="palette-box"
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setSelected((s) => (filtered.length ? (s + 1) % filtered.length : 0));
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setSelected((s) =>
+              filtered.length ? (s - 1 + filtered.length) % filtered.length : 0
+            );
+          } else if (e.key === "Enter" && filtered[selected]) {
+            e.preventDefault();
+            filtered[selected].run();
+            onClose();
+          } else if (e.key === "Tab" && boxRef.current) {
+            const focusables = Array.from(
+              boxRef.current.querySelectorAll<HTMLElement>(
+                'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])'
+              )
+            );
+            if (focusables.length === 0) return;
+            const idx = focusables.indexOf(document.activeElement as HTMLElement);
+            e.preventDefault();
+            const nextIdx = e.shiftKey
+              ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+              : (idx + 1) % focusables.length;
+            focusables[nextIdx]?.focus();
+          }
+        }}
+      >
         <div className="palette-input-wrap">
           <Search size={15} className="muted" />
           <input
@@ -70,21 +104,6 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
             onChange={(e) => {
               setQuery(e.target.value);
               setSelected(0);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "ArrowDown") {
-                e.preventDefault();
-                setSelected((s) => (filtered.length ? (s + 1) % filtered.length : 0));
-              } else if (e.key === "ArrowUp") {
-                e.preventDefault();
-                setSelected((s) =>
-                  filtered.length ? (s - 1 + filtered.length) % filtered.length : 0
-                );
-              } else if (e.key === "Enter" && filtered[selected]) {
-                e.preventDefault();
-                filtered[selected].run();
-                onClose();
-              }
             }}
             placeholder={placeholder}
           />

@@ -56,6 +56,7 @@ export function MemoryQaTab({
           value={qaInput}
           onChange={(e) => setQaInput(e.target.value)}
           onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (e.key === "Enter" && qaInput.trim() && !qaLoading) {
               e.preventDefault();
               handleRunMemoryQuery(qaInput, hasReadyLlm);

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
@@ -68,17 +68,40 @@ export function RuntimeView({
 
   const [devOnly, setDevOnly] = useState(true);
   const [query, setQuery] = useState("");
-  const [selected, setSelected] = useState<SelectedRuntimeItem | null>(null);
+  const [selectedKey, setSelectedKey] = useState<
+    | { kind: "port"; port: number; pid: number }
+    | { kind: "docker"; id: string }
+    | { kind: "ai"; pid: number }
+    | null
+  >(null);
   const [clearCkptDiffToken, setClearCkptDiffToken] = useState(0);
 
   const [activeDiff, setActiveDiff] = useState<WorktreeDiffReport | null>(null);
   const [diffSessionKey, setDiffSessionKey] = useState(0);
   const [loadingDiff, setLoadingDiff] = useState(false);
+  const diffSeqRef = useRef(0);
   const [createWorktreeOpen, setCreateWorktreeOpen] = useState(false);
 
   const [activeHandoff, setActiveHandoff] = useState<SessionHandoffReport | null>(null);
   const [handoffTarget, setHandoffTarget] = useState("codex");
   const [loadingHandoff, setLoadingHandoff] = useState(false);
+  const handoffSeqRef = useRef(0);
+
+  const selected = useMemo<SelectedRuntimeItem | null>(() => {
+    if (!selectedKey) return null;
+    if (selectedKey.kind === "port") {
+      const hit = status.ports.find(
+        (p) => p.port === selectedKey.port && p.pid === selectedKey.pid
+      );
+      return hit ? { kind: "port", data: hit } : null;
+    }
+    if (selectedKey.kind === "docker") {
+      const hit = status.audit.docker.containers.find((c) => c.id === selectedKey.id);
+      return hit ? { kind: "docker", data: hit } : null;
+    }
+    const hit = status.audit.ai_processes.find((p) => p.pid === selectedKey.pid);
+    return hit ? { kind: "ai", data: hit } : null;
+  }, [selectedKey, status.ports, status.audit.docker.containers, status.audit.ai_processes]);
 
   const [replayRedact, setReplayRedact] = useState(true);
   const [replayAnon, setReplayAnon] = useState(false);
@@ -114,52 +137,68 @@ export function RuntimeView({
   }, [status.ports]);
 
   const clearNonCheckpointDrawers = () => {
-    setSelected(null);
+    diffSeqRef.current += 1;
+    handoffSeqRef.current += 1;
+    setSelectedKey(null);
     setActiveDiff(null);
+    setLoadingDiff(false);
     setCreateWorktreeOpen(false);
     setActiveHandoff(null);
+    setLoadingHandoff(false);
   };
 
   const openDiffDrawer = async (wtPath: string) => {
     if (!onInspectWorktreeDiff) return;
-    setSelected(null);
+    const seq = ++diffSeqRef.current;
+    handoffSeqRef.current += 1;
+    setSelectedKey(null);
     setCreateWorktreeOpen(false);
     setActiveHandoff(null);
+    setLoadingHandoff(false);
     onCloseReplay?.();
     setLoadingDiff(true);
     try {
       const rep = await onInspectWorktreeDiff(wtPath);
+      if (diffSeqRef.current !== seq) return;
       if (rep) {
         setActiveDiff(rep);
         setDiffSessionKey((k) => k + 1);
       }
     } finally {
-      setLoadingDiff(false);
+      if (diffSeqRef.current === seq) setLoadingDiff(false);
     }
   };
 
   const openCreateWorktreeDrawer = () => {
-    setSelected(null);
+    diffSeqRef.current += 1;
+    handoffSeqRef.current += 1;
+    setSelectedKey(null);
     setActiveDiff(null);
+    setLoadingDiff(false);
     setActiveHandoff(null);
+    setLoadingHandoff(false);
     onCloseReplay?.();
     setCreateWorktreeOpen(true);
   };
 
   const openHandoffDrawer = async (sessionRef: string, target = handoffTarget) => {
     if (!onGenerateHandoff) return;
-    setSelected(null);
+    const seq = ++handoffSeqRef.current;
+    diffSeqRef.current += 1;
+    setSelectedKey(null);
     setActiveDiff(null);
+    setLoadingDiff(false);
     setCreateWorktreeOpen(false);
     setLoadingHandoff(true);
     try {
       const rep = await onGenerateHandoff(sessionRef, target);
+      if (handoffSeqRef.current !== seq) return;
       if (rep) {
         setActiveHandoff(rep);
         setHandoffTarget(rep.target_agent);
       }
     } finally {
-      setLoadingHandoff(false);
+      if (handoffSeqRef.current === seq) setLoadingHandoff(false);
     }
   };
 
@@ -169,12 +208,22 @@ export function RuntimeView({
   };
 
   const selectInspectorItem = (item: SelectedRuntimeItem) => {
+    diffSeqRef.current += 1;
+    handoffSeqRef.current += 1;
     setActiveDiff(null);
+    setLoadingDiff(false);
     setClearCkptDiffToken((n) => n + 1);
     setCreateWorktreeOpen(false);
     setActiveHandoff(null);
+    setLoadingHandoff(false);
     onCloseReplay?.();
-    setSelected(item);
+    if (item.kind === "port") {
+      setSelectedKey({ kind: "port", port: item.data.port, pid: item.data.pid });
+    } else if (item.kind === "docker") {
+      setSelectedKey({ kind: "docker", id: item.data.id });
+    } else {
+      setSelectedKey({ kind: "ai", pid: item.data.pid });
+    }
   };
 
   const primaryIde: InstalledApp | undefined = status.installed_apps.find((a) => a.kind === "ide");
@@ -302,7 +351,7 @@ export function RuntimeView({
         selected={selected}
         installedApps={status.installed_apps}
         primaryIde={primaryIde}
-        onClose={() => setSelected(null)}
+        onClose={() => setSelectedKey(null)}
         onKillPort={onKillPort}
         onDockerAction={onDockerAction}
         onKillPid={onKillPid}
@@ -316,7 +365,11 @@ export function RuntimeView({
         open={Boolean(activeDiff) && !selected && !createWorktreeOpen && !activeHandoff}
         activeDiff={activeDiff}
         onUpdateDiff={setActiveDiff}
-        onClose={() => setActiveDiff(null)}
+        onClose={() => {
+          diffSeqRef.current += 1;
+          setActiveDiff(null);
+          setLoadingDiff(false);
+        }}
         onInspectWorktreeDiff={onInspectWorktreeDiff}
         onCommitWorktree={onCommitWorktree}
         onDiscardWorktreeChanges={onDiscardWorktreeChanges}
@@ -341,7 +394,11 @@ export function RuntimeView({
           setHandoffTarget(next);
           void openHandoffDrawer(sessionId, next);
         }}
-        onClose={() => setActiveHandoff(null)}
+        onClose={() => {
+          handoffSeqRef.current += 1;
+          setActiveHandoff(null);
+          setLoadingHandoff(false);
+        }}
         onCopy={onCopy}
         onSaveHandoff={onSaveHandoff}
         onResumeSession={onResumeSession}

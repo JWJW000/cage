@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ChevronRight, History, Search } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type { SessionSearchReport } from "../../types";
@@ -32,12 +32,18 @@ export function SessionsTab({
   const [sessionQuery, setSessionQuery] = useState("");
   const [sessionAgent, setSessionAgent] = useState<string>("all");
   const [sessionDays, setSessionDays] = useState<string>("30");
+  const autoLoadedRef = useRef(false);
 
   useEffect(() => {
-    if (visible && !sessionSearch && !searchingSessions && onSearchSessions) {
-      onSearchSessions("", undefined, 30);
+    if (!visible) {
+      autoLoadedRef.current = false;
+      return;
     }
-  }, [visible, sessionSearch, searchingSessions, onSearchSessions]);
+    if (!sessionSearch && !autoLoadedRef.current && onSearchSessions) {
+      autoLoadedRef.current = true;
+      void onSearchSessions("", undefined, 30);
+    }
+  }, [visible, sessionSearch, onSearchSessions]);
 
   const runSessionSearch = (q = sessionQuery, ag = sessionAgent, d = sessionDays) => {
     if (!onSearchSessions) return;
@@ -59,6 +65,7 @@ export function SessionsTab({
               value={sessionQuery}
               onChange={(e) => setSessionQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") runSessionSearch();
               }}
             />

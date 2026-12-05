@@ -261,6 +261,7 @@ export function LlmProviderDetailPane({
               value={newModelInput}
               onChange={(e) => setNewModelInput(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") onAddManualModel();
               }}
             />

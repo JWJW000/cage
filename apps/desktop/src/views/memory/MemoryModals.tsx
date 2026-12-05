@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, History, RotateCcw, Wand2, X } from "lucide-react";
 import { ESCAPE_PRIORITY, useEscapeLayer } from "../../components/ui/escapeStack";
 import type { BatchFixItem, MemoryFact, MemoryUndoEntry } from "../../types";
@@ -28,10 +28,25 @@ export function MemoryModals({
   const [batchCheckedIds, setBatchCheckedIds] = useState<Set<string>>(new Set());
   const [applyingBatch, setApplyingBatch] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
+  const prevBatchOpenRef = useRef(false);
 
   useEffect(() => {
-    if (batchModalOpen) {
-      setBatchCheckedIds(new Set(autoFixableFacts.map((f) => f.id)));
+    const wasOpen = prevBatchOpenRef.current;
+    prevBatchOpenRef.current = batchModalOpen;
+    if (!batchModalOpen) return;
+    const validIds = new Set(autoFixableFacts.map((f) => f.id));
+    if (!wasOpen) {
+      setBatchCheckedIds(validIds);
+    } else {
+      setBatchCheckedIds((prev) => {
+        let changed = false;
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (validIds.has(id)) next.add(id);
+          else changed = true;
+        }
+        return changed ? next : prev;
+      });
     }
   }, [batchModalOpen, autoFixableFacts]);
 
@@ -193,8 +208,9 @@ export function MemoryModals({
                           <button
                             className="btn sm"
                             style={{ flexShrink: 0 }}
-                            disabled={undoingId === entry.id}
+                            disabled={undoingId !== null}
                             onClick={async () => {
+                              if (undoingId !== null) return;
                               setUndoingId(entry.id);
                               try {
                                 await onUndoMutation(entry.id);

@@ -1,0 +1,437 @@
+use super::*;
+
+fn history_file_in(bak_dir: &Path) -> PathBuf {
+    bak_dir.join("history.json")
+}
+
+fn load_all_history_in(bak_dir: &Path) -> Vec<MemoryUndoEntry> {
+    let p = history_file_in(bak_dir);
+    if !p.exists() {
+        return Vec::new();
+    }
+    fs::read_to_string(&p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Vec<MemoryUndoEntry>>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn retain_bounded_history(entries: &[MemoryUndoEntry]) -> (Vec<MemoryUndoEntry>, Vec<String>) {
+    // Keep up to 25 entries per project, capped at 200 global entries (newest wins).
+    const PER_PROJECT_LIMIT: usize = 25;
+    const GLOBAL_LIMIT: usize = 200;
+
+    let mut per_proj_counts: HashMap<String, usize> = HashMap::new();
+    let mut kept_rev: Vec<MemoryUndoEntry> = Vec::new();
+    let mut evicted_baks: Vec<String> = Vec::new();
+
+    for entry in entries.iter().rev() {
+        let key = normalize_proj_key(&entry.project_path);
+        let cnt = per_proj_counts.entry(key).or_insert(0);
+        if *cnt < PER_PROJECT_LIMIT && kept_rev.len() < GLOBAL_LIMIT {
+            *cnt += 1;
+            kept_rev.push(entry.clone());
+        } else {
+            for f in &entry.files {
+                if !f.backup_path.is_empty() {
+                    evicted_baks.push(f.backup_path.clone());
+                }
+            }
+        }
+    }
+    kept_rev.reverse();
+    let live_baks: HashSet<&str> = kept_rev
+        .iter()
+        .flat_map(|e| e.files.iter().map(|f| f.backup_path.as_str()))
+        .collect();
+    let gc_baks: Vec<String> = evicted_baks
+        .into_iter()
+        .filter(|b| !live_baks.contains(b.as_str()))
+        .collect();
+    (kept_rev, gc_baks)
+}
+
+fn save_all_history_in(bak_dir: &Path, entries: &[MemoryUndoEntry]) -> Result<()> {
+    fs::create_dir_all(bak_dir)?;
+    let p = history_file_in(bak_dir);
+    let (retained, gc_baks) = retain_bounded_history(entries);
+    let body = format!("{}\n", serde_json::to_string_pretty(&retained)?);
+    atomic_write_text(&p, &body)?;
+    // Garbage-collect evicted .bak files inside bak_dir to avoid disk/plaintext leakage (FM-9).
+    if let Ok(canon_bak_dir) = fs::canonicalize(bak_dir) {
+        for bak_str in gc_baks {
+            let bp = PathBuf::from(&bak_str);
+            if let Ok(canon_bp) = fs::canonicalize(&bp) {
+                if canon_bp.starts_with(&canon_bak_dir) && canon_bp.is_file() {
+                    let _ = fs::remove_file(&canon_bp);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn load_undo_history_for_project(project_path: &str) -> Vec<MemoryUndoEntry> {
+    let Ok(bak_dir) = backup_base_dir() else {
+        return Vec::new();
+    };
+    load_undo_history_in(&bak_dir, project_path)
+}
+
+pub(super) fn load_undo_history_in(bak_dir: &Path, project_path: &str) -> Vec<MemoryUndoEntry> {
+    let norm = normalize_proj_key(project_path);
+    let mut list: Vec<MemoryUndoEntry> = load_all_history_in(bak_dir)
+        .into_iter()
+        .filter(|e| normalize_proj_key(&e.project_path) == norm)
+        .collect();
+    list.reverse();
+    list.truncate(20);
+    list
+}
+
+fn normalize_proj_key(p: &str) -> String {
+    let trimmed = p.trim_end_matches('/');
+    if trimmed == "__cage_global_memory__" || trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    fs::canonicalize(trimmed)
+        .map(|c| c.display().to_string().trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| trimmed.to_string())
+}
+
+pub(crate) fn record_undo_entry_in(
+    bak_dir: &Path,
+    project_path: &str,
+    action_kind: &str,
+    summary: String,
+    files: Vec<MemoryUndoFileRecord>,
+) -> Result<String> {
+    record_undo_entry_with_candidate_in(bak_dir, project_path, action_kind, summary, files, None)
+}
+
+pub(crate) fn record_undo_entry_with_candidate_in(
+    bak_dir: &Path,
+    project_path: &str,
+    action_kind: &str,
+    summary: String,
+    files: Vec<MemoryUndoFileRecord>,
+    candidate_id: Option<String>,
+) -> Result<String> {
+    let hist_path = history_file_in(bak_dir);
+    with_state_file_lock(&hist_path, || {
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let norm_proj = normalize_proj_key(project_path);
+        let id = format!(
+            "undo-{:016x}",
+            fnv1a(&format!("{norm_proj}:{action_kind}:{stamp}:{seq}"))
+        );
+        let mut history = load_all_history_in(bak_dir);
+        history.push(MemoryUndoEntry {
+            id: id.clone(),
+            project_path: norm_proj,
+            timestamp: Utc::now().to_rfc3339(),
+            action_kind: action_kind.to_string(),
+            summary,
+            files,
+            undone: false,
+            candidate_id,
+        });
+        save_all_history_in(bak_dir, &history)?;
+        Ok(id)
+    })
+}
+
+pub(crate) fn create_file_backup(
+    bak_dir: &Path,
+    target: &Path,
+    seq: usize,
+) -> Result<MemoryUndoFileRecord> {
+    fs::create_dir_all(bak_dir)?;
+    if !target.exists() {
+        return Ok(MemoryUndoFileRecord {
+            target_path: target.display().to_string(),
+            backup_path: String::new(),
+            existed_before: false,
+            pre_sha256: None,
+            post_sha256: None,
+        });
+    }
+    let pre_raw = fs::read_to_string(target)?;
+    let pre_hash = sha256_text(&pre_raw);
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("doc.md")
+        .replace(['/', '\\', ' '], "_");
+    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+    let pid = std::process::id();
+    let uniq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let bak = bak_dir.join(format!("{fname}.{stamp}.{pid}.{uniq}.{seq}.bak"));
+    atomic_write_text(&bak, &pre_raw)?;
+    Ok(MemoryUndoFileRecord {
+        target_path: target.display().to_string(),
+        backup_path: bak.display().to_string(),
+        existed_before: true,
+        pre_sha256: Some(pre_hash),
+        post_sha256: None,
+    })
+}
+
+
+pub fn undo_memory_edit(undo_id: &str) -> Result<MemoryMutationResult> {
+    let bak_dir = backup_base_dir()?;
+    undo_memory_edit_checked_in(&bak_dir, undo_id, true)
+}
+
+/// CAS-aware Undo: when `force == false`, refuses to overwrite files that were modified externally
+/// after the recorded Cage edit and returns `CageError::Conflict`. When `force == true`, saves a
+/// pre-undo safety snapshot before restoring so newer manual edits are never permanently destroyed.
+pub fn undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<MemoryMutationResult> {
+    let bak_dir = backup_base_dir()?;
+    undo_memory_edit_checked_in(&bak_dir, undo_id, force)
+}
+
+#[cfg(test)]
+pub(crate) fn undo_memory_edit_in(bak_dir: &Path, undo_id: &str) -> Result<MemoryMutationResult> {
+    undo_memory_edit_checked_in(bak_dir, undo_id, true)
+}
+
+pub(crate) fn undo_memory_edit_checked_in(
+    bak_dir: &Path,
+    undo_id: &str,
+    force: bool,
+) -> Result<MemoryMutationResult> {
+    let hist_path = history_file_in(bak_dir);
+    let (entry, restored_files, pre_undo_snapshots) = with_state_file_lock(&hist_path, || {
+        let mut history = load_all_history_in(bak_dir);
+        let Some(pos) = history.iter().position(|e| e.id == undo_id) else {
+            return Err(CageError::NotFound("未找到对应的撤销记录".into()));
+        };
+        if history[pos].undone {
+            return Err(CageError::Command("该条修改已撤销过".into()));
+        }
+
+        let entry = history[pos].clone();
+
+        // Phase 1: Validate all targets + CAS check before mutating any file on disk.
+        let mut pre_snapshots: Vec<String> = Vec::new();
+        for rec in &entry.files {
+            let target = PathBuf::from(&rec.target_path);
+            validate_writable_doc(&target)?;
+            ensure_writable_memory_path_confined(&entry.project_path, &target)?;
+            if rec.existed_before {
+                let bak = PathBuf::from(&rec.backup_path);
+                if !bak.is_file() {
+                    return Err(CageError::NotFound(format!(
+                        "备份文件缺失，无法撤销: {}",
+                        bak.display()
+                    )));
+                }
+            }
+            if let Some(ref expected_post) = rec.post_sha256 {
+                let current_raw = if target.is_file() {
+                    fs::read_to_string(&target)?
+                } else {
+                    String::new()
+                };
+                let current_hash = sha256_text(&current_raw);
+                if &current_hash != expected_post {
+                    if !force {
+                        return Err(CageError::Conflict {
+                            path: rec.target_path.clone(),
+                            line_number: 1,
+                            expected: format!("post_sha256={}", &expected_post[..expected_post.len().min(12)]),
+                            actual: format!("current_sha256={}", &current_hash[..current_hash.len().min(12)]),
+                            current_sha256: current_hash,
+                        });
+                    }
+                    // Safe forced undo: preserve current modified file in a `.pre-undo.bak` snapshot.
+                    if target.is_file() {
+                        if let Ok(snap) = create_file_backup(bak_dir, &target, 999) {
+                            if !snap.backup_path.is_empty() {
+                                pre_snapshots.push(snap.backup_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Phase 2: Restore all files atomically.
+        let mut restored_files = Vec::new();
+        for rec in &entry.files {
+            let target = PathBuf::from(&rec.target_path);
+            if rec.existed_before {
+                let bak = PathBuf::from(&rec.backup_path);
+                let content = fs::read_to_string(&bak)?;
+                atomic_write_text(&target, &content)?;
+            } else if target.exists() {
+                fs::remove_file(&target)?;
+            }
+            restored_files.push(rec.target_path.clone());
+        }
+
+        history[pos].undone = true;
+        save_all_history_in(bak_dir, &history)?;
+        Ok((entry, restored_files, pre_snapshots))
+    })?;
+
+    if let Some(ref cid) = entry.candidate_id {
+        let _ = crate::memory_distill::revert_candidate_approval(cid);
+    }
+    invalidate_memory_cache();
+
+    let snap_note = if pre_undo_snapshots.is_empty() {
+        String::new()
+    } else {
+        "（撤销前已自动保留当前版本快照）".into()
+    };
+    Ok(MemoryMutationResult {
+        ok: true,
+        dry_run: false,
+        undo_id: Some(entry.id),
+        changed_files: restored_files.clone(),
+        diffs: Vec::new(),
+        message: format!(
+            "已撤销「{}」，恢复 {} 个文件{snap_note}",
+            entry.summary,
+            restored_files.len()
+        ),
+    })
+}
+
+/// Unified, CAS-guarded single-line deletion used by `memory::remove_memory_line`, CLI, MCP, and Desktop.
+#[allow(clippy::too_many_arguments)]
+pub fn remove_memory_line_checked(
+    project_path: Option<&str>,
+    source_path: &str,
+    line_number: usize,
+    expected_old_line: Option<&str>,
+    expected_file_sha256: Option<&str>,
+    dry_run: bool,
+) -> Result<crate::memory::MemoryLineEditResult> {
+    let bak_dir = backup_base_dir()?;
+    remove_memory_line_checked_in(
+        &bak_dir,
+        project_path,
+        source_path,
+        line_number,
+        expected_old_line,
+        expected_file_sha256,
+        dry_run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn remove_memory_line_checked_in(
+    bak_dir: &Path,
+    project_path: Option<&str>,
+    source_path: &str,
+    line_number: usize,
+    expected_old_line: Option<&str>,
+    expected_file_sha256: Option<&str>,
+    dry_run: bool,
+) -> Result<crate::memory::MemoryLineEditResult> {
+    let path = PathBuf::from(source_path);
+    if !path.is_file() {
+        return Err(CageError::NotFound(format!("文件不存在: {source_path}")));
+    }
+    validate_writable_doc(&path)?;
+    let proj_root = project_path
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| {
+            path.parent()
+                .map(crate::memory::find_git_root_or_self)
+                .map(|p| fs::canonicalize(&p).unwrap_or(p).display().to_string())
+                .unwrap_or_else(|| "__cage_global_memory__".into())
+        });
+    ensure_writable_memory_path_confined(&proj_root, &path)?;
+
+    let raw = fs::read_to_string(&path)?;
+    let current_sha = sha256_text(&raw);
+    if let Some(exp_sha) = expected_file_sha256.filter(|s| !s.trim().is_empty()) {
+        if exp_sha != current_sha {
+            let actual_line = raw
+                .lines()
+                .nth(line_number.saturating_sub(1))
+                .unwrap_or("")
+                .to_string();
+            return Err(CageError::Conflict {
+                path: source_path.to_string(),
+                line_number,
+                expected: expected_old_line.unwrap_or(exp_sha).to_string(),
+                actual: actual_line,
+                current_sha256: current_sha,
+            });
+        }
+    }
+
+    let mut lines: Vec<&str> = raw.lines().collect();
+    if line_number == 0 || line_number > lines.len() {
+        return Err(CageError::NotFound(format!(
+            "行号越界（文件共 {} 行，请求第 {line_number} 行）",
+            lines.len()
+        )));
+    }
+    let target_line = lines[line_number - 1].to_string();
+    if let Some(exp_line) = expected_old_line {
+        if target_line != exp_line {
+            return Err(CageError::Conflict {
+                path: source_path.to_string(),
+                line_number,
+                expected: exp_line.to_string(),
+                actual: target_line,
+                current_sha256: current_sha,
+            });
+        }
+    }
+
+    if dry_run {
+        let preview_snip: String = target_line.trim().chars().take(52).collect();
+        return Ok(crate::memory::MemoryLineEditResult {
+            path: source_path.into(),
+            line_number,
+            dry_run: true,
+            removed_line: target_line,
+            backup_path: None,
+            undo_id: None,
+            message: format!("预览：将备份原文件并删除第 {line_number} 行「{preview_snip}」"),
+        });
+    }
+
+    let orig_fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("doc.md")
+        .to_string();
+    let mut bak_rec = create_file_backup(bak_dir, &path, 0)?;
+
+    lines.remove(line_number - 1);
+    let mut next_content = lines.join("\n");
+    if raw.ends_with('\n') && !next_content.is_empty() {
+        next_content.push('\n');
+    }
+    atomic_write_text(&path, &next_content)?;
+    bak_rec.post_sha256 = Some(sha256_text(&next_content));
+    let backup_path_str = bak_rec.backup_path.clone();
+
+    let undo_id = record_undo_entry_in(
+        bak_dir,
+        &proj_root,
+        "delete",
+        format!("删除 {orig_fname} 第 {line_number} 行"),
+        vec![bak_rec],
+    )?;
+
+    invalidate_memory_cache();
+    Ok(crate::memory::MemoryLineEditResult {
+        path: source_path.into(),
+        line_number,
+        dry_run: false,
+        removed_line: target_line,
+        backup_path: Some(backup_path_str),
+        undo_id: Some(undo_id),
+        message: format!("已删除第 {line_number} 行"),
+    })
+}
+

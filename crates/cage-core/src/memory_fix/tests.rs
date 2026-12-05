@@ -1,0 +1,581 @@
+use super::*;
+use super::apply::{
+    apply_line_replacements_in, replace_memory_line_checked_in, replace_memory_line_in,
+    resolve_memory_conflict_in, synthesize_conflict_replacement,
+};
+use super::llm_promote::{
+    detect_text_lang, parse_fact_analysis_json, parse_rewrite_draft_json, promote_memory_to_doc_in,
+};
+
+
+#[test]
+fn suggests_git_rename_fuzzy_path_and_pm_replacements() {
+    let script_re =
+        Regex::new(r"(?i)\b(npm|yarn|pnpm|bun)\s+(?:run\s+)?([a-zA-Z0-9:_-]{2,32})").unwrap();
+
+    let mut rel_paths = HashSet::new();
+    rel_paths.insert("src/app/router.tsx".to_string());
+    rel_paths.insert("src/components/memory_panel.tsx".to_string());
+    let mut renamed = HashMap::new();
+    renamed.insert("src/old_router.tsx".to_string(), "src/app/router.tsx".to_string());
+    let mut pms = HashSet::new();
+    pms.insert("pnpm".to_string());
+    let mut scripts = HashSet::new();
+    scripts.insert("build".to_string());
+
+    // 1. Git rename -> high confidence exact proposal
+    let fix_rename = compute_suggested_fix(
+        "- 路由入口位于 `src/old_router.tsx`，禁止随意改动。",
+        &[PathCheck {
+            path: "src/old_router.tsx".into(),
+            exists: false,
+        }],
+        &rel_paths,
+        &renamed,
+        &pms,
+        &scripts,
+        &script_re,
+    )
+    .unwrap();
+    assert_eq!(fix_rename.kind, "path_rename");
+    assert_eq!(fix_rename.confidence, "high");
+    assert!(fix_rename.replacement_line.contains("src/app/router.tsx"));
+
+    // 2. Fuzzy basename match -> suggests real moved path
+    let fix_fuzzy = compute_suggested_fix(
+        "- 记忆面板在 `src/views/memory_panel.tsx`。",
+        &[PathCheck {
+            path: "src/views/memory_panel.tsx".into(),
+            exists: false,
+        }],
+        &rel_paths,
+        &HashMap::new(),
+        &pms,
+        &scripts,
+        &script_re,
+    )
+    .unwrap();
+    assert_eq!(fix_fuzzy.kind, "path_fuzzy");
+    assert_eq!(fix_fuzzy.new_token, "src/components/memory_panel.tsx");
+
+    // 3. Package manager drift -> replaces npm run build with pnpm run build
+    let fix_pm = compute_suggested_fix(
+        "- 打包请运行 `npm run build`。",
+        &[],
+        &rel_paths,
+        &HashMap::new(),
+        &pms,
+        &scripts,
+        &script_re,
+    )
+    .unwrap();
+    assert_eq!(fix_pm.kind, "command_pm");
+    assert_eq!(fix_pm.confidence, "high");
+    assert_eq!(fix_pm.replacement_line, "- 打包请运行 `pnpm run build`。");
+
+    // 4. Generic basename (`src`) must NOT suggest unrelated platform subtree
+    let mut generic_paths = rel_paths.clone();
+    generic_paths.insert("flutter/android/app/src".to_string());
+    let no_bad_fix = compute_suggested_fix(
+        "- Web 逻辑位于 `flutter/web/js/src/`。",
+        &[PathCheck {
+            path: "flutter/web/js/src/".into(),
+            exists: false,
+        }],
+        &generic_paths,
+        &HashMap::new(),
+        &pms,
+        &scripts,
+        &script_re,
+    );
+    assert!(no_bad_fix.is_none());
+}
+
+#[test]
+fn replaces_line_with_cross_file_sync_and_undoes_atomically() {
+    let root = std::env::temp_dir().join(format!("cage_mfix_sync_{}", std::process::id()));
+    let bak = root.join("_bak");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let agents_md = root.join("AGENTS.md");
+    let claude_md = root.join("CLAUDE.md");
+    fs::write(&agents_md, "# 约定\n- 入口在 `src/old.rs`\n").unwrap();
+    fs::write(&claude_md, "# Claude\n- 入口文件 `src/old.rs`\n").unwrap();
+
+    let syncs = find_cross_file_occurrences(
+        root.to_str().unwrap(),
+        agents_md.to_str().unwrap(),
+        "src/old.rs",
+        "src/new.rs",
+    );
+    assert_eq!(syncs.len(), 1);
+    assert_eq!(syncs[0].label, "CLAUDE.md");
+
+    let res = replace_memory_line_in(
+        &bak,
+        root.to_str().unwrap(),
+        agents_md.to_str().unwrap(),
+        2,
+        "- 入口在 `src/new.rs`",
+        &[CrossFileSyncItem {
+            path: syncs[0].path.clone(),
+            line_number: syncs[0].line_number,
+            new_line: syncs[0].new_line.clone(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        }],
+        false,
+    )
+    .unwrap();
+    assert_eq!(res.changed_files.len(), 2);
+    assert!(fs::read_to_string(&agents_md).unwrap().contains("src/new.rs"));
+    assert!(fs::read_to_string(&claude_md).unwrap().contains("src/new.rs"));
+
+    let undo_id = res.undo_id.unwrap();
+    let undo_res = undo_memory_edit_in(&bak, &undo_id).unwrap();
+    assert_eq!(undo_res.changed_files.len(), 2);
+    assert!(fs::read_to_string(&agents_md).unwrap().contains("src/old.rs"));
+    assert!(fs::read_to_string(&claude_md).unwrap().contains("src/old.rs"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn promotes_readonly_fact_to_agents_md_and_undoes_cleanly() {
+    let root = std::env::temp_dir().join(format!("cage_mfix_prom_{}", std::process::id()));
+    let bak = root.join("_bak");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let res = promote_memory_to_doc_in(
+        &bak,
+        root.to_str().unwrap(),
+        "AGENTS.md",
+        "默认使用 pnpm 管理前端依赖",
+        None,
+        false,
+    )
+    .unwrap();
+    let target = root.join("AGENTS.md");
+    assert!(target.exists());
+    assert!(fs::read_to_string(&target)
+        .unwrap()
+        .contains("- 默认使用 pnpm 管理前端依赖"));
+
+    // Undo deletes the newly created file because existed_before == false!
+    undo_memory_edit_in(&bak, &res.undo_id.unwrap()).unwrap();
+    assert!(!target.exists());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolves_cross_doc_conflict_and_undoes() {
+    let root = std::env::temp_dir().join(format!("cage_mfix_conf_{}", std::process::id()));
+    let bak = root.join("_bak");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("docs")).unwrap();
+
+    let agents_md = root.join("AGENTS.md");
+    let old_notes = root.join("docs/old-notes.md");
+    fs::write(&agents_md, "- 生产数据库统一使用 PostgreSQL 存储核心业务数据。\n").unwrap();
+    fs::write(&old_notes, "- 数据库默认采用 SQLite 本地嵌入式文件存储。\n").unwrap();
+
+    let detail = inspect_project_memory(root.to_str().unwrap()).unwrap();
+    assert!(!detail.conflicts.is_empty());
+    let conf = &detail.conflicts[0];
+    let (winner_id, loser_id) = if conf.left_label == "AGENTS.md" {
+        (&conf.left_fact_id, &conf.right_fact_id)
+    } else {
+        (&conf.right_fact_id, &conf.left_fact_id)
+    };
+
+    // Dry run shows diff without changing file
+    let preview = resolve_memory_conflict_in(
+        &bak,
+        root.to_str().unwrap(),
+        winner_id,
+        loser_id,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.diffs.len(), 1);
+    assert!(preview.diffs[0].new_line.contains("PostgreSQL"));
+    assert!(fs::read_to_string(&old_notes).unwrap().contains("SQLite"));
+
+    // Real apply rewrites losing doc and creates Undo entry
+    let applied = resolve_memory_conflict_in(
+        &bak,
+        root.to_str().unwrap(),
+        winner_id,
+        loser_id,
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(fs::read_to_string(&old_notes).unwrap().contains("PostgreSQL"));
+
+    // Undo restores SQLite cleanly
+    undo_memory_edit_in(&bak, &applied.undo_id.unwrap()).unwrap();
+    assert!(fs::read_to_string(&old_notes).unwrap().contains("SQLite"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn batch_applies_multi_file_fixes_and_undoes_atomically() {
+    let root = std::env::temp_dir().join(format!("cage_mfix_batch_{}", std::process::id()));
+    let bak = root.join("_bak");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let f1 = root.join("AGENTS.md");
+    let f2 = root.join("CLAUDE.md");
+    fs::write(&f1, "# A\n- Run `npm run build`\n- Entry `src/old.rs`\n").unwrap();
+    fs::write(&f2, "# C\n- Run `npm run test`\n").unwrap();
+
+    let items = vec![
+        BatchFixItem {
+            source_path: f1.display().to_string(),
+            line_number: 2,
+            new_line: "- Run `pnpm run build`".into(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        },
+        BatchFixItem {
+            source_path: f1.display().to_string(),
+            line_number: 3,
+            new_line: "- Entry `src/new.rs`".into(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        },
+        BatchFixItem {
+            source_path: f2.display().to_string(),
+            line_number: 2,
+            new_line: "- Run `pnpm run test`".into(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        },
+    ];
+
+    let res = apply_line_replacements_in(
+        &bak,
+        root.to_str().unwrap(),
+        "batch",
+        "批量修复 3 处记忆漂移",
+        &items,
+        false,
+    )
+    .unwrap();
+    assert_eq!(res.changed_files.len(), 2);
+    assert_eq!(res.diffs.len(), 3);
+    assert!(fs::read_to_string(&f1).unwrap().contains("pnpm run build"));
+    assert!(fs::read_to_string(&f1).unwrap().contains("src/new.rs"));
+    assert!(fs::read_to_string(&f2).unwrap().contains("pnpm run test"));
+
+    // Single undo restores both files atomically
+    undo_memory_edit_in(&bak, &res.undo_id.unwrap()).unwrap();
+    assert!(fs::read_to_string(&f1).unwrap().contains("npm run build"));
+    assert!(fs::read_to_string(&f1).unwrap().contains("src/old.rs"));
+    assert!(fs::read_to_string(&f2).unwrap().contains("npm run test"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn detects_lang_and_parses_ai_analysis_and_guided_rewrite_json() {
+    assert_eq!(
+        detect_text_lang("- The matching Web-side logic must be written in TS/JS under `flutter/web/js/src/`."),
+        "en"
+    );
+    assert_eq!(detect_text_lang("- 默认使用 pnpm 管理前端依赖。"), "zh");
+
+    let raw_analysis = r#"```json
+    {"zh_translation":"对应的 Web 端逻辑必须使用 TS/JS 编写并放置在 `flutter/web/js/src/` 目录下。","verdict":"outdated","analysis":"当前仓库中该路径已不存在，前端逻辑已迁移。","recommended_action":"rewrite","recommended_direction":"核实当前 Web 目录位置后更新路径，保留语言约束。"}
+    ```"#;
+    let analysis = parse_fact_analysis_json(
+        "fact-en-1",
+        "- The matching Web-side logic must be written in TS/JS under `flutter/web/js/src/`.".into(),
+        "en".into(),
+        raw_analysis,
+        "DeepSeek / deepseek-reasoner".into(),
+        612,
+    )
+    .unwrap();
+    assert_eq!(analysis.verdict, "outdated");
+    assert_eq!(analysis.recommended_action, "rewrite");
+    assert!(analysis.zh_translation.contains("flutter/web/js/src/"));
+
+    let raw_draft = r#"{"replacement_line":"- The matching Web-side logic must be written in TypeScript under `web/src/`.","zh_preview":"对应的 Web 端逻辑必须使用 TypeScript 编写在 `web/src/` 目录下。","reason":"已按用户意见保留英文并将路径更新为 web/src/"}"#;
+    let draft = parse_rewrite_draft_json(
+        "fact-en-1",
+        "- The matching Web-side logic must be written in TS/JS under `flutter/web/js/src/`.".into(),
+        raw_draft,
+        "DeepSeek / deepseek-chat".into(),
+        390,
+    )
+    .unwrap();
+    assert!(draft.suggested_line.contains("web/src/"));
+    assert!(draft.zh_preview.unwrap().contains("TypeScript"));
+}
+
+#[test]
+fn promote_memory_to_doc_inserts_under_existing_section_before_next_heading() {
+    let root = std::env::temp_dir().join(format!(
+        "cage_promote_section_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let bak = root.join(".bak");
+    fs::create_dir_all(&bak).unwrap();
+    let doc = root.join("AGENTS.md");
+    fs::write(
+        &doc,
+        "# 规范\n\n## 项目关键记忆\n\n- 旧规则一\n\n## 发布流程\n\n- 使用 git tag\n",
+    )
+    .unwrap();
+
+    let res = promote_memory_to_doc_in(
+        &bak,
+        root.to_str().unwrap(),
+        "AGENTS.md",
+        "新规则二",
+        None,
+        false,
+    )
+    .unwrap();
+    let content = fs::read_to_string(&doc).unwrap();
+    let idx_new = content.find("- 新规则二").expect("new bullet present");
+    let idx_next = content.find("## 发布流程").expect("next heading present");
+    assert!(
+        idx_new < idx_next,
+        "new bullet should be inserted inside ## 项目关键记忆 before ## 发布流程, got:\n{content}"
+    );
+    assert_eq!(res.diffs[0].line_number, 6);
+
+    // FM-9: promoting an identical rule a second time must be an idempotent no-op (no duplicate bullet!)
+    let dup = promote_memory_to_doc_in(
+        &bak,
+        root.to_str().unwrap(),
+        "AGENTS.md",
+        "新规则二",
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(dup.changed_files.is_empty());
+    assert_eq!(fs::read_to_string(&doc).unwrap().matches("新规则二").count(), 1);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fm2_negation_guard_prevents_inverting_rules_and_corrupting_lockfiles() {
+    let script_re =
+        Regex::new(r"(?i)\b(npm|yarn|pnpm|bun)\s+(?:run\s+)?([a-zA-Z0-9:_-]{2,32})").unwrap();
+    let mut pms = HashSet::new();
+    pms.insert("pnpm".to_string());
+    let mut scripts = HashSet::new();
+    scripts.insert("build".to_string());
+
+    // Negated prohibition must NOT propose replacing npm with pnpm (which would invert the rule!)
+    let fix = compute_suggested_fix(
+        "- 禁止运行 `npm run build`，请统一使用 `pnpm run build`。",
+        &[],
+        &HashSet::new(),
+        &HashMap::new(),
+        &pms,
+        &scripts,
+        &script_re,
+    );
+    assert!(
+        fix.is_none(),
+        "negated command must not trigger inverted fix, got: {fix:?}"
+    );
+
+    // Word-bounded PM conflict replacement must NEVER corrupt `pnpm-lock.yaml` into `npm-lock.yaml`
+    let replaced = synthesize_conflict_replacement(
+        "- 依赖锁文件是 `pnpm-lock.yaml`，构建请执行 `pnpm run build`。",
+        "- 构建使用 `npm run build`。",
+    );
+    assert!(
+        replaced.contains("pnpm-lock.yaml"),
+        "lockfile name must stay intact, got: {replaced}"
+    );
+    assert!(
+        replaced.contains("npm run build"),
+        "command invocation should update to npm run build, got: {replaced}"
+    );
+
+    // Cross-file occurrence search must respect token boundaries, skip code fences, and skip negated lines
+    let root = std::env::temp_dir().join(format!("cage_mfix_bounds_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    let src_doc = root.join("AGENTS.md");
+    let sibling = root.join("CLAUDE.md");
+    fs::write(&src_doc, "- 入口 `src/app`\n").unwrap();
+    fs::write(
+        &sibling,
+        "# Notes\n\
+         - 配置在 `src/app_config.rs` 中\n\
+         - 禁止修改 `src/app` 旧入口\n\
+         ```\n\
+         src/app\n\
+         ```\n\
+         - 真实入口为 `src/app` 目录\n",
+    )
+    .unwrap();
+    let cands = find_cross_file_occurrences(
+        root.to_str().unwrap(),
+        src_doc.to_str().unwrap(),
+        "src/app",
+        "src/runtime",
+    );
+    assert_eq!(cands.len(), 1, "expected only 1 safe match, got: {cands:?}");
+    assert_eq!(cands[0].line_number, 7);
+    assert_eq!(cands[0].new_line, "- 真实入口为 `src/runtime` 目录");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fm5_cas_guards_reject_stale_edits_and_protect_undo_from_silent_clobber() {
+    let root = std::env::temp_dir().join(format!("cage_mfix_cas_{}", std::process::id()));
+    let bak = root.join("_bak");
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+
+    let doc = root.join("AGENTS.md");
+    fs::write(&doc, "# 规范\n- 旧规则 A\n").unwrap();
+    let old_sha = sha256_text(&fs::read_to_string(&doc).unwrap());
+
+    // Simulate external concurrent edit shifting line 2 before Cage writes
+    fs::write(&doc, "# 规范\n- 外部刚插入的新行\n- 旧规则 A\n").unwrap();
+
+    // CAS with stale expected_old_line or expected_file_sha256 MUST fail with CageError::Conflict
+    let err = replace_memory_line_checked_in(
+        &bak,
+        root.to_str().unwrap(),
+        doc.to_str().unwrap(),
+        2,
+        "- 新规则 B",
+        Some("- 旧规则 A"),
+        Some(&old_sha),
+        &[],
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CageError::Conflict { line_number: 2, .. }),
+        "expected CageError::Conflict, got: {err:?}"
+    );
+    // Disk must remain untouched
+    assert!(fs::read_to_string(&doc).unwrap().contains("外部刚插入的新行"));
+
+    // Now apply with fresh SHA + matching line
+    let fresh_sha = sha256_text(&fs::read_to_string(&doc).unwrap());
+    let applied = replace_memory_line_checked_in(
+        &bak,
+        root.to_str().unwrap(),
+        doc.to_str().unwrap(),
+        3,
+        "- 新规则 B",
+        Some("- 旧规则 A"),
+        Some(&fresh_sha),
+        &[],
+        false,
+    )
+    .unwrap();
+    let undo_id = applied.undo_id.unwrap();
+
+    // External edit happens AFTER Cage mutation -> non-forced Undo must return Conflict!
+    fs::write(&doc, "# 规范\n- 外部刚插入的新行\n- 新规则 B\n- 人工追加的重要备注\n").unwrap();
+    let undo_err = undo_memory_edit_checked_in(&bak, &undo_id, false).unwrap_err();
+    assert!(
+        matches!(undo_err, CageError::Conflict { .. }),
+        "non-forced undo after external modification must return Conflict, got: {undo_err:?}"
+    );
+
+    // Forced Undo restores backup AND writes a pre-undo safety snapshot in bak_dir
+    let bak_count_before = fs::read_dir(&bak).unwrap().count();
+    let forced = undo_memory_edit_checked_in(&bak, &undo_id, true).unwrap();
+    assert!(forced.message.contains("撤销前已自动保留当前版本快照"));
+    assert!(fs::read_to_string(&doc).unwrap().contains("旧规则 A"));
+    let bak_count_after = fs::read_dir(&bak).unwrap().count();
+    assert!(
+        bak_count_after > bak_count_before,
+        "forced undo must save a pre-undo safety snapshot"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn fm7_rejects_writes_outside_project_confinement() {
+    let base = std::env::temp_dir().join(format!("cage_mfix_confine_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let outside = base.join("outside");
+    let bak = base.join("_bak");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let outside_md = outside.join("secret.md");
+    fs::write(&outside_md, "# Outside\n- do not touch\n").unwrap();
+
+    let err = replace_memory_line_checked_in(
+        &bak,
+        repo.to_str().unwrap(),
+        outside_md.to_str().unwrap(),
+        2,
+        "- hacked",
+        None,
+        None,
+        &[],
+        false,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, CageError::SafetyBlocked(_)),
+        "expected SafetyBlocked for out-of-repo write, got: {err:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn phase5_memory_fix_blocks_root_home_confinement_and_build_txt_manifests() {
+    assert!(!is_writable_memory_doc(Path::new("/repo/CMakeLists.txt")));
+    assert!(!is_writable_memory_doc(Path::new("/repo/requirements.txt")));
+    assert!(!is_writable_memory_doc(Path::new("/repo/.env.md")));
+    assert!(is_writable_memory_doc(Path::new("/repo/AGENTS.md")));
+    assert!(is_writable_memory_doc(Path::new("/repo/.cursorrules")));
+
+    let base = std::env::temp_dir().join(format!(
+        "cage_mfix_p5_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&base).unwrap();
+    let target = base.join("note.md");
+    fs::write(&target, "# Note\n").unwrap();
+
+    assert!(matches!(
+        ensure_writable_memory_path_confined("/", &target),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    if let Some(home) = dirs::home_dir() {
+        assert!(matches!(
+            ensure_writable_memory_path_confined(&home.display().to_string(), &target),
+            Err(CageError::SafetyBlocked(_))
+        ));
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

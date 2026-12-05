@@ -1,0 +1,686 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// 4. AI Fact Analysis + Feedback-Guided Rewrite Draft (Human-in-the-Loop)
+// ---------------------------------------------------------------------------
+
+pub(super) fn detect_text_lang(text: &str) -> &'static str {
+    let mut cjk = 0usize;
+    let mut ascii_alpha = 0usize;
+    for ch in text.chars() {
+        if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+            cjk += 1;
+        } else if ch.is_ascii_alphabetic() {
+            ascii_alpha += 1;
+        }
+    }
+    if cjk == 0 && ascii_alpha >= 6 {
+        "en"
+    } else if cjk > 0 && ascii_alpha > cjk * 4 {
+        "mixed"
+    } else {
+        "zh"
+    }
+}
+
+pub(super) fn load_fact_original_line(fact: &crate::memory::MemoryFact) -> String {
+    if let Some(ln) = fact.line_number {
+        fs::read_to_string(&fact.source_path)
+            .ok()
+            .and_then(|s| s.lines().nth(ln.saturating_sub(1)).map(|l| l.to_string()))
+            .unwrap_or_else(|| fact.detail.clone())
+    } else {
+        fact.detail.clone()
+    }
+}
+
+fn build_fact_context_summary(
+    detail: &crate::memory::ProjectMemoryDetail,
+    fact: &crate::memory::MemoryFact,
+    original_line: &str,
+) -> String {
+    let ctx_block: String = fact
+        .context_lines
+        .iter()
+        .map(|c| {
+            format!(
+                "{:>4}{} {}",
+                c.line_number,
+                if c.is_match { " >" } else { "  " },
+                c.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let ref_paths_str = if fact.referenced_paths.is_empty() {
+        "无显式路径引用".to_string()
+    } else {
+        fact.referenced_paths
+            .iter()
+            .map(|p| format!("`{}`({})", p.path, if p.exists { "存在" } else { "不存在" }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let missing_hint = fact
+        .suggested_fix
+        .as_ref()
+        .map(|sf| {
+            format!(
+                "确定性候选替换: `{}` -> `{}` (其他候选: {:?})",
+                sf.old_token, sf.new_token, sf.alternatives
+            )
+        })
+        .unwrap_or_else(|| "无自动路径候选".into());
+
+    let doc_updated = fact.updated_at.as_deref().unwrap_or("未知");
+    let last_commit = detail
+        .truth_anchor
+        .last_commit_at
+        .as_deref()
+        .unwrap_or("未知");
+
+    format!(
+        "项目: {}\n技术栈: {:?}\n真实包管理器: {:?}\n顶层目录: {:?}\n近期活跃目录: {:?}\n仓库最新提交时间: {}\n\n来源文档: {} (可写: {}, 更新时间: {})\n类别: {} | 已置顶保护: {}\n当前状态: {}\n告警依据: {}\n路径核验: {}\n{}\n\n原文档上下文:\n{}\n\n目标原文行:\n{}",
+        detail.summary.name,
+        detail.truth_anchor.tech_stack,
+        detail.truth_anchor.package_manager,
+        detail.truth_anchor.top_dirs,
+        detail.truth_anchor.recent_hot_dirs,
+        last_commit,
+        fact.source_label,
+        fact.editable,
+        doc_updated,
+        fact.category,
+        fact.pinned,
+        fact.status,
+        fact.evidence,
+        ref_paths_str,
+        missing_hint,
+        ctx_block,
+        original_line
+    )
+}
+
+/// Analyze a single project memory fact with LLM: translate English to clear Chinese,
+/// cross-check against repo truth anchors, and advise the user on how to handle it.
+pub fn analyze_memory_fact_with_llm(
+    project_path: &str,
+    fact_id: &str,
+) -> Result<MemoryFactAnalysis> {
+    let detail = inspect_project_memory(project_path)?;
+    let fact = detail
+        .facts
+        .iter()
+        .find(|f| f.id == fact_id)
+        .ok_or_else(|| CageError::NotFound("未找到目标记忆条目".into()))?;
+
+    let original_line = load_fact_original_line(fact);
+    let detected_lang = detect_text_lang(&original_line).to_string();
+    let user_prompt = build_fact_context_summary(&detail, fact, &original_line);
+
+    let system_prompt = r#"你是资深架构师与代码库文档审校专家。请针对指定的单条【项目记忆】，结合【仓库真实锚点】、【路径核验】与【上下文】，用清晰简洁的中文向开发者做深度解析，帮助其决定如何修正。
+要求（遵循三分类认知克制原则，禁止轻率覆写稳定约束）：
+1. 若原文包含英文，zh_translation 必须给出准确、地道的中文翻译（保留代码路径、命令、变量名原文不翻译）；若原文已是中文，zh_translation 用一句话提炼其核心含义。
+2. 先输出 analysis（推理先于结论！）：用 2~3 句中文客观核查该条记忆与当前仓库真实文件/提交时间的对应关系，并判断属于：
+   - 明确过时或错误（仓库证据确定推翻）→ 建议 rewrite 或 delete；
+   - 局部情境/临时说明 → 保留主规则，仅补充边界说明；
+   - 已置顶保护（pinned=true）或核心安全约束（constraint）且无确定反证 → 默认 keep，禁止凭臆测降级。
+3. recommended_direction 用 1 句具体建议告诉开发者如何修改。
+4. 严格按以下字段顺序输出合法 JSON（先 analysis 后 verdict / recommended_action，不要 markdown 代码块）：
+{"zh_translation":"中文翻译或核心意译","analysis":"结合仓库锚点的客观研判","verdict":"accurate|outdated|incorrect|ambiguous","recommended_action":"keep|rewrite|delete|promote","recommended_direction":"一句话修改方向建议"}"#;
+
+    let completion = crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt)?;
+    parse_fact_analysis_json(
+        &fact.id,
+        original_line,
+        detected_lang,
+        &completion.content,
+        format!("{} / {}", completion.provider_name, completion.model_id),
+        completion.latency_ms,
+    )
+}
+
+pub(super) fn parse_fact_analysis_json(
+    fact_id: &str,
+    original_line: String,
+    detected_lang: String,
+    raw_content: &str,
+    model_used: String,
+    latency_ms: u64,
+) -> Result<MemoryFactAnalysis> {
+    let parsed = parse_json_object(raw_content)?;
+    let zh_translation = parsed
+        .get("zh_translation")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CageError::Command("模型未返回有效中文解读，请重试".into()))?;
+    let verdict_raw = parsed
+        .get("verdict")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ambiguous")
+        .trim()
+        .to_ascii_lowercase();
+    let verdict = match verdict_raw.as_str() {
+        "accurate" | "outdated" | "incorrect" | "ambiguous" => verdict_raw,
+        _ => "ambiguous".into(),
+    };
+    let analysis = parsed
+        .get("analysis")
+        .and_then(|v| v.as_str())
+        .unwrap_or("已结合仓库上下文完成分析。")
+        .trim()
+        .to_string();
+    let action_raw = parsed
+        .get("recommended_action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("rewrite")
+        .trim()
+        .to_ascii_lowercase();
+    let recommended_action = match action_raw.as_str() {
+        "keep" | "rewrite" | "delete" | "promote" => action_raw,
+        _ => "rewrite".into(),
+    };
+    let recommended_direction = parsed
+        .get("recommended_direction")
+        .and_then(|v| v.as_str())
+        .unwrap_or("请结合实际代码输入修改意见。")
+        .trim()
+        .to_string();
+
+    Ok(MemoryFactAnalysis {
+        fact_id: fact_id.to_string(),
+        original_line,
+        detected_lang,
+        zh_translation,
+        verdict,
+        analysis,
+        recommended_action,
+        recommended_direction,
+        model_used,
+        latency_ms,
+    })
+}
+
+/// Generate or iteratively refine a single-line rewrite draft using the configured LLM Hub.
+/// Supports explicit user instructions and multi-round revision; never writes to disk automatically.
+pub fn draft_memory_rewrite_with_llm(
+    project_path: &str,
+    fact_id: &str,
+    user_instruction: Option<&str>,
+    current_draft: Option<&str>,
+    previous_analysis: Option<&str>,
+) -> Result<MemoryRewriteDraft> {
+    let detail = inspect_project_memory(project_path)?;
+    let fact = detail
+        .facts
+        .iter()
+        .find(|f| f.id == fact_id)
+        .ok_or_else(|| CageError::NotFound("未找到目标记忆条目".into()))?;
+
+    let original_line = load_fact_original_line(fact);
+    let base_ctx = build_fact_context_summary(&detail, fact, &original_line);
+
+    let mut extra = String::new();
+    if let Some(an) = previous_analysis.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        extra.push_str(&format!("\n\n前置 AI 分析结论:\n{an}"));
+    }
+    if let Some(draft) = current_draft.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        extra.push_str(&format!("\n\n上一轮改写草稿:\n{draft}"));
+    }
+    if let Some(instr) = user_instruction.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        extra.push_str(&format!("\n\n【用户明确修改意见（最高优先级，必须严格落实）】:\n{instr}"));
+    }
+
+    let system_prompt = r#"你是严谨的代码库文档纠偏助手。请根据【仓库真实锚点】、【上下文】以及【用户明确修改意见】（若提供），精准改写目标那一行记忆，供用户评估确认。
+要求：
+1. 若用户给出了修改意见，必须以用户意见为最高优先级准确落实；若有上一轮草稿，则在上一轮草稿基础上继续迭代优化；若未给出用户指令且条目为已置顶/安全约束，仅修正确凿漂移路径或命令，切勿削弱核心安全前提。
+2. 严禁编造仓库中不存在的新文件路径或未验证命令。
+3. 严格保留目标行原有的缩进与 Markdown 列表前缀（如 `- `），且 replacement_line 必须是**单行文本**（不含换行符）。
+4. 语言策略：除非用户明确要求翻译或改用中文/英文，否则严格保持原文档所在语言（英文文档保持地道英文，中文文档保持中文）。
+5. zh_preview：用清晰中文解释改写后的完整语义（尤其是当 replacement_line 为英文时，提供准确中文对照方便用户快速评估）。
+6. 严格按以下字段顺序输出合法 JSON（先 reason 再输出 replacement_line，不要 markdown 代码块）：
+{"reason": "不超过40字的改动依据", "replacement_line": "改写后的完整单行文本", "zh_preview": "改写结果的中文对照语义"}"#;
+
+    let user_prompt = format!("{base_ctx}{extra}");
+    let completion = crate::llm::chat_complete_for_role("default", system_prompt, &user_prompt)?;
+    parse_rewrite_draft_json(
+        &fact.id,
+        original_line,
+        &completion.content,
+        format!("{} / {}", completion.provider_name, completion.model_id),
+        completion.latency_ms,
+    )
+}
+
+pub(super) fn parse_rewrite_draft_json(
+    fact_id: &str,
+    original_line: String,
+    raw_content: &str,
+    model_used: String,
+    latency_ms: u64,
+) -> Result<MemoryRewriteDraft> {
+    let parsed = parse_json_object(raw_content)?;
+    let suggested_line = parsed
+        .get("replacement_line")
+        .and_then(|v| v.as_str())
+        .map(|s| s.replace(['\r', '\n'], " ").trim_end().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CageError::Command("模型未返回有效改写文本，请重试".into()))?;
+    let zh_preview = parsed
+        .get("zh_preview")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let reason = parsed
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("已按修改意见完成改写")
+        .trim()
+        .to_string();
+
+    Ok(MemoryRewriteDraft {
+        fact_id: fact_id.to_string(),
+        original_line,
+        suggested_line,
+        zh_preview,
+        reason,
+        model_used,
+        latency_ms,
+    })
+}
+
+fn parse_json_object(raw: &str) -> Result<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(v);
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if end > start {
+            if let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end]) {
+                return Ok(v);
+            }
+        }
+    }
+    Err(CageError::Command("AI 返回格式无法解析，请重试".into()))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Promote Read-Only Memory Fact to Project Doc (AGENTS.md / CLAUDE.md)
+// ---------------------------------------------------------------------------
+
+pub fn promote_memory_to_doc(
+    project_path: &str,
+    target_rel_path: &str,
+    content_line: &str,
+    dismiss_fact_id: Option<&str>,
+    dry_run: bool,
+) -> Result<MemoryMutationResult> {
+    let bak_dir = backup_base_dir()?;
+    promote_memory_to_doc_in(
+        &bak_dir,
+        project_path,
+        target_rel_path,
+        content_line,
+        dismiss_fact_id,
+        dry_run,
+    )
+}
+
+pub(super) fn promote_memory_to_doc_in(
+    bak_dir: &Path,
+    project_path: &str,
+    target_rel_path: &str,
+    content_line: &str,
+    dismiss_fact_id: Option<&str>,
+    dry_run: bool,
+) -> Result<MemoryMutationResult> {
+    let root = PathBuf::from(project_path);
+    if !root.is_dir() {
+        return Err(CageError::NotFound("仅支持写入本地项目目录".into()));
+    }
+    let clean_rel = target_rel_path.trim().trim_start_matches('/');
+    if clean_rel.is_empty() || clean_rel.contains("..") {
+        return Err(CageError::SafetyBlocked("无效的目标文档相对路径".into()));
+    }
+    let target = root.join(clean_rel);
+    validate_writable_doc(&target)?;
+    ensure_writable_memory_path_confined(project_path, &target)?;
+
+    let body_text = content_line
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string();
+    if body_text.is_empty() {
+        return Err(CageError::Command("写入内容不能为空".into()));
+    }
+    let bullet_line = if body_text.starts_with("- ") || body_text.starts_with("* ") {
+        body_text
+    } else {
+        format!("- {body_text}")
+    };
+
+    let existing = if target.exists() {
+        fs::read_to_string(&target)?
+    } else {
+        String::new()
+    };
+
+    // Idempotency guard: prevent duplicate bullets when promoting/approving an already-present rule.
+    let norm_new: String = bullet_line
+        .trim_start_matches(['-', '*', ' '])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if !norm_new.is_empty()
+        && existing.lines().any(|l| {
+            let nl: String = l
+                .trim()
+                .trim_start_matches(['-', '*', '>', ' '])
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            nl == norm_new
+        })
+    {
+        return Ok(MemoryMutationResult {
+            ok: true,
+            dry_run,
+            undo_id: None,
+            changed_files: Vec::new(),
+            diffs: Vec::new(),
+            message: format!("{clean_rel} 已包含相同记忆条目，无需重复写入"),
+        });
+    }
+
+    let mut next_content = existing.clone();
+    let heading = "## 项目关键记忆";
+    let inserted_line_num;
+
+    if existing.trim().is_empty() {
+        next_content = format!("# 项目约定\n\n{heading}\n\n{bullet_line}\n");
+        inserted_line_num = 5;
+    } else if let Some(sec_idx) = existing.lines().position(|l| l.trim() == heading) {
+        let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+        let mut insert_at = lines.len();
+        for (i, l) in lines.iter().enumerate().skip(sec_idx + 1) {
+            let t = l.trim_start();
+            if t.starts_with("# ") || t.starts_with("## ") {
+                insert_at = i;
+                break;
+            }
+        }
+        // Keep blank lines before the next heading outside the inserted bullet
+        while insert_at > sec_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        lines.insert(insert_at, bullet_line.clone());
+        inserted_line_num = insert_at + 1;
+        next_content = lines.join("\n");
+        next_content.push('\n');
+    } else {
+        if !next_content.ends_with('\n') {
+            next_content.push('\n');
+        }
+        next_content.push('\n');
+        next_content.push_str(heading);
+        next_content.push_str("\n\n");
+        inserted_line_num = next_content.lines().count() + 1;
+        next_content.push_str(&bullet_line);
+        next_content.push('\n');
+    }
+
+    let diff = MemoryLineDiff {
+        path: target.display().to_string(),
+        label: clean_rel.to_string(),
+        line_number: inserted_line_num,
+        old_line: String::new(),
+        new_line: bullet_line.clone(),
+    };
+
+    if dry_run {
+        return Ok(MemoryMutationResult {
+            ok: true,
+            dry_run: true,
+            undo_id: None,
+            changed_files: vec![target.display().to_string()],
+            diffs: vec![diff],
+            message: format!("预览：将写入 {clean_rel}"),
+        });
+    }
+
+    let mut bak_rec = create_file_backup(bak_dir, &target, 0)?;
+    atomic_write_text(&target, &next_content)?;
+    bak_rec.post_sha256 = Some(sha256_text(&next_content));
+    let summary = format!("沉淀关键记忆至 {clean_rel}");
+    let undo_id = record_undo_entry_in(bak_dir, project_path, "promote", summary, vec![bak_rec])?;
+    if let Some(fid) = dismiss_fact_id {
+        let _ = toggle_dismiss_memory_fact(fid, true);
+    }
+    invalidate_memory_cache();
+
+    Ok(MemoryMutationResult {
+        ok: true,
+        dry_run: false,
+        undo_id: Some(undo_id),
+        changed_files: vec![target.display().to_string()],
+        diffs: vec![diff],
+        message: format!("已写入 {clean_rel}"),
+    })
+}
+
+/// Atomically promotes a candidate rule into `target_rel_path` AND optionally syncs sibling
+/// canonical rule targets under ONE single `MemoryUndoEntry` (fixing FM-5 split-undo drift).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn promote_candidate_with_optional_sync_in(
+    bak_dir: &Path,
+    project_path: &str,
+    candidate_id: &str,
+    target_rel_path: &str,
+    content_line: &str,
+    also_sync_all: bool,
+    dry_run: bool,
+) -> Result<MemoryMutationResult> {
+    let root = PathBuf::from(project_path);
+    if !root.is_dir() {
+        return Err(CageError::NotFound("仅支持写入本地项目目录".into()));
+    }
+    let clean_rel = target_rel_path.trim().trim_start_matches('/');
+    if clean_rel.is_empty() || clean_rel.contains("..") {
+        return Err(CageError::SafetyBlocked("无效的目标文档相对路径".into()));
+    }
+    let target = root.join(clean_rel);
+    validate_writable_doc(&target)?;
+    ensure_writable_memory_path_confined(project_path, &target)?;
+
+    let body_text = content_line
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .to_string();
+    if body_text.is_empty() {
+        return Err(CageError::Command("写入内容不能为空".into()));
+    }
+    let bullet_line = if body_text.starts_with("- ") || body_text.starts_with("* ") {
+        body_text
+    } else {
+        format!("- {body_text}")
+    };
+
+    let existing = if target.exists() {
+        fs::read_to_string(&target)?
+    } else {
+        String::new()
+    };
+
+    let norm_new: String = bullet_line
+        .trim_start_matches(['-', '*', ' '])
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let already_present = !norm_new.is_empty()
+        && existing.lines().any(|l| {
+            let nl: String = l
+                .trim()
+                .trim_start_matches(['-', '*', '>', ' '])
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .flat_map(|c| c.to_lowercase())
+                .collect();
+            nl == norm_new
+        });
+
+    let heading = "## 项目关键记忆";
+    let (next_primary, inserted_line_num) = if already_present {
+        (existing.clone(), 1usize)
+    } else if existing.trim().is_empty() {
+        (format!("# 项目约定\n\n{heading}\n\n{bullet_line}\n"), 5)
+    } else if let Some(sec_idx) = existing.lines().position(|l| l.trim() == heading) {
+        let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
+        let mut insert_at = lines.len();
+        for (i, l) in lines.iter().enumerate().skip(sec_idx + 1) {
+            let t = l.trim_start();
+            if t.starts_with("# ") || t.starts_with("## ") {
+                insert_at = i;
+                break;
+            }
+        }
+        while insert_at > sec_idx + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+        lines.insert(insert_at, bullet_line.clone());
+        let mut joined = lines.join("\n");
+        joined.push('\n');
+        (joined, insert_at + 1)
+    } else {
+        let mut buf = existing.clone();
+        if !buf.ends_with('\n') {
+            buf.push('\n');
+        }
+        buf.push('\n');
+        buf.push_str(heading);
+        buf.push_str("\n\n");
+        let ln = buf.lines().count() + 1;
+        buf.push_str(&bullet_line);
+        buf.push('\n');
+        (buf, ln)
+    };
+
+    let mut staged: Vec<(PathBuf, String, MemoryLineDiff)> = Vec::new();
+    if !already_present {
+        staged.push((
+            target.clone(),
+            next_primary.clone(),
+            MemoryLineDiff {
+                path: target.display().to_string(),
+                label: clean_rel.to_string(),
+                line_number: inserted_line_num,
+                old_line: String::new(),
+                new_line: bullet_line.clone(),
+            },
+        ));
+    }
+
+    if also_sync_all {
+        let sync_staged = crate::memory_sync::stage_canonical_rule_sync_from_body(
+            &root,
+            clean_rel,
+            &next_primary,
+            &[],
+        )?;
+        staged.extend(sync_staged);
+    }
+
+    if staged.is_empty() {
+        return Ok(MemoryMutationResult {
+            ok: true,
+            dry_run,
+            undo_id: None,
+            changed_files: Vec::new(),
+            diffs: Vec::new(),
+            message: format!("{clean_rel} 及同步目标已包含相同内容，无需重复写入"),
+        });
+    }
+
+    let changed_files: Vec<String> = staged
+        .iter()
+        .map(|(p, _, _)| p.display().to_string())
+        .collect();
+    let diffs: Vec<MemoryLineDiff> = staged.iter().map(|(_, _, d)| d.clone()).collect();
+
+    if dry_run {
+        return Ok(MemoryMutationResult {
+            ok: true,
+            dry_run: true,
+            undo_id: None,
+            changed_files: changed_files.clone(),
+            diffs,
+            message: format!(
+                "演练预览：将写入 {clean_rel}{}",
+                if changed_files.len() > 1 {
+                    format!(" 并同步 {} 份规则文件", changed_files.len() - 1)
+                } else {
+                    String::new()
+                }
+            ),
+        });
+    }
+
+    // Validate confinement on every staged target before writing anything.
+    for (p, _, _) in &staged {
+        validate_writable_doc(p)?;
+        ensure_writable_memory_path_confined(project_path, p)?;
+    }
+
+    let mut backups: Vec<MemoryUndoFileRecord> = Vec::new();
+    for (seq, (p, content, _)) in staged.iter().enumerate() {
+        let mut bak_rec = create_file_backup(bak_dir, p, seq)?;
+        if let Err(err) = atomic_write_text(p, content) {
+            for prev in backups.iter().rev() {
+                let pt = PathBuf::from(&prev.target_path);
+                if prev.existed_before {
+                    if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
+                        let _ = atomic_write_text(&pt, &orig);
+                    }
+                } else {
+                    let _ = fs::remove_file(&pt);
+                }
+            }
+            return Err(err);
+        }
+        bak_rec.post_sha256 = Some(sha256_text(content));
+        backups.push(bak_rec);
+    }
+
+    let summary = if changed_files.len() > 1 {
+        format!(
+            "批准候选记忆写入 {clean_rel} 并同步 {} 份规则",
+            changed_files.len() - 1
+        )
+    } else {
+        format!("批准候选记忆写入 {clean_rel}")
+    };
+    let undo_id = record_undo_entry_with_candidate_in(
+        bak_dir,
+        project_path,
+        "approve_candidate",
+        summary,
+        backups,
+        Some(candidate_id.to_string()),
+    )?;
+    invalidate_memory_cache();
+
+    Ok(MemoryMutationResult {
+        ok: true,
+        dry_run: false,
+        undo_id: Some(undo_id),
+        changed_files,
+        diffs,
+        message: format!("已写入 {clean_rel}"),
+    })
+}
+

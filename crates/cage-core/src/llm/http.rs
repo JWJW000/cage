@@ -3,7 +3,7 @@ use crate::config::LlmProviderConfig;
 use chrono::Utc;
 use serde_json::Value;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,15 +105,7 @@ pub(super) fn sanitize_http_url(raw: &str) -> std::result::Result<String, String
     Ok(format!("{scheme}://{rest}"))
 }
 
-fn read_stream_bounded<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
-    let _ = reader.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
-    let exceeded = buf.len() > cap;
-    if exceeded {
-        buf.truncate(cap);
-    }
-    (buf, exceeded)
-}
+use crate::system::read_stream_bounded;
 
 pub(super) fn curl_request(
     method: &str,

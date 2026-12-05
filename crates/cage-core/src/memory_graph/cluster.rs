@@ -57,7 +57,6 @@ pub(super) fn analyze_code_architecture_inner(
     });
     candidates.truncate(1200);
 
-    // Map Go package directories & Java/Kotlin suffixes (including virtual deleted/renamed targets)
     let mut go_dir_index: HashMap<String, String> = HashMap::new();
     let mut java_suffix_index: HashMap<String, String> = HashMap::new();
     for p in candidates.iter().copied().chain(virtual_targets.iter()) {

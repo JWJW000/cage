@@ -4,10 +4,10 @@ use crate::cost::{
     parse_any_timestamp_utc, parse_optional_timestamp_value_utc, parse_timestamp_utc,
     run_sqlite_json, CostScanPaths, UsageEvent,
 };
+use crate::system::{open_regular_nofollow, read_file_capped_nofollow, read_stream_bounded};
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -16,35 +16,10 @@ use walkdir::WalkDir;
 const MAX_CODEX_WALK_ENTRIES: usize = 4096;
 const MAX_CODEX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_CODEX_LINE_BYTES: usize = 1024 * 1024;
-const MAX_CLAUDE_CREDS_BYTES: u64 = 64 * 1024;
+const MAX_CLAUDE_CREDS_BYTES: usize = 64 * 1024;
 const MAX_CLAUDE_TOKEN_LEN: usize = 4096;
 const MAX_CLAUDE_USAGE_STDOUT_BYTES: usize = 256 * 1024;
 const MAX_CLAUDE_USAGE_STDERR_BYTES: usize = 16 * 1024;
-
-fn open_regular_nofollow(path: &Path) -> Option<File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    Some(file)
-}
-
-fn read_stream_bounded<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
-    let mut buf = Vec::new();
-    let _ = reader.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
-    let exceeded = buf.len() > cap;
-    if exceeded {
-        buf.truncate(cap);
-    }
-    (buf, exceeded)
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubscriptionQuota {
@@ -331,19 +306,7 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
     ) else {
         return Vec::new();
     };
-    let Some(creds_file) = open_regular_nofollow(&creds_path) else {
-        return Vec::new();
-    };
-    let mut txt_bytes = Vec::new();
-    if creds_file
-        .take(MAX_CLAUDE_CREDS_BYTES + 1)
-        .read_to_end(&mut txt_bytes)
-        .is_err()
-        || txt_bytes.len() as u64 > MAX_CLAUDE_CREDS_BYTES
-    {
-        return Vec::new();
-    }
-    let Ok(txt) = String::from_utf8(txt_bytes) else {
+    let Some(txt) = read_file_capped_nofollow(&creds_path, MAX_CLAUDE_CREDS_BYTES) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -688,7 +651,6 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
     let now = Utc::now();
     let mut quotas = Vec::new();
 
-    // 1. Codex CLI session rate_limits (5s TTL single-flight cache)
     let codex_quotas = (*CODEX_RATE_LIMIT_CACHE.get_or_load(
         std::time::Duration::from_secs(5),
         force,
@@ -697,7 +659,6 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
     .clone();
     quotas.extend(codex_quotas);
 
-    // 2. Single-flight 60s TTL Claude OAuth direct probe
     let live_claude = (*CLAUDE_OAUTH_QUOTA_CACHE.get_or_load(
         std::time::Duration::from_secs(60),
         force,
@@ -707,7 +668,6 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
     let has_live_claude_5h = live_claude.iter().any(|q| q.window_label == "5h");
     quotas.extend(live_claude);
 
-    // 3. Local 5h & 7d rolling windows + Cursor local metadata reusing shared UsageEvents
     let snap = crate::cost::load_usage_events_shared(cfg, force);
     quotas.extend(collect_local_window_quotas(
         &snap.events,
@@ -755,10 +715,8 @@ pub fn collect_subscription_quotas_in(
 ) -> Vec<SubscriptionQuota> {
     let mut quotas = Vec::new();
 
-    // 1. Codex CLI session rate_limits
     quotas.extend(parse_codex_rate_limits(home, now));
 
-    // 2. Optional direct-first Claude OAuth probe (only when local credentials exist)
     let live_claude = if allow_network {
         probe_claude_oauth_direct(home, now)
     } else {
@@ -767,7 +725,6 @@ pub fn collect_subscription_quotas_in(
     let has_live_claude_5h = live_claude.iter().any(|q| q.window_label == "5h");
     quotas.extend(live_claude);
 
-    // 3. Local 5h & 7d rolling windows + Cursor local metadata
     let scan = CostScanPaths::from_home_with_config(home, cfg, extra_roots);
     let (events, _) = load_events_from_scan_with_cache(&scan, true);
     quotas.extend(collect_local_window_quotas(
@@ -781,7 +738,6 @@ pub fn collect_subscription_quotas_in(
         quotas.push(cursor_q);
     }
 
-    // Final finiteness guard on all floats
     for q in &mut quotas {
         q.used_pct = sanitize_pct(q.used_pct);
         q.remaining_pct = sanitize_pct(q.remaining_pct);
@@ -793,6 +749,7 @@ pub fn collect_subscription_quotas_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempHome {

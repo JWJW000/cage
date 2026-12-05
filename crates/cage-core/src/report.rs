@@ -63,8 +63,6 @@ pub fn generate_weekly_report(
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
     let cutoff = Utc::now() - chrono::Duration::days(window_days as i64);
 
-    // Collect independent report data in parallel: single shared cost-event load for cost + offline quotas,
-    // overlapped with memory discovery, guard log, orphans, and runtime process/docker audit.
     let now = Utc::now();
     let (cost, quotas, memory, guard_events, orphans, audit_rt) = std::thread::scope(|s| {
         let cfg_ref = &cfg;
@@ -157,38 +155,25 @@ pub fn generate_weekly_report(
         .map(|f| (format!("{:?}", f.severity), f.title.clone(), f.target.clone()))
         .collect();
 
+    let render_ctx = ReportRenderCtx {
+        days: window_days,
+        generated_at: &generated_at,
+        cfg: &cfg,
+        cost: &cost,
+        high_audit,
+        med_audit,
+        blocked_count,
+        avg_trust,
+        total_projects: memory.total_projects,
+        total_memory_issues: memory.total_hallucinations + memory.total_conflicts,
+        orphan_count: orphans.len(),
+        quota_count: quotas.len(),
+        top_findings: &top_findings,
+    };
     let content = if norm_fmt == "html" {
-        render_html_report(
-            window_days,
-            &generated_at,
-            &cfg,
-            &cost,
-            high_audit,
-            med_audit,
-            blocked_count,
-            avg_trust,
-            memory.total_projects,
-            memory.total_hallucinations + memory.total_conflicts,
-            orphans.len(),
-            quotas.len(),
-            &top_findings,
-        )
+        render_html_report(&render_ctx)
     } else {
-        render_markdown_report(
-            window_days,
-            &generated_at,
-            &cfg,
-            &cost,
-            high_audit,
-            med_audit,
-            blocked_count,
-            avg_trust,
-            memory.total_projects,
-            memory.total_hallucinations + memory.total_conflicts,
-            orphans.len(),
-            quotas.len(),
-            &top_findings,
-        )
+        render_markdown_report(&render_ctx)
     };
 
     let written_path = if let Some(path) = safe_out {
@@ -219,12 +204,11 @@ pub fn generate_weekly_report(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_markdown_report(
+struct ReportRenderCtx<'a> {
     days: u32,
-    generated_at: &str,
-    cfg: &CageConfig,
-    cost: &CostReport,
+    generated_at: &'a str,
+    cfg: &'a CageConfig,
+    cost: &'a CostReport,
     high_audit: usize,
     med_audit: usize,
     blocked_count: usize,
@@ -233,8 +217,25 @@ fn render_markdown_report(
     total_memory_issues: usize,
     orphan_count: usize,
     quota_count: usize,
-    top_findings: &[(String, String, String)],
-) -> String {
+    top_findings: &'a [(String, String, String)],
+}
+
+fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
+    let ReportRenderCtx {
+        days,
+        generated_at,
+        cfg,
+        cost,
+        high_audit,
+        med_audit,
+        blocked_count,
+        avg_trust,
+        total_projects,
+        total_memory_issues,
+        orphan_count,
+        quota_count,
+        top_findings,
+    } = *ctx;
     let mut md = format!(
         "# Cage 安全与 AI 成本周报 · 近 {days} 天\n\n- 生成时间：`{generated_at}`\n- 总消耗：**{}** · Prompt Cache 节省 **{}** · {} 轮对话\n- 安全态势：高危/严重审计 **{}** · 中危 **{}** · 护栏拦截 **{}** · 孤儿进程 **{}**\n- 项目记忆：**{}** 个项目 · 平均可信度 **{} / 100** · 待处理漂移/冲突 **{}**\n- 已追踪订阅配额：**{}** 项\n\n",
         fmt_money(cost.total.cost_usd, cfg),
@@ -310,22 +311,22 @@ fn render_markdown_report(
     md
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_html_report(
-    days: u32,
-    generated_at: &str,
-    cfg: &CageConfig,
-    cost: &CostReport,
-    high_audit: usize,
-    med_audit: usize,
-    blocked_count: usize,
-    avg_trust: usize,
-    total_projects: usize,
-    total_memory_issues: usize,
-    orphan_count: usize,
-    quota_count: usize,
-    top_findings: &[(String, String, String)],
-) -> String {
+fn render_html_report(ctx: &ReportRenderCtx<'_>) -> String {
+    let ReportRenderCtx {
+        days,
+        generated_at,
+        cfg,
+        cost,
+        high_audit,
+        med_audit,
+        blocked_count,
+        avg_trust,
+        total_projects,
+        total_memory_issues,
+        orphan_count,
+        quota_count,
+        top_findings,
+    } = *ctx;
     let mut source_rows = String::new();
     for s in &cost.by_source {
         source_rows.push_str(&format!(
@@ -463,12 +464,27 @@ mod tests {
             "未忽略 .env".to_string(),
             "/repo/.env".to_string(),
         )];
-        let md = render_markdown_report(7, "2026-12-01T00:00:00Z", &cfg, &cost, 1, 2, 3, 94, 4, 0, 1, 2, &findings);
+        let ctx = ReportRenderCtx {
+            days: 7,
+            generated_at: "2026-12-01T00:00:00Z",
+            cfg: &cfg,
+            cost: &cost,
+            high_audit: 1,
+            med_audit: 2,
+            blocked_count: 3,
+            avg_trust: 94,
+            total_projects: 4,
+            total_memory_issues: 0,
+            orphan_count: 1,
+            quota_count: 2,
+            top_findings: &findings,
+        };
+        let md = render_markdown_report(&ctx);
         assert!(md.contains("Cage 安全与 AI 成本周报"));
         assert!(md.contains("94 / 100"));
         assert!(md.contains("重点安全体检项"));
 
-        let html = render_html_report(7, "2026-12-01T00:00:00Z", &cfg, &cost, 1, 2, 3, 94, 4, 0, 1, 2, &findings);
+        let html = render_html_report(&ctx);
         assert!(html.contains("<!doctype html>"));
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>alert(1)</script>"));

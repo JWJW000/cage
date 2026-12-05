@@ -1341,9 +1341,12 @@ pub fn clear_proxy_env(cmd: &mut Command) {
     }
 }
 
-/// Read a regular non-symlink UTF-8 file up to `max_bytes`, refusing symlinks via `O_NOFOLLOW`.
-pub fn read_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
-    use std::io::Read;
+/// Open a regular non-symlink file for reading (`O_NOFOLLOW` on Unix, pre-checked to avoid FIFO hangs).
+pub fn open_regular_nofollow(path: &Path) -> Option<fs::File> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -1355,6 +1358,13 @@ pub fn read_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String
     if !file.metadata().ok()?.is_file() {
         return None;
     }
+    Some(file)
+}
+
+/// Read a regular non-symlink UTF-8 file up to `max_bytes`, returning `None` if it exceeds `max_bytes`.
+pub fn read_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let file = open_regular_nofollow(path)?;
     let mut buf = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)
@@ -1363,6 +1373,27 @@ pub fn read_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String
         return None;
     }
     String::from_utf8(buf).ok()
+}
+
+/// Read at most `max_bytes` from a regular non-symlink file as lossy UTF-8.
+pub(crate) fn read_file_prefix_lossy_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
+    use std::io::Read;
+    let file = open_regular_nofollow(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Drain a reader up to `cap` bytes, returning `(bytes, exceeded)`.
+pub(crate) fn read_stream_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let _ = reader.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
+    let exceeded = buf.len() > cap;
+    if exceeded {
+        buf.truncate(cap);
+    }
+    (buf, exceeded)
 }
 
 /// Canonicalize `path` directly if it exists, or canonicalize its deepest existing ancestor

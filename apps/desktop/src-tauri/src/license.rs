@@ -44,16 +44,12 @@ fn license_file_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("cage").join("license.json"))
 }
 
-fn read_license_file_nofollow(path: &Path) -> Option<String> {
-    cage_core::system::read_file_capped_nofollow(path, MAX_LICENSE_FILE_BYTES)
-}
-
 pub fn load_license() -> LicenseState {
     let path = match license_file_path() {
         Some(p) => p,
         None => return LicenseState::default(),
     };
-    let text = match read_license_file_nofollow(&path) {
+    let text = match cage_core::system::read_file_capped_nofollow(&path, MAX_LICENSE_FILE_BYTES) {
         Some(t) => t,
         None => return LicenseState::default(),
     };
@@ -259,7 +255,6 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
         return Ok(state);
     }
 
-    // Live Creem License Activation API (zero telemetry, only sends key + machine hostname)
     let api_base = std::env::var("CAGE_CREEM_API_URL")
         .unwrap_or_else(|_| "https://api.creem.io/v1/licenses/activate".to_string());
     let api_base = validate_creem_api_url(&api_base)?;

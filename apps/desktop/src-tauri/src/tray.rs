@@ -322,30 +322,45 @@ pub(crate) fn should_open_popover_on_tray_click(
 }
 
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_popover_physical_position(
-    tray_x: f64,
-    tray_y: f64,
-    tray_w: f64,
-    tray_h: f64,
-    click_x: f64,
-    work_area: RectI32,
-    win_w: i32,
-    win_h: i32,
-    scale: f64,
-) -> (i32, i32) {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RectF64 {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PopoverLayoutInput {
+    pub(crate) tray: RectF64,
+    pub(crate) click_x: f64,
+    pub(crate) work_area: RectI32,
+    pub(crate) win_w: i32,
+    pub(crate) win_h: i32,
+    pub(crate) scale: f64,
+}
+
+pub(crate) fn compute_popover_physical_position(input: PopoverLayoutInput) -> (i32, i32) {
+    let PopoverLayoutInput {
+        tray,
+        click_x,
+        work_area,
+        win_w,
+        win_h,
+        scale,
+    } = input;
     let scale = scale.max(1.0);
     let gap = (6.0 * scale).round() as i32;
     let margin = (8.0 * scale).round() as i32;
 
-    let anchor_x = if tray_w > 0.0 {
-        tray_x + tray_w / 2.0
+    let anchor_x = if tray.width > 0.0 {
+        tray.x + tray.width / 2.0
     } else {
         click_x
     };
     let raw_x = (anchor_x - (win_w as f64) / 2.0).round() as i32;
-    let raw_y = if tray_h > 0.0 {
-        (tray_y + tray_h).round() as i32 + gap
+    let raw_y = if tray.height > 0.0 {
+        (tray.y + tray.height).round() as i32 + gap
     } else {
         work_area.y + gap
     };
@@ -438,17 +453,19 @@ pub(crate) fn toggle_popover_window(
 
         let t_pos = tray_rect.position.to_physical::<f64>(scale);
         let t_size = tray_rect.size.to_physical::<f64>(scale);
-        let (x, y) = compute_popover_physical_position(
-            t_pos.x,
-            t_pos.y,
-            t_size.width,
-            t_size.height,
-            click_pos.x,
+        let (x, y) = compute_popover_physical_position(PopoverLayoutInput {
+            tray: RectF64 {
+                x: t_pos.x,
+                y: t_pos.y,
+                width: t_size.width,
+                height: t_size.height,
+            },
+            click_x: click_pos.x,
             work_area,
             win_w,
             win_h,
             scale,
-        );
+        });
         let _ = pop.set_position(PhysicalPosition::new(x, y));
     }
 

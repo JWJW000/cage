@@ -16,10 +16,6 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// ---------------------------------------------------------------------------
-// Persistent Lazy Upstream Clients (Stdio + Streamable HTTP)
-// ---------------------------------------------------------------------------
-
 pub(super) struct PersistentStdioClient {
     child: Child,
     stdin: BufWriter<ChildStdin>,

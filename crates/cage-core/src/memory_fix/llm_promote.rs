@@ -1,9 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// 4. AI Fact Analysis + Feedback-Guided Rewrite Draft (Human-in-the-Loop)
-// ---------------------------------------------------------------------------
-
 pub(super) fn detect_text_lang(text: &str) -> &'static str {
     let mut cjk = 0usize;
     let mut ascii_alpha = 0usize;
@@ -306,10 +302,6 @@ fn parse_json_object(raw: &str) -> Result<Value> {
     }
     Err(CageError::Command("AI 返回格式无法解析，请重试".into()))
 }
-
-// ---------------------------------------------------------------------------
-// 5. Promote Read-Only Memory Fact to Project Doc (AGENTS.md / CLAUDE.md)
-// ---------------------------------------------------------------------------
 
 pub fn promote_memory_to_doc(
     project_path: &str,

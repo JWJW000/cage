@@ -27,10 +27,6 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-// ---------------------------------------------------------------------------
-// Gateway Runtime & 3 Meta-Tools
-// ---------------------------------------------------------------------------
-
 pub struct GatewayRuntime {
     specs: HashMap<String, McpServerSpec>,
     catalog: GatewayCatalogStore,

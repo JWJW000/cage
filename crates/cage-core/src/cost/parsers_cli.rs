@@ -1,10 +1,13 @@
 use super::pricing::{file_mtime_utc, parse_timestamp_utc, project_name_from_claude_path, short_project_name};
 use super::UsageEvent;
+pub(super) use crate::system::{
+    open_regular_nofollow as open_cost_file_nofollow,
+    read_file_capped_nofollow as read_cost_file_capped_nofollow,
+};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -15,33 +18,6 @@ use std::time::{Duration, Instant};
 pub(super) const MAX_COST_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_COST_LINE_BYTES: usize = 8 * 1024 * 1024;
 
-pub(super) fn open_cost_file_nofollow(path: &Path) -> Option<File> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    Some(file)
-}
-
-pub(super) fn read_cost_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
-    let file = open_cost_file_nofollow(path)?;
-    let mut buf = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut buf)
-        .ok()?;
-    if buf.len() > max_bytes {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
 /// Reads a single line up to `max_bytes`. Returns `None` on EOF/error, `Some(true)` if the line
 /// fit within `max_bytes`, or `Some(false)` if an oversized line was skipped to prevent OOM.
 pub(super) fn read_bounded_line<R: BufRead>(
@@ -51,44 +27,14 @@ pub(super) fn read_bounded_line<R: BufRead>(
 ) -> Option<bool> {
     out.clear();
     let mut raw = Vec::new();
-    let mut truncated = false;
-    loop {
-        let avail = match reader.fill_buf() {
-            Ok([]) => break,
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
-        };
-        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
-            if !truncated {
-                let take = pos + 1;
-                if raw.len().saturating_add(take) <= max_bytes {
-                    raw.extend_from_slice(&avail[..take]);
-                } else {
-                    truncated = true;
-                }
-            }
-            reader.consume(pos + 1);
-            break;
+    match crate::transcripts::read_bounded_line(reader, &mut raw, max_bytes).ok()? {
+        None => None,
+        Some(false) => Some(false),
+        Some(true) => {
+            *out = String::from_utf8_lossy(&raw).into_owned();
+            Some(true)
         }
-        let n = avail.len();
-        if !truncated {
-            if raw.len().saturating_add(n) <= max_bytes {
-                raw.extend_from_slice(avail);
-            } else {
-                truncated = true;
-            }
-        }
-        reader.consume(n);
     }
-    if raw.is_empty() && !truncated {
-        return None;
-    }
-    if truncated {
-        return Some(false);
-    }
-    *out = String::from_utf8_lossy(&raw).into_owned();
-    Some(true)
 }
 
 pub(super) fn split_model_names(raw: &str) -> (String, Option<String>) {

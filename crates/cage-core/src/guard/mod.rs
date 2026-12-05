@@ -260,32 +260,12 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
 
 const MAX_GUARD_LOG_READ_BYTES: u64 = 8 * 1024 * 1024;
 
-fn read_guard_log_text_nofollow(path: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut buf = Vec::new();
-    file.take(MAX_GUARD_LOG_READ_BYTES)
-        .read_to_end(&mut buf)
-        .ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
-
 pub fn count_guard_events() -> usize {
     let path = match guard_events_path() {
         Some(p) => p,
         None => return 0,
     };
-    read_guard_log_text_nofollow(&path)
+    crate::system::read_file_prefix_lossy_nofollow(&path, MAX_GUARD_LOG_READ_BYTES)
         .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0)
 }
@@ -299,7 +279,7 @@ pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
 }
 
 pub(crate) fn read_guard_events_from_path(path: &Path, limit: usize) -> Vec<GuardEvent> {
-    let text = match read_guard_log_text_nofollow(path) {
+    let text = match crate::system::read_file_prefix_lossy_nofollow(path, MAX_GUARD_LOG_READ_BYTES) {
         Some(t) => t,
         None => return vec![],
     };

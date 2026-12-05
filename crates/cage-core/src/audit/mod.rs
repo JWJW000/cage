@@ -20,7 +20,7 @@ use runtime::{inspect_docker, inspect_live_ai_processes};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -286,28 +286,7 @@ pub(crate) fn assemble_audit_report(
 }
 
 
-/// Read a regular, non-symlink file with a hard byte cap (`O_NOFOLLOW` on Unix).
-pub(super) fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<String> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).ok()?;
-    let fd_meta = file.metadata().ok()?;
-    if !fd_meta.is_file() {
-        return None;
-    }
-    let mut buf = Vec::new();
-    file.take(max_bytes).read_to_end(&mut buf).ok()?;
-    Some(String::from_utf8_lossy(&buf).into_owned())
-}
+pub(super) use crate::system::read_file_prefix_lossy_nofollow as read_regular_file_capped;
 
 pub(super) fn has_symlink_ancestor_under(path: &Path, base: &Path) -> bool {
     let Ok(rel) = path.strip_prefix(base) else {

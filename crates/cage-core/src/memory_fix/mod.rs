@@ -389,7 +389,6 @@ pub(crate) fn ensure_writable_memory_path_confined(
                     c.display()
                 )));
             }
-            // If the lexical target lies under the project root, enforce strict repo-only confinement.
             if target.starts_with(&proj_pb) || target.starts_with(&c) {
                 if resolved.starts_with(&c) {
                     return Ok(());

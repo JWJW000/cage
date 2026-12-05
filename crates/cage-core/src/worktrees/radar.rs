@@ -65,7 +65,6 @@ fn inspect_single_repo_worktrees(
         .to_string();
     let default_branch = detect_default_branch_fast(&common_dir, &main_path);
 
-    // Identify `.env` / `.env.local` present in main worktree to detect missing env in linked worktrees
     let main_env_files: Vec<&'static str> = [".env", ".env.local"]
         .into_iter()
         .filter(|f| main_path.join(f).is_file())
@@ -73,7 +72,6 @@ fn inspect_single_repo_worktrees(
 
     let wt_roots: Vec<PathBuf> = porcelain.iter().map(|w| w.path.clone()).collect();
 
-    // Map sessions & ports to exact worktree via longest-prefix canonical matching
     let mut sessions_by_wt: HashMap<usize, Vec<WorktreeSessionBadge>> = HashMap::new();
     for s in sessions {
         if let Some(idx) = longest_matching_worktree_idx(&s.project_path, &wt_roots) {
@@ -110,7 +108,6 @@ fn inspect_single_repo_worktrees(
         .as_deref()
         .is_some_and(|b| porcelain[0].branch == b);
 
-    // Parallel per-worktree inspection (dirty files, merge status, last commit, optional bloat)
     let mut per_wt_data: Vec<(Vec<String>, bool, Option<i64>, u64)> = if porcelain.len() == 1 {
         let wt = &porcelain[0];
         if !wt.path.is_dir() {
@@ -168,7 +165,6 @@ fn inspect_single_repo_worktrees(
         })
     };
 
-    // Reuse main worktree's commit timestamp for any linked worktree sharing the identical HEAD SHA
     let main_last_ts = per_wt_data.first().and_then(|d| d.2);
     for (idx, wt) in porcelain.iter().enumerate().skip(1) {
         if wt.path.is_dir() && !main_head.is_empty() && wt.head == main_head && per_wt_data[idx].2.is_none() {
@@ -262,7 +258,6 @@ fn inspect_single_repo_worktrees(
         });
     }
 
-    // 2. Cross-worktree file collision radar (exact same file + optional 1-hop semantic dependency collision)
     let mut repo_collisions: Vec<WorktreeCollision> = Vec::new();
     if worktrees.len() >= 2 {
         let mut file_owners: HashMap<String, Vec<usize>> = HashMap::new();
@@ -271,7 +266,6 @@ fn inspect_single_repo_worktrees(
                 file_owners.entry(f.clone()).or_default().push(idx);
             }
         }
-        let mut exact_collided_pairs: HashSet<(usize, usize, String)> = HashSet::new();
         for (file_path, idxs) in &file_owners {
             if idxs.len() < 2 {
                 continue;
@@ -305,11 +299,6 @@ fn inspect_single_repo_worktrees(
                     }
                 }
             }
-            for a in 0..idxs.len() {
-                for b in (a + 1)..idxs.len() {
-                    exact_collided_pairs.insert((idxs[a], idxs[b], file_path.clone()));
-                }
-            }
             let detail = format!(
                 "{} 同时修改了 `{file_path}`{}",
                 wt_labels.join(" 与 "),
@@ -334,7 +323,6 @@ fn inspect_single_repo_worktrees(
             });
         }
 
-        // Semantic 1-hop dependency collision using cached project code graph (zero extra disk I/O)
         for i in 0..worktrees.len() {
             let active_i = worktrees[i]
                 .active_sessions
@@ -419,7 +407,6 @@ pub(crate) fn scan_worktrees_from_inputs(
     include_bloat: bool,
     now: DateTime<Utc>,
 ) -> WorktreeRadarReport {
-    // 1. Deduplicate candidate paths before resolving `--git-common-dir`
     let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
     let mut unique_dirs: Vec<PathBuf> = Vec::new();
     for raw in candidate_roots {

@@ -623,7 +623,6 @@ fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
         if trimmed.starts_with("```") {
             in_code = !in_code;
         }
-        // Skip CAGE:SYNC managed blocks strictly on standalone trimmed lines so inline references never desync.
         if !in_code && trimmed.starts_with("<!-- CAGE:SYNC:START") && trimmed.ends_with("-->") {
             if lines[idx + 1..]
                 .iter()
@@ -771,7 +770,6 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
         cleaned = cleaned.replace(filler, " ");
     }
 
-    // 1. Extract ASCII/alphanumeric tokens (e.g., "sa", "75w", "12w", "customer12w", "pnpm")
     let en_stop: HashSet<&str> = HashSet::from([
         "the", "is", "are", "was", "were", "what", "which", "how", "why", "who", "where", "when",
         "for", "and", "with", "from", "that", "this", "into", "about", "of", "in", "on", "to",
@@ -814,7 +812,6 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
         "呢", "吗", "呀", "吧", "我", "你", "他", "它", "这", "那",
     ]);
 
-    // 2. Add glued bilingual compound phrases like "sa补量", "sa追新" (highest precision!)
     for win in ordered_segments.windows(2) {
         if win[0].1 && !win[1].1 {
             let left = win[0].0.trim_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -828,7 +825,6 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
         }
     }
 
-    // 3. Emit individual ASCII tokens and CJK terms / 2-4 char n-grams grouped by concept
     for (seg, is_ascii) in &ordered_segments {
         if *is_ascii {
             let clean_tok = seg.trim_matches(|c: char| !c.is_ascii_alphanumeric());
@@ -866,9 +862,6 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
                     );
                     rank += 1;
                 }
-                // Generate 4-char, 3-char, and 2-char sub-phrases under the SAME `group_id` so
-                // round-robin truncation gives every clause fair coverage and scoring never
-                // counts overlapping n-grams from one phrase as multiple independent concepts.
                 if chars.len() >= 4 {
                     for i in 0..=chars.len().saturating_sub(4) {
                         let fg: String = chars[i..i + 4].iter().collect();
@@ -918,8 +911,6 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
         }
     }
 
-    // Prioritize exact ASCII tokens, bilingual compounds, and whole CJK runs first; then round-robin
-    // derived sub-ngrams by `sub_rank` so no single long Chinese clause starves later terms.
     terms.sort_by(|a, b| {
         a.is_sub_ngram
             .cmp(&b.is_sub_ngram)
@@ -944,8 +935,6 @@ fn score_chunk(chunk: &DocChunk, terms: &[QueryTerm]) -> (u32, Vec<String>) {
     let heading_lc = chunk.heading.to_ascii_lowercase();
     let title_lc = chunk.source_label.to_ascii_lowercase();
 
-    // Keep at most ONE (highest-scoring) matched term per concept `group_id` so overlapping
-    // n-grams derived from a single Chinese phrase never inflate `distinct_hits` or score.
     let mut best_by_group: HashMap<usize, (&QueryTerm, u32)> = HashMap::new();
     for term in terms {
         let in_text = contains_term(&text_lc, term);
@@ -986,8 +975,6 @@ fn score_chunk(chunk: &DocChunk, terms: &[QueryTerm]) -> (u32, Vec<String>) {
             .then(b.0.text.chars().count().cmp(&a.0.text.chars().count()))
     });
 
-    // Also drop any shorter non-ASCII term strictly contained inside another kept concept term
-    // (e.g., bilingual compound `sa补量` already covering `补量`).
     let mut deduped: Vec<(&QueryTerm, u32)> = Vec::new();
     for (term, tscore) in concept_hits {
         let subsumed = !term.is_ascii
@@ -1002,7 +989,6 @@ fn score_chunk(chunk: &DocChunk, terms: &[QueryTerm]) -> (u32, Vec<String>) {
     let mut score: u32 = deduped.iter().fold(0u32, |acc, (_, s)| acc.saturating_add(*s));
     let distinct_hits = deduped.len() as u32;
 
-    // Multi-concept coverage bonus (matching 2+ truly distinct concepts is dramatically more relevant!)
     if distinct_hits >= 2 {
         score = score.saturating_add((distinct_hits - 1) * 24);
     }

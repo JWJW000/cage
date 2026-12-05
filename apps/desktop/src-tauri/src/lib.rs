@@ -512,17 +512,38 @@ mod tests {
             height: 875,
         };
         assert_eq!(
-            compute_popover_physical_position(700.0, 0.0, 40.0, 24.0, 720.0, wa_1x, 360, 480, 1.0),
+            compute_popover_physical_position(PopoverLayoutInput {
+                tray: RectF64 { x: 700.0, y: 0.0, width: 40.0, height: 24.0 },
+                click_x: 720.0,
+                work_area: wa_1x,
+                win_w: 360,
+                win_h: 480,
+                scale: 1.0,
+            }),
             (540, 30)
         );
         // Right edge clamp
         assert_eq!(
-            compute_popover_physical_position(1400.0, 0.0, 40.0, 24.0, 1420.0, wa_1x, 360, 480, 1.0),
+            compute_popover_physical_position(PopoverLayoutInput {
+                tray: RectF64 { x: 1400.0, y: 0.0, width: 40.0, height: 24.0 },
+                click_x: 1420.0,
+                work_area: wa_1x,
+                win_w: 360,
+                win_h: 480,
+                scale: 1.0,
+            }),
             (1072, 30)
         );
         // Left edge clamp
         assert_eq!(
-            compute_popover_physical_position(0.0, 0.0, 20.0, 24.0, 10.0, wa_1x, 360, 480, 1.0),
+            compute_popover_physical_position(PopoverLayoutInput {
+                tray: RectF64 { x: 0.0, y: 0.0, width: 20.0, height: 24.0 },
+                click_x: 10.0,
+                work_area: wa_1x,
+                win_w: 360,
+                win_h: 480,
+                scale: 1.0,
+            }),
             (8, 30)
         );
 
@@ -533,8 +554,14 @@ mod tests {
             width: 3024,
             height: 1914,
         };
-        let (x2, y2) =
-            compute_popover_physical_position(2900.0, 0.0, 80.0, 48.0, 2940.0, wa_2x, 720, 960, 2.0);
+        let (x2, y2) = compute_popover_physical_position(PopoverLayoutInput {
+            tray: RectF64 { x: 2900.0, y: 0.0, width: 80.0, height: 48.0 },
+            click_x: 2940.0,
+            work_area: wa_2x,
+            win_w: 720,
+            win_h: 960,
+            scale: 2.0,
+        });
         assert_eq!(x2, 3024 - 720 - 16);
         assert_eq!(y2, 48 + 12);
 
@@ -545,8 +572,14 @@ mod tests {
             width: 320,
             height: 400,
         };
-        let (xn, yn) =
-            compute_popover_physical_position(150.0, 0.0, 20.0, 24.0, 160.0, wa_narrow, 360, 480, 1.0);
+        let (xn, yn) = compute_popover_physical_position(PopoverLayoutInput {
+            tray: RectF64 { x: 150.0, y: 0.0, width: 20.0, height: 24.0 },
+            click_x: 160.0,
+            work_area: wa_narrow,
+            win_w: 360,
+            win_h: 480,
+            scale: 1.0,
+        });
         assert_eq!(xn, 100);
         assert_eq!(yn, 25);
     }

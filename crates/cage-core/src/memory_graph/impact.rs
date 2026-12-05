@@ -533,8 +533,6 @@ pub fn analyze_git_diff_impact_with_options(
         .and_then(|g| g.get(&key).cloned())
         .ok_or_else(|| CageError::NotFound("当前项目未解析到可分析的源代码拓扑图".into()))?;
 
-    // Include deleted (`D`) and renamed (`R` old_path) source files as virtual targets so
-    // deleting or renaming a God Node still surfaces every surviving importer and blast radius.
     let mut virtual_targets: HashSet<String> = HashSet::new();
     for (git_status, path, old_path) in &raw_changed {
         if git_status == "D" && is_parsable_source_file(path) && !base_index.labels.contains_key(path) {

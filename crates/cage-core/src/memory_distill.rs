@@ -829,11 +829,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
     }
 
     if !use_ai || candidates.is_empty() {
-        // Re-filter deterministic fallback against fresh state in case a user dismissed/approved candidates while LLM ran.
-    if let Ok(fresh_store) = with_state_file_lock(state_path, || Ok(load_state_in(state_path))) {
-        candidates.retain(|c| !fresh_store.decisions.contains_key(&c.id));
-    }
-    persist_harvested_candidates_in(state_path, &candidates);
+        retain_undecided_and_persist(state_path, &mut candidates);
         return Ok(CandidateHarvestResult {
             project_path: canon_str,
             mode: "deterministic".into(),
@@ -907,11 +903,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
             Err(err) => Some(format!("AI 提炼调用失败，已回退为确定性结果：{err}")),
         };
 
-    // Re-filter deterministic fallback against fresh state in case a user dismissed/approved candidates while LLM ran.
-    if let Ok(fresh_store) = with_state_file_lock(state_path, || Ok(load_state_in(state_path))) {
-        candidates.retain(|c| !fresh_store.decisions.contains_key(&c.id));
-    }
-    persist_harvested_candidates_in(state_path, &candidates);
+    retain_undecided_and_persist(state_path, &mut candidates);
     Ok(CandidateHarvestResult {
         project_path: canon_str,
         mode: "deterministic".into(),
@@ -921,6 +913,13 @@ pub(crate) fn harvest_session_memory_candidates_in(
         latency_ms: t0.elapsed().as_millis() as u64,
         fallback_reason,
     })
+}
+
+fn retain_undecided_and_persist(state_path: &Path, candidates: &mut Vec<MemoryCandidate>) {
+    if let Ok(fresh_store) = with_state_file_lock(state_path, || Ok(load_state_in(state_path))) {
+        candidates.retain(|c| !fresh_store.decisions.contains_key(&c.id));
+    }
+    persist_harvested_candidates_in(state_path, candidates);
 }
 
 fn parse_ai_candidates_json(
@@ -1034,6 +1033,17 @@ pub fn approve_memory_candidate(
     )
 }
 
+pub(crate) struct ApproveCandidateRequest<'a> {
+    pub(crate) state_path: &'a Path,
+    pub(crate) bak_dir: &'a Path,
+    pub(crate) project_path: &'a str,
+    pub(crate) candidate_id: &'a str,
+    pub(crate) target_rel_path: &'a str,
+    pub(crate) content_line: &'a str,
+    pub(crate) also_sync_all: bool,
+    pub(crate) dry_run: bool,
+}
+
 /// Extended candidate approval supporting `dry_run` preview and single-transaction compound undo.
 pub fn approve_memory_candidate_with_options(
     project_path: &str,
@@ -1046,16 +1056,16 @@ pub fn approve_memory_candidate_with_options(
     let state_path = state_store_path()
         .ok_or_else(|| CageError::NotFound("无法定位候选记忆状态文件".into()))?;
     let bak_dir = backup_base_dir()?;
-    approve_memory_candidate_in_with_bak(
-        &state_path,
-        &bak_dir,
+    approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
+        state_path: &state_path,
+        bak_dir: &bak_dir,
         project_path,
         candidate_id,
         target_rel_path,
         content_line,
         also_sync_all,
         dry_run,
-    )
+    })
 }
 
 #[cfg(test)]
@@ -1068,29 +1078,31 @@ pub(crate) fn approve_memory_candidate_in(
     also_sync_all: bool,
 ) -> Result<CandidateApproveResult> {
     let bak_dir = backup_base_dir()?;
-    approve_memory_candidate_in_with_bak(
+    approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
         state_path,
-        &bak_dir,
+        bak_dir: &bak_dir,
         project_path,
         candidate_id,
         target_rel_path,
         content_line,
         also_sync_all,
-        false,
-    )
+        dry_run: false,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn approve_memory_candidate_in_with_bak(
-    state_path: &Path,
-    bak_dir: &Path,
-    project_path: &str,
-    candidate_id: &str,
-    target_rel_path: &str,
-    content_line: &str,
-    also_sync_all: bool,
-    dry_run: bool,
+    req: &ApproveCandidateRequest<'_>,
 ) -> Result<CandidateApproveResult> {
+    let ApproveCandidateRequest {
+        state_path,
+        bak_dir,
+        project_path,
+        candidate_id,
+        target_rel_path,
+        content_line,
+        also_sync_all,
+        dry_run,
+    } = *req;
     // Delete-resurrection fence (FM-5): refuse silently approving an already-dismissed candidate.
     let prior_decision = with_state_file_lock(state_path, || {
         let store = load_state_in(state_path);
@@ -1440,16 +1452,16 @@ mod tests {
         // 3. FM-5: Dismissed candidate cannot be resurrected via approve!
         let dismissed_id = "cand-dismissed-test";
         dismiss_memory_candidate_in(&state, dismissed_id).unwrap();
-        let err = approve_memory_candidate_in_with_bak(
-            &state,
-            &bak,
-            &canon_str,
-            dismissed_id,
-            "AGENTS.md",
-            "不应复活的已忽略规则",
-            true,
-            false,
-        )
+        let err = approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
+            state_path: &state,
+            bak_dir: &bak,
+            project_path: &canon_str,
+            candidate_id: dismissed_id,
+            target_rel_path: "AGENTS.md",
+            content_line: "不应复活的已忽略规则",
+            also_sync_all: true,
+            dry_run: false,
+        })
         .unwrap_err();
         assert!(
             matches!(err, CageError::SafetyBlocked(_)),
@@ -1458,16 +1470,16 @@ mod tests {
 
         // 4. FM-5: Compound approve + sync_rules writes BOTH AGENTS.md and CLAUDE.md under ONE Undo ID!
         let ok_id = "cand-compound-undo";
-        let approved = approve_memory_candidate_in_with_bak(
-            &state,
-            &bak,
-            &canon_str,
-            ok_id,
-            "AGENTS.md",
-            "发布前必须运行 cargo clippy --all-targets",
-            true,
-            false,
-        )
+        let approved = approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
+            state_path: &state,
+            bak_dir: &bak,
+            project_path: &canon_str,
+            candidate_id: ok_id,
+            target_rel_path: "AGENTS.md",
+            content_line: "发布前必须运行 cargo clippy --all-targets",
+            also_sync_all: true,
+            dry_run: false,
+        })
         .unwrap();
         assert!(approved.synced_files.len() >= 2);
         let uid = approved.undo_id.expect("compound undo_id returned");
@@ -1517,32 +1529,33 @@ mod tests {
         );
 
         // Finding 3b: approving secret content_line MUST be blocked
-        let err1 = approve_memory_candidate_in_with_bak(
-            &state,
-            &bak,
-            &canon_str,
-            "cand-secret-line",
-            "AGENTS.md",
-            &format!("Use key {fake_sk} in CI"),
-            true,
-            false,
-        )
+        let secret_line = format!("Use key {fake_sk} in CI");
+        let err1 = approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
+            state_path: &state,
+            bak_dir: &bak,
+            project_path: &canon_str,
+            candidate_id: "cand-secret-line",
+            target_rel_path: "AGENTS.md",
+            content_line: &secret_line,
+            also_sync_all: true,
+            dry_run: false,
+        })
         .unwrap_err();
         assert!(matches!(err1, CageError::SafetyBlocked(_)));
         assert!(!canon.join("AGENTS.md").exists());
 
         // Finding 3c: approving benign candidate with also_sync_all=true when AGENTS.md already has a secret MUST block sync replication
         fs::write(canon.join("AGENTS.md"), format!("# Rules\n- legacy {fake_sk}\n")).unwrap();
-        let err2 = approve_memory_candidate_in_with_bak(
-            &state,
-            &bak,
-            &canon_str,
-            "cand-benign-sync",
-            "AGENTS.md",
-            "发布前必须执行完整单元测试",
-            true,
-            false,
-        )
+        let err2 = approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
+            state_path: &state,
+            bak_dir: &bak,
+            project_path: &canon_str,
+            candidate_id: "cand-benign-sync",
+            target_rel_path: "AGENTS.md",
+            content_line: "发布前必须执行完整单元测试",
+            also_sync_all: true,
+            dry_run: false,
+        })
         .unwrap_err();
         assert!(matches!(err2, CageError::SafetyBlocked(_)));
         assert!(!canon.join("CLAUDE.md").exists());

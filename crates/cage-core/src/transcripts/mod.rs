@@ -29,7 +29,11 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     let mut exceeded = false;
     let mut any_bytes = false;
     loop {
-        let avail = reader.fill_buf()?;
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if avail.is_empty() {
             return Ok(if any_bytes { Some(!exceeded) } else { None });
         }

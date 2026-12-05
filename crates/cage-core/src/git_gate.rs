@@ -993,7 +993,6 @@ pub(crate) fn scan_working_tree_secrets(
         if path.is_empty() {
             continue;
         }
-        // Forbidden credential files (`.env`, private keys) can NEVER be suppressed by `.cageignore`
         if let Some(label) = is_forbidden_credential_file(path) {
             if active_files.insert(path.clone()) {
                 scanned_files += 1;
@@ -1024,7 +1023,6 @@ pub(crate) fn scan_working_tree_secrets(
         scan_diff_text_secrets(dt, &ignore_patterns, &mut seen_file_line, &mut findings);
     }
 
-    // Scan untracked text files (confined under repo root, O_NOFOLLOW, bounded prefix)
     for rel in untracked_files {
         if rel.is_empty()
             || is_lockfile(rel)

@@ -36,7 +36,55 @@ pub struct AttentionEvent {
 }
 
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_ATTENTION_READ_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_ATTENTION_ROTATE_BYTES: u64 = 512 * 1024;
+const MAX_ATTENTION_EVENTS: usize = 1500;
+const KEEP_ATTENTION_EVENTS: usize = 800;
+
+fn reject_symlink_path(path: &Path, label: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝访问符号链接 {label}：{}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_private_parent_dir(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    reject_symlink_path(parent, "目录")?;
+    fs::create_dir_all(parent)?;
+    reject_symlink_path(parent, "目录")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let is_cage_dir = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("cage"));
+        if is_cage_dir {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+fn sanitize_single_line_field(raw: &str, max_chars: usize) -> String {
+    let stripped: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let redacted = redact_secrets_in_text(stripped.trim());
+    truncate_chars(&redacted, max_chars)
+}
 
 #[cfg(unix)]
 struct AttentionFileLock {
@@ -46,20 +94,30 @@ struct AttentionFileLock {
 #[cfg(unix)]
 impl AttentionFileLock {
     fn acquire(path: &Path, exclusive: bool) -> Result<Self> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        ensure_private_parent_dir(path)?;
+        reject_symlink_path(path, "事件日志")?;
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("attention-events.jsonl");
         let lock_path = path.with_file_name(format!("{file_name}.lock"));
+        reject_symlink_path(&lock_path, "锁文件")?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)?;
+        if !file.metadata()?.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝使用非常规锁文件：{}",
+                lock_path.display()
+            )));
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
         let op = if exclusive {
             libc::LOCK_EX
         } else {
@@ -123,71 +181,113 @@ pub fn append_attention_event(event: &AttentionEvent) -> Result<()> {
 }
 
 pub fn append_attention_event_at(path: &Path, event: &AttentionEvent) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    ensure_private_parent_dir(path)?;
     let _lock = AttentionFileLock::acquire(path, true)?;
+    reject_symlink_path(path, "事件日志")?;
+
     let mut sanitized = event.clone();
+    let clean_agent = sanitize_single_line_field(&sanitized.agent, 64);
+    sanitized.agent = if clean_agent.is_empty() {
+        "Agent".to_string()
+    } else {
+        clean_agent
+    };
+    let clean_project = sanitize_single_line_field(&sanitized.project, 128);
+    sanitized.project = if clean_project.is_empty() {
+        "Workspace".to_string()
+    } else {
+        clean_project
+    };
+    sanitized.cwd = sanitized
+        .cwd
+        .as_deref()
+        .map(|c| sanitize_single_line_field(c, 512))
+        .filter(|s| !s.is_empty());
     sanitized.message = truncate_chars(&redact_secrets_in_text(&sanitized.message), 240);
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝写入非常规事件日志：{}",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     let line = serde_json::to_string(&sanitized)?;
     file.write_all(format!("{line}\n").as_bytes())?;
     file.flush()?;
+
+    if file.metadata().map(|m| m.len()).unwrap_or(0) > MAX_ATTENTION_ROTATE_BYTES {
+        drop(file);
+        if let Ok(events) = read_all_chronological_checked(path) {
+            if events.len() > KEEP_ATTENTION_EVENTS || events.len() > MAX_ATTENTION_EVENTS {
+                let keep_start = events.len().saturating_sub(KEEP_ATTENTION_EVENTS);
+                let _ = rewrite_atomic(path, &events[keep_start..]);
+            }
+        }
+    }
     Ok(())
 }
 
-fn read_all_chronological_unlocked(path: &Path) -> Vec<AttentionEvent> {
-    if !path.exists() {
-        return Vec::new();
+fn read_all_chronological_checked(path: &Path) -> Result<Vec<AttentionEvent>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CageError::Io(e)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝读取符号链接或非常规事件日志：{}",
+                    path.display()
+                )));
+            }
+        }
     }
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
+    let Some(text) =
+        crate::system::read_file_prefix_lossy_nofollow(path, MAX_ATTENTION_READ_BYTES)
+    else {
+        return Err(CageError::SafetyBlocked(format!(
+            "无法安全读取事件日志：{}",
+            path.display()
+        )));
     };
-    text.lines()
+    Ok(text
+        .lines()
         .filter(|l| !l.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<AttentionEvent>(line).ok())
-        .collect()
+        .collect())
 }
 
 fn read_all_chronological(path: &Path) -> Vec<AttentionEvent> {
-    if !path.exists() {
+    if !matches!(fs::symlink_metadata(path), Ok(m) if !m.file_type().is_symlink() && m.is_file()) {
         return Vec::new();
     }
     let Ok(_lock) = AttentionFileLock::acquire(path, false) else {
         return Vec::new();
     };
-    read_all_chronological_unlocked(path)
+    read_all_chronological_checked(path).unwrap_or_default()
 }
 
 fn rewrite_atomic(path: &Path, events: &[AttentionEvent]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    ensure_private_parent_dir(path)?;
+    reject_symlink_path(path, "事件日志")?;
+    let mut buf = String::new();
+    for ev in events {
+        let line = serde_json::to_string(ev)?;
+        buf.push_str(&line);
+        buf.push('\n');
     }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("attention-events.jsonl");
-    let tmp = path.with_file_name(format!("{file_name}.tmp.{pid}.{seq}"));
-
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp)?;
-        let mut buf = String::new();
-        for ev in events {
-            let line = serde_json::to_string(ev)?;
-            buf.push_str(&line);
-            buf.push('\n');
-        }
-        f.write_all(buf.as_bytes())?;
-        f.flush()?;
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
+    crate::config::write_private_atomic_file(path, buf.as_bytes())
 }
 
 pub fn read_attention_events(limit: usize) -> Vec<AttentionEvent> {
@@ -232,15 +332,23 @@ pub fn acknowledge_attention_event(id: &str) -> Result<bool> {
 }
 
 pub fn acknowledge_attention_event_at(path: &Path, id: &str) -> Result<bool> {
-    if !path.exists() {
-        return Ok(false);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(CageError::Io(e)),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝修改符号链接或非常规事件日志：{}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
     }
     let target = id.trim();
     if target.is_empty() {
         return Ok(false);
     }
     let _lock = AttentionFileLock::acquire(path, true)?;
-    let mut events = read_all_chronological_unlocked(path);
+    let mut events = read_all_chronological_checked(path)?;
     let mut found = false;
     for ev in &mut events {
         if ev.id == target {
@@ -263,11 +371,19 @@ pub fn clear_attention_events(acknowledged_only: bool) -> Result<usize> {
 }
 
 pub fn clear_attention_events_at(path: &Path, acknowledged_only: bool) -> Result<usize> {
-    if !path.exists() {
-        return Ok(0);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(CageError::Io(e)),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝清理符号链接或非常规事件日志：{}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
     }
     let _lock = AttentionFileLock::acquire(path, true)?;
-    let events = read_all_chronological_unlocked(path);
+    let events = read_all_chronological_checked(path)?;
     let total = events.len();
     let retained: Vec<AttentionEvent> = if acknowledged_only {
         events.into_iter().filter(|e| !e.acknowledged).collect()
@@ -294,8 +410,10 @@ pub fn try_ingest_hook_payload_at(
     event_hint: Option<&str>,
     path: &Path,
 ) -> Result<Option<AttentionEvent>> {
+    let explicit_hint = event_hint.map(str::trim).filter(|s| !s.is_empty());
+
     let payload: Value = if raw_stdin.trim().is_empty() {
-        if event_hint.map(str::trim).filter(|s| !s.is_empty()).is_some() {
+        if explicit_hint.is_some() {
             json!({})
         } else {
             return Ok(None);
@@ -310,19 +428,16 @@ pub fn try_ingest_hook_payload_at(
         || payload.get("tool_input").is_some()
         || payload.get("arguments").is_some();
 
-    let raw_event = event_hint
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            payload
-                .get("hook_event_name")
-                .or_else(|| payload.get("event"))
-                .or_else(|| payload.get("hook_event"))
-                .or_else(|| if has_exec_fields { None } else { payload.get("type") })
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+    let raw_event = explicit_hint.or_else(|| {
+        payload
+            .get("hook_event_name")
+            .or_else(|| payload.get("event"))
+            .or_else(|| payload.get("hook_event"))
+            .or_else(|| if has_exec_fields { None } else { payload.get("type") })
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
 
     let inferred_cursor_stop = raw_event.is_none()
         && payload.get("conversation_id").is_some()
@@ -346,9 +461,9 @@ pub fn try_ingest_hook_payload_at(
 
     let ev_lower = ev_name.to_ascii_lowercase();
     // Never let lifecycle attention events short-circuit an active executable tool/command payload
-    // unless `event_hint` explicitly requested lifecycle ingestion or the event is PermissionRequest.
+    // unless `explicit_hint` explicitly requested lifecycle ingestion or the event is PermissionRequest.
     if has_exec_fields
-        && event_hint.is_none()
+        && explicit_hint.is_none()
         && !matches!(ev_lower.as_str(), "permissionrequest" | "permission_request" | "approval_wait")
     {
         return Ok(None);
@@ -407,13 +522,28 @@ pub fn try_ingest_hook_payload_at(
             AttentionKind::TaskCompleted => "任务已完成".to_string(),
         });
 
+    let clean_agent = sanitize_single_line_field(&agent, 64);
+    let clean_project = sanitize_single_line_field(&project, 128);
+    let clean_cwd = cwd
+        .as_deref()
+        .map(|c| sanitize_single_line_field(c, 512))
+        .filter(|s| !s.is_empty());
+
     let event = AttentionEvent {
         id: next_attention_id(),
-        agent,
+        agent: if clean_agent.is_empty() {
+            "Agent".to_string()
+        } else {
+            clean_agent
+        },
         event_type: kind,
-        project,
+        project: if clean_project.is_empty() {
+            "Workspace".to_string()
+        } else {
+            clean_project
+        },
         message: truncate_chars(&redact_secrets_in_text(&raw_msg), 240),
-        cwd,
+        cwd: clean_cwd,
         timestamp: Utc::now(),
         acknowledged: false,
     };
@@ -804,5 +934,87 @@ mod tests {
         assert_eq!(phase2_count, 40);
 
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn phase8_attention_enforces_0600_symlink_refusal_whitespace_hint_redaction_and_utf8_safety() {
+        let dir = std::env::temp_dir().join(format!("cage-attn-p8-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("attention-events.jsonl");
+
+        // H2: whitespace-only event_hint MUST NOT bypass has_exec_fields guard
+        let bypass_payload = r#"{"hook_event_name":"Stop","command":"rm -rf /"}"#;
+        assert!(try_ingest_hook_payload_at(bypass_payload, Some(""), &path)
+            .unwrap()
+            .is_none());
+        assert!(try_ingest_hook_payload_at(bypass_payload, Some("   "), &path)
+            .unwrap()
+            .is_none());
+
+        // M1: agent, project, cwd, and message are all DLP-redacted & capped
+        let secret = format!("{}{}", "sk-ant-api03-", "AttnSecretLeak1234567890abcdef");
+        let ev = AttentionEvent {
+            id: next_attention_id(),
+            agent: format!("Claude {secret}\nEvil"),
+            event_type: AttentionKind::ApprovalWait,
+            project: format!("proj-{secret}"),
+            message: format!("run {secret}"),
+            cwd: Some(format!("/tmp/{secret}")),
+            timestamp: Utc::now(),
+            acknowledged: false,
+        };
+        append_attention_event_at(&path, &ev).unwrap();
+        let stored = read_attention_events_at(&path, 10);
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].agent.contains("AttnSecretLeak"));
+        assert!(!stored[0].agent.contains('\n'));
+        assert!(!stored[0].project.contains("AttnSecretLeak"));
+        assert!(!stored[0].message.contains("AttnSecretLeak"));
+        assert!(!stored[0].cwd.as_deref().unwrap_or("").contains("AttnSecretLeak"));
+
+        // C1: permissions are 0600 after append AND after rewrite (acknowledge / clear)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let m1 = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m1, 0o600, "append must create 0600 log, got {m1:o}");
+            acknowledge_attention_event_at(&path, &stored[0].id).unwrap();
+            let m2 = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(m2, 0o600, "rewrite must preserve 0600 log, got {m2:o}");
+
+            // C1: symlink target must be rejected
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, "KEEP\n").unwrap();
+            let sym = dir.join("sym.jsonl");
+            std::os::unix::fs::symlink(&victim, &sym).unwrap();
+            assert!(append_attention_event_at(&sym, &ev).is_err());
+            assert!(clear_attention_events_at(&sym, true).is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP\n");
+        }
+
+        // H3: invalid UTF-8 byte in log MUST NOT wipe remaining unacked events on clear(true)
+        let unacked = AttentionEvent {
+            id: "keep-me-unacked".into(),
+            agent: "Codex".into(),
+            event_type: AttentionKind::ApprovalWait,
+            project: "demo".into(),
+            message: "still pending".into(),
+            cwd: None,
+            timestamp: Utc::now(),
+            acknowledged: false,
+        };
+        append_attention_event_at(&path, &unacked).unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&[0xff, 0xfe, b'\n']).unwrap();
+        }
+        let removed = clear_attention_events_at(&path, true).unwrap();
+        assert_eq!(removed, 1);
+        let after = read_attention_events_at(&path, 10);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, "keep-me-unacked");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

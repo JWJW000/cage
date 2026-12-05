@@ -1,12 +1,28 @@
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+
+/// Collect the current process PID and all its ancestor PIDs up to PID 1 (bounded to 64 hops).
+pub(crate) fn collect_ancestor_pids(sys: &System) -> HashSet<u32> {
+    let mut ancestors = HashSet::new();
+    let mut cur = std::process::id();
+    for _ in 0..64 {
+        if cur <= 1 || !ancestors.insert(cur) {
+            break;
+        }
+        match sys.process(Pid::from_u32(cur)).and_then(|p| p.parent()) {
+            Some(parent) => cur = parent.as_u32(),
+            None => break,
+        }
+    }
+    ancestors
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortEntry {
@@ -52,6 +68,13 @@ pub fn scan_ports_cached(dev_only: bool, ttl: Duration) -> Result<Vec<PortEntry>
 
 /// Scan listening TCP ports on the host, enriched with process memory, CWD, Git repo, and framework hints.
 pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
+    Ok(scan_ports_with_start_times(dev_only)?
+        .into_iter()
+        .map(|(entry, _)| entry)
+        .collect())
+}
+
+fn scan_ports_with_start_times(dev_only: bool) -> Result<Vec<(PortEntry, Option<u64>)>> {
     let raw = run_lsof_listen()?;
     let listeners = parse_lsof_fields(&raw);
 
@@ -92,48 +115,59 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
         cwd: Option<String>,
         command: String,
         needs_lsof_cwd: bool,
+        start_time: Option<u64>,
     }
 
     let mut rows = Vec::with_capacity(dedup.len());
     let mut lsof_cwd_pids: Vec<u32> = Vec::new();
-    let mut seen_lsof_pids = std::collections::HashSet::new();
+    let mut seen_lsof_pids = HashSet::new();
 
     for ((port, pid), (lsof_name, address)) in dedup {
         let spid = Pid::from_u32(pid);
-        let (process_name, memory_bytes, cpu_percent, command, cwd, exe_is_system, same_uid) =
-            if let Some(proc_info) = sys.process(spid) {
-                let name = proc_info.name().to_string_lossy().into_owned();
-                let mem = proc_info.memory();
-                let cpu = proc_info.cpu_usage();
-                let cmd = proc_info
-                    .cmd()
-                    .iter()
-                    .map(|s| s.to_string_lossy())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let c = proc_info.cwd().map(|p| p.to_string_lossy().into_owned());
-                let sys_exe = proc_info.exe().is_some_and(is_system_exe_path);
-                #[cfg(unix)]
-                let uid_ok = proc_info
-                    .user_id()
-                    .map(|u| **u == current_uid)
-                    .unwrap_or(true);
-                #[cfg(not(unix))]
-                let uid_ok = true;
-                (
-                    if name.is_empty() { lsof_name } else { name },
-                    mem,
-                    cpu,
-                    cmd,
-                    c,
-                    sys_exe,
-                    uid_ok,
-                )
-            } else {
-                (lsof_name, 0, 0.0, String::new(), None, false, true)
-            };
+        let (
+            process_name,
+            memory_bytes,
+            cpu_percent,
+            command,
+            cwd,
+            exe_is_system,
+            same_uid,
+            start_time,
+        ) = if let Some(proc_info) = sys.process(spid) {
+            let name = proc_info.name().to_string_lossy().into_owned();
+            let mem = proc_info.memory();
+            let cpu = proc_info.cpu_usage();
+            let cmd = proc_info
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let c = proc_info.cwd().map(|p| p.to_string_lossy().into_owned());
+            let sys_exe = proc_info.exe().is_some_and(is_system_exe_path);
+            #[cfg(unix)]
+            let uid_ok = proc_info
+                .user_id()
+                .map(|u| **u == current_uid)
+                .unwrap_or(false);
+            #[cfg(not(unix))]
+            let uid_ok = true;
+            (
+                if name.is_empty() { lsof_name } else { name },
+                mem,
+                cpu,
+                cmd,
+                c,
+                sys_exe,
+                uid_ok,
+                Some(proc_info.start_time()),
+            )
+        } else {
+            (lsof_name, 0, 0.0, String::new(), None, false, false, None)
+        };
 
-        let (framework, is_dev) = classify_process(&process_name, &command, port);
+        let (framework, is_dev) =
+            classify_process_with_sys(&process_name, &command, port, exe_is_system);
 
         if dev_only && !is_dev {
             continue;
@@ -157,6 +191,7 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
             cwd,
             command,
             needs_lsof_cwd,
+            start_time,
         });
     }
 
@@ -176,19 +211,22 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
         let git_repo = cwd.as_deref().and_then(detect_git_repo_name);
         let safe_command = sanitize_port_command(&row.command);
 
-        results.push(PortEntry {
-            port: row.port,
-            address: row.address,
-            pid: row.pid,
-            process_name: row.process_name,
-            framework: row.framework,
-            is_dev: row.is_dev,
-            memory_bytes: row.memory_bytes,
-            cpu_percent: row.cpu_percent,
-            cwd,
-            git_repo,
-            command: safe_command,
-        });
+        results.push((
+            PortEntry {
+                port: row.port,
+                address: row.address,
+                pid: row.pid,
+                process_name: row.process_name,
+                framework: row.framework,
+                is_dev: row.is_dev,
+                memory_bytes: row.memory_bytes,
+                cpu_percent: row.cpu_percent,
+                cwd,
+                git_repo,
+                command: safe_command,
+            },
+            row.start_time,
+        ));
     }
 
     Ok(results)
@@ -228,57 +266,91 @@ fn is_self_or_cage_process(pid: u32, name: &str, cmd: &str, exe: Option<&Path>) 
 }
 
 /// Safely terminate process(es) listening on `port`.
-/// Always blocks PID <= 1, cage itself, and critical macOS system daemons (unless `force` is true for non-cage system daemons).
+/// Always blocks PID <= 1, cage itself, ancestor PIDs, and critical macOS system daemons (unless `force` is true for non-cage system daemons).
 pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
-    let entries: Vec<PortEntry> = scan_ports(false)?
+    let scanned: Vec<(PortEntry, Option<u64>)> = scan_ports_with_start_times(false)?
         .into_iter()
-        .filter(|e| e.port == port)
+        .filter(|(e, _)| e.port == port)
         .collect();
 
-    if entries.is_empty() {
+    if scanned.is_empty() {
         return Err(CageError::NotFound(format!(
             "No process is currently listening on TCP port {port}"
         )));
     }
 
-    let refresh = ProcessRefreshKind::nothing()
+    let mut refresh = ProcessRefreshKind::nothing()
         .with_cmd(UpdateKind::Always)
         .with_exe(UpdateKind::Always);
-    let target_pids: Vec<Pid> = entries.iter().map(|e| Pid::from_u32(e.pid)).collect();
+    #[cfg(unix)]
+    {
+        refresh = refresh.with_user(UpdateKind::Always);
+    }
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&target_pids), true, refresh);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    let ancestors = collect_ancestor_pids(&sys);
 
-    let mut target_meta: HashMap<u32, (Option<u64>, Option<PathBuf>, String)> = HashMap::new();
-    for e in &entries {
-        let (start_time, exe, raw_cmd) = if let Some(p) = sys.process(Pid::from_u32(e.pid)) {
-            let cmd = p
-                .cmd()
-                .iter()
-                .map(|s| s.to_string_lossy())
-                .collect::<Vec<_>>()
-                .join(" ");
-            (Some(p.start_time()), p.exe().map(Path::to_path_buf), cmd)
-        } else {
-            (None, None, e.command.clone())
+    #[cfg(unix)]
+    let current_uid = unsafe { libc::geteuid() };
+
+    let entries: Vec<PortEntry> = scanned.iter().map(|(e, _)| e.clone()).collect();
+    let mut target_start_times: HashMap<u32, u64> = HashMap::new();
+    let mut already_gone: HashSet<u32> = HashSet::new();
+
+    for (e, scanned_start) in &scanned {
+        let Some(p) = sys.process(Pid::from_u32(e.pid)) else {
+            already_gone.insert(e.pid);
+            continue;
         };
+        if matches!(p.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+            already_gone.insert(e.pid);
+            continue;
+        }
+        let fresh_start = p.start_time();
+        if let Some(orig_start) = scanned_start {
+            if fresh_start != *orig_start {
+                already_gone.insert(e.pid);
+                continue;
+            }
+        }
+        let fresh_name = p.name().to_string_lossy().into_owned();
+        let exe = p.exe().map(Path::to_path_buf);
+        let raw_cmd = p
+            .cmd()
+            .iter()
+            .map(|s| s.to_string_lossy())
+            .collect::<Vec<_>>()
+            .join(" ");
 
-        if e.pid <= 1 || is_self_or_cage_process(e.pid, &e.process_name, &raw_cmd, exe.as_deref()) {
+        if e.pid <= 1
+            || ancestors.contains(&e.pid)
+            || is_self_or_cage_process(e.pid, &fresh_name, &raw_cmd, exe.as_deref())
+            || is_self_or_cage_process(e.pid, &e.process_name, &raw_cmd, exe.as_deref())
+        {
             return Err(CageError::SafetyBlocked(format!(
                 "Refusing to kill protected process '{}' (PID {}) on port {}.",
-                e.process_name, e.pid, port
+                fresh_name, e.pid, port
             )));
         }
+
+        #[cfg(unix)]
+        let uid_ok = p.user_id().map(|u| **u == current_uid).unwrap_or(false);
+        #[cfg(not(unix))]
+        let uid_ok = true;
+
         if !force
-            && (is_protected_system_process(&e.process_name)
+            && (!uid_ok
+                || is_protected_system_process(&fresh_name)
+                || is_protected_system_process(&e.process_name)
                 || exe.as_deref().is_some_and(is_system_exe_path))
         {
             return Err(CageError::SafetyBlocked(format!(
                 "Refusing to kill protected process '{}' (PID {}) on port {}. Pass --force if you are certain.",
-                e.process_name, e.pid, port
+                fresh_name, e.pid, port
             )));
         }
 
-        target_meta.insert(e.pid, (start_time, exe, raw_cmd));
+        target_start_times.insert(e.pid, fresh_start);
     }
 
     if dry_run {
@@ -300,9 +372,14 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
     let mut used_sigkill = false;
 
     for e in &entries {
-        let expected_start = target_meta.get(&e.pid).and_then(|m| m.0);
-        if !pid_matches_identity(&mut sys, e.pid, expected_start, refresh) {
-            // Process exited or PID was already reused before we signaled it.
+        if already_gone.contains(&e.pid) {
+            terminated.push(e.pid);
+            continue;
+        }
+        let Some(&expected_start) = target_start_times.get(&e.pid) else {
+            continue;
+        };
+        if !pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh) {
             if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
                 terminated.push(e.pid);
             }
@@ -339,7 +416,10 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
             }
         }
 
-        if !exited && force && pid_matches_identity(&mut sys, e.pid, expected_start, refresh) {
+        if !exited
+            && force
+            && pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh)
+        {
             match send_signal_to_pid(e.pid, SignalKind::Kill) {
                 SignalOutcome::Sent => {
                     used_sigkill = true;
@@ -440,9 +520,14 @@ pub(crate) fn send_signal_to_pid(pid: u32, kind: SignalKind) -> SignalOutcome {
 fn pid_matches_identity(
     sys: &mut System,
     pid: u32,
-    expected_start: Option<u64>,
+    expected_start: u64,
+    ancestors: &HashSet<u32>,
+    force: bool,
     refresh: ProcessRefreshKind,
 ) -> bool {
+    if pid <= 1 || ancestors.contains(&pid) {
+        return false;
+    }
     let spid = Pid::from_u32(pid);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[spid]), true, refresh);
     let Some(proc_info) = sys.process(spid) else {
@@ -451,9 +536,33 @@ fn pid_matches_identity(
     if matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
         return false;
     }
-    if let Some(exp) = expected_start {
-        if proc_info.start_time() != exp {
+    if proc_info.start_time() != expected_start {
+        return false;
+    }
+    let name = proc_info.name().to_string_lossy();
+    let cmd = proc_info
+        .cmd()
+        .iter()
+        .map(|s| s.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if is_self_or_cage_process(pid, &name, &cmd, proc_info.exe()) {
+        return false;
+    }
+    if !force {
+        if is_protected_system_process(&name) || proc_info.exe().is_some_and(is_system_exe_path) {
             return false;
+        }
+        #[cfg(unix)]
+        {
+            let current_uid = unsafe { libc::geteuid() };
+            if !proc_info
+                .user_id()
+                .map(|u| **u == current_uid)
+                .unwrap_or(false)
+            {
+                return false;
+            }
         }
     }
     true
@@ -462,7 +571,7 @@ fn pid_matches_identity(
 fn is_pid_same_and_alive(
     sys: &mut System,
     pid: u32,
-    expected_start: Option<u64>,
+    expected_start: u64,
     refresh: ProcessRefreshKind,
 ) -> bool {
     let spid = Pid::from_u32(pid);
@@ -473,10 +582,8 @@ fn is_pid_same_and_alive(
             if matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
                 return false;
             }
-            if let Some(exp) = expected_start {
-                if proc_info.start_time() != exp {
-                    return false;
-                }
+            if proc_info.start_time() != expected_start {
+                return false;
             }
             !matches!(
                 send_signal_to_pid(pid, SignalKind::Probe),
@@ -530,23 +637,31 @@ fn run_command_stdout_bounded(
         .map_err(|e| CageError::Command(format!("Failed to execute {program}: {e}")))?;
 
     let stdout_pipe = child.stdout.take();
-    let reader = thread::spawn(move || -> Vec<u8> {
+    let reader = thread::spawn(move || -> (Vec<u8>, bool) {
         let mut buf = Vec::new();
+        let mut exceeded = false;
         if let Some(pipe) = stdout_pipe {
-            let mut limited = pipe.take(max_bytes as u64);
+            let cap = (max_bytes as u64).saturating_add(1);
+            let mut limited = pipe.take(cap);
             let _ = limited.read_to_end(&mut buf);
+            if buf.len() > max_bytes {
+                buf.truncate(max_bytes);
+                exceeded = true;
+            }
         }
-        buf
+        (buf, exceeded)
     });
 
     let started = Instant::now();
     let deadline = started + timeout;
+    let mut timed_out = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
+                    timed_out = true;
                     let _ = child.kill();
                     let _ = child.wait();
                     break;
@@ -559,6 +674,7 @@ fn run_command_stdout_bounded(
                 thread::sleep(Duration::from_millis(poll_ms));
             }
             Err(_) => {
+                timed_out = true;
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
@@ -566,8 +682,22 @@ fn run_command_stdout_bounded(
         }
     }
 
-    let bytes = reader.join().unwrap_or_default();
+    let (mut bytes, exceeded) = reader.join().unwrap_or_default();
+    if timed_out || exceeded {
+        truncate_incomplete_trailing_line(&mut bytes);
+    }
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn truncate_incomplete_trailing_line(bytes: &mut Vec<u8>) {
+    if bytes.ends_with(b"\n") {
+        return;
+    }
+    if let Some(pos) = bytes.iter().rposition(|&b| b == b'\n') {
+        bytes.truncate(pos + 1);
+    } else {
+        bytes.clear();
+    }
 }
 
 fn run_lsof_listen() -> Result<String> {
@@ -635,9 +765,19 @@ pub(crate) fn parse_lsof_fields(raw: &str) -> Vec<(u32, String, String, u16)> {
 
 fn parse_host_port(name: &str) -> Option<(String, u16)> {
     // Examples: "*:3000", "127.0.0.1:5173", "[::1]:8080", "localhost:5432"
-    let cleaned = name.split_whitespace().next().unwrap_or(name);
+    let first = name.split_whitespace().next().unwrap_or(name);
+    let cleaned = first.split("->").next().unwrap_or(first);
+    if let Some(rest) = cleaned.strip_prefix('[') {
+        let close = rest.find("]:")?;
+        let host = &cleaned[..close + 2];
+        let port = rest[close + 2..].parse::<u16>().ok()?;
+        return Some((host.to_string(), port));
+    }
     let colon = cleaned.rfind(':')?;
     let host = &cleaned[..colon];
+    if host.is_empty() || host.contains(':') {
+        return None;
+    }
     let port = cleaned[colon + 1..].parse::<u16>().ok()?;
     Some((host.to_string(), port))
 }
@@ -660,14 +800,65 @@ fn detect_git_repo_name(cwd: &str) -> Option<String> {
     None
 }
 
+fn has_cmd_token(cmd_lower: &str, expected: &str) -> bool {
+    cmd_lower.split_whitespace().any(|tok| {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        base == expected
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn classify_process(proc_name: &str, cmd: &str, port: u16) -> (String, bool) {
+    classify_process_with_sys(proc_name, cmd, port, false)
+}
+
+pub(crate) fn classify_process_with_sys(
+    proc_name: &str,
+    cmd: &str,
+    port: u16,
+    exe_is_system: bool,
+) -> (String, bool) {
     let p = proc_name.to_ascii_lowercase();
     let c = cmd.to_ascii_lowercase();
 
-    if is_protected_system_process(&p) {
+    if exe_is_system
+        || is_protected_system_process(&p)
+        || c.starts_with("/system/")
+        || c.starts_with("/usr/libexec/")
+        || c.starts_with("/usr/sbin/")
+        || c.starts_with("/sbin/")
+        || c.contains(".xpc/")
+        || c.contains("/contents/xpcservices/")
+        || c.contains(".appex/")
+    {
         return ("macOS System".to_string(), false);
     }
-    if c.contains("mcp") || p.contains("mcp") {
+    if p.contains("clash") || p.contains("mihomo") || p.contains("sing-box") || p.contains("v2ray") {
+        return ("Local Proxy".to_string(), false);
+    }
+    if p.contains("antigravity")
+        || p.contains("cursor")
+        || p.contains("claude")
+        || p == "code"
+        || p.contains("code helper")
+        || p.contains("language_server")
+    {
+        return ("AI/IDE Helper".to_string(), false);
+    }
+    let is_runtime = matches!(
+        p.as_str(),
+        "node" | "bun" | "deno" | "npx" | "npm" | "pnpm" | "yarn" | "uv" | "uvx"
+    ) || p.starts_with("python");
+    if p.starts_with("mcp-")
+        || p.ends_with("-mcp")
+        || p == "fastmcp"
+        || c.contains("mcp-server")
+        || c.contains("mcp_server")
+        || c.contains("fastmcp")
+        || c.contains("mcp-proxy")
+        || c.contains("@modelcontextprotocol/")
+        || (is_runtime && (c.contains("mcp") || p.contains("mcp")))
+    {
         return ("MCP Server".to_string(), true);
     }
     if c.contains("next-server") || c.contains("next dev") || c.contains(".bin/next") {
@@ -694,7 +885,7 @@ pub(crate) fn classify_process(proc_name: &str, cmd: &str, port: u16) -> (String
     if c.contains("flask") {
         return ("Flask".to_string(), true);
     }
-    if p.contains("python") || p.contains("uv") {
+    if p.starts_with("python") || p == "uv" || p == "uvx" {
         return ("Python".to_string(), true);
     }
     if p == "node" || p == "bun" || p == "deno" || c.contains("tsx") || c.contains("ts-node") {
@@ -725,7 +916,7 @@ pub(crate) fn classify_process(proc_name: &str, cmd: &str, port: u16) -> (String
     if p.contains("ollama") || port == 11434 {
         return ("Ollama LLM".to_string(), true);
     }
-    if p == "go" || c.contains("go-build") || c.contains("air") {
+    if p == "go" || c.contains("go-build") || p == "air" || has_cmd_token(&c, "air") {
         return ("Go".to_string(), true);
     }
     if c.contains("target/debug") || c.contains("target/release") || p == "cargo" {
@@ -739,17 +930,6 @@ pub(crate) fn classify_process(proc_name: &str, cmd: &str, port: u16) -> (String
     }
     if p.contains("chrome") && port == 9222 {
         return ("Chrome DevTools".to_string(), true);
-    }
-    if p.contains("clash") || p.contains("mihomo") || p.contains("sing-box") || p.contains("v2ray") {
-        return ("Local Proxy".to_string(), false);
-    }
-    if p.contains("antigravity")
-        || p.contains("cursor")
-        || p.contains("claude")
-        || p.contains("code")
-        || p.contains("language_server")
-    {
-        return ("AI/IDE Helper".to_string(), false);
     }
 
     // Heuristic: common dev port ranges are likely developer workloads unless clearly system.
@@ -828,5 +1008,52 @@ mod tests {
     fn send_signal_rejects_pid_zero_and_one() {
         assert_eq!(send_signal_to_pid(0, SignalKind::Probe), SignalOutcome::PermissionDenied);
         assert_eq!(send_signal_to_pid(1, SignalKind::Term), SignalOutcome::PermissionDenied);
+    }
+
+    #[test]
+    fn phase8_ports_classification_ipv6_and_truncated_lsof_hardening() {
+        // H6: broad substring false positives & precedence fixes
+        assert_eq!(
+            classify_process_with_sys("remotepairingd", "/usr/libexec/remotepairingd", 5000, true),
+            ("macOS System".into(), false)
+        );
+        assert_eq!(
+            classify_process("UVCAssistant", "/System/Library/Frameworks/CoreMediaIO/UVCAssistant", 7777),
+            ("macOS System".into(), false)
+        );
+        assert_eq!(
+            classify_process("McpService", "/Applications/Lark.app/Contents/XPCServices/McpService.xpc/Contents/MacOS/McpService", 4321),
+            ("macOS System".into(), false)
+        );
+        assert_eq!(
+            classify_process("Cursor", "/Applications/Cursor.app/Contents/MacOS/Cursor /Users/claire/vite-mcp", 3000),
+            ("AI/IDE Helper".into(), false)
+        );
+        assert_eq!(
+            classify_process("mihomo", "/opt/homebrew/bin/mihomo -d /Users/claire/config", 7890),
+            ("Local Proxy".into(), false)
+        );
+        assert_eq!(
+            classify_process("AirMail", "/Applications/AirMail.app/Contents/MacOS/AirMail --pair", 7001),
+            ("Other".into(), false)
+        );
+        assert_eq!(
+            classify_process("air", "/Users/dev/go/bin/air -c .air.toml", 8080),
+            ("Go".into(), true)
+        );
+
+        // M6: unbracketed IPv6 without port rejected; remote arrow stripped
+        assert_eq!(parse_host_port("::1"), None);
+        assert_eq!(parse_host_port("fe80::2000"), None);
+        assert_eq!(parse_host_port("[::1]:8080"), Some(("[::1]".into(), 8080)));
+        assert_eq!(
+            parse_host_port("127.0.0.1:3000->127.0.0.1:54321"),
+            Some(("127.0.0.1".into(), 3000))
+        );
+
+        // M6: trailing partial line discarded on truncation
+        let mut partial = b"p12345\ncnode\nn127.0.0.1:3000\np987".to_vec();
+        truncate_incomplete_trailing_line(&mut partial);
+        assert_eq!(String::from_utf8(partial).unwrap(), "p12345\ncnode\nn127.0.0.1:3000\n");
     }
 }

@@ -104,6 +104,17 @@ fn is_orphan_process_candidate_with_exe(
     cmd: &str,
     exe: Option<&Path>,
 ) -> Option<&'static str> {
+    is_orphan_process_candidate_detailed(pid, ppid, name, cmd, exe, None)
+}
+
+fn is_orphan_process_candidate_detailed(
+    pid: u32,
+    ppid: u32,
+    name: &str,
+    cmd: &str,
+    exe: Option<&Path>,
+    raw_argv0: Option<&str>,
+) -> Option<&'static str> {
     if pid <= 1 || pid == std::process::id() || ppid != 1 {
         return None;
     }
@@ -209,7 +220,11 @@ fn is_orphan_process_candidate_with_exe(
     }
 
     let exe_lower = exe.map(|p| p.to_string_lossy().to_ascii_lowercase());
-    let argv0 = c.split_whitespace().next().unwrap_or("");
+    let argv0_owned = raw_argv0.map(|s| s.trim().to_ascii_lowercase());
+    let argv0 = argv0_owned
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| c.split_whitespace().next().unwrap_or(""));
     let exe_path_ref = exe_lower.as_deref().unwrap_or(argv0);
     let exe_base = exe_path_ref.rsplit('/').next().unwrap_or(exe_path_ref);
 
@@ -246,28 +261,38 @@ fn is_orphan_process_candidate_with_exe(
         return Some("MCP Server");
     }
 
-    if n.contains("chrome-headless-shell")
-        || c.contains("chrome-headless-shell")
+    let is_headless_driver_exe = n.contains("chrome-headless-shell")
+        || exe_base.contains("chrome-headless-shell")
         || n.contains("chromedriver")
-        || c.contains("chromedriver")
+        || exe_base.contains("chromedriver")
         || n.contains("geckodriver")
-        || ((n.contains("chrome")
-            || n.contains("chromium")
-            || c.contains("chromium")
-            || c.contains("ms-playwright")
-            || c.contains("puppeteer"))
-            && (c.contains("--headless")
-                || c.contains("--remote-debugging-port")
-                || c.contains("playwright")
-                || c.contains("puppeteer")))
+        || exe_base.contains("geckodriver");
+    let is_browser_bin = n.contains("chrome")
+        || n.contains("chromium")
+        || exe_base.contains("chrome")
+        || exe_base.contains("chromium")
+        || exe_path_ref.contains("/ms-playwright/")
+        || exe_path_ref.contains("/puppeteer/");
+
+    if is_headless_driver_exe
+        || (is_browser_bin
+            && (has_cli_flag(&c, "--headless")
+                || has_cli_flag(&c, "--remote-debugging-port")
+                || exe_path_ref.contains("/ms-playwright/")
+                || exe_path_ref.contains("/puppeteer/")))
     {
         return Some("Headless Browser");
     }
 
+    let is_codex_bin = n == "codex" || exe_base == "codex";
+    let has_codex_subcmd = c
+        .split_whitespace()
+        .any(|tok| matches!(tok, "mcp-server" | "app-server"));
+
     if n.contains("language_server")
-        || c.contains("language_server_")
-        || (c.contains("@anthropic-ai/claude-code") && c.contains("--output-format"))
-        || (c.contains("codex") && (c.contains("mcp-server") || c.contains("app-server")))
+        || exe_base.contains("language_server")
+        || (is_runtime && c.contains("@anthropic-ai/claude-code") && c.contains("--output-format"))
+        || ((is_codex_bin || (is_runtime && c.contains("codex"))) && has_codex_subcmd)
     {
         return Some("Agent Helper");
     }
@@ -300,13 +325,13 @@ fn is_owned_by_current_user(proc_info: &sysinfo::Process) -> bool {
     #[cfg(unix)]
     {
         let euid = unsafe { libc::geteuid() };
-        if let Some(uid) = proc_info.user_id() {
-            return **uid == euid;
-        }
+        proc_info.user_id().map(|uid| **uid == euid).unwrap_or(false)
     }
     #[cfg(not(unix))]
-    let _ = proc_info;
-    true
+    {
+        let _ = proc_info;
+        true
+    }
 }
 
 fn orphan_refresh_kind() -> ProcessRefreshKind {
@@ -333,20 +358,27 @@ fn scan_orphan_processes_with_start_times() -> Vec<(OrphanProcess, u64)> {
     let mut sys = System::new();
     let refresh = orphan_refresh_kind();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    let ancestors = crate::ports::collect_ancestor_pids(&sys);
 
     let mut orphans = Vec::new();
     for (pid, proc_info) in sys.processes() {
-        if !is_owned_by_current_user(proc_info) {
+        let pid_u32 = pid.as_u32();
+        if ancestors.contains(&pid_u32) || !is_owned_by_current_user(proc_info) {
             continue;
         }
-        let pid_u32 = pid.as_u32();
         let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
         let name = proc_info.name().to_string_lossy().into_owned();
         let raw_cmd = format_cmd(proc_info);
+        let argv0 = proc_info.cmd().first().map(|s| s.to_string_lossy());
 
-        if let Some(category) =
-            is_orphan_process_candidate_with_exe(pid_u32, ppid, &name, &raw_cmd, proc_info.exe())
-        {
+        if let Some(category) = is_orphan_process_candidate_detailed(
+            pid_u32,
+            ppid,
+            &name,
+            &raw_cmd,
+            proc_info.exe(),
+            argv0.as_deref(),
+        ) {
             orphans.push((
                 OrphanProcess {
                     pid: pid_u32,
@@ -377,8 +409,12 @@ fn verify_orphan_identity(
     sys: &mut System,
     pid: u32,
     expected_start_time: u64,
+    ancestors: &HashSet<u32>,
     refresh: ProcessRefreshKind,
 ) -> std::result::Result<(), &'static str> {
+    if pid <= 1 || ancestors.contains(&pid) {
+        return Err("refused: protected ancestor PID");
+    }
     let sys_pid = Pid::from_u32(pid);
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);
     let Some(proc_info) = sys.process(sys_pid) else {
@@ -396,7 +432,17 @@ fn verify_orphan_identity(
     let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
     let name = proc_info.name().to_string_lossy().into_owned();
     let raw_cmd = format_cmd(proc_info);
-    if is_orphan_process_candidate_with_exe(pid, ppid, &name, &raw_cmd, proc_info.exe()).is_none() {
+    let argv0 = proc_info.cmd().first().map(|s| s.to_string_lossy());
+    if is_orphan_process_candidate_detailed(
+        pid,
+        ppid,
+        &name,
+        &raw_cmd,
+        proc_info.exe(),
+        argv0.as_deref(),
+    )
+    .is_none()
+    {
         return Err("refused: process changed state");
     }
     Ok(())
@@ -458,10 +504,11 @@ pub fn cleanup_orphan_processes(
 
         let mut sys = System::new();
         sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+        let ancestors = crate::ports::collect_ancestor_pids(&sys);
 
         let mut selected = Vec::new();
         for pid in unique_pids {
-            if pid <= 1 || pid == std::process::id() {
+            if pid <= 1 || ancestors.contains(&pid) {
                 skipped.push(OrphanSkippedEntry {
                     pid,
                     reason: "refused: protected PID".into(),
@@ -485,9 +532,15 @@ pub fn cleanup_orphan_processes(
             let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
             let name = proc_info.name().to_string_lossy().into_owned();
             let raw_cmd = format_cmd(proc_info);
-            let Some(category) =
-                is_orphan_process_candidate_with_exe(pid, ppid, &name, &raw_cmd, proc_info.exe())
-            else {
+            let argv0 = proc_info.cmd().first().map(|s| s.to_string_lossy());
+            let Some(category) = is_orphan_process_candidate_detailed(
+                pid,
+                ppid,
+                &name,
+                &raw_cmd,
+                proc_info.exe(),
+                argv0.as_deref(),
+            ) else {
                 skipped.push(OrphanSkippedEntry {
                     pid,
                     reason: "refused: not an orphan process".into(),
@@ -533,8 +586,11 @@ pub fn cleanup_orphan_processes(
 
     let mut killed_pids = Vec::new();
     let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let ancestors = crate::ports::collect_ancestor_pids(&sys);
     for (t, expected_start_time) in &targets_with_start {
-        if let Err(reason) = verify_orphan_identity(&mut sys, t.pid, *expected_start_time, refresh)
+        if let Err(reason) =
+            verify_orphan_identity(&mut sys, t.pid, *expected_start_time, &ancestors, refresh)
         {
             skipped.push(OrphanSkippedEntry {
                 pid: t.pid,
@@ -588,7 +644,7 @@ pub fn cleanup_orphan_processes(
         if liveness == TargetLiveness::Alive {
             // Re-verify identity & start_time right before SIGKILL to defeat PID reuse races.
             if let Err(reason) =
-                verify_orphan_identity(&mut sys, t.pid, *expected_start_time, refresh)
+                verify_orphan_identity(&mut sys, t.pid, *expected_start_time, &ancestors, refresh)
             {
                 if reason == "vanished before signal"
                     || reason == "refused: PID recycled before signal"
@@ -877,5 +933,42 @@ mod tests {
         assert!(res.skipped[0].reason.contains("protected"));
         assert!(res.skipped[1].reason.contains("protected"));
         assert!(res.skipped[2].reason.contains("not found"));
+    }
+
+    #[test]
+    fn phase8_orphans_rejects_tautology_false_positives_and_handles_spaces_in_argv0() {
+        // Non-browser ppid=1 daemons mentioning puppeteer/ms-playwright/chromedriver/language_server_ in args
+        assert_eq!(
+            is_orphan_process_candidate(41001, 1, "postgres", "postgres -D /Users/dev/puppeteer/data"),
+            None
+        );
+        assert_eq!(
+            is_orphan_process_candidate(41002, 1, "redis-server", "redis-server --dir /tmp/ms-playwright"),
+            None
+        );
+        assert_eq!(
+            is_orphan_process_candidate(41003, 1, "tail", "tail -f /tmp/language_server_debug.log"),
+            None
+        );
+        assert_eq!(
+            is_orphan_process_candidate(41004, 1, "vim", "vim /Users/dev/chromedriver/README.md"),
+            None
+        );
+        assert_eq!(
+            is_orphan_process_candidate(41005, 1, "vim", "vim /Users/dev/codex/app-server.rs"),
+            None
+        );
+        // Space in path for explicit argv0 must preserve basename
+        assert_eq!(
+            is_orphan_process_candidate_detailed(
+                41006,
+                1,
+                "mcp-server",
+                "/Users/Jane Doe/bin/mcp-server --stdio",
+                None,
+                Some("/Users/Jane Doe/bin/mcp-server"),
+            ),
+            Some("MCP Server")
+        );
     }
 }

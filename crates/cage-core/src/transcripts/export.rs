@@ -88,13 +88,42 @@ pub(crate) fn export_session_transcript_in(
     })
 }
 
+fn sanitize_inline_md(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            '`' => '\'',
+            c if c.is_control() => ' ',
+            other => other,
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn dynamic_md_fence(body: &str) -> String {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in body.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > max_run {
+                max_run = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    "`".repeat(max_run.max(3) + 1)
+}
+
 fn render_replay_markdown(r: &SessionReplayReport) -> String {
     let mut md = format!(
         "# 会话回放 · {} ({})\n\n- 项目：`{}`\n- 模型：`{}`\n- 轮次：**{}** · 总费用：**${:.4}** · 缓存命中：**{}%** · 估算缓存浪费：**${:.4}**\n- DLP 脱敏：{}\n\n---\n\n",
-        r.agent_name,
-        r.session_id,
-        r.project,
-        r.model.as_deref().unwrap_or("—"),
+        sanitize_inline_md(&r.agent_name),
+        sanitize_inline_md(&r.session_id),
+        sanitize_inline_md(&r.project),
+        sanitize_inline_md(r.model.as_deref().unwrap_or("—")),
         r.total_turns,
         r.total_cost_usd,
         r.cache_hit_pct,
@@ -108,7 +137,7 @@ fn render_replay_markdown(r: &SessionReplayReport) -> String {
             "tool" => "工具输出",
             _ => "助手",
         };
-        let ts = t.timestamp.as_deref().unwrap_or("");
+        let ts = sanitize_inline_md(t.timestamp.as_deref().unwrap_or(""));
         let cost_part = if t.turn_cost_usd > 0.0 {
             format!(" · ${:.4}", t.turn_cost_usd)
         } else {
@@ -116,17 +145,23 @@ fn render_replay_markdown(r: &SessionReplayReport) -> String {
         };
         md.push_str(&format!("### #{}: {role_label} {ts}{cost_part}\n\n", t.turn_index));
         if !t.tools_called.is_empty() {
-            md.push_str(&format!("**调用工具**：`{}`\n\n", t.tools_called.join("`, `")));
+            let safe_tools: Vec<String> = t
+                .tools_called
+                .iter()
+                .map(|x| sanitize_inline_md(x))
+                .collect();
+            md.push_str(&format!("**调用工具**：`{}`\n\n", safe_tools.join("`, `")));
         }
         if let Some(ref hint) = t.cache_waste_hint {
             md.push_str(&format!(
-                "> 缓存浪费告警（+${:.4}）：{hint}\n\n",
-                t.cache_waste_usd
+                "> 缓存浪费告警（+${:.4}）：{}\n\n",
+                t.cache_waste_usd,
+                sanitize_inline_md(hint)
             ));
         }
         if !t.text.is_empty() {
-            md.push_str(&t.text);
-            md.push_str("\n\n");
+            let fence = dynamic_md_fence(&t.text);
+            md.push_str(&format!("{fence}text\n{}\n{fence}\n\n", t.text));
         }
     }
     md

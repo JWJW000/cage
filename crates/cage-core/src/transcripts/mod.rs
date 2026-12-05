@@ -66,8 +66,26 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     }
 }
 
+pub(super) const MAX_TRANSCRIPT_STREAM_BYTES: u64 = 64 * 1024 * 1024;
+
+pub(super) fn open_transcript_reader(path: &Path) -> Result<BufReader<std::io::Take<File>>> {
+    let f = crate::system::open_regular_nofollow(path).ok_or_else(|| {
+        CageError::SafetyBlocked(format!(
+            "拒绝读取符号链接或非普通会话文件：{}",
+            path.display()
+        ))
+    })?;
+    Ok(BufReader::new(f.take(MAX_TRANSCRIPT_STREAM_BYTES)))
+}
+
 pub(super) fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> Result<String> {
-    let meta = fs::metadata(path)?;
+    let f = crate::system::open_regular_nofollow(path).ok_or_else(|| {
+        CageError::SafetyBlocked(format!(
+            "拒绝读取符号链接或非普通会话文件：{}",
+            path.display()
+        ))
+    })?;
+    let meta = f.metadata()?;
     if meta.len() > max_bytes {
         return Err(CageError::SafetyBlocked(format!(
             "会话文件超过安全大小上限 ({} MB)：{}",
@@ -75,7 +93,6 @@ pub(super) fn read_file_to_string_bounded(path: &Path, max_bytes: u64) -> Result
             path.display()
         )));
     }
-    let f = File::open(path)?;
     let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
     f.take(max_bytes + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {

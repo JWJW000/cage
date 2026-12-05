@@ -66,8 +66,7 @@ fn search_single_jsonl_file(
     terms: &[String],
     project_filter: Option<&str>,
 ) -> Option<SessionSearchHit> {
-    let f = File::open(&cand.path).ok()?;
-    let mut reader = BufReader::new(f);
+    let mut reader = open_transcript_reader(&cand.path).ok()?;
 
     let mut session_id = cand
         .path
@@ -478,10 +477,18 @@ fn search_cursor_db(
             .unwrap_or("Cursor Composer");
         let safe_name = redact_secrets_in_text(name);
         let safe_val = redact_secrets_in_text(val_str);
+        // Re-check search terms strictly against post-redaction text so secret prefixes cannot act as an oracle.
+        let lc_name = safe_name.to_ascii_lowercase();
+        let lc_val = safe_val.to_ascii_lowercase();
+        let hit_terms = terms
+            .iter()
+            .filter(|t| lc_name.contains(t.as_str()) || lc_val.contains(t.as_str()))
+            .count();
+        if hit_terms == 0 {
+            continue;
+        }
         if let Some(pf) = project_filter.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
-            if !safe_name.to_ascii_lowercase().contains(&pf)
-                && !safe_val.to_ascii_lowercase().contains(&pf)
-            {
+            if !lc_name.contains(&pf) && !lc_val.contains(&pf) {
                 continue;
             }
         }

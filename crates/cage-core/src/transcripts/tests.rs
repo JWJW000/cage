@@ -461,3 +461,62 @@ fn phase5_transcripts_hardening_redaction_boundaries_coalescing_and_export_0600(
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase11b_transcripts_and_handoff_hardening() {
+    let base = std::env::temp_dir().join(format!("cage_tr_p11b_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let proj_dir = home.join(".claude/projects/-tmp-p11b");
+    fs::create_dir_all(&proj_dir).unwrap();
+
+    // 1. Empty `claude:` / `codex:` needle MUST return NotFound instead of matching an arbitrary session
+    let f = proj_dir.join("real-session.jsonl");
+    fs::write(
+        &f,
+        r#"{"type":"user","sessionId":"real-session","cwd":"/tmp/p11b","message":{"role":"user","content":"Hello ```\n# injected heading"}}
+"#,
+    )
+    .unwrap();
+    let cfg = CageConfig::default();
+    assert!(replay_session_transcript_in(&home, &cfg, "claude:", true, true, 50).is_err());
+    assert!(replay_session_transcript_in(&home, &cfg, "codex:  ", true, true, 50).is_err());
+
+    // 2. Markdown export wraps turn body in dynamic fence (>3 backticks) preventing fence breakout
+    let exp = export_session_transcript_in(&home, &cfg, "claude:real-session", "markdown", true, false, None).unwrap();
+    assert!(
+        exp.content.contains("````text\n"),
+        "expected >=4 backtick fence when turn contains ```: {}",
+        exp.content
+    );
+
+    // 3. Large (>40 KB) Gemini session JSON still resolves sessionId cleanly
+    let gemini_dir = home.join(".gemini/tmp/projhash/chats");
+    fs::create_dir_all(&gemini_dir).unwrap();
+    let big_msg = "x".repeat(45_000);
+    let gem_file = gemini_dir.join("session-large.json");
+    fs::write(
+        &gem_file,
+        format!(r#"{{"sessionId":"gem-big-99","messages":[{{"type":"user","content":"{big_msg}"}}]}}"#),
+    )
+    .unwrap();
+    let resolved = resolve_session_context_in(&home, "gem-big-99").unwrap();
+    assert_eq!(resolved.raw_id, "gem-big-99");
+
+    // 4. default_handoff_path strips dots/dashes so `..` never yields hidden/dot filename
+    let hp = crate::sessions::default_handoff_path("..").unwrap();
+    assert_eq!(hp.file_name().unwrap().to_str().unwrap(), "session-handoff.md");
+
+    // 5. strip_injected_xml_blocks linear-time accuracy across many tags
+    let mut many = String::new();
+    for i in 0..80 {
+        many.push_str(&format!("<system-reminder id=\"{i}\">hidden {i}</system-reminder>keep{i} "));
+    }
+    let cleaned = crate::memory_distill::strip_injected_xml_blocks(&many);
+    assert!(!cleaned.contains("hidden 0"));
+    assert!(!cleaned.contains("hidden 79"));
+    assert!(cleaned.contains("keep0"));
+    assert!(cleaned.contains("keep79"));
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -101,8 +101,7 @@ fn replay_claude_jsonl(
     anonymize: bool,
     max_turns: usize,
 ) -> Result<SessionReplayReport> {
-    let f = File::open(path)?;
-    let mut reader = BufReader::new(f);
+    let mut reader = open_transcript_reader(path)?;
 
     let mut session_id = path
         .file_stem()
@@ -234,12 +233,37 @@ fn replay_claude_jsonl(
                 if let Some(&idx) = msg_id_to_turn_idx.get(msg_id) {
                     let existing = &mut turns[idx];
                     if !raw_trimmed.is_empty() {
+                        const MAX_RAW_ASSISTANT_SLOT_BYTES: usize = 256 * 1024;
                         let slot = raw_assistant_texts[idx].get_or_insert_with(String::new);
                         if slot.is_empty() {
-                            *slot = raw_trimmed.to_string();
-                        } else if !slot.contains(raw_trimmed) {
-                            slot.push('\n');
-                            slot.push_str(raw_trimmed);
+                            if raw_trimmed.len() <= MAX_RAW_ASSISTANT_SLOT_BYTES {
+                                *slot = raw_trimmed.to_string();
+                            } else {
+                                let mut end = MAX_RAW_ASSISTANT_SLOT_BYTES;
+                                while end > 0 && !raw_trimmed.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                *slot = raw_trimmed[..end].to_string();
+                            }
+                        } else if slot.len() < MAX_RAW_ASSISTANT_SLOT_BYTES {
+                            let is_dup = if slot.len() <= 32 * 1024 {
+                                slot.contains(raw_trimmed)
+                            } else {
+                                slot.ends_with(raw_trimmed)
+                            };
+                            if !is_dup {
+                                slot.push('\n');
+                                let rem = MAX_RAW_ASSISTANT_SLOT_BYTES.saturating_sub(slot.len());
+                                if raw_trimmed.len() <= rem {
+                                    slot.push_str(raw_trimmed);
+                                } else {
+                                    let mut end = rem;
+                                    while end > 0 && !raw_trimmed.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    slot.push_str(&raw_trimmed[..end]);
+                                }
+                            }
                         }
                     }
                     for t in tools {
@@ -344,8 +368,7 @@ fn replay_codex_jsonl(
     anonymize: bool,
     max_turns: usize,
 ) -> Result<SessionReplayReport> {
-    let f = File::open(path)?;
-    let mut reader = BufReader::new(f);
+    let mut reader = open_transcript_reader(path)?;
 
     let mut session_id = path
         .file_stem()
@@ -793,12 +816,17 @@ pub(crate) fn replay_session_transcript_in(
 
     // 3. Locate matching Claude or Codex JSONL file by prefix/stem
     let (hint_agent, needle) = if let Some(rest) = trimmed.strip_prefix("claude:") {
-        (Some("claude"), rest)
+        (Some("claude"), rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix("codex:") {
-        (Some("codex"), rest)
+        (Some("codex"), rest.trim())
     } else {
         (None, trimmed)
     };
+    if needle.is_empty() {
+        return Err(CageError::NotFound(format!(
+            "会话 ID 不能为空：{trimmed}"
+        )));
+    }
     let needle_lc = needle.to_ascii_lowercase();
     let files = collect_transcript_files(home, hint_agent, None);
     for cand in files {

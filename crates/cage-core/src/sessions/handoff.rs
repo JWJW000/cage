@@ -19,7 +19,7 @@ pub fn default_handoff_path(session_id: &str) -> Option<PathBuf> {
             }
         })
         .collect();
-    let slug = clean.trim_matches('-');
+    let slug = clean.trim_matches(['-', '.']);
     let fname = if slug.is_empty() {
         "session-handoff.md".to_string()
     } else {
@@ -444,15 +444,31 @@ pub(crate) fn generate_session_handoff_in(
         })
         .unwrap_or_default();
 
-    let safe_session_id = crate::guard::redact_secrets_in_text(&ctx.session_id);
+    fn sanitize_inline_md(raw: &str) -> String {
+        raw.chars()
+            .map(|c| match c {
+                '\r' | '\n' | '\t' => ' ',
+                '`' => '\'',
+                c if c.is_control() => ' ',
+                other => other,
+            })
+            .collect::<String>()
+            .trim()
+            .to_string()
+    }
+
+    let safe_session_id = sanitize_inline_md(&crate::guard::redact_secrets_in_text(&ctx.session_id));
+    let safe_agent_name = sanitize_inline_md(&ctx.agent_name);
+    let safe_project_name = sanitize_inline_md(&project_name);
+    let safe_project_path = sanitize_inline_md(&project_path);
     let mut md = String::new();
     md.push_str(&format!("# Session Handoff ({safe_session_id})\n\n"));
     md.push_str(&format!(
-        "- **Source Agent**: {}\n- **Target Agent**: {}\n- **Project**: {} (`{}`)\n",
-        ctx.agent_name, target, project_name, project_path
+        "- **Source Agent**: {safe_agent_name}\n- **Target Agent**: {target}\n- **Project**: {safe_project_name} (`{safe_project_path}`)\n",
     ));
     if let Some(ref b) = branch {
-        md.push_str(&format!("- **Branch**: `{b}`\n"));
+        let safe_branch = sanitize_inline_md(&crate::guard::redact_secrets_in_text(b));
+        md.push_str(&format!("- **Branch**: `{safe_branch}`\n"));
     }
     md.push_str("\n## Goal & Latest State\n");
     md.push_str(
@@ -469,17 +485,22 @@ pub(crate) fn generate_session_handoff_in(
     if !touched_files.is_empty() {
         md.push_str("\n## Touched Files\n");
         for f in &touched_files {
-            md.push_str(&format!("- `{f}`\n"));
+            let safe_f = sanitize_inline_md(f);
+            md.push_str(&format!("- `{safe_f}`\n"));
         }
     }
 
     if !git_status_short.is_empty() {
-        md.push_str("\n## Git Status\n```text\n");
-        for l in &git_status_short {
-            md.push_str(l);
-            md.push('\n');
-        }
-        md.push_str("```\n");
+        let status_body = git_status_short.join("\n");
+        let max_bt = status_body
+            .split(|c| c != '`')
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        let fence = "`".repeat(max_bt.max(3) + 1);
+        md.push_str(&format!("\n## Git Status\n{fence}text\n"));
+        md.push_str(&status_body);
+        md.push_str(&format!("\n{fence}\n"));
     }
 
     if !recent_errors.is_empty() {
@@ -494,7 +515,16 @@ pub(crate) fn generate_session_handoff_in(
 
     let mut prompt_markdown = crate::guard::redact_secrets_in_text(&md);
     if prompt_markdown.chars().count() > budget {
-        let mut truncated: String = prompt_markdown.chars().take(budget.saturating_sub(24)).collect();
+        let suffix_reserve = 56usize;
+        let mut truncated: String = prompt_markdown
+            .chars()
+            .take(budget.saturating_sub(suffix_reserve))
+            .collect();
+        let opens = truncated.matches("<telemetry_context").count();
+        let closes = truncated.matches("</telemetry_context>").count();
+        if opens > closes {
+            truncated.push_str("\n</telemetry_context>");
+        }
         truncated.push_str("\n\n[Truncated]");
         prompt_markdown = truncated;
     }

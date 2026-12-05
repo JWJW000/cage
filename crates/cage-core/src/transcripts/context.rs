@@ -58,23 +58,35 @@ fn collect_file_paths_from_json(v: &Value, out: &mut Vec<String>) {
 }
 
 fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<String> {
-    let Ok(f) = File::open(path) else {
-        return None;
-    };
+    let f = crate::system::open_regular_nofollow(path)?;
     if agent_id == "gemini" {
-        let mut buf = String::new();
-        let mut rdr = BufReader::new(f);
-        let _ = std::io::Read::read_to_string(&mut std::io::Read::take(&mut rdr, 32 * 1024), &mut buf);
+        let mut raw = Vec::new();
+        let _ = f.take(32 * 1024).read_to_end(&mut raw);
+        let buf = String::from_utf8_lossy(&raw);
         if let Ok(v) = serde_json::from_str::<Value>(&buf) {
             return v
                 .get("sessionId")
                 .or_else(|| v.get("id"))
                 .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
+        }
+        // Fallback for valid Gemini session JSON files larger than 32 KB (truncated prefix)
+        static GEMINI_SID_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = GEMINI_SID_RE.get_or_init(|| {
+            regex::Regex::new(r#""(?:sessionId|id)"\s*:\s*"([^"\\]{1,128})""#)
+                .expect("valid gemini session id regex")
+        });
+        if let Some(caps) = re.captures(&buf) {
+            if let Some(m) = caps.get(1) {
+                if !m.as_str().is_empty() {
+                    return Some(m.as_str().to_string());
+                }
+            }
         }
         return None;
     }
-    let mut reader = BufReader::new(f);
+    let mut reader = BufReader::new(f.take(MAX_TRANSCRIPT_STREAM_BYTES));
     let mut line_buf = Vec::new();
     for _ in 0..25 {
         match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
@@ -112,8 +124,7 @@ fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<String> {
 }
 
 fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext> {
-    let f = File::open(path)?;
-    let mut reader = BufReader::new(f);
+    let mut reader = open_transcript_reader(path)?;
     let mut raw_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -245,8 +256,7 @@ fn extract_claude_session_context(path: &Path) -> Result<ResolvedSessionContext>
 }
 
 fn extract_codex_session_context(path: &Path) -> Result<ResolvedSessionContext> {
-    let f = File::open(path)?;
-    let mut reader = BufReader::new(f);
+    let mut reader = open_transcript_reader(path)?;
     let mut raw_id = path
         .file_stem()
         .and_then(|s| s.to_str())

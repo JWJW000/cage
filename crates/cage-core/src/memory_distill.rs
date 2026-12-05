@@ -170,6 +170,7 @@ fn read_head_and_tail(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<S
 /// (`<system-reminder type="...">`, `<SYSTEM_MESSAGE priority="high">`) and nested tags.
 pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
     let mut out = raw.to_string();
+    let mut lower = out.to_ascii_lowercase();
     for tag in [
         "system-reminder",
         "user-prompt-submit-hook",
@@ -184,11 +185,7 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
         let open_prefix = format!("<{}", tag.to_ascii_lowercase());
         let close_tag = format!("</{}>", tag.to_ascii_lowercase());
         let mut search_from = 0usize;
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(rel_s) = lower[search_from..].find(&open_prefix) else {
-                break;
-            };
+        while let Some(rel_s) = lower[search_from..].find(&open_prefix) {
             let s = search_from + rel_s;
             let after_name = s + open_prefix.len();
             let valid_open = lower
@@ -207,6 +204,7 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
                 |bytes: &[u8], end: usize| bytes.get(end.saturating_sub(2)) == Some(&b'/');
             if is_self_closing_tag(lower.as_bytes(), open_end) {
                 out.replace_range(s..open_end, " ");
+                lower.replace_range(s..open_end, " ");
                 search_from = s + 1;
                 continue;
             }
@@ -248,6 +246,7 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
             }
             if let Some(end) = matched_end {
                 out.replace_range(s..end, " ");
+                lower.replace_range(s..end, " ");
                 search_from = s + 1;
             } else {
                 // Unclosed tag in ordinary user prose: leave intact and continue scanning later blocks.

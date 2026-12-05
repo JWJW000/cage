@@ -52,6 +52,37 @@ pub(super) fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// Fast O(1) prefix filter for OMP JSONL lines whose top-level `"type"` is printed first.
+/// Returns `true` ONLY when the line is guaranteed to be ignored by `parse_omp_jsonl`
+/// (i.e. neither `session`, `model_change`, nor an assistant `message`).
+#[inline]
+fn is_ignorable_omp_prefix(raw: &[u8]) -> bool {
+    if let Some(rest) = raw.strip_prefix(b"{\"type\":\"") {
+        if let Some(end) = rest.iter().take(32).position(|&b| b == b'"') {
+            let typ = &rest[..end];
+            if typ != b"message" && typ != b"session" && typ != b"model_change" {
+                return true;
+            }
+            if typ == b"message" {
+                let head = &raw[..raw.len().min(320)];
+                if bytes_contains(head, b"\"message\":{\"role\":\"toolResult\"")
+                    || bytes_contains(head, b"\"message\":{\"role\":\"user\"")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Fast O(1) prefix filter for Codex JSONL `response_item` lines.
+#[inline]
+fn is_ignorable_codex_prefix(raw: &[u8]) -> bool {
+    let head = &raw[..raw.len().min(128)];
+    bytes_contains(head, b"\"type\":\"response_item\"")
+}
+
 /// Reads a single line up to `max_bytes` into a reusable byte buffer (zero per-line allocation).
 #[inline]
 pub(super) fn read_bounded_line_bytes<R: BufRead>(
@@ -375,11 +406,19 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         let has_usage = bytes_contains(&raw, b"\"usage\"");
         if !has_usage {
             if session_cwd.is_none() && bytes_contains(&raw, b"\"cwd\"") {
-                let line = bytes_as_cow_str(&raw);
-                if let Ok(c) = serde_json::from_str::<ClaudeCwdOnlyLine>(&line) {
+                if let Ok(c) = serde_json::from_slice::<ClaudeCwdOnlyLine>(&raw) {
                     if let Some(cwd) = c.cwd.as_deref() {
                         if !cwd.is_empty() {
                             session_cwd = Some(short_project_name(cwd));
+                        }
+                    }
+                } else {
+                    let line = bytes_as_cow_str(&raw);
+                    if let Ok(c) = serde_json::from_str::<ClaudeCwdOnlyLine>(&line) {
+                        if let Some(cwd) = c.cwd.as_deref() {
+                            if !cwd.is_empty() {
+                                session_cwd = Some(short_project_name(cwd));
+                            }
                         }
                     }
                 }
@@ -387,10 +426,16 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             continue;
         }
 
-        let line = bytes_as_cow_str(&raw);
-        let obj: ClaudeJsonlLine = match serde_json::from_str(&line) {
+        let lossy_buf: String;
+        let obj: ClaudeJsonlLine = match serde_json::from_slice(&raw) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                lossy_buf = String::from_utf8_lossy(&raw).into_owned();
+                match serde_json::from_str(&lossy_buf) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                }
+            }
         };
 
         if let Some(cwd) = obj.cwd.as_deref() {
@@ -535,16 +580,25 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if !ok_len {
             continue;
         }
+        if is_ignorable_codex_prefix(&raw) {
+            continue;
+        }
         if !bytes_contains(&raw, b"token_count")
             && !bytes_contains(&raw, b"turn_context")
             && !bytes_contains(&raw, b"session_meta")
         {
             continue;
         }
-        let line = bytes_as_cow_str(&raw);
-        let obj: CodexJsonlLine = match serde_json::from_str(&line) {
+        let lossy_buf: String;
+        let obj: CodexJsonlLine = match serde_json::from_slice(&raw) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                lossy_buf = String::from_utf8_lossy(&raw).into_owned();
+                match serde_json::from_str(&lossy_buf) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                }
+            }
         };
 
         let typ = obj.kind.as_deref().unwrap_or("");
@@ -921,16 +975,28 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if !ok_len {
             continue;
         }
-        if !bytes_contains(&raw, b"\"usage\"")
-            && !bytes_contains(&raw, b"\"cwd\"")
-            && !bytes_contains(&raw, b"\"modelId\"")
-        {
+        if is_ignorable_omp_prefix(&raw) {
             continue;
         }
-        let line = bytes_as_cow_str(&raw);
-        let obj: OmpJsonlLine = match serde_json::from_str(&line) {
+        // Fast check: for assistant messages, `"usage"` sits near the tail of the line; check tail first.
+        let tail_start = raw.len().saturating_sub(1024);
+        let maybe_relevant = bytes_contains(&raw[tail_start..], b"\"usage\"")
+            || bytes_contains(&raw, b"\"usage\"")
+            || bytes_contains(&raw, b"\"cwd\"")
+            || bytes_contains(&raw, b"\"modelId\"");
+        if !maybe_relevant {
+            continue;
+        }
+        let lossy_buf: String;
+        let obj: OmpJsonlLine = match serde_json::from_slice(&raw) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(_) => {
+                lossy_buf = String::from_utf8_lossy(&raw).into_owned();
+                match serde_json::from_str(&lossy_buf) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                }
+            }
         };
         let typ = obj.kind.as_deref().unwrap_or("");
         if typ == "session" {

@@ -14,7 +14,7 @@ use chrono::{DateTime, Local, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::io::BufReader;
+use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use walkdir::WalkDir;
@@ -1157,64 +1157,156 @@ struct MagpieUsageLine<'a> {
     t: FlexibleTimestamp,
 }
 
+fn parse_magpie_line_bytes(
+    raw: &[u8],
+    path: &Path,
+    cached_mtime: &mut Option<DateTime<Utc>>,
+    out: &mut Vec<UsageEvent>,
+) {
+    if raw.is_empty() || raw.len() > MAX_COST_LINE_BYTES || bytes_contains(raw, b"\"kind\":\"mcp\"") {
+        return;
+    }
+    let parsed_obj: Option<MagpieUsageLine<'_>> = match serde_json::from_slice(raw) {
+        Ok(v) => Some(v),
+        Err(_) => {
+            let line = bytes_as_cow_str(raw);
+            serde_json::from_str(&line).ok().map(|v: MagpieUsageLine<'_>| MagpieUsageLine {
+                kind: LenientStr(v.kind.0.map(|c| std::borrow::Cow::Owned(c.into_owned()))),
+                raw_in: v.raw_in,
+                output: v.output,
+                cache_read: v.cache_read,
+                cache_write: v.cache_write,
+                agent: LenientStr(v.agent.0.map(|c| std::borrow::Cow::Owned(c.into_owned()))),
+                served: LenientStr(v.served.0.map(|c| std::borrow::Cow::Owned(c.into_owned()))),
+                model: LenientStr(v.model.0.map(|c| std::borrow::Cow::Owned(c.into_owned()))),
+                t: v.t,
+            })
+        }
+    };
+    let Some(obj) = parsed_obj else {
+        return;
+    };
+    if obj.kind.as_deref() == Some("mcp") {
+        return;
+    }
+    let raw_in = obj.raw_in.0.unwrap_or(0);
+    let output = obj.output.0.unwrap_or(0);
+    let cache_read = obj.cache_read.0.unwrap_or(0);
+    let cache_write = obj.cache_write.0.unwrap_or(0);
+    let input_tokens = raw_in.saturating_sub(cache_read);
+    if input_tokens + cache_read + cache_write + output == 0 {
+        return;
+    }
+    let Some(source) = obj.agent.as_deref().and_then(map_magpie_agent_to_source) else {
+        return;
+    };
+    let (model, raw_model) = obj
+        .served
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.model.as_deref().filter(|s| !s.is_empty()))
+        .map(split_model_names)
+        .unwrap_or_else(|| ("unknown".into(), None));
+    let timestamp = obj
+        .t
+        .0
+        .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
+    let date = timestamp.with_timezone(&Local).date_naive();
+    let session_id = format!("magpie-{source}-{date}");
+
+    out.push(UsageEvent {
+        session_id,
+        source: source.clone(),
+        model,
+        raw_model,
+        project: source,
+        timestamp,
+        date,
+        input_tokens,
+        cache_write_tokens: cache_write,
+        cache_read_tokens: cache_read,
+        output_tokens: output,
+        dedup_id: None,
+    });
+}
+
 pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let Some(file) = open_cost_file_nofollow(path) else {
         return;
     };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Parallel newline-aligned chunk parsing for large Magpie usage logs (512 KB .. 128 MB).
+    if (512 * 1024..=128 * 1024 * 1024).contains(&file_len) {
+        let mut buf = Vec::with_capacity(file_len as usize);
+        if file
+            .take(128 * 1024 * 1024 + 1)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && buf.len() <= 128 * 1024 * 1024
+        {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4);
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(workers);
+            let target = buf.len() / workers;
+            let mut start = 0usize;
+            for i in 0..workers {
+                if start >= buf.len() {
+                    break;
+                }
+                let end = if i + 1 == workers {
+                    buf.len()
+                } else {
+                    let approx = (start + target).min(buf.len());
+                    match buf[approx..].iter().position(|&b| b == b'\n') {
+                        Some(rel) => approx + rel + 1,
+                        None => buf.len(),
+                    }
+                };
+                if end > start {
+                    ranges.push((start, end));
+                }
+                start = end;
+            }
+            let data = &buf[..];
+            let mtime_shared = file_mtime_utc(path);
+            let parts: Vec<Vec<UsageEvent>> = std::thread::scope(|s| {
+                let handles: Vec<_> = ranges
+                    .into_iter()
+                    .map(|(lo, hi)| {
+                        s.spawn(move || {
+                            let mut local = Vec::new();
+                            let mut cached_mt = Some(mtime_shared);
+                            for line in data[lo..hi].split(|&b| b == b'\n') {
+                                let clean = line.strip_suffix(b"\r").unwrap_or(line);
+                                parse_magpie_line_bytes(clean, path, &mut cached_mt, &mut local);
+                            }
+                            local
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            for part in parts {
+                out.extend(part);
+            }
+            return;
+        }
+        return;
+    }
+
     let mut reader = BufReader::with_capacity(128 * 1024, file);
     let mut raw = Vec::with_capacity(4 * 1024);
     let mut cached_mtime: Option<DateTime<Utc>> = None;
 
     while let Some(ok_len) = read_bounded_line_bytes(&mut reader, &mut raw, MAX_COST_LINE_BYTES) {
-        if !ok_len || bytes_contains(&raw, b"\"kind\":\"mcp\"") {
+        if !ok_len {
             continue;
         }
-        let line = bytes_as_cow_str(&raw);
-        let Ok(obj) = serde_json::from_str::<MagpieUsageLine>(&line) else {
-            continue;
-        };
-        if obj.kind.as_deref() == Some("mcp") {
-            continue;
-        }
-        let raw_in = obj.raw_in.0.unwrap_or(0);
-        let output = obj.output.0.unwrap_or(0);
-        let cache_read = obj.cache_read.0.unwrap_or(0);
-        let cache_write = obj.cache_write.0.unwrap_or(0);
-        let input_tokens = raw_in.saturating_sub(cache_read);
-        if input_tokens + cache_read + cache_write + output == 0 {
-            continue;
-        }
-        let Some(source) = obj.agent.as_deref().and_then(map_magpie_agent_to_source) else {
-            continue;
-        };
-        let (model, raw_model) = obj
-            .served
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .or_else(|| obj.model.as_deref().filter(|s| !s.is_empty()))
-            .map(split_model_names)
-            .unwrap_or_else(|| ("unknown".into(), None));
-        let timestamp = obj
-            .t
-            .0
-            .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
-        let date = timestamp.with_timezone(&Local).date_naive();
-        let session_id = format!("magpie-{source}-{date}");
-
-        out.push(UsageEvent {
-            session_id,
-            source: source.clone(),
-            model,
-            raw_model,
-            project: source,
-            timestamp,
-            date,
-            input_tokens,
-            cache_write_tokens: cache_write,
-            cache_read_tokens: cache_read,
-            output_tokens: output,
-            dedup_id: None,
-        });
+        parse_magpie_line_bytes(&raw, path, &mut cached_mtime, out);
     }
 }
 

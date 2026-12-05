@@ -510,14 +510,6 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         };
                         let eff_json = sub_json || json;
-                        if !plan.supported {
-                            if eff_json {
-                                print_json(&plan);
-                            } else {
-                                eprintln!("Error: {}", plan.note);
-                            }
-                            process::exit(1);
-                        }
                         if dry_run {
                             if eff_json {
                                 print_json(&plan);
@@ -525,6 +517,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 format::print_resume_plan(&plan, None);
                             }
                             return;
+                        }
+                        if !plan.supported {
+                            if eff_json {
+                                print_json(&plan);
+                            } else {
+                                eprintln!("Error: {}", plan.note);
+                            }
+                            process::exit(1);
                         }
                         let term_id = eff_term.unwrap_or_else(|| load_config().preferred_terminal);
                         let launch_cwd = if PathBuf::from(&plan.cwd).is_dir() {

@@ -1,0 +1,568 @@
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  ExternalLink,
+  Eye,
+  EyeOff,
+  Plus,
+  RefreshCw,
+  Trash2,
+  X,
+  Zap,
+} from "lucide-react";
+import { MacPopUpButton } from "../ui/MacPopUpButton";
+import { MacToggle } from "../ui/MacToggle";
+import { SegmentedControl } from "../ui/SegmentedControl";
+import type {
+  LlmHubConfig,
+  LlmModelItem,
+  LlmProviderConfig,
+  LlmTestResult,
+} from "../../types";
+import { PROTOCOL_OPTIONS, TAG_META, previewChatEndpoint } from "./llmMeta";
+
+interface Props {
+  hub: LlmHubConfig;
+  activeProvider: LlmProviderConfig;
+  activeTest: LlmTestResult | undefined;
+  filteredModels: LlmModelItem[];
+  previewModel: string;
+  showKey: boolean;
+  setShowKey: (next: boolean | ((v: boolean) => boolean)) => void;
+  showAdvanced: boolean;
+  setShowAdvanced: (next: boolean | ((v: boolean) => boolean)) => void;
+  confirmDeleteId: string | null;
+  setConfirmDeleteId: (id: string | null) => void;
+  newModelInput: string;
+  setNewModelInput: (val: string) => void;
+  modelQuery: string;
+  setModelQuery: (val: string) => void;
+  fetchingModels: boolean;
+  testingTarget: string | null;
+  updateHub: (nextHub: LlmHubConfig) => void;
+  updateProvider: (id: string, patch: Partial<LlmProviderConfig>) => void;
+  onTestClick: (modelId?: string) => void;
+  onDismissTestResult: (providerId: string) => void;
+  onFetchClick: () => void;
+  onAddManualModel: () => void;
+  onDeleteProvider: (id: string) => void;
+  onOpenExternalUrl: (url: string) => void;
+}
+
+export function LlmProviderDetailPane({
+  hub,
+  activeProvider,
+  activeTest,
+  filteredModels,
+  previewModel,
+  showKey,
+  setShowKey,
+  showAdvanced,
+  setShowAdvanced,
+  confirmDeleteId,
+  setConfirmDeleteId,
+  newModelInput,
+  setNewModelInput,
+  modelQuery,
+  setModelQuery,
+  fetchingModels,
+  testingTarget,
+  updateHub,
+  updateProvider,
+  onTestClick,
+  onDismissTestResult,
+  onFetchClick,
+  onAddManualModel,
+  onDeleteProvider,
+  onOpenExternalUrl,
+}: Props) {
+  return (
+    <div className="llm-detail-pane">
+      {/* Detail Header & Connection Test */}
+      <div className="inset-group">
+        <div className="list-row" style={{ gap: 10, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 200px", minWidth: 0 }}>
+            <input
+              className="mac-input"
+              style={{ fontWeight: 600, fontSize: 13.5, width: "min(200px, 100%)" }}
+              value={activeProvider.name}
+              onChange={(e) => updateProvider(activeProvider.id, { name: e.target.value })}
+            />
+            <MacPopUpButton
+              value={activeProvider.protocol}
+              onChange={(proto) => updateProvider(activeProvider.id, { protocol: proto })}
+              options={PROTOCOL_OPTIONS}
+            />
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <button
+              className="btn sm"
+              disabled={testingTarget !== null}
+              onClick={() => onTestClick()}
+            >
+              <Zap
+                size={12}
+                className={testingTarget === activeProvider.id ? "spin" : ""}
+              />
+              <span>{testingTarget === activeProvider.id ? "测试中..." : "测试连通"}</span>
+            </button>
+
+            {activeProvider.website && (
+              <button
+                className="icon-btn"
+                title="打开服务商控制台"
+                onClick={() => onOpenExternalUrl(activeProvider.website)}
+              >
+                <ExternalLink size={13} />
+              </button>
+            )}
+
+            {confirmDeleteId === activeProvider.id ? (
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                <button
+                  type="button"
+                  className="btn ghost sm"
+                  onClick={() => setConfirmDeleteId(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="btn danger sm"
+                  onClick={() => onDeleteProvider(activeProvider.id)}
+                >
+                  确认删除
+                </button>
+              </div>
+            ) : (
+              <button
+                className="icon-btn"
+                title="删除此服务商"
+                onClick={() => setConfirmDeleteId(activeProvider.id)}
+              >
+                <Trash2 size={13} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Live Connectivity Diagnostic Banner */}
+        {activeTest && (
+          <div
+            className="list-row"
+            style={{
+              padding: "9px 14px",
+              background: activeTest.ok ? "var(--emerald-soft)" : "var(--coral-soft)",
+              flexDirection: "column",
+              alignItems: "stretch",
+              gap: 3,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span
+                style={{
+                  fontWeight: 600,
+                  fontSize: 12,
+                  color: activeTest.ok ? "var(--emerald)" : "var(--coral)",
+                }}
+              >
+                {activeTest.ok
+                  ? `✓ ${activeTest.model_id} 连通成功 · HTTP ${activeTest.http_status} · ${activeTest.latency_ms} ms`
+                  : `✕ 连通失败${activeTest.http_status ? ` · HTTP ${activeTest.http_status}` : ""} · ${activeTest.error ?? "未知错误"}`}
+              </span>
+              <button
+                className="icon-btn"
+                onClick={() => onDismissTestResult(activeProvider.id)}
+              >
+                <X size={11} />
+              </button>
+            </div>
+            <div className="muted" style={{ fontSize: 11.5 }}>
+              {activeTest.diagnostic_hint}
+              {activeTest.ok && activeTest.reply_preview
+                ? ` · ${activeTest.reply_preview}`
+                : ""}
+            </div>
+          </div>
+        )}
+
+        {/* Base URL + Live Resolved Endpoint Preview */}
+        <div
+          className="list-row"
+          style={{ flexDirection: "column", alignItems: "stretch", gap: 7, padding: "11px 14px" }}
+        >
+          <div style={{ fontWeight: 500 }}>API 地址</div>
+          <input
+            className="mac-input mono"
+            style={{ width: "100%" }}
+            placeholder="https://api.deepseek.com/v1"
+            title="末尾加 # 可强制原样请求，不自动追加路径"
+            value={activeProvider.base_url}
+            onChange={(e) => updateProvider(activeProvider.id, { base_url: e.target.value })}
+          />
+          <div className="llm-endpoint-preview">
+            POST {previewChatEndpoint(activeProvider, previewModel)}
+          </div>
+        </div>
+
+        {/* API Key with Show/Hide */}
+        <div
+          className="list-row"
+          style={{ flexDirection: "column", alignItems: "stretch", gap: 7, padding: "11px 14px" }}
+        >
+          <div style={{ fontWeight: 500 }}>API Key</div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <input
+              className="mac-input mono"
+              style={{ flex: 1, minWidth: 0 }}
+              type={showKey ? "text" : "password"}
+              placeholder={
+                activeProvider.preset === "ollama" || activeProvider.preset === "lmstudio"
+                  ? "本地服务可留空"
+                  : "sk-... 或 $API_KEY"
+              }
+              value={activeProvider.api_key}
+              onChange={(e) => updateProvider(activeProvider.id, { api_key: e.target.value })}
+            />
+            <button
+              className="icon-btn"
+              title={showKey ? "隐藏" : "显示"}
+              onClick={() => setShowKey((v) => !v)}
+            >
+              {showKey ? <EyeOff size={13} /> : <Eye size={13} />}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Models Management Section */}
+      <div>
+        <div
+          className="group-caption"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+        >
+          <span>
+            模型 · {activeProvider.models.filter((m) => m.enabled).length} /{" "}
+            {activeProvider.models.length}
+          </span>
+          <button
+            className="btn sm"
+            disabled={fetchingModels}
+            onClick={onFetchClick}
+          >
+            <RefreshCw size={11} className={fetchingModels ? "spin" : ""} />
+            <span>{fetchingModels ? "同步中..." : "同步模型"}</span>
+          </button>
+        </div>
+
+        <div className="inset-group">
+          {/* Manual add + filter row */}
+          <div className="list-row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <input
+              className="mac-input mono"
+              style={{ flex: "1 1 180px", minWidth: 0 }}
+              placeholder="添加模型 ID，逗号分隔"
+              value={newModelInput}
+              onChange={(e) => setNewModelInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") onAddManualModel();
+              }}
+            />
+            <button
+              className="btn sm"
+              disabled={!newModelInput.trim()}
+              onClick={onAddManualModel}
+            >
+              <Plus size={12} /> 添加
+            </button>
+            {activeProvider.models.length > 5 && (
+              <input
+                className="mac-input"
+                style={{ width: 140 }}
+                placeholder="筛选..."
+                value={modelQuery}
+                onChange={(e) => setModelQuery(e.target.value)}
+              />
+            )}
+          </div>
+
+          {/* Scrollable Models List */}
+          <div className="llm-model-scroll">
+            {filteredModels.length === 0 ? (
+              <div className="list-row muted" style={{ justifyContent: "center", padding: 20 }}>
+                暂无模型
+              </div>
+            ) : (
+              filteredModels.map((m) => {
+                const isDefault =
+                  hub.default_model?.provider_id === activeProvider.id &&
+                  hub.default_model?.model_id === m.id;
+                const testKey = `${activeProvider.id}::${m.id}`;
+                return (
+                  <div key={m.id} className="list-row" style={{ gap: 8, padding: "8px 14px" }}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span className="mono truncate" style={{ fontSize: 12.5, fontWeight: 500 }}>
+                          {m.id}
+                        </span>
+                        {m.tags.map((t) => {
+                          const meta = TAG_META[t] ?? { label: t, tone: "muted" };
+                          return (
+                            <span key={t} className={`tag ${meta.tone}`} style={{ fontSize: 10 }}>
+                              {meta.label}
+                            </span>
+                          );
+                        })}
+                        {m.context_k && (
+                          <span className="muted mono" style={{ fontSize: 10.5 }}>
+                            {m.context_k >= 1000 ? `${m.context_k / 1000}M` : `${m.context_k}K`}
+                          </span>
+                        )}
+                        {m.last_latency_ms != null && (
+                          <span className="mono" style={{ fontSize: 10.5, color: "var(--emerald)" }}>
+                            {m.last_latency_ms}ms
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                      <button
+                        className="btn ghost sm"
+                        disabled={testingTarget !== null}
+                        onClick={() => onTestClick(m.id)}
+                        title="测试此模型连通与延迟"
+                      >
+                        <Zap size={11} className={testingTarget === testKey ? "spin" : ""} />
+                      </button>
+                      {isDefault ? (
+                        <span className="tag emerald" style={{ fontSize: 10.5 }}>
+                          <Check size={10} /> 默认
+                        </span>
+                      ) : (
+                        <button
+                          className="btn ghost sm"
+                          onClick={() =>
+                            updateHub({
+                              ...hub,
+                              default_model: {
+                                provider_id: activeProvider.id,
+                                model_id: m.id,
+                              },
+                            })
+                          }
+                        >
+                          设为默认
+                        </button>
+                      )}
+                      <MacToggle
+                        checked={m.enabled}
+                        onChange={(v) =>
+                          updateProvider(activeProvider.id, {
+                            models: activeProvider.models.map((x) =>
+                              x.id === m.id ? { ...x, enabled: v } : x
+                            ),
+                          })
+                        }
+                      />
+                      <button
+                        className="icon-btn"
+                        title="移除模型"
+                        onClick={() =>
+                          updateProvider(activeProvider.id, {
+                            models: activeProvider.models.filter((x) => x.id !== m.id),
+                          })
+                        }
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible Advanced Options */}
+      <div className="inset-group">
+        <button
+          className="list-row clickable"
+          style={{
+            width: "100%",
+            border: "none",
+            background: "transparent",
+            color: "inherit",
+            textAlign: "left",
+          }}
+          onClick={() => setShowAdvanced((v) => !v)}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 500 }}>
+            {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            <span>高级设置</span>
+          </span>
+          <span className="muted mono" style={{ fontSize: 11 }}>
+            {activeProvider.use_proxy ? "代理" : "直连"} · {activeProvider.timeout_secs}s
+            {activeProvider.custom_headers.length > 0
+              ? ` · ${activeProvider.custom_headers.length} 头`
+              : ""}
+          </span>
+        </button>
+
+        {showAdvanced && (
+          <>
+            <div className="list-row">
+              <div style={{ fontWeight: 500 }}>使用系统代理</div>
+              <MacToggle
+                checked={activeProvider.use_proxy}
+                onChange={(v) => updateProvider(activeProvider.id, { use_proxy: v })}
+              />
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap" }}>
+              <div style={{ fontWeight: 500 }}>超时时间</div>
+              <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                {[60, 120, 180, 300].map((sec) => (
+                  <button
+                    key={sec}
+                    className={`btn sm ${activeProvider.timeout_secs === sec ? "primary" : "ghost"}`}
+                    onClick={() => updateProvider(activeProvider.id, { timeout_secs: sec })}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div
+              className="list-row"
+              style={{ flexDirection: "column", alignItems: "stretch", gap: 8, padding: "11px 14px" }}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                <div style={{ fontWeight: 500 }}>自定义请求头</div>
+                <button
+                  className="btn sm"
+                  onClick={() =>
+                    updateProvider(activeProvider.id, {
+                      custom_headers: [...activeProvider.custom_headers, { key: "", value: "" }],
+                    })
+                  }
+                >
+                  <Plus size={11} /> 添加
+                </button>
+              </div>
+              {activeProvider.custom_headers.map((h, idx) => (
+                <div key={idx} style={{ display: "flex", gap: 6 }}>
+                  <input
+                    className="mac-input mono"
+                    style={{ flex: 1 }}
+                    placeholder="Header"
+                    value={h.key}
+                    onChange={(e) => {
+                      const next = activeProvider.custom_headers.map((item, i) =>
+                        i === idx ? { ...item, key: e.target.value } : item
+                      );
+                      updateProvider(activeProvider.id, { custom_headers: next });
+                    }}
+                  />
+                  <input
+                    className="mac-input mono"
+                    style={{ flex: 1 }}
+                    placeholder="Value"
+                    value={h.value}
+                    onChange={(e) => {
+                      const next = activeProvider.custom_headers.map((item, i) =>
+                        i === idx ? { ...item, value: e.target.value } : item
+                      );
+                      updateProvider(activeProvider.id, { custom_headers: next });
+                    }}
+                  />
+                  <button
+                    className="icon-btn"
+                    onClick={() =>
+                      updateProvider(activeProvider.id, {
+                        custom_headers: activeProvider.custom_headers.filter((_, i) => i !== idx),
+                      })
+                    }
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {/* Global Sampling & Failover Controls */}
+            <div className="list-row" style={{ flexWrap: "wrap", gap: 10 }}>
+              <div style={{ fontWeight: 500 }}>推理强度</div>
+              <SegmentedControl
+                value={hub.reasoning_effort}
+                onChange={(v) => updateHub({ ...hub, reasoning_effort: v })}
+                options={[
+                  { value: "off", label: "关闭" },
+                  { value: "low", label: "低" },
+                  { value: "medium", label: "中" },
+                  { value: "high", label: "高" },
+                ]}
+              />
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap", gap: 10 }}>
+              <div style={{ fontWeight: 500 }}>故障降级</div>
+              <SegmentedControl
+                value={hub.failover_policy}
+                onChange={(v) => updateHub({ ...hub, failover_policy: v })}
+                options={[
+                  { value: "errors_429_5xx", label: "429 / 5xx / 超时" },
+                  { value: "any_error", label: "任意错误" },
+                  { value: "off", label: "关闭" },
+                ]}
+              />
+            </div>
+
+            <div className="list-row" style={{ flexWrap: "wrap", gap: 12 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 500 }}>采样温度</span>
+                <input
+                  type="number"
+                  step="0.1"
+                  min="0"
+                  max="2"
+                  className="mac-input mono"
+                  style={{ width: 68, textAlign: "right" }}
+                  value={hub.temperature}
+                  onChange={(e) => {
+                    const v = parseFloat(e.target.value);
+                    if (!Number.isNaN(v) && v >= 0 && v <= 2) {
+                      updateHub({ ...hub, temperature: v });
+                    }
+                  }}
+                />
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontWeight: 500 }}>最大输出</span>
+                <input
+                  type="number"
+                  step="256"
+                  min="256"
+                  max="32768"
+                  className="mac-input mono"
+                  style={{ width: 88, textAlign: "right" }}
+                  value={hub.max_tokens}
+                  onChange={(e) => {
+                    const v = parseInt(e.target.value, 10);
+                    if (!Number.isNaN(v) && v >= 256) {
+                      updateHub({ ...hub, max_tokens: v });
+                    }
+                  }}
+                />
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

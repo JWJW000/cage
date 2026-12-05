@@ -403,9 +403,8 @@ pub(super) fn maybe_cached_parse_batch(
 
     let mut slots: Vec<Option<Vec<UsageEvent>>> = vec![None; paths.len()];
     let mut misses: Vec<(usize, &PathBuf, Option<SystemTime>, u64)> = Vec::new();
-
-    if use_cache {
-        let metas: Vec<(Option<SystemTime>, u64)> = paths
+    let metas: Vec<(Option<SystemTime>, u64)> = if use_cache {
+        paths
             .iter()
             .map(|p| {
                 let meta = std::fs::metadata(p).ok();
@@ -414,7 +413,12 @@ pub(super) fn maybe_cached_parse_batch(
                     meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 )
             })
-            .collect();
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if use_cache {
         if let Ok(guard) = cache.lock() {
             for (idx, p) in paths.iter().enumerate() {
                 let (mtime, len) = metas[idx];
@@ -476,13 +480,14 @@ pub(super) fn maybe_cached_parse_batch(
 
         if use_cache {
             if let Ok(mut guard) = cache.lock() {
-                for ((_, p, mtime, len), (_, evs)) in misses.iter().zip(parsed_by_miss.iter()) {
+                for (idx, evs) in &parsed_by_miss {
+                    let (mtime, len) = metas[*idx];
                     insert_cached_jsonl_entry(
                         &mut guard,
-                        (*p).clone(),
+                        paths[*idx].clone(),
                         CachedJsonlFile {
-                            mtime: *mtime,
-                            len: *len,
+                            mtime,
+                            len,
                             extra_mtime: None,
                             extra_len: 0,
                             events: evs.clone(),

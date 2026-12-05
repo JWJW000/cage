@@ -2,8 +2,14 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+const MAX_LICENSE_FILE_BYTES: usize = 64 * 1024;
+const MAX_CREEM_RESPONSE_BYTES: u64 = 64 * 1024;
+const MAX_CREEM_STDERR_BYTES: u64 = 16 * 1024;
+const HTTP_STATUS_MARKER: &str = "\n__CAGE_HTTP_STATUS__:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LicenseState {
@@ -38,14 +44,18 @@ fn license_file_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("cage").join("license.json"))
 }
 
+fn read_license_file_nofollow(path: &Path) -> Option<String> {
+    cage_core::system::read_file_capped_nofollow(path, MAX_LICENSE_FILE_BYTES)
+}
+
 pub fn load_license() -> LicenseState {
     let path = match license_file_path() {
-        Some(p) if p.exists() => p,
-        _ => return LicenseState::default(),
+        Some(p) => p,
+        None => return LicenseState::default(),
     };
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return LicenseState::default(),
+    let text = match read_license_file_nofollow(&path) {
+        Some(t) => t,
+        None => return LicenseState::default(),
     };
     let mut state: LicenseState = serde_json::from_str(&text).unwrap_or_default();
     if state.active {
@@ -58,22 +68,156 @@ pub fn load_license() -> LicenseState {
     state
 }
 
+fn save_license_to(path: &Path, state: &LicenseState) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    cage_core::config::write_private_atomic_file(path, format!("{body}\n").as_bytes())
+        .map_err(|e| e.to_string())
+}
+
 fn save_license(state: &LicenseState) -> Result<(), String> {
     let path = license_file_path().ok_or_else(|| "Unable to locate home directory".to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let body = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
-    fs::write(&path, format!("{body}\n")).map_err(|e| e.to_string())
+    save_license_to(&path, state)
 }
 
 pub fn deactivate_license() -> Result<LicenseState, String> {
     if let Some(path) = license_file_path() {
-        if path.exists() {
+        if fs::symlink_metadata(&path).is_ok() {
             let _ = fs::remove_file(path);
         }
     }
     Ok(LicenseState::default())
+}
+
+struct PrivateTempPayload(PathBuf);
+
+impl PrivateTempPayload {
+    fn create(bytes: &[u8]) -> Result<Self, String> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!(".cage-lic-payload-{pid}-{seq}-{nanos}.json"));
+
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&path)
+            .map_err(|e| format!("Failed to stage license request: {e}"))?;
+        if let Err(e) = f.write_all(bytes) {
+            let _ = fs::remove_file(&path);
+            return Err(format!("Failed to write license request: {e}"));
+        }
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempPayload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn curl_config_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn find_curl_bin() -> Option<&'static str> {
+    [
+        "/usr/bin/curl",
+        "/opt/homebrew/opt/curl/bin/curl",
+        "/usr/local/bin/curl",
+    ]
+    .into_iter()
+    .find(|&cand| Path::new(cand).is_file())
+}
+
+fn parse_creem_activation_response(http_status: u16, body: &str) -> Result<Option<String>, String> {
+    if !(200..=299).contains(&http_status) {
+        if let Ok(parsed) = serde_json::from_str::<Value>(body) {
+            if let Some(msg) = parsed
+                .get("message")
+                .or_else(|| parsed.get("error"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return Err(cage_core::guard::redact_secrets_in_text(msg));
+            }
+        }
+        return Err(format!("License server returned HTTP {http_status}."));
+    }
+
+    let parsed: Value = serde_json::from_str(body)
+        .map_err(|_| "Unexpected response from license API. Check key or API configuration.".to_string())?;
+
+    let has_error = match parsed.get("error") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    };
+    if has_error {
+        let err_msg = parsed
+            .get("message")
+            .or_else(|| parsed.get("error"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("License key was rejected.");
+        return Err(cage_core::guard::redact_secrets_in_text(err_msg));
+    }
+
+    let status_str = parsed
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let instance_obj = parsed.get("instance").and_then(|v| v.as_object());
+
+    if status_str == "active" || (status_str.is_empty() && instance_obj.is_some()) {
+        let instance_id = instance_obj
+            .and_then(|i| i.get("id"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        Ok(instance_id)
+    } else {
+        let err_msg = parsed
+            .get("message")
+            .or_else(|| parsed.get("error"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("License key was rejected.");
+        Err(cage_core::guard::redact_secrets_in_text(err_msg))
+    }
 }
 
 /// Activate a license key against Creem's official License API (`https://api.creem.io/v1/licenses/activate`).
@@ -86,6 +230,9 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
     let key = raw_key.trim();
     if key.len() < 8 {
         return Err("License key is too short.".into());
+    }
+    if key.chars().any(|c| c.is_control()) {
+        return Err("License key contains invalid characters.".into());
     }
 
     let now = Utc::now();
@@ -105,11 +252,7 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
             message: "Local Pro evaluation license activated.".into(),
         };
         if let Some(p) = save_path {
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let body = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-            fs::write(p, format!("{body}\n")).map_err(|e| e.to_string())?;
+            save_license_to(p, &state)?;
         } else {
             save_license(&state)?;
         }
@@ -121,97 +264,121 @@ fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<Licens
         .unwrap_or_else(|_| "https://api.creem.io/v1/licenses/activate".to_string());
     let api_base = validate_creem_api_url(&api_base)?;
     let api_key = std::env::var("CAGE_CREEM_API_KEY").unwrap_or_default();
+    if api_key.chars().any(|c| c.is_control()) {
+        return Err("License API key contains invalid control characters.".into());
+    }
 
+    let curl_bin =
+        find_curl_bin().ok_or_else(|| "System curl binary not found.".to_string())?;
     let payload = json!({
         "key": key,
         "instance_name": local_machine_name(),
     })
     .to_string();
+    let payload_file = PrivateTempPayload::create(payload.as_bytes())?;
 
-    let mut cmd = Command::new("curl");
-    cmd.env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY");
-    cmd.args([
-        "-sS",
-        "--noproxy",
-        "*",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--max-time",
-        "10",
-        "-X",
-        "POST",
-        &api_base,
-        "-H",
-        "Content-Type: application/json",
-    ]);
+    let mut curl_cfg = format!(
+        "url = {}\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\ndata-binary = {}\n",
+        curl_config_quote(&api_base),
+        curl_config_quote(&format!("@{}", payload_file.path().display())),
+    );
     if !api_key.is_empty() {
-        cmd.args(["-H", &format!("x-api-key: {api_key}")]);
+        curl_cfg.push_str(&format!(
+            "header = {}\n",
+            curl_config_quote(&format!("x-api-key: {api_key}"))
+        ));
     }
-    cmd.args(["-d", &payload]);
 
-    let output = cmd
-        .output()
+    let mut cmd = Command::new(curl_bin);
+    cage_core::system::clear_proxy_env(&mut cmd);
+    cmd.env_remove("CURL_HOME")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args([
+            "-q",
+            "-g",
+            "-sS",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--connect-timeout",
+            "5",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "65536",
+            "-w",
+            "\n__CAGE_HTTP_STATUS__:%{http_code}",
+            "-K",
+            "-",
+        ]);
+
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to reach license server: {e}"))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(curl_cfg.as_bytes());
+    }
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(MAX_CREEM_RESPONSE_BYTES + 64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(MAX_CREEM_STDERR_BYTES).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed waiting for license server: {e}"))?;
+    let stdout_bytes = stdout_handle.join().unwrap_or_default();
+    let stderr_bytes = stderr_handle.join().unwrap_or_default();
+
+    if !status.success() {
+        let stderr = cage_core::guard::redact_secrets_in_text(&String::from_utf8_lossy(&stderr_bytes));
         return Err(format!("License server unreachable: {}", stderr.trim()));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed: Value = serde_json::from_str(&stdout)
-        .map_err(|_| "Unexpected response from license API. Check key or API configuration.".to_string())?;
+    let raw_stdout = String::from_utf8_lossy(&stdout_bytes);
+    let (body, http_status) = match raw_stdout.rsplit_once(HTTP_STATUS_MARKER) {
+        Some((b, code)) => (b, code.trim().parse::<u16>().unwrap_or(0)),
+        None => return Err("Unexpected response from license API.".into()),
+    };
 
-    let status_str = parsed
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let instance_id = parse_creem_activation_response(http_status, body)?
+        .or_else(|| Some(local_machine_name()));
 
-    if status_str == "active" || parsed.get("instance").is_some() {
-        let instance_id = parsed
-            .get("instance")
-            .and_then(|i| i.get("id"))
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string())
-            .or_else(|| Some(local_machine_name()));
-
-        let state = LicenseState {
-            plan: "pro".into(),
-            active: true,
-            masked_key: Some(masked),
-            instance_id,
-            provider: "creem".into(),
-            activated_at: Some(now),
-            last_verified_at: Some(now),
-            offline_grace_until: Some(now + Duration::days(14)),
-            message: "Cage Pro license activated.".into(),
-        };
-        if let Some(p) = save_path {
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let body = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
-            fs::write(p, format!("{body}\n")).map_err(|e| e.to_string())?;
-        } else {
-            save_license(&state)?;
-        }
-        Ok(state)
+    let state = LicenseState {
+        plan: "pro".into(),
+        active: true,
+        masked_key: Some(masked),
+        instance_id,
+        provider: "creem".into(),
+        activated_at: Some(now),
+        last_verified_at: Some(now),
+        offline_grace_until: Some(now + Duration::days(14)),
+        message: "Cage Pro license activated.".into(),
+    };
+    if let Some(p) = save_path {
+        save_license_to(p, &state)?;
     } else {
-        let err_msg = parsed
-            .get("message")
-            .or_else(|| parsed.get("error"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("License key was rejected.");
-        Err(err_msg.to_string())
+        save_license(&state)?;
     }
+    Ok(state)
 }
 
 fn validate_creem_api_url(raw: &str) -> Result<String, String> {
@@ -237,7 +404,12 @@ fn mask_key(key: &str) -> String {
 }
 
 fn local_machine_name() -> String {
-    Command::new("scutil")
+    let scutil_bin = if Path::new("/usr/sbin/scutil").is_file() {
+        "/usr/sbin/scutil"
+    } else {
+        return "cage-workstation".into();
+    };
+    Command::new(scutil_bin)
         .args(["--get", "ComputerName"])
         .output()
         .ok()
@@ -263,11 +435,19 @@ mod tests {
         }
 
         let dir = std::env::temp_dir().join(format!("cage-lic-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let path = dir.join("license.json");
         let eval = activate_license_at(Some(&path), "CAGE-EVAL-2026").unwrap();
         assert!(eval.active);
         assert_eq!(eval.plan, "pro_eval");
         assert!(!eval.message.contains('(') && !eval.message.contains(')'));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "license.json must be written with 0600 permissions");
+        }
 
         let short_err = activate_license_at(Some(&path), "short").unwrap_err();
         assert!(!short_err.contains('(') && !short_err.contains(')'));
@@ -277,6 +457,60 @@ mod tests {
         assert!(validate_creem_api_url("file:///etc/passwd").is_err());
         assert!(validate_creem_api_url("https://api.creem.io/v1\nX: 1").is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_creem_activation_rejects_non_2xx_and_null_instance_and_inactive_status() {
+        // Non-2xx status must be rejected even if JSON has status=active
+        assert!(
+            parse_creem_activation_response(403, r#"{"status":"active","instance":{"id":"i1"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_creem_activation_response(500, r#"{"error":"internal"}"#).is_err()
+        );
+        // 200 with instance: null or status: inactive/expired must be rejected
+        assert!(
+            parse_creem_activation_response(200, r#"{"status":"inactive","instance":null}"#).is_err()
+        );
+        assert!(
+            parse_creem_activation_response(200, r#"{"status":"expired","instance":{"id":"i1"}}"#)
+                .is_err()
+        );
+        assert!(
+            parse_creem_activation_response(200, r#"{"instance":null}"#).is_err()
+        );
+        assert!(
+            parse_creem_activation_response(200, r#"{"status":"active","error":"revoked"}"#)
+                .is_err()
+        );
+        // Valid 200 active responses succeed
+        assert_eq!(
+            parse_creem_activation_response(200, r#"{"status":"active","instance":{"id":"inst-42"}}"#)
+                .unwrap(),
+            Some("inst-42".to_string())
+        );
+        assert_eq!(
+            parse_creem_activation_response(200, r#"{"instance":{"id":"inst-99"}}"#).unwrap(),
+            Some("inst-99".to_string())
+        );
+    }
+
+    #[test]
+    fn license_save_rejects_symlink_target() {
+        let dir = std::env::temp_dir().join(format!("cage-lic-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.json");
+        fs::write(&victim, "KEEP").unwrap();
+        #[cfg(unix)]
+        {
+            let sym = dir.join("license.json");
+            std::os::unix::fs::symlink(&victim, &sym).unwrap();
+            assert!(activate_license_at(Some(&sym), "CAGE-EVAL-2026").is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

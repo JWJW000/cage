@@ -177,7 +177,7 @@ pub(crate) async fn export_cost_report(
                     fs::create_dir_all(parent).map_err(|e| format!("创建导出目录失败: {e}"))?;
                 }
             }
-            fs::write(&safe_path, res.content.as_bytes())
+            cage_core::system::write_private_export_file(&safe_path, res.content.as_bytes())
                 .map_err(|e| format!("写入导出文件失败: {e}"))?;
             res.written_path = Some(safe_path.display().to_string());
         }

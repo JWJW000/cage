@@ -183,7 +183,7 @@ pub fn generate_weekly_report(
                 fs::create_dir_all(parent)?;
             }
         }
-        fs::write(&path, &content)?;
+        crate::system::write_private_export_file(&path, content.as_bytes())?;
         Some(path.display().to_string())
     } else {
         None
@@ -478,6 +478,57 @@ mod tests {
         }
 
         assert!(generate_weekly_report(7, "md", Some(&base.join(".zshrc"))).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_guard_events_zero_returns_all_and_refuses_symlink() {
+        let base = std::env::temp_dir().join(format!("cage_guard_zero_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let log = base.join("guard-events.jsonl");
+        let ev1 = crate::guard::GuardEvent {
+            timestamp: Utc::now(),
+            tool_name: "Bash".into(),
+            decision: GuardDecision::Block,
+            rule_id: Some("RM_RF".into()),
+            excerpt: "rm -rf /".into(),
+            reason: "blocked".into(),
+        };
+        let ev2 = crate::guard::GuardEvent {
+            timestamp: Utc::now(),
+            tool_name: "Bash".into(),
+            decision: GuardDecision::Warn,
+            rule_id: Some("CURL".into()),
+            excerpt: "curl example.com".into(),
+            reason: "warn".into(),
+        };
+        let body = format!(
+            "{}\n{}\n",
+            serde_json::to_string(&ev1).unwrap(),
+            serde_json::to_string(&ev2).unwrap()
+        );
+        fs::write(&log, body).unwrap();
+
+        let all = crate::guard::read_guard_events_from_path(&log, 0);
+        assert_eq!(all.len(), 2, "limit == 0 must return all guard events for weekly reports");
+        assert_eq!(
+            all.iter().filter(|e| e.decision == GuardDecision::Block).count(),
+            1
+        );
+        let one = crate::guard::read_guard_events_from_path(&log, 1);
+        assert_eq!(one.len(), 1);
+
+        #[cfg(unix)]
+        {
+            let sym = base.join("sym-guard.jsonl");
+            std::os::unix::fs::symlink(&log, &sym).unwrap();
+            assert!(
+                crate::guard::read_guard_events_from_path(&sym, 0).is_empty(),
+                "symlinked guard log must be refused"
+            );
+        }
+
         let _ = fs::remove_dir_all(&base);
     }
 }

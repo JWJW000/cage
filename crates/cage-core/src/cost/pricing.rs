@@ -221,7 +221,9 @@ pub fn export_cost_json(report: &CostReport) -> crate::Result<String> {
 }
 
 pub(super) fn csv_escape_text(raw: &str) -> String {
-    let safe = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let needs_quote_prefix = raw.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || raw.trim_start().starts_with(['=', '+', '-', '@']);
+    let safe = if needs_quote_prefix {
         format!("'{raw}")
     } else {
         raw.to_string()

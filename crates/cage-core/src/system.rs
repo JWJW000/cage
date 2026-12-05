@@ -989,7 +989,7 @@ pub(crate) fn resolve_preferred_terminal_from(
 
 /// Write an exported/handoff file safely: refuse symlinks (`O_NOFOLLOW`), enforce `0600` on
 /// the open file descriptor BEFORE writing bytes so pre-existing permissive files never leak.
-pub(crate) fn write_private_export_file(dest: &Path, content: &[u8]) -> Result<()> {
+pub fn write_private_export_file(dest: &Path, content: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut opts = fs::OpenOptions::new();
     opts.create(true).write(true).truncate(true);
@@ -1328,7 +1328,7 @@ pub(crate) fn resolve_confined_home_sqlite_db(home: &Path, rel: &Path) -> Option
 }
 
 /// Remove inherited proxy environment variables so direct-first probes never silently route through a proxy.
-pub(crate) fn clear_proxy_env(cmd: &mut Command) {
+pub fn clear_proxy_env(cmd: &mut Command) {
     for var in [
         "http_proxy",
         "https_proxy",
@@ -1339,6 +1339,30 @@ pub(crate) fn clear_proxy_env(cmd: &mut Command) {
     ] {
         cmd.env_remove(var);
     }
+}
+
+/// Read a regular non-symlink UTF-8 file up to `max_bytes`, refusing symlinks via `O_NOFOLLOW`.
+pub fn read_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Canonicalize `path` directly if it exists, or canonicalize its deepest existing ancestor

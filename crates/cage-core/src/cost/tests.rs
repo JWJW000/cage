@@ -141,6 +141,7 @@ fn floors_5h_block_to_utc_hour_and_computes_burn() {
         session_id: "s1".into(),
         source: "Claude Code".into(),
         model: "claude-sonnet-4-5".into(),
+        raw_model: None,
         project: "moves".into(),
         timestamp: ts,
         date: ts.date_naive(),
@@ -180,7 +181,7 @@ fn exec_sqlite(db: &Path, sql: &str) {
     if let Some(p) = db.parent() {
         std::fs::create_dir_all(p).unwrap();
     }
-    let st = Command::new(find_sqlite3_bin())
+    let st = Command::new(find_sqlite3_bin().expect("sqlite3 binary required for tests"))
         .arg(db)
         .arg(sql)
         .status()
@@ -487,6 +488,7 @@ fn exports_rectangular_rfc4180_csv_with_formula_safety_and_json() {
         session_id: "=HYPERLINK(\"http://evil\")".into(),
         source: "Claude Code".into(),
         model: "claude-sonnet-4-5".into(),
+        raw_model: None,
         project: r#"/tmp/proj, "quoted", name"#.into(),
         timestamp: ts,
         date: ts.date_naive(),
@@ -699,6 +701,7 @@ fn gap7_exports_all_sessions_beyond_12_and_resolves_default_cache_rates() {
                 session_id: format!("sess-{i:02}"),
                 project: format!("/work/proj-{i:02}"),
                 model: "claude-sonnet-4-5".into(),
+                raw_model: None,
                 input_tokens: 1_000 + i as u64,
                 output_tokens: 200,
                 cache_read_tokens: 0,
@@ -746,6 +749,7 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
             model: "claude-sonnet-4-5".into(),
+            raw_model: None,
             project: "/tmp/demo".into(),
             timestamp: now - Duration::minutes(12),
             date: today,
@@ -760,6 +764,7 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
             model: "claude-sonnet-4-5".into(),
+            raw_model: None,
             project: "/tmp/demo".into(),
             timestamp: now - Duration::minutes(4),
             date: today,
@@ -774,6 +779,7 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
             model: "claude-sonnet-4-5".into(),
+            raw_model: None,
             project: "/tmp/demo".into(),
             timestamp: now - Duration::minutes(3),
             date: today,
@@ -788,6 +794,7 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
             model: "claude-sonnet-4-5".into(),
+            raw_model: None,
             project: "/tmp/demo".into(),
             timestamp: now - Duration::minutes(2),
             date: today,
@@ -802,6 +809,7 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
             model: "claude-sonnet-4-5".into(),
+            raw_model: None,
             project: "/tmp/demo".into(),
             timestamp: now - Duration::minutes(1),
             date: today,
@@ -958,4 +966,103 @@ fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources()
     let rep_ok = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
     assert_eq!(rep_ok.total.turns, 2);
     assert_eq!(rep_ok.total.input_tokens, 51234);
+}
+
+#[test]
+fn phase7_hardens_csv_utf8_gemini_provider_prefix_pricing_and_5h_block() {
+    // 1. CSV formula escaping catches leading spaces and leading newlines
+    assert!(pricing::csv_escape_text("  =CMD()").starts_with("'  =CMD()"));
+    assert!(pricing::csv_escape_text("\n=SUM(A1)").contains("'\n=SUM(A1)"));
+
+    // 2. Gemini CLI multibyte UTF-8 projectHash does not panic
+    let dir = TempDirGuard::new("cage_gemini_utf8");
+    let gem_path = dir.0.join("session.json");
+    std::fs::write(
+        &gem_path,
+        serde_json::json!({
+            "sessionId": "g-utf8",
+            "projectHash": "项目哈希测试名称超长",
+            "messages": [{
+                "type": "gemini",
+                "model": "openrouter/deepseek-r1",
+                "timestamp": Utc::now().to_rfc3339(),
+                "tokens": { "input": 1_000_000, "cached": 0, "output": 0, "thoughts": 0 }
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut gem_events = Vec::new();
+    parsers_cli::parse_gemini_cli_json(&gem_path, &mut gem_events);
+    assert_eq!(gem_events.len(), 1);
+    assert_eq!(gem_events[0].project, "gemini-项目哈希测试名称");
+    assert_eq!(gem_events[0].model, "deepseek-r1");
+    assert_eq!(
+        gem_events[0].raw_model.as_deref(),
+        Some("openrouter/deepseek-r1")
+    );
+
+    // 3. Provider-prefixed custom model pricing override applies to parsed events
+    let mut cfg = CageConfig::default();
+    cfg.custom_model_pricing
+        .push(crate::config::ModelPricingOverride {
+            model_pattern: "openrouter/deepseek-*".into(),
+            input_per_m: 9.0,
+            output_per_m: 18.0,
+            cache_read_per_m: 0.9,
+            cache_write_per_m: 11.25,
+        });
+    let rep = aggregate_events(&gem_events, 1, Some(30), &cfg);
+    assert!(
+        (rep.total.cost_usd - 9.0).abs() < 1e-6,
+        "provider-prefixed override should yield $9.00, got {}",
+        rep.total.cost_usd
+    );
+
+    // 4. Future-dated event does not hijack or deactivate the active 5h block,
+    // and compute_today_and_5h_block_from_events matches compute_active_5h_block
+    // across blocks chained beyond 12 hours.
+    let now = DateTime::parse_from_rfc3339("2026-12-01T14:30:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let make_ev = |iso: &str| {
+        let ts = DateTime::parse_from_rfc3339(iso)
+            .unwrap()
+            .with_timezone(&Utc);
+        UsageEvent {
+            session_id: "s-blk".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            raw_model: None,
+            project: "demo".into(),
+            timestamp: ts,
+            date: ts.with_timezone(&Local).date_naive(),
+            input_tokens: 100_000,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            dedup_id: None,
+        }
+    };
+    let chain = vec![
+        make_ev("2026-12-01T00:10:00Z"), // 14h20m ago -> starts block 00:00..05:00
+        make_ev("2026-12-01T05:10:00Z"), // starts block 05:00..10:00
+        make_ev("2026-12-01T10:15:00Z"), // starts block 10:00..15:00 (active at 14:30)
+        make_ev("2026-12-01T14:10:00Z"), // inside active block 10:00..15:00
+        make_ev("2026-12-02T14:10:00Z"), // future skewed timestamp -> MUST be ignored!
+    ];
+    let direct_blk = compute_active_5h_block(&chain, now, &CageConfig::default());
+    let (_, tray_blk) = compute_today_and_5h_block_from_events(&chain, now, &CageConfig::default());
+    assert!(direct_blk.active, "future event must not deactivate current 5h block");
+    assert_eq!(direct_blk.turns, 2);
+    assert_eq!(tray_blk.block_start, direct_blk.block_start);
+    assert_eq!(tray_blk.turns, direct_blk.turns);
+
+    // 5. find_zstd_bin / find_sqlite3_bin never return bare PATH-relative binary names
+    if let Some(z) = parsers_cli::find_zstd_bin() {
+        assert!(z.starts_with('/'), "zstd path must be absolute: {z}");
+    }
+    if let Some(s) = parsers_cli::find_sqlite3_bin() {
+        assert!(s.starts_with('/'), "sqlite3 path must be absolute: {s}");
+    }
 }

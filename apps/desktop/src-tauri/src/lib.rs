@@ -11,7 +11,6 @@ use cage_core::approval::{
 };
 use cage_core::config::{load_config, write_runtime_policy_snapshot};
 use cage_core::sessions::scan_live_sessions_cached;
-use cage_core::system::send_macos_notification_with_sound;
 use cage_core::collect_tray_summary;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -54,11 +53,7 @@ pub fn run() {
                         show_main_window_impl(app);
                     }
                     "refresh" => {
-                        let handle = app.clone();
-                        thread::spawn(move || {
-                            let summary = collect_tray_summary();
-                            update_tray_from_summary(&handle, &summary);
-                        });
+                        request_tray_summary_refresh(app.clone());
                     }
                     "quit" => {
                         cleanup_approval_socket_on_exit();
@@ -217,15 +212,12 @@ pub fn run() {
                                         s.last_tool.as_deref().unwrap_or("—"),
                                         (s.idle_secs / 60).max(1)
                                     );
-                                    let play_sound = summary.config.notify_sound;
-                                    thread::spawn(move || {
-                                        let _ = send_macos_notification_with_sound(
-                                            &title,
-                                            &subtitle,
-                                            &body,
-                                            play_sound,
-                                        );
-                                    });
+                                    enqueue_macos_notification(
+                                        &title,
+                                        &subtitle,
+                                        &body,
+                                        summary.config.notify_sound,
+                                    );
                                 }
                             }
                         }
@@ -252,15 +244,12 @@ pub fn run() {
                                         "{} 当前会话已消耗 {spent} · 超过单会话阈值 {thresh}，建议 /compact",
                                         s.project_name
                                     );
-                                    let play_sound = summary.config.notify_sound;
-                                    thread::spawn(move || {
-                                        let _ = send_macos_notification_with_sound(
-                                            "Cage 单会话高消耗提醒",
-                                            &subtitle,
-                                            &body,
-                                            play_sound,
-                                        );
-                                    });
+                                    enqueue_macos_notification(
+                                        "Cage 单会话高消耗提醒",
+                                        &subtitle,
+                                        &body,
+                                        summary.config.notify_sound,
+                                    );
                                 }
                             }
                         }
@@ -299,15 +288,12 @@ pub fn run() {
                             if let Ok(mut guard) = lock.lock() {
                                 if *guard != day_key {
                                     *guard = day_key;
-                                    let play_sound = summary.config.notify_sound;
-                                    thread::spawn(move || {
-                                        let _ = send_macos_notification_with_sound(
-                                            "Cage AI 账单预算提醒",
-                                            "消耗速度接近或超出预算阈值",
-                                            &reason,
-                                            play_sound,
-                                        );
-                                    });
+                                    enqueue_macos_notification(
+                                        "Cage AI 账单预算提醒",
+                                        "消耗速度接近或超出预算阈值",
+                                        &reason,
+                                        summary.config.notify_sound,
+                                    );
                                 }
                             }
                         }
@@ -1159,5 +1145,34 @@ mod tests {
         let _ = fs::remove_file(&admin_sock);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guard_notifications_only_fire_on_block_and_redact_secrets() {
+        let cfg = cage_core::config::CageConfig::default();
+        let warn_ev = cage_core::guard::GuardEvent {
+            timestamp: Utc::now(),
+            tool_name: "Bash".into(),
+            decision: cage_core::guard::GuardDecision::Warn,
+            rule_id: Some("WARN_RULE".into()),
+            excerpt: "echo warn".into(),
+            reason: "warn".into(),
+        };
+        let block_ev = cage_core::guard::GuardEvent {
+            decision: cage_core::guard::GuardDecision::Block,
+            ..warn_ev.clone()
+        };
+        assert!(!should_notify_guard_event(&cfg, &warn_ev));
+        assert!(should_notify_guard_event(&cfg, &block_ev));
+
+        let fake_tok = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let (t, s, b) = sanitize_notification_fields(
+            &format!("Title {fake_tok}"),
+            &format!("Sub {fake_tok}"),
+            &format!("Body {fake_tok}"),
+        );
+        assert!(!t.contains(&fake_tok));
+        assert!(!s.contains(&fake_tok));
+        assert!(!b.contains(&fake_tok));
     }
 }

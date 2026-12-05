@@ -1110,6 +1110,7 @@ mod tests {
             session_id: "cur-1".into(),
             source: "Cursor".into(),
             model: "claude-sonnet-4-5".into(),
+            raw_model: None,
             project: "demo".into(),
             timestamp: ev_ts,
             date: ev_ts.date_naive(),

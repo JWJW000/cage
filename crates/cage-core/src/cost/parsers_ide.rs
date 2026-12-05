@@ -1,5 +1,7 @@
 use super::parsers_cli::{
-    normalize_model_name, normalize_non_cached_input, parse_any_timestamp_utc, run_sqlite_json,
+    normalize_non_cached_input, open_cost_file_nofollow, parse_any_timestamp_utc,
+    read_bounded_line, read_cost_file_capped_nofollow, run_sqlite_json, split_model_names,
+    MAX_COST_JSON_BYTES, MAX_COST_LINE_BYTES,
 };
 use super::pricing::{file_mtime_utc, parse_timestamp_utc, short_project_name};
 use super::scan::{
@@ -10,8 +12,7 @@ use super::UsageEvent;
 use chrono::{DateTime, Local, Utc};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use walkdir::WalkDir;
@@ -161,13 +162,13 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             })
             .unwrap_or_else(|| "Cursor".to_string());
 
-        let model = obj
+        let (model, raw_model) = obj
             .get("modelName")
             .or_else(|| obj.get("modelInfo").and_then(|m| m.get("modelName")))
             .or_else(|| obj.get("model"))
             .and_then(|v| v.as_str())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".to_string());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".to_string(), None));
 
         let timestamp = parse_any_timestamp_utc(
             obj.get("createdAt")
@@ -181,6 +182,7 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             session_id: composer_id,
             source: "Cursor".to_string(),
             model,
+            raw_model,
             project,
             timestamp,
             date,
@@ -194,17 +196,20 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
 }
 
 pub(super) fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let fallback_sid = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "cursor-jsonl".into());
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len {
+            continue;
+        }
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -245,12 +250,12 @@ pub(super) fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if input_tokens + cache_write + cache_read + output == 0 {
             continue;
         }
-        let model = obj
+        let (model, raw_model) = obj
             .get("model")
             .or_else(|| obj.get("modelName"))
             .and_then(|v| v.as_str())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".to_string());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".to_string(), None));
         let project = obj
             .get("cwd")
             .or_else(|| obj.get("project"))
@@ -273,6 +278,7 @@ pub(super) fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id,
             source: "Cursor".to_string(),
             model,
+            raw_model,
             project,
             timestamp,
             date,
@@ -362,14 +368,14 @@ pub(super) fn parse_antigravity_record_into(
         .to_string();
     let meta = ag_meta.get(&cid);
 
-    let model = obj
+    let (model, raw_model) = obj
         .get("model")
         .or_else(|| obj.get("modelName"))
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
-        .map(normalize_model_name)
-        .or_else(|| meta.and_then(|m| m.model_hint.clone()))
-        .unwrap_or_else(|| "unknown".to_string());
+        .map(split_model_names)
+        .or_else(|| meta.and_then(|m| m.model_hint.as_deref()).map(split_model_names))
+        .unwrap_or_else(|| ("unknown".to_string(), None));
 
     let project = obj
         .get("project")
@@ -409,6 +415,7 @@ pub(super) fn parse_antigravity_record_into(
         session_id: cid,
         source: "Antigravity".to_string(),
         model,
+        raw_model,
         project,
         timestamp,
         date,
@@ -465,7 +472,7 @@ pub(super) fn parse_antigravity(
                     .get("agent_name")
                     .and_then(|v| v.as_str())
                     .filter(|s| looks_like_model_name(s))
-                    .map(normalize_model_name);
+                    .map(|s| s.trim().to_string());
 
                 ag_meta.insert(
                     cid.to_string(),
@@ -489,7 +496,7 @@ pub(super) fn parse_antigravity(
         let parsed = maybe_cached_parse_file(cache, use_cache, canon_p, None, |cp, local_out| {
             let mut tmp_seen: HashSet<String> = HashSet::new();
             if is_json {
-                if let Ok(txt) = std::fs::read_to_string(cp) {
+                if let Some(txt) = read_cost_file_capped_nofollow(cp, MAX_COST_JSON_BYTES) {
                     if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                         match val {
                             Value::Array(arr) => {
@@ -504,8 +511,13 @@ pub(super) fn parse_antigravity(
                         }
                     }
                 }
-            } else if let Ok(f) = File::open(cp) {
-                for line in BufReader::new(f).lines().map_while(std::result::Result::ok) {
+            } else if let Some(f) = open_cost_file_nofollow(cp) {
+                let mut reader = BufReader::new(f);
+                let mut line = String::new();
+                while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+                    if !ok_len {
+                        continue;
+                    }
                     if let Ok(val) = serde_json::from_str::<Value>(&line) {
                         parse_antigravity_record_into(&val, cp, fallback_cid, ag_meta, &mut tmp_seen, local_out);
                     }
@@ -606,7 +618,7 @@ pub(super) fn parse_cline_ui_messages(
     task_project: &Option<String>,
     out: &mut Vec<UsageEvent>,
 ) {
-    let Ok(txt) = std::fs::read_to_string(path) else {
+    let Some(txt) = read_cost_file_capped_nofollow(path, MAX_COST_JSON_BYTES) else {
         return;
     };
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&txt) else {
@@ -654,7 +666,7 @@ pub(super) fn parse_cline_ui_messages(
             continue;
         }
 
-        let model = inner
+        let (model, raw_model) = inner
             .get("model")
             .or_else(|| inner.get("modelId"))
             .or_else(|| inner.get("model_id"))
@@ -662,8 +674,8 @@ pub(super) fn parse_cline_ui_messages(
             .or_else(|| inner.get("apiProtocol"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".to_string());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".to_string(), None));
 
         let timestamp =
             parse_any_timestamp_utc(item.get("ts").or_else(|| item.get("timestamp")), path);
@@ -676,6 +688,7 @@ pub(super) fn parse_cline_ui_messages(
             session_id: task_id.to_string(),
             source: source_label.to_string(),
             model,
+            raw_model,
             project,
             timestamp,
             date,
@@ -695,7 +708,7 @@ pub(super) fn parse_cline_api_history(
     task_project: &Option<String>,
     out: &mut Vec<UsageEvent>,
 ) {
-    let Ok(txt) = std::fs::read_to_string(path) else {
+    let Some(txt) = read_cost_file_capped_nofollow(path, MAX_COST_JSON_BYTES) else {
         return;
     };
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&txt) else {
@@ -737,12 +750,12 @@ pub(super) fn parse_cline_api_history(
         if input_tokens + output_tokens + cache_write_tokens + cache_read_tokens == 0 {
             continue;
         }
-        let model = item
+        let (model, raw_model) = item
             .get("model")
             .or_else(|| item.get("modelId"))
             .and_then(|v| v.as_str())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".to_string());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".to_string(), None));
         let timestamp =
             parse_any_timestamp_utc(item.get("ts").or_else(|| item.get("timestamp")), path);
         let date = timestamp.with_timezone(&Local).date_naive();
@@ -753,6 +766,7 @@ pub(super) fn parse_cline_api_history(
             session_id: task_id.to_string(),
             source: source_label.to_string(),
             model,
+            raw_model,
             project,
             timestamp,
             date,
@@ -788,7 +802,7 @@ pub(super) fn parse_cline_like_tasks_dir(
             &task_dir.join("task_metadata.json"),
             false,
         )
-        .and_then(|meta_path| std::fs::read_to_string(meta_path).ok())
+        .and_then(|meta_path| read_cost_file_capped_nofollow(&meta_path, 256 * 1024))
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| {
             v.get("cwd")
@@ -916,11 +930,10 @@ pub(super) fn parse_aider_tokens_line(line: &str) -> Option<(u64, u64, u64, u64)
 }
 
 pub(super) fn parse_aider_history_md(path: &Path, home: Option<&Path>, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
 
     let home_canon = home.map(|h| std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     let project = if path.file_name().and_then(|s| s.to_str()) == Some(".aider.chat.history.md") {
@@ -943,10 +956,14 @@ pub(super) fn parse_aider_history_md(path: &Path, home: Option<&Path>, out: &mut
     };
 
     let mut cur_ts: Option<DateTime<Utc>> = None;
-    let mut cur_model = "unknown".to_string();
+    let mut cur_model_raw = "unknown".to_string();
     let mut block_idx = 0usize;
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len {
+            continue;
+        }
         let trimmed = line.trim();
         if let Some(ts_str) = trimmed.strip_prefix("# aider chat started at ") {
             if let Some(dt) = parse_timestamp_utc(Some(ts_str.trim())) {
@@ -958,7 +975,7 @@ pub(super) fn parse_aider_history_md(path: &Path, home: Option<&Path>, out: &mut
         if let Some(m) = trimmed.strip_prefix("#### /model ") {
             let model_tok = m.split_whitespace().next().unwrap_or("").trim();
             if !model_tok.is_empty() {
-                cur_model = normalize_model_name(model_tok);
+                cur_model_raw = model_tok.to_string();
             }
             continue;
         }
@@ -969,7 +986,7 @@ pub(super) fn parse_aider_history_md(path: &Path, home: Option<&Path>, out: &mut
             let first = m.split(',').next().unwrap_or("").trim();
             let model_tok = first.split_whitespace().next().unwrap_or("").trim();
             if !model_tok.is_empty() {
-                cur_model = normalize_model_name(model_tok);
+                cur_model_raw = model_tok.to_string();
             }
             continue;
         }
@@ -983,11 +1000,13 @@ pub(super) fn parse_aider_history_md(path: &Path, home: Option<&Path>, out: &mut
             let timestamp = cur_ts.unwrap_or_else(|| file_mtime_utc(path));
             let date = timestamp.with_timezone(&Local).date_naive();
             let session_id = format!("aider-{}-{}", project, block_idx.max(1));
+            let (model, raw_model) = split_model_names(&cur_model_raw);
 
             out.push(UsageEvent {
                 session_id,
                 source: "Aider".to_string(),
-                model: cur_model.clone(),
+                model,
+                raw_model,
                 project: project.clone(),
                 timestamp,
                 date,
@@ -1002,17 +1021,20 @@ pub(super) fn parse_aider_history_md(path: &Path, home: Option<&Path>, out: &mut
 }
 
 pub(super) fn parse_aider_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let fallback_sid = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "aider-jsonl".into());
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len {
+            continue;
+        }
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -1037,11 +1059,11 @@ pub(super) fn parse_aider_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if input_tokens + output_tokens + cache_read_tokens + cache_write_tokens == 0 {
             continue;
         }
-        let model = obj
+        let (model, raw_model) = obj
             .get("model")
             .and_then(|v| v.as_str())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".to_string());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".to_string(), None));
         let project = obj
             .get("project")
             .or_else(|| obj.get("cwd"))
@@ -1054,6 +1076,7 @@ pub(super) fn parse_aider_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id: fallback_sid.clone(),
             source: "Aider".to_string(),
             model,
+            raw_model,
             project,
             timestamp,
             date,
@@ -1099,14 +1122,14 @@ pub(super) fn map_magpie_agent_to_source(raw: &str) -> Option<String> {
 }
 
 pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if line.contains("\"kind\":\"mcp\"") {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len || line.contains("\"kind\":\"mcp\"") {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
@@ -1130,13 +1153,13 @@ pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         else {
             continue;
         };
-        let model = obj
+        let (model, raw_model) = obj
             .get("served")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .or_else(|| obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".into());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".into(), None));
         let timestamp = parse_any_timestamp_utc(obj.get("t"), path);
         let date = timestamp.with_timezone(&Local).date_naive();
         let session_id = format!("magpie-{}-{}", source, date.format("%Y-%m-%d"));
@@ -1145,6 +1168,7 @@ pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id,
             source: source.clone(),
             model,
+            raw_model,
             project: source,
             timestamp,
             date,

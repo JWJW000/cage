@@ -4,7 +4,10 @@ use cage_core::attention::{attention_events_path, read_attention_events, Attenti
 use cage_core::config::{load_config, CageConfig};
 use cage_core::cost::{export_cost_csv, export_cost_json, ActiveBlock5h, CostReport};
 use cage_core::doctor::DoctorReport;
-use cage_core::guard::{count_guard_events, guard_events_path, read_guard_events, GuardEvent};
+use cage_core::guard::{
+    count_guard_events, guard_events_path, read_guard_events, redact_secrets_in_text,
+    GuardDecision, GuardEvent,
+};
 use cage_core::orphans::OrphanProcess;
 use cage_core::ports::PortEntry;
 use cage_core::quota::SubscriptionQuota;
@@ -17,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -54,6 +58,94 @@ pub(crate) static LAST_STALLED_COUNT: std::sync::atomic::AtomicUsize =
 
 
 pub(crate) static LAST_POPOVER_BLUR: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+struct NotificationJob {
+    title: String,
+    subtitle: String,
+    body: String,
+    play_sound: bool,
+}
+
+static NOTIFICATION_TX: OnceLock<SyncSender<NotificationJob>> = OnceLock::new();
+static TRAY_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static TRAY_REFRESH_DIRTY: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn sanitize_notification_fields(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+) -> (String, String, String) {
+    (
+        redact_secrets_in_text(title),
+        redact_secrets_in_text(subtitle),
+        redact_secrets_in_text(body),
+    )
+}
+
+/// Enqueue a macOS desktop notification onto a single bounded background worker thread,
+/// applying DLP secret redaction to all fields before leaving the process.
+pub(crate) fn enqueue_macos_notification(
+    title: impl AsRef<str>,
+    subtitle: impl AsRef<str>,
+    body: impl AsRef<str>,
+    play_sound: bool,
+) {
+    let (title, subtitle, body) =
+        sanitize_notification_fields(title.as_ref(), subtitle.as_ref(), body.as_ref());
+    let tx = NOTIFICATION_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<NotificationJob>(16);
+        thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let _ = send_macos_notification_with_sound(
+                    &job.title,
+                    &job.subtitle,
+                    &job.body,
+                    job.play_sound,
+                );
+            }
+        });
+        tx
+    });
+    let _ = tx.try_send(NotificationJob {
+        title,
+        subtitle,
+        body,
+        play_sound,
+    });
+}
+
+/// Coalesce concurrent tray summary refresh requests so bursts never spawn unbounded threads.
+pub(crate) fn request_tray_summary_refresh(app: AppHandle) {
+    TRAY_REFRESH_DIRTY.store(true, Ordering::SeqCst);
+    if TRAY_REFRESH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    thread::spawn(move || loop {
+        TRAY_REFRESH_DIRTY.store(false, Ordering::SeqCst);
+        let summary = collect_tray_summary();
+        update_tray_from_summary(&app, &summary);
+        if !TRAY_REFRESH_DIRTY.load(Ordering::SeqCst) {
+            TRAY_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            if TRAY_REFRESH_DIRTY.load(Ordering::SeqCst)
+                && TRAY_REFRESH_IN_FLIGHT
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                continue;
+            }
+            break;
+        }
+    });
+}
+
+pub(crate) fn should_notify_guard_event(cfg: &CageConfig, ev: &GuardEvent) -> bool {
+    ev.decision == GuardDecision::Block
+        && cfg.notify_on_guard_block
+        && should_send_notification(&cfg.notify_filter, false)
+}
 
 
 pub(crate) fn format_money_for_cfg(cfg: &CageConfig, usd: f64) -> String {
@@ -410,11 +502,7 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
             let unacked = events.iter().filter(|e| !e.acknowledged).count();
             LAST_UNACKED_ATTENTION.store(unacked, Ordering::Relaxed);
             let _ = app.emit("cage://attention-changed", unacked);
-            let tray_app = app.clone();
-            thread::spawn(move || {
-                let summary = collect_tray_summary();
-                update_tray_from_summary(&tray_app, &summary);
-            });
+            request_tray_summary_refresh(app.clone());
 
             let mut new_unacked = Vec::new();
             for ev in events.iter().rev() {
@@ -436,17 +524,7 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                         AttentionKind::ApprovalWait => format!("{} 等待审批", ev.agent),
                         AttentionKind::TaskCompleted => format!("{} 已完成任务", ev.agent),
                     };
-                    let subtitle = ev.project;
-                    let body = ev.message;
-                    let play_sound = cfg.notify_sound;
-                    thread::spawn(move || {
-                        let _ = send_macos_notification_with_sound(
-                            &title,
-                            &subtitle,
-                            &body,
-                            play_sound,
-                        );
-                    });
+                    enqueue_macos_notification(&title, &ev.project, &ev.message, cfg.notify_sound);
                 }
             }
 
@@ -468,21 +546,15 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                     last_guard_sig = Some(sig);
                     let _ = app.emit("cage://guard-event", &latest);
                     let cfg = load_config();
-                    if cfg.notify_on_guard_block
-                        && should_send_notification(&cfg.notify_filter, false)
-                    {
+                    if should_notify_guard_event(&cfg, &latest) {
                         let rule = latest.rule_id.unwrap_or_else(|| "CAGE".into());
                         let subtitle = format!("[{rule}] {}", latest.tool_name);
-                        let body = latest.excerpt;
-                        let play_sound = cfg.notify_sound;
-                        thread::spawn(move || {
-                            let _ = send_macos_notification_with_sound(
-                                "Cage 已拦截高危 Agent 操作",
-                                &subtitle,
-                                &body,
-                                play_sound,
-                            );
-                        });
+                        enqueue_macos_notification(
+                            "Cage 已拦截高危 Agent 操作",
+                            &subtitle,
+                            &latest.excerpt,
+                            cfg.notify_sound,
+                        );
                     }
                 }
             }
@@ -509,16 +581,12 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                             let _ = app.emit("cage://loop-alert", &alert);
                             if should_send_notification(&cfg.notify_filter, true) {
                                 let subtitle = format!("{} · {}", alert.server, alert.tool);
-                                let body = alert.detail.clone();
-                                let play_sound = cfg.notify_sound;
-                                thread::spawn(move || {
-                                    let _ = send_macos_notification_with_sound(
-                                        "Cage 检测到 Agent 异常循环",
-                                        &subtitle,
-                                        &body,
-                                        play_sound,
-                                    );
-                                });
+                                enqueue_macos_notification(
+                                    "Cage 检测到 Agent 异常循环",
+                                    &subtitle,
+                                    &alert.detail,
+                                    cfg.notify_sound,
+                                );
                             }
                         }
                     }

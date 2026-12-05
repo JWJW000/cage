@@ -5,9 +5,102 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+pub(super) const MAX_COST_JSON_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_COST_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) fn open_cost_file_nofollow(path: &Path) -> Option<File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
+pub(super) fn read_cost_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = open_cost_file_nofollow(path)?;
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Reads a single line up to `max_bytes`. Returns `None` on EOF/error, `Some(true)` if the line
+/// fit within `max_bytes`, or `Some(false)` if an oversized line was skipped to prevent OOM.
+pub(super) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> Option<bool> {
+    out.clear();
+    let mut raw = Vec::new();
+    let mut truncated = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            if !truncated {
+                let take = pos + 1;
+                if raw.len().saturating_add(take) <= max_bytes {
+                    raw.extend_from_slice(&avail[..take]);
+                } else {
+                    truncated = true;
+                }
+            }
+            reader.consume(pos + 1);
+            break;
+        }
+        let n = avail.len();
+        if !truncated {
+            if raw.len().saturating_add(n) <= max_bytes {
+                raw.extend_from_slice(avail);
+            } else {
+                truncated = true;
+            }
+        }
+        reader.consume(n);
+    }
+    if raw.is_empty() && !truncated {
+        return None;
+    }
+    if truncated {
+        return Some(false);
+    }
+    *out = String::from_utf8_lossy(&raw).into_owned();
+    Some(true)
+}
+
+pub(super) fn split_model_names(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let norm = normalize_model_name(trimmed);
+    let raw_opt = if !trimmed.is_empty() && trimmed != norm {
+        Some(trimmed.to_string())
+    } else {
+        None
+    };
+    (norm, raw_opt)
+}
 
 #[derive(Deserialize)]
 pub(super) struct ClaudeUsageFields {
@@ -50,9 +143,8 @@ pub(super) struct ClaudeCwdOnlyLine<'a> {
 }
 
 pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let fallback_project = project_name_from_claude_path(path);
@@ -67,15 +159,12 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let mut line = String::new();
     let mut line_idx = 0usize;
 
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
         let cur_idx = line_idx;
         line_idx += 1;
+        if !ok_len {
+            continue;
+        }
 
         let has_usage = line.contains("\"usage\"");
         if !has_usage {
@@ -141,10 +230,12 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .clone()
             .unwrap_or_else(|| fallback_project.clone());
 
+        let (norm_model, raw_model) = split_model_names(model);
         let candidate = UsageEvent {
             session_id,
             source: "Claude Code".to_string(),
-            model: normalize_model_name(model),
+            model: norm_model,
+            raw_model,
             project,
             timestamp,
             date,
@@ -215,9 +306,8 @@ pub(super) struct CodexJsonlLine<'a> {
 }
 
 pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let session_id = path
@@ -233,12 +323,9 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let mut prev_total_out = 0u64;
     let mut line = String::new();
 
-    loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => break,
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len {
+            continue;
         }
         if !line.contains("token_count")
             && !line.contains("turn_context")
@@ -301,10 +388,12 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
                 .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
             let date = timestamp.with_timezone(&Local).date_naive();
 
+            let (norm_model, raw_model) = split_model_names(&cur_model);
             out.push(UsageEvent {
                 session_id: session_id.clone(),
                 source: "Codex CLI".to_string(),
-                model: normalize_model_name(&cur_model),
+                model: norm_model,
+                raw_model,
                 project: cur_project.clone(),
                 timestamp,
                 date,
@@ -360,37 +449,148 @@ pub(super) fn normalize_model_name(raw: &str) -> String {
     s.trim().to_string()
 }
 
-pub(super) fn find_sqlite3_bin() -> &'static str {
-    if Path::new("/usr/bin/sqlite3").is_file() {
-        "/usr/bin/sqlite3"
-    } else {
-        "sqlite3"
-    }
+pub(super) fn find_sqlite3_bin() -> Option<&'static str> {
+    [
+        "/usr/bin/sqlite3",
+        "/opt/homebrew/opt/sqlite/bin/sqlite3",
+        "/usr/local/bin/sqlite3",
+    ]
+    .into_iter()
+    .find(|&cand| Path::new(cand).is_file())
 }
 
 pub(super) fn find_zstd_bin() -> Option<&'static str> {
-    for cand in ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"] {
-        if Path::new(cand).is_file() {
-            return Some(cand);
+    ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"]
+        .into_iter()
+        .find(|&cand| Path::new(cand).is_file())
+}
+
+#[derive(Clone, Copy)]
+struct SqliteFlags {
+    noinit: bool,
+    safe: bool,
+    nofollow: bool,
+    batch: bool,
+}
+
+fn sqlite_supported_flags(bin: &str) -> SqliteFlags {
+    static CAPS: OnceLock<SqliteFlags> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let mut cmd = Command::new(bin);
+        cmd.arg("--help");
+        let text = run_bounded_command_stdout(&mut cmd, Duration::from_secs(2), 64 * 1024)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
+        SqliteFlags {
+            noinit: text.contains("-noinit"),
+            safe: text.contains("-safe"),
+            nofollow: text.contains("-nofollow"),
+            batch: text.contains("-batch"),
         }
+    })
+}
+
+fn run_bounded_command_stdout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded_reader = Arc::clone(&exceeded);
+
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
+        let _ = limited.read_to_end(&mut buf);
+        if buf.len() > max_bytes {
+            exceeded_reader.store(true, Ordering::Relaxed);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if exceeded.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader_handle.join();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader_handle.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader_handle.join();
+                return None;
+            }
+        }
+    };
+
+    let bytes = reader_handle.join().ok()?;
+    if exceeded.load(Ordering::Relaxed) || bytes.len() > max_bytes {
+        return None;
     }
-    Some("zstd")
+    if status.is_some_and(|s| s.success()) {
+        Some(bytes)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn run_sqlite_json(db_path: &Path, sql: &str) -> Vec<Value> {
-    let out = match Command::new(find_sqlite3_bin())
-        .arg("-readonly")
+    let Ok(meta) = std::fs::symlink_metadata(db_path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Some(bin) = find_sqlite3_bin() else {
+        return Vec::new();
+    };
+    let flags = sqlite_supported_flags(bin);
+    let mut cmd = Command::new(bin);
+    if flags.noinit {
+        cmd.arg("-noinit");
+    } else {
+        cmd.args(["-init", "/dev/null"]);
+    }
+    if flags.safe {
+        cmd.arg("-safe");
+    }
+    if flags.nofollow {
+        cmd.arg("-nofollow");
+    }
+    if flags.batch {
+        cmd.arg("-batch");
+    }
+    cmd.arg("-readonly")
         .arg("-json")
         .arg("-cmd")
         .arg(".timeout 2000")
+        .arg("--")
         .arg(db_path)
-        .arg(sql)
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return Vec::new(),
+        .arg(sql);
+
+    let Some(stdout) = run_bounded_command_stdout(&mut cmd, Duration::from_secs(5), MAX_COST_JSON_BYTES)
+    else {
+        return Vec::new();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -438,11 +638,10 @@ pub(super) fn epoch_to_utc(n: i64) -> Option<DateTime<Utc>> {
 }
 
 pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let file_session_id = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -452,10 +651,17 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     if project == "sessions" || project.is_empty() {
         project = "Pi / Oh-My-Pi".to_string();
     }
-    let mut fallback_model = "unknown".to_string();
+    let mut fallback_model_raw = "unknown".to_string();
     let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut line = String::new();
+    let mut idx = 0usize;
 
-    for (idx, line) in reader.lines().map_while(std::result::Result::ok).enumerate() {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        let cur_idx = idx;
+        idx += 1;
+        if !ok_len {
+            continue;
+        }
         if !line.contains("\"usage\"")
             && !line.contains("\"cwd\"")
             && !line.contains("\"modelId\"")
@@ -483,7 +689,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if typ == "model_change" {
             if let Some(m) = obj.get("modelId").and_then(|v| v.as_str()) {
                 if !m.is_empty() {
-                    fallback_model = normalize_model_name(m);
+                    fallback_model_raw = m.to_string();
                 }
             }
             continue;
@@ -504,7 +710,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .get("id")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("line-{idx}"));
+            .unwrap_or_else(|| format!("line-{cur_idx}"));
         if !seen_ids.insert(ev_id) {
             continue;
         }
@@ -538,12 +744,12 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             continue;
         }
 
-        let model = msg
+        let model_raw_str = msg
             .get("model")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| fallback_model.clone());
+            .unwrap_or(&fallback_model_raw);
+        let (model, raw_model) = split_model_names(model_raw_str);
         let timestamp = parse_any_timestamp_utc(
             obj.get("timestamp").or_else(|| msg.get("timestamp")),
             path,
@@ -554,6 +760,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id: session_id.clone(),
             source: "Pi / Oh-My-Pi".to_string(),
             model,
+            raw_model,
             project: project.clone(),
             timestamp,
             date,
@@ -596,11 +803,11 @@ pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             if input_tokens + cache_write + cache_read + output == 0 {
                 continue;
             }
-            let model = row
+            let (model, raw_model) = row
                 .get("model")
                 .and_then(|v| v.as_str())
-                .map(normalize_model_name)
-                .unwrap_or_else(|| "unknown".into());
+                .map(split_model_names)
+                .unwrap_or_else(|| ("unknown".into(), None));
             let sid = row
                 .get("sid")
                 .and_then(|v| v.as_str())
@@ -620,6 +827,7 @@ pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
                 session_id: sid,
                 source: "Alma".to_string(),
                 model,
+                raw_model,
                 project,
                 timestamp,
                 date,
@@ -642,20 +850,25 @@ pub(super) fn is_dsh_session_file(path: &Path) -> bool {
 
 pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<UsageEvent>) {
     let content = if path.extension().and_then(|s| s.to_str()) == Some("zstd") {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return;
+        }
         let Some(zstd_bin) = find_zstd_bin() else {
             return;
         };
-        let Ok(res) = Command::new(zstd_bin).args(["-dc"]).arg(path).output() else {
+        let mut cmd = Command::new(zstd_bin);
+        cmd.args(["-dc", "--"]).arg(path);
+        let Some(bytes) = run_bounded_command_stdout(&mut cmd, Duration::from_secs(5), MAX_COST_JSON_BYTES) else {
             return;
         };
-        if !res.status.success() {
-            return;
-        }
-        String::from_utf8_lossy(&res.stdout).into_owned()
+        String::from_utf8_lossy(&bytes).into_owned()
     } else {
-        match std::fs::read_to_string(path) {
-            Ok(s) => s,
-            Err(_) => return,
+        match read_cost_file_capped_nofollow(path, MAX_COST_JSON_BYTES) {
+            Some(s) => s,
+            None => return,
         }
     };
 
@@ -665,7 +878,7 @@ pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<U
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "dsh-session".into());
     let mut project = source_label.to_string();
-    let mut cur_model = "deepseek-flash".to_string();
+    let mut cur_model_raw = "deepseek-flash".to_string();
 
     for line in content.lines() {
         if !line.contains("\"session\"")
@@ -701,7 +914,7 @@ pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<U
                     .and_then(|v| v.as_str())
                 {
                     if !m.is_empty() {
-                        cur_model = normalize_model_name(m);
+                        cur_model_raw = m.to_string();
                     }
                 }
             }
@@ -712,7 +925,7 @@ pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<U
                     .and_then(|v| v.as_str())
                 {
                     if !m.is_empty() {
-                        cur_model = normalize_model_name(m);
+                        cur_model_raw = m.to_string();
                     }
                 }
             }
@@ -739,11 +952,13 @@ pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<U
                 }
                 let timestamp = parse_any_timestamp_utc(obj.get("time"), path);
                 let date = timestamp.with_timezone(&Local).date_naive();
+                let (model, raw_model) = split_model_names(&cur_model_raw);
 
                 out.push(UsageEvent {
                     session_id: session_id.clone(),
                     source: source_label.to_string(),
-                    model: cur_model.clone(),
+                    model,
+                    raw_model,
                     project: project.clone(),
                     timestamp,
                     date,
@@ -760,18 +975,18 @@ pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<U
 }
 
 pub(super) fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let fallback_sid = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "zcode-session".into());
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if !line.contains("\"usage\"") {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len || !line.contains("\"usage\"") {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
@@ -793,13 +1008,13 @@ pub(super) fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if input_tokens + cache_write + cache_read + output == 0 {
             continue;
         }
-        let model = obj
+        let (model, raw_model) = obj
             .get("model")
             .and_then(|m| m.get("modelId").or(Some(m)))
             .and_then(|v| v.as_str())
             .or_else(|| obj.get("response").and_then(|r| r.get("modelId")).and_then(|v| v.as_str()))
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".into());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".into(), None));
         let session_id = obj
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -816,6 +1031,7 @@ pub(super) fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id,
             source: "ZCode".to_string(),
             model,
+            raw_model,
             project: "ZCode".to_string(),
             timestamp,
             date,
@@ -829,19 +1045,19 @@ pub(super) fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 }
 
 pub(super) fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let fallback_sid = path
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "workbuddy-session".into());
     let mut project = "WorkBuddy AI".to_string();
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
-        if !line.contains("\"assistant\"") && !line.contains("\"cwd\"") {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len || (!line.contains("\"assistant\"") && !line.contains("\"cwd\"")) {
             continue;
         }
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
@@ -875,12 +1091,12 @@ pub(super) fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if input_tokens + cache_read + output == 0 {
             continue;
         }
-        let model = pd
+        let (model, raw_model) = pd
             .get("requestModelId")
             .or_else(|| pd.get("model"))
             .and_then(|v| v.as_str())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".into());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".into(), None));
         let session_id = obj
             .get("sessionId")
             .and_then(|v| v.as_str())
@@ -894,6 +1110,7 @@ pub(super) fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id,
             source: "WorkBuddy AI".to_string(),
             model,
+            raw_model,
             project: project.clone(),
             timestamp,
             date,
@@ -907,13 +1124,16 @@ pub(super) fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 }
 
 pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let file = match File::open(path) {
-        Ok(f) => f,
-        Err(_) => return,
+    let Some(file) = open_cost_file_nofollow(path) else {
+        return;
     };
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
 
-    for line in reader.lines().map_while(std::result::Result::ok) {
+    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
+        if !ok_len {
+            continue;
+        }
         let Ok(obj) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -924,11 +1144,11 @@ pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         if input_tokens + cache_read + output == 0 {
             continue;
         }
-        let model = obj
+        let (model, raw_model) = obj
             .get("model")
             .and_then(|v| v.as_str())
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "unknown".into());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".into(), None));
         let session_id = obj
             .get("threadId")
             .and_then(|v| v.as_str())
@@ -951,6 +1171,7 @@ pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id,
             source: "OpenMausBot".to_string(),
             model,
+            raw_model,
             project,
             timestamp,
             date,
@@ -1006,7 +1227,7 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             db_path,
         );
         let date = timestamp.with_timezone(&Local).date_naive();
-        let model = normalize_model_name(&model_raw);
+        let (model, raw_model) = split_model_names(&model_raw);
 
         // Spread cumulative session totals evenly across assistant turns so OpenCode sessions
         // don't falsely report 1 giant turn with 300k+ context bloat!
@@ -1024,6 +1245,7 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
                 session_id: session_id.clone(),
                 source: "OpenCode".to_string(),
                 model: model.clone(),
+                raw_model: raw_model.clone(),
                 project: project.clone(),
                 timestamp,
                 date,
@@ -1038,7 +1260,7 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
 }
 
 pub(super) fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>) {
-    let Ok(txt) = std::fs::read_to_string(path) else {
+    let Some(txt) = read_cost_file_capped_nofollow(path, MAX_COST_JSON_BYTES) else {
         return;
     };
     let Ok(obj) = serde_json::from_str::<Value>(&txt) else {
@@ -1064,12 +1286,12 @@ pub(super) fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>)
     if input_tokens + output + cache_read + cache_write == 0 {
         return;
     }
-    let model = obj
+    let (model, raw_model) = obj
         .get("modelID")
         .or_else(|| obj.get("model"))
         .and_then(|v| v.as_str())
-        .map(normalize_model_name)
-        .unwrap_or_else(|| "unknown".into());
+        .map(split_model_names)
+        .unwrap_or_else(|| ("unknown".into(), None));
     let session_id = obj
         .get("sessionID")
         .and_then(|v| v.as_str())
@@ -1091,6 +1313,7 @@ pub(super) fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>)
         session_id,
         source: "OpenCode".to_string(),
         model,
+        raw_model,
         project,
         timestamp,
         date,
@@ -1137,7 +1360,7 @@ pub(super) struct GeminiSessionFile<'a> {
 }
 
 pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
-    let Ok(txt) = std::fs::read_to_string(path) else {
+    let Some(txt) = read_cost_file_capped_nofollow(path, MAX_COST_JSON_BYTES) else {
         return;
     };
     let Ok(obj) = serde_json::from_str::<GeminiSessionFile>(&txt) else {
@@ -1157,7 +1380,10 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
     let project = obj
         .project_hash
         .as_deref()
-        .map(|s| format!("gemini-{}", &s[..s.len().min(8)]))
+        .map(|s| {
+            let prefix: String = s.chars().take(8).collect();
+            format!("gemini-{prefix}")
+        })
         .unwrap_or_else(|| "Gemini CLI".into());
 
     for msg in obj.messages {
@@ -1174,11 +1400,11 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
         if input_tokens + cache_read + output == 0 {
             continue;
         }
-        let model = msg
+        let (model, raw_model) = msg
             .model
             .as_deref()
-            .map(normalize_model_name)
-            .unwrap_or_else(|| "gemini-2.5-pro".into());
+            .map(split_model_names)
+            .unwrap_or_else(|| ("gemini-2.5-pro".into(), None));
         let timestamp = parse_any_timestamp_utc(msg.timestamp.as_ref(), path);
         let date = timestamp.with_timezone(&Local).date_naive();
 
@@ -1186,6 +1412,7 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
             session_id: session_id.clone(),
             source: "Gemini CLI".to_string(),
             model,
+            raw_model,
             project: project.clone(),
             timestamp,
             date,

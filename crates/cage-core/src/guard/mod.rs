@@ -258,29 +258,53 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
     Ok(())
 }
 
+const MAX_GUARD_LOG_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+fn read_guard_log_text_nofollow(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_GUARD_LOG_READ_BYTES)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub fn count_guard_events() -> usize {
     let path = match guard_events_path() {
-        Some(p) if p.exists() => p,
-        _ => return 0,
+        Some(p) => p,
+        None => return 0,
     };
-    fs::read_to_string(&path)
+    read_guard_log_text_nofollow(&path)
         .map(|t| t.lines().filter(|l| !l.trim().is_empty()).count())
         .unwrap_or(0)
 }
 
 pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
-    if limit == 0 {
-        return vec![];
-    }
     let path = match guard_events_path() {
-        Some(p) if p.exists() => p,
-        _ => return vec![],
+        Some(p) => p,
+        None => return vec![],
     };
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return vec![],
+    read_guard_events_from_path(&path, limit)
+}
+
+pub(crate) fn read_guard_events_from_path(path: &Path, limit: usize) -> Vec<GuardEvent> {
+    let text = match read_guard_log_text_nofollow(path) {
+        Some(t) => t,
+        None => return vec![],
     };
-    let mut events: Vec<GuardEvent> = Vec::with_capacity(limit.min(64));
+    let cap = if limit == 0 { 64 } else { limit.min(64) };
+    let mut events: Vec<GuardEvent> = Vec::with_capacity(cap);
     for line in text.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -288,7 +312,7 @@ pub fn read_guard_events(limit: usize) -> Vec<GuardEvent> {
         }
         if let Ok(ev) = serde_json::from_str::<GuardEvent>(trimmed) {
             events.push(ev);
-            if events.len() >= limit {
+            if limit > 0 && events.len() >= limit {
                 break;
             }
         }

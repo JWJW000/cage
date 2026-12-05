@@ -391,21 +391,23 @@ pub(crate) async fn get_config() -> Result<CageConfig, String> {
 
 #[tauri::command]
 pub(crate) async fn update_config(app: AppHandle, config: CageConfig) -> Result<CageConfig, String> {
-    let cfg_clone = config.clone();
+    let validated = cage_core::config::validate_and_normalize_config(&config)
+        .map_err(|e| e.to_string())?;
+    let cfg_clone = validated.clone();
     let summary = tauri::async_runtime::spawn_blocking(move || -> Result<TraySummary, String> {
         let prev = load_config();
         save_config(&cfg_clone).map_err(|e| e.to_string())?;
         if prev.memory_watch_roots != cfg_clone.memory_watch_roots {
             invalidate_memory_cache();
         }
-        if prev.disable_cache_discount != cfg_clone.disable_cache_discount
-            || prev.custom_model_pricing.len() != cfg_clone.custom_model_pricing.len()
-        {
+        let pricing_changed = prev.disable_cache_discount != cfg_clone.disable_cache_discount
+            || prev.custom_model_pricing != cfg_clone.custom_model_pricing;
+        if pricing_changed {
             cage_core::sessions::invalidate_sessions_cache();
         }
         if prev.block_limit_usd != cfg_clone.block_limit_usd
             || prev.monthly_budget_usd != cfg_clone.monthly_budget_usd
-            || prev.disable_cache_discount != cfg_clone.disable_cache_discount
+            || pricing_changed
         {
             let (t, _, d30, blk) = analyze_cost_windows(&cfg_clone);
             cage_core::guard::write_budget_cache_snapshot_full(
@@ -419,7 +421,7 @@ pub(crate) async fn update_config(app: AppHandle, config: CageConfig) -> Result<
     .await
     .map_err(|e| format!("保存配置异常: {e}"))??;
     update_tray_from_summary(&app, &summary);
-    Ok(config)
+    Ok(validated)
 }
 
 

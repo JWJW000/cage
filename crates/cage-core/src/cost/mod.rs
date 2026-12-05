@@ -23,7 +23,7 @@ pub(crate) use scan::load_events_from_scan_with_cache;
 use aggregate::aggregate_events;
 
 use crate::config::CageConfig;
-use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -147,6 +147,7 @@ pub(crate) struct UsageEvent {
     pub(crate) session_id: String,
     pub(crate) source: String,
     pub(crate) model: String,
+    pub(crate) raw_model: Option<String>,
     pub(crate) project: String,
     pub(crate) timestamp: DateTime<Utc>,
     pub(crate) date: NaiveDate,
@@ -277,20 +278,15 @@ fn compute_today_and_5h_block_from_events(
     now: DateTime<Utc>,
     cfg: &CageConfig,
 ) -> (f64, ActiveBlock5h) {
-    let today_date = Local::now().date_naive();
+    let today_date = now.with_timezone(&Local).date_naive();
     let mut today_usd = 0.0f64;
-    let recent_cutoff = now - Duration::hours(12);
-    let mut recent_events: Vec<UsageEvent> = Vec::new();
     for ev in events {
         if ev.date == today_date {
             let (c, _, _, _) = event_cost_usd_with_config(ev, cfg);
             today_usd += c;
         }
-        if ev.timestamp >= recent_cutoff {
-            recent_events.push(ev.clone());
-        }
     }
-    let block = compute_active_5h_block(&recent_events, now, cfg);
+    let block = compute_active_5h_block(events, now, cfg);
     (today_usd, block)
 }
 

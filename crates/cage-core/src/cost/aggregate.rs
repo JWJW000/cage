@@ -245,7 +245,7 @@ pub(crate) fn event_cost_usd_with_config(
     ev: &UsageEvent,
     cfg: &CageConfig,
 ) -> (f64, f64, f64, ModelRates) {
-    let rates = lookup_model_rates_with_config(&ev.model, cfg);
+    let rates = lookup_model_rates_with_config(ev.raw_model.as_deref().unwrap_or(&ev.model), cfg);
     let effective_cache_read_rate = if cfg.disable_cache_discount {
         rates.input
     } else {
@@ -551,6 +551,9 @@ pub(crate) fn compute_active_5h_block(
 
     for ev in events {
         let ts_ms = ev.timestamp.timestamp_millis();
+        if ts_ms > now_ms {
+            continue;
+        }
         match cur_start_ms {
             None => {
                 cur_start_ms = Some(floor_to_utc_hour(ts_ms));

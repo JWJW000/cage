@@ -599,8 +599,13 @@ pub(super) fn collect_codex_memories_and_threads(
         crate::system::resolve_confined_home_sqlite_db(home, Path::new(".codex/state_5.sqlite"))
     {
         let escaped_path = project_path.replace('\'', "''");
+        let like_path = project_path
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+            .replace('\'', "''");
         let sql = format!(
-            "SELECT id, title, updated_at FROM threads WHERE (cwd = '{escaped_path}' OR cwd LIKE '{escaped_path}/%') AND title != '' AND title NOT LIKE '[Orca:%' AND title != 'Guardian review' ORDER BY updated_at DESC LIMIT 8;"
+            "SELECT id, title, updated_at FROM threads WHERE (cwd = '{escaped_path}' OR cwd LIKE '{like_path}/%' ESCAPE '\\') AND title != '' AND title NOT LIKE '[Orca:%' AND title != 'Guardian review' ORDER BY updated_at DESC LIMIT 8;"
         );
         if let Ok(out) = Command::new("/usr/bin/sqlite3")
             .arg("-readonly")
@@ -739,7 +744,7 @@ pub(super) fn collect_antigravity_memories(
                     kind: "antigravity_session".into(),
                     title: truncate_chars(title, 64),
                     actor: "Antigravity".into(),
-                    files: vec![format!("brain/{}", &cid[..cid.len().min(8)])],
+                    files: vec![format!("brain/{}", cid.chars().take(8).collect::<String>())],
                     commit_hash: None,
                 });
             }
@@ -804,8 +809,7 @@ pub(super) fn collect_antigravity_memories(
 }
 
 pub(super) fn collect_git_memory_timeline(root: &Path, timeline: &mut Vec<MemoryTimelineEvent>) {
-    let out = Command::new("git")
-        .current_dir(root)
+    let out = crate::system::safe_git_cmd(root)
         .args([
             "log",
             "-n",
@@ -900,8 +904,7 @@ pub(super) fn batch_check_gitignored(root: &Path, paths: &[String]) -> HashSet<S
             query_lines.push(no_slash.to_string());
         }
     }
-    let mut child = match Command::new("git")
-        .current_dir(root)
+    let mut child = match crate::system::safe_git_cmd(root)
         .args(["check-ignore", "--stdin", "--no-index"])
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
@@ -911,20 +914,36 @@ pub(super) fn batch_check_gitignored(root: &Path, paths: &[String]) -> HashSet<S
         Ok(c) => c,
         Err(_) => return ignored,
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        let payload = query_lines.join("\n");
-        let _ = stdin.write_all(payload.as_bytes());
-        let _ = stdin.write_all(b"\n");
-    }
-    if let Ok(out) = child.wait_with_output() {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            let trimmed = line.trim().replace('\\', "/");
-            if !trimmed.is_empty() {
-                ignored.insert(trimmed.clone());
-                ignored.insert(trimmed.trim_end_matches('/').to_string());
-                ignored.insert(format!("{}/", trimmed.trim_end_matches('/')));
+    let stdin_opt = child.stdin.take();
+    let stdout_opt = child.stdout.take();
+    let stdout_bytes = std::thread::scope(|s| {
+        let writer = s.spawn(move || {
+            use std::io::Write;
+            if let Some(mut stdin) = stdin_opt {
+                for line in &query_lines {
+                    if stdin.write_all(line.as_bytes()).is_err()
+                        || stdin.write_all(b"\n").is_err()
+                    {
+                        break;
+                    }
+                }
             }
+        });
+        let mut buf = Vec::new();
+        if let Some(mut stdout) = stdout_opt {
+            use std::io::Read;
+            let _ = stdout.read_to_end(&mut buf);
+        }
+        let _ = writer.join();
+        buf
+    });
+    let _ = child.wait();
+    for line in String::from_utf8_lossy(&stdout_bytes).lines() {
+        let trimmed = line.trim().replace('\\', "/");
+        if !trimmed.is_empty() {
+            ignored.insert(trimmed.clone());
+            ignored.insert(trimmed.trim_end_matches('/').to_string());
+            ignored.insert(format!("{}/", trimmed.trim_end_matches('/')));
         }
     }
     ignored

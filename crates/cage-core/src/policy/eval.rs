@@ -5,7 +5,7 @@ use super::rules::{
 };
 use super::{
     default_trusted_policies_path, load_trust_store_at, modify_trust_store_at, RawCageToml,
-    RepoPolicyReport, RepoPolicySpec, TrustedPolicyRecord, MAX_POLICY_BYTES,
+    RepoPolicyReport, RepoPolicySpec, TrustedPolicyRecord, TrustedPolicyStore, MAX_POLICY_BYTES,
 };
 use crate::config::{load_config, CageConfig};
 use crate::mcp_security::sha256_hex;
@@ -213,40 +213,47 @@ fn compute_effective_policy(
 }
 
 fn read_policy_file_safe(root: &Path) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    use std::io::Read;
     let policy_path = root.join(".cage.toml");
     let meta = match fs::symlink_metadata(&policy_path) {
         Ok(m) => m,
         Err(_) => return Ok(None),
     };
     if meta.file_type().is_symlink() {
-        let canon = fs::canonicalize(&policy_path).map_err(|_| {
-            CageError::SafetyBlocked("拒绝读取无效符号链接 .cage.toml".into())
-        })?;
-        if !canon.starts_with(root) {
-            return Err(CageError::SafetyBlocked(
-                "拒绝读取指向仓库外部的 .cage.toml 符号链接".into(),
-            ));
-        }
+        return Err(CageError::SafetyBlocked(
+            "拒绝读取符号链接形态的 .cage.toml".into(),
+        ));
     }
-    let real_meta = fs::metadata(&policy_path)?;
-    if !real_meta.is_file() {
+    if !meta.is_file() {
         return Ok(None);
     }
-    if real_meta.len() > MAX_POLICY_BYTES {
+    if meta.len() > MAX_POLICY_BYTES {
         return Err(CageError::SafetyBlocked(
             ".cage.toml 文件体积超过 128 KB 安全上限".into(),
         ));
     }
-    let bytes = fs::read(&policy_path)?;
+    let Some(f) = crate::system::open_regular_nofollow(&policy_path) else {
+        return Err(CageError::SafetyBlocked(
+            "拒绝读取非常规文件或符号链接 .cage.toml".into(),
+        ));
+    };
+    let mut bytes = Vec::new();
+    f.take(MAX_POLICY_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_POLICY_BYTES {
+        return Err(CageError::SafetyBlocked(
+            ".cage.toml 文件体积超过 128 KB 安全上限".into(),
+        ));
+    }
     Ok(Some((policy_path, bytes)))
 }
 
 pub fn inspect_repo_policy(project_path: &str) -> Result<RepoPolicyReport> {
-    let store_path = default_trusted_policies_path().unwrap_or_else(|| {
-        std::env::temp_dir().join("cage-trusted-policies.json")
-    });
     let cfg = load_config();
-    inspect_repo_policy_with(project_path, &store_path, &cfg)
+    match default_trusted_policies_path() {
+        Some(store_path) => inspect_repo_policy_with(project_path, &store_path, &cfg),
+        None => inspect_repo_policy_untrusted(project_path, &cfg),
+    }
 }
 
 /// Inspect a pre-read `.cage.toml` byte blob (e.g. from the staged Git index) against
@@ -255,11 +262,38 @@ pub(crate) fn inspect_repo_policy_bytes(
     project_path: &str,
     raw_bytes: Option<Vec<u8>>,
 ) -> Result<RepoPolicyReport> {
-    let store_path = default_trusted_policies_path().unwrap_or_else(|| {
-        std::env::temp_dir().join("cage-trusted-policies.json")
-    });
     let cfg = load_config();
-    inspect_repo_policy_bytes_with(project_path, raw_bytes, &store_path, &cfg)
+    match default_trusted_policies_path() {
+        Some(store_path) => {
+            inspect_repo_policy_bytes_with(project_path, raw_bytes, &store_path, &cfg)
+        }
+        None => {
+            let root =
+                fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+            if !root.is_dir() {
+                return Err(CageError::NotFound(format!(
+                    "仓库目录不存在：{}",
+                    root.display()
+                )));
+            }
+            inspect_repo_policy_bytes_with_store(&root, raw_bytes, &TrustedPolicyStore::default(), &cfg)
+        }
+    }
+}
+
+fn inspect_repo_policy_untrusted(
+    project_path: &str,
+    global_cfg: &CageConfig,
+) -> Result<RepoPolicyReport> {
+    let root = fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+    if !root.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "仓库目录不存在：{}",
+            root.display()
+        )));
+    }
+    let raw_bytes = read_policy_file_safe(&root)?.map(|(_, b)| b);
+    inspect_repo_policy_bytes_with_store(&root, raw_bytes, &TrustedPolicyStore::default(), global_cfg)
 }
 
 pub fn inspect_repo_policy_with(
@@ -291,6 +325,16 @@ fn inspect_repo_policy_bytes_with(
             root.display()
         )));
     }
+    let store = load_trust_store_at(store_path);
+    inspect_repo_policy_bytes_with_store(&root, raw_bytes_opt, &store, global_cfg)
+}
+
+fn inspect_repo_policy_bytes_with_store(
+    root: &Path,
+    raw_bytes_opt: Option<Vec<u8>>,
+    store: &TrustedPolicyStore,
+    global_cfg: &CageConfig,
+) -> Result<RepoPolicyReport> {
     let root_str = root.display().to_string();
     let default_policy_path = root.join(".cage.toml").display().to_string();
 
@@ -313,7 +357,6 @@ fn inspect_repo_policy_bytes_with(
     let policy_path = root.join(".cage.toml");
 
     let digest = sha256_hex(&raw_bytes);
-    let store = load_trust_store_at(store_path);
     let (trust_state, trusted_at) = match store.entries.get(&root_str) {
         Some(rec) if rec.sha256 == digest => ("trusted".to_string(), Some(rec.trusted_at)),
         Some(rec) => ("tampered".to_string(), Some(rec.trusted_at)),
@@ -446,45 +489,81 @@ pub fn revoke_repo_policy_with(
     inspect_repo_policy_with(project_path, store_path, global_cfg)
 }
 
+fn dir_has_policy_entry(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".cage.toml")).is_ok()
+}
+
 fn dir_has_valid_local_policy_file(dir: &Path) -> bool {
     let candidate = dir.join(".cage.toml");
     let Ok(meta) = fs::symlink_metadata(&candidate) else {
         return false;
     };
-    if meta.file_type().is_symlink() {
-        if let Ok(canon) = fs::canonicalize(&candidate) {
-            return canon.starts_with(dir) && canon.is_file();
-        }
-        return false;
-    }
-    meta.is_file()
+    !meta.file_type().is_symlink() && meta.is_file()
 }
 
-/// Collect enclosing directories containing valid repo-local `.cage.toml` files from outermost
-/// (repository root) to innermost (`cwd`), walking up to 64 parent levels and stopping at `.git`.
+fn is_genuine_git_root(dir: &Path) -> bool {
+    let dot_git = dir.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return false;
+    }
+    if meta.is_dir() {
+        return dot_git.join("HEAD").is_file() && dot_git.join("objects").is_dir();
+    }
+    false
+}
+
+/// Collect enclosing directories containing `.cage.toml` files from outermost
+/// (repository root) to innermost (`cwd`). Ignores fake empty `.git` dirs and walks past
+/// submodule `.git` pointers so nested `.git` cannot shadow an enclosing repository's policy.
 fn collect_policy_roots_outermost_first(cwd: &Path) -> Vec<PathBuf> {
     let mut cur = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     if cur.is_file() {
         cur.pop();
     }
     let mut found_innermost_first = Vec::new();
+    let mut saw_git_root = false;
+    let mut extra_levels_after_git = 0usize;
     for _ in 0..64 {
-        if dir_has_valid_local_policy_file(&cur) {
+        if dir_has_policy_entry(&cur) {
             found_innermost_first.push(cur.clone());
         }
-        if cur.join(".git").exists() || !cur.pop() {
+        if is_genuine_git_root(&cur) {
+            if saw_git_root {
+                break;
+            }
+            saw_git_root = true;
+        } else if saw_git_root {
+            extra_levels_after_git += 1;
+            if extra_levels_after_git >= 4 {
+                break;
+            }
+        }
+        if !cur.pop() {
             break;
         }
+    }
+    // Keep only directories at or below the outermost enclosing genuine git root (when any exists)
+    // so an unrelated sibling/parent repo never leaks into a separate git repo, while fake `mkdir .git`
+    // and submodules inside a monorepo still inherit the monorepo root's `.cage.toml`.
+    if let Some(outer_git_idx) = found_innermost_first
+        .iter()
+        .rposition(|d| is_genuine_git_root(d))
+    {
+        found_innermost_first.truncate(outer_git_idx + 1);
     }
     found_innermost_first.reverse();
     found_innermost_first
 }
 
-/// Walk up from `cwd` (canonicalized, up to 64 parent levels, stopping at `.git` root)
-/// to locate the primary enclosing repository directory containing `.cage.toml`.
-/// Prefers the outermost valid `.cage.toml` so nested/malformed/symlinked files cannot shadow repo root.
+/// Walk up from `cwd` (canonicalized, up to 64 parent levels) to locate the primary enclosing
+/// repository directory containing a valid `.cage.toml`.
 pub fn find_repo_policy_root(cwd: &Path) -> Option<PathBuf> {
-    collect_policy_roots_outermost_first(cwd).into_iter().next()
+    collect_policy_roots_outermost_first(cwd)
+        .into_iter()
+        .find(|d| dir_has_valid_local_policy_file(d))
 }
 
 fn merge_tightening_only(
@@ -554,10 +633,24 @@ fn merge_tightening_only(
     }
     for rule in &nested.mcp_tool_rules {
         if let Some((action, _)) = parse_mcp_tool_rule(rule) {
-            if matches!(action, McpToolRuleAction::Deny | McpToolRuleAction::Approve)
-                && !base.mcp_tool_rules.contains(rule)
-            {
-                base.mcp_tool_rules.push(rule.clone());
+            if base.mcp_tool_rules.contains(rule) {
+                continue;
+            }
+            match action {
+                McpToolRuleAction::Deny => {
+                    base.mcp_tool_rules.insert(0, rule.clone());
+                }
+                McpToolRuleAction::Approve => {
+                    let insert_pos = base
+                        .mcp_tool_rules
+                        .iter()
+                        .position(|r| {
+                            matches!(parse_mcp_tool_rule(r), Some((McpToolRuleAction::Allow, _)))
+                        })
+                        .unwrap_or(base.mcp_tool_rules.len());
+                    base.mcp_tool_rules.insert(insert_pos, rule.clone());
+                }
+                McpToolRuleAction::Allow => {}
             }
         }
     }
@@ -584,17 +677,20 @@ fn merge_tightening_only(
 pub fn load_effective_policy_for_cwd(cwd: &Path) -> Option<(PathBuf, RepoPolicySpec, String)> {
     let roots = collect_policy_roots_outermost_first(cwd);
     let mut primary: Option<(PathBuf, RepoPolicySpec, String)> = None;
-    for r in roots {
-        let Ok(rep) = inspect_repo_policy(&r.display().to_string()) else {
-            continue;
-        };
-        if !rep.exists || rep.parse_error.is_some() {
-            continue;
-        }
-        match primary {
-            None => primary = Some((r, rep.effective_policy, rep.trust_state)),
-            Some((ref base_root, ref mut base_eff, _)) => {
-                merge_tightening_only(base_root, base_eff, &r, &rep.effective_policy);
+    for (idx, r) in roots.into_iter().enumerate() {
+        match inspect_repo_policy(&r.display().to_string()) {
+            Ok(rep) if rep.exists && rep.parse_error.is_none() => match primary {
+                None => primary = Some((r, rep.effective_policy, rep.trust_state)),
+                Some((ref base_root, ref mut base_eff, _)) => {
+                    merge_tightening_only(base_root, base_eff, &r, &rep.effective_policy);
+                }
+            },
+            _ => {
+                // If the outermost policy file itself is malformed or a blocked symlink,
+                // do not promote a nested `.cage.toml` as primary; keep nested broken files ignored.
+                if idx == 0 && is_genuine_git_root(&r) {
+                    return None;
+                }
             }
         }
     }

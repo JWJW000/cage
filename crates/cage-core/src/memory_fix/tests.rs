@@ -716,3 +716,39 @@ fn phase10_hardening_traversal_tautology_dedup_selfsync_fence_crlf_mode_and_scri
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase13_project_confinement_blocks_global_claude_and_allows_project_claude_memory() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_mfix_p13_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    if let Some(home) = dirs::home_dir() {
+        let global_claude = home.join(".claude/CLAUDE.md");
+        assert!(
+            matches!(
+                ensure_writable_memory_path_confined(repo.to_str().unwrap(), &global_claude),
+                Err(CageError::SafetyBlocked(_))
+            ),
+            "project-scoped edit must not be allowed to write global ~/.claude/CLAUDE.md"
+        );
+        let global_agents = home.join(".agents/AGENTS.md");
+        assert!(
+            matches!(
+                ensure_writable_memory_path_confined(repo.to_str().unwrap(), &global_agents),
+                Err(CageError::SafetyBlocked(_))
+            ),
+            "project-scoped edit must not be allowed to write global ~/.agents/AGENTS.md"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -1,6 +1,6 @@
 use super::*;
 
-fn history_file_in(bak_dir: &Path) -> PathBuf {
+pub(super) fn history_file_in(bak_dir: &Path) -> PathBuf {
     bak_dir.join("history.json")
 }
 
@@ -107,6 +107,36 @@ pub(crate) fn record_undo_entry_in(
     record_undo_entry_with_candidate_in(bak_dir, project_path, action_kind, summary, files, None)
 }
 
+pub(super) fn record_undo_entry_unlocked_in(
+    bak_dir: &Path,
+    project_path: &str,
+    action_kind: &str,
+    summary: String,
+    files: Vec<MemoryUndoFileRecord>,
+    candidate_id: Option<String>,
+) -> Result<String> {
+    let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let norm_proj = normalize_proj_key(project_path);
+    let id = format!(
+        "undo-{:016x}",
+        fnv1a(&format!("{norm_proj}:{action_kind}:{stamp}:{seq}"))
+    );
+    let mut history = load_all_history_in(bak_dir);
+    history.push(MemoryUndoEntry {
+        id: id.clone(),
+        project_path: norm_proj,
+        timestamp: Utc::now().to_rfc3339(),
+        action_kind: action_kind.to_string(),
+        summary,
+        files,
+        undone: false,
+        candidate_id,
+    });
+    save_all_history_in(bak_dir, &history)?;
+    Ok(id)
+}
+
 pub(crate) fn record_undo_entry_with_candidate_in(
     bak_dir: &Path,
     project_path: &str,
@@ -117,36 +147,25 @@ pub(crate) fn record_undo_entry_with_candidate_in(
 ) -> Result<String> {
     let hist_path = history_file_in(bak_dir);
     with_state_file_lock(&hist_path, || {
-        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let norm_proj = normalize_proj_key(project_path);
-        let id = format!(
-            "undo-{:016x}",
-            fnv1a(&format!("{norm_proj}:{action_kind}:{stamp}:{seq}"))
-        );
-        let mut history = load_all_history_in(bak_dir);
-        history.push(MemoryUndoEntry {
-            id: id.clone(),
-            project_path: norm_proj,
-            timestamp: Utc::now().to_rfc3339(),
-            action_kind: action_kind.to_string(),
+        record_undo_entry_unlocked_in(
+            bak_dir,
+            project_path,
+            action_kind,
             summary,
             files,
-            undone: false,
             candidate_id,
-        });
-        save_all_history_in(bak_dir, &history)?;
-        Ok(id)
+        )
     })
 }
 
-pub(crate) fn create_file_backup(
+pub(super) fn create_file_backup_from_content(
     bak_dir: &Path,
     target: &Path,
     seq: usize,
+    pre_raw: Option<&str>,
 ) -> Result<MemoryUndoFileRecord> {
     fs::create_dir_all(bak_dir)?;
-    if !target.exists() {
+    let Some(pre_raw) = pre_raw else {
         return Ok(MemoryUndoFileRecord {
             target_path: target.display().to_string(),
             backup_path: String::new(),
@@ -154,10 +173,8 @@ pub(crate) fn create_file_backup(
             pre_sha256: None,
             post_sha256: None,
         });
-    }
-    let pre_raw = read_confined_text_capped(target, 4 * 1024 * 1024)?
-        .ok_or_else(|| CageError::NotFound(format!("文件不存在: {}", target.display())))?;
-    let pre_hash = sha256_text(&pre_raw);
+    };
+    let pre_hash = sha256_text(pre_raw);
     let fname = target
         .file_name()
         .and_then(|s| s.to_str())
@@ -175,6 +192,19 @@ pub(crate) fn create_file_backup(
         pre_sha256: Some(pre_hash),
         post_sha256: None,
     })
+}
+
+pub(crate) fn create_file_backup(
+    bak_dir: &Path,
+    target: &Path,
+    seq: usize,
+) -> Result<MemoryUndoFileRecord> {
+    if !target.exists() {
+        return create_file_backup_from_content(bak_dir, target, seq, None);
+    }
+    let pre_raw = read_confined_text_capped(target, 4 * 1024 * 1024)?
+        .ok_or_else(|| CageError::NotFound(format!("文件不存在: {}", target.display())))?;
+    create_file_backup_from_content(bak_dir, target, seq, Some(&pre_raw))
 }
 
 
@@ -231,11 +261,11 @@ fn validate_undo_entry_targets(
                         line_number: 1,
                         expected: format!(
                             "post_sha256={}",
-                            &expected_post[..expected_post.len().min(12)]
+                            expected_post.chars().take(12).collect::<String>()
                         ),
                         actual: format!(
                             "current_sha256={}",
-                            &current_hash[..current_hash.len().min(12)]
+                            current_hash.chars().take(12).collect::<String>()
                         ),
                         current_sha256: current_hash,
                     });
@@ -295,26 +325,47 @@ pub(crate) fn undo_memory_edit_checked_in(
         let pre_snapshots =
             validate_undo_entry_targets(bak_dir, &bak_dir_canon, &entry, force, true)?;
 
-        // Phase 2: Restore all files atomically.
+        // Phase 2: Restore all files atomically with rollback if any later file fails.
         let mut restored_files = Vec::new();
+        let mut rollback_log: Vec<(PathBuf, Option<String>)> = Vec::new();
         for rec in &entry.files {
             let target = PathBuf::from(&rec.target_path);
-            if rec.existed_before {
-                let bak = PathBuf::from(&rec.backup_path);
-                let safe_bak = crate::system::confined_non_symlink_under(&bak_dir_canon, &bak, false)
-                    .or_else(|| crate::system::confined_non_symlink_under(bak_dir, &bak, false))
-                    .ok_or_else(|| {
-                        CageError::SafetyBlocked(format!(
-                            "安全护栏：撤销备份路径越界或为符号链接: {}",
-                            bak.display()
-                        ))
-                    })?;
-                let content = read_confined_text_capped(&safe_bak, 4 * 1024 * 1024)?
-                    .ok_or_else(|| CageError::NotFound(format!("备份文件缺失: {}", bak.display())))?;
-                atomic_write_text(&target, &content)?;
-            } else if target.exists() {
-                fs::remove_file(&target)?;
+            let prior_content = read_confined_text_capped(&target, 4 * 1024 * 1024).ok().flatten();
+            let step_res: Result<()> = (|| {
+                if rec.existed_before {
+                    let bak = PathBuf::from(&rec.backup_path);
+                    let safe_bak =
+                        crate::system::confined_non_symlink_under(&bak_dir_canon, &bak, false)
+                            .or_else(|| {
+                                crate::system::confined_non_symlink_under(bak_dir, &bak, false)
+                            })
+                            .ok_or_else(|| {
+                                CageError::SafetyBlocked(format!(
+                                    "安全护栏：撤销备份路径越界或为符号链接: {}",
+                                    bak.display()
+                                ))
+                            })?;
+                    let content = read_confined_text_capped(&safe_bak, 4 * 1024 * 1024)?
+                        .ok_or_else(|| {
+                            CageError::NotFound(format!("备份文件缺失: {}", bak.display()))
+                        })?;
+                    atomic_write_text(&target, &content)?;
+                } else if target.exists() {
+                    fs::remove_file(&target)?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = step_res {
+                for (prev_target, prev_body) in rollback_log.into_iter().rev() {
+                    if let Some(body) = prev_body {
+                        let _ = atomic_write_text(&prev_target, &body);
+                    } else {
+                        let _ = fs::remove_file(&prev_target);
+                    }
+                }
+                return Err(err);
             }
+            rollback_log.push((target, prior_content));
             restored_files.push(rec.target_path.clone());
         }
 
@@ -403,93 +454,100 @@ pub(crate) fn remove_memory_line_checked_in(
         });
     ensure_writable_memory_path_confined(&proj_root, &path)?;
 
-    let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
-        .ok_or_else(|| CageError::NotFound(format!("文件不存在: {source_path}")))?;
-    let eol = detect_line_ending(&raw);
-    let current_sha = sha256_text(&raw);
-    if let Some(exp_sha) = expected_file_sha256.filter(|s| !s.trim().is_empty()) {
-        if exp_sha != current_sha {
-            let actual_line = raw
-                .lines()
-                .nth(line_number.saturating_sub(1))
-                .unwrap_or("")
-                .to_string();
-            return Err(CageError::Conflict {
-                path: source_path.to_string(),
+    let hist_path = history_file_in(bak_dir);
+    let edit_res = with_state_file_lock(&hist_path, || {
+        let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
+            .ok_or_else(|| CageError::NotFound(format!("文件不存在: {source_path}")))?;
+        let eol = detect_line_ending(&raw);
+        let current_sha = sha256_text(&raw);
+        if let Some(exp_sha) = expected_file_sha256.filter(|s| !s.trim().is_empty()) {
+            if exp_sha != current_sha {
+                let actual_line = raw
+                    .lines()
+                    .nth(line_number.saturating_sub(1))
+                    .unwrap_or("")
+                    .to_string();
+                return Err(CageError::Conflict {
+                    path: source_path.to_string(),
+                    line_number,
+                    expected: expected_old_line.unwrap_or(exp_sha).to_string(),
+                    actual: actual_line,
+                    current_sha256: current_sha,
+                });
+            }
+        }
+
+        let mut lines: Vec<&str> = raw.lines().collect();
+        if line_number == 0 || line_number > lines.len() {
+            return Err(CageError::NotFound(format!(
+                "行号越界（文件共 {} 行，请求第 {line_number} 行）",
+                lines.len()
+            )));
+        }
+        let target_line = lines[line_number - 1].to_string();
+        if let Some(exp_line) = expected_old_line {
+            if target_line != exp_line {
+                return Err(CageError::Conflict {
+                    path: source_path.to_string(),
+                    line_number,
+                    expected: exp_line.to_string(),
+                    actual: target_line,
+                    current_sha256: current_sha,
+                });
+            }
+        }
+
+        if dry_run {
+            let preview_snip: String = target_line.trim().chars().take(52).collect();
+            return Ok(crate::memory::MemoryLineEditResult {
+                path: source_path.into(),
                 line_number,
-                expected: expected_old_line.unwrap_or(exp_sha).to_string(),
-                actual: actual_line,
-                current_sha256: current_sha,
+                dry_run: true,
+                removed_line: target_line,
+                backup_path: None,
+                undo_id: None,
+                message: format!("预览：将备份原文件并删除第 {line_number} 行「{preview_snip}」"),
             });
         }
-    }
 
-    let mut lines: Vec<&str> = raw.lines().collect();
-    if line_number == 0 || line_number > lines.len() {
-        return Err(CageError::NotFound(format!(
-            "行号越界（文件共 {} 行，请求第 {line_number} 行）",
-            lines.len()
-        )));
-    }
-    let target_line = lines[line_number - 1].to_string();
-    if let Some(exp_line) = expected_old_line {
-        if target_line != exp_line {
-            return Err(CageError::Conflict {
-                path: source_path.to_string(),
-                line_number,
-                expected: exp_line.to_string(),
-                actual: target_line,
-                current_sha256: current_sha,
-            });
+        let orig_fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("doc.md")
+            .to_string();
+        let mut bak_rec = create_file_backup_from_content(bak_dir, &path, 0, Some(&raw))?;
+
+        lines.remove(line_number - 1);
+        let mut next_content = lines.join(eol);
+        if raw.ends_with('\n') && !next_content.is_empty() {
+            next_content.push_str(eol);
         }
-    }
+        atomic_write_text(&path, &next_content)?;
+        bak_rec.post_sha256 = Some(sha256_text(&next_content));
+        let backup_path_str = bak_rec.backup_path.clone();
 
-    if dry_run {
-        let preview_snip: String = target_line.trim().chars().take(52).collect();
-        return Ok(crate::memory::MemoryLineEditResult {
+        let undo_id = record_undo_entry_unlocked_in(
+            bak_dir,
+            &proj_root,
+            "delete",
+            format!("删除 {orig_fname} 第 {line_number} 行"),
+            vec![bak_rec],
+            None,
+        )?;
+        Ok(crate::memory::MemoryLineEditResult {
             path: source_path.into(),
             line_number,
-            dry_run: true,
+            dry_run: false,
             removed_line: target_line,
-            backup_path: None,
-            undo_id: None,
-            message: format!("预览：将备份原文件并删除第 {line_number} 行「{preview_snip}」"),
-        });
+            backup_path: Some(backup_path_str),
+            undo_id: Some(undo_id),
+            message: format!("已删除第 {line_number} 行"),
+        })
+    })?;
+
+    if !edit_res.dry_run {
+        invalidate_memory_cache();
     }
-
-    let orig_fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("doc.md")
-        .to_string();
-    let mut bak_rec = create_file_backup(bak_dir, &path, 0)?;
-
-    lines.remove(line_number - 1);
-    let mut next_content = lines.join(eol);
-    if raw.ends_with('\n') && !next_content.is_empty() {
-        next_content.push_str(eol);
-    }
-    atomic_write_text(&path, &next_content)?;
-    bak_rec.post_sha256 = Some(sha256_text(&next_content));
-    let backup_path_str = bak_rec.backup_path.clone();
-
-    let undo_id = record_undo_entry_in(
-        bak_dir,
-        &proj_root,
-        "delete",
-        format!("删除 {orig_fname} 第 {line_number} 行"),
-        vec![bak_rec],
-    )?;
-
-    invalidate_memory_cache();
-    Ok(crate::memory::MemoryLineEditResult {
-        path: source_path.into(),
-        line_number,
-        dry_run: false,
-        removed_line: target_line,
-        backup_path: Some(backup_path_str),
-        undo_id: Some(undo_id),
-        message: format!("已删除第 {line_number} 行"),
-    })
+    Ok(edit_res)
 }
 

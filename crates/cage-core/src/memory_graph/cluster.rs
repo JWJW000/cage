@@ -3,14 +3,13 @@ use super::extract::{
     module_seed_label, parse_single_file, ParseCodeCtx, ParsedCodeFile,
 };
 use super::{
-    cache_key_for_root, ArchitectureInsights, CodeCommunity, CodeGraphIndex, CrossCommunityBridge,
-    EdgeConfidenceSummary, GodNode, InlineRationale, CODE_GRAPH_CACHE,
+    cache_key_for_root, put_cached_code_graph, ArchitectureInsights, CodeCommunity, CodeGraphIndex,
+    CrossCommunityBridge, EdgeConfidenceSummary, GodNode, InlineRationale,
 };
 use crate::memory::MemoryFact;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
 
 /// Graphify-style local deterministic pipeline:
 /// detect -> extract (symbols, imports, WHY/NOTE rationales) -> cluster (Label Propagation) -> analyze (God Nodes, bridges, doc blind spots).
@@ -468,12 +467,7 @@ pub(super) fn analyze_code_architecture_inner(
         in_deg,
     };
     if update_cache {
-        if let Ok(mut g) = CODE_GRAPH_CACHE
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-        {
-            g.insert(cache_key_for_root(root), idx_entry.clone());
-        }
+        put_cached_code_graph(cache_key_for_root(root), idx_entry.clone());
     }
 
     Some((

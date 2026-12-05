@@ -97,8 +97,7 @@ struct RawBudgetSection {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawMcpSection {
-    #[serde(default)]
-    allowed_servers: Vec<String>,
+    allowed_servers: Option<Vec<String>>,
     #[serde(default)]
     tool_rules: Vec<String>,
 }
@@ -115,8 +114,7 @@ struct RawPolicySection {
     pass_env: Vec<String>,
     #[serde(default)]
     blocked_command_patterns: Vec<String>,
-    #[serde(default)]
-    allowed_mcp_servers: Vec<String>,
+    allowed_mcp_servers: Option<Vec<String>>,
     #[serde(default)]
     mcp_tool_rules: Vec<String>,
     daily_budget_usd: Option<f64>,
@@ -154,15 +152,17 @@ impl RawCageToml {
         let mut blocked = self.flat.blocked_command_patterns;
         blocked.extend(pol.blocked_command_patterns);
         blocked.extend(gd.blocked_command_patterns);
-        let mut allowed_mcp = self.flat.allowed_mcp_servers;
-        allowed_mcp.extend(pol.allowed_mcp_servers);
-        allowed_mcp.extend(mc.allowed_servers);
+        let allowed_mcp_enforced = self.flat.allowed_mcp_servers.is_some()
+            || pol.allowed_mcp_servers.is_some()
+            || mc.allowed_servers.is_some();
+        let mut allowed_mcp = self.flat.allowed_mcp_servers.unwrap_or_default();
+        allowed_mcp.extend(pol.allowed_mcp_servers.unwrap_or_default());
+        allowed_mcp.extend(mc.allowed_servers.unwrap_or_default());
         let mut tool_rules = self.flat.mcp_tool_rules;
         tool_rules.extend(pol.mcp_tool_rules);
         tool_rules.extend(mc.tool_rules);
 
         let allowed_mcp_clean = dedup_non_empty(allowed_mcp);
-        let allowed_mcp_enforced = !allowed_mcp_clean.is_empty();
         RepoPolicySpec {
             sandbox_profile: sb.profile.or(pol.sandbox_profile).or(self.flat.sandbox_profile),
             env_policy: sb.env_policy.or(pol.env_policy).or(self.flat.env_policy),

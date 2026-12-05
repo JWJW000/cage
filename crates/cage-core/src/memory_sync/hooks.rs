@@ -106,7 +106,7 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
     }
 
     let is_dot_git_dir = dot_git_meta.is_dir();
-    if !is_dot_git_dir {
+    let linked_gitdir_canon = if !is_dot_git_dir {
         if !dot_git_meta.is_file() {
             return Ok(None);
         }
@@ -132,7 +132,10 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
                 "安全护栏：.git 指向外部仓库且缺少双向工作树回链，已拒绝越界修改钩子".into(),
             ));
         }
-    }
+        Some(gitdir_canon)
+    } else {
+        None
+    };
 
     let fallback_local_git_hooks = || -> Result<Option<PathBuf>> {
         if is_dot_git_dir {
@@ -142,9 +145,8 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
         }
         Ok(None)
     };
-    let common_out = std::process::Command::new("git")
-        .current_dir(&root_canon)
-        .args(["-c", "core.fsmonitor=false", "rev-parse", "--git-common-dir"])
+    let common_out = crate::system::safe_git_cmd(&root_canon)
+        .args(["rev-parse", "--git-common-dir"])
         .output();
     let Ok(common_out) = common_out else {
         return fallback_local_git_hooks();
@@ -170,10 +172,31 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
             common_canon.display()
         )));
     }
+    if let Some(ref gitdir_canon) = linked_gitdir_canon {
+        let valid_submodule = common_canon == *gitdir_canon;
+        let valid_worktree = gitdir_canon.parent() == Some(common_canon.join("worktrees").as_path())
+            && common_canon.join("HEAD").is_file()
+            && ensure_no_symlink_components_under(&common_canon, gitdir_canon).is_ok();
+        if !valid_submodule && !valid_worktree {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全护栏：工作树 .git 指向的 git-common-dir ({}) 与合法工作树布局不匹配（疑似伪造 commondir），已拒绝操作",
+                common_canon.display()
+            )));
+        }
+    }
 
+    // Do not override `core.hooksPath` here: `rev-parse --git-path hooks` must observe the
+    // repository's real configured hooksPath so external paths are detected and rejected.
     let hooks_out = std::process::Command::new("git")
         .current_dir(&root_canon)
-        .args(["-c", "core.fsmonitor=false", "rev-parse", "--git-path", "hooks"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "rev-parse",
+            "--git-path",
+            "hooks",
+        ])
         .output()?;
     if !hooks_out.status.success() {
         return Ok(None);

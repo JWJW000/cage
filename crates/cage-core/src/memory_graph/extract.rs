@@ -404,6 +404,8 @@ pub(super) fn parse_single_file(
         }
     };
 
+    let mut pending_rs_use = String::new();
+    let mut pending_rs_use_lines = 0usize;
     for (idx, line) in slice.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -456,51 +458,83 @@ pub(super) fn parse_single_file(
                     }
                 }
                 let has_colons = trimmed.contains("::");
-                if has_colons && trimmed.contains("crate::") && trimmed.contains("use") {
-                    if let Some(cap) = regexes.rs_use_crate_tail.captures(trimmed) {
-                        if let Some(tail) = cap.get(1) {
-                            for seg in extract_rust_use_segments(tail.as_str()) {
-                                let cand = format!("{crate_src_root}/{seg}");
-                                if let Some(t) = resolve_candidate(&cand, rel_set) {
-                                    push_imp(t);
-                                }
-                            }
-                        }
+                let rs_use_stmt: Option<String> = if !pending_rs_use.is_empty() {
+                    let clean_part = trimmed.split("//").next().unwrap_or("").trim();
+                    if !clean_part.is_empty() {
+                        pending_rs_use.push(' ');
+                        pending_rs_use.push_str(clean_part);
                     }
-                }
-                if has_colons && trimmed.contains("super::") && trimmed.contains("use") {
-                    if let Some(cap) = regexes.rs_use_super_tail.captures(trimmed) {
-                        if let Some(tail) = cap.get(1) {
-                            let parent_dir = dir.rsplit_once('/').map(|(p, _)| p).unwrap_or(dir);
-                            for seg in extract_rust_use_segments(tail.as_str()) {
-                                let cand1 = join_normalized(dir, &seg);
-                                let cand2 = join_normalized(parent_dir, &seg);
-                                if let Some(t) = resolve_candidate(&cand1, rel_set)
-                                    .or_else(|| resolve_candidate(&cand2, rel_set))
-                                {
-                                    push_imp(t);
-                                }
-                            }
-                        }
+                    pending_rs_use_lines += 1;
+                    if clean_part.contains(';') || pending_rs_use_lines >= 16 {
+                        pending_rs_use_lines = 0;
+                        Some(std::mem::take(&mut pending_rs_use))
+                    } else {
+                        None
                     }
-                }
-                if has_colons && (trimmed.starts_with("use") || trimmed.starts_with("pub")) {
-                    if let Some(cap) = regexes.rs_use_ext.captures(trimmed) {
-                        if let (Some(c_ident), Some(tail)) = (cap.get(1), cap.get(2)) {
-                            if let Some(ws_src) = rust_crates.get(c_ident.as_str()) {
-                                let mut resolved_any = false;
+                } else {
+                    let is_use_start = trimmed.starts_with("use ")
+                        || trimmed.starts_with("pub use ")
+                        || trimmed.starts_with("pub(crate) use ")
+                        || trimmed.starts_with("pub(super) use ");
+                    let clean_part = trimmed.split("//").next().unwrap_or("").trim();
+                    if is_use_start && !clean_part.contains(';') {
+                        pending_rs_use.push_str(clean_part);
+                        pending_rs_use_lines = 1;
+                        None
+                    } else if trimmed.contains("::") {
+                        Some(trimmed.to_string())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(use_line) = rs_use_stmt.as_deref() {
+                    if use_line.contains("crate::") && use_line.contains("use") {
+                        if let Some(cap) = regexes.rs_use_crate_tail.captures(use_line) {
+                            if let Some(tail) = cap.get(1) {
                                 for seg in extract_rust_use_segments(tail.as_str()) {
-                                    let cand = format!("{ws_src}/{seg}");
+                                    let cand = format!("{crate_src_root}/{seg}");
                                     if let Some(t) = resolve_candidate(&cand, rel_set) {
                                         push_imp(t);
-                                        resolved_any = true;
                                     }
                                 }
-                                if !resolved_any {
-                                    if let Some(lib_rs) =
-                                        resolve_candidate(&format!("{ws_src}/lib.rs"), rel_set)
+                            }
+                        }
+                    }
+                    if use_line.contains("super::") && use_line.contains("use") {
+                        if let Some(cap) = regexes.rs_use_super_tail.captures(use_line) {
+                            if let Some(tail) = cap.get(1) {
+                                let parent_dir =
+                                    dir.rsplit_once('/').map(|(p, _)| p).unwrap_or(dir);
+                                for seg in extract_rust_use_segments(tail.as_str()) {
+                                    let cand1 = join_normalized(dir, &seg);
+                                    let cand2 = join_normalized(parent_dir, &seg);
+                                    if let Some(t) = resolve_candidate(&cand1, rel_set)
+                                        .or_else(|| resolve_candidate(&cand2, rel_set))
                                     {
-                                        push_imp(lib_rs);
+                                        push_imp(t);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if use_line.starts_with("use") || use_line.starts_with("pub") {
+                        if let Some(cap) = regexes.rs_use_ext.captures(use_line) {
+                            if let (Some(c_ident), Some(tail)) = (cap.get(1), cap.get(2)) {
+                                if let Some(ws_src) = rust_crates.get(c_ident.as_str()) {
+                                    let mut resolved_any = false;
+                                    for seg in extract_rust_use_segments(tail.as_str()) {
+                                        let cand = format!("{ws_src}/{seg}");
+                                        if let Some(t) = resolve_candidate(&cand, rel_set) {
+                                            push_imp(t);
+                                            resolved_any = true;
+                                        }
+                                    }
+                                    if !resolved_any {
+                                        if let Some(lib_rs) =
+                                            resolve_candidate(&format!("{ws_src}/lib.rs"), rel_set)
+                                        {
+                                            push_imp(lib_rs);
+                                        }
                                     }
                                 }
                             }
@@ -643,11 +677,25 @@ pub(super) fn parse_single_file(
                 if let Some(cap) = regexes.go_import.captures(trimmed) {
                     if let Some(m) = cap.get(1) {
                         let pkg = m.as_str();
+                        let mut best_match: Option<(usize, &String)> = None;
                         for (gdir, rep_file) in go_dir_index {
-                            if pkg.ends_with(gdir) && rep_file != rel_path {
-                                push_imp(rep_file.clone());
-                                break;
+                            let boundary_match =
+                                pkg == gdir || pkg.ends_with(&format!("/{gdir}"));
+                            if boundary_match && rep_file != rel_path {
+                                let replace = match best_match {
+                                    None => true,
+                                    Some((best_len, best_rep)) => {
+                                        gdir.len() > best_len
+                                            || (gdir.len() == best_len && rep_file < best_rep)
+                                    }
+                                };
+                                if replace {
+                                    best_match = Some((gdir.len(), rep_file));
+                                }
                             }
+                        }
+                        if let Some((_, rep_file)) = best_match {
+                            push_imp(rep_file.clone());
                         }
                     }
                 }

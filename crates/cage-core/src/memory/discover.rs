@@ -81,7 +81,7 @@ pub(crate) fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
             if p.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Ok(txt) = fs::read_to_string(&p) {
+            if let Some(txt) = crate::system::read_file_capped_nofollow(&p, 2 * 1024 * 1024) {
                 if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                     if let Some(res) = v.get("projectResources").and_then(|r| r.as_object()) {
                         for k in res.keys() {
@@ -744,7 +744,9 @@ fn sample_git_activity(
                 return None;
             }
             if let Some(git_dir) = crate::memory_sync::resolve_git_dir_pub(root) {
-                if let Ok(head_txt) = fs::read_to_string(git_dir.join("HEAD")) {
+                if let Some(head_txt) =
+                    crate::system::read_file_capped_nofollow(&git_dir.join("HEAD"), 4096)
+                {
                     if let Some(b) = head_txt.trim().strip_prefix("ref: refs/heads/") {
                         if !b.is_empty() {
                             return Some(b.to_string());

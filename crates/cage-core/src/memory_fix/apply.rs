@@ -160,137 +160,154 @@ pub(super) fn apply_line_replacements_in(
             .push(it);
     }
 
-    let mut diffs = Vec::new();
-    let mut staged_writes: Vec<(PathBuf, String)> = Vec::new();
+    let hist_path = undo::history_file_in(bak_dir);
+    let res = with_state_file_lock(&hist_path, || {
+        let mut diffs = Vec::new();
+        let mut staged_writes: Vec<(PathBuf, String, String)> = Vec::new();
 
-    for (path_str, edits) in &grouped {
-        let path = PathBuf::from(path_str);
-        let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
-            .ok_or_else(|| CageError::NotFound(format!("文件不存在: {path_str}")))?;
-        let eol = detect_line_ending(&raw);
-        let current_sha = sha256_text(&raw);
-        let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-        let label = short_label(project_path, path_str);
-        let mut file_changed = false;
+        for (path_str, edits) in &grouped {
+            let path = PathBuf::from(path_str);
+            let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
+                .ok_or_else(|| CageError::NotFound(format!("文件不存在: {path_str}")))?;
+            let eol = detect_line_ending(&raw);
+            let current_sha = sha256_text(&raw);
+            let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+            let label = short_label(project_path, path_str);
+            let mut file_changed = false;
 
-        for it in edits {
-            let ln = it.line_number;
-            if let Some(ref exp_sha) = it.expected_file_sha256 {
-                if !exp_sha.trim().is_empty() && exp_sha != &current_sha {
-                    let actual_line = lines
-                        .get(ln.saturating_sub(1))
-                        .cloned()
-                        .unwrap_or_default();
-                    return Err(CageError::Conflict {
-                        path: path_str.clone(),
-                        line_number: ln,
-                        expected: it
-                            .expected_old_line
-                            .clone()
-                            .unwrap_or_else(|| exp_sha.clone()),
-                        actual: actual_line,
-                        current_sha256: current_sha,
-                    });
-                }
-            }
-            if ln == 0 || ln > lines.len() {
-                return Err(CageError::NotFound(format!(
-                    "行号越界: {label} 共 {} 行，请求第 {ln} 行",
-                    lines.len()
-                )));
-            }
-            let old_line = lines[ln - 1].clone();
-            if let Some(ref exp_line) = it.expected_old_line {
-                if &old_line != exp_line {
-                    return Err(CageError::Conflict {
-                        path: path_str.clone(),
-                        line_number: ln,
-                        expected: exp_line.clone(),
-                        actual: old_line,
-                        current_sha256: current_sha,
-                    });
-                }
-            }
-            if old_line != it.new_line {
-                diffs.push(MemoryLineDiff {
-                    path: path_str.clone(),
-                    label: label.clone(),
-                    line_number: ln,
-                    old_line,
-                    new_line: it.new_line.clone(),
-                });
-                lines[ln - 1] = it.new_line.clone();
-                file_changed = true;
-            }
-        }
-
-        if file_changed {
-            let mut next_content = lines.join(eol);
-            if raw.ends_with('\n') {
-                next_content.push_str(eol);
-            }
-            staged_writes.push((path, next_content));
-        }
-    }
-
-    if diffs.is_empty() {
-        return Ok(MemoryMutationResult {
-            ok: true,
-            dry_run,
-            undo_id: None,
-            changed_files: Vec::new(),
-            diffs,
-            message: "内容未发生变化".into(),
-        });
-    }
-
-    if dry_run {
-        let preview_files: Vec<String> = staged_writes
-            .iter()
-            .map(|(p, _)| p.display().to_string())
-            .collect();
-        return Ok(MemoryMutationResult {
-            ok: true,
-            dry_run: true,
-            undo_id: None,
-            changed_files: preview_files.clone(),
-            diffs: diffs.clone(),
-            message: format!("预览：将更新 {} 个文件共 {} 行", preview_files.len(), diffs.len()),
-        });
-    }
-
-    let mut undo_files: Vec<MemoryUndoFileRecord> = Vec::new();
-    let mut changed_files = Vec::new();
-    for (idx, (path, next_content)) in staged_writes.iter().enumerate() {
-        let mut bak_rec = create_file_backup(bak_dir, path, idx)?;
-        if let Err(err) = atomic_write_text(path, next_content) {
-            // Roll back any earlier files written in this batch so partial failure never leaves orphan drift.
-            for prev in undo_files.iter().rev() {
-                let target = PathBuf::from(&prev.target_path);
-                if prev.existed_before {
-                    if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
-                        let _ = atomic_write_text(&target, &orig);
+            for it in edits {
+                let ln = it.line_number;
+                if let Some(ref exp_sha) = it.expected_file_sha256 {
+                    if !exp_sha.trim().is_empty() && exp_sha != &current_sha {
+                        let actual_line = lines
+                            .get(ln.saturating_sub(1))
+                            .cloned()
+                            .unwrap_or_default();
+                        return Err(CageError::Conflict {
+                            path: path_str.clone(),
+                            line_number: ln,
+                            expected: it
+                                .expected_old_line
+                                .clone()
+                                .unwrap_or_else(|| exp_sha.clone()),
+                            actual: actual_line,
+                            current_sha256: current_sha,
+                        });
                     }
                 }
+                if ln == 0 || ln > lines.len() {
+                    return Err(CageError::NotFound(format!(
+                        "行号越界: {label} 共 {} 行，请求第 {ln} 行",
+                        lines.len()
+                    )));
+                }
+                let old_line = lines[ln - 1].clone();
+                if let Some(ref exp_line) = it.expected_old_line {
+                    if &old_line != exp_line {
+                        return Err(CageError::Conflict {
+                            path: path_str.clone(),
+                            line_number: ln,
+                            expected: exp_line.clone(),
+                            actual: old_line,
+                            current_sha256: current_sha,
+                        });
+                    }
+                }
+                if old_line != it.new_line {
+                    diffs.push(MemoryLineDiff {
+                        path: path_str.clone(),
+                        label: label.clone(),
+                        line_number: ln,
+                        old_line,
+                        new_line: it.new_line.clone(),
+                    });
+                    lines[ln - 1] = it.new_line.clone();
+                    file_changed = true;
+                }
             }
-            return Err(err);
+
+            if file_changed {
+                let mut next_content = lines.join(eol);
+                if raw.ends_with('\n') {
+                    next_content.push_str(eol);
+                }
+                staged_writes.push((path, raw, next_content));
+            }
         }
-        bak_rec.post_sha256 = Some(sha256_text(next_content));
-        undo_files.push(bak_rec);
-        changed_files.push(path.display().to_string());
+
+        if diffs.is_empty() {
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run,
+                undo_id: None,
+                changed_files: Vec::new(),
+                diffs,
+                message: "内容未发生变化".into(),
+            });
+        }
+
+        if dry_run {
+            let preview_files: Vec<String> = staged_writes
+                .iter()
+                .map(|(p, _, _)| p.display().to_string())
+                .collect();
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run: true,
+                undo_id: None,
+                changed_files: preview_files.clone(),
+                diffs: diffs.clone(),
+                message: format!(
+                    "预览：将更新 {} 个文件共 {} 行",
+                    preview_files.len(),
+                    diffs.len()
+                ),
+            });
+        }
+
+        let mut undo_files: Vec<MemoryUndoFileRecord> = Vec::new();
+        let mut changed_files = Vec::new();
+        for (idx, (path, pre_raw, next_content)) in staged_writes.iter().enumerate() {
+            let mut bak_rec =
+                undo::create_file_backup_from_content(bak_dir, path, idx, Some(pre_raw))?;
+            if let Err(err) = atomic_write_text(path, next_content) {
+                for prev in undo_files.iter().rev() {
+                    let target = PathBuf::from(&prev.target_path);
+                    if prev.existed_before {
+                        if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
+                            let _ = atomic_write_text(&target, &orig);
+                        }
+                    }
+                }
+                return Err(err);
+            }
+            bak_rec.post_sha256 = Some(sha256_text(next_content));
+            undo_files.push(bak_rec);
+            changed_files.push(path.display().to_string());
+        }
+
+        let undo_id = undo::record_undo_entry_unlocked_in(
+            bak_dir,
+            project_path,
+            action_kind,
+            summary.into(),
+            undo_files,
+            None,
+        )?;
+        Ok(MemoryMutationResult {
+            ok: true,
+            dry_run: false,
+            undo_id: Some(undo_id),
+            changed_files: changed_files.clone(),
+            diffs: diffs.clone(),
+            message: format!("已更新 {} 个文件共 {} 处记忆", changed_files.len(), diffs.len()),
+        })
+    })?;
+
+    if !res.dry_run && !res.changed_files.is_empty() {
+        invalidate_memory_cache();
     }
-
-    let undo_id = record_undo_entry_in(bak_dir, project_path, action_kind, summary.into(), undo_files)?;
-    invalidate_memory_cache();
-
-    Ok(MemoryMutationResult {
-        ok: true,
-        dry_run: false,
-        undo_id: Some(undo_id),
-        changed_files: changed_files.clone(),
-        diffs: diffs.clone(),
-        message: format!("已更新 {} 个文件共 {} 处记忆", changed_files.len(), diffs.len()),
-    })
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------

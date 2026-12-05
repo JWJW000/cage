@@ -317,3 +317,83 @@ monthly_usd = 9999.0
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase13_policy_empty_allowlist_fake_git_shadow_nested_rule_precedence_and_symlink_reject() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_policy_p13_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        // 1. Explicit `allowed_servers = []` must be enforced (deny-all) and round-trip via render_repo_policy_toml
+        fs::write(
+            repo.join(".cage.toml"),
+            "[mcp]\nallowed_servers = []\ntool_rules = [\"allow:github::*\"]\n",
+        )
+        .unwrap();
+        let (_, eff, _) = load_effective_policy_for_cwd(&repo).unwrap();
+        assert!(eff.has_mcp_server_allowlist());
+        assert!(eff.allowed_mcp_servers.is_empty());
+        assert!(!eff.is_mcp_server_allowed("github"));
+        let rendered = render_repo_policy_toml(&eff);
+        assert!(
+            rendered.contains("allowed_servers = []"),
+            "rendered TOML lost empty enforced allowlist:\n{rendered}"
+        );
+
+        // 2. Fake empty nested `.git` dir must NOT shadow root `.cage.toml`,
+        //    and nested `deny:`/`approve:` must override parent `allow:` without relaxing parent `deny:`
+        fs::write(
+            repo.join(".cage.toml"),
+            "[mcp]\ntool_rules = [\"deny:github::delete_*\", \"allow:github::*\"]\n",
+        )
+        .unwrap();
+        let nested = repo.join("sub");
+        fs::create_dir_all(nested.join(".git")).unwrap();
+        fs::write(
+            nested.join(".cage.toml"),
+            "[mcp]\ntool_rules = [\"approve:github::create_issue\", \"allow:github::delete_repo\"]\n",
+        )
+        .unwrap();
+        let (_, eff_nested, _) = load_effective_policy_for_cwd(&nested).unwrap();
+        let del_match =
+            evaluate_mcp_tool_rule("github", "delete_repo", &[], &eff_nested.mcp_tool_rules);
+        assert_eq!(
+            del_match.action,
+            McpToolRuleAction::Deny,
+            "nested allow must not relax parent deny: {:?}",
+            eff_nested.mcp_tool_rules
+        );
+        let issue_match =
+            evaluate_mcp_tool_rule("github", "create_issue", &[], &eff_nested.mcp_tool_rules);
+        assert_eq!(
+            issue_match.action,
+            McpToolRuleAction::Approve,
+            "nested approve must override parent allow: {:?}",
+            eff_nested.mcp_tool_rules
+        );
+
+        // 3. Symlinked `.cage.toml` must be rejected
+        #[cfg(unix)]
+        {
+            let sym_repo = base.join("sym_repo");
+            let outside = base.join("outside.toml");
+            fs::create_dir_all(&sym_repo).unwrap();
+            fs::write(&outside, "[sandbox]\nprofile = \"strict\"\n").unwrap();
+            std::os::unix::fs::symlink(&outside, sym_repo.join(".cage.toml")).unwrap();
+            assert!(
+                inspect_repo_policy(sym_repo.to_str().unwrap()).is_err(),
+                "symlinked .cage.toml must be rejected"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

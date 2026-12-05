@@ -132,9 +132,23 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
 }
 
 fn path_matches_project(cwd: &str, project_path: &str) -> bool {
-    let nc = cwd.trim().trim_end_matches('/');
-    let np = project_path.trim().trim_end_matches('/');
-    !nc.is_empty() && !np.is_empty() && (nc == np || nc.starts_with(&format!("{np}/")))
+    let raw_c = cwd.trim().trim_end_matches('/');
+    let raw_p = project_path.trim().trim_end_matches('/');
+    if raw_c.is_empty() || raw_p.is_empty() {
+        return false;
+    }
+    if raw_c == raw_p || raw_c.starts_with(&format!("{raw_p}/")) {
+        return true;
+    }
+    let canon_c = std::fs::canonicalize(raw_c)
+        .ok()
+        .map(|p| p.display().to_string().trim_end_matches('/').to_string());
+    let canon_p = std::fs::canonicalize(raw_p)
+        .ok()
+        .map(|p| p.display().to_string().trim_end_matches('/').to_string());
+    let nc = canon_c.as_deref().unwrap_or(raw_c);
+    let np = canon_p.as_deref().unwrap_or(raw_p);
+    nc == np || nc.starts_with(&format!("{np}/"))
 }
 
 pub(super) fn classify_candidate_line(line: &str, is_user: bool) -> Option<(&'static str, &'static str)> {
@@ -516,7 +530,7 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
             ),
         ];
         for sql in &queries {
-            if let Ok(out) = std::process::Command::new("sqlite3")
+            if let Ok(out) = std::process::Command::new("/usr/bin/sqlite3")
                 .arg("-readonly")
                 .arg("-json")
                 .arg("-cmd")

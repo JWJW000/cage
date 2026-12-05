@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use walkdir::WalkDir;
@@ -426,23 +425,55 @@ pub(crate) fn ensure_writable_memory_path_confined(
                     target.display()
                 )));
             }
+            // Project-scoped edits may target the repo itself or this repo's own Claude auto-memory dir,
+            // never unrelated global agent instructions (`~/.claude/CLAUDE.md`, `~/.codex/`, `~/.agents/`).
+            if let Some(home) = dirs::home_dir() {
+                let claude_projects = home.join(".claude").join("projects");
+                if let Ok(canon_cp) = fs::canonicalize(&claude_projects) {
+                    let raw_str = proj_pb.display().to_string();
+                    let canon_str = c.display().to_string();
+                    let encode = |s: &str, full: bool| -> String {
+                        let base = s.trim_end_matches('/');
+                        if full {
+                            base.replace(['/', '_', '.', ' '], "-")
+                        } else {
+                            base.replace(['/', '_'], "-")
+                        }
+                    };
+                    let candidates = [
+                        encode(&raw_str, false),
+                        encode(&raw_str, true),
+                        encode(&canon_str, false),
+                        encode(&canon_str, true),
+                    ];
+                    for name in candidates {
+                        let mem_dir = claude_projects.join(&name).join("memory");
+                        if let Ok(cm) = fs::canonicalize(&mem_dir) {
+                            if cm.starts_with(&canon_cp) && !allowed_roots.contains(&cm) {
+                                allowed_roots.push(cm);
+                            }
+                        }
+                    }
+                }
+            }
             allowed_roots.push(c);
         }
-    }
-    if let Some(home) = dirs::home_dir() {
-        for rel in [
-            ".claude",
-            ".codex",
-            ".gemini",
-            ".zcode",
-            ".pi",
-            ".agents",
-            ".agent",
-            ".config/cage",
-        ] {
-            let candidate = home.join(rel);
-            if let Ok(c) = fs::canonicalize(&candidate) {
-                allowed_roots.push(c);
+    } else if project_path == "__cage_global_memory__" {
+        if let Some(home) = dirs::home_dir() {
+            for rel in [
+                ".claude",
+                ".codex",
+                ".gemini",
+                ".zcode",
+                ".pi",
+                ".agents",
+                ".agent",
+                ".config/cage",
+            ] {
+                let candidate = home.join(rel);
+                if let Ok(c) = fs::canonicalize(&candidate) {
+                    allowed_roots.push(c);
+                }
             }
         }
     }

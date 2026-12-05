@@ -147,7 +147,8 @@ pub(crate) fn extract_project_topics(raw_docs: &[RawSourceDoc]) -> Vec<MemoryTop
             if !seen_titles.insert(dedup_key) {
                 continue;
             }
-            let snippet = redact_secrets_in_text(&build_section_preview(&sec.text, 128));
+            let safe_sec_text = redact_secrets_in_text(&sec.text);
+            let snippet = build_section_preview(&safe_sec_text, 128);
             if snippet.is_empty() {
                 continue;
             }
@@ -592,7 +593,8 @@ fn search_raw_docs_for_query(
             continue;
         }
         *cnt += 1;
-        let focused = redact_secrets_in_text(&focus_snippet_around_matches(&ch.text, &matched, 900));
+        let safe_chunk_text = redact_secrets_in_text(&ch.text);
+        let focused = focus_snippet_around_matches(&safe_chunk_text, &matched, 900);
         let editable = is_writable_memory_doc(Path::new(&ch.source_path));
         hits.push(MemoryEvidenceHit {
             id: format!(
@@ -622,15 +624,71 @@ fn search_raw_docs_for_query(
     (hits, total_chunks)
 }
 
+fn redact_secrets_preserving_lines(text: &str) -> String {
+    let hits = crate::guard::scan_secret_dlp_hits(text);
+    if hits.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for h in hits {
+        if h.start < cursor || h.end > text.len() || h.start >= h.end {
+            continue;
+        }
+        out.push_str(&text[cursor..h.start]);
+        let nl_count = text[h.start..h.end].bytes().filter(|&b| b == b'\n').count();
+        out.push_str("[REDACTED]");
+        for _ in 0..nl_count {
+            out.push('\n');
+        }
+        cursor = h.end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
-    let lines: Vec<&str> = doc.content.lines().collect();
+    // Redact the full document up front while preserving newline counts so no multi-line secret
+    // (e.g. PEM key) can be split across chunks or shift subsequent source line numbers.
+    let safe_content = redact_secrets_preserving_lines(&doc.content);
+    let lines: Vec<&str> = safe_content.lines().collect();
     let mut sections = Vec::new();
     let mut cur_heading = String::new();
-    let mut cur_start = 1usize;
-    let mut buf: Vec<&str> = Vec::new();
+    let mut buf: Vec<(usize, &str)> = Vec::new();
     let mut in_code = false;
     let mut in_sync_block = false;
     let core = is_core_memory_doc(doc);
+
+    let flush_buf = |buf: &mut Vec<(usize, &str)>,
+                     heading: &str,
+                     sections: &mut Vec<DocChunk>| {
+        let first_non_empty = buf.iter().position(|(_, l)| !l.trim().is_empty());
+        let last_non_empty = buf.iter().rposition(|(_, l)| !l.trim().is_empty());
+        if let (Some(start_i), Some(end_i)) = (first_non_empty, last_non_empty) {
+            let slice = &buf[start_i..=end_i];
+            let line_start = slice.first().map(|(ln, _)| *ln).unwrap_or(1);
+            let line_end = slice.last().map(|(ln, _)| *ln).unwrap_or(line_start);
+            let text = slice
+                .iter()
+                .map(|(_, l)| *l)
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.push(DocChunk {
+                doc_id: doc.id.clone(),
+                source_label: doc.title.clone(),
+                source_path: doc.path.clone(),
+                source_kind: doc.kind.clone(),
+                agent_label: doc.agent_label.clone(),
+                is_core_memory: core,
+                is_archive: doc.is_historical_archive,
+                heading: heading.to_string(),
+                line_start,
+                line_end,
+                text,
+            });
+        }
+        buf.clear();
+    };
 
     for (idx, &line) in lines.iter().enumerate() {
         let ln = idx + 1;
@@ -656,49 +714,17 @@ fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
         }
         if !in_code && trimmed.starts_with('#') {
             if !buf.is_empty() {
-                let text = buf.join("\n").trim().to_string();
-                if !text.is_empty() {
-                    sections.push(DocChunk {
-                        doc_id: doc.id.clone(),
-                        source_label: doc.title.clone(),
-                        source_path: doc.path.clone(),
-                        source_kind: doc.kind.clone(),
-                        agent_label: doc.agent_label.clone(),
-                        is_core_memory: core,
-                        is_archive: doc.is_historical_archive,
-                        heading: cur_heading.clone(),
-                        line_start: cur_start,
-                        line_end: ln.saturating_sub(1).max(cur_start),
-                        text,
-                    });
-                }
-                buf.clear();
+                flush_buf(&mut buf, &cur_heading, &mut sections);
             }
             cur_heading = trimmed.trim_start_matches('#').trim().to_string();
-            cur_start = ln;
-            buf.push(line);
+            buf.push((ln, line));
         } else {
-            buf.push(line);
+            buf.push((ln, line));
         }
     }
 
     if !buf.is_empty() {
-        let text = buf.join("\n").trim().to_string();
-        if !text.is_empty() {
-            sections.push(DocChunk {
-                doc_id: doc.id.clone(),
-                source_label: doc.title.clone(),
-                source_path: doc.path.clone(),
-                source_kind: doc.kind.clone(),
-                agent_label: doc.agent_label.clone(),
-                is_core_memory: core,
-                is_archive: doc.is_historical_archive,
-                heading: cur_heading,
-                line_start: cur_start,
-                line_end: lines.len().max(cur_start),
-                text,
-            });
-        }
+        flush_buf(&mut buf, &cur_heading, &mut sections);
     }
 
     sections
@@ -1241,5 +1267,46 @@ mod tests {
         let (ans, pts) = parse_qa_answer_json(&raw_ai).unwrap();
         assert!(!ans.contains("QaSecretLeak11223344556677889900"));
         assert!(!pts[0].contains("QaSecretLeak11223344556677889900"));
+    }
+
+    #[test]
+    fn phase13_qa_redacts_multiline_pem_before_chunking_and_tracks_exact_lines() {
+        let pem_head = format!("-----BEGIN {}-----", "RSA PRIVATE KEY");
+        let pem_body = "MIIEowIBAAKCAQEAPhase13QaPemBodyLeak9876543210ABCDEF";
+        let pem_tail = format!("-----END {}-----", "RSA PRIVATE KEY");
+        let content = format!(
+            "# Header\n\n<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->\nsynced line\n<!-- CAGE:SYNC:END -->\n\n## TLS Keys\n{pem_head}\n{pem_body}\n{pem_tail}\n\n## Runtime\nWorker timeout is 45s.\n"
+        );
+        let doc = RawSourceDoc {
+            id: "src-pem".into(),
+            kind: "doc".into(),
+            agent_label: "文档".into(),
+            title: "TLS.md".into(),
+            path: "/tmp/demo/TLS.md".into(),
+            content,
+            full_sha256: None,
+            size_bytes: 300,
+            updated_at: None,
+            is_readme_like: false,
+            is_historical_archive: false,
+        };
+        let chunks = split_doc_into_sections(&doc);
+        for c in &chunks {
+            assert!(
+                !c.text.contains("Phase13QaPemBodyLeak9876543210ABCDEF"),
+                "multi-line PEM leaked into Q&A chunk: {}",
+                c.text
+            );
+        }
+        let runtime_chunk = chunks
+            .iter()
+            .find(|c| c.heading.contains("Runtime"))
+            .expect("runtime section chunk");
+        // Line 12 is `## Runtime`, line 13 is `Worker timeout is 45s.`
+        assert_eq!(
+            runtime_chunk.line_start, 12,
+            "line_start drifted after CAGE:SYNC block: got {}",
+            runtime_chunk.line_start
+        );
     }
 }

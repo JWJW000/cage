@@ -127,14 +127,33 @@ fn build_managed_block(canonical_rel: &str, canonical_body: &str) -> String {
 /// matching end marker so custom user content (or later fenced examples) is never wiped.
 fn find_managed_sync_block_span(text: &str) -> Option<(usize, usize)> {
     let mut start_offset: Option<usize> = None;
-    let mut in_fence = false;
+    let mut open_fence: Option<(char, usize)> = None;
     let mut offset = 0usize;
     for segment in text.split_inclusive('\n') {
         let line_no_nl = segment.trim_end_matches(['\r', '\n']);
         let trimmed = line_no_nl.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-        } else if !in_fence {
+        let fence_char = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+        let fence_len = fence_char
+            .map(|fc| trimmed.chars().take_while(|c| *c == fc).count())
+            .unwrap_or(0);
+        if fence_len >= 3 {
+            let fc = fence_char.unwrap();
+            match open_fence {
+                None => {
+                    // Per CommonMark, backtick fence info strings cannot contain backticks.
+                    let rest = &trimmed[fence_len..];
+                    if fc != '`' || !rest.contains('`') {
+                        open_fence = Some((fc, fence_len));
+                    }
+                }
+                Some((cur_ch, cur_len)) => {
+                    if cur_ch == fc && fence_len >= cur_len && trimmed[fence_len..].trim().is_empty()
+                    {
+                        open_fence = None;
+                    }
+                }
+            }
+        } else if open_fence.is_none() {
             if start_offset.is_none() {
                 if trimmed.starts_with(SYNC_START_PREFIX) && trimmed.ends_with("-->") {
                     start_offset = Some(offset);

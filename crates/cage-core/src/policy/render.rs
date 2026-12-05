@@ -80,9 +80,9 @@ pub fn render_repo_policy_toml(spec: &RepoPolicySpec) -> String {
         ));
     }
 
-    if !spec.allowed_mcp_servers.is_empty() || !spec.mcp_tool_rules.is_empty() {
+    if spec.has_mcp_server_allowlist() || !spec.mcp_tool_rules.is_empty() {
         out.push_str("[mcp]\n");
-        if !spec.allowed_mcp_servers.is_empty() {
+        if spec.has_mcp_server_allowlist() {
             out.push_str(&format!(
                 "allowed_servers = {}\n",
                 render_toml_string_array(&spec.allowed_mcp_servers)
@@ -192,7 +192,38 @@ pub fn write_repo_policy_spec(
         }
     }
     let toml_text = render_repo_policy_toml(spec);
-    fs::write(&policy_path, toml_text)?;
+    let tmp_path = root.join(format!(
+        ".cage.toml.tmp.{}.{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW).mode(0o644);
+        }
+        let mut f = opts.open(&tmp_path)?;
+        if let Err(e) = f.write_all(toml_text.as_bytes()).and_then(|_| f.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CageError::Io(e));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&policy_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CageError::SafetyBlocked(
+                "拒绝覆盖符号链接或非常规 .cage.toml".into(),
+            ));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp_path, &policy_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CageError::Io(e));
+    }
     let root_str = root.display().to_string();
     if auto_trust {
         // Never conflate file-overwrite `--force` with trust `--force` bypassing danger preflight.

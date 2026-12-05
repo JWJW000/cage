@@ -14,7 +14,6 @@ use crate::memory_fix::{is_command_negated_in_line, load_undo_history_for_projec
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 
 pub(super) fn collect_doc_expected_absent_paths(doc: &RawSourceDoc, path_re: &Regex) -> HashSet<String> {
@@ -168,7 +167,7 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
     let mut llm_summary = None;
     let current_fp = truth.root.as_deref().map(project_cache_fingerprint);
     if let Some(cache_path) = llm_cache_path(&project_id) {
-        if let Ok(txt) = fs::read_to_string(&cache_path) {
+        if let Some(txt) = crate::system::read_file_capped_nofollow(&cache_path, 4 * 1024 * 1024) {
             if let Ok(cached) = serde_json::from_str::<CachedLlmDistill>(&txt) {
                 let fp_stale = match (&cached.source_fingerprint, &current_fp) {
                     (Some(saved), Some(curr)) => saved != curr,
@@ -227,6 +226,23 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         .collect();
     let conflicts = detect_cross_doc_conflicts(&mut facts, &truth.package_managers, &archive_source_ids);
 
+    // Graphify-style deterministic code structure, clustering & God Node analysis (on detail inspect)
+    let mut architecture = if !summary_only && include_architecture && !is_global {
+        truth
+            .root
+            .as_deref()
+            .and_then(|root| crate::memory_graph::analyze_code_architecture(root, &truth.rel_paths, &facts))
+    } else {
+        None
+    };
+
+    // Symbol-level grounding BEFORE normal_budget truncation so hallucinated facts aren't dropped first.
+    if !is_global {
+        if let Some(root) = truth.root.as_deref() {
+            verify_fact_code_symbols(&mut facts, root);
+        }
+    }
+
     // Sort: pinned -> active -> hallucinated/conflict -> LLM -> high-importance active rules -> stale archives
     facts.sort_by(|a, b| {
         b.pinned
@@ -256,24 +272,7 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
             kept.push(f);
         }
     }
-    let mut facts = kept;
-
-    // Graphify-style deterministic code structure, clustering & God Node analysis (on detail inspect)
-    let mut architecture = if !summary_only && include_architecture && !is_global {
-        truth
-            .root
-            .as_deref()
-            .and_then(|root| crate::memory_graph::analyze_code_architecture(root, &truth.rel_paths, &facts))
-    } else {
-        None
-    };
-
-    // Symbol-level grounding (FM-8 / Rule 10): cross-check backticked code identifiers against real parsed files!
-    if !is_global {
-        if let Some(root) = truth.root.as_deref() {
-            verify_fact_code_symbols(&mut facts, root);
-        }
-    }
+    let facts = kept;
 
     // Recompute per-source drift_count accurately after .gitignore exemption, conflict detection & symbol verification
     let mut drift_by_source: HashMap<&str, usize> = HashMap::new();
@@ -524,7 +523,9 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
             // 2. Confirm against actual raw text of every cited code file (zero false positives on private fns/fields!)
             let found_in_cited_files = code_files.iter().any(|rel| {
                 let text = file_text_cache.entry(rel.clone()).or_insert_with(|| {
-                    fs::read_to_string(root.join(rel)).unwrap_or_default()
+                    crate::system::confined_non_symlink_under(root, &root.join(rel), false)
+                        .and_then(|safe| crate::system::read_file_capped_nofollow(&safe, 512 * 1024))
+                        .unwrap_or_default()
                 });
                 text.contains(sym)
             });

@@ -1,26 +1,20 @@
 use super::cluster::analyze_code_architecture_inner;
 use super::extract::{is_parsable_source_file, module_seed_label};
 use super::{
-    cache_key_for_root, ChangedFileImpact, CodeGraphIndex, DocGapHint, GitDiffImpactReport,
-    ImpactFactRef, ImpactNode, ImpactReport, CODE_GRAPH_CACHE,
+    cache_key_for_root, get_cached_code_graph, ChangedFileImpact, CodeGraphIndex, DocGapHint,
+    GitDiffImpactReport, ImpactFactRef, ImpactNode, ImpactReport,
 };
 use crate::memory::ProjectMemoryDetail;
 use crate::{CageError, Result};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::path::Path;
-use std::sync::Mutex;
 
 fn load_or_build_code_graph_index(
     root: &Path,
     facts: &[crate::memory::MemoryFact],
 ) -> Result<CodeGraphIndex> {
     let key = cache_key_for_root(root);
-    if let Some(idx) = CODE_GRAPH_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&key).cloned())
-    {
+    if let Some(idx) = get_cached_code_graph(&key) {
         return Ok(idx);
     }
     let rel_paths = crate::memory::collect_repo_rel_paths(root);
@@ -324,13 +318,7 @@ pub(crate) fn find_direct_dependency_pair(
         return None;
     }
     let key = cache_key_for_root(root);
-    let Ok(guard) = CODE_GRAPH_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    else {
-        return None;
-    };
-    let index = guard.get(&key)?;
+    let index = get_cached_code_graph(&key)?;
     for fa in files_a.iter().take(20) {
         for fb in files_b.iter().take(20) {
             if fa == fb {
@@ -373,8 +361,7 @@ pub(crate) fn collect_git_changed_files(
     };
 
     if staged_only {
-        let out = std::process::Command::new("git")
-            .current_dir(root)
+        let out = crate::system::safe_git_cmd(root)
             .args(["-c", "core.quotePath=false", "diff", "--cached", "--name-status"])
             .output()?;
         if !out.status.success() {
@@ -405,8 +392,7 @@ pub(crate) fn collect_git_changed_files(
             return Err(CageError::SafetyBlocked("非法的 Git 基准分支名称".into()));
         }
         let range = format!("{base}...HEAD");
-        let out = std::process::Command::new("git")
-            .current_dir(root)
+        let out = crate::system::safe_git_cmd(root)
             .args(["-c", "core.quotePath=false", "diff", "--name-status", &range, "--"])
             .output()?;
         if !out.status.success() {
@@ -432,8 +418,7 @@ pub(crate) fn collect_git_changed_files(
     }
 
     // Working tree (staged + unstaged + untracked)
-    let out = std::process::Command::new("git")
-        .current_dir(root)
+    let out = crate::system::safe_git_cmd(root)
         .args(["-c", "core.quotePath=false", "status", "--porcelain=v1", "-unormal"])
         .output()?;
     if !out.status.success() {

@@ -323,3 +323,63 @@ fn phase7_hardens_sync_symlinks_inline_end_marker_and_git_hooks() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase13_blocks_forged_worktree_commondir_and_handles_nested_tilde_fence() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_sync_p13_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let victim = base.join("victim");
+    let attacker = base.join("attacker");
+    let fake_gitdir = base.join("fake_gitdir");
+    fs::create_dir_all(&victim).unwrap();
+    fs::create_dir_all(&attacker).unwrap();
+    fs::create_dir_all(&fake_gitdir).unwrap();
+
+    assert!(std::process::Command::new("git")
+        .current_dir(&victim)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    // Attacker creates a fake linked gitdir with bidirectional backlink, plus forged commondir pointing at victim/.git
+    fs::write(
+        attacker.join(".git"),
+        format!("gitdir: {}\n", fake_gitdir.display()),
+    )
+    .unwrap();
+    fs::write(
+        fake_gitdir.join("gitdir"),
+        format!("{}\n", attacker.join(".git").display()),
+    )
+    .unwrap();
+    fs::write(fake_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        fake_gitdir.join("commondir"),
+        format!("{}\n", victim.join(".git").display()),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        install_pre_commit_git_hook(attacker.to_str().unwrap(), false, false),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    assert!(!victim.join(".git/hooks/pre-commit").exists());
+
+    // Nested ~~~ inside a ``` fence must not close the outer fence before the literal example marker
+    let nested_fence_doc = "<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->\nold\n<!-- CAGE:SYNC:END -->\n\n## Custom\n```md\n~~~\nexample\n~~~\n<!-- CAGE:SYNC:END -->\n```\nKeep trailing!\n";
+    let rendered = render_synced_target_content(Some(nested_fence_doc), "AGENTS.md", "new", false);
+    assert!(
+        rendered.contains("Keep trailing!"),
+        "nested tilde fence corrupted CAGE:SYNC span:\n{rendered}"
+    );
+    assert_eq!(rendered.matches("CAGE:SYNC:START").count(), 1);
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -52,8 +52,9 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         if let Some(txt) = crate::system::read_file_capped_nofollow(sp, 2 * 1024 * 1024) {
             let idx = indexed_sources.len() + 1;
             indexed_sources.push((idx, s));
-            let excerpt_raw: String = txt.chars().take(3000).collect();
-            let excerpt = crate::guard::redact_secrets_in_text(&excerpt_raw);
+            // Redact full text BEFORE truncating so secrets straddling char 3000 cannot leak.
+            let redacted_full = crate::guard::redact_secrets_in_text(&txt);
+            let excerpt: String = redacted_full.chars().take(3000).collect();
             let updated = s.updated_at.as_deref().unwrap_or("未知");
             doc_snippets.push_str(&format!(
                 "\n--- [source_id={idx}] 来源: {} ({}, 更新时间: {}) ---\n{}\n",
@@ -134,12 +135,30 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
             let detail_txt = crate::guard::redact_secrets_in_text(
                 item.get("detail").and_then(|v| v.as_str()).unwrap_or(title_raw).trim(),
             );
-            let category = item.get("category").and_then(|v| v.as_str()).unwrap_or("architecture");
-            let source_label_raw = item
-                .get("source_label")
+            let raw_cat = item
+                .get("category")
                 .and_then(|v| v.as_str())
-                .unwrap_or("AI 综合提炼");
-            let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("verified");
+                .unwrap_or("architecture")
+                .trim();
+            let category = match raw_cat {
+                "constraint" | "architecture" | "decision" | "gotcha" | "command" => raw_cat,
+                _ => "architecture",
+            };
+            let source_label_clean = crate::guard::redact_secrets_in_text(
+                item.get("source_label")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("AI 综合提炼"),
+            );
+            let source_label_raw = source_label_clean.as_str();
+            let raw_status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("verified")
+                .trim();
+            let status = match raw_status {
+                "verified" | "stale" | "hallucinated" | "conflict" => raw_status,
+                _ => "verified",
+            };
             let evidence = crate::guard::redact_secrets_in_text(
                 item.get("evidence")
                     .and_then(|v| v.as_str())
@@ -156,7 +175,7 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                     a.iter()
                         .filter_map(|x| x.as_str())
                         .map(|p| PathCheck {
-                            path: p.to_string(),
+                            path: crate::guard::redact_secrets_in_text(p),
                             exists: true,
                         })
                         .collect()

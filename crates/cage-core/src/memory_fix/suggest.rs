@@ -7,8 +7,7 @@ use super::*;
 /// Scan recent Git history for file renames (`old -> new`) and resolve transitive chains.
 pub fn sample_git_renames(root: &Path) -> HashMap<String, String> {
     let mut direct: Vec<(String, String)> = Vec::new();
-    let Ok(out) = Command::new("git")
-        .current_dir(root)
+    let Ok(out) = crate::system::safe_git_cmd(root)
         .args([
             "log",
             "-n",
@@ -521,7 +520,7 @@ pub fn find_cross_file_occurrences(
         {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&f) else {
+        let Some(content) = crate::system::read_file_capped_nofollow(&f, 2 * 1024 * 1024) else {
             continue;
         };
         let mut in_code_fence = false;

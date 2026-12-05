@@ -300,3 +300,81 @@ use std::collections::HashSet;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase13_multiline_rust_use_and_go_boundary_matching() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_graph_p13_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("internal/auth")).unwrap();
+        fs::create_dir_all(root.join("internal/myauth")).unwrap();
+
+        fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(root.join("src/alpha.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(root.join("src/beta.rs"), "pub fn b() {}\n").unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub mod alpha;\npub mod beta;\nuse crate::{\n    alpha::a,\n    beta::b,\n};\n",
+        )
+        .unwrap();
+
+        fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.22\n").unwrap();
+        fs::write(root.join("internal/auth/auth.go"), "package auth\nfunc Ok() {}\n").unwrap();
+        fs::write(root.join("internal/myauth/myauth.go"), "package myauth\nfunc Nope() {}\n").unwrap();
+        fs::write(
+            root.join("main.go"),
+            "package main\nimport \"example.com/demo/internal/auth\"\nfunc main() { auth.Ok() }\n",
+        )
+        .unwrap();
+
+        let rels = crate::memory::collect_repo_rel_paths(&root);
+        let _ = analyze_code_architecture(&root, &rels, &[]).expect("architecture");
+        let root_str = root.to_str().unwrap();
+        let alpha_impact = trace_code_impact(root_str, "src/alpha.rs").unwrap();
+        assert!(
+            alpha_impact
+                .direct_dependents
+                .iter()
+                .any(|d| d.path == "src/lib.rs"),
+            "multi-line Rust use crate::{{...}} alpha missing: {:?}",
+            alpha_impact.direct_dependents
+        );
+        let beta_impact = trace_code_impact(root_str, "src/beta.rs").unwrap();
+        assert!(
+            beta_impact
+                .direct_dependents
+                .iter()
+                .any(|d| d.path == "src/lib.rs"),
+            "multi-line Rust use crate::{{...}} beta missing: {:?}",
+            beta_impact.direct_dependents
+        );
+
+        let auth_impact = trace_code_impact(root_str, "internal/auth/auth.go").unwrap();
+        assert!(
+            auth_impact
+                .direct_dependents
+                .iter()
+                .any(|d| d.path == "main.go"),
+            "Go import failed to resolve internal/auth: {:?}",
+            auth_impact.direct_dependents
+        );
+        let myauth_impact = trace_code_impact(root_str, "internal/myauth/myauth.go").unwrap();
+        assert!(
+            !myauth_impact
+                .direct_dependents
+                .iter()
+                .any(|d| d.path == "main.go"),
+            "Go import false-matched suffix internal/myauth: {:?}",
+            myauth_impact.direct_dependents
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

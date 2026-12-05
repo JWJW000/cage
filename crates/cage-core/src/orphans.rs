@@ -97,6 +97,13 @@ fn has_cli_flag(cmd_lower: &str, flag: &str) -> bool {
         .any(|tok| tok == flag || tok.starts_with(&format!("{flag}=")))
 }
 
+fn has_explicit_headless_driver_arg(cmd_lower: &str) -> bool {
+    cmd_lower.split_whitespace().any(|tok| {
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        matches!(base, "chrome-headless-shell" | "chromedriver" | "geckodriver")
+    })
+}
+
 fn is_orphan_process_candidate_with_exe(
     pid: u32,
     ppid: u32,
@@ -275,6 +282,7 @@ fn is_orphan_process_candidate_detailed(
         || exe_path_ref.contains("/puppeteer/");
 
     if is_headless_driver_exe
+        || (is_runtime && has_explicit_headless_driver_arg(&c))
         || (is_browser_bin
             && (has_cli_flag(&c, "--headless")
                 || has_cli_flag(&c, "--remote-debugging-port")
@@ -969,6 +977,26 @@ mod tests {
                 Some("/Users/Jane Doe/bin/mcp-server"),
             ),
             Some("MCP Server")
+        );
+        // Script runtime invoking explicit headless driver token is detected,
+        // while a script merely living under a directory named chrome-headless-shell is NOT.
+        assert_eq!(
+            is_orphan_process_candidate(
+                41007,
+                1,
+                "python3",
+                "python3 -c sleep 120 chrome-headless-shell nonce",
+            ),
+            Some("Headless Browser")
+        );
+        assert_eq!(
+            is_orphan_process_candidate(
+                41008,
+                1,
+                "python3",
+                "python3 /Users/dev/chrome-headless-shell/app.py",
+            ),
+            None
         );
     }
 }

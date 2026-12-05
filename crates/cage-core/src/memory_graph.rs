@@ -1,11 +1,63 @@
 use crate::{CageError, Result};
+use crate::guard::redact_secrets_in_text;
 use crate::memory::{MemoryFact, ProjectMemoryDetail};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::path::{Component, Path};
 use std::sync::{Mutex, OnceLock};
+
+const MAX_GRAPH_CONFIG_BYTES: usize = 256 * 1024;
+const MAX_GRAPH_SOURCE_BYTES: usize = 512_000;
+
+/// Read a UTF-8 repository file strictly confined inside `root_canon` with no symlinked
+/// components, `O_NOFOLLOW`, `is_file()` verification, and a hard byte cap.
+fn read_confined_repo_text_capped(
+    root_canon: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    let rel = Path::new(rel_path);
+    if rel.is_absolute() || !rel.components().all(|c| matches!(c, Component::Normal(_))) {
+        return None;
+    }
+    let mut cur = root_canon.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur).ok()?;
+            if meta.file_type().is_symlink() {
+                return None;
+            }
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&cur).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes as u64 {
+        return None;
+    }
+    let canon = fs::canonicalize(&cur).ok()?;
+    if !canon.starts_with(root_canon) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > max_bytes {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeCommunity {
@@ -139,6 +191,7 @@ pub struct GitDiffImpactReport {
 #[derive(Debug, Clone)]
 struct CodeGraphIndex {
     parsed_files: Vec<String>,
+    config_files: Vec<String>,
     file_symbols: HashMap<String, Vec<String>>,
     forward_edges: HashMap<String, Vec<String>>,
     reverse_edges: HashMap<String, Vec<String>>,
@@ -335,7 +388,10 @@ struct TsPathAlias {
 
 /// Discover Rust workspace member crates (`crate_ident -> relative_src_dir`) so cross-crate
 /// imports like `use cage_core::memory;` resolve into deterministic dependency edges.
-fn load_rust_workspace_crates(root: &Path, rel_set: &HashSet<String>) -> HashMap<String, String> {
+fn load_rust_workspace_crates(
+    root_canon: &Path,
+    rel_set: &HashSet<String>,
+) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let mut cargo_tomls: Vec<String> = rel_set
         .iter()
@@ -344,8 +400,8 @@ fn load_rust_workspace_crates(root: &Path, rel_set: &HashSet<String>) -> HashMap
         .collect();
     cargo_tomls.sort();
     for rel in cargo_tomls.into_iter().take(48) {
-        let full = root.join(&rel);
-        let Ok(txt) = fs::read_to_string(&full) else {
+        let Some(txt) = read_confined_repo_text_capped(root_canon, &rel, MAX_GRAPH_CONFIG_BYTES)
+        else {
             continue;
         };
         let Ok(val) = txt.parse::<toml::Value>() else {
@@ -423,7 +479,7 @@ fn strip_jsonc_comments(raw: &str) -> String {
     re.replace_all(&out, "$1").into_owned()
 }
 
-fn load_tsconfig_aliases(root: &Path, rel_set: &HashSet<String>) -> Vec<TsPathAlias> {
+fn load_tsconfig_aliases(root_canon: &Path, rel_set: &HashSet<String>) -> Vec<TsPathAlias> {
     let mut aliases = Vec::new();
     let mut configs: Vec<String> = rel_set
         .iter()
@@ -437,8 +493,8 @@ fn load_tsconfig_aliases(root: &Path, rel_set: &HashSet<String>) -> Vec<TsPathAl
         .collect();
     configs.sort();
     for rel in configs.into_iter().take(16) {
-        let full = root.join(&rel);
-        let Ok(raw) = fs::read_to_string(&full) else {
+        let Some(raw) = read_confined_repo_text_capped(root_canon, &rel, MAX_GRAPH_CONFIG_BYTES)
+        else {
             continue;
         };
         let cleaned = strip_jsonc_comments(&raw);
@@ -517,24 +573,29 @@ fn extract_rust_use_segments(tail: &str) -> Vec<String> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ParseCodeCtx<'a> {
+    root_canon: &'a Path,
+    rel_set: &'a HashSet<String>,
+    go_dir_index: &'a HashMap<String, String>,
+    rust_crates: &'a HashMap<String, String>,
+    ts_aliases: &'a [TsPathAlias],
+    java_suffix_index: &'a HashMap<String, String>,
+    regexes: &'a ExtractRegexes,
+}
+
 fn parse_single_file(
-    root: &Path,
     rel_path: &str,
-    rel_set: &HashSet<String>,
-    go_dir_index: &HashMap<String, String>,
-    rust_crates: &HashMap<String, String>,
-    ts_aliases: &[TsPathAlias],
-    java_suffix_index: &HashMap<String, String>,
+    ctx: &ParseCodeCtx<'_>,
     rationales: &mut Vec<InlineRationale>,
-    regexes: &ExtractRegexes,
 ) -> Option<ParsedCodeFile> {
-    let full = root.join(rel_path);
-    let meta = fs::metadata(&full).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > 512_000 {
-        return None;
-    }
-    let raw = fs::read_to_string(&full).ok()?;
+    let rel_set = ctx.rel_set;
+    let go_dir_index = ctx.go_dir_index;
+    let rust_crates = ctx.rust_crates;
+    let ts_aliases = ctx.ts_aliases;
+    let java_suffix_index = ctx.java_suffix_index;
+    let regexes = ctx.regexes;
+
+    let raw = read_confined_repo_text_capped(ctx.root_canon, rel_path, MAX_GRAPH_SOURCE_BYTES)?;
     let slice: String = if raw.len() > 180_000 {
         raw.chars().take(180_000).collect()
     } else {
@@ -580,7 +641,8 @@ fn parse_single_file(
                 let tag = cap.get(1).map(|m| m.as_str()).unwrap_or("NOTE").to_ascii_uppercase();
                 let body = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
                 if body.chars().count() >= 10 {
-                    let clean_body: String = body.chars().take(180).collect();
+                    let safe_body = redact_secrets_in_text(body);
+                    let clean_body: String = safe_body.chars().take(180).collect();
                     rationales.push(InlineRationale {
                         path: rel_path.to_string(),
                         line_number: idx + 1,
@@ -969,11 +1031,33 @@ pub fn analyze_code_architecture(
     rel_paths: &HashSet<String>,
     facts: &[MemoryFact],
 ) -> Option<ArchitectureInsights> {
+    analyze_code_architecture_inner(root, rel_paths, &HashSet::new(), facts, true).map(|(a, _)| a)
+}
+
+fn analyze_code_architecture_inner(
+    root: &Path,
+    rel_paths: &HashSet<String>,
+    virtual_targets: &HashSet<String>,
+    facts: &[MemoryFact],
+    update_cache: bool,
+) -> Option<(ArchitectureInsights, CodeGraphIndex)> {
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let resolve_rel_owned: Option<HashSet<String>> = if virtual_targets.is_empty() {
+        None
+    } else {
+        let mut combined = rel_paths.clone();
+        for vt in virtual_targets {
+            combined.insert(vt.clone());
+        }
+        Some(combined)
+    };
+    let resolve_rel_set: &HashSet<String> = resolve_rel_owned.as_ref().unwrap_or(rel_paths);
+
     let mut candidates: Vec<&String> = rel_paths
         .iter()
         .filter(|p| is_parsable_source_file(p))
         .collect();
-    if candidates.is_empty() {
+    if candidates.is_empty() && virtual_targets.is_empty() {
         return None;
     }
 
@@ -985,13 +1069,13 @@ pub fn analyze_code_architecture(
     });
     candidates.truncate(1200);
 
-    // Map Go package directories -> representative entry file for deterministic local Go imports
+    // Map Go package directories & Java/Kotlin suffixes (including virtual deleted/renamed targets)
     let mut go_dir_index: HashMap<String, String> = HashMap::new();
     let mut java_suffix_index: HashMap<String, String> = HashMap::new();
-    for p in &candidates {
+    for p in candidates.iter().copied().chain(virtual_targets.iter()) {
         if p.ends_with(".go") {
             if let Some((dir, _)) = p.rsplit_once('/') {
-                go_dir_index.entry(dir.to_string()).or_insert_with(|| (*p).clone());
+                go_dir_index.entry(dir.to_string()).or_insert_with(|| p.clone());
             }
         } else if p.ends_with(".java") || p.ends_with(".kt") {
             let no_ext = p
@@ -1001,33 +1085,58 @@ pub fn analyze_code_architecture(
             for marker in ["src/main/java/", "src/main/kotlin/", "src/"] {
                 if let Some(idx) = no_ext.find(marker) {
                     let suffix = &no_ext[idx + marker.len()..];
-                    java_suffix_index.insert(suffix.to_string(), (*p).clone());
+                    java_suffix_index.insert(suffix.to_string(), p.clone());
                 }
             }
             java_suffix_index
                 .entry(no_ext.to_string())
-                .or_insert_with(|| (*p).clone());
+                .or_insert_with(|| p.clone());
         }
     }
 
-    let rust_crates = load_rust_workspace_crates(root, rel_paths);
-    let ts_aliases = load_tsconfig_aliases(root, rel_paths);
+    let config_files: Vec<String> = resolve_rel_set
+        .iter()
+        .filter(|p| {
+            p.as_str() == "Cargo.toml"
+                || p.ends_with("/Cargo.toml")
+                || p.as_str() == "tsconfig.json"
+                || p.ends_with("/tsconfig.json")
+                || p.as_str() == "jsconfig.json"
+                || p.ends_with("/jsconfig.json")
+        })
+        .cloned()
+        .collect();
+    let rust_crates = load_rust_workspace_crates(&root_canon, resolve_rel_set);
+    let ts_aliases = load_tsconfig_aliases(&root_canon, resolve_rel_set);
     let regexes = extract_regexes();
+    let parse_ctx = ParseCodeCtx {
+        root_canon: &root_canon,
+        rel_set: resolve_rel_set,
+        go_dir_index: &go_dir_index,
+        rust_crates: &rust_crates,
+        ts_aliases: &ts_aliases,
+        java_suffix_index: &java_suffix_index,
+        regexes,
+    };
     let mut rationales: Vec<InlineRationale> = Vec::new();
-    let mut parsed_files: Vec<ParsedCodeFile> = Vec::with_capacity(candidates.len());
+    let mut parsed_files: Vec<ParsedCodeFile> =
+        Vec::with_capacity(candidates.len() + virtual_targets.len());
     for rel in candidates {
-        if let Some(pf) = parse_single_file(
-            root,
-            rel,
-            rel_paths,
-            &go_dir_index,
-            &rust_crates,
-            &ts_aliases,
-            &java_suffix_index,
-            &mut rationales,
-            regexes,
-        ) {
+        if let Some(pf) = parse_single_file(rel, &parse_ctx, &mut rationales) {
             parsed_files.push(pf);
+        }
+    }
+    if !virtual_targets.is_empty() {
+        let existing_set: HashSet<String> =
+            parsed_files.iter().map(|f| f.rel_path.clone()).collect();
+        for vt in virtual_targets {
+            if !existing_set.contains(vt) {
+                parsed_files.push(ParsedCodeFile {
+                    rel_path: vt.clone(),
+                    symbols: Vec::new(),
+                    imports: Vec::new(),
+                });
+            }
         }
     }
     if parsed_files.is_empty() {
@@ -1307,30 +1416,36 @@ pub fn analyze_code_architecture(
     }
     let idx_entry = CodeGraphIndex {
         parsed_files: parsed_files.iter().map(|f| f.rel_path.clone()).collect(),
+        config_files,
         file_symbols,
         forward_edges,
         reverse_edges,
         labels,
         in_deg,
     };
-    if let Ok(mut g) = CODE_GRAPH_CACHE
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-    {
-        g.insert(cache_key_for_root(root), idx_entry);
+    if update_cache {
+        if let Ok(mut g) = CODE_GRAPH_CACHE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+        {
+            g.insert(cache_key_for_root(root), idx_entry.clone());
+        }
     }
 
-    Some(ArchitectureInsights {
-        files_parsed: parsed_files.len(),
-        symbols_extracted: total_symbols,
-        import_edges_count: directed_edges.len(),
-        communities,
-        god_nodes,
-        undocumented_hubs,
-        cross_bridges,
-        inline_rationales: rationales,
-        confidence_summary: EdgeConfidenceSummary::default(),
-    })
+    Some((
+        ArchitectureInsights {
+            files_parsed: parsed_files.len(),
+            symbols_extracted: total_symbols,
+            import_edges_count: directed_edges.len(),
+            communities,
+            god_nodes,
+            undocumented_hubs,
+            cross_bridges,
+            inline_rationales: rationales,
+            confidence_summary: EdgeConfidenceSummary::default(),
+        },
+        idx_entry,
+    ))
 }
 
 /// Multi-hop reverse-dependency blast-radius tracer for a file path or exported symbol.
@@ -1849,54 +1964,105 @@ pub fn analyze_git_diff_impact_with_options(
     }
 
     let key = cache_key_for_root(root);
-    let index = CODE_GRAPH_CACHE
+    let base_index = CODE_GRAPH_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .ok()
         .and_then(|g| g.get(&key).cloned())
         .ok_or_else(|| CageError::NotFound("当前项目未解析到可分析的源代码拓扑图".into()))?;
 
-    let god_paths: HashSet<&str> = detail
-        .architecture
+    // Include deleted (`D`) and renamed (`R` old_path) source files as virtual targets so
+    // deleting or renaming a God Node still surfaces every surviving importer and blast radius.
+    let mut virtual_targets: HashSet<String> = HashSet::new();
+    for (git_status, path, old_path) in &raw_changed {
+        if git_status == "D" && is_parsable_source_file(path) && !base_index.labels.contains_key(path) {
+            virtual_targets.insert(path.clone());
+        }
+        if let Some(op) = old_path {
+            if is_parsable_source_file(op) && !base_index.labels.contains_key(op) {
+                virtual_targets.insert(op.clone());
+            }
+        }
+    }
+
+    let (eff_arch, index) = if !virtual_targets.is_empty() {
+        let mut augmented_rel: HashSet<String> = base_index.parsed_files.iter().cloned().collect();
+        for cfg_f in &base_index.config_files {
+            augmented_rel.insert(cfg_f.clone());
+        }
+        if let Some((aug_arch, aug_idx)) = analyze_code_architecture_inner(
+            root,
+            &augmented_rel,
+            &virtual_targets,
+            &detail.facts,
+            false,
+        ) {
+            (Some(aug_arch), aug_idx)
+        } else {
+            (detail.architecture.clone(), base_index)
+        }
+    } else {
+        (detail.architecture.clone(), base_index)
+    };
+
+    let god_paths: HashSet<&str> = eff_arch
         .as_ref()
         .map(|a| a.god_nodes.iter().map(|g| g.path.as_str()).collect())
         .unwrap_or_default();
 
-    let changed_set: HashSet<String> = raw_changed.iter().map(|(_, p, _)| p.clone()).collect();
+    let mut changed_set: HashSet<String> = raw_changed.iter().map(|(_, p, _)| p.clone()).collect();
+    for (_, _, old_path) in &raw_changed {
+        if let Some(op) = old_path {
+            changed_set.insert(op.clone());
+        }
+    }
     let mut changed_files: Vec<ChangedFileImpact> = Vec::new();
     let mut visited: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<(String, u8)> = VecDeque::new();
     let mut affected_comm_set: HashSet<String> = HashSet::new();
     let mut god_nodes_touched = 0usize;
 
-    for (git_status, path, _) in &raw_changed {
-        let in_graph = index.labels.contains_key(path);
-        let comm = index
-            .labels
-            .get(path)
-            .cloned()
+    for (git_status, path, old_path) in &raw_changed {
+        let mut lookup_keys: Vec<&String> = vec![path];
+        if let Some(op) = old_path {
+            if op != path {
+                lookup_keys.push(op);
+            }
+        }
+        let comm = lookup_keys
+            .iter()
+            .find_map(|k| index.labels.get(*k).cloned())
             .unwrap_or_else(|| module_seed_label(path));
-        let is_god = god_paths.contains(path.as_str());
+        let is_god = lookup_keys.iter().any(|k| god_paths.contains(k.as_str()));
         if is_god {
             god_nodes_touched += 1;
         }
-        let dir_deps_cnt = index
-            .reverse_edges
-            .get(path)
-            .map(|v| v.iter().filter(|d| !changed_set.contains(*d)).count())
-            .unwrap_or(0);
-        if in_graph {
-            affected_comm_set.insert(comm.clone());
-            if visited.insert(path.clone()) {
-                queue.push_back((path.clone(), 0));
+        let mut unique_direct: HashSet<&String> = HashSet::new();
+        let mut any_in_graph = false;
+        for k in &lookup_keys {
+            if index.labels.contains_key(*k) {
+                any_in_graph = true;
+                if visited.insert((*k).clone()) {
+                    queue.push_back(((*k).clone(), 0));
+                }
             }
+            if let Some(deps) = index.reverse_edges.get(*k) {
+                for d in deps {
+                    if !changed_set.contains(d) {
+                        unique_direct.insert(d);
+                    }
+                }
+            }
+        }
+        if any_in_graph {
+            affected_comm_set.insert(comm.clone());
         }
         changed_files.push(ChangedFileImpact {
             path: path.clone(),
             git_status: git_status.clone(),
             community_label: comm,
             is_god_node: is_god,
-            direct_dependents_count: dir_deps_cnt,
+            direct_dependents_count: unique_direct.len(),
         });
     }
 
@@ -2286,7 +2452,10 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
             for r in arch.inline_rationales.iter().take(16) {
                 out.push_str(&format!(
                     "- `[{}]` `{}` L{}：{}\n",
-                    r.tag, r.path, r.line_number, r.text
+                    r.tag,
+                    r.path,
+                    r.line_number,
+                    redact_secrets_in_text(&r.text)
                 ));
             }
             out.push('\n');
@@ -2305,7 +2474,10 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
             let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
             out.push_str(&format!(
                 "- **[{}]** {}（`{}{}`）\n",
-                f.confidence, f.title, f.source_label, ln
+                f.confidence,
+                redact_secrets_in_text(&f.title),
+                f.source_label,
+                ln
             ));
         }
         out.push('\n');
@@ -2323,14 +2495,17 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
                 let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
                 out.push_str(&format!(
                     "- **[{}]** `{}{}` — {}\n",
-                    f.status, f.source_label, ln, f.evidence
+                    f.status,
+                    f.source_label,
+                    ln,
+                    redact_secrets_in_text(&f.evidence)
                 ));
             }
             out.push('\n');
         }
     }
 
-    out
+    redact_secrets_in_text(&out)
 }
 
 #[cfg(test)]
@@ -2547,7 +2722,93 @@ mod tests {
             "expected broken-ref hint for renamed old_path src/core.rs, got: {:?}",
             staged_rep.stale_doc_hints
         );
+        // Finding 7: renamed src/core.rs -> src/engine.rs must STILL surface surviving importers src/svc.rs & src/cli.rs!
+        assert!(
+            staged_rep.direct_dependents.iter().any(|n| n.path == "src/svc.rs"),
+            "renamed old_path src/core.rs must preserve direct dependent src/svc.rs: {:?}",
+            staged_rep.direct_dependents
+        );
+        assert!(
+            staged_rep.transitive_dependents.iter().any(|n| n.path == "src/cli.rs"),
+            "renamed old_path src/core.rs must preserve transitive dependent src/cli.rs: {:?}",
+            staged_rep.transitive_dependents
+        );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase7_hardens_graph_symlink_reads_dlp_and_deleted_god_node_impact() {
+        let base = std::env::temp_dir().join(format!("cage_graph_p7_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let fake_sk = format!("{}{}", "sk-ant-api03-", "GraphRationaleLeak9876543210abc");
+        fs::write(
+            root.join("src/types.ts"),
+            format!("// WHY: keep token {fake_sk} isolated in vault\nexport interface User {{ id: string }}\n"),
+        )
+        .unwrap();
+        for i in 1..=5 {
+            fs::write(
+                root.join(format!("src/mod{i}.ts")),
+                "import { User } from './types';\nexport const u: User = { id: '1' };\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("CLAUDE.local.md"),
+            format!("# Local Notes\n- Local debug key is {fake_sk}\n"),
+        )
+        .unwrap();
+
+        // Finding 4: symlinked source/config file outside repo MUST be ignored without reading
+        #[cfg(unix)]
+        {
+            let ext_secret = outside.join("secret.py");
+            fs::write(&ext_secret, "# WHY: external host secret LEAK_ME_OUTSIDE_REPO\ndef leak_fn(): pass\n").unwrap();
+            std::os::unix::fs::symlink(&ext_secret, root.join("src/escape.py")).unwrap();
+        }
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@cage.local"]);
+        git(&["config", "user.name", "Cage Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Findings 4 & 6: symlinked external file excluded & GRAPH_REPORT.md redacts secrets from comments + local docs
+        let detail = crate::memory::inspect_project_memory(&root.display().to_string()).unwrap();
+        let md = render_graph_report_markdown(&detail);
+        assert!(
+            !md.contains("LEAK_ME_OUTSIDE_REPO"),
+            "symlinked external source leaked into GRAPH_REPORT.md"
+        );
+        assert!(
+            !md.contains("GraphRationaleLeak9876543210abc"),
+            "raw secret leaked into GRAPH_REPORT.md:\n{md}"
+        );
+
+        // Finding 7: deleting a God Node (`git rm src/types.ts`) MUST still report all 5 direct dependents & god_nodes_touched >= 1!
+        git(&["rm", "-q", "src/types.ts"]);
+        let del_rep = analyze_git_diff_impact_with_options(&root.display().to_string(), None, true).unwrap();
+        assert_eq!(del_rep.direct_dependents.len(), 5, "deleted God Node lost dependents: {del_rep:?}");
+        assert!(del_rep.god_nodes_touched >= 1, "deleted God Node must count as god_nodes_touched: {del_rep:?}");
+        assert!(
+            del_rep.overall_risk_level == "high" || del_rep.overall_risk_level == "medium",
+            "deleted God Node must not report low risk: {del_rep:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

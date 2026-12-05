@@ -1,3 +1,4 @@
+use crate::guard::redact_secrets_in_text;
 use crate::memory::{
     collect_all_raw_docs_for_project, inspect_project_memory, RawSourceDoc,
 };
@@ -70,6 +71,9 @@ struct QueryTerm {
     text: String,
     is_ascii: bool,
     weight: u32,
+    is_sub_ngram: bool,
+    group_id: usize,
+    sub_rank: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -138,12 +142,12 @@ pub(crate) fn extract_project_topics(raw_docs: &[RawSourceDoc]) -> Vec<MemoryTop
 
         let mut taken = 0usize;
         for (_, sec) in scored_secs {
-            let clean_title = clean_heading_title(&sec.heading);
+            let clean_title = redact_secrets_in_text(&clean_heading_title(&sec.heading));
             let dedup_key = clean_title.to_ascii_lowercase();
             if !seen_titles.insert(dedup_key) {
                 continue;
             }
-            let snippet = build_section_preview(&sec.text, 128);
+            let snippet = redact_secrets_in_text(&build_section_preview(&sec.text, 128));
             if snippet.is_empty() {
                 continue;
             }
@@ -467,9 +471,10 @@ pub fn query_project_memory(
 4. 严格输出合法 JSON（不要 markdown 代码块包裹，不要额外解释）：
 {"answer":"清晰分点的中文完整答复（可使用简洁的 Markdown 列表和加粗）","key_points":["不超过6条最核心的速览结论，每条不超过55字"]}"#;
 
-    let user_prompt = format!(
-        "项目: {proj_name}\n技术栈: {stack}\n已检索来源数: {total_docs_scanned}\n\n开发者提问:\n{q}\n\n召回的原文证据:\n{evidence_block}"
-    );
+    let safe_query = redact_secrets_in_text(q);
+    let user_prompt = redact_secrets_in_text(&format!(
+        "项目: {proj_name}\n技术栈: {stack}\n已检索来源数: {total_docs_scanned}\n\n开发者提问:\n{safe_query}\n\n召回的原文证据:\n{evidence_block}"
+    ));
 
     let completion = crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt)?;
     let (answer_md, key_points) = parse_qa_answer_json(&completion.content)?;
@@ -506,7 +511,7 @@ fn parse_qa_answer_json(raw: &str) -> Result<(String, Vec<String>)> {
         if let Some(ans) = v
             .get("answer")
             .and_then(|x| x.as_str())
-            .map(|s| s.trim().to_string())
+            .map(|s| redact_secrets_in_text(s.trim()))
             .filter(|s| !s.is_empty())
         {
             let pts: Vec<String> = v
@@ -515,7 +520,7 @@ fn parse_qa_answer_json(raw: &str) -> Result<(String, Vec<String>)> {
                 .map(|arr| {
                     arr.iter()
                         .filter_map(|i| i.as_str())
-                        .map(|s| s.trim().to_string())
+                        .map(|s| redact_secrets_in_text(s.trim()))
                         .filter(|s| !s.is_empty())
                         .take(6)
                         .collect()
@@ -527,7 +532,7 @@ fn parse_qa_answer_json(raw: &str) -> Result<(String, Vec<String>)> {
 
     // Graceful fallback: if LLM responded with clean plain markdown text instead of JSON
     if !trimmed.is_empty() && !trimmed.starts_with('{') {
-        return Ok((trimmed.to_string(), Vec::new()));
+        return Ok((redact_secrets_in_text(trimmed), Vec::new()));
     }
     Err(CageError::Command("AI 返回格式无法解析，请重试".into()))
 }
@@ -572,7 +577,7 @@ fn search_raw_docs_for_query(
             continue;
         }
         *cnt += 1;
-        let focused = focus_snippet_around_matches(&ch.text, &matched, 900);
+        let focused = redact_secrets_in_text(&focus_snippet_around_matches(&ch.text, &matched, 900));
         let editable = is_writable_memory_doc(Path::new(&ch.source_path));
         hits.push(MemoryEvidenceHit {
             id: format!(
@@ -585,7 +590,7 @@ fn search_raw_docs_for_query(
             heading: if ch.heading.is_empty() {
                 "文档正文".into()
             } else {
-                ch.heading
+                redact_secrets_in_text(&ch.heading)
             },
             line_start: ch.line_start,
             line_end: ch.line_end,
@@ -618,16 +623,17 @@ fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
         if trimmed.starts_with("```") {
             in_code = !in_code;
         }
-        // Skip CAGE:SYNC managed blocks in sibling synced agent docs so rules aren't indexed 6x (FM-2/FM-6).
-        if !in_code && trimmed.starts_with("<!-- CAGE:SYNC:START") {
-            if !trimmed.contains("CAGE:SYNC:END")
-                && lines[idx + 1..].iter().any(|l| l.contains("CAGE:SYNC:END"))
+        // Skip CAGE:SYNC managed blocks strictly on standalone trimmed lines so inline references never desync.
+        if !in_code && trimmed.starts_with("<!-- CAGE:SYNC:START") && trimmed.ends_with("-->") {
+            if lines[idx + 1..]
+                .iter()
+                .any(|l| l.trim() == "<!-- CAGE:SYNC:END -->")
             {
                 in_sync_block = true;
             }
             continue;
         }
-        if !in_code && trimmed.starts_with("<!-- CAGE:SYNC:END") {
+        if !in_code && trimmed == "<!-- CAGE:SYNC:END -->" {
             in_sync_block = false;
             continue;
         }
@@ -731,8 +737,14 @@ fn split_doc_into_chunks(doc: &RawSourceDoc) -> Vec<DocChunk> {
 fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
     let mut terms: Vec<QueryTerm> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut next_group_id = 0usize;
 
-    let mut push = |raw: &str, is_ascii: bool, weight: u32| {
+    let mut push = |raw: &str,
+                    is_ascii: bool,
+                    weight: u32,
+                    is_sub_ngram: bool,
+                    group_id: usize,
+                    sub_rank: usize| {
         let t = raw.trim().to_ascii_lowercase();
         if t.is_empty() || !seen.insert(t.clone()) {
             return;
@@ -741,6 +753,9 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
             text: t,
             is_ascii,
             weight,
+            is_sub_ngram,
+            group_id,
+            sub_rank,
         });
     };
 
@@ -806,19 +821,23 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
             let right_chars: Vec<char> = win[1].0.chars().collect();
             if left.len() >= 2 && left.len() <= 8 && right_chars.len() >= 2 {
                 let prefix2: String = right_chars.iter().take(2).collect();
-                push(&format!("{left}{prefix2}"), false, 28);
+                let gid = next_group_id;
+                next_group_id += 1;
+                push(&format!("{left}{prefix2}"), false, 30, false, gid, 0);
             }
         }
     }
 
-    // 3. Emit individual ASCII tokens and CJK terms / 2-4 char n-grams
+    // 3. Emit individual ASCII tokens and CJK terms / 2-4 char n-grams grouped by concept
     for (seg, is_ascii) in &ordered_segments {
         if *is_ascii {
             let clean_tok = seg.trim_matches(|c: char| !c.is_ascii_alphanumeric());
             let lc = clean_tok.to_ascii_lowercase();
             if lc.len() >= 2 && !en_stop.contains(lc.as_str()) {
-                let w = if lc.len() >= 4 { 18 } else { 15 };
-                push(&lc, true, w);
+                let w = if lc.len() >= 4 { 32 } else { 22 };
+                let gid = next_group_id;
+                next_group_id += 1;
+                push(&lc, true, w, false, gid, 0);
             }
         } else {
             // Split CJK run on single-char particle stopwords like 的/和/与/中/给
@@ -833,25 +852,45 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
                 if chars.len() < 2 {
                     continue;
                 }
+                let gid = next_group_id;
+                next_group_id += 1;
+                let mut rank = 0usize;
                 if chars.len() <= 6 && !cjk_stop.contains(run.as_str()) {
-                    push(&run, false, if chars.len() >= 3 { 20 } else { 16 });
+                    push(
+                        &run,
+                        false,
+                        if chars.len() >= 3 { 20 } else { 16 },
+                        false,
+                        gid,
+                        rank,
+                    );
+                    rank += 1;
                 }
-                // Generate 2-char and 4-char semantic sub-phrases (e.g. "客户需求清单" -> "客户", "需求", "清单", "需求清单")
+                // Generate 4-char, 3-char, and 2-char sub-phrases under the SAME `group_id` so
+                // round-robin truncation gives every clause fair coverage and scoring never
+                // counts overlapping n-grams from one phrase as multiple independent concepts.
+                if chars.len() >= 4 {
+                    for i in 0..=chars.len().saturating_sub(4) {
+                        let fg: String = chars[i..i + 4].iter().collect();
+                        push(&fg, false, 16, true, gid, rank);
+                        rank += 1;
+                    }
+                }
                 if chars.len() >= 3 {
+                    for i in 0..=chars.len().saturating_sub(3) {
+                        let tg: String = chars[i..i + 3].iter().collect();
+                        push(&tg, false, 14, true, gid, rank);
+                        rank += 1;
+                    }
                     for i in 0..=chars.len().saturating_sub(2) {
                         let bg: String = chars[i..i + 2].iter().collect();
                         if !matches!(
                             bg.as_str(),
                             "其中" | "主要" | "具体" | "可以" | "需要" | "进行" | "使用" | "情况"
                         ) {
-                            push(&bg, false, 11);
+                            push(&bg, false, 11, true, gid, rank);
+                            rank += 1;
                         }
-                    }
-                }
-                if chars.len() >= 4 {
-                    for i in 0..=chars.len().saturating_sub(4) {
-                        let fg: String = chars[i..i + 4].iter().collect();
-                        push(&fg, false, 22);
                     }
                 }
             }
@@ -864,17 +903,39 @@ fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
             if word.chars().count() >= 2 {
                 let t = word.trim().to_ascii_lowercase();
                 if !t.is_empty() && seen.insert(t.clone()) {
+                    let gid = next_group_id;
+                    next_group_id += 1;
                     terms.push(QueryTerm {
                         text: t,
                         is_ascii: word.is_ascii(),
                         weight: 12,
+                        is_sub_ngram: false,
+                        group_id: gid,
+                        sub_rank: 0,
                     });
                 }
             }
         }
     }
 
-    terms.truncate(24);
+    // Prioritize exact ASCII tokens, bilingual compounds, and whole CJK runs first; then round-robin
+    // derived sub-ngrams by `sub_rank` so no single long Chinese clause starves later terms.
+    terms.sort_by(|a, b| {
+        a.is_sub_ngram
+            .cmp(&b.is_sub_ngram)
+            .then(if !a.is_sub_ngram {
+                b.is_ascii
+                    .cmp(&a.is_ascii)
+                    .then(b.weight.cmp(&a.weight))
+                    .then(a.group_id.cmp(&b.group_id))
+            } else {
+                a.sub_rank
+                    .cmp(&b.sub_rank)
+                    .then(b.weight.cmp(&a.weight))
+                    .then(a.group_id.cmp(&b.group_id))
+            })
+    });
+    terms.truncate(28);
     terms
 }
 
@@ -883,41 +944,70 @@ fn score_chunk(chunk: &DocChunk, terms: &[QueryTerm]) -> (u32, Vec<String>) {
     let heading_lc = chunk.heading.to_ascii_lowercase();
     let title_lc = chunk.source_label.to_ascii_lowercase();
 
-    let mut score = 0u32;
-    let mut matched = Vec::new();
-    let mut distinct_hits = 0u32;
-
+    // Keep at most ONE (highest-scoring) matched term per concept `group_id` so overlapping
+    // n-grams derived from a single Chinese phrase never inflate `distinct_hits` or score.
+    let mut best_by_group: HashMap<usize, (&QueryTerm, u32)> = HashMap::new();
     for term in terms {
         let in_text = contains_term(&text_lc, term);
         let in_head = contains_term(&heading_lc, term);
         let in_title = contains_term(&title_lc, term);
+        if !(in_text || in_head || in_title) {
+            continue;
+        }
+        let mut term_score = 0u32;
+        if in_head {
+            term_score = term_score.saturating_add(term.weight * 3);
+        }
+        if in_title {
+            term_score = term_score.saturating_add(term.weight * 2);
+        }
+        if in_text {
+            let occ = count_term_occurrences(&text_lc, term).min(4) as u32;
+            term_score = term_score.saturating_add(term.weight + occ * 4);
+        }
+        let replace = best_by_group
+            .get(&term.group_id)
+            .map(|(prev_t, prev_s)| {
+                term_score > *prev_s
+                    || (term_score == *prev_s && term.text.chars().count() > prev_t.text.chars().count())
+            })
+            .unwrap_or(true);
+        if replace {
+            best_by_group.insert(term.group_id, (term, term_score));
+        }
+    }
+    if best_by_group.is_empty() {
+        return (0, Vec::new());
+    }
 
-        if in_text || in_head || in_title {
-            distinct_hits += 1;
-            matched.push(term.text.clone());
-            if in_head {
-                score = score.saturating_add(term.weight * 3);
-            }
-            if in_title {
-                score = score.saturating_add(term.weight * 2);
-            }
-            if in_text {
-                let occ = count_term_occurrences(&text_lc, term).min(4) as u32;
-                score = score.saturating_add(term.weight + occ * 4);
-            }
+    let mut concept_hits: Vec<(&QueryTerm, u32)> = best_by_group.into_values().collect();
+    concept_hits.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then(b.0.text.chars().count().cmp(&a.0.text.chars().count()))
+    });
+
+    // Also drop any shorter non-ASCII term strictly contained inside another kept concept term
+    // (e.g., bilingual compound `sa补量` already covering `补量`).
+    let mut deduped: Vec<(&QueryTerm, u32)> = Vec::new();
+    for (term, tscore) in concept_hits {
+        let subsumed = !term.is_ascii
+            && deduped
+                .iter()
+                .any(|(kept, _)| kept.text.contains(&term.text));
+        if !subsumed {
+            deduped.push((term, tscore));
         }
     }
 
-    if distinct_hits == 0 {
-        return (0, matched);
-    }
+    let mut score: u32 = deduped.iter().fold(0u32, |acc, (_, s)| acc.saturating_add(*s));
+    let distinct_hits = deduped.len() as u32;
 
-    // Multi-concept coverage bonus (matching 3+ distinct query terms is dramatically more relevant!)
+    // Multi-concept coverage bonus (matching 2+ truly distinct concepts is dramatically more relevant!)
     if distinct_hits >= 2 {
-        score = score.saturating_add((distinct_hits - 1) * 18);
+        score = score.saturating_add((distinct_hits - 1) * 24);
     }
     if distinct_hits >= 4 {
-        score = score.saturating_add(30);
+        score = score.saturating_add(36);
     }
 
     // Prioritize core memory files (`PROJECT_MEMORY.md`, `AGENTS.md`, `CLAUDE.md`) over stale plans
@@ -929,17 +1019,11 @@ fn score_chunk(chunk: &DocChunk, terms: &[QueryTerm]) -> (u32, Vec<String>) {
         score = (score * 75) / 100;
     }
 
-    // Keep top 5 non-redundant matched terms (drop n-grams already covered by a longer matched phrase)
-    matched.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
-    let mut clean_matched: Vec<String> = Vec::new();
-    for m in matched {
-        if !clean_matched.iter().any(|longer| longer.contains(&m)) {
-            clean_matched.push(m);
-            if clean_matched.len() >= 5 {
-                break;
-            }
-        }
-    }
+    let clean_matched: Vec<String> = deduped
+        .into_iter()
+        .take(5)
+        .map(|(t, _)| t.text.clone())
+        .collect();
 
     (score, clean_matched)
 }
@@ -1083,5 +1167,74 @@ mod tests {
         let (ans, pts) = parse_qa_answer_json(raw).unwrap();
         assert!(ans.contains("75w"));
         assert_eq!(pts.len(), 2);
+    }
+
+    #[test]
+    fn phase7_hardens_qa_dlp_redaction_and_bilingual_ranking() {
+        let fake_sk = format!("{}{}", "sk-ant-api03-", "QaSecretLeak11223344556677889900");
+        let docs = vec![
+            RawSourceDoc {
+                id: "src-arch".into(),
+                kind: "doc".into(),
+                agent_label: "文档".into(),
+                title: "ARCH.md".into(),
+                path: "/tmp/demo/ARCH.md".into(),
+                content: "# 项目总览\n\n## 项目架构设计\n这里介绍模块划分、目录结构、团队协作分工与部署流程，不涉及关系型数据库配置说明。\n".into(),
+                size_bytes: 200,
+                updated_at: None,
+                is_readme_like: false,
+                is_historical_archive: false,
+            },
+            RawSourceDoc {
+                id: "src-db".into(),
+                kind: "doc".into(),
+                agent_label: "文档".into(),
+                title: "DB.md".into(),
+                path: "/tmp/demo/DB.md".into(),
+                content: format!(
+                    "# Database\n\n## 数据库配置\nPostgreSQL 连接池 pool_size = 50，超时 30s，测试密钥 {fake_sk}。\n"
+                ),
+                size_bytes: 220,
+                updated_at: None,
+                is_readme_like: false,
+                is_historical_archive: false,
+            },
+        ];
+
+        // Finding 12: long leading Chinese prose MUST NOT truncate trailing ASCII keyword `postgresql`,
+        // and overlapping CJK n-grams in `## 项目架构设计` MUST NOT outrank PostgreSQL + 连接池!
+        let long_q = "项目架构设计背景与整体模块边界治理说明中的 postgresql 连接池参数是什么";
+        let terms = extract_query_terms(long_q);
+        assert!(
+            terms.iter().any(|t| t.text == "postgresql"),
+            "trailing ASCII keyword truncated out of query terms: {terms:?}"
+        );
+        let (hits, _) = search_raw_docs_for_query(&docs, long_q, 5);
+        assert!(!hits.is_empty());
+        assert_eq!(
+            hits[0].source_label, "DB.md",
+            "DB.md matching postgresql + 连接池 must outrank generic CJK heading: {hits:?}"
+        );
+
+        // Finding 5: snippets, topics, and parsed AI answers MUST all redact raw secrets
+        assert!(
+            !hits[0].snippet.contains("QaSecretLeak11223344556677889900"),
+            "Q&A hit snippet leaked raw secret: {}",
+            hits[0].snippet
+        );
+        let topics = extract_project_topics(&docs);
+        assert!(
+            topics
+                .iter()
+                .all(|t| !t.snippet.contains("QaSecretLeak11223344556677889900")
+                    && !t.title.contains("QaSecretLeak11223344556677889900")),
+            "topic digest leaked raw secret: {topics:?}"
+        );
+        let raw_ai = format!(
+            r#"{{"answer":"配置中使用了 {fake_sk}","key_points":["密钥为 {fake_sk}"]}}"#
+        );
+        let (ans, pts) = parse_qa_answer_json(&raw_ai).unwrap();
+        assert!(!ans.contains("QaSecretLeak11223344556677889900"));
+        assert!(!pts[0].contains("QaSecretLeak11223344556677889900"));
     }
 }

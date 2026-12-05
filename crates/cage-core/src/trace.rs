@@ -189,6 +189,14 @@ fn sanitize_trace_event(ev: &ToolTraceEvent) -> ToolTraceEvent {
     clean
 }
 
+/// Host-side direct append without falling back to `approval.sock` relay (prevents self-connect recursion).
+pub fn append_tool_trace_direct(ev: &ToolTraceEvent) -> Result<()> {
+    let Some(path) = default_trace_path() else {
+        return Ok(());
+    };
+    append_tool_trace_at(&path, ev)
+}
+
 pub fn append_tool_trace(ev: &ToolTraceEvent) -> Result<()> {
     let Some(path) = default_trace_path() else {
         return Ok(());

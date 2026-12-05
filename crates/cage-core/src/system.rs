@@ -338,7 +338,7 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
         .output();
 
     invalidate_autostart_cache();
-    Ok("已开启登录自启动（下次登录自动驻留菜单栏）".into())
+    Ok("已开启登录自启动".into())
 }
 
 /// Safe macOS desktop notification via `osascript` using `on run argv` (immune to script injection).
@@ -950,10 +950,10 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         crate::ports::invalidate_ports_cache();
         crate::orphans::invalidate_orphans_cache();
         crate::sessions::invalidate_sessions_cache();
-        Ok(format!("已向受管进程 {name} (PID {pid}) 发送 SIGTERM"))
+        Ok(format!("已终止受管进程 {name} · PID {pid}"))
     } else {
         Err(CageError::Command(format!(
-            "无法向进程 {name} (PID {pid}) 发送 SIGTERM"
+            "无法终止进程 {name} · PID {pid}"
         )))
     }
 }
@@ -1241,7 +1241,7 @@ end run
             cwd: cwd_str.clone(),
             command: clean_cmd,
             launched: true,
-            message: format!("已在 {} 中启动命令（{}）", app.name, cwd_str),
+            message: format!("已在 {} 中启动命令 · {}", app.name, cwd_str),
         })
     }
 }

@@ -43,7 +43,7 @@ pub(crate) async fn get_project_memory(
         }
     })
     .await
-    .map_err(|e| format!("内存扫描线程异常: {e}"))?
+    .map_err(|e| format!("项目记忆扫描失败: {e}"))?
     .map_err(|e| e.to_string())
 }
 
@@ -59,7 +59,7 @@ pub(crate) async fn pin_memory_fact(fact_id: String, pinned: bool) -> Result<Str
         })
     })
     .await
-    .map_err(|e| format!("锁定记忆线程异常: {e}"))?
+    .map_err(|e| format!("锁定记忆失败: {e}"))?
 }
 
 

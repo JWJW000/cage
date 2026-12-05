@@ -28,11 +28,20 @@ use cage_core::{collect_status, collect_status_fresh, collect_tray_summary, Stat
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
+
+static INSTALL_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct UpdateInstallGuard;
+impl Drop for UpdateInstallGuard {
+    fn drop(&mut self) {
+        INSTALL_UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+}
 
 #[tauri::command]
 pub(crate) async fn get_dashboard_bundle(
@@ -133,9 +142,11 @@ pub(crate) async fn get_dashboard_bundle(
         }
     })
     .await
-    .map_err(|e| format!("仪表盘批量刷新线程异常: {e}"))?;
+    .map_err(|e| format!("仪表盘批量刷新失败: {e}"))?;
     update_tray_from_snapshot(&app, &bundle.status);
-    Ok(bundle)
+    let mut safe_bundle = bundle;
+    safe_bundle.status.config = safe_bundle.status.config.masked_for_output();
+    Ok(safe_bundle)
 }
 
 
@@ -163,9 +174,11 @@ pub(crate) async fn get_status(
         }
     })
     .await
-    .map_err(|e| format!("状态刷新线程异常: {e}"))?;
+    .map_err(|e| format!("状态刷新失败: {e}"))?;
     update_tray_from_snapshot(&app, &snap);
-    Ok(snap)
+    let mut safe_snap = snap;
+    safe_snap.config = safe_snap.config.masked_for_output();
+    Ok(safe_snap)
 }
 
 
@@ -383,45 +396,47 @@ pub(crate) async fn kill_process_pid(pid: u32) -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) async fn get_config() -> Result<CageConfig, String> {
-    tauri::async_runtime::spawn_blocking(load_config)
+    tauri::async_runtime::spawn_blocking(|| load_config().masked_for_output())
         .await
-        .map_err(|e| format!("读取配置异常: {e}"))
+        .map_err(|e| format!("读取配置失败: {e}"))
 }
 
 
 #[tauri::command]
-pub(crate) async fn update_config(app: AppHandle, config: CageConfig) -> Result<CageConfig, String> {
-    let validated = cage_core::config::validate_and_normalize_config(&config)
-        .map_err(|e| e.to_string())?;
-    let cfg_clone = validated.clone();
-    let summary = tauri::async_runtime::spawn_blocking(move || -> Result<TraySummary, String> {
-        let prev = load_config();
-        save_config(&cfg_clone).map_err(|e| e.to_string())?;
-        if prev.memory_watch_roots != cfg_clone.memory_watch_roots {
-            invalidate_memory_cache();
-        }
-        let pricing_changed = prev.disable_cache_discount != cfg_clone.disable_cache_discount
-            || prev.custom_model_pricing != cfg_clone.custom_model_pricing;
-        if pricing_changed {
-            cage_core::sessions::invalidate_sessions_cache();
-        }
-        if prev.block_limit_usd != cfg_clone.block_limit_usd
-            || prev.monthly_budget_usd != cfg_clone.monthly_budget_usd
-            || pricing_changed
-        {
-            let (t, _, d30, blk) = analyze_cost_windows(&cfg_clone);
-            cage_core::guard::write_budget_cache_snapshot_full(
-                t.total.cost_usd,
-                if blk.active { blk.cost_usd } else { 0.0 },
-                d30.total.cost_usd,
-            );
-        }
-        Ok(collect_tray_summary())
-    })
+pub(crate) async fn update_config(app: AppHandle, mut config: CageConfig) -> Result<CageConfig, String> {
+    let (masked_validated, summary) = tauri::async_runtime::spawn_blocking(
+        move || -> Result<(CageConfig, TraySummary), String> {
+            let prev = load_config();
+            config.restore_masked_secrets_from(&prev);
+            let validated = cage_core::config::validate_and_normalize_config(&config)
+                .map_err(|e| e.to_string())?;
+            save_config(&validated).map_err(|e| e.to_string())?;
+            if prev.memory_watch_roots != validated.memory_watch_roots {
+                invalidate_memory_cache();
+            }
+            let pricing_changed = prev.disable_cache_discount != validated.disable_cache_discount
+                || prev.custom_model_pricing != validated.custom_model_pricing;
+            if pricing_changed {
+                cage_core::sessions::invalidate_sessions_cache();
+            }
+            if prev.block_limit_usd != validated.block_limit_usd
+                || prev.monthly_budget_usd != validated.monthly_budget_usd
+                || pricing_changed
+            {
+                let (t, _, d30, blk) = analyze_cost_windows(&validated);
+                cage_core::guard::write_budget_cache_snapshot_full(
+                    t.total.cost_usd,
+                    if blk.active { blk.cost_usd } else { 0.0 },
+                    d30.total.cost_usd,
+                );
+            }
+            Ok((validated.masked_for_output(), collect_tray_summary()))
+        },
+    )
     .await
-    .map_err(|e| format!("保存配置异常: {e}"))??;
+    .map_err(|e| format!("保存配置失败: {e}"))??;
     update_tray_from_summary(&app, &summary);
-    Ok(validated)
+    Ok(masked_validated)
 }
 
 
@@ -531,9 +546,17 @@ pub(crate) async fn install_app_update(
     app: AppHandle,
     dry_run: bool,
 ) -> Result<AppUpdateInstallResult, String> {
+    if !dry_run
+        && INSTALL_UPDATE_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+    {
+        return Err("正在安装更新，请勿重复操作".into());
+    }
+    let _guard = (!dry_run).then_some(UpdateInstallGuard);
     let res = tauri::async_runtime::spawn_blocking(move || install_latest_update(dry_run))
         .await
-        .map_err(|e| format!("安装更新线程异常: {e}"))?
+        .map_err(|e| format!("安装更新失败: {e}"))?
         .map_err(|e| e.to_string())?;
 
     if res.should_relaunch && !dry_run {
@@ -673,7 +696,7 @@ pub(crate) async fn get_tray_popover_state(app: AppHandle) -> Result<TrayPopover
             pending_approvals,
             quotas,
             loop_alerts,
-            config: cfg,
+            config: cfg.masked_for_output(),
         };
         (popover_state, summary)
     })
@@ -1136,6 +1159,18 @@ pub(crate) async fn create_agent_worktree_cmd(
     terminal: Option<String>,
 ) -> Result<WorktreeCreateResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<WorktreeCreateResult, String> {
+        // Validate agent/profile BEFORE mutating git worktree on disk so invalid inputs leave zero orphans.
+        let planned_cmd = if let Some(ag) = agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let prof = profile.as_deref().unwrap_or("strict");
+            Some(build_sandbox_cli_command(prof, ag, None, &[], &[])?)
+        } else {
+            None
+        };
+
         let repo = expand_tilde_path(repo_path.trim()).display().to_string();
         let mut res = core_create_agent_worktree(&WorktreeCreateOptions {
             repo_path: repo,
@@ -1147,13 +1182,7 @@ pub(crate) async fn create_agent_worktree_cmd(
         })
         .map_err(|e| e.to_string())?;
 
-        if let Some(ag) = agent
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let prof = profile.as_deref().unwrap_or("strict");
-            let cmd = build_sandbox_cli_command(prof, ag, None, &[], &[])?;
+        if let Some(cmd) = planned_cmd {
             let cfg = load_config();
             let term_id = terminal
                 .as_deref()
@@ -1167,7 +1196,7 @@ pub(crate) async fn create_agent_worktree_cmd(
         Ok(res)
     })
     .await
-    .map_err(|e| format!("创建隔离工作区线程异常: {e}"))?
+    .map_err(|e| format!("创建隔离工作区失败: {e}"))?
 }
 
 
@@ -1270,7 +1299,7 @@ pub(crate) fn resolve_approval_request_cmd(
 ) -> Result<bool, String> {
     let clean_id = request_id.trim();
     if !is_valid_approval_request_id(clean_id) {
-        return Err("非法的审批 request_id".into());
+        return Err("非法的审批编号".into());
     }
     let decision = if allow {
         ApprovalDecision::Allow
@@ -1298,10 +1327,10 @@ pub(crate) async fn upsert_launch_preset_cmd(preset: LaunchPreset) -> Result<Cag
         let mut cfg = load_config();
         core_upsert_launch_preset(&mut cfg, preset).map_err(|e| e.to_string())?;
         save_config(&cfg).map_err(|e| e.to_string())?;
-        Ok(cfg)
+        Ok(cfg.masked_for_output())
     })
     .await
-    .map_err(|e| format!("保存启动预设线程异常: {e}"))?
+    .map_err(|e| format!("保存启动预设失败: {e}"))?
 }
 
 
@@ -1313,9 +1342,9 @@ pub(crate) async fn delete_launch_preset_cmd(name: String) -> Result<CageConfig,
             return Err(format!("未找到启动预设：{name}"));
         }
         save_config(&cfg).map_err(|e| e.to_string())?;
-        Ok(cfg)
+        Ok(cfg.masked_for_output())
     })
     .await
-    .map_err(|e| format!("删除启动预设线程异常: {e}"))?
+    .map_err(|e| format!("删除启动预设失败: {e}"))?
 }
 

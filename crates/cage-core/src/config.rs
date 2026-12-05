@@ -947,6 +947,40 @@ pub fn save_config(cfg: &CageConfig) -> Result<()> {
     Ok(())
 }
 
+impl LlmProviderConfig {
+    /// Restore unchanged masked secrets (`api_key`, `custom_headers[*].value`) from a persisted
+    /// on-disk provider so WebView IPC never needs to transit plaintext keys.
+    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
+        if !disk.api_key.is_empty() && self.api_key == crate::llm::mask_api_key(&disk.api_key) {
+            self.api_key = disk.api_key.clone();
+        }
+        if !disk.base_url.is_empty()
+            && self.base_url == crate::guard::redact_secrets_in_text(&disk.base_url)
+        {
+            self.base_url = disk.base_url.clone();
+        }
+        if !disk.endpoint_override.is_empty()
+            && self.endpoint_override
+                == crate::guard::redact_secrets_in_text(&disk.endpoint_override)
+        {
+            self.endpoint_override = disk.endpoint_override.clone();
+        }
+        for h in &mut self.custom_headers {
+            if let Some(orig) = disk
+                .custom_headers
+                .iter()
+                .find(|dh| dh.key.eq_ignore_ascii_case(&h.key))
+            {
+                if !orig.value.trim().is_empty()
+                    && h.value == crate::llm::mask_api_key(&orig.value)
+                {
+                    h.value = orig.value.clone();
+                }
+            }
+        }
+    }
+}
+
 impl LlmHubConfig {
     /// Return a copy safe for CLI/IPC output with all API keys, custom auth header values,
     /// and credentials embedded in URLs masked/redacted.
@@ -975,6 +1009,25 @@ impl CageConfig {
         out.llm.base_url = crate::guard::redact_secrets_in_text(&out.llm.base_url);
         out.llm_hub = out.llm_hub.masked_for_output();
         out
+    }
+
+    /// Restore unchanged masked secrets from an on-disk `CageConfig` prior to validation/saving.
+    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
+        if !disk.llm.api_key.is_empty()
+            && self.llm.api_key == crate::llm::mask_api_key(&disk.llm.api_key)
+        {
+            self.llm.api_key = disk.llm.api_key.clone();
+        }
+        if !disk.llm.base_url.is_empty()
+            && self.llm.base_url == crate::guard::redact_secrets_in_text(&disk.llm.base_url)
+        {
+            self.llm.base_url = disk.llm.base_url.clone();
+        }
+        for p in &mut self.llm_hub.providers {
+            if let Some(orig) = disk.llm_hub.providers.iter().find(|dp| dp.id == p.id) {
+                p.restore_masked_secrets_from(orig);
+            }
+        }
     }
 
     /// Convert an official USD amount into display currency using relay multiplier & FX rate.

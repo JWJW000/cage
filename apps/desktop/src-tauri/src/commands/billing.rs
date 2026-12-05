@@ -132,10 +132,10 @@ pub(crate) async fn upsert_model_pricing_override(
             if blk.active { blk.cost_usd } else { 0.0 },
             d30.total.cost_usd,
         );
-        Ok(cfg)
+        Ok(cfg.masked_for_output())
     })
     .await
-    .map_err(|e| format!("保存自定义定价异常: {e}"))?
+    .map_err(|e| format!("保存自定义定价失败: {e}"))?
     .map_err(|e: cage_core::CageError| e.to_string())
 }
 
@@ -152,10 +152,10 @@ pub(crate) async fn delete_model_pricing_override(model_pattern: String) -> Resu
             if blk.active { blk.cost_usd } else { 0.0 },
             d30.total.cost_usd,
         );
-        Ok(cfg)
+        Ok(cfg.masked_for_output())
     })
     .await
-    .map_err(|e| format!("删除自定义定价异常: {e}"))?
+    .map_err(|e| format!("删除自定义定价失败: {e}"))?
 }
 
 

@@ -7,7 +7,7 @@ use approval_bridge::*;
 use tray::*;
 use cage_core::approval::{
     default_approval_admin_socket_path, default_approval_admin_token_path,
-    default_approval_socket_path, generate_admin_token, write_approval_admin_token,
+    default_approval_socket_path, generate_admin_token,
 };
 use cage_core::config::{load_config, write_runtime_policy_snapshot};
 use cage_core::sessions::scan_live_sessions_cached;
@@ -96,16 +96,34 @@ pub fn run() {
             ) {
                 if hook_sock_opt.as_ref() != Some(&admin_sock) {
                     let admin_token = Arc::new(generate_admin_token());
-                    if write_approval_admin_token(&token_path, &admin_token).is_ok()
-                        && spawn_approval_admin_listener_at(
-                            admin_sock,
-                            Arc::clone(&approval_broker),
-                            Some(app.handle().clone()),
-                            Arc::clone(&admin_token),
-                        )
-                        .is_ok()
+                    if spawn_approval_admin_listener_with_token_file_at(
+                        admin_sock.clone(),
+                        &token_path,
+                        Arc::clone(&approval_broker),
+                        Some(app.handle().clone()),
+                        Arc::clone(&admin_token),
+                    )
+                    .is_ok()
                     {
                         APPROVAL_ADMIN_LISTENER_ONLINE.store(true, Ordering::SeqCst);
+                    } else {
+                        let retry_broker = Arc::clone(&approval_broker);
+                        let retry_handle = app.handle().clone();
+                        let retry_token = Arc::clone(&admin_token);
+                        thread::spawn(move || {
+                            thread::sleep(Duration::from_millis(500));
+                            if spawn_approval_admin_listener_with_token_file_at(
+                                admin_sock,
+                                &token_path,
+                                retry_broker,
+                                Some(retry_handle),
+                                retry_token,
+                            )
+                            .is_ok()
+                            {
+                                APPROVAL_ADMIN_LISTENER_ONLINE.store(true, Ordering::SeqCst);
+                            }
+                        });
                     }
                 }
             }
@@ -1207,5 +1225,114 @@ mod tests {
         assert!(!t.contains(&fake_tok));
         assert!(!s.contains(&fake_tok));
         assert!(!b.contains(&fake_tok));
+    }
+
+    #[test]
+    fn phase8_approval_bridge_clamps_timestamps_rejects_ok_trace_and_masks_ipc_config() {
+        // 1. ApprovalBroker::register clamps spoofed created_at (1970) and expires_at (2099)
+        let broker = Arc::new(ApprovalBroker::new());
+        let now = Utc::now();
+        let req = PendingApprovalRequest {
+            request_id: "clamp-ts-1".into(),
+            agent: "Claude".into(),
+            project: "demo".into(),
+            cwd: Some("/tmp/demo".into()),
+            tool_name: "Bash".into(),
+            summary: "echo hi".into(),
+            rule_verdict: None,
+            created_at: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            expires_at: now + chrono::Duration::days(3650),
+        };
+        let (registered, _rx) = broker.register(req).unwrap();
+        assert!(registered.created_at >= now - chrono::Duration::seconds(2));
+        assert!(registered.expires_at <= now + chrono::Duration::seconds(130));
+
+        // 2. HookRequestOnly rejects `ok` and `reset` trace events (prevents 128-ok tail eviction)
+        let base = std::env::temp_dir().join(format!("cage_p8_bridge_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let hook_sock = base.join("hook.sock");
+        let _h = spawn_approval_listener_at(hook_sock.clone(), Arc::clone(&broker), None).unwrap();
+
+        for status in ["ok", "reset"] {
+            let mut s = UnixStream::connect(&hook_sock).unwrap();
+            let msg = ApprovalWireMessage::RecordTraceEvent {
+                event: serde_json::json!({
+                    "timestamp": Utc::now().to_rfc3339(),
+                    "source": "hook",
+                    "agent": "claude",
+                    "server": "bash",
+                    "tool": "Bash",
+                    "status": status,
+                    "args_fingerprint": "abc",
+                    "excerpt": "test",
+                    "cwd": "/tmp/demo"
+                }),
+            };
+            let line = format!("{}\n", serde_json::to_string(&msg).unwrap());
+            s.write_all(line.as_bytes()).unwrap();
+            s.flush().unwrap();
+            let mut resp = String::new();
+            BufReader::new(s).read_line(&mut resp).unwrap();
+            let v: serde_json::Value = serde_json::from_str(resp.trim()).unwrap();
+            assert_eq!(v["ok"], false, "status '{status}' must be rejected on HookRequestOnly");
+        }
+
+        // 3. Admin listener with token file does NOT clobber existing token when socket bind fails
+        let admin_sock = base.join("admin.sock");
+        let tok_file = base.join("admin.token");
+        let tok1 = Arc::new("original-token-1111111111111111".to_string());
+        let _a1 = spawn_approval_admin_listener_with_token_file_at(
+            admin_sock.clone(),
+            &tok_file,
+            Arc::clone(&broker),
+            None,
+            Arc::clone(&tok1),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&tok_file).unwrap().trim(), tok1.as_str());
+
+        let tok2 = Arc::new("clobber-token-2222222222222222".to_string());
+        let second = spawn_approval_admin_listener_with_token_file_at(
+            admin_sock.clone(),
+            &tok_file,
+            Arc::clone(&broker),
+            None,
+            tok2,
+        );
+        assert!(second.is_err(), "second bind on live admin socket must fail");
+        assert_eq!(
+            fs::read_to_string(&tok_file).unwrap().trim(),
+            tok1.as_str(),
+            "failed bind must NEVER clobber active admin token file"
+        );
+
+        // 4. CageConfig masked_for_output + restore_masked_secrets_from preserves real secrets across IPC roundtrip
+        let raw_key = format!("{}{}", "sk-ant-api03-", "IpcSecretRoundtrip1234567890ab");
+        let raw_hdr = format!("{}{}", "Bearer ", "IpcHeaderSecret9876543210xyzwv");
+        let mut disk = CageConfig::default();
+        disk.llm.api_key = raw_key.clone();
+        let prov = cage_core::config::LlmProviderConfig {
+            id: "p1".into(),
+            api_key: raw_key.clone(),
+            custom_headers: vec![cage_core::config::LlmHeader {
+                key: "Authorization".into(),
+                value: raw_hdr.clone(),
+            }],
+            ..Default::default()
+        };
+        disk.llm_hub.providers.push(prov);
+
+        let mut sent_to_ui = disk.masked_for_output();
+        assert!(!sent_to_ui.llm.api_key.contains("IpcSecretRoundtrip"));
+        assert!(!sent_to_ui.llm_hub.providers[0].api_key.contains("IpcSecretRoundtrip"));
+        assert!(!sent_to_ui.llm_hub.providers[0].custom_headers[0].value.contains("IpcHeaderSecret"));
+
+        sent_to_ui.restore_masked_secrets_from(&disk);
+        assert_eq!(sent_to_ui.llm.api_key, raw_key);
+        assert_eq!(sent_to_ui.llm_hub.providers[0].api_key, raw_key);
+        assert_eq!(sent_to_ui.llm_hub.providers[0].custom_headers[0].value, raw_hdr);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

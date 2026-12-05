@@ -429,31 +429,45 @@ pub(crate) async fn discover_local_llm_sources() -> Result<Vec<LocalImportSource
 pub(crate) async fn import_local_llm_sources(
     picks: Vec<LocalImportPick>,
 ) -> Result<LocalImportResult, String> {
-    tauri::async_runtime::spawn_blocking(move || import_local_sources(&picks))
-        .await
-        .map_err(|e| format!("导入本机模型源异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut res = import_local_sources(&picks)?;
+        res.config = res.config.masked_for_output();
+        Ok(res)
+    })
+    .await
+    .map_err(|e| format!("导入本机模型源失败: {e}"))?
+    .map_err(|e: cage_core::CageError| e.to_string())
 }
 
 
 #[tauri::command]
-pub(crate) async fn fetch_llm_models(provider: LlmProviderConfig) -> Result<LlmFetchModelsResult, String> {
-    tauri::async_runtime::spawn_blocking(move || fetch_provider_models(&provider))
-        .await
-        .map_err(|e| format!("拉取模型列表异常: {e}"))
+pub(crate) async fn fetch_llm_models(mut provider: LlmProviderConfig) -> Result<LlmFetchModelsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let disk = load_config();
+        if let Some(orig) = disk.llm_hub.providers.iter().find(|p| p.id == provider.id) {
+            provider.restore_masked_secrets_from(orig);
+        }
+        fetch_provider_models(&provider)
+    })
+    .await
+    .map_err(|e| format!("拉取模型列表失败: {e}"))
 }
 
 
 #[tauri::command]
 pub(crate) async fn test_llm_provider(
-    provider: LlmProviderConfig,
+    mut provider: LlmProviderConfig,
     model_id: Option<String>,
 ) -> Result<LlmTestResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let disk = load_config();
+        if let Some(orig) = disk.llm_hub.providers.iter().find(|p| p.id == provider.id) {
+            provider.restore_masked_secrets_from(orig);
+        }
         test_provider_model(&provider, model_id.as_deref())
     })
     .await
-    .map_err(|e| format!("连通测试异常: {e}"))
+    .map_err(|e| format!("连通测试失败: {e}"))
 }
 
 
@@ -511,7 +525,11 @@ pub(crate) async fn unpin_mcp_server(
     cwd: Option<String>,
 ) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let cwd_pb = cwd.map(std::path::PathBuf::from);
+        let cwd_pb = cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         let pin_path = default_pin_store_path();
         core_unpin_mcp_server_with_options(
             &source,
@@ -521,7 +539,7 @@ pub(crate) async fn unpin_mcp_server(
         )
     })
     .await
-    .map_err(|e| format!("解除 MCP 工具锁定异常: {e}"))?
+    .map_err(|e| format!("解除 MCP 工具锁定失败: {e}"))?
     .map_err(|e| e.to_string())
 }
 

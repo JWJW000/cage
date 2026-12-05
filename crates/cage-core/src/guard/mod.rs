@@ -109,6 +109,15 @@ pub fn guard_events_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("cage").join("guard-events.jsonl"))
 }
 
+/// Host-side direct append without falling back to `approval.sock` relay (prevents self-connect recursion).
+pub fn append_guard_event_direct(event: &GuardEvent) -> Result<()> {
+    let path = match guard_events_path() {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    append_guard_event_at(&path, event)
+}
+
 pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
     let path = match guard_events_path() {
         Some(p) => p,

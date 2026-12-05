@@ -221,10 +221,16 @@ impl ApprovalBroker {
     ) -> Result<(PendingApprovalRequest, mpsc::Receiver<ApprovalDecisionMessage>), String> {
         let clean_id = req.request_id.trim().to_string();
         if !is_valid_approval_request_id(&clean_id) {
-            return Err("非法的审批 request_id".into());
+            return Err("非法的审批编号".into());
         }
-        if req.expires_at <= Utc::now() {
+        let now = Utc::now();
+        if req.expires_at <= now {
             return Err("审批请求已过期".into());
+        }
+        let max_expires = now + chrono::Duration::seconds(125);
+        req.created_at = now;
+        if req.expires_at > max_expires {
+            req.expires_at = max_expires;
         }
         req.request_id = clean_id;
         req.agent = clamp_chars(&redact_secrets_in_text(&req.agent), 64);
@@ -244,7 +250,7 @@ impl ApprovalBroker {
             .map_err(|_| "审批状态锁已损坏".to_string())?;
         Self::prune_expired_locked(&mut map);
         if map.contains_key(&req.request_id) {
-            return Err("重复的审批 request_id".into());
+            return Err("重复的审批请求".into());
         }
         if map.len() >= 64 {
             return Err("待审批队列已满".into());
@@ -479,6 +485,16 @@ pub(crate) fn handle_approval_stream(
                             Err(_) => {
                                 peer_closed = true;
                                 broker.remove_if_present(&req_id);
+                                if let Some(ref handle) = app {
+                                    let _ = handle.emit(
+                                        "cage://approval-resolved",
+                                        ApprovalResolvedEvent {
+                                            request_id: req_id.clone(),
+                                            decision: ApprovalDecision::Timeout,
+                                            reason: Some("审批连接已断开".into()),
+                                        },
+                                    );
+                                }
                                 break ApprovalDecisionMessage {
                                     request_id: req_id,
                                     decision: ApprovalDecision::Timeout,
@@ -490,6 +506,16 @@ pub(crate) fn handle_approval_stream(
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         broker.remove_if_present(&req_id);
+                        if let Some(ref handle) = app {
+                            let _ = handle.emit(
+                                "cage://approval-resolved",
+                                ApprovalResolvedEvent {
+                                    request_id: req_id.clone(),
+                                    decision: ApprovalDecision::Timeout,
+                                    reason: Some("桌面端审批通道已关闭".into()),
+                                },
+                            );
+                        }
                         break ApprovalDecisionMessage {
                             request_id: req_id,
                             decision: ApprovalDecision::Timeout,
@@ -567,7 +593,7 @@ pub(crate) fn handle_approval_stream(
                     {
                         ev.timestamp = now;
                     }
-                    cage_core::guard::append_guard_event(&ev).is_ok()
+                    cage_core::guard::append_guard_event_direct(&ev).is_ok()
                 } else {
                     false
                 }
@@ -586,11 +612,14 @@ pub(crate) fn handle_approval_stream(
                 if let Ok(mut ev) =
                     serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
                 {
-                    // Never let untrusted hook/sandbox clients forge operator-only `reset` barriers,
-                    // spoof host trace sources, or forge future/stale timestamps to defeat CAGE-LOOP-BREAK.
-                    if ev.status.trim().eq_ignore_ascii_case("reset") {
+                    // Untrusted sandboxed hook clients may only relay error/blocked events:
+                    // forbid operator-only `reset` barriers AND `ok` noise that could flood
+                    // past the 128-line tail window in active_loop_alert_for_pretool_at.
+                    let st_lower = ev.status.trim().to_ascii_lowercase();
+                    if st_lower != "error" && st_lower != "blocked" {
                         false
                     } else {
+                        ev.status = st_lower;
                         ev.source = "hook-relay".to_string();
                         let now = chrono::Utc::now();
                         if ev.timestamp > now + chrono::Duration::seconds(5)
@@ -598,7 +627,7 @@ pub(crate) fn handle_approval_stream(
                         {
                             ev.timestamp = now;
                         }
-                        cage_core::trace::append_tool_trace(&ev).is_ok()
+                        cage_core::trace::append_tool_trace_direct(&ev).is_ok()
                     }
                 } else {
                     false
@@ -643,10 +672,15 @@ pub(crate) fn spawn_approval_listener_with_role_at(
                     let b = Arc::clone(&broker);
                     let h = app.clone();
                     let tok = admin_token.clone();
-                    thread::spawn(move || {
-                        let _guard = ApprovalWorkerGuard(role);
-                        handle_approval_stream(stream, b, h, role, tok);
-                    });
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _guard = ApprovalWorkerGuard(role);
+                            handle_approval_stream(stream, b, h, role, tok);
+                        })
+                        .is_err()
+                    {
+                        counter.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
                 Err(_) => {
                     thread::sleep(Duration::from_millis(25));
@@ -672,6 +706,49 @@ pub(crate) fn spawn_approval_listener_at(
 }
 
 
+pub(crate) fn spawn_approval_admin_listener_with_token_file_at(
+    sock_path: PathBuf,
+    token_path: &Path,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+    admin_token: Arc<String>,
+) -> cage_core::Result<thread::JoinHandle<()>> {
+    // Bind socket FIRST so a secondary/racing instance NEVER clobbers an active instance's token file.
+    let listener = bind_approval_listener_at(&sock_path)?;
+    cage_core::approval::write_approval_admin_token(token_path, &admin_token)?;
+    Ok(thread::spawn(move || {
+        let role = ApprovalSocketRole::OperatorAdmin;
+        for incoming in listener.incoming() {
+            match incoming {
+                Ok(stream) => {
+                    let prev = ACTIVE_ADMIN_WORKERS.fetch_add(1, Ordering::SeqCst);
+                    if prev >= MAX_ADMIN_WORKERS {
+                        ACTIVE_ADMIN_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                        drop(stream);
+                        continue;
+                    }
+                    let b = Arc::clone(&broker);
+                    let h = app.clone();
+                    let tok = Some(Arc::clone(&admin_token));
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _guard = ApprovalWorkerGuard(role);
+                            handle_approval_stream(stream, b, h, role, tok);
+                        })
+                        .is_err()
+                    {
+                        ACTIVE_ADMIN_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }))
+}
+
+#[cfg(test)]
 pub(crate) fn spawn_approval_admin_listener_at(
     sock_path: PathBuf,
     broker: Arc<ApprovalBroker>,

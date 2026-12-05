@@ -41,7 +41,7 @@ fn execute_provider_chat(
         return Err(CallFailure {
             http_status: 0,
             is_timeout_or_network: false,
-            message: format!("服务商「{}」缺少接口地址 (Base URL)", provider.name),
+            message: format!("服务商「{}」缺少接口地址", provider.name),
         });
     }
     if model_id.trim().is_empty() {
@@ -436,8 +436,8 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
             resolved_url: display_url,
             model_id: chosen_model,
             reply_preview: String::new(),
-            diagnostic_hint: "请先填写接口地址 (Base URL)。".into(),
-            error: Some("Base URL 为空".into()),
+            diagnostic_hint: "请先填写接口地址。".into(),
+            error: Some("接口地址为空".into()),
         };
     }
     if chosen_model.is_empty() {
@@ -610,7 +610,7 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
             endpoint: display_endpoint,
             latency_ms: 0,
             models: Vec::new(),
-            message: "请先填写接口地址 (Base URL)。".into(),
+            message: "请先填写接口地址。".into(),
         };
     }
 
@@ -651,7 +651,7 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
             latency_ms: reply.latency_ms,
             models: Vec::new(),
             message: format!(
-                "接口返回 HTTP {}（部分中转站未开放 /models，可直接手动添加模型 ID）。{}",
+                "接口返回 HTTP {} · 部分中转站未开放 /models，可直接手动添加模型 ID。{}",
                 reply.status, hint
             ),
         };
@@ -690,7 +690,7 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
         endpoint: display_endpoint,
         latency_ms: reply.latency_ms,
         models: items,
-        message: format!("已同步 {} 个模型（{} ms）", total, reply.latency_ms),
+        message: format!("已同步 {} 个模型 · {} ms", total, reply.latency_ms),
     }
 }
 

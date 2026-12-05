@@ -151,12 +151,14 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
 
     def test_t2_w4_s0_06_sec06_sec07_updater_rejects_curl_injection_and_clears_proxy_env(self):
         updater_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "updater.rs").read_text(encoding="utf-8")
+        system_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "system.rs").read_text(encoding="utf-8")
         self.assertIn("sanitize_curl_url", updater_rs)
         self.assertIn("https://", updater_rs)
         self.assertIn("is_control()", updater_rs)
         self.assertIn("clear_proxy_env", updater_rs)
+        proxy_helper_src = system_rs if "fn clear_proxy_env" in system_rs else updater_rs
         for pvar in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
-            self.assertIn(pvar, updater_rs, f"updater.rs missing proxy clear for {pvar}")
+            self.assertIn(pvar, proxy_helper_src, f"clear_proxy_env missing proxy clear for {pvar}")
 
         # Verify cage update --dry-run does not hang or fail due to unreachable proxy vars
         res = self.cage(

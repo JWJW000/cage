@@ -493,9 +493,9 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
             }
         });
 
-        let h_imp = s.spawn(move || -> (CiEngineSummary, Vec<CiFinding>) {
-            if !run_impact {
-                return (
+        let h_mem_imp = s.spawn(move || -> ((CiEngineSummary, Vec<CiFinding>), (CiEngineSummary, Vec<CiFinding>)) {
+            let skipped_imp = || {
+                (
                     CiEngineSummary {
                         engine: "impact".into(),
                         status: "skipped".into(),
@@ -503,82 +503,10 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
                         detail: "已跳过".into(),
                     },
                     Vec::new(),
-                );
-            }
-            match crate::memory_graph::analyze_git_diff_impact_with_options(rs, br, staged) {
-                Ok(rep) => {
-                    let mut findings = Vec::new();
-                    if rep.god_nodes_touched > 0 {
-                        let first_god = rep
-                            .changed_files
-                            .iter()
-                            .find(|c| c.is_god_node)
-                            .map(|c| c.path.clone());
-                        findings.push(CiFinding {
-                            rule_id: "CAGE-IMPACT-GODNODE".into(),
-                            engine: "impact".into(),
-                            severity: Severity::Medium,
-                            file: first_god,
-                            line: None,
-                            title: format!("变更触及 {} 个高耦合核心枢纽文件", rep.god_nodes_touched),
-                            detail: format!(
-                                "影响半径 {} 文件 · {} 直接依赖 · {} 间接依赖",
-                                rep.total_blast_radius,
-                                rep.direct_dependents.len(),
-                                rep.transitive_dependents.len()
-                            ),
-                            remediation: "重点回归核心依赖模块的集成测试与接口兼容性".into(),
-                        });
-                    }
-                    for hint in rep.stale_doc_hints.iter().take(5) {
-                        findings.push(CiFinding {
-                            rule_id: "CAGE-IMPACT-STALE-DOC".into(),
-                            engine: "impact".into(),
-                            severity: Severity::Low,
-                            file: Some(normalize_rel_uri(root_ref, &hint.doc_path)),
-                            line: None,
-                            title: "代码变更可能导致规范文档过时".into(),
-                            detail: hint.reason.clone(),
-                            remediation: "核查并同步更新受影响的架构或规范文档".into(),
-                        });
-                    }
-                    let status = if findings.iter().any(|f| severity_rank(f.severity) >= fail_rank) {
-                        "fail"
-                    } else if !findings.is_empty() {
-                        "warn"
-                    } else {
-                        "pass"
-                    };
-                    (
-                        CiEngineSummary {
-                            engine: "impact".into(),
-                            status: status.into(),
-                            finding_count: findings.len(),
-                            detail: format!(
-                                "{} 变更 · 影响半径 {} · 枢纽 {}",
-                                rep.changed_files.len(),
-                                rep.total_blast_radius,
-                                rep.god_nodes_touched
-                            ),
-                        },
-                        findings,
-                    )
-                }
-                Err(_) => (
-                    CiEngineSummary {
-                        engine: "impact".into(),
-                        status: "pass".into(),
-                        finding_count: 0,
-                        detail: "无 Git 变更影响数据".into(),
-                    },
-                    Vec::new(),
-                ),
-            }
-        });
-
-        let h_mem = s.spawn(move || -> (CiEngineSummary, Vec<CiFinding>) {
-            if !run_memory {
-                return (
+                )
+            };
+            let skipped_mem = || {
+                (
                     CiEngineSummary {
                         engine: "memory".into(),
                         status: "skipped".into(),
@@ -586,9 +514,115 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
                         detail: "已跳过".into(),
                     },
                     Vec::new(),
-                );
+                )
+            };
+            if !run_impact && !run_memory {
+                return (skipped_imp(), skipped_mem());
             }
-            match crate::memory::inspect_project_memory(rs) {
+
+            let format_impact = |res: Result<crate::memory_graph::GitDiffImpactReport>| -> (CiEngineSummary, Vec<CiFinding>) {
+                match res {
+                    Ok(rep) => {
+                        let mut findings = Vec::new();
+                        if rep.god_nodes_touched > 0 {
+                            let first_god = rep
+                                .changed_files
+                                .iter()
+                                .find(|c| c.is_god_node)
+                                .map(|c| c.path.clone());
+                            findings.push(CiFinding {
+                                rule_id: "CAGE-IMPACT-GODNODE".into(),
+                                engine: "impact".into(),
+                                severity: Severity::Medium,
+                                file: first_god,
+                                line: None,
+                                title: format!("变更触及 {} 个高耦合核心枢纽文件", rep.god_nodes_touched),
+                                detail: format!(
+                                    "影响半径 {} 文件 · {} 直接依赖 · {} 间接依赖",
+                                    rep.total_blast_radius,
+                                    rep.direct_dependents.len(),
+                                    rep.transitive_dependents.len()
+                                ),
+                                remediation: "重点回归核心依赖模块的集成测试与接口兼容性".into(),
+                            });
+                        }
+                        for hint in rep.stale_doc_hints.iter().take(5) {
+                            findings.push(CiFinding {
+                                rule_id: "CAGE-IMPACT-STALE-DOC".into(),
+                                engine: "impact".into(),
+                                severity: Severity::Low,
+                                file: Some(normalize_rel_uri(root_ref, &hint.doc_path)),
+                                line: None,
+                                title: "代码变更可能导致规范文档过时".into(),
+                                detail: hint.reason.clone(),
+                                remediation: "核查并同步更新受影响的架构或规范文档".into(),
+                            });
+                        }
+                        let status = if findings.iter().any(|f| severity_rank(f.severity) >= fail_rank) {
+                            "fail"
+                        } else if !findings.is_empty() {
+                            "warn"
+                        } else {
+                            "pass"
+                        };
+                        (
+                            CiEngineSummary {
+                                engine: "impact".into(),
+                                status: status.into(),
+                                finding_count: findings.len(),
+                                detail: format!(
+                                    "{} 变更 · 影响半径 {} · 枢纽 {}",
+                                    rep.changed_files.len(),
+                                    rep.total_blast_radius,
+                                    rep.god_nodes_touched
+                                ),
+                            },
+                            findings,
+                        )
+                    }
+                    Err(_) => (
+                        CiEngineSummary {
+                            engine: "impact".into(),
+                            status: "pass".into(),
+                            finding_count: 0,
+                            detail: "无 Git 变更影响数据".into(),
+                        },
+                        Vec::new(),
+                    ),
+                }
+            };
+
+            if run_impact && !run_memory {
+                let imp = format_impact(crate::memory_graph::analyze_git_diff_impact_with_options(
+                    rs, br, staged,
+                ));
+                return (imp, skipped_mem());
+            }
+
+            let (detail_res, diff_res) = std::thread::scope(|s2| {
+                let h_det = s2.spawn(|| {
+                    if run_impact {
+                        let key = root_ref.display().to_string();
+                        crate::memory::invalidate_project_memory_cache(&key);
+                    }
+                    crate::memory::inspect_project_memory(rs)
+                });
+                let h_diff = s2.spawn(|| {
+                    if run_impact {
+                        Some(crate::memory_graph::collect_git_changed_files(root_ref, br, staged))
+                    } else {
+                        None
+                    }
+                });
+                (
+                    h_det
+                        .join()
+                        .unwrap_or_else(|_| Err(CageError::Command("memory inspect panic".into()))),
+                    h_diff.join().ok().flatten(),
+                )
+            });
+
+            let mem_out = match &detail_res {
                 Ok(detail) => {
                     let mut findings = Vec::new();
                     for fact in detail
@@ -648,7 +682,28 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
                     },
                     Vec::new(),
                 ),
-            }
+            };
+
+            let imp_out = if !run_impact {
+                skipped_imp()
+            } else {
+                match (&detail_res, diff_res) {
+                    (Ok(detail), Some(Ok((label_ref, raw_changed)))) => format_impact(
+                        crate::memory_graph::analyze_git_diff_impact_with_detail(
+                            detail,
+                            label_ref,
+                            raw_changed,
+                            staged,
+                        ),
+                    ),
+                    (_, Some(Err(e))) => format_impact(Err(e)),
+                    (Err(_), _) | (_, None) => {
+                        format_impact(Err(CageError::Command("no impact".into())))
+                    }
+                }
+            };
+
+            (imp_out, mem_out)
         });
 
         let panic_res = |engine: &str| -> (CiEngineSummary, Vec<CiFinding>) {
@@ -672,12 +727,15 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
                 vec![f],
             )
         };
+        let (imp_res, mem_res) = h_mem_imp
+            .join()
+            .unwrap_or_else(|_| (panic_res("impact"), panic_res("memory")));
         (
             h_sec.join().unwrap_or_else(|_| panic_res("secrets")),
             h_trust.join().unwrap_or_else(|_| panic_res("trust")),
             h_pol.join().unwrap_or_else(|_| panic_res("policy")),
-            h_imp.join().unwrap_or_else(|_| panic_res("impact")),
-            h_mem.join().unwrap_or_else(|_| panic_res("memory")),
+            imp_res,
+            mem_res,
         )
     });
 

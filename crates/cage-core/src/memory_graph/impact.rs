@@ -356,9 +356,9 @@ pub(crate) fn find_direct_dependency_pair(
     None
 }
 
-type GitChangedEntry = (String, String, Option<String>);
+pub(crate) type GitChangedEntry = (String, String, Option<String>);
 
-fn collect_git_changed_files(
+pub(crate) fn collect_git_changed_files(
     root: &Path,
     base_ref: Option<&str>,
     staged_only: bool,
@@ -490,10 +490,27 @@ pub fn analyze_git_diff_impact_with_options(
     base_ref: Option<&str>,
     staged_only: bool,
 ) -> Result<GitDiffImpactReport> {
+    if project_path == crate::memory::GLOBAL_PROJECT_PATH {
+        return Err(CageError::SafetyBlocked(
+            "全局记忆没有单一 Git 仓库，请选择具体项目后再体检改动影响".into(),
+        ));
+    }
+    let target_root = Path::new(project_path);
+    if !target_root.is_dir() {
+        return Err(CageError::NotFound(format!("项目目录不存在: {project_path}")));
+    }
+    let canon_root = std::fs::canonicalize(target_root).unwrap_or_else(|_| target_root.to_path_buf());
+    let (label_ref, raw_changed) = collect_git_changed_files(&canon_root, base_ref, staged_only)?;
+    if raw_changed.is_empty() {
+        return Ok(empty_diff_impact_report(
+            canon_root.display().to_string(),
+            label_ref,
+            staged_only,
+        ));
+    }
     // Invalidate BOTH this project's detail cache and code-graph cache so warm `MEMORY_DETAIL_CACHE`
     // never skips `analyze_code_architecture` and causes a spurious NotFound crash (FM-6).
-    let target_root = Path::new(project_path);
-    let target_key = cache_key_for_root(target_root);
+    let target_key = cache_key_for_root(&canon_root);
     crate::memory::invalidate_project_memory_cache(&target_key);
     let detail = crate::memory::inspect_project_memory(project_path)?;
     if detail.summary.is_global {
@@ -501,29 +518,56 @@ pub fn analyze_git_diff_impact_with_options(
             "全局记忆没有单一 Git 仓库，请选择具体项目后再体检改动影响".into(),
         ));
     }
-    let root = Path::new(&detail.summary.path);
-    let (label_ref, raw_changed) = collect_git_changed_files(root, base_ref, staged_only)?;
-    if raw_changed.is_empty() {
-        let empty_msg = if staged_only {
-            "当前 Git 暂存区无改动"
-        } else {
-            "当前工作区无未提交改动"
-        };
-        return Ok(GitDiffImpactReport {
-            project_path: detail.summary.path.clone(),
-            base_ref: label_ref,
-            changed_files: vec![],
-            direct_dependents: vec![],
-            transitive_dependents: vec![],
-            affected_communities: vec![],
-            total_blast_radius: 0,
-            god_nodes_touched: 0,
-            overall_risk_level: "low".into(),
-            risk_summary: empty_msg.into(),
-            related_facts: vec![],
-            stale_doc_hints: vec![],
-        });
+    analyze_git_diff_impact_with_detail(&detail, label_ref, raw_changed, staged_only)
+}
+
+fn empty_diff_impact_report(
+    project_path: String,
+    label_ref: String,
+    staged_only: bool,
+) -> GitDiffImpactReport {
+    let empty_msg = if staged_only {
+        "当前 Git 暂存区无改动"
+    } else {
+        "当前工作区无未提交改动"
+    };
+    GitDiffImpactReport {
+        project_path,
+        base_ref: label_ref,
+        changed_files: vec![],
+        direct_dependents: vec![],
+        transitive_dependents: vec![],
+        affected_communities: vec![],
+        total_blast_radius: 0,
+        god_nodes_touched: 0,
+        overall_risk_level: "low".into(),
+        risk_summary: empty_msg.into(),
+        related_facts: vec![],
+        stale_doc_hints: vec![],
     }
+}
+
+/// Reuse an already-built `ProjectMemoryDetail` and pre-collected git diff entries (used by `ci check`
+/// so `memory` and `impact` share a single full-repo inspection and code-graph parse).
+pub(crate) fn analyze_git_diff_impact_with_detail(
+    detail: &ProjectMemoryDetail,
+    label_ref: String,
+    raw_changed: Vec<GitChangedEntry>,
+    staged_only: bool,
+) -> Result<GitDiffImpactReport> {
+    if detail.summary.is_global {
+        return Err(CageError::SafetyBlocked(
+            "全局记忆没有单一 Git 仓库，请选择具体项目后再体检改动影响".into(),
+        ));
+    }
+    if raw_changed.is_empty() {
+        return Ok(empty_diff_impact_report(
+            detail.summary.path.clone(),
+            label_ref,
+            staged_only,
+        ));
+    }
+    let root = Path::new(&detail.summary.path);
 
     let key = cache_key_for_root(root);
     let base_index = CODE_GRAPH_CACHE
@@ -843,7 +887,7 @@ pub fn analyze_git_diff_impact_with_options(
     transitive_dependents.truncate(60);
 
     Ok(GitDiffImpactReport {
-        project_path: detail.summary.path,
+        project_path: detail.summary.path.clone(),
         base_ref: label_ref,
         changed_files,
         direct_dependents,

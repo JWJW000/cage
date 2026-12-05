@@ -408,7 +408,10 @@ pub(super) fn parse_single_file(
         }
 
         // Inline developer rationale mining (# WHY:, // WHY:, // NOTE:, // INVARIANT:, // IMPORTANT:)
-        if rationales.len() < 48 {
+        if rationales.len() < 48
+            && trimmed.contains(':')
+            && (trimmed.contains("//") || trimmed.contains('#') || trimmed.contains("/*"))
+        {
             if let Some(cap) = regexes.rationale.captures(trimmed) {
                 let tag = cap.get(1).map(|m| m.as_str()).unwrap_or("NOTE").to_ascii_uppercase();
                 let body = cap.get(2).map(|m| m.as_str().trim()).unwrap_or("");
@@ -427,96 +430,114 @@ pub(super) fn parse_single_file(
 
         match ext.as_str() {
             "rs" => {
-                if let Some(cap) = regexes.rs_sym.captures(trimmed) {
-                    if let Some(m) = cap.get(1) {
-                        push_sym(m.as_str());
-                    }
-                }
-                if let Some(cap) = regexes.rs_mod.captures(trimmed) {
-                    if let Some(m) = cap.get(1) {
-                        let name = m.as_str();
-                        let cand1 = if dir.is_empty() {
-                            name.to_string()
-                        } else {
-                            format!("{dir}/{name}")
-                        };
-                        if let Some(t) = resolve_candidate(&cand1, rel_set) {
-                            push_imp(t);
+                if trimmed.starts_with("pub") {
+                    if let Some(cap) = regexes.rs_sym.captures(trimmed) {
+                        if let Some(m) = cap.get(1) {
+                            push_sym(m.as_str());
                         }
                     }
                 }
-                if let Some(cap) = regexes.rs_use_crate_tail.captures(trimmed) {
-                    if let Some(tail) = cap.get(1) {
-                        for seg in extract_rust_use_segments(tail.as_str()) {
-                            let cand = format!("{crate_src_root}/{seg}");
-                            if let Some(t) = resolve_candidate(&cand, rel_set) {
+                if trimmed.contains("mod ") && trimmed.contains(';') {
+                    if let Some(cap) = regexes.rs_mod.captures(trimmed) {
+                        if let Some(m) = cap.get(1) {
+                            let name = m.as_str();
+                            let cand1 = if dir.is_empty() {
+                                name.to_string()
+                            } else {
+                                format!("{dir}/{name}")
+                            };
+                            if let Some(t) = resolve_candidate(&cand1, rel_set) {
                                 push_imp(t);
                             }
                         }
                     }
                 }
-                if let Some(cap) = regexes.rs_use_super_tail.captures(trimmed) {
-                    if let Some(tail) = cap.get(1) {
-                        let parent_dir = dir.rsplit_once('/').map(|(p, _)| p).unwrap_or(dir);
-                        for seg in extract_rust_use_segments(tail.as_str()) {
-                            let cand1 = join_normalized(dir, &seg);
-                            let cand2 = join_normalized(parent_dir, &seg);
-                            if let Some(t) = resolve_candidate(&cand1, rel_set)
-                                .or_else(|| resolve_candidate(&cand2, rel_set))
-                            {
-                                push_imp(t);
+                let has_colons = trimmed.contains("::");
+                if has_colons && trimmed.contains("crate::") && trimmed.contains("use") {
+                    if let Some(cap) = regexes.rs_use_crate_tail.captures(trimmed) {
+                        if let Some(tail) = cap.get(1) {
+                            for seg in extract_rust_use_segments(tail.as_str()) {
+                                let cand = format!("{crate_src_root}/{seg}");
+                                if let Some(t) = resolve_candidate(&cand, rel_set) {
+                                    push_imp(t);
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_colons && trimmed.contains("super::") && trimmed.contains("use") {
+                    if let Some(cap) = regexes.rs_use_super_tail.captures(trimmed) {
+                        if let Some(tail) = cap.get(1) {
+                            let parent_dir = dir.rsplit_once('/').map(|(p, _)| p).unwrap_or(dir);
+                            for seg in extract_rust_use_segments(tail.as_str()) {
+                                let cand1 = join_normalized(dir, &seg);
+                                let cand2 = join_normalized(parent_dir, &seg);
+                                if let Some(t) = resolve_candidate(&cand1, rel_set)
+                                    .or_else(|| resolve_candidate(&cand2, rel_set))
+                                {
+                                    push_imp(t);
+                                }
                             }
                         }
                     }
                 }
                 // Cross-crate workspace imports (`use cage_core::memory::...` or `use cage_core::{guard, cost};`)
-                if let Some(cap) = regexes.rs_use_ext.captures(trimmed) {
-                    if let (Some(c_ident), Some(tail)) = (cap.get(1), cap.get(2)) {
-                        if let Some(ws_src) = rust_crates.get(c_ident.as_str()) {
-                            let mut resolved_any = false;
-                            for seg in extract_rust_use_segments(tail.as_str()) {
-                                let cand = format!("{ws_src}/{seg}");
-                                if let Some(t) = resolve_candidate(&cand, rel_set) {
-                                    push_imp(t);
-                                    resolved_any = true;
+                if has_colons && (trimmed.starts_with("use") || trimmed.starts_with("pub")) {
+                    if let Some(cap) = regexes.rs_use_ext.captures(trimmed) {
+                        if let (Some(c_ident), Some(tail)) = (cap.get(1), cap.get(2)) {
+                            if let Some(ws_src) = rust_crates.get(c_ident.as_str()) {
+                                let mut resolved_any = false;
+                                for seg in extract_rust_use_segments(tail.as_str()) {
+                                    let cand = format!("{ws_src}/{seg}");
+                                    if let Some(t) = resolve_candidate(&cand, rel_set) {
+                                        push_imp(t);
+                                        resolved_any = true;
+                                    }
                                 }
-                            }
-                            if !resolved_any {
-                                if let Some(lib_rs) = resolve_candidate(&format!("{ws_src}/lib.rs"), rel_set) {
-                                    push_imp(lib_rs);
+                                if !resolved_any {
+                                    if let Some(lib_rs) =
+                                        resolve_candidate(&format!("{ws_src}/lib.rs"), rel_set)
+                                    {
+                                        push_imp(lib_rs);
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 // Inline qualified path calls like `crate::memory_graph::...` or `cage_core::guard::...`
-                for cap in regexes.rs_qual_call.captures_iter(trimmed) {
-                    let Some(prefix) = cap.get(1).map(|m| m.as_str()) else {
-                        continue;
-                    };
-                    let Some(seg) = cap.get(2).map(|m| m.as_str()) else {
-                        continue;
-                    };
-                    if prefix == "crate" {
-                        let cand = format!("{crate_src_root}/{seg}");
-                        if let Some(t) = resolve_candidate(&cand, rel_set) {
-                            push_imp(t);
-                        }
-                    } else if let Some(ws_src) = rust_crates.get(prefix) {
-                        let cand = format!("{ws_src}/{seg}");
-                        if let Some(t) = resolve_candidate(&cand, rel_set) {
-                            push_imp(t);
+                if has_colons {
+                    for cap in regexes.rs_qual_call.captures_iter(trimmed) {
+                        let Some(prefix) = cap.get(1).map(|m| m.as_str()) else {
+                            continue;
+                        };
+                        let Some(seg) = cap.get(2).map(|m| m.as_str()) else {
+                            continue;
+                        };
+                        if prefix == "crate" {
+                            let cand = format!("{crate_src_root}/{seg}");
+                            if let Some(t) = resolve_candidate(&cand, rel_set) {
+                                push_imp(t);
+                            }
+                        } else if let Some(ws_src) = rust_crates.get(prefix) {
+                            let cand = format!("{ws_src}/{seg}");
+                            if let Some(t) = resolve_candidate(&cand, rel_set) {
+                                push_imp(t);
+                            }
                         }
                     }
                 }
             }
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "vue" | "svelte" => {
-                if let Some(cap) = regexes.ts_sym.captures(trimmed) {
-                    if let Some(m) = cap.get(1) {
-                        push_sym(m.as_str());
+                if trimmed.starts_with("export") {
+                    if let Some(cap) = regexes.ts_sym.captures(trimmed) {
+                        if let Some(m) = cap.get(1) {
+                            push_sym(m.as_str());
+                        }
                     }
                 }
-                if let Some(cap) = regexes.ts_import.captures(trimmed) {
+                if trimmed.contains("from") || trimmed.contains("require(") {
+                    if let Some(cap) = regexes.ts_import.captures(trimmed) {
                     if let Some(m) = cap.get(1).or_else(|| cap.get(2)) {
                         let spec = m.as_str();
                         if spec.starts_with('.') {
@@ -554,6 +575,7 @@ pub(super) fn parse_single_file(
                             }
                         }
                     }
+                }
                 }
             }
             "py" => {

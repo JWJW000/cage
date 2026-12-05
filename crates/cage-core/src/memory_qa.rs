@@ -330,9 +330,17 @@ pub fn query_project_memory(
     }
 
     let t0 = Instant::now();
-    let mut raw_docs = collect_all_raw_docs_for_project(project_path)?;
-    // Fetch cached project detail ONCE (reused for Graphify topology injection & AI anchor)
-    let detail_anchor = inspect_project_memory(project_path).ok();
+    let (raw_docs_res, detail_anchor) = std::thread::scope(|s| {
+        let h_docs = s.spawn(|| collect_all_raw_docs_for_project(project_path));
+        let h_detail = s.spawn(|| inspect_project_memory(project_path).ok());
+        (
+            h_docs
+                .join()
+                .unwrap_or_else(|_| collect_all_raw_docs_for_project(project_path)),
+            h_detail.join().ok().flatten(),
+        )
+    });
+    let mut raw_docs = raw_docs_res?;
     if let Some(ref detail) = detail_anchor {
         if detail.architecture.is_some() {
             let report_md = crate::memory_graph::render_graph_report_markdown_for_qa(detail);

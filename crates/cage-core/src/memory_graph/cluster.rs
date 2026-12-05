@@ -108,9 +108,48 @@ pub(super) fn analyze_code_architecture_inner(
     let mut rationales: Vec<InlineRationale> = Vec::new();
     let mut parsed_files: Vec<ParsedCodeFile> =
         Vec::with_capacity(candidates.len() + virtual_targets.len());
-    for rel in candidates {
-        if let Some(pf) = parse_single_file(rel, &parse_ctx, &mut rationales) {
-            parsed_files.push(pf);
+    if candidates.len() >= 16 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(candidates.len());
+        let chunk_size = candidates.len().div_ceil(workers);
+        let ctx_ref = &parse_ctx;
+        let chunk_results: Vec<(Vec<ParsedCodeFile>, Vec<InlineRationale>)> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = candidates
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        s.spawn(move || {
+                            let mut local_files = Vec::with_capacity(chunk.len());
+                            let mut local_rat = Vec::new();
+                            for &rel in chunk {
+                                if let Some(pf) = parse_single_file(rel, ctx_ref, &mut local_rat) {
+                                    local_files.push(pf);
+                                }
+                            }
+                            (local_files, local_rat)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+        for (files, rats) in chunk_results {
+            parsed_files.extend(files);
+            if rationales.len() < 48 {
+                let rem = 48 - rationales.len();
+                rationales.extend(rats.into_iter().take(rem));
+            }
+        }
+    } else {
+        for rel in candidates {
+            if let Some(pf) = parse_single_file(rel, &parse_ctx, &mut rationales) {
+                parsed_files.push(pf);
+            }
         }
     }
     if !virtual_targets.is_empty() {
@@ -219,6 +258,26 @@ pub(super) fn analyze_code_architecture_inner(
     // Count memory-fact mentions per file and per community prefix
     let mut file_doc_mentions: HashMap<String, usize> = HashMap::new();
     let mut comm_doc_facts: HashMap<String, HashSet<String>> = HashMap::new();
+    let unique_comm_lc: Vec<(&String, String)> = {
+        let mut seen_c: HashSet<&str> = HashSet::new();
+        labels
+            .values()
+            .filter(|c| seen_c.insert(c.as_str()))
+            .map(|c| (c, c.to_ascii_lowercase()))
+            .collect()
+    };
+    let file_long_syms: Vec<(&String, &String, Vec<&str>)> = labels
+        .iter()
+        .filter_map(|(p, c)| {
+            let syms: Vec<&str> = file_symbols
+                .get(p)?
+                .iter()
+                .filter(|s| s.len() >= 6)
+                .map(String::as_str)
+                .collect();
+            (!syms.is_empty()).then_some((p, c, syms))
+        })
+        .collect();
     for fact in facts.iter().filter(|f| !f.dismissed) {
         for pc in &fact.referenced_paths {
             let norm = pc.path.strip_prefix("./").unwrap_or(&pc.path).trim_end_matches('/');
@@ -242,15 +301,15 @@ pub(super) fn analyze_code_architecture_inner(
         }
         // Also check direct community label or symbol mentions in fact prose
         let detail_lc = fact.detail.to_ascii_lowercase();
-        for (p, c) in &labels {
-            if detail_lc.contains(&c.to_ascii_lowercase()) {
-                comm_doc_facts.entry(c.clone()).or_default().insert(fact.id.clone());
+        for (c, c_lc) in &unique_comm_lc {
+            if detail_lc.contains(c_lc.as_str()) {
+                comm_doc_facts.entry((*c).clone()).or_default().insert(fact.id.clone());
             }
-            if let Some(syms) = file_symbols.get(p) {
-                if syms.iter().any(|s| s.len() >= 6 && fact.detail.contains(s.as_str())) {
-                    *file_doc_mentions.entry(p.clone()).or_insert(0) += 1;
-                    comm_doc_facts.entry(c.clone()).or_default().insert(fact.id.clone());
-                }
+        }
+        for (p, c, syms) in &file_long_syms {
+            if syms.iter().any(|s| fact.detail.contains(*s)) {
+                *file_doc_mentions.entry((*p).clone()).or_insert(0) += 1;
+                comm_doc_facts.entry((*c).clone()).or_default().insert(fact.id.clone());
             }
         }
     }

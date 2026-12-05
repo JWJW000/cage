@@ -10,7 +10,9 @@ pub use cluster::analyze_code_architecture;
 pub use impact::{
     analyze_git_diff_impact, analyze_git_diff_impact_with_options, trace_code_impact,
 };
-pub(crate) use impact::find_direct_dependency_pair;
+pub(crate) use impact::{
+    analyze_git_diff_impact_with_detail, collect_git_changed_files, find_direct_dependency_pair,
+};
 pub use report::{render_diff_impact_markdown, render_graph_report_markdown};
 pub(crate) use report::render_graph_report_markdown_for_qa;
 

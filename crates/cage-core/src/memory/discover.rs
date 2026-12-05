@@ -364,29 +364,40 @@ fn inspect_project_memory_with_mode(
     let is_git = root.join(".git").exists();
     let include_detail_git = !summary_only;
 
-    let (truth, mut raw_docs) = std::thread::scope(|s| {
+    let home = dirs::home_dir();
+    let home_ref = home.as_deref();
+    let name_ref = name.as_str();
+    let path_ref = path_str.as_str();
+
+    let (truth, raw_docs, mut timeline, git_timeline) = std::thread::scope(|s| {
         let h_truth = s.spawn(|| build_repo_truth_with_options(root, is_git, include_detail_git));
-        let h_docs = s.spawn(|| collect_repo_memory_docs(root));
-        (
-            h_truth
-                .join()
-                .unwrap_or_else(|_| build_repo_truth_with_options(root, is_git, include_detail_git)),
-            h_docs.join().unwrap_or_default(),
-        )
-    });
-    let mut timeline = Vec::new();
-
-    if let Some(home) = dirs::home_dir() {
-        collect_claude_project_memory(&home, root, &mut raw_docs, &mut timeline, include_deep_sources);
-
-        if include_deep_sources {
-            collect_codex_memories_and_threads(&home, &name, &path_str, &mut raw_docs, &mut timeline);
-            collect_antigravity_memories(&home, &path_str, &mut raw_docs, &mut timeline);
-            if is_git {
-                collect_git_memory_timeline(root, &mut timeline);
+        let h_docs = s.spawn(move || {
+            let mut docs = collect_repo_memory_docs(root);
+            let mut tl = Vec::new();
+            if let Some(h) = home_ref {
+                collect_claude_project_memory(h, root, &mut docs, &mut tl, include_deep_sources);
+                if include_deep_sources {
+                    collect_codex_memories_and_threads(h, name_ref, path_ref, &mut docs, &mut tl);
+                    collect_antigravity_memories(h, path_ref, &mut docs, &mut tl);
+                }
             }
-        }
-    }
+            (docs, tl)
+        });
+        let h_git_tl = s.spawn(move || {
+            let mut tl = Vec::new();
+            if home_ref.is_some() && include_deep_sources && is_git {
+                collect_git_memory_timeline(root, &mut tl);
+            }
+            tl
+        });
+        let truth = h_truth
+            .join()
+            .unwrap_or_else(|_| build_repo_truth_with_options(root, is_git, include_detail_git));
+        let (docs, tl) = h_docs.join().unwrap_or_default();
+        let git_tl = h_git_tl.join().unwrap_or_default();
+        (truth, docs, tl, git_tl)
+    });
+    timeline.extend(git_timeline);
 
     assemble_project_detail(AssembleProjectInput {
         project_path: &path_str,

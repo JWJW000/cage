@@ -1,7 +1,7 @@
 import { useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../../demoLoader";
-import { IS_DEMO, IS_TAURI } from "../../lib/demoDlp";
+import { IS_DEMO, IS_TAURI, downloadTextFile } from "../../lib/demoDlp";
 import type {
   SandboxProfile,
   SessionExportResult,
@@ -418,15 +418,7 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
           format === "html"
             ? `<!doctype html><html><head><meta charset="utf-8"><title>Cage 会话导出</title></head><body><h1>会话回放导出</h1><p>脱敏：${redact ? "是" : "否"}</p></body></html>`
             : `# Cage 会话回放导出\n\n- 脱敏：${redact ? "是" : "否"}\n- 路径匿名：${anonymizePaths ? "是" : "否"}\n`;
-        const blob = new Blob([content], { type: mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        downloadTextFile(filename, content, mime);
         showToast(`已导出 ${filename}`);
         return;
       }

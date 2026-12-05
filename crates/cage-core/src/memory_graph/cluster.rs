@@ -255,7 +255,6 @@ pub(super) fn analyze_code_architecture_inner(
         }
     }
 
-    // Count memory-fact mentions per file and per community prefix
     let mut file_doc_mentions: HashMap<String, usize> = HashMap::new();
     let mut comm_doc_facts: HashMap<String, HashSet<String>> = HashMap::new();
     let unique_comm_lc: Vec<(&String, String)> = {
@@ -299,7 +298,6 @@ pub(super) fn analyze_code_architecture_inner(
                 }
             }
         }
-        // Also check direct community label or symbol mentions in fact prose
         let detail_lc = fact.detail.to_ascii_lowercase();
         for (c, c_lc) in &unique_comm_lc {
             if detail_lc.contains(c_lc.as_str()) {

@@ -112,7 +112,6 @@ export function MainApp({
   const [approvalBridge, setApprovalBridge] = useState<ApprovalBridgeHealth | null>(null);
   const [loopAlerts, setLoopAlerts] = useState<LoopAlert[]>([]);
 
-  // Project Memory state
   const [selectedProjectPath, setSelectedProjectPath] = useState<string>("");
   const [memoryDetail, setMemoryDetail] = useState<ProjectMemoryDetail | null>(null);
   const [memoryLoading, setMemoryLoading] = useState(false);
@@ -183,7 +182,6 @@ export function MainApp({
   const [gitHookStatus, setGitHookStatus] = useState<MemoryGitHookStatus | null>(null);
   const [togglingGitHook, setTogglingGitHook] = useState(false);
 
-  // Warm lazy-split view chunks during browser idle time so initial paint stays crisp
   useEffect(() => {
     const win = window as unknown as {
       requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
@@ -197,7 +195,6 @@ export function MainApp({
     return () => window.clearTimeout(t);
   }, []);
 
-  // Lazy-hydrate demo fixtures ONLY in `?demo=1` preview mode
   useEffect(() => {
     if (!IS_DEMO) return;
     let active = true;
@@ -376,8 +373,6 @@ export function MainApp({
     },
     [showToast]
   );
-
-  // Load built-in LLM presets & terminals once in Tauri runtime (MCP gateway is loaded lazily on tab entry)
 
   const {
     handlePinFact,

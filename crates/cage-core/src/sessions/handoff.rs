@@ -1,6 +1,5 @@
 use super::{ResumePlan, SessionHandoffReport};
 use crate::{CageError, Result};
-use serde_json::Value;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -65,31 +64,6 @@ fn normalize_target_agent(raw: &str) -> &'static str {
         "opencode" => "opencode",
         _ => "generic",
     }
-}
-
-pub(super) fn unwrap_opencode_model_name(v: &Value) -> Option<String> {
-    if let Some(s) = v.as_str() {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            return None;
-        }
-        if trimmed.starts_with('{') {
-            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
-                return unwrap_opencode_model_name(&parsed);
-            }
-        }
-        return Some(trimmed.to_string());
-    }
-    if let Some(obj) = v.as_object() {
-        for key in ["id", "model", "name"] {
-            if let Some(s) = obj.get(key).and_then(|x| x.as_str()).map(str::trim) {
-                if !s.is_empty() {
-                    return Some(s.to_string());
-                }
-            }
-        }
-    }
-    None
 }
 
 fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>) {
@@ -182,7 +156,7 @@ fn path_has_symlink_component(root: &Path, target: &Path) -> bool {
     false
 }
 
-pub(super) fn common_dir_owns_linked_worktree(common_canon: &Path, repo_canon: &Path) -> bool {
+fn common_dir_owns_linked_worktree(common_canon: &Path, repo_canon: &Path) -> bool {
     let worktrees_dir = common_canon.join("worktrees");
     let Ok(wt_meta) = fs::symlink_metadata(&worktrees_dir) else {
         return false;

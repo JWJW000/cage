@@ -1012,7 +1012,6 @@ mod tests {
 
     #[test]
     fn phase8_ports_classification_ipv6_and_truncated_lsof_hardening() {
-        // H6: broad substring false positives & precedence fixes
         assert_eq!(
             classify_process_with_sys("remotepairingd", "/usr/libexec/remotepairingd", 5000, true),
             ("macOS System".into(), false)
@@ -1042,7 +1041,6 @@ mod tests {
             ("Go".into(), true)
         );
 
-        // M6: unbracketed IPv6 without port rejected; remote arrow stripped
         assert_eq!(parse_host_port("::1"), None);
         assert_eq!(parse_host_port("fe80::2000"), None);
         assert_eq!(parse_host_port("[::1]:8080"), Some(("[::1]".into(), 8080)));
@@ -1051,7 +1049,6 @@ mod tests {
             Some(("127.0.0.1".into(), 3000))
         );
 
-        // M6: trailing partial line discarded on truncation
         let mut partial = b"p12345\ncnode\nn127.0.0.1:3000\np987".to_vec();
         truncate_incomplete_trailing_line(&mut partial);
         assert_eq!(String::from_utf8(partial).unwrap(), "p12345\ncnode\nn127.0.0.1:3000\n");

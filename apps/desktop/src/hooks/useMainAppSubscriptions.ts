@@ -114,7 +114,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
       .catch(() => {});
   }, [setAvailableTerminals, setLlmPresets]);
 
-  // Initial load + visibility-aware 20s background polling (pauses when hidden to tray)
   useEffect(() => {
     if (IS_DEMO) return;
     refresh(false, false);
@@ -135,7 +134,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     };
   }, [refresh]);
 
-  // Real-time Tauri event listeners for attention alerts and DLP guard events
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
     let unsubs: Array<() => void> = [];
@@ -247,7 +245,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     return () => window.clearTimeout(t);
   }, [handleCheckUpdate]);
 
-  // Load selected project memory & git hook status whenever switching to MemoryView or picking a project
   useEffect(() => {
     let cancelled = false;
     if (view === "memory" && selectedProjectPath) {
@@ -271,7 +268,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     };
   }, [view, selectedProjectPath, loadProjectMemory, setGitHookStatus]);
 
-  // Poll live sessions across ALL views when visible (initial load comes from get_dashboard_bundle)
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
     const pollSessions = () => {
@@ -285,7 +281,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     return () => window.clearInterval(timer);
   }, [setLiveSessions]);
 
-  // Load view-specific telemetry (doctor, tool trace, cache waste, Cage MCP, gateway, CLI path)
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
     let cancelled = false;
@@ -363,7 +358,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     setCageCliPath,
   ]);
 
-  // Listen for popover deep-link navigation events (supports "view" or "view:subTab")
   useEffect(() => {
     if (IS_DEMO || !IS_TAURI) return;
     let unsub: (() => void) | null = null;
@@ -412,7 +406,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     setView,
   ]);
 
-  // Global macOS keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;

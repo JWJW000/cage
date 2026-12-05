@@ -1,4 +1,3 @@
-use super::handoff::unwrap_opencode_model_name;
 use super::LiveAgentSession;
 use crate::config::CageConfig;
 use crate::cost::lookup_model_rates_with_config;
@@ -13,6 +12,33 @@ use std::time::UNIX_EPOCH;
 
 const MAX_SESSION_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SESSION_LINE_BYTES: usize = 2 * 1024 * 1024;
+const SESSION_HEAD_BYTES: u64 = 8_192;
+const SESSION_TAIL_BYTES: u64 = 160_000;
+
+pub(super) fn unwrap_opencode_model_name(v: &Value) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with('{') {
+            if let Ok(parsed) = serde_json::from_str::<Value>(trimmed) {
+                return unwrap_opencode_model_name(&parsed);
+            }
+        }
+        return Some(trimmed.to_string());
+    }
+    if let Some(obj) = v.as_object() {
+        for key in ["id", "model", "name"] {
+            if let Some(s) = obj.get(key).and_then(|x| x.as_str()).map(str::trim) {
+                if !s.is_empty() {
+                    return Some(s.to_string());
+                }
+            }
+        }
+    }
+    None
+}
 
 fn infer_context_limit(model: Option<&str>) -> u64 {
     let m = model.unwrap_or("").to_ascii_lowercase();
@@ -143,7 +169,7 @@ struct CachedSessionFile {
     awaiting_tool: bool,
 }
 
-pub(super) fn config_pricing_fingerprint(cfg: &CageConfig) -> u64 {
+fn config_pricing_fingerprint(cfg: &CageConfig) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     cfg.disable_cache_discount.hash(&mut h);
@@ -354,7 +380,7 @@ pub(super) fn parse_claude_session_file(
     } else {
         had_skipped_line = true;
         drop(file);
-        let text = read_head_and_tail_utf8(path, 8_192, 160_000)?;
+        let text = read_head_and_tail_utf8(path, SESSION_HEAD_BYTES, SESSION_TAIL_BYTES)?;
         for line in text.lines() {
             process_line(line);
         }
@@ -478,7 +504,7 @@ pub(super) fn parse_codex_session_file(
         }
     }
 
-    let text = read_head_and_tail_utf8(path, 8_192, 160_000)?;
+    let text = read_head_and_tail_utf8(path, SESSION_HEAD_BYTES, SESSION_TAIL_BYTES)?;
     let mut session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -638,9 +664,7 @@ pub(super) fn parse_codex_session_file(
         cwd = "unknown".into();
     }
 
-    // If the file exceeded the head+tail window, `last_ts` can come from the 8 KB head when
-    // the trailing JSONL line itself is >160 KB; fall back to `mtime` in that truncated case.
-    let effective_last = if file_len > 8_192 + 160_000 {
+    let effective_last = if file_len > SESSION_HEAD_BYTES + SESSION_TAIL_BYTES {
         last_ts.map(|ts| ts.max(mtime)).unwrap_or(mtime)
     } else {
         last_ts.unwrap_or(mtime)

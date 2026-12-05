@@ -67,8 +67,6 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
     }
   }, [showToast]);
 
-  // Runtime actions
-
   const handleKillPort = useCallback(
     async (port: number, dryRun: boolean, force: boolean) => {
       if (IS_DEMO) {
@@ -321,8 +319,6 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
     },
     [showToast]
   );
-
-  // MCP actions
 
   const handleFocusSession = useCallback(
     async (s: LiveAgentSession) => {

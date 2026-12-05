@@ -5,6 +5,18 @@ export const IS_DEMO =
   typeof window !== "undefined" &&
   new URLSearchParams(window.location.search).get("demo") === "1";
 
+export function downloadTextFile(filename: string, content: string, mime: string): void {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
 export const isGlobalMemoryPath = (p?: string | null): boolean =>
   p === "__cage_global_memory__" || p === "__global__";
 

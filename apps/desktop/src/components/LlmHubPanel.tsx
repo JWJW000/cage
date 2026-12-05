@@ -69,7 +69,6 @@ export function LlmHubPanel({
   const [testingTarget, setTestingTarget] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, LlmTestResult>>({});
 
-  // Modals: Preset Picker & Magpie-style Local Import
   const [presetModalOpen, setPresetModalOpen] = useState(false);
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [scanningLocal, setScanningLocal] = useState(false);
@@ -78,7 +77,6 @@ export function LlmHubPanel({
   const [selectedPicks, setSelectedPicks] = useState<Record<string, "add" | "replace">>({});
   const [showSkippedBySource, setShowSkippedBySource] = useState<Record<string, boolean>>({});
 
-  // Keep selectedId valid when providers change
   useEffect(() => {
     if (hub.providers.length === 0) {
       if (selectedId) setSelectedId("");
@@ -89,7 +87,6 @@ export function LlmHubPanel({
     }
   }, [hub.providers, selectedId]);
 
-  // Esc closes open modals via LIFO escape stack
   useEscapeLayer(presetModalOpen || importModalOpen, ESCAPE_PRIORITY.MODAL, () => {
     setPresetModalOpen(false);
     setImportModalOpen(false);
@@ -341,7 +338,6 @@ export function LlmHubPanel({
 
   return (
     <div className="llm-hub-wrap">
-      {/* Top Action & Role Routing Card */}
       <div className="card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div
           style={{
@@ -377,7 +373,6 @@ export function LlmHubPanel({
           </div>
         </div>
 
-        {/* 3-Role Routing Bar */}
         <div className="llm-routing-grid">
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
             <span className="muted" style={{ fontSize: 11.5 }}>
@@ -423,7 +418,6 @@ export function LlmHubPanel({
         </div>
       </div>
 
-      {/* Master-Detail Main Workspace */}
       {hub.providers.length === 0 ? (
         <div
           className="card"
@@ -449,7 +443,6 @@ export function LlmHubPanel({
         </div>
       ) : (
         <div className="llm-master-detail">
-          {/* Left Provider List */}
           <div className="llm-sidebar-card">
             <div style={{ position: "relative" }}>
               <Search
@@ -524,7 +517,6 @@ export function LlmHubPanel({
             </div>
           </div>
 
-          {/* Right Active Provider Detail Editor */}
           {activeProvider && (
             <LlmProviderDetailPane
               hub={hub}

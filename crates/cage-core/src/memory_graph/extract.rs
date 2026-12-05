@@ -481,7 +481,6 @@ pub(super) fn parse_single_file(
                         }
                     }
                 }
-                // Cross-crate workspace imports (`use cage_core::memory::...` or `use cage_core::{guard, cost};`)
                 if has_colons && (trimmed.starts_with("use") || trimmed.starts_with("pub")) {
                     if let Some(cap) = regexes.rs_use_ext.captures(trimmed) {
                         if let (Some(c_ident), Some(tail)) = (cap.get(1), cap.get(2)) {
@@ -505,7 +504,6 @@ pub(super) fn parse_single_file(
                         }
                     }
                 }
-                // Inline qualified path calls like `crate::memory_graph::...` or `cage_core::guard::...`
                 if has_colons {
                     for cap in regexes.rs_qual_call.captures_iter(trimmed) {
                         let Some(prefix) = cap.get(1).map(|m| m.as_str()) else {

@@ -1,6 +1,5 @@
-use super::handoff::{
-    add_cage_git_exclude_if_applicable, parse_porcelain_touched_path, unwrap_opencode_model_name,
-};
+use super::handoff::{add_cage_git_exclude_if_applicable, parse_porcelain_touched_path};
+use super::parsers::unwrap_opencode_model_name;
 use super::*;
 use crate::attention::{AttentionEvent, AttentionKind};
 use chrono::Utc;
@@ -478,7 +477,6 @@ use std::process::Command;
 
     #[test]
     fn phase8_sessions_agent_classifier_porcelain_exclude_codex_and_approval_hardening() {
-        // C3: Claude Desktop helpers & arbitrary CLI tools referencing agent names must NOT match
         assert!(classify_running_agent_argv(
             "Claude Helper (Renderer)",
             &[
@@ -496,19 +494,15 @@ use std::process::Command;
             Some(("claude", "Claude Code"))
         );
 
-        // H4: porcelain parser safely rejects multibyte/branch headers without panicking
         assert_eq!(parse_porcelain_touched_path(" M src/main.rs"), Some("src/main.rs"));
         assert_eq!(parse_porcelain_touched_path("## main...origin/main"), None);
         assert_eq!(parse_porcelain_touched_path("中文文件"), None);
 
-        // M4: OpenCode JSON model unwrapping
         assert_eq!(
             unwrap_opencode_model_name(&serde_json::json!(r#"{"id":"claude-sonnet-4-5"}"#)).as_deref(),
             Some("claude-sonnet-4-5")
         );
 
-        // M3 & M5: approval overlay keeps newest message & does not cross-contaminate same-basename repos;
-        // Codex split-legacy total_token_usage computes uncached cost & cache_hit_pct accurately
         let base = std::env::temp_dir().join(format!("cage_sess_p8_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let now = Utc::now();
@@ -585,7 +579,6 @@ use std::process::Command;
         assert_eq!(work_api.cache_hit_pct, 90);
         assert!(work_api.session_cost_usd > 0.0);
 
-        // H5: crafted .git file pointing to external fake git dir without worktree ownership MUST NOT write info/exclude
         let outside_git = base.join("outside_git");
         let fake_repo = base.join("fake_repo");
         fs::create_dir_all(outside_git.join("objects")).unwrap();

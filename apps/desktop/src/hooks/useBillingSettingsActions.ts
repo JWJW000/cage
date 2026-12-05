@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, type Dispatch, type SetStateAction, type MutableRefObject } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../demoLoader";
-import { IS_DEMO, IS_TAURI } from "../lib/demoDlp";
+import { IS_DEMO, IS_TAURI, downloadTextFile } from "../lib/demoDlp";
 import type { ToastMsg } from "../lib/viewRegistry";
 import { fmtBytes } from "../utils";
 import type {
@@ -157,8 +157,6 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     [showToast]
   );
 
-  // Silent non-blocking update check 4 seconds after launch
-
   const handleCopy = useCallback(
     async (text: string, label: string) => {
       try {
@@ -235,8 +233,6 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     [costWindow, showToast]
   );
 
-  // Config updates: instant local UI update + 350ms debounced IPC write with sequence guard
-
   const handleSaveConfig = useCallback(
     (next: CageConfig) => {
       const seq = ++configWriteSeqRef.current;
@@ -294,8 +290,6 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       setRefreshing(false);
     }
   }, [showToast]);
-
-  // Project Memory actions
 
   const handleInstallCli = useCallback(async () => {
     if (IS_DEMO) {
@@ -617,15 +611,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
           format === "html"
             ? `<!doctype html><html><head><meta charset="utf-8"><title>Cage 周报</title></head><body><h1>Cage 安全与 AI 成本周报 · 近 ${days} 天</h1><p>总消耗 ¥482.50 · 高危审计 1 · 记忆均分 92/100</p></body></html>`
             : `# Cage 安全与 AI 成本周报 · 近 ${days} 天\n\n- 总消耗：**¥482.50**\n- 安全态势：高危 1 · 护栏拦截 4\n`;
-        const blob = new Blob([content], { type: mime });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(url);
+        downloadTextFile(filename, content, mime);
         showToast(`已导出 ${filename}`);
         return;
       }

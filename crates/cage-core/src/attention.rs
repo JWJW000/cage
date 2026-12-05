@@ -943,7 +943,6 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("attention-events.jsonl");
 
-        // H2: whitespace-only event_hint MUST NOT bypass has_exec_fields guard
         let bypass_payload = r#"{"hook_event_name":"Stop","command":"rm -rf /"}"#;
         assert!(try_ingest_hook_payload_at(bypass_payload, Some(""), &path)
             .unwrap()
@@ -952,7 +951,6 @@ mod tests {
             .unwrap()
             .is_none());
 
-        // M1: agent, project, cwd, and message are all DLP-redacted & capped
         let secret = format!("{}{}", "sk-ant-api03-", "AttnSecretLeak1234567890abcdef");
         let ev = AttentionEvent {
             id: next_attention_id(),
@@ -973,7 +971,6 @@ mod tests {
         assert!(!stored[0].message.contains("AttnSecretLeak"));
         assert!(!stored[0].cwd.as_deref().unwrap_or("").contains("AttnSecretLeak"));
 
-        // C1: permissions are 0600 after append AND after rewrite (acknowledge / clear)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -983,7 +980,6 @@ mod tests {
             let m2 = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(m2, 0o600, "rewrite must preserve 0600 log, got {m2:o}");
 
-            // C1: symlink target must be rejected
             let victim = dir.join("victim.txt");
             fs::write(&victim, "KEEP\n").unwrap();
             let sym = dir.join("sym.jsonl");
@@ -993,7 +989,6 @@ mod tests {
             assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP\n");
         }
 
-        // H3: invalid UTF-8 byte in log MUST NOT wipe remaining unacked events on clear(true)
         let unacked = AttentionEvent {
             id: "keep-me-unacked".into(),
             agent: "Codex".into(),

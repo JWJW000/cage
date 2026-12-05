@@ -1029,7 +1029,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
               via: target,
             },
             {
-              path: "crates/cage-core/src/mcp_server.rs",
+              path: "crates/cage-core/src/mcp_server/mod.rs",
               community_label: "crates/cage-core",
               hop: 1,
               in_degree: 2,
@@ -1052,12 +1052,12 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
               hop: 2,
               in_degree: 0,
               symbols: ["main"],
-              via: "crates/cage-core/src/mcp_server.rs",
+              via: "crates/cage-core/src/mcp_server/mod.rs",
             },
           ],
           direct_dependencies: [
             {
-              path: "crates/cage-core/src/memory_graph.rs",
+              path: "crates/cage-core/src/memory_graph/mod.rs",
               community_label: "crates/cage-core",
               hop: 1,
               in_degree: 4,

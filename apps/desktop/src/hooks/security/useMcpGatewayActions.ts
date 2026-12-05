@@ -464,8 +464,6 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
     [refresh, showToast]
   );
 
-  // Guard & Cleaner actions
-
   const handleScanSkillsSecurity = useCallback(async () => {
     if (IS_DEMO) {
       const mod = await loadDemoData();

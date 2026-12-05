@@ -945,7 +945,6 @@ mod tests {
 
     #[test]
     fn phase8_orphans_rejects_tautology_false_positives_and_handles_spaces_in_argv0() {
-        // Non-browser ppid=1 daemons mentioning puppeteer/ms-playwright/chromedriver/language_server_ in args
         assert_eq!(
             is_orphan_process_candidate(41001, 1, "postgres", "postgres -D /Users/dev/puppeteer/data"),
             None
@@ -966,7 +965,6 @@ mod tests {
             is_orphan_process_candidate(41005, 1, "vim", "vim /Users/dev/codex/app-server.rs"),
             None
         );
-        // Space in path for explicit argv0 must preserve basename
         assert_eq!(
             is_orphan_process_candidate_detailed(
                 41006,
@@ -978,8 +976,6 @@ mod tests {
             ),
             Some("MCP Server")
         );
-        // Script runtime invoking explicit headless driver token is detected,
-        // while a script merely living under a directory named chrome-headless-shell is NOT.
         assert_eq!(
             is_orphan_process_candidate(
                 41007,

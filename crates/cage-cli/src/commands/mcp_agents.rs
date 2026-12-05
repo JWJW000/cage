@@ -586,7 +586,6 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             LlmCommands::List { json } => {
                 let cfg = load_config();
                 if json {
-                    // Never print raw API keys, auth headers, or URL credentials to stdout
                     let masked = cfg.llm_hub.masked_for_output();
                     print_json(&masked);
                 } else if cfg.llm_hub.providers.is_empty() {

@@ -196,16 +196,16 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         let eff_json = sub_json || json;
 
                         if dry_run {
-                            match dry_run_worktree_create(
-                                &repo_dir,
-                                &branch,
-                                base.as_deref(),
+                            match dry_run_worktree_create(&WorktreeDryRunPlan {
+                                repo_dir: &repo_dir,
+                                branch: &branch,
+                                base: base.as_deref(),
                                 copy_env,
                                 allocate_port,
                                 link_deps,
-                                eff_agent.as_deref(),
-                                eff_terminal.as_deref(),
-                            ) {
+                                agent: eff_agent.as_deref(),
+                                terminal: eff_terminal.as_deref(),
+                            }) {
                                 Ok(res) => {
                                     if eff_json {
                                         let mut val = serde_json::to_value(&res).unwrap_or_else(|e| {
@@ -513,17 +513,28 @@ fn validate_git_ref_cli(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dry_run_worktree_create(
-    repo_dir: &std::path::Path,
-    branch: &str,
-    base: Option<&str>,
+struct WorktreeDryRunPlan<'a> {
+    repo_dir: &'a std::path::Path,
+    branch: &'a str,
+    base: Option<&'a str>,
     copy_env: bool,
     allocate_port: bool,
     link_deps: bool,
-    agent: Option<&str>,
-    terminal: Option<&str>,
-) -> Result<WorktreeCreateResult, String> {
+    agent: Option<&'a str>,
+    terminal: Option<&'a str>,
+}
+
+fn dry_run_worktree_create(plan: &WorktreeDryRunPlan<'_>) -> Result<WorktreeCreateResult, String> {
+    let WorktreeDryRunPlan {
+        repo_dir,
+        branch,
+        base,
+        copy_env,
+        allocate_port,
+        link_deps,
+        agent,
+        terminal,
+    } = *plan;
     let valid_branch = validate_branch_slug_cli(branch)?;
     if let Some(b) = base.map(str::trim).filter(|s| !s.is_empty()) {
         validate_git_ref_cli(b)?;

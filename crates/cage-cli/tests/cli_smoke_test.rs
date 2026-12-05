@@ -1860,7 +1860,6 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
     let cfg_dir = home.path.join(".config").join("cage");
     fs::create_dir_all(&cfg_dir).unwrap();
 
-    // 1 & 2. status --json and llm list --json must mask legacy api_key, hub api_key, custom_headers, and URL creds
     let raw_key = format!("{}{}", "sk-ant-api03-", "StatusJsonSecret1234567890abcd");
     let raw_hdr = format!("{}{}", "Bearer ", "HeaderSecretToken9876543210xyz");
     let raw_url = format!("https://user:{}@api.anthropic.com", "UrlPassSecret99");
@@ -1913,7 +1912,6 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
     assert!(!llm_str.contains("HeaderSecretToken9876543210xyz"));
     assert!(!llm_str.contains("UrlPassSecret99"));
 
-    // 3. Invalid UTF-8 bytes in hook stdin MUST NOT fail open past deterministic Block rules
     let mut bad_utf8_payload = br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf / # "#.to_vec();
     bad_utf8_payload.extend_from_slice(&[0xff, 0xfe]);
     bad_utf8_payload.extend_from_slice(br#""}}"#);
@@ -1934,7 +1932,6 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
         hook_out.status.code()
     );
 
-    // 5. worktrees create --agent rejects shell metacharacters
     let bad_wt = Command::new(bin)
         .args(["worktrees", "create", "feat/inj", "--agent", "claude; id", "--profile", "strict", "--dry-run"])
         .env("HOME", &home.path)
@@ -1942,7 +1939,6 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
         .unwrap();
     assert!(!bad_wt.status.success());
 
-    // 7. guard check & policy check redact secrets from output
     let chk_out = Command::new(bin)
         .args(["guard", "check", &format!("echo {raw_key}")])
         .env("HOME", &home.path)
@@ -1959,7 +1955,6 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
     assert_eq!(pchk_out.status.code(), Some(2));
     assert!(!String::from_utf8_lossy(&pchk_out.stdout).contains("StatusJsonSecret1234567890abcd"));
 
-    // 6 & 13. cost --json pricing list outputs JSON, and cost --output creates nested dir + 0600
     let pr_out = Command::new(bin)
         .args(["cost", "--json", "pricing", "list"])
         .env("HOME", &home.path)
@@ -1985,7 +1980,6 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
         assert_eq!(mode, 0o600);
     }
 
-    // 11. memory --diff-impact --fail-on bogus exits 1 (not 2)
     let bad_fail_on = Command::new(bin)
         .args(["memory", "--diff-impact", "--fail-on", "bogus"])
         .env("HOME", &home.path)
@@ -1993,7 +1987,6 @@ fn cli_phase8_security_redaction_stdin_worktree_and_dry_run_hardening() {
         .unwrap();
     assert_eq!(bad_fail_on.status.code(), Some(1));
 
-    // 12. llm test unknown provider exits 1 even with --json
     let bad_llm_test = Command::new(bin)
         .args(["llm", "test", "nonexistent-provider", "--json"])
         .env("HOME", &home.path)

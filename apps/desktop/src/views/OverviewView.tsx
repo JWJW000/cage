@@ -154,9 +154,7 @@ export function OverviewView({
           />
         )}
 
-        {/* Asymmetric Bento Hero HUD */}
         <section className="bento-hero">
-          {/* Hero A: System Health & Guardrail Core */}
           <div className={`card card-hero ${glowClass}`}>
             <div style={{ display: "flex", alignItems: "center", gap: 20 }}>
               <RingGauge
@@ -254,7 +252,6 @@ export function OverviewView({
             </div>
           </div>
 
-          {/* Hero B: AI Spend, Budget Ring & 5h Rolling Burn */}
           <div
             className="card card-hero"
             style={{ display: "flex", flexDirection: "column", justifyContent: "space-between", gap: 12 }}
@@ -339,7 +336,6 @@ export function OverviewView({
           </div>
         </section>
 
-        {/* Middle Row: Smooth Area Trend + Actionable Findings */}
         <section className="bento-two">
           <div className="card" style={{ minWidth: 0 }}>
             <div className="section-head">
@@ -431,7 +427,6 @@ export function OverviewView({
           />
         )}
 
-        {/* Bottom Live Runtime Pulse Bar */}
         <div className="pulse-bar" onClick={() => onNavigate("runtime")}>
           <div
             style={{

@@ -62,7 +62,7 @@ fn path_matches_prefix_ci(candidate: &str, prefix: &str) -> bool {
     c == p || c.starts_with(&format!("{p}/"))
 }
 
-pub(super) fn paths_overlap_ci(a: &str, b: &str) -> bool {
+fn paths_overlap_ci(a: &str, b: &str) -> bool {
     path_matches_prefix_ci(a, b) || path_matches_prefix_ci(b, a)
 }
 

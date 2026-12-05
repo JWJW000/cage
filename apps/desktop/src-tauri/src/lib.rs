@@ -1229,7 +1229,6 @@ mod tests {
 
     #[test]
     fn phase8_approval_bridge_clamps_timestamps_rejects_ok_trace_and_masks_ipc_config() {
-        // 1. ApprovalBroker::register clamps spoofed created_at (1970) and expires_at (2099)
         let broker = Arc::new(ApprovalBroker::new());
         let now = Utc::now();
         let req = PendingApprovalRequest {
@@ -1247,7 +1246,6 @@ mod tests {
         assert!(registered.created_at >= now - chrono::Duration::seconds(2));
         assert!(registered.expires_at <= now + chrono::Duration::seconds(130));
 
-        // 2. HookRequestOnly rejects `ok` and `reset` trace events (prevents 128-ok tail eviction)
         let base = std::env::temp_dir().join(format!("cage_p8_bridge_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
@@ -1278,7 +1276,6 @@ mod tests {
             assert_eq!(v["ok"], false, "status '{status}' must be rejected on HookRequestOnly");
         }
 
-        // 3. Admin listener with token file does NOT clobber existing token when socket bind fails
         let admin_sock = base.join("admin.sock");
         let tok_file = base.join("admin.token");
         let tok1 = Arc::new("original-token-1111111111111111".to_string());
@@ -1307,7 +1304,6 @@ mod tests {
             "failed bind must NEVER clobber active admin token file"
         );
 
-        // 4. CageConfig masked_for_output + restore_masked_secrets_from preserves real secrets across IPC roundtrip
         let raw_key = format!("{}{}", "sk-ant-api03-", "IpcSecretRoundtrip1234567890ab");
         let raw_hdr = format!("{}{}", "Bearer ", "IpcHeaderSecret9876543210xyzwv");
         let mut disk = CageConfig::default();

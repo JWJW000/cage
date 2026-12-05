@@ -79,7 +79,6 @@ export function LlmProviderDetailPane({
 }: Props) {
   return (
     <div className="llm-detail-pane">
-      {/* Detail Header & Connection Test */}
       <div className="inset-group">
         <div className="list-row" style={{ gap: 10, flexWrap: "wrap" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 200px", minWidth: 0 }}>
@@ -148,7 +147,6 @@ export function LlmProviderDetailPane({
           </div>
         </div>
 
-        {/* Live Connectivity Diagnostic Banner */}
         {activeTest && (
           <div
             className="list-row"
@@ -188,7 +186,6 @@ export function LlmProviderDetailPane({
           </div>
         )}
 
-        {/* Base URL + Live Resolved Endpoint Preview */}
         <div
           className="list-row"
           style={{ flexDirection: "column", alignItems: "stretch", gap: 7, padding: "11px 14px" }}
@@ -207,7 +204,6 @@ export function LlmProviderDetailPane({
           </div>
         </div>
 
-        {/* API Key with Show/Hide */}
         <div
           className="list-row"
           style={{ flexDirection: "column", alignItems: "stretch", gap: 7, padding: "11px 14px" }}
@@ -237,7 +233,6 @@ export function LlmProviderDetailPane({
         </div>
       </div>
 
-      {/* Models Management Section */}
       <div>
         <div
           className="group-caption"
@@ -258,7 +253,6 @@ export function LlmProviderDetailPane({
         </div>
 
         <div className="inset-group">
-          {/* Manual add + filter row */}
           <div className="list-row" style={{ gap: 8, flexWrap: "wrap" }}>
             <input
               className="mac-input mono"
@@ -288,7 +282,6 @@ export function LlmProviderDetailPane({
             )}
           </div>
 
-          {/* Scrollable Models List */}
           <div className="llm-model-scroll">
             {filteredModels.length === 0 ? (
               <div className="list-row muted" style={{ justifyContent: "center", padding: 20 }}>
@@ -387,7 +380,6 @@ export function LlmProviderDetailPane({
         </div>
       </div>
 
-      {/* Collapsible Advanced Options */}
       <div className="inset-group">
         <button
           className="list-row clickable"
@@ -494,7 +486,6 @@ export function LlmProviderDetailPane({
               ))}
             </div>
 
-            {/* Global Sampling & Failover Controls */}
             <div className="list-row" style={{ flexWrap: "wrap", gap: 10 }}>
               <div style={{ fontWeight: 500 }}>推理强度</div>
               <SegmentedControl

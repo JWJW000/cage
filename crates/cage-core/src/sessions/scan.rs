@@ -70,24 +70,20 @@ pub(crate) fn scan_live_sessions_in(
     let cfg = load_config();
     let mut sessions: Vec<LiveAgentSession> = Vec::new();
 
-    // 1. Claude Code recent sessions
     for (p, mt) in collect_recent_jsonl_files(home, ".claude/projects", cutoff, 2) {
         if let Some(s) = parse_claude_session_file(&p, mt, now, &cfg) {
             sessions.push(s);
         }
     }
 
-    // 2. Codex CLI recent sessions
     for (p, mt) in collect_recent_jsonl_files(home, ".codex/sessions", cutoff, 4) {
         if let Some(s) = parse_codex_session_file(&p, mt, now, &cfg) {
             sessions.push(s);
         }
     }
 
-    // 3. OpenCode recent sessions
     sessions.extend(scan_opencode_recent_sessions(home, cutoff, now));
 
-    // 4. Attach running OS process metadata & synthesize process-only sessions (deduplicated per PID)
     let mut matched_proc_pids: HashMap<u32, bool> = HashMap::new();
     for s in &mut sessions {
         if let Some(p) = procs.iter().find(|pr| {
@@ -139,8 +135,6 @@ pub(crate) fn scan_live_sessions_in(
         });
     }
 
-    // 5. Overlay recent unacknowledged approval-wait attention alerts (newest-first, never letting
-    // older alerts overwrite newer ones, and avoiding basename cross-contamination when cwd is known).
     let mut unacked_approvals: Vec<&AttentionEvent> = attn
         .iter()
         .filter(|e| {

@@ -474,8 +474,7 @@ pub(super) fn promote_memory_to_doc_in(
 }
 
 /// Atomically promotes a candidate rule into `target_rel_path` AND optionally syncs sibling
-/// canonical rule targets under ONE single `MemoryUndoEntry` (fixing FM-5 split-undo drift).
-#[allow(clippy::too_many_arguments)]
+/// canonical rule targets under ONE single `MemoryUndoEntry`.
 pub(crate) fn promote_candidate_with_optional_sync_in(
     bak_dir: &Path,
     project_path: &str,

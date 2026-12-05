@@ -1,7 +1,7 @@
 use super::*;
 
 // ---------------------------------------------------------------------------
-// W4-F1: Worktree Diff Review, Pre-Commit Gate & Safe Discard
+// Worktree Diff Review, Pre-Commit Gate & Safe Discard
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

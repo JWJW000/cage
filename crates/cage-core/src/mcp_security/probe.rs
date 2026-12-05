@@ -4,7 +4,7 @@ use super::probe_http::probe_http;
 use super::probe_stdio::probe_stdio;
 
 // ============================================================================
-// Public Probing, Analysis, and Pinning APIs
+// Public Probing and Analysis APIs
 // ============================================================================
 
 pub fn probe_mcp_server(spec: &McpServerSpec) -> McpProbeResult {

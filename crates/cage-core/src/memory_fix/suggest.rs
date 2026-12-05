@@ -50,7 +50,6 @@ pub fn sample_git_renames(root: &Path) -> HashMap<String, String> {
     map
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn compute_suggested_fix(
     raw_line: &str,
     ref_paths: &[PathCheck],

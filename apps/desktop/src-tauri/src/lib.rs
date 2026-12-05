@@ -1120,7 +1120,7 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].request_id, "list-req-1");
         assert_eq!(listed[0].summary, "cargo test");
-        // Phase 6 A-1 & A-2: broker truncates oversized fields and admin pool stays isolated from hook saturation
+        // Broker truncates oversized fields and admin pool stays isolated from hook saturation
         let (clamped, _rx3) = broker_arc
             .register(PendingApprovalRequest {
                 request_id: "clamp-req-1".into(),

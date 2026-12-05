@@ -527,11 +527,6 @@ pub(super) fn validate_model_id_for_url(provider: &LlmProviderConfig, model_id: 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Low-Level Secure Direct-First HTTP Runner (Headers via curl `-K -` stdin)
-// ---------------------------------------------------------------------------
-
-
 pub(crate) fn host_of(raw: &str) -> String {
     let s = raw.trim().trim_end_matches('#');
     let without_scheme = s
@@ -565,8 +560,4 @@ pub(super) fn truncate_str(s: &str, max_chars: usize) -> String {
         t
     }
 }
-
-// ---------------------------------------------------------------------------
-// Unit Tests
-// ---------------------------------------------------------------------------
 

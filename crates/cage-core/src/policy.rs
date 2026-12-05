@@ -315,28 +315,6 @@ fn paths_overlap_ci(a: &str, b: &str) -> bool {
     path_matches_prefix_ci(a, b) || path_matches_prefix_ci(b, a)
 }
 
-fn canonicalize_deepest_existing(path: &Path) -> Option<PathBuf> {
-    if let Ok(c) = fs::canonicalize(path) {
-        return Some(c);
-    }
-    let mut cur = path.to_path_buf();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        if !cur.pop() {
-            break;
-        }
-        if let Ok(base) = fs::canonicalize(&cur) {
-            let mut out = base;
-            for seg in tail.into_iter().rev() {
-                out.push(seg);
-            }
-            return Some(out);
-        }
-    }
-    None
-}
-
 /// Hard-denied `allowed_write_paths` targets that are NEVER permitted even when a repo is trusted.
 pub(crate) fn is_hard_denied_allowed_write_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -389,7 +367,7 @@ pub(crate) fn is_hard_denied_allowed_write_path(raw: &str) -> Option<String> {
         expanded.clone()
     };
     let mut candidates = vec![norm_raw.clone()];
-    if let Some(canon) = canonicalize_deepest_existing(Path::new(&norm_raw)) {
+    if let Some(canon) = crate::system::canonicalize_deepest_existing(Path::new(&norm_raw)) {
         let cs = canon.display().to_string();
         let cs_norm = if cs.len() > 1 {
             cs.trim_end_matches('/').to_string()

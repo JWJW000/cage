@@ -255,19 +255,6 @@ pub(crate) fn sanitize_curl_header_value(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-fn clear_proxy_env(cmd: &mut Command) {
-    for var in [
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-    ] {
-        cmd.env_remove(var);
-    }
-}
-
 pub(crate) fn url_host_allows_github_token(safe_url: &str) -> bool {
     let Some(rest) = safe_url.strip_prefix("https://") else {
         return false;
@@ -365,7 +352,7 @@ fn curl_get_direct(
     }
 
     let mut cmd = Command::new("/usr/bin/curl");
-    clear_proxy_env(&mut cmd);
+    crate::system::clear_proxy_env(&mut cmd);
     cmd.arg("-q")
         .arg("-g")
         .arg("--noproxy")
@@ -456,7 +443,7 @@ fn curl_download_asset_direct(
 
     // Step 1: resolve redirect without `-L` so Authorization is only sent to api.github.com.
     let mut cmd = Command::new("/usr/bin/curl");
-    clear_proxy_env(&mut cmd);
+    crate::system::clear_proxy_env(&mut cmd);
     let child = cmd
         .arg("-q")
         .arg("-g")
@@ -959,7 +946,6 @@ pub(crate) fn extract_tar_archive_safely(
     stage_dir: &Path,
     allow_symlinks: bool,
 ) -> Result<()> {
-    // 1. Pre-audit tar listing before extracting a single byte to disk.
     let mut list_child = Command::new(tar_binary())
         .env("LC_ALL", "C")
         .args(["-tzvf"])
@@ -991,7 +977,6 @@ pub(crate) fn extract_tar_archive_safely(
     let listing = String::from_utf8_lossy(&list_buf);
     audit_tar_listing(&listing, allow_symlinks)?;
 
-    // 2. Extract with owner/permission/xattr/ACL/fflags stripping.
     let mut extract = Command::new(tar_binary());
     extract
         .arg("-xzf")
@@ -1009,7 +994,6 @@ pub(crate) fn extract_tar_archive_safely(
         return Err(CageError::Command("解压更新归档失败".into()));
     }
 
-    // 3. Post-extract verification: confirm no extracted symlink escapes stage_dir.
     let canon_stage = fs::canonicalize(stage_dir)?;
     for entry in WalkDir::new(stage_dir).follow_links(false) {
         let entry = entry.map_err(|e| CageError::Command(format!("校验解压目录失败: {e}")))?;
@@ -1221,7 +1205,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
                     }
                 }
 
-                // Back up existing app before moving the staged app into place.
                 if fs::rename(&target_app, &backup_app).is_err() {
                     let ditto_ok = Command::new("/usr/bin/ditto")
                         .arg(&target_app)
@@ -1243,7 +1226,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
                 }
 
                 if let Err(swap_err) = fs::rename(&same_vol_stage, &target_app) {
-                    // Instant rollback if swap fails; surface exact backup path if rollback also fails!
                     let rollback_res = fs::rename(&backup_app, &target_app).or_else(|_| {
                         let ok = Command::new("/usr/bin/ditto")
                             .arg(&backup_app)

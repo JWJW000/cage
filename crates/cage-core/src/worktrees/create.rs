@@ -3,7 +3,7 @@ use super::diff::{ensure_valid_git_worktree, validate_git_ref};
 use super::ops::{path_enters_git_metadata, validate_worktree_relative_path};
 
 // ---------------------------------------------------------------------------
-// W4-F2: Isolated Worktree Provisioning
+// Isolated Worktree Provisioning
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

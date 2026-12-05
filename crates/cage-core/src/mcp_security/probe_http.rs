@@ -90,19 +90,6 @@ fn extract_http_origin(safe_url: &str) -> Option<(String, String, u16)> {
     Some((scheme_l, host, port))
 }
 
-fn clear_proxy_env(cmd: &mut Command) {
-    for var in [
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-    ] {
-        cmd.env_remove(var);
-    }
-}
-
 pub(crate) struct CurlResponse {
     pub(crate) status: u16,
     pub(crate) headers: HashMap<String, String>,
@@ -159,7 +146,7 @@ fn curl_post_direct_inner(
     drop(pf);
 
     let mut cmd = Command::new(curl_binary());
-    clear_proxy_env(&mut cmd);
+    crate::system::clear_proxy_env(&mut cmd);
     cmd.args([
         "-q",
         "-g",
@@ -387,7 +374,7 @@ fn probe_legacy_sse(
     let connect_secs = max_secs.clamp(1, 5);
 
     let mut cmd = Command::new(curl_binary());
-    clear_proxy_env(&mut cmd);
+    crate::system::clear_proxy_env(&mut cmd);
     cmd.args([
         "-q",
         "-g",

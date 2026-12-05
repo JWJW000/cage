@@ -31,8 +31,6 @@ pub(super) fn extract_facts_from_doc(
 ) -> Vec<MemoryFact> {
     let truth = ctx.truth;
     let is_global = ctx.is_global;
-    let doc_stale = ctx.doc_stale;
-    let doc_exempt_paths = ctx.doc_exempt_paths;
     let path_re = ctx.path_re;
     let script_re = ctx.script_re;
     let user_state = ctx.user_state;
@@ -146,12 +144,8 @@ pub(super) fn extract_facts_from_doc(
             &doc.title,
             line_num,
             &ref_paths,
-            doc_exempt_paths,
-            truth,
-            is_global,
-            doc_stale,
             doc.is_historical_archive,
-            script_re,
+            ctx,
         );
 
         // Content-anchored deterministic ID (immune to line shifts above! — FM-5).
@@ -308,19 +302,19 @@ pub(crate) fn describes_expected_absent_path(text: &str) -> bool {
     .any(|k| lc.contains(k))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_fact_grounding(
     text: &str,
     source_label: &str,
     line_num: usize,
     ref_paths: &[PathCheck],
-    doc_exempt_paths: &HashSet<String>,
-    truth: &RepoTruth,
-    is_global: bool,
-    doc_stale: bool,
     doc_is_archive: bool,
-    script_re: &Regex,
+    ctx: &FactExtractCtx<'_>,
 ) -> (String, String, Option<String>) {
+    let doc_exempt_paths = ctx.doc_exempt_paths;
+    let truth = ctx.truth;
+    let is_global = ctx.is_global;
+    let doc_stale = ctx.doc_stale;
+    let script_re = ctx.script_re;
     if is_global {
         return (
             "verified".into(),

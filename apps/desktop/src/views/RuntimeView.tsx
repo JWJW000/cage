@@ -312,9 +312,9 @@ export function RuntimeView({
       />
 
       <WorktreeDiffDrawer
+        key={diffSessionKey}
         open={Boolean(activeDiff) && !selected && !createWorktreeOpen && !activeHandoff}
         activeDiff={activeDiff}
-        diffSessionKey={diffSessionKey}
         onUpdateDiff={setActiveDiff}
         onClose={() => setActiveDiff(null)}
         onInspectWorktreeDiff={onInspectWorktreeDiff}

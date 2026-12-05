@@ -236,34 +236,11 @@ fn normalize_sbpl_path(p: &Path) -> String {
     }
 }
 
-fn canonicalize_deepest_existing(p: &Path) -> Option<PathBuf> {
-    if let Ok(c) = fs::canonicalize(p) {
-        return Some(c);
-    }
-    let mut cur = p;
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            break;
-        }
-        cur = parent;
-        if let Ok(mut canon) = fs::canonicalize(cur) {
-            for seg in tail.into_iter().rev() {
-                canon.push(seg);
-            }
-            return Some(canon);
-        }
-    }
-    None
-}
-
 fn canonical_pair(p: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let raw = normalize_sbpl_path(p);
     out.push(raw.clone());
-    if let Some(canon) = canonicalize_deepest_existing(p) {
+    if let Some(canon) = crate::system::canonicalize_deepest_existing(p) {
         let cs = normalize_sbpl_path(&canon);
         if cs != raw {
             out.push(cs);
@@ -552,11 +529,13 @@ pub fn preview_sandbox_profile_with_options(
         &home,
         eff_profile,
         workspace,
-        &eff_writes,
-        Some(eff_env),
-        &eff_pass_env,
-        &host_env,
-        &eff_denies,
+        SandboxPreviewOpts {
+            extra_write_paths: &eff_writes,
+            env_policy: Some(eff_env),
+            pass_env: &eff_pass_env,
+            host_env: &host_env,
+            extra_denied_write_paths: &eff_denies,
+        },
     )
 }
 
@@ -584,25 +563,37 @@ pub(crate) fn preview_sandbox_profile_in_with_env(
         home,
         profile,
         workspace,
-        extra_write_paths,
-        env_policy,
-        pass_env,
-        host_env,
-        &[],
+        SandboxPreviewOpts {
+            extra_write_paths,
+            env_policy,
+            pass_env,
+            host_env,
+            extra_denied_write_paths: &[],
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct SandboxPreviewOpts<'a> {
+    pub(crate) extra_write_paths: &'a [PathBuf],
+    pub(crate) env_policy: Option<SandboxEnvPolicy>,
+    pub(crate) pass_env: &'a [String],
+    pub(crate) host_env: &'a [(String, String)],
+    pub(crate) extra_denied_write_paths: &'a [PathBuf],
+}
+
 pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     home: &Path,
     profile: SandboxProfileKind,
     workspace: &Path,
-    extra_write_paths: &[PathBuf],
-    env_policy: Option<SandboxEnvPolicy>,
-    pass_env: &[String],
-    host_env: &[(String, String)],
-    extra_denied_write_paths: &[PathBuf],
+    opts: SandboxPreviewOpts<'_>,
 ) -> SandboxProfilePreview {
+    let SandboxPreviewOpts {
+        extra_write_paths,
+        env_policy,
+        pass_env,
+        host_env,
+        extra_denied_write_paths,
+    } = opts;
     let resolved_env_policy = env_policy.unwrap_or_else(|| SandboxEnvPolicy::default_for_profile(profile));
     let (_, stripped_env_keys) = scrub_environment(host_env, resolved_env_policy, pass_env);
 
@@ -777,7 +768,7 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             ];
             push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &ws_deny_rels);
 
-            // S-1: In Git worktrees/submodules, `<workspace>/.git` is a regular pointer file (`gitdir: ...`).
+            // In Git worktrees/submodules, `<workspace>/.git` is a regular pointer file (`gitdir: ...`).
             // Deny writing to `.git` itself as well as the resolved `<gitdir>`/`<commondir>` hooks & config.
             let (git_is_pointer, extra_git_paths) = resolve_worktree_git_protected_paths(workspace);
             if git_is_pointer {
@@ -1065,11 +1056,13 @@ pub fn run_sandboxed_command_with_options(
             &home,
             eff_profile,
             workspace,
-            &eff_writes,
-            Some(eff_env),
-            &eff_pass_env,
-            &host_env,
-            &eff_denies,
+            SandboxPreviewOpts {
+                extra_write_paths: &eff_writes,
+                env_policy: Some(eff_env),
+                pass_env: &eff_pass_env,
+                host_env: &host_env,
+                extra_denied_write_paths: &eff_denies,
+            },
         );
         let (mut filtered_env, _) = scrub_environment(&host_env, eff_env, &eff_pass_env);
         // Never leak Cage approval admin/socket override env vars into sandboxed child processes.
@@ -1486,11 +1479,13 @@ mod tests {
             &home,
             SandboxProfileKind::Workspace,
             &ws,
-            &[],
-            None,
-            &[],
-            &[],
-            &d2,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: None,
+                pass_env: &[],
+                host_env: &[],
+                extra_denied_write_paths: &d2,
+            },
         );
         assert!(prev_ws
             .denied_workspace_writes

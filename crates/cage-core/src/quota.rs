@@ -298,8 +298,8 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
         return Vec::new();
     };
 
-    let Ok(mut child) = Command::new("/usr/bin/curl")
-        .arg("--noproxy")
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.arg("--noproxy")
         .arg("*")
         .arg("--proto")
         .arg("=https")
@@ -314,17 +314,11 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
         .arg("-")
         .arg("-w")
         .arg("\n__HTTP_STATUS__:%{http_code}")
-        .env_remove("http_proxy")
-        .env_remove("https_proxy")
-        .env_remove("all_proxy")
-        .env_remove("HTTP_PROXY")
-        .env_remove("HTTPS_PROXY")
-        .env_remove("ALL_PROXY")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    else {
+        .stderr(Stdio::piped());
+    crate::system::clear_proxy_env(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
         return Vec::new();
     };
 

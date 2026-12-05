@@ -127,11 +127,13 @@ pub(crate) async fn replace_memory_fact_line(
     tauri::async_runtime::spawn_blocking(move || {
         replace_memory_line_checked(
             &project_path,
-            &source_path,
-            line_number,
-            &new_line,
-            expected_old_line.as_deref(),
-            expected_file_sha256.as_deref(),
+            BatchFixItem {
+                source_path,
+                line_number,
+                new_line,
+                expected_old_line,
+                expected_file_sha256,
+            },
             &sync_items,
             dry_run,
         )

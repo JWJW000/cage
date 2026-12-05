@@ -16,7 +16,6 @@ import { WORKTREE_AGENT_OPTIONS } from "./types";
 interface DiffDrawerProps {
   open: boolean;
   activeDiff: WorktreeDiffReport | null;
-  diffSessionKey: number;
   onUpdateDiff: (next: WorktreeDiffReport) => void;
   onClose: () => void;
   onInspectWorktreeDiff?: (worktreePath: string, baseRef?: string) => Promise<WorktreeDiffReport | null>;
@@ -34,29 +33,22 @@ interface DiffDrawerProps {
 export function WorktreeDiffDrawer({
   open,
   activeDiff,
-  diffSessionKey,
   onUpdateDiff,
   onClose,
   onInspectWorktreeDiff,
   onCommitWorktree,
   onDiscardWorktreeChanges,
 }: DiffDrawerProps) {
-  const [expandedDiffFiles, setExpandedDiffFiles] = useState<Record<string, boolean>>({});
+  const [expandedDiffFiles, setExpandedDiffFiles] = useState<Record<string, boolean>>(() => {
+    const initExpanded: Record<string, boolean> = {};
+    activeDiff?.files.slice(0, 3).forEach((f) => {
+      initExpanded[f.path] = true;
+    });
+    return initExpanded;
+  });
   const [commitMessage, setCommitMessage] = useState("");
   const [committingWt, setCommittingWt] = useState(false);
   const [confirmDiscardTarget, setConfirmDiscardTarget] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!activeDiff) return;
-    const initExpanded: Record<string, boolean> = {};
-    activeDiff.files.slice(0, 3).forEach((f) => {
-      initExpanded[f.path] = true;
-    });
-    setExpandedDiffFiles(initExpanded);
-    setConfirmDiscardTarget(null);
-    // Reset expanded state only when opening a fresh diff inspection session.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [diffSessionKey]);
 
   if (!open || !activeDiff) return null;
 

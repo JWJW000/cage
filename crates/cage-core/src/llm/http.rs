@@ -105,19 +105,6 @@ pub(super) fn sanitize_http_url(raw: &str) -> std::result::Result<String, String
     Ok(format!("{scheme}://{rest}"))
 }
 
-fn clear_proxy_env(cmd: &mut Command) {
-    for var in [
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-    ] {
-        cmd.env_remove(var);
-    }
-}
-
 fn read_stream_bounded<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
     let _ = reader.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
@@ -166,7 +153,7 @@ pub(super) fn curl_request(
     .arg("\n__CAGE_HTTP_STATUS__:%{http_code}");
 
     if !effective_use_proxy {
-        clear_proxy_env(&mut cmd);
+        crate::system::clear_proxy_env(&mut cmd);
         cmd.args(["--noproxy", "*"]);
     }
 

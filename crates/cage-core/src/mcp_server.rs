@@ -1620,11 +1620,13 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
             let res = replace_memory_line_checked(
                 project_path,
-                source_path,
-                line_number,
-                new_line,
-                expected_old_line,
-                expected_file_sha256,
+                BatchFixItem {
+                    source_path: source_path.to_string(),
+                    line_number,
+                    new_line: new_line.to_string(),
+                    expected_old_line: expected_old_line.map(str::to_string),
+                    expected_file_sha256: expected_file_sha256.map(str::to_string),
+                },
                 &[],
                 dry_run,
             )?;

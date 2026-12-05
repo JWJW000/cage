@@ -1327,6 +1327,44 @@ pub(crate) fn resolve_confined_home_sqlite_db(home: &Path, rel: &Path) -> Option
     Some(canon_db)
 }
 
+/// Remove inherited proxy environment variables so direct-first probes never silently route through a proxy.
+pub(crate) fn clear_proxy_env(cmd: &mut Command) {
+    for var in [
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+    ] {
+        cmd.env_remove(var);
+    }
+}
+
+/// Canonicalize `path` directly if it exists, or canonicalize its deepest existing ancestor
+/// and re-append the non-existent tail components.
+pub(crate) fn canonicalize_deepest_existing(path: &Path) -> Option<PathBuf> {
+    if let Ok(c) = fs::canonicalize(path) {
+        return Some(c);
+    }
+    let mut cur = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        cur = parent;
+        if let Ok(mut canon) = fs::canonicalize(cur) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Some(canon);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

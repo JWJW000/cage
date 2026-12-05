@@ -459,11 +459,13 @@ fn fm5_cas_guards_reject_stale_edits_and_protect_undo_from_silent_clobber() {
     let err = replace_memory_line_checked_in(
         &bak,
         root.to_str().unwrap(),
-        doc.to_str().unwrap(),
-        2,
-        "- 新规则 B",
-        Some("- 旧规则 A"),
-        Some(&old_sha),
+        BatchFixItem {
+            source_path: doc.to_str().unwrap().to_string(),
+            line_number: 2,
+            new_line: "- 新规则 B".to_string(),
+            expected_old_line: Some("- 旧规则 A".to_string()),
+            expected_file_sha256: Some(old_sha.clone()),
+        },
         &[],
         false,
     )
@@ -480,11 +482,13 @@ fn fm5_cas_guards_reject_stale_edits_and_protect_undo_from_silent_clobber() {
     let applied = replace_memory_line_checked_in(
         &bak,
         root.to_str().unwrap(),
-        doc.to_str().unwrap(),
-        3,
-        "- 新规则 B",
-        Some("- 旧规则 A"),
-        Some(&fresh_sha),
+        BatchFixItem {
+            source_path: doc.to_str().unwrap().to_string(),
+            line_number: 3,
+            new_line: "- 新规则 B".to_string(),
+            expected_old_line: Some("- 旧规则 A".to_string()),
+            expected_file_sha256: Some(fresh_sha.clone()),
+        },
         &[],
         false,
     )
@@ -529,11 +533,13 @@ fn fm7_rejects_writes_outside_project_confinement() {
     let err = replace_memory_line_checked_in(
         &bak,
         repo.to_str().unwrap(),
-        outside_md.to_str().unwrap(),
-        2,
-        "- hacked",
-        None,
-        None,
+        BatchFixItem {
+            source_path: outside_md.to_str().unwrap().to_string(),
+            line_number: 2,
+            new_line: "- hacked".to_string(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        },
         &[],
         false,
     )

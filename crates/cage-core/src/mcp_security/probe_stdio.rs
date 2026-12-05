@@ -1,7 +1,7 @@
 use super::*;
 
 // ============================================================================
-// Live MCP `tools/list` Probing (Stdio & HTTP/SSE/Streamable-HTTP)
+// Live MCP `tools/list` Probing (Stdio)
 // ============================================================================
 
 pub(super) struct ChildGuard {
@@ -78,7 +78,7 @@ impl Drop for TempFileGuard {
 }
 
 /// Read up to `max_bytes` of a single `\n`-terminated line from `br`, preventing unbounded OOM.
-pub(crate) fn read_bounded_line<R: BufRead>(
+pub(super) fn read_bounded_line<R: BufRead>(
     br: &mut R,
     out: &mut String,
     max_bytes: usize,

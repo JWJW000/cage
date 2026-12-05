@@ -301,7 +301,6 @@ pub(crate) fn undo_memory_edit_checked_in(
 }
 
 /// Unified, CAS-guarded single-line deletion used by `memory::remove_memory_line`, CLI, MCP, and Desktop.
-#[allow(clippy::too_many_arguments)]
 pub fn remove_memory_line_checked(
     project_path: Option<&str>,
     source_path: &str,
@@ -322,7 +321,6 @@ pub fn remove_memory_line_checked(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn remove_memory_line_checked_in(
     bak_dir: &Path,
     project_path: Option<&str>,

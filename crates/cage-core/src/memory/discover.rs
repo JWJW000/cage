@@ -294,12 +294,10 @@ fn collect_global_raw_docs() -> Vec<RawSourceDoc> {
     raw_docs
 }
 
-pub(super) fn inspect_global_memory() -> ProjectMemoryDetail {
-    if dirs::home_dir().is_none() {
-        return empty_project_detail(GLOBAL_PROJECT_PATH, "全局跨项目记忆", true);
-    }
-    let raw_docs = collect_global_raw_docs();
-
+fn assemble_global_memory_detail(
+    raw_docs: Vec<RawSourceDoc>,
+    summary_only: bool,
+) -> ProjectMemoryDetail {
     let truth = RepoTruth {
         root: None,
         anchor: ProjectTruthAnchor {
@@ -329,11 +327,18 @@ pub(super) fn inspect_global_memory() -> ProjectMemoryDetail {
         is_global: true,
         is_git: false,
         include_architecture: false,
-        summary_only: false,
+        summary_only,
         raw_docs,
         truth,
         timeline: vec![],
     })
+}
+
+pub(super) fn inspect_global_memory() -> ProjectMemoryDetail {
+    if dirs::home_dir().is_none() {
+        return empty_project_detail(GLOBAL_PROJECT_PATH, "全局跨项目记忆", true);
+    }
+    assemble_global_memory_detail(collect_global_raw_docs(), false)
 }
 
 pub(super) fn inspect_global_memory_summary() -> Option<ProjectMemorySummary> {
@@ -342,98 +347,30 @@ pub(super) fn inspect_global_memory_summary() -> Option<ProjectMemorySummary> {
     if raw_docs.is_empty() {
         return None;
     }
-    let truth = RepoTruth {
-        root: None,
-        anchor: ProjectTruthAnchor {
-            package_manager: None,
-            tech_stack: vec!["跨 Agent 全局规则与常驻记忆".into()],
-            declared_deps_count: 0,
-            real_files_count: 0,
-            top_dirs: vec![],
-            recent_hot_dirs: vec![],
-            git_branch: None,
-            last_commit_at: None,
-        },
-        rel_paths: HashSet::new(),
-        basenames: HashSet::new(),
-        top_dirs_all: HashSet::new(),
-        package_managers: HashSet::new(),
-        deps: HashSet::new(),
-        scripts: HashSet::new(),
-        last_commit_dt: None,
-        hot_dirs: HashSet::new(),
-        renamed_paths: HashMap::new(),
-    };
-    let detail = assemble_project_detail(AssembleProjectInput {
-        project_path: GLOBAL_PROJECT_PATH,
-        project_name: "全局跨项目记忆",
-        is_global: true,
-        is_git: false,
-        include_architecture: false,
-        summary_only: true,
-        raw_docs,
-        truth,
-        timeline: vec![],
-    });
-    if detail.summary.total_sources > 0 {
-        Some(detail.summary)
-    } else {
-        None
-    }
+    let detail = assemble_global_memory_detail(raw_docs, true);
+    (detail.summary.total_sources > 0).then_some(detail.summary)
 }
 
-pub(super) fn inspect_project_summary(root: &Path) -> ProjectMemorySummary {
+fn inspect_project_memory_with_mode(
+    root: &Path,
+    include_deep_sources: bool,
+    summary_only: bool,
+) -> ProjectMemoryDetail {
     let name = root
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.display().to_string());
     let path_str = root.display().to_string();
     let is_git = root.join(".git").exists();
+    let include_detail_git = !summary_only;
 
     let (truth, mut raw_docs) = std::thread::scope(|s| {
-        let h_truth = s.spawn(|| build_repo_truth_with_options(root, is_git, false));
+        let h_truth = s.spawn(|| build_repo_truth_with_options(root, is_git, include_detail_git));
         let h_docs = s.spawn(|| collect_repo_memory_docs(root));
         (
             h_truth
                 .join()
-                .unwrap_or_else(|_| build_repo_truth_with_options(root, is_git, false)),
-            h_docs.join().unwrap_or_default(),
-        )
-    });
-    let mut timeline = Vec::new();
-    if let Some(home) = dirs::home_dir() {
-        collect_claude_project_memory(&home, root, &mut raw_docs, &mut timeline, false);
-    }
-
-    assemble_project_detail(AssembleProjectInput {
-        project_path: &path_str,
-        project_name: &name,
-        is_global: false,
-        is_git,
-        include_architecture: false,
-        summary_only: true,
-        raw_docs,
-        truth,
-        timeline,
-    })
-    .summary
-}
-
-pub(super) fn inspect_project_memory_internal(root: &Path, include_deep_sources: bool) -> ProjectMemoryDetail {
-    let name = root
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.display().to_string());
-    let path_str = root.display().to_string();
-    let is_git = root.join(".git").exists();
-
-    let (truth, mut raw_docs) = std::thread::scope(|s| {
-        let h_truth = s.spawn(|| build_repo_truth_with_options(root, is_git, true));
-        let h_docs = s.spawn(|| collect_repo_memory_docs(root));
-        (
-            h_truth
-                .join()
-                .unwrap_or_else(|_| build_repo_truth_with_options(root, is_git, true)),
+                .unwrap_or_else(|_| build_repo_truth_with_options(root, is_git, include_detail_git)),
             h_docs.join().unwrap_or_default(),
         )
     });
@@ -456,12 +393,23 @@ pub(super) fn inspect_project_memory_internal(root: &Path, include_deep_sources:
         project_name: &name,
         is_global: false,
         is_git,
-        include_architecture: include_deep_sources,
-        summary_only: false,
+        include_architecture: include_deep_sources && !summary_only,
+        summary_only,
         raw_docs,
         truth,
         timeline,
     })
+}
+
+pub(super) fn inspect_project_summary(root: &Path) -> ProjectMemorySummary {
+    inspect_project_memory_with_mode(root, false, true).summary
+}
+
+pub(super) fn inspect_project_memory_internal(
+    root: &Path,
+    include_deep_sources: bool,
+) -> ProjectMemoryDetail {
+    inspect_project_memory_with_mode(root, include_deep_sources, false)
 }
 
 fn build_repo_truth_with_options(

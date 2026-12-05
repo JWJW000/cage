@@ -1614,7 +1614,6 @@ impl GatewayRuntime {
                 connect_timeout,
             )?))
         };
-        // CRITICAL: Never persist tampered or pin-store-corrupted schemas to the cold catalog cache!
         if matches!(
             client.pin_status(),
             McpPinStatus::Tampered { .. } | McpPinStatus::PinStoreCorrupted { .. }
@@ -1670,7 +1669,6 @@ impl GatewayRuntime {
                     continue;
                 }
             }
-            // Never serve cached tools from a server whose cold-catalog hash fails SHA-256 pin verification!
             if matches!(
                 self.verify_catalog_server_pin(skey, srv),
                 McpPinStatus::Tampered { .. } | McpPinStatus::PinStoreCorrupted { .. }
@@ -1993,7 +1991,6 @@ impl GatewayRuntime {
             }
         }
 
-        // Fast in-process execution for built-in `cage` server (zero spawn, still traced + DLP-redacted!)
         if skey == "cage" {
             let started = Instant::now();
             return match execute_builtin_cage_tool(tool_name, &tool_args) {

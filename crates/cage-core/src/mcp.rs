@@ -2637,7 +2637,6 @@ pub(crate) fn uninstall_skill_at_path(
     let target_parent = raw_target
         .parent()
         .ok_or_else(|| CageError::SafetyBlocked("无法解析目标父目录".into()))?;
-    // Reconstruct target without any trailing slash or dot component.
     let target = target_parent.join(&target_name);
     if fs::symlink_metadata(target_parent)
         .map(|m| m.file_type().is_symlink())

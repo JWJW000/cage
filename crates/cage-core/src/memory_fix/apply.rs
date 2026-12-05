@@ -17,39 +17,26 @@ pub fn replace_memory_line(
     replace_memory_line_checked_in(
         &bak_dir,
         project_path,
-        source_path,
-        line_number,
-        new_line,
-        None,
-        None,
+        BatchFixItem {
+            source_path: source_path.to_string(),
+            line_number,
+            new_line: new_line.to_string(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        },
         sync_items,
         dry_run,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn replace_memory_line_checked(
     project_path: &str,
-    source_path: &str,
-    line_number: usize,
-    new_line: &str,
-    expected_old_line: Option<&str>,
-    expected_file_sha256: Option<&str>,
+    primary: BatchFixItem,
     sync_items: &[CrossFileSyncItem],
     dry_run: bool,
 ) -> Result<MemoryMutationResult> {
     let bak_dir = backup_base_dir()?;
-    replace_memory_line_checked_in(
-        &bak_dir,
-        project_path,
-        source_path,
-        line_number,
-        new_line,
-        expected_old_line,
-        expected_file_sha256,
-        sync_items,
-        dry_run,
-    )
+    replace_memory_line_checked_in(&bak_dir, project_path, primary, sync_items, dry_run)
 }
 
 #[cfg(test)]
@@ -65,35 +52,39 @@ pub(super) fn replace_memory_line_in(
     replace_memory_line_checked_in(
         bak_dir,
         project_path,
-        source_path,
-        line_number,
-        new_line,
-        None,
-        None,
+        BatchFixItem {
+            source_path: source_path.to_string(),
+            line_number,
+            new_line: new_line.to_string(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        },
         sync_items,
         dry_run,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn replace_memory_line_checked_in(
     bak_dir: &Path,
     project_path: &str,
-    source_path: &str,
-    line_number: usize,
-    new_line: &str,
-    expected_old_line: Option<&str>,
-    expected_file_sha256: Option<&str>,
+    primary: BatchFixItem,
     sync_items: &[CrossFileSyncItem],
     dry_run: bool,
 ) -> Result<MemoryMutationResult> {
-    let mut batch = vec![BatchFixItem {
-        source_path: source_path.to_string(),
-        line_number,
-        new_line: new_line.to_string(),
-        expected_old_line: expected_old_line.map(|s| s.to_string()),
-        expected_file_sha256: expected_file_sha256.map(|s| s.to_string()),
-    }];
+    let summary = if sync_items.is_empty() {
+        format!(
+            "改写 {} 第 {} 行",
+            short_label(project_path, &primary.source_path),
+            primary.line_number
+        )
+    } else {
+        format!(
+            "改写 {} 并同步 {} 处引用",
+            short_label(project_path, &primary.source_path),
+            sync_items.len()
+        )
+    };
+    let mut batch = vec![primary];
     for s in sync_items {
         batch.push(BatchFixItem {
             source_path: s.path.clone(),
@@ -103,19 +94,6 @@ pub(super) fn replace_memory_line_checked_in(
             expected_file_sha256: s.expected_file_sha256.clone(),
         });
     }
-    let summary = if sync_items.is_empty() {
-        format!(
-            "改写 {} 第 {} 行",
-            short_label(project_path, source_path),
-            line_number
-        )
-    } else {
-        format!(
-            "改写 {} 并同步 {} 处引用",
-            short_label(project_path, source_path),
-            sync_items.len()
-        )
-    };
     apply_line_replacements_in(bak_dir, project_path, "replace", &summary, &batch, dry_run)
 }
 

@@ -17,7 +17,7 @@ use std::sync::{Mutex, OnceLock};
 use walkdir::WalkDir;
 
 pub(super) static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
-pub(super) static FILE_LOCK_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
+static FILE_LOCK_MUTEX: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemorySuggestedFix {
@@ -138,7 +138,7 @@ pub struct MemoryRewriteDraft {
 }
 
 // ---------------------------------------------------------------------------
-// Writable Document Guard & Undo Ledger
+// Writable Document Guard
 // ---------------------------------------------------------------------------
 
 pub fn is_writable_memory_doc(path: &Path) -> bool {

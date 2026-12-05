@@ -598,7 +598,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             if p.enabled { "●" } else { "○" },
                             p.id,
                             p.protocol,
-                            cage_core::guard::redact_secrets_in_text(&p.base_url),
+                            cage_core::llm::redact_url_credentials(&p.base_url),
                             mask_api_key(&p.api_key),
                             enabled_models
                         );

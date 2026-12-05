@@ -445,12 +445,14 @@ pub(crate) async fn fetch_llm_models(mut provider: LlmProviderConfig) -> Result<
     tauri::async_runtime::spawn_blocking(move || {
         let disk = load_config();
         if let Some(orig) = disk.llm_hub.providers.iter().find(|p| p.id == provider.id) {
-            provider.restore_masked_secrets_from(orig);
+            if let Err(err) = provider.try_restore_masked_secrets_from(orig) {
+                return Err(err.to_string());
+            }
         }
-        fetch_provider_models(&provider)
+        Ok(fetch_provider_models(&provider))
     })
     .await
-    .map_err(|e| format!("拉取模型列表失败: {e}"))
+    .map_err(|e| format!("拉取模型列表失败: {e}"))?
 }
 
 
@@ -462,12 +464,14 @@ pub(crate) async fn test_llm_provider(
     tauri::async_runtime::spawn_blocking(move || {
         let disk = load_config();
         if let Some(orig) = disk.llm_hub.providers.iter().find(|p| p.id == provider.id) {
-            provider.restore_masked_secrets_from(orig);
+            if let Err(err) = provider.try_restore_masked_secrets_from(orig) {
+                return Err(err.to_string());
+            }
         }
-        test_provider_model(&provider, model_id.as_deref())
+        Ok(test_provider_model(&provider, model_id.as_deref()))
     })
     .await
-    .map_err(|e| format!("连通测试失败: {e}"))
+    .map_err(|e| format!("连通测试失败: {e}"))?
 }
 
 

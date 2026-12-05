@@ -438,20 +438,87 @@ pub fn resolve_models_endpoint(provider: &LlmProviderConfig) -> String {
     }
 }
 
+pub fn is_allowed_llm_api_key_env_var(name: &str) -> bool {
+    const ALLOWED: &[&str] = &[
+        "AI_GATEWAY_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ARK_API_KEY",
+        "AZURE_OPENAI_API_KEY",
+        "BAICHUAN_API_KEY",
+        "BAILIAN_API_KEY",
+        "BEDROCK_API_KEY",
+        "CAGE_LLM_API_KEY",
+        "CEREBRAS_API_KEY",
+        "COHERE_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "DEEPINFRA_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "FIREWORKS_API_KEY",
+        "GEMINI_API_KEY",
+        "GLM_API_KEY",
+        "GOOGLE_API_KEY",
+        "GROQ_API_KEY",
+        "HUNYUAN_API_KEY",
+        "HYPERBOLIC_API_KEY",
+        "KIMI_API_KEY",
+        "LMSTUDIO_API_KEY",
+        "MINIMAX_API_KEY",
+        "MISTRAL_API_KEY",
+        "MOONSHOT_API_KEY",
+        "NOVITA_API_KEY",
+        "NVIDIA_API_KEY",
+        "OLLAMA_API_KEY",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "PERPLEXITY_API_KEY",
+        "QWEN_API_KEY",
+        "SAMBANOVA_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "STEPFUN_API_KEY",
+        "TOGETHER_API_KEY",
+        "VERTEX_API_KEY",
+        "VOLCENGINE_API_KEY",
+        "XAI_API_KEY",
+        "YI_API_KEY",
+        "ZHIPU_API_KEY",
+    ];
+    ALLOWED.contains(&name)
+}
+
+pub fn validate_api_key_env_reference(raw: &str) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('$') {
+        return Ok(None);
+    }
+    let var = if let Some(inner) = trimmed.strip_prefix("${") {
+        inner
+            .strip_suffix('}')
+            .map(str::trim)
+            .ok_or_else(|| "无效的环境变量引用".to_string())?
+    } else {
+        let rest = trimmed.trim_start_matches('$').trim();
+        if rest.contains('{') || rest.contains('}') {
+            return Err("无效的环境变量引用".into());
+        }
+        rest
+    };
+    if var.is_empty() {
+        return Err("无效的环境变量引用".into());
+    }
+    if !is_allowed_llm_api_key_env_var(var) {
+        return Err(format!("不允许引用非模型服务商环境变量 ${var}"));
+    }
+    Ok(Some(var.to_string()))
+}
+
 pub fn resolve_api_key(raw: &str) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
     }
-    if let Some(var_name) = trimmed.strip_prefix('$') {
-        let var = var_name
-            .trim_start_matches('{')
-            .trim_end_matches('}')
-            .trim();
-        if var.is_empty() {
-            return Err("无效的环境变量引用".into());
-        }
-        match std::env::var(var) {
+    if let Some(var) = validate_api_key_env_reference(trimmed)? {
+        match std::env::var(&var) {
             Ok(val) if !val.trim().is_empty() => Ok(val.trim().to_string()),
             _ => Err(format!("环境变量 ${var} 未设置或为空")),
         }
@@ -500,10 +567,153 @@ pub fn is_local_endpoint(url: &str) -> bool {
     h == "localhost" || h == "::1" || h == "0.0.0.0" || is_ipv4_loopback(&h)
 }
 
-pub(super) fn redact_display_url(raw: &str) -> String {
+fn is_sensitive_query_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    matches!(
+        k.as_str(),
+        "key"
+            | "api_key"
+            | "apikey"
+            | "api-key"
+            | "token"
+            | "access_token"
+            | "access-token"
+            | "auth"
+            | "auth_token"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "passwd"
+            | "pwd"
+            | "sig"
+            | "signature"
+    )
+}
+
+/// Redact `userinfo@` credentials, sensitive query parameters (`key`, `api_key`, `token`, etc.),
+/// and embedded secret tokens from a URL while preserving non-sensitive query params and `#` suffix.
+pub fn redact_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let (without_frag, frag_part) = match trimmed.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (trimmed, None),
+    };
+    let (before_query, query_part) = match without_frag.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (without_frag, None),
+    };
+
+    let masked_base = if let Some((scheme, rest)) = before_query.split_once("://") {
+        let auth_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let path = &rest[auth_end..];
+        let clean_auth = if let Some((_, host_port)) = authority.rsplit_once('@') {
+            format!("[REDACTED]@{host_port}")
+        } else {
+            authority.to_string()
+        };
+        format!("{scheme}://{clean_auth}{path}")
+    } else {
+        before_query.to_string()
+    };
+
+    let mut out = masked_base;
+    if let Some(q) = query_part {
+        let masked_params: Vec<String> = q
+            .split('&')
+            .map(|pair| {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if is_sensitive_query_key(k) && !v.is_empty() {
+                        format!("{k}=[REDACTED]")
+                    } else {
+                        pair.to_string()
+                    }
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        out.push('?');
+        out.push_str(&masked_params.join("&"));
+    }
+    if let Some(frag) = frag_part {
+        out.push('#');
+        if !frag.is_empty() {
+            out.push_str(frag);
+        }
+    }
+    crate::guard::redact_secrets_in_text(&out)
+}
+
+pub(crate) fn redact_display_url(raw: &str) -> String {
     let no_frag = raw.split('#').next().unwrap_or(raw);
     let no_query = no_frag.split('?').next().unwrap_or(no_frag);
-    crate::guard::redact_secrets_in_text(no_query)
+    redact_url_credentials(no_query)
+}
+
+/// Extract canonical `(scheme, host, port)` origin from an HTTP/HTTPS URL.
+pub(crate) fn canonical_url_origin(raw: &str) -> Option<(String, String, u16)> {
+    let s = raw.trim().trim_end_matches('#');
+    let (scheme_raw, rest) = s.split_once("://")?;
+    let scheme = scheme_raw.trim().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority)
+        .trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let (host, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (v6, tail) = after_bracket.split_once(']')?;
+        let host = v6.trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let p_str = tail.strip_prefix(':')?;
+            p_str.parse::<u16>().ok()?
+        };
+        (host, port)
+    } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+        let host = h.trim().to_ascii_lowercase();
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = p_str.parse::<u16>().ok()?;
+        (host, port)
+    } else {
+        (host_port.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme, host, port))
+}
+
+pub(crate) fn same_url_origin_or_both_empty(a: &str, b: &str) -> bool {
+    let ta = a.trim().trim_end_matches('#');
+    let tb = b.trim().trim_end_matches('#');
+    if ta.is_empty() && tb.is_empty() {
+        return true;
+    }
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    match (canonical_url_origin(ta), canonical_url_origin(tb)) {
+        (Some(oa), Some(ob)) => oa == ob,
+        _ => ta == tb,
+    }
 }
 
 pub(super) fn validate_model_id_for_url(provider: &LlmProviderConfig, model_id: &str) -> std::result::Result<(), String> {

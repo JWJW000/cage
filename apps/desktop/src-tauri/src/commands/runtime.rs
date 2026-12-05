@@ -407,7 +407,18 @@ pub(crate) async fn update_config(app: AppHandle, mut config: CageConfig) -> Res
     let (masked_validated, summary) = tauri::async_runtime::spawn_blocking(
         move || -> Result<(CageConfig, TraySummary), String> {
             let prev = load_config();
-            config.restore_masked_secrets_from(&prev);
+            if !prev.llm_hub.providers.is_empty() && config.llm_hub.providers.is_empty() {
+                config.llm.enabled = false;
+                config.llm.api_key.clear();
+                config.llm.base_url.clear();
+                config.llm.model.clear();
+                config.llm_hub.default_model = None;
+                config.llm_hub.audit_model = None;
+                config.llm_hub.fallback_model = None;
+            }
+            config
+                .try_restore_masked_secrets_from(&prev)
+                .map_err(|e| e.to_string())?;
             let validated = cage_core::config::validate_and_normalize_config(&config)
                 .map_err(|e| e.to_string())?;
             save_config(&validated).map_err(|e| e.to_string())?;

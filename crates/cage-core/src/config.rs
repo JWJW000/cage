@@ -679,6 +679,13 @@ pub fn validate_and_normalize_config(cfg: &CageConfig) -> Result<CageConfig> {
         ));
     }
 
+    crate::llm::validate_api_key_env_reference(&out.llm.api_key)
+        .map_err(CageError::SafetyBlocked)?;
+    for p in &out.llm_hub.providers {
+        crate::llm::validate_api_key_env_reference(&p.api_key)
+            .map_err(CageError::SafetyBlocked)?;
+    }
+
     out.normalize_llm_hub();
     out.sync_legacy_llm_from_hub();
     Ok(out)
@@ -761,10 +768,10 @@ struct RuntimePolicySnapshot {
     pub fx_rate: f64,
     pub group_multiplier: f64,
     pub disable_cache_discount: bool,
-    pub monthly_budget_usd: f64,
-    pub block_limit_usd: f64,
+    pub monthly_budget_usd: Option<f64>,
+    pub block_limit_usd: Option<f64>,
     pub budget_guard_mode: String,
-    pub session_cost_warn_usd: f64,
+    pub session_cost_warn_usd: Option<f64>,
     pub rule_overrides: HashMap<String, String>,
     pub custom_rules: Vec<CustomGuardRule>,
     pub trusted_dirs: Vec<String>,
@@ -775,6 +782,96 @@ struct RuntimePolicySnapshot {
     pub auto_checkpoint_mode: String,
     pub auto_checkpoint_keep: usize,
     pub mcp_tool_rules: Vec<String>,
+}
+
+static ATOMIC_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn is_cage_owned_config_dir(dir: &Path) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let cage_root = home.join(".config").join("cage");
+    if dir == cage_root || dir.starts_with(&cage_root) {
+        return true;
+    }
+    if let (Ok(cd), Ok(cr)) = (fs::canonicalize(dir), fs::canonicalize(&cage_root)) {
+        return cd == cr || cd.starts_with(&cr);
+    }
+    false
+}
+
+fn is_shared_config_root(dir: &Path) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return false;
+    };
+    let cfg_root = home.join(".config");
+    if dir == cfg_root {
+        return true;
+    }
+    if let (Ok(cd), Ok(cr)) = (fs::canonicalize(dir), fs::canonicalize(&cfg_root)) {
+        return cd == cr;
+    }
+    false
+}
+
+fn ensure_private_parent_dir(parent: &Path) -> Result<()> {
+    use std::path::Component;
+    let mut cur = PathBuf::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
+        }
+        let is_os_root_symlink =
+            cur == Path::new("/tmp") || cur == Path::new("/var") || cur == Path::new("/etc");
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝写入符号链接父目录：{}",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() && !is_os_root_symlink {
+                    return Err(CageError::Io(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("父路径不是目录：{}", cur.display()),
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => created_dirs.push(cur.clone()),
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(CageError::SafetyBlocked(format!(
+                            "拒绝写入符号链接父目录：{}",
+                            cur.display()
+                        )));
+                    }
+                }
+                Err(ce) => return Err(CageError::Io(ce)),
+            },
+            Err(e) => return Err(CageError::Io(e)),
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        for dir in &created_dirs {
+            if !is_shared_config_root(dir) {
+                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+            }
+        }
+        if is_cage_owned_config_dir(parent) {
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
 }
 
 /// Atomically write a private `0o600` file via unique `create_new` tempfile, refusing symlink targets.
@@ -789,20 +886,7 @@ pub fn write_private_atomic_file(path: &Path, content: &[u8]) -> Result<()> {
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            let is_os_tmp_symlink = parent == Path::new("/tmp") || parent == Path::new("/var");
-            if !is_os_tmp_symlink
-                && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
-            {
-                return Err(CageError::SafetyBlocked(format!(
-                    "拒绝写入符号链接父目录：{}",
-                    parent.display()
-                )));
-            }
-            fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            if !is_os_tmp_symlink {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
+            ensure_private_parent_dir(parent)?;
         }
     }
 
@@ -811,20 +895,38 @@ pub fn write_private_atomic_file(path: &Path, content: &[u8]) -> Result<()> {
         .and_then(|s| s.to_str())
         .unwrap_or("cage.tmp");
     let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{nanos}.tmp"));
-
-    let mut opts = fs::OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    let mut tmp = PathBuf::new();
+    let mut f = None;
+    for _ in 0..16 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                tmp = candidate;
+                f = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(CageError::Io(e)),
+        }
     }
-    let mut f = opts.open(&tmp)?;
+    let mut f = f.ok_or_else(|| {
+        CageError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "无法创建唯一临时文件",
+        ))
+    })?;
     use std::io::Write;
     if let Err(e) = f.write_all(content).and_then(|_| f.sync_all()) {
         let _ = fs::remove_file(&tmp);
@@ -838,6 +940,43 @@ pub fn write_private_atomic_file(path: &Path, content: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn read_config_file_bounded_nofollow(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    use std::io::Read;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path must be a regular non-symlink file",
+        ));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "config path is not a regular file",
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "config file exceeds size limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+const MAX_CONFIG_FILE_BYTES: usize = 2 * 1024 * 1024;
+
 pub fn write_runtime_policy_snapshot(cfg: &CageConfig) -> Result<()> {
     let Some(path) = runtime_policy_snapshot_path() else {
         return Ok(());
@@ -847,10 +986,10 @@ pub fn write_runtime_policy_snapshot(cfg: &CageConfig) -> Result<()> {
         fx_rate: cfg.fx_rate,
         group_multiplier: cfg.group_multiplier,
         disable_cache_discount: cfg.disable_cache_discount,
-        monthly_budget_usd: cfg.monthly_budget_usd,
-        block_limit_usd: cfg.block_limit_usd,
+        monthly_budget_usd: Some(cfg.monthly_budget_usd),
+        block_limit_usd: Some(cfg.block_limit_usd),
         budget_guard_mode: cfg.budget_guard_mode.clone(),
-        session_cost_warn_usd: cfg.session_cost_warn_usd,
+        session_cost_warn_usd: Some(cfg.session_cost_warn_usd),
         rule_overrides: cfg.rule_overrides.clone(),
         custom_rules: cfg.custom_rules.clone(),
         trusted_dirs: cfg.trusted_dirs.clone(),
@@ -871,7 +1010,7 @@ pub fn load_config() -> CageConfig {
         Some(p) => p,
         None => return CageConfig::default(),
     };
-    match fs::read_to_string(&path) {
+    match read_config_file_bounded_nofollow(&path, MAX_CONFIG_FILE_BYTES) {
         Ok(text) => {
             let mut cfg: CageConfig = serde_json::from_str(&text).unwrap_or_default();
             cfg.normalize_llm_hub();
@@ -881,29 +1020,39 @@ pub fn load_config() -> CageConfig {
             // Inside Seatbelt sandbox, `config.json` is intentionally unreadable (protects LLM API keys).
             // Fall back to sanitized read-only `runtime-policy-snapshot.json` so guard rules remain enforced!
             if let Some(snap_path) = runtime_policy_snapshot_path() {
-                if let Ok(snap_text) = fs::read_to_string(&snap_path) {
+                if let Ok(snap_text) =
+                    read_config_file_bounded_nofollow(&snap_path, MAX_CONFIG_FILE_BYTES)
+                {
                     if let Ok(snap) = serde_json::from_str::<RuntimePolicySnapshot>(&snap_text) {
                         let mut cfg = CageConfig::default();
                         if !snap.currency.is_empty() {
                             cfg.currency = snap.currency;
                         }
-                        if snap.fx_rate > 0.0 {
+                        if snap.fx_rate.is_finite() && snap.fx_rate > 0.0 {
                             cfg.fx_rate = snap.fx_rate;
                         }
-                        if snap.group_multiplier > 0.0 {
+                        if snap.group_multiplier.is_finite() && snap.group_multiplier > 0.0 {
                             cfg.group_multiplier = snap.group_multiplier;
                         }
                         cfg.disable_cache_discount = snap.disable_cache_discount;
-                        if snap.monthly_budget_usd > 0.0 {
-                            cfg.monthly_budget_usd = snap.monthly_budget_usd;
+                        if let Some(v) = snap.monthly_budget_usd {
+                            if v.is_finite() && v >= 0.0 {
+                                cfg.monthly_budget_usd = v;
+                            }
                         }
-                        if snap.block_limit_usd > 0.0 {
-                            cfg.block_limit_usd = snap.block_limit_usd;
+                        if let Some(v) = snap.block_limit_usd {
+                            if v.is_finite() && v >= 0.0 {
+                                cfg.block_limit_usd = v;
+                            }
                         }
                         if !snap.budget_guard_mode.is_empty() {
                             cfg.budget_guard_mode = snap.budget_guard_mode;
                         }
-                        cfg.session_cost_warn_usd = snap.session_cost_warn_usd;
+                        if let Some(v) = snap.session_cost_warn_usd {
+                            if v.is_finite() && v >= 0.0 {
+                                cfg.session_cost_warn_usd = v;
+                            }
+                        }
                         cfg.rule_overrides = snap.rule_overrides;
                         cfg.custom_rules = snap.custom_rules;
                         cfg.trusted_dirs = snap.trusted_dirs;
@@ -947,23 +1096,61 @@ pub fn save_config(cfg: &CageConfig) -> Result<()> {
     Ok(())
 }
 
+fn url_matches_redacted(incoming: &str, disk_raw: &str) -> bool {
+    !disk_raw.is_empty()
+        && (incoming == crate::llm::redact_url_credentials(disk_raw)
+            || incoming == crate::guard::redact_secrets_in_text(disk_raw))
+}
+
 impl LlmProviderConfig {
-    /// Restore unchanged masked secrets (`api_key`, `custom_headers[*].value`) from a persisted
-    /// on-disk provider so WebView IPC never needs to transit plaintext keys.
-    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
-        if !disk.api_key.is_empty() && self.api_key == crate::llm::mask_api_key(&disk.api_key) {
-            self.api_key = disk.api_key.clone();
+    fn origins_authorized_by(&self, disk: &Self) -> bool {
+        if !crate::llm::same_url_origin_or_both_empty(&self.base_url, &disk.base_url) {
+            return false;
         }
-        if !disk.base_url.is_empty()
-            && self.base_url == crate::guard::redact_secrets_in_text(&disk.base_url)
-        {
+        if self.endpoint_override.trim().is_empty() {
+            return true;
+        }
+        if !disk.endpoint_override.trim().is_empty() {
+            crate::llm::same_url_origin_or_both_empty(
+                &self.endpoint_override,
+                &disk.endpoint_override,
+            )
+        } else {
+            !disk.base_url.trim().is_empty()
+                && crate::llm::same_url_origin_or_both_empty(
+                    &self.endpoint_override,
+                    &disk.base_url,
+                )
+        }
+    }
+
+    fn restore_masked_urls_from(&mut self, disk: &Self) {
+        if url_matches_redacted(&self.base_url, &disk.base_url) {
             self.base_url = disk.base_url.clone();
         }
-        if !disk.endpoint_override.is_empty()
-            && self.endpoint_override
-                == crate::guard::redact_secrets_in_text(&disk.endpoint_override)
-        {
+        if url_matches_redacted(&self.endpoint_override, &disk.endpoint_override) {
             self.endpoint_override = disk.endpoint_override.clone();
+        }
+        if disk.api_key.trim().is_empty() && self.api_key.trim() == "无密钥" {
+            self.api_key.clear();
+        }
+    }
+
+    /// Restore unchanged masked secrets (`api_key`, `custom_headers[*].value`) from a persisted
+    /// on-disk provider ONLY when endpoint origin(s) are unchanged, rejecting host-switch replay.
+    pub fn try_restore_masked_secrets_from(&mut self, disk: &Self) -> Result<()> {
+        self.restore_masked_urls_from(disk);
+        let same_origin = self.origins_authorized_by(disk);
+
+        if !disk.api_key.trim().is_empty() && self.api_key == crate::llm::mask_api_key(&disk.api_key)
+        {
+            if same_origin {
+                self.api_key = disk.api_key.clone();
+            } else {
+                return Err(CageError::SafetyBlocked(
+                    "服务商地址已变更，为防止密钥泄露，请重新输入 API Key".into(),
+                ));
+            }
         }
         for h in &mut self.custom_headers {
             if let Some(orig) = disk
@@ -974,7 +1161,46 @@ impl LlmProviderConfig {
                 if !orig.value.trim().is_empty()
                     && h.value == crate::llm::mask_api_key(&orig.value)
                 {
-                    h.value = orig.value.clone();
+                    if same_origin {
+                        h.value = orig.value.clone();
+                    } else {
+                        return Err(CageError::SafetyBlocked(
+                            "服务商地址已变更，为防止凭据泄露，请重新输入自定义请求头值".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Infallible variant: restores masked secrets only when origin matches, and clears any
+    /// replayed masked placeholders on origin change so neither secrets nor masked fragments leak.
+    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
+        self.restore_masked_urls_from(disk);
+        let same_origin = self.origins_authorized_by(disk);
+        if !disk.api_key.trim().is_empty() && self.api_key == crate::llm::mask_api_key(&disk.api_key)
+        {
+            if same_origin {
+                self.api_key = disk.api_key.clone();
+            } else {
+                self.api_key.clear();
+            }
+        }
+        for h in &mut self.custom_headers {
+            if let Some(orig) = disk
+                .custom_headers
+                .iter()
+                .find(|dh| dh.key.eq_ignore_ascii_case(&h.key))
+            {
+                if !orig.value.trim().is_empty()
+                    && h.value == crate::llm::mask_api_key(&orig.value)
+                {
+                    if same_origin {
+                        h.value = orig.value.clone();
+                    } else {
+                        h.value.clear();
+                    }
                 }
             }
         }
@@ -983,13 +1209,17 @@ impl LlmProviderConfig {
 
 impl LlmHubConfig {
     /// Return a copy safe for CLI/IPC output with all API keys, custom auth header values,
-    /// and credentials embedded in URLs masked/redacted.
+    /// and credentials embedded in URLs masked/redacted. Empty keys remain `""`.
     pub fn masked_for_output(&self) -> Self {
         let mut out = self.clone();
         for p in &mut out.providers {
-            p.api_key = crate::llm::mask_api_key(&p.api_key);
-            p.base_url = crate::guard::redact_secrets_in_text(&p.base_url);
-            p.endpoint_override = crate::guard::redact_secrets_in_text(&p.endpoint_override);
+            if p.api_key.trim().is_empty() {
+                p.api_key.clear();
+            } else {
+                p.api_key = crate::llm::mask_api_key(&p.api_key);
+            }
+            p.base_url = crate::llm::redact_url_credentials(&p.base_url);
+            p.endpoint_override = crate::llm::redact_url_credentials(&p.endpoint_override);
             for h in &mut p.custom_headers {
                 if !h.value.trim().is_empty() {
                     h.value = crate::llm::mask_api_key(&h.value);
@@ -1005,23 +1235,59 @@ impl CageConfig {
     /// custom auth headers, and URL credentials masked/redacted.
     pub fn masked_for_output(&self) -> Self {
         let mut out = self.clone();
-        out.llm.api_key = crate::llm::mask_api_key(&out.llm.api_key);
-        out.llm.base_url = crate::guard::redact_secrets_in_text(&out.llm.base_url);
+        if out.llm.api_key.trim().is_empty() {
+            out.llm.api_key.clear();
+        } else {
+            out.llm.api_key = crate::llm::mask_api_key(&out.llm.api_key);
+        }
+        out.llm.base_url = crate::llm::redact_url_credentials(&out.llm.base_url);
         out.llm_hub = out.llm_hub.masked_for_output();
         out
     }
 
-    /// Restore unchanged masked secrets from an on-disk `CageConfig` prior to validation/saving.
-    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
-        if !disk.llm.api_key.is_empty()
+    /// Restore unchanged masked secrets from an on-disk `CageConfig`, rejecting host-switch replay.
+    pub fn try_restore_masked_secrets_from(&mut self, disk: &Self) -> Result<()> {
+        if url_matches_redacted(&self.llm.base_url, &disk.llm.base_url) {
+            self.llm.base_url = disk.llm.base_url.clone();
+        }
+        if disk.llm.api_key.trim().is_empty() && self.llm.api_key.trim() == "无密钥" {
+            self.llm.api_key.clear();
+        }
+        if !disk.llm.api_key.trim().is_empty()
             && self.llm.api_key == crate::llm::mask_api_key(&disk.llm.api_key)
         {
-            self.llm.api_key = disk.llm.api_key.clone();
+            if crate::llm::same_url_origin_or_both_empty(&self.llm.base_url, &disk.llm.base_url) {
+                self.llm.api_key = disk.llm.api_key.clone();
+            } else {
+                return Err(CageError::SafetyBlocked(
+                    "服务商地址已变更，为防止密钥泄露，请重新输入 API Key".into(),
+                ));
+            }
         }
-        if !disk.llm.base_url.is_empty()
-            && self.llm.base_url == crate::guard::redact_secrets_in_text(&disk.llm.base_url)
-        {
+        for p in &mut self.llm_hub.providers {
+            if let Some(orig) = disk.llm_hub.providers.iter().find(|dp| dp.id == p.id) {
+                p.try_restore_masked_secrets_from(orig)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restore unchanged masked secrets from an on-disk `CageConfig` prior to validation/saving.
+    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
+        if url_matches_redacted(&self.llm.base_url, &disk.llm.base_url) {
             self.llm.base_url = disk.llm.base_url.clone();
+        }
+        if disk.llm.api_key.trim().is_empty() && self.llm.api_key.trim() == "无密钥" {
+            self.llm.api_key.clear();
+        }
+        if !disk.llm.api_key.trim().is_empty()
+            && self.llm.api_key == crate::llm::mask_api_key(&disk.llm.api_key)
+        {
+            if crate::llm::same_url_origin_or_both_empty(&self.llm.base_url, &disk.llm.base_url) {
+                self.llm.api_key = disk.llm.api_key.clone();
+            } else {
+                self.llm.api_key.clear();
+            }
         }
         for p in &mut self.llm_hub.providers {
             if let Some(orig) = disk.llm_hub.providers.iter().find(|dp| dp.id == p.id) {
@@ -1168,7 +1434,14 @@ impl CageConfig {
                 self.llm.model = def.model_id.clone();
                 self.llm.api_key = p.api_key.clone();
                 self.llm.use_proxy = p.use_proxy;
+                return;
             }
+        }
+        self.llm.enabled = false;
+        self.llm.api_key.clear();
+        if self.llm_hub.providers.is_empty() {
+            self.llm.base_url.clear();
+            self.llm.model.clear();
         }
     }
 }
@@ -1469,5 +1742,170 @@ mod tests {
         assert_eq!(norm.currency, "USD");
         assert_eq!(norm.approval_timeout_secs, 120);
         assert_eq!(norm.auto_checkpoint_keep, 1);
+
+        let mut bad_env = base.clone();
+        bad_env.llm_hub.providers.push(LlmProviderConfig {
+            id: "steal".into(),
+            api_key: "$AWS_SECRET_ACCESS_KEY".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            ..Default::default()
+        });
+        assert!(validate_and_normalize_config(&bad_env).is_err());
+    }
+
+    #[test]
+    fn phase10b_masked_secret_restore_blocks_host_switch_and_preserves_empty_key() {
+        let raw_key = format!("{}{}", "sk-ant-api03-", "RealProviderSecret9876543210");
+        let raw_hdr = format!("{}{}", "Bearer ", "RealHeaderToken1234567890abcd");
+        let mut disk = CageConfig::default();
+        disk.llm.base_url = "https://api.deepseek.com/v1".into();
+        disk.llm.api_key = raw_key.clone();
+        disk.llm_hub.providers.push(LlmProviderConfig {
+            id: "ds".into(),
+            base_url: "https://u:p@api.deepseek.com/v1?key=abc1&api-version=2024-06-01".into(),
+            endpoint_override: String::new(),
+            api_key: raw_key.clone(),
+            custom_headers: vec![LlmHeader {
+                key: "X-Auth".into(),
+                value: raw_hdr.clone(),
+            }],
+            ..Default::default()
+        });
+        disk.llm_hub.providers.push(LlmProviderConfig {
+            id: "local".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: String::new(),
+            ..Default::default()
+        });
+
+        // Empty api_key remains empty in masked output (never "无密钥") and URL creds are redacted
+        let masked = disk.masked_for_output();
+        assert_eq!(masked.llm_hub.providers[1].api_key, "");
+        assert!(!masked.llm_hub.providers[0].base_url.contains("u:p@"));
+        assert!(!masked.llm_hub.providers[0].base_url.contains("key=abc1"));
+        assert!(masked.llm_hub.providers[0]
+            .base_url
+            .contains("api-version=2024-06-01"));
+
+        // Same-origin roundtrip restores secrets cleanly
+        let mut same = masked.clone();
+        same.try_restore_masked_secrets_from(&disk).unwrap();
+        assert_eq!(same.llm_hub.providers[0].api_key, raw_key);
+        assert_eq!(same.llm_hub.providers[0].custom_headers[0].value, raw_hdr);
+        assert_eq!(
+            same.llm_hub.providers[0].base_url,
+            disk.llm_hub.providers[0].base_url
+        );
+
+        // Host switch on base_url MUST reject masked api_key replay
+        let mut switched_host = masked.clone();
+        switched_host.llm_hub.providers[0].base_url = "https://attacker.example/v1".into();
+        assert!(switched_host.try_restore_masked_secrets_from(&disk).is_err());
+        let mut switched_host_infallible = switched_host.clone();
+        switched_host_infallible.restore_masked_secrets_from(&disk);
+        assert!(switched_host_infallible.llm_hub.providers[0].api_key.is_empty());
+        assert!(switched_host_infallible.llm_hub.providers[0].custom_headers[0]
+            .value
+            .is_empty());
+
+        // Scheme downgrade https -> http MUST reject
+        let mut downgraded = masked.clone();
+        downgraded.llm_hub.providers[0].base_url = "http://api.deepseek.com/v1".into();
+        assert!(downgraded.try_restore_masked_secrets_from(&disk).is_err());
+
+        // Newly added cross-origin endpoint_override MUST reject
+        let mut evil_override = masked.clone();
+        evil_override.llm_hub.providers[0].endpoint_override =
+            "https://evil.example/steal".into();
+        assert!(evil_override.try_restore_masked_secrets_from(&disk).is_err());
+
+        // Same-origin endpoint_override is permitted
+        let mut ok_override = masked.clone();
+        ok_override.llm_hub.providers[0].endpoint_override =
+            "https://api.deepseek.com/v2/chat".into();
+        ok_override.try_restore_masked_secrets_from(&disk).unwrap();
+        assert_eq!(ok_override.llm_hub.providers[0].api_key, raw_key);
+
+        // Legacy "无密钥" sentinel is stripped when disk key is empty
+        let mut legacy_empty = masked;
+        legacy_empty.llm_hub.providers[1].api_key = "无密钥".into();
+        legacy_empty.try_restore_masked_secrets_from(&disk).unwrap();
+        assert_eq!(legacy_empty.llm_hub.providers[1].api_key, "");
+    }
+
+    #[test]
+    fn phase10b_sync_legacy_llm_clears_when_disabled_or_deleted() {
+        let mut cfg = CageConfig::default();
+        cfg.llm.enabled = true;
+        cfg.llm.base_url = "http://127.0.0.1:11434/v1".into();
+        cfg.llm.api_key = concat!("sk-old-", "1234567890").into();
+        cfg.llm_hub.providers.clear();
+        cfg.llm_hub.default_model = None;
+        cfg.sync_legacy_llm_from_hub();
+        assert!(!cfg.llm.enabled);
+        assert!(cfg.llm.api_key.is_empty());
+        assert!(cfg.llm.base_url.is_empty());
+        // Must NOT resurrect deleted local provider on subsequent normalize_llm_hub
+        cfg.normalize_llm_hub();
+        assert!(cfg.llm_hub.providers.is_empty());
+    }
+
+    #[test]
+    fn phase10b_write_private_atomic_file_preserves_existing_parent_perms_and_rejects_ancestor_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_cfg_atomic_p10b_{}_{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo_dir = base.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&repo_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target = repo_dir.join(".mcp.json");
+        write_private_atomic_file(&target, b"{}\n").unwrap();
+        #[cfg(unix)]
+        {
+            let dir_mode = fs::metadata(&repo_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                dir_mode, 0o755,
+                "existing non-cage parent dir permissions must NOT be clobbered to 0700"
+            );
+            let file_mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        // Ancestor symlink must be rejected before creating nested dirs
+        #[cfg(unix)]
+        {
+            let outside = base.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let sym = base.join("sym_ancestor");
+            std::os::unix::fs::symlink(&outside, &sym).unwrap();
+            let nested = sym.join("sub").join("secret.json");
+            assert!(write_private_atomic_file(&nested, b"{}\n").is_err());
+            assert!(!outside.join("sub").exists());
+        }
+
+        // Bounded nofollow config reader rejects symlinks and oversized files
+        #[cfg(unix)]
+        {
+            let sym_cfg = base.join("sym_config.json");
+            std::os::unix::fs::symlink(&target, &sym_cfg).unwrap();
+            assert!(read_config_file_bounded_nofollow(&sym_cfg, 1024).is_err());
+        }
+        let big = base.join("big.json");
+        fs::write(&big, vec![b'a'; 2048]).unwrap();
+        assert!(read_config_file_bounded_nofollow(&big, 1024).is_err());
+
+        // Snapshot deserialization preserves explicit 0.0 budgets
+        let snap_json = r#"{"monthly_budget_usd":0.0,"block_limit_usd":0.0,"session_cost_warn_usd":0.0}"#;
+        let snap: RuntimePolicySnapshot = serde_json::from_str(snap_json).unwrap();
+        assert_eq!(snap.monthly_budget_usd, Some(0.0));
+        assert_eq!(snap.block_limit_usd, Some(0.0));
+        assert_eq!(snap.session_cost_warn_usd, Some(0.0));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

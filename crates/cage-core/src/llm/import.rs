@@ -2,7 +2,7 @@ use super::importers::{
     probe_local_engines_source, read_alma_db, read_cc_switch, read_claude_settings,
     read_codex_config, read_env_vars_source, read_magpie_providers, read_opencode_source,
 };
-use super::{host_of, mask_api_key};
+use super::{host_of, mask_api_key, redact_url_credentials};
 use crate::config::{load_config, save_config, CageConfig, LlmHeader, LlmProviderConfig};
 use crate::Result;
 use serde::{Deserialize, Serialize};
@@ -216,7 +216,7 @@ fn to_masked_candidate(e: &RawImportEntry, have: &[LlmProviderConfig]) -> LocalI
         name: e.provider.name.clone(),
         preset: e.provider.preset.clone(),
         protocol: e.provider.protocol.clone(),
-        base_url: e.provider.base_url.clone(),
+        base_url: redact_url_credentials(&e.provider.base_url),
         key_hint: mask_api_key(&e.provider.api_key),
         has_key: !e.provider.api_key.trim().is_empty(),
         models: e.provider.models.iter().map(|m| m.id.clone()).collect(),

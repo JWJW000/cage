@@ -1,7 +1,8 @@
 use super::parsers_cli::{
-    normalize_non_cached_input, open_cost_file_nofollow, parse_any_timestamp_utc,
-    read_bounded_line, read_cost_file_capped_nofollow, run_sqlite_json, split_model_names,
-    MAX_COST_JSON_BYTES, MAX_COST_LINE_BYTES,
+    bytes_as_cow_str, bytes_contains, normalize_non_cached_input, open_cost_file_nofollow,
+    parse_any_timestamp_utc, read_bounded_line, read_bounded_line_bytes,
+    read_cost_file_capped_nofollow, run_sqlite_json, split_model_names, FlexibleTimestamp,
+    LenientStr, LenientU64, MAX_COST_JSON_BYTES, MAX_COST_LINE_BYTES,
 };
 use super::pricing::{file_mtime_utc, parse_timestamp_utc, short_project_name};
 use super::scan::{
@@ -10,6 +11,7 @@ use super::scan::{
 };
 use super::UsageEvent;
 use chrono::{DateTime, Local, Utc};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::BufReader;
@@ -545,6 +547,18 @@ pub(super) fn parse_antigravity(
                 .follow_links(false)
                 .max_depth(3)
                 .into_iter()
+                .filter_entry(|e| {
+                    let name = e.file_name().to_str().unwrap_or("");
+                    !matches!(
+                        name,
+                        ".system_generated"
+                            | "scratch"
+                            | "browser_sandbox"
+                            | ".tempmediaStorage"
+                            | "node_modules"
+                            | ".git"
+                    )
+                })
                 .filter_map(|e| e.ok())
             {
                 let p = entry.path();
@@ -1121,48 +1135,71 @@ pub(super) fn map_magpie_agent_to_source(raw: &str) -> Option<String> {
     Some(mapped.to_string())
 }
 
+#[derive(Deserialize)]
+struct MagpieUsageLine<'a> {
+    #[serde(default, borrow)]
+    kind: LenientStr<'a>,
+    #[serde(default, rename = "in")]
+    raw_in: LenientU64,
+    #[serde(default, rename = "out")]
+    output: LenientU64,
+    #[serde(default)]
+    cache_read: LenientU64,
+    #[serde(default)]
+    cache_write: LenientU64,
+    #[serde(default, borrow)]
+    agent: LenientStr<'a>,
+    #[serde(default, borrow)]
+    served: LenientStr<'a>,
+    #[serde(default, borrow)]
+    model: LenientStr<'a>,
+    #[serde(default)]
+    t: FlexibleTimestamp,
+}
+
 pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let Some(file) = open_cost_file_nofollow(path) else {
         return;
     };
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
+    let mut reader = BufReader::with_capacity(128 * 1024, file);
+    let mut raw = Vec::with_capacity(4 * 1024);
+    let mut cached_mtime: Option<DateTime<Utc>> = None;
 
-    while let Some(ok_len) = read_bounded_line(&mut reader, &mut line, MAX_COST_LINE_BYTES) {
-        if !ok_len || line.contains("\"kind\":\"mcp\"") {
+    while let Some(ok_len) = read_bounded_line_bytes(&mut reader, &mut raw, MAX_COST_LINE_BYTES) {
+        if !ok_len || bytes_contains(&raw, b"\"kind\":\"mcp\"") {
             continue;
         }
-        let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+        let line = bytes_as_cow_str(&raw);
+        let Ok(obj) = serde_json::from_str::<MagpieUsageLine>(&line) else {
             continue;
         };
-        if obj.get("kind").and_then(|v| v.as_str()) == Some("mcp") {
+        if obj.kind.as_deref() == Some("mcp") {
             continue;
         }
-        let raw_in = obj.get("in").and_then(|v| v.as_u64()).unwrap_or(0);
-        let output = obj.get("out").and_then(|v| v.as_u64()).unwrap_or(0);
-        let cache_read = obj.get("cache_read").and_then(|v| v.as_u64()).unwrap_or(0);
-        let cache_write = obj.get("cache_write").and_then(|v| v.as_u64()).unwrap_or(0);
+        let raw_in = obj.raw_in.0.unwrap_or(0);
+        let output = obj.output.0.unwrap_or(0);
+        let cache_read = obj.cache_read.0.unwrap_or(0);
+        let cache_write = obj.cache_write.0.unwrap_or(0);
         let input_tokens = raw_in.saturating_sub(cache_read);
         if input_tokens + cache_read + cache_write + output == 0 {
             continue;
         }
-        let Some(source) = obj
-            .get("agent")
-            .and_then(|v| v.as_str())
-            .and_then(map_magpie_agent_to_source)
-        else {
+        let Some(source) = obj.agent.as_deref().and_then(map_magpie_agent_to_source) else {
             continue;
         };
         let (model, raw_model) = obj
-            .get("served")
-            .and_then(|v| v.as_str())
+            .served
+            .as_deref()
             .filter(|s| !s.is_empty())
-            .or_else(|| obj.get("model").and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+            .or_else(|| obj.model.as_deref().filter(|s| !s.is_empty()))
             .map(split_model_names)
             .unwrap_or_else(|| ("unknown".into(), None));
-        let timestamp = parse_any_timestamp_utc(obj.get("t"), path);
+        let timestamp = obj
+            .t
+            .0
+            .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
         let date = timestamp.with_timezone(&Local).date_naive();
-        let session_id = format!("magpie-{}-{}", source, date.format("%Y-%m-%d"));
+        let session_id = format!("magpie-{source}-{date}");
 
         out.push(UsageEvent {
             session_id,

@@ -269,3 +269,52 @@ monthly_usd = 9999.0
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase11a_disjoint_nested_allowed_mcp_servers_fails_closed_and_wildcard_narrows() {
+        let base = std::env::temp_dir().join(format!("cage_policy_disjoint_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let sub_disjoint = root.join("sub_disjoint");
+        let sub_star = root.join("sub_star");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(&sub_disjoint).unwrap();
+        fs::create_dir_all(&sub_star).unwrap();
+
+        fs::write(
+            root.join(".cage.toml"),
+            "[mcp]\nallowed_servers = [\"github\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            sub_disjoint.join(".cage.toml"),
+            "[mcp]\nallowed_servers = [\"slack\"]\n",
+        )
+        .unwrap();
+
+        let (_, eff, _) = load_effective_policy_for_cwd(&sub_disjoint).unwrap();
+        assert!(eff.has_mcp_server_allowlist());
+        assert!(eff.allowed_mcp_servers.is_empty());
+        assert!(!eff.is_mcp_server_allowed("github"));
+        assert!(!eff.is_mcp_server_allowed("slack"));
+        assert!(!eff.is_mcp_server_allowed("evil"));
+
+        // Wildcard parent + narrow child -> narrows cleanly to child list
+        fs::write(
+            root.join(".cage.toml"),
+            "[mcp]\nallowed_servers = [\"*\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            sub_star.join(".cage.toml"),
+            "[mcp]\nallowed_servers = [\"github\"]\n",
+        )
+        .unwrap();
+        let (_, eff2, _) = load_effective_policy_for_cwd(&sub_star).unwrap();
+        assert!(eff2.has_mcp_server_allowlist());
+        assert_eq!(eff2.allowed_mcp_servers, vec!["github"]);
+        assert!(eff2.is_mcp_server_allowed("github"));
+        assert!(!eff2.is_mcp_server_allowed("slack"));
+
+        let _ = fs::remove_dir_all(&base);
+    }

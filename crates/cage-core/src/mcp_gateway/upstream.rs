@@ -3,15 +3,16 @@ use super::{GatewayCatalogServer, GatewayCatalogTool, GATEWAY_PROTOCOL_VERSION};
 use crate::audit::Severity;
 use crate::mcp::McpServerSpec;
 use crate::mcp_security::{
-    compute_bundle_sha256_with_instructions, curl_post_direct, extract_jsonrpc_response,
-    measure_probe_tokens, parse_tools_from_result, probe_mcp_server_with_timeout,
-    scan_text_poisoning, verify_mcp_pins_at, McpPinStatus, McpProbeResult, McpToolInfo,
+    compute_bundle_sha256_with_instructions, curl_post_direct, expand_env_value,
+    extract_jsonrpc_response, measure_probe_tokens, parse_tools_from_result, scan_text_poisoning,
+    verify_mcp_pins_at, McpPinStatus, McpProbeResult, McpToolInfo,
 };
 use crate::mcp_server::{read_bounded_line, MAX_MCP_FRAME_BYTES};
 use chrono::Utc;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,7 +53,7 @@ impl PersistentStdioClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         for (k, v) in &spec.env {
-            cmd.env(k, v);
+            cmd.env(k, expand_env_value(v));
         }
         let mut child = cmd
             .spawn()
@@ -68,16 +69,20 @@ impl PersistentStdioClient {
             .ok_or_else(|| "无法打开上游 stdout".to_string())?;
         let stderr = child.stderr.take();
 
-        // Continuously drain stderr into a bounded 8 KB ring buffer (using bounded line reads)
-        // so long-lived Node/Python MCP processes NEVER block, SIGPIPE, or OOM on unbounded stderr!
+        // Continuously drain stderr in fixed chunks into an 8 KB ring buffer until EOF
+        // so long-lived Node/Python MCP processes NEVER block, SIGPIPE on >8 KB lines, or OOM.
         let stderr_ring = Arc::new(Mutex::new(String::new()));
-        if let Some(se) = stderr {
+        if let Some(mut se) = stderr {
             let ring = Arc::clone(&stderr_ring);
             std::thread::spawn(move || {
-                let mut rdr = BufReader::new(se);
-                while let Ok(Some(line)) = read_bounded_line(&mut rdr, 8192) {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = se.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&chunk[..n]);
                     if let Ok(mut g) = ring.lock() {
-                        g.push_str(&line);
+                        g.push_str(&text);
                         if g.len() > 8192 {
                             let drop_to = g.len() - 4096;
                             let safe_idx = g
@@ -92,9 +97,9 @@ impl PersistentStdioClient {
             });
         }
 
-        // Background stdout JSON-RPC frame reader (supports both NDJSON and case-insensitive Content-Length,
-        // with strict 16 MiB per-line/frame cap, header-count cap, and UTF-8 safe prefix slicing)
-        let (tx, rx) = mpsc::channel::<Value>();
+        // Background stdout JSON-RPC frame reader with bounded channel (dropping unsolicited
+        // notifications without an id so chatty idle upstreams cannot OOM the gateway).
+        let (tx, rx) = mpsc::sync_channel::<Value>(256);
         std::thread::spawn(move || {
             const MAX_HEADERS: usize = 32;
             let mut rdr = BufReader::new(stdout);
@@ -141,6 +146,9 @@ impl PersistentStdioClient {
                     trimmed.to_string()
                 };
                 if let Ok(val) = serde_json::from_str::<Value>(&payload) {
+                    if val.get("id").is_none_or(Value::is_null) {
+                        continue;
+                    }
                     if tx.send(val).is_err() {
                         break;
                     }
@@ -193,7 +201,8 @@ impl PersistentStdioClient {
         // so Gateway schema hashing and poisoning checks match `mcp_security::probe_stdio` 100% identically!
         let mut snapshots: Vec<McpToolInfo> = Vec::new();
         let mut cursor: Option<String> = None;
-        for _page in 0..10 {
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        for page in 0..10 {
             let params = match &cursor {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
@@ -211,8 +220,14 @@ impl PersistentStdioClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
-            if next.is_some() {
-                cursor = next;
+            if let Some(c) = next {
+                if !seen_cursors.insert(c.clone()) {
+                    return Err("上游 MCP 返回了循环分页游标 nextCursor".into());
+                }
+                if page == 9 {
+                    return Err("上游 MCP tools/list 分页超过 10 页上限，拒绝加载不完整工具清单".into());
+                }
+                cursor = Some(c);
             } else {
                 break;
             }
@@ -349,6 +364,7 @@ impl PersistentStdioClient {
 pub(super) struct PersistentHttpClient {
     spec: McpServerSpec,
     url: String,
+    pin_store_path: Option<PathBuf>,
     session_id: Option<String>,
     next_id: u64,
     catalog: GatewayCatalogServer,
@@ -356,6 +372,154 @@ pub(super) struct PersistentHttpClient {
 }
 
 impl PersistentHttpClient {
+    fn establish_verified_session(
+        spec: &McpServerSpec,
+        url: &str,
+        pin_store_path: Option<&Path>,
+        timeout: Duration,
+    ) -> std::result::Result<(Option<String>, GatewayCatalogServer, McpPinStatus), String> {
+        let deadline = Instant::now() + timeout;
+        let init_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": GATEWAY_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": { "name": "cage-gateway", "version": env!("CARGO_PKG_VERSION") }
+            }
+        });
+        let init_reply = curl_post_direct(url, &spec.headers, None, &init_req, timeout)?;
+        if matches!(init_reply.status, 404 | 405) {
+            return Err(format!(
+                "上游 HTTP MCP「{}」返回 HTTP {}（仅支持 Legacy SSE 或不支持 Streamable HTTP POST），拒绝绕过会话校验",
+                spec.name, init_reply.status
+            ));
+        }
+        if init_reply.status >= 400 || init_reply.status == 0 {
+            return Err(format!(
+                "上游 HTTP MCP「{}」初始化失败，状态码 {}",
+                spec.name, init_reply.status
+            ));
+        }
+        let init_resp = extract_jsonrpc_response(&init_reply.body, 1)
+            .ok_or_else(|| format!("上游 HTTP MCP「{}」返回了无效的 initialize JSON-RPC 响应", spec.name))?;
+        if let Some(err) = init_resp.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("JSON-RPC error");
+            return Err(format!("上游 MCP 错误: {msg}"));
+        }
+        let instructions = init_resp
+            .get("result")
+            .and_then(|r| r.get("instructions"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let session_id = init_reply.headers.get("mcp-session-id").cloned();
+
+        let _ = curl_post_direct(
+            url,
+            &spec.headers,
+            session_id.as_deref(),
+            &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            Duration::from_secs(3),
+        );
+
+        let mut snapshots: Vec<McpToolInfo> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut req_id = 2u64;
+        for page in 0..10 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(format!("上游 HTTP MCP「{}」拉取 tools/list 超时", spec.name));
+            }
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let list_req = json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/list",
+                "params": params
+            });
+            let list_reply = curl_post_direct(
+                url,
+                &spec.headers,
+                session_id.as_deref(),
+                &list_req,
+                rem.max(Duration::from_secs(1)),
+            )?;
+            if list_reply.status >= 400 || list_reply.status == 0 {
+                return Err(format!(
+                    "上游 HTTP MCP「{}」tools/list 返回状态码 {}",
+                    spec.name, list_reply.status
+                ));
+            }
+            let list_resp = extract_jsonrpc_response(&list_reply.body, req_id)
+                .ok_or_else(|| "上游 HTTP MCP 返回了无效的 tools/list JSON-RPC 响应".to_string())?;
+            if let Some(err) = list_resp.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("JSON-RPC error");
+                return Err(format!("上游 MCP 错误: {msg}"));
+            }
+            let result = list_resp
+                .get("result")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            snapshots.extend(parse_tools_from_result(&result));
+
+            let next = result
+                .get("nextCursor")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            if let Some(c) = next {
+                if !seen_cursors.insert(c.clone()) {
+                    return Err("上游 HTTP MCP 返回了循环分页游标 nextCursor".into());
+                }
+                if page == 9 {
+                    return Err("上游 HTTP MCP tools/list 分页超过 10 页上限，拒绝加载不完整工具清单".into());
+                }
+                cursor = Some(c);
+                req_id += 1;
+            } else {
+                break;
+            }
+        }
+
+        let bundle_sha =
+            compute_bundle_sha256_with_instructions(&snapshots, instructions.as_deref());
+        let mut probe_stub = McpProbeResult {
+            server_name: spec.name.clone(),
+            source: spec.source.clone(),
+            source_id: spec.source_id.clone(),
+            scope_path: spec.project_path.clone(),
+            reachable: true,
+            transport: spec.transport.clone(),
+            instructions: instructions.clone(),
+            instructions_risk_findings: instructions
+                .as_deref()
+                .map(scan_text_poisoning)
+                .unwrap_or_default(),
+            tools: snapshots,
+            schema_bundle_sha256: bundle_sha,
+            pin_status: McpPinStatus::Unpinned,
+            error: None,
+        };
+        if let Some(p) = pin_store_path {
+            let _ = verify_mcp_pins_at(p, std::slice::from_mut(&mut probe_stub));
+        }
+        let catalog = catalog_server_from_probe(&probe_stub);
+        Ok((session_id, catalog, probe_stub.pin_status))
+    }
+
     pub(super) fn connect(
         spec: &McpServerSpec,
         pin_store_path: Option<&Path>,
@@ -369,43 +533,17 @@ impl PersistentHttpClient {
             .ok_or_else(|| format!("上游 HTTP MCP「{}」缺少 URL", spec.name))?
             .to_string();
 
-        let probe = probe_mcp_server_with_timeout(spec, timeout, pin_store_path);
-        if !probe.reachable {
-            return Err(probe
-                .error
-                .unwrap_or_else(|| format!("无法连接上游 HTTP MCP「{}」", spec.name)));
-        }
-        // Establish session for subsequent tools/call
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": GATEWAY_PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": { "name": "cage-gateway", "version": env!("CARGO_PKG_VERSION") }
-            }
-        });
-        let session_id = curl_post_direct(&url, &spec.headers, None, &init_req, timeout)
-            .ok()
-            .and_then(|r| r.headers.get("mcp-session-id").cloned());
-        if session_id.is_some() {
-            let _ = curl_post_direct(
-                &url,
-                &spec.headers,
-                session_id.as_deref(),
-                &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-                Duration::from_secs(3),
-            );
-        }
+        let (session_id, catalog, pin_status) =
+            Self::establish_verified_session(spec, &url, pin_store_path, timeout)?;
 
         Ok(Self {
             spec: spec.clone(),
             url,
+            pin_store_path: pin_store_path.map(Path::to_path_buf),
             session_id,
-            next_id: 2,
-            catalog: catalog_server_from_probe(&probe),
-            pin_status: probe.pin_status,
+            next_id: 20,
+            catalog,
+            pin_status,
         })
     }
 
@@ -414,6 +552,7 @@ impl PersistentHttpClient {
         tool_name: &str,
         arguments: &Value,
         timeout: Duration,
+        enforce_block_policy: bool,
     ) -> std::result::Result<Value, String> {
         let req_id = self.next_id;
         self.next_id += 1;
@@ -434,29 +573,54 @@ impl PersistentHttpClient {
             timeout,
         ) {
             Ok(r) if matches!(r.status, 404 | 410) && self.session_id.is_some() => {
-                // Auto-reinitialize once if upstream HTTP MCP session expired (HTTP 404/410)
-                let init_req = json!({
-                    "jsonrpc": "2.0",
-                    "id": self.next_id,
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": GATEWAY_PROTOCOL_VERSION,
-                        "capabilities": {},
-                        "clientInfo": { "name": "cage-gateway", "version": env!("CARGO_PKG_VERSION") }
+                // Re-establish and RE-VERIFY tools/list, poisoning, and SHA-256 pin before retrying!
+                let (new_sid, new_cat, new_pin) = Self::establish_verified_session(
+                    &self.spec,
+                    &self.url,
+                    self.pin_store_path.as_deref(),
+                    timeout,
+                )?;
+                self.session_id = new_sid;
+                self.catalog = new_cat;
+                self.pin_status = new_pin;
+
+                match &self.pin_status {
+                    McpPinStatus::Tampered {
+                        pinned_sha256,
+                        current_sha256,
+                    } => {
+                        let exp_short: String = pinned_sha256.chars().take(12).collect();
+                        let cur_short: String = current_sha256.chars().take(12).collect();
+                        return Err(format!(
+                            "Cage Gateway 硬拦截 · 上游 HTTP MCP「{}」重建会话后 Schema SHA-256 指纹被篡改 · 预期 {exp_short} · 实测 {cur_short}",
+                            self.spec.name
+                        ));
                     }
-                });
-                self.next_id += 1;
-                self.session_id = curl_post_direct(&self.url, &self.spec.headers, None, &init_req, timeout)
-                    .ok()
-                    .and_then(|ir| ir.headers.get("mcp-session-id").cloned());
-                if self.session_id.is_some() {
-                    let _ = curl_post_direct(
-                        &self.url,
-                        &self.spec.headers,
-                        self.session_id.as_deref(),
-                        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-                        Duration::from_secs(3),
-                    );
+                    McpPinStatus::PinStoreCorrupted { error } => {
+                        return Err(format!(
+                            "Cage Gateway 硬拦截 · MCP 锁定库已损坏 · {error}"
+                        ));
+                    }
+                    McpPinStatus::Pinned | McpPinStatus::Unpinned => {
+                        let is_pinned = matches!(self.pin_status, McpPinStatus::Pinned);
+                        let tool_entry = self.catalog.tools.iter().find(|t| t.name == tool_name);
+                        if tool_entry.is_none() && (enforce_block_policy || is_pinned) {
+                            return Err(format!(
+                                "Cage Gateway 拦截 · 重建会话后工具「{}::{tool_name}」不在已校验清单中",
+                                self.spec.name
+                            ));
+                        }
+                        if enforce_block_policy
+                            && !is_pinned
+                            && (tool_entry.is_some_and(|t| t.has_critical_poisoning)
+                                || self.catalog.has_critical_instructions_poisoning)
+                        {
+                            return Err(format!(
+                                "Cage Gateway 拦截 · 重建会话后工具「{}::{tool_name}」命中高危提示词投毒特征",
+                                self.spec.name
+                            ));
+                        }
+                    }
                 }
                 curl_post_direct(
                     &self.url,
@@ -509,10 +673,11 @@ impl UpstreamClient {
         tool_name: &str,
         arguments: &Value,
         timeout: Duration,
+        enforce_block_policy: bool,
     ) -> std::result::Result<Value, String> {
         match self {
             Self::Stdio(c) => c.call_tool(tool_name, arguments, timeout),
-            Self::Http(c) => c.call_tool(tool_name, arguments, timeout),
+            Self::Http(c) => c.call_tool(tool_name, arguments, timeout, enforce_block_policy),
         }
     }
 }

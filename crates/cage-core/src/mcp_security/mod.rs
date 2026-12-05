@@ -309,4 +309,4 @@ pub use probe::{
     probe_all_mcp_servers_with_options, probe_mcp_server, probe_mcp_server_with_timeout,
 };
 pub(crate) use probe_http::{curl_post_direct, extract_jsonrpc_response};
-pub(crate) use probe_stdio::parse_tools_from_result;
+pub(crate) use probe_stdio::{expand_env_value, parse_tools_from_result};

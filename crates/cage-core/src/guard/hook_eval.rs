@@ -518,15 +518,13 @@ pub(super) fn evaluate_hook_rules_core(
                 let mut blocked_mcp: Option<(GuardVerdict, String)> = None;
 
                 if let Some((_, ref spec, _)) = repo_policy {
-                    if !spec.allowed_mcp_servers.is_empty() {
+                    if spec.has_mcp_server_allowlist() {
                         let allows_wildcard = spec
                             .allowed_mcp_servers
                             .iter()
                             .any(|a| a.trim() == "*");
                         if let Some(ref srv) = srv_opt {
-                            if let Some(mv) =
-                                check_repo_allowed_mcp(srv, eff, &spec.allowed_mcp_servers)
-                            {
+                            if let Some(mv) = check_repo_allowed_mcp(srv, eff, spec) {
                                 blocked_mcp = Some((mv, truncate_excerpt(eff, 120)));
                             }
                         } else if !allows_wildcard {

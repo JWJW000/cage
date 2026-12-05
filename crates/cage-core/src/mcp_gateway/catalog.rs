@@ -4,7 +4,7 @@ use super::{
     GatewayCatalogTool, GatewayServerSummary, McpGatewayStatus, GATEWAY_META_TOKENS_EST,
 };
 use crate::audit::Severity;
-use crate::guard::redact_secrets_in_text;
+use crate::guard::{redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
 use crate::mcp::{list_mcp_server_specs_in, McpServerSpec};
 use crate::mcp_security::{
     default_pin_store_path, estimate_text_tokens, measure_probe_tokens,
@@ -185,21 +185,106 @@ pub(super) fn builtin_cage_catalog_server() -> GatewayCatalogServer {
     }
 }
 
-pub(super) fn redact_json_value_in_place(val: &mut Value) {
-    match val {
-        Value::String(s) => *s = redact_secrets_in_text(s),
-        Value::Array(arr) => {
-            for item in arr {
-                redact_json_value_in_place(item);
+fn is_secret_context_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    [
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "pwd",
+        "api_key",
+        "apikey",
+        "authorization",
+        "credential",
+        "private_key",
+        "access_key",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+pub(super) fn scan_json_value_dlp_hits(val: &Value, serialized: &str) -> Vec<DlpMatch> {
+    let mut hits = scan_secret_dlp_hits(serialized);
+    fn walk(v: &Value, parent_key: Option<&str>, out: &mut Vec<DlpMatch>) {
+        match v {
+            Value::String(s) => {
+                out.extend(scan_secret_dlp_hits(s));
+                if let Some(k) = parent_key {
+                    if is_secret_context_key(k) {
+                        out.extend(scan_secret_dlp_hits(&format!("{k}={s}")));
+                    }
+                }
             }
-        }
-        Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                redact_json_value_in_place(v);
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, parent_key, out);
+                }
             }
+            Value::Object(map) => {
+                for (k, child) in map {
+                    out.extend(scan_secret_dlp_hits(k));
+                    walk(child, Some(k.as_str()), out);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
+    walk(val, None, &mut hits);
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    hits.retain(|h| seen.insert((h.rule_id.clone(), h.masked_preview.clone())));
+    hits
+}
+
+pub(super) fn redact_json_value_in_place(val: &mut Value) {
+    fn redact_inner(v: &mut Value, parent_key: Option<&str>) {
+        match v {
+            Value::String(s) => {
+                let mut redacted = redact_secrets_in_text(s);
+                if redacted == *s {
+                    if let Some(k) = parent_key {
+                        if is_secret_context_key(k) {
+                            let prefix = format!("{k}=");
+                            let ctx = format!("{prefix}{s}");
+                            let red_ctx = redact_secrets_in_text(&ctx);
+                            if red_ctx != ctx {
+                                if let Some(rest) = red_ctx.strip_prefix(&prefix) {
+                                    redacted = rest.to_string();
+                                } else {
+                                    redacted = "[REDACTED]".to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+                *s = redacted;
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    redact_inner(item, parent_key);
+                }
+            }
+            Value::Object(map) => {
+                let needs_key_redaction = map
+                    .keys()
+                    .any(|k| redact_secrets_in_text(k) != *k);
+                if needs_key_redaction {
+                    let old = std::mem::take(map);
+                    for (k, mut child) in old {
+                        let red_k = redact_secrets_in_text(&k);
+                        redact_inner(&mut child, Some(&k));
+                        map.insert(red_k, child);
+                    }
+                } else {
+                    for (k, child) in map.iter_mut() {
+                        redact_inner(child, Some(k.as_str()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    redact_inner(val, None);
 }
 
 pub(super) fn catalog_server_from_probe(probe: &McpProbeResult) -> GatewayCatalogServer {

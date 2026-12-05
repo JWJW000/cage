@@ -43,10 +43,32 @@ pub struct RepoPolicySpec {
     pub blocked_command_patterns: Vec<String>,
     #[serde(default)]
     pub allowed_mcp_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allowed_mcp_servers_enforced: bool,
     #[serde(default)]
     pub mcp_tool_rules: Vec<String>,
     pub daily_budget_usd: Option<f64>,
     pub monthly_budget_usd: Option<f64>,
+}
+
+impl RepoPolicySpec {
+    pub fn has_mcp_server_allowlist(&self) -> bool {
+        self.allowed_mcp_servers_enforced || !self.allowed_mcp_servers.is_empty()
+    }
+
+    pub fn is_mcp_server_allowed(&self, server_name: &str) -> bool {
+        if !self.has_mcp_server_allowlist() {
+            return true;
+        }
+        let nl = server_name.trim().to_ascii_lowercase();
+        if nl.is_empty() {
+            return false;
+        }
+        self.allowed_mcp_servers.iter().any(|a| {
+            let al = a.trim().to_ascii_lowercase();
+            al == "*" || al == nl
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -126,6 +148,8 @@ impl RawCageToml {
         let mut tool_rules = self.mcp_tool_rules;
         tool_rules.extend(mc.tool_rules);
 
+        let allowed_mcp_clean = dedup_non_empty(allowed_mcp);
+        let allowed_mcp_enforced = !allowed_mcp_clean.is_empty();
         RepoPolicySpec {
             sandbox_profile: sb.profile.or(self.sandbox_profile),
             env_policy: sb.env_policy.or(self.env_policy),
@@ -133,7 +157,8 @@ impl RawCageToml {
             allowed_write_paths: dedup_non_empty(allowed_w),
             pass_env: dedup_non_empty(pass_env),
             blocked_command_patterns: dedup_non_empty(blocked),
-            allowed_mcp_servers: dedup_non_empty(allowed_mcp),
+            allowed_mcp_servers: allowed_mcp_clean,
+            allowed_mcp_servers_enforced: allowed_mcp_enforced,
             mcp_tool_rules: dedup_non_empty(tool_rules),
             daily_budget_usd: bg.daily_usd.or(self.daily_budget_usd),
             monthly_budget_usd: bg.monthly_usd.or(self.monthly_budget_usd),

@@ -60,16 +60,24 @@ pub(crate) fn migrate_client_to_gateway_in(
             if !cfg_path.is_file() {
                 continue;
             }
+            let mut failed_for_client = Vec::new();
             for name in &backed_up {
                 match crate::mcp::toggle_mcp_at_path_for_source(
                     &cfg_path, &src_id, &src_label, is_toml, name, true, dry_run,
                 ) {
                     Ok(_) => restored_servers.push(format!("{src_id}::{name}")),
-                    Err(_) => skipped_servers.push(format!("{src_id}::{name}")),
+                    Err(_) => {
+                        skipped_servers.push(format!("{src_id}::{name}"));
+                        failed_for_client.push(name.clone());
+                    }
                 }
             }
             if !dry_run {
-                vault.client_backups.remove(&src_id);
+                if failed_for_client.is_empty() {
+                    vault.client_backups.remove(&src_id);
+                } else {
+                    vault.client_backups.insert(src_id.clone(), failed_for_client);
+                }
             }
         }
         if !dry_run {

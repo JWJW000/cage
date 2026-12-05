@@ -694,7 +694,7 @@ pub fn active_loop_alert_for_pretool(
     active_loop_alert_for_pretool_at(&path, cwd, agent, server, tool, args_fp)
 }
 
-fn ping_pong_matches(alert: &LoopAlert, server: &str, tool: &str) -> bool {
+pub(crate) fn ping_pong_matches(alert: &LoopAlert, server: &str, tool: &str) -> bool {
     if let Some((t_a, t_b)) = alert.tool.split_once(" ↔ ") {
         let srv_a = alert.server.as_str();
         let srv_b = alert.secondary_server.as_deref().unwrap_or(srv_a);

@@ -142,7 +142,7 @@ fn rand_like_tid() -> u64 {
     COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-pub(super) fn expand_env_value(val: &str) -> String {
+pub(crate) fn expand_env_value(val: &str) -> String {
     if let Some(inner) = val.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
         if let Ok(v) = std::env::var(inner) {
             return v;

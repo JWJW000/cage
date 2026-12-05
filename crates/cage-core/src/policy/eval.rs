@@ -87,8 +87,9 @@ fn compute_effective_policy(
         ));
     }
 
-    if !raw.allowed_mcp_servers.is_empty() {
+    if raw.has_mcp_server_allowlist() {
         eff.allowed_mcp_servers = raw.allowed_mcp_servers.clone();
+        eff.allowed_mcp_servers_enforced = true;
         tightenings.push(format!(
             "限定允许 MCP 服务 {} 个",
             eff.allowed_mcp_servers.len()
@@ -525,22 +526,30 @@ fn merge_tightening_only(
             base.blocked_command_patterns.push(pat.clone());
         }
     }
-    if !nested.allowed_mcp_servers.is_empty() {
-        if base.allowed_mcp_servers.is_empty() {
+    if nested.has_mcp_server_allowlist() {
+        if !base.has_mcp_server_allowlist() {
             base.allowed_mcp_servers = nested.allowed_mcp_servers.clone();
+            base.allowed_mcp_servers_enforced = true;
         } else {
-            let nested_lower: std::collections::HashSet<String> = nested
-                .allowed_mcp_servers
-                .iter()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .collect();
-            let narrowed: Vec<String> = base
-                .allowed_mcp_servers
-                .iter()
-                .filter(|s| nested_lower.contains(&s.trim().to_ascii_lowercase()))
-                .cloned()
-                .collect();
-            base.allowed_mcp_servers = narrowed;
+            let base_has_star = base.allowed_mcp_servers.iter().any(|s| s.trim() == "*");
+            let nested_has_star = nested.allowed_mcp_servers.iter().any(|s| s.trim() == "*");
+            base.allowed_mcp_servers = if nested_has_star {
+                base.allowed_mcp_servers.clone()
+            } else if base_has_star {
+                nested.allowed_mcp_servers.clone()
+            } else {
+                let nested_lower: std::collections::HashSet<String> = nested
+                    .allowed_mcp_servers
+                    .iter()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .collect();
+                base.allowed_mcp_servers
+                    .iter()
+                    .filter(|s| nested_lower.contains(&s.trim().to_ascii_lowercase()))
+                    .cloned()
+                    .collect()
+            };
+            base.allowed_mcp_servers_enforced = true;
         }
     }
     for rule in &nested.mcp_tool_rules {
@@ -696,12 +705,7 @@ pub fn evaluate_policy_check(
         } else {
             (raw_mcp, "*")
         };
-        let allowlist = &report.effective_policy.allowed_mcp_servers;
-        let server_allowed = allowlist.is_empty()
-            || allowlist.iter().any(|a| {
-                let al = a.trim().to_ascii_lowercase();
-                al == "*" || al == server.to_ascii_lowercase()
-            });
+        let server_allowed = report.effective_policy.is_mcp_server_allowed(server);
         if !server_allowed {
             checks.push(PolicyCheckItem {
                 kind: "mcp".into(),

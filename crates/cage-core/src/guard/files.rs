@@ -463,17 +463,12 @@ pub(super) fn extract_mcp_server_and_tool(
 pub(super) fn check_repo_allowed_mcp(
     server: &str,
     tool_name: &str,
-    allowed: &[String],
+    spec: &crate::policy::RepoPolicySpec,
 ) -> Option<GuardVerdict> {
-    if allowed.is_empty() || server.trim().is_empty() {
+    if !spec.has_mcp_server_allowlist() || server.trim().is_empty() {
         return None;
     }
-    let srv_lower = server.trim().to_ascii_lowercase();
-    let ok = allowed.iter().any(|a| {
-        let al = a.trim().to_ascii_lowercase();
-        al == "*" || al == srv_lower
-    });
-    if ok {
+    if spec.is_mcp_server_allowed(server) {
         None
     } else {
         Some(GuardVerdict {

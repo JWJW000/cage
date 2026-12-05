@@ -185,9 +185,21 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
         open_opts.mode(0o600);
     }
     let mut file = open_opts.open(path)?;
+    let clamp = |s: &str, max: usize| -> String {
+        if s.chars().count() <= max {
+            s.to_string()
+        } else {
+            s.chars().take(max).collect()
+        }
+    };
     let mut sanitized_event = event.clone();
-    sanitized_event.reason = redact_secrets_in_text(&event.reason);
-    sanitized_event.excerpt = redact_secrets_in_text(&event.excerpt);
+    sanitized_event.tool_name = clamp(&redact_secrets_in_text(&event.tool_name), 128);
+    sanitized_event.rule_id = event
+        .rule_id
+        .as_deref()
+        .map(|r| clamp(&redact_secrets_in_text(r), 64));
+    sanitized_event.reason = clamp(&redact_secrets_in_text(&event.reason), 512);
+    sanitized_event.excerpt = clamp(&redact_secrets_in_text(&event.excerpt), 512);
     let line = serde_json::to_string(&sanitized_event)?;
     writeln!(file, "{line}")?;
     drop(file);

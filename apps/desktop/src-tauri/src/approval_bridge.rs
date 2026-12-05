@@ -1,13 +1,18 @@
 use crate::tray::should_send_notification;
-use cage_core::approval::{bind_approval_listener_at, constant_time_eq, default_approval_admin_socket_path, default_approval_admin_token_path, default_approval_socket_path, verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage, ApprovalListResponse, ApprovalWireMessage, PendingApprovalRequest};
+use cage_core::approval::{
+    bind_approval_listener_at, constant_time_eq, default_approval_admin_socket_path,
+    default_approval_admin_token_path, default_approval_socket_path,
+    read_line_bounded_with_deadline, verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage,
+    ApprovalListResponse, ApprovalWireMessage, PendingApprovalRequest, MAX_APPROVAL_LINE_BYTES,
+};
 use cage_core::config::load_config;
 use cage_core::guard::{redact_secrets_in_text, GuardEvent};
 use cage_core::system::send_macos_notification_with_sound;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -19,16 +24,92 @@ use tauri::{AppHandle, Emitter};
 pub(crate) static APPROVAL_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-
 pub(crate) static APPROVAL_ADMIN_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-
-pub(crate) static ACTIVE_APPROVAL_WORKERS: std::sync::atomic::AtomicUsize =
+/// Isolated worker pools so sandbox-reachable `approval.sock` traffic can NEVER starve `approval-admin.sock`.
+pub(crate) static ACTIVE_HOOK_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+pub(crate) static ACTIVE_ADMIN_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+pub(crate) const MAX_HOOK_WORKERS: usize = 48;
+pub(crate) const MAX_ADMIN_WORKERS: usize = 16;
+const MAX_RELAY_TELEMETRY_BYTES: usize = 4 * 1024;
+const MAX_RELAY_EVENTS_PER_WINDOW: usize = 30;
+const RELAY_WINDOW: Duration = Duration::from_secs(10);
 
-pub(crate) const MAX_APPROVAL_WORKERS: usize = 64;
+struct NotificationJob {
+    title: String,
+    subtitle: String,
+    body: String,
+    play_sound: bool,
+}
+
+static NOTIFICATION_TX: OnceLock<mpsc::SyncSender<NotificationJob>> = OnceLock::new();
+static RELAY_RATE_WINDOW: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
+
+fn enqueue_approval_notification(title: String, subtitle: String, body: String, play_sound: bool) {
+    let tx = NOTIFICATION_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<NotificationJob>(8);
+        thread::spawn(move || {
+            let mut last_sent: Option<Instant> = None;
+            while let Ok(job) = rx.recv() {
+                // Coalesce bursty approval alerts so a sandboxed loop cannot spawn unbounded osascript processes.
+                if let Some(prev) = last_sent {
+                    let elapsed = prev.elapsed();
+                    if elapsed < Duration::from_millis(1500) {
+                        continue;
+                    }
+                }
+                last_sent = Some(Instant::now());
+                let _ = send_macos_notification_with_sound(
+                    &job.title,
+                    &job.subtitle,
+                    &job.body,
+                    job.play_sound,
+                );
+            }
+        });
+        tx
+    });
+    let _ = tx.try_send(NotificationJob {
+        title,
+        subtitle,
+        body,
+        play_sound,
+    });
+}
+
+fn allow_relayed_telemetry_event() -> bool {
+    let lock = RELAY_RATE_WINDOW.get_or_init(|| Mutex::new(VecDeque::new()));
+    let Ok(mut stamps) = lock.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    while let Some(&front) = stamps.front() {
+        if now.saturating_duration_since(front) >= RELAY_WINDOW {
+            stamps.pop_front();
+        } else {
+            break;
+        }
+    }
+    if stamps.len() >= MAX_RELAY_EVENTS_PER_WINDOW {
+        return false;
+    }
+    stamps.push_back(now);
+    true
+}
+
+fn clamp_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
 
 
 pub(crate) static APPROVAL_LISTENER_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
@@ -146,12 +227,16 @@ impl ApprovalBroker {
             return Err("审批请求已过期".into());
         }
         req.request_id = clean_id;
-        req.agent = redact_secrets_in_text(&req.agent);
-        req.project = redact_secrets_in_text(&req.project);
-        req.cwd = req.cwd.map(|c| redact_secrets_in_text(&c));
-        req.tool_name = redact_secrets_in_text(&req.tool_name);
-        req.summary = redact_secrets_in_text(&req.summary);
-        req.rule_verdict = req.rule_verdict.map(|v| redact_secrets_in_text(&v));
+        req.agent = clamp_chars(&redact_secrets_in_text(&req.agent), 64);
+        req.project = clamp_chars(&redact_secrets_in_text(&req.project), 128);
+        req.cwd = req
+            .cwd
+            .map(|c| clamp_chars(&redact_secrets_in_text(&c), 256));
+        req.tool_name = clamp_chars(&redact_secrets_in_text(&req.tool_name), 128);
+        req.summary = clamp_chars(&redact_secrets_in_text(&req.summary), 512);
+        req.rule_verdict = req
+            .rule_verdict
+            .map(|v| clamp_chars(&redact_secrets_in_text(&v), 128));
 
         let mut map = self
             .pending
@@ -256,15 +341,20 @@ pub(crate) enum ApprovalSocketRole {
 }
 
 
-pub(crate) struct ApprovalWorkerGuard;
-
+pub(crate) struct ApprovalWorkerGuard(ApprovalSocketRole);
 
 impl Drop for ApprovalWorkerGuard {
     fn drop(&mut self) {
-        ACTIVE_APPROVAL_WORKERS.fetch_sub(1, Ordering::SeqCst);
+        match self.0 {
+            ApprovalSocketRole::HookRequestOnly => {
+                ACTIVE_HOOK_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            }
+            ApprovalSocketRole::OperatorAdmin => {
+                ACTIVE_ADMIN_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
     }
 }
-
 
 pub(crate) fn handle_approval_stream(
     mut stream: UnixStream,
@@ -276,18 +366,18 @@ pub(crate) fn handle_approval_stream(
     if verify_peer_uid(&stream).is_err() {
         return;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    let mut line = String::new();
-    let read_res = {
-        let mut reader = BufReader::new(&stream).take(64 * 1024);
-        reader.read_line(&mut line)
-    };
-    let Ok(n) = read_res else {
+    // Enforce total wall-clock read deadline (2s) + 64 KiB cap to defeat Slowloris drip attacks.
+    let Ok(line) = read_line_bounded_with_deadline(
+        &mut stream,
+        MAX_APPROVAL_LINE_BYTES,
+        Instant::now() + Duration::from_secs(2),
+    ) else {
         return;
     };
-    if n == 0 || line.trim().is_empty() {
+    let line_len = line.len();
+    if line.trim().is_empty() {
         return;
     }
 
@@ -319,15 +409,7 @@ pub(crate) fn handle_approval_stream(
                     let title = format!("{} 请求权限审批", sanitized_req.agent);
                     let subtitle = sanitized_req.project.clone();
                     let body = format!("{} · {}", sanitized_req.tool_name, sanitized_req.summary);
-                    let play_sound = cfg.notify_sound;
-                    thread::spawn(move || {
-                        let _ = send_macos_notification_with_sound(
-                            &title,
-                            &subtitle,
-                            &body,
-                            play_sound,
-                        );
-                    });
+                    enqueue_approval_notification(title, subtitle, body, cfg.notify_sound);
                 }
             }
 
@@ -477,8 +559,18 @@ pub(crate) fn handle_approval_stream(
             if role != ApprovalSocketRole::HookRequestOnly {
                 return;
             }
-            let ok = if let Ok(ev) = serde_json::from_value::<GuardEvent>(event) {
-                cage_core::guard::append_guard_event(&ev).is_ok()
+            let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES && allow_relayed_telemetry_event() {
+                if let Ok(mut ev) = serde_json::from_value::<GuardEvent>(event) {
+                    let now = Utc::now();
+                    if ev.timestamp > now + chrono::Duration::seconds(5)
+                        || ev.timestamp < now - chrono::Duration::seconds(60)
+                    {
+                        ev.timestamp = now;
+                    }
+                    cage_core::guard::append_guard_event(&ev).is_ok()
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -490,19 +582,26 @@ pub(crate) fn handle_approval_stream(
             if role != ApprovalSocketRole::HookRequestOnly {
                 return;
             }
-            let ok = if let Ok(mut ev) =
-                serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
-            {
-                // Never let untrusted hook/sandbox clients forge operator-only `reset` barriers
-                // or future-dated timestamps to disable CAGE-LOOP-BREAK.
-                if ev.status.trim().eq_ignore_ascii_case("reset") {
-                    false
-                } else {
-                    let now = chrono::Utc::now();
-                    if ev.timestamp > now + chrono::Duration::seconds(5) {
-                        ev.timestamp = now;
+            let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES && allow_relayed_telemetry_event() {
+                if let Ok(mut ev) =
+                    serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
+                {
+                    // Never let untrusted hook/sandbox clients forge operator-only `reset` barriers,
+                    // spoof host trace sources, or forge future/stale timestamps to defeat CAGE-LOOP-BREAK.
+                    if ev.status.trim().eq_ignore_ascii_case("reset") {
+                        false
+                    } else {
+                        ev.source = "hook-relay".to_string();
+                        let now = chrono::Utc::now();
+                        if ev.timestamp > now + chrono::Duration::seconds(5)
+                            || ev.timestamp < now - chrono::Duration::seconds(60)
+                        {
+                            ev.timestamp = now;
+                        }
+                        cage_core::trace::append_tool_trace(&ev).is_ok()
                     }
-                    cage_core::trace::append_tool_trace(&ev).is_ok()
+                } else {
+                    false
                 }
             } else {
                 false
@@ -527,9 +626,17 @@ pub(crate) fn spawn_approval_listener_with_role_at(
         for incoming in listener.incoming() {
             match incoming {
                 Ok(stream) => {
-                    let prev = ACTIVE_APPROVAL_WORKERS.fetch_add(1, Ordering::SeqCst);
-                    if prev >= MAX_APPROVAL_WORKERS {
-                        ACTIVE_APPROVAL_WORKERS.fetch_sub(1, Ordering::SeqCst);
+                    let (counter, max_workers) = match role {
+                        ApprovalSocketRole::HookRequestOnly => {
+                            (&ACTIVE_HOOK_WORKERS, MAX_HOOK_WORKERS)
+                        }
+                        ApprovalSocketRole::OperatorAdmin => {
+                            (&ACTIVE_ADMIN_WORKERS, MAX_ADMIN_WORKERS)
+                        }
+                    };
+                    let prev = counter.fetch_add(1, Ordering::SeqCst);
+                    if prev >= max_workers {
+                        counter.fetch_sub(1, Ordering::SeqCst);
                         drop(stream);
                         continue;
                     }
@@ -537,7 +644,7 @@ pub(crate) fn spawn_approval_listener_with_role_at(
                     let h = app.clone();
                     let tok = admin_token.clone();
                     thread::spawn(move || {
-                        let _guard = ApprovalWorkerGuard;
+                        let _guard = ApprovalWorkerGuard(role);
                         handle_approval_stream(stream, b, h, role, tok);
                     });
                 }

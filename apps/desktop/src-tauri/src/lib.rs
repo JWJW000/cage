@@ -93,25 +93,29 @@ pub fn run() {
             app.manage(Arc::clone(&approval_broker));
 
             // Spawn operator-only admin socket with a per-launch 256-bit random bearer token (0600).
+            // Never bind OperatorAdmin onto the HookRequestOnly socket path if CAGE_APPROVAL_SOCK was set.
+            let hook_sock_opt = default_approval_socket_path();
             if let (Some(admin_sock), Some(token_path)) = (
                 default_approval_admin_socket_path(),
                 default_approval_admin_token_path(),
             ) {
-                let admin_token = Arc::new(generate_admin_token());
-                if write_approval_admin_token(&token_path, &admin_token).is_ok()
-                    && spawn_approval_admin_listener_at(
-                        admin_sock,
-                        Arc::clone(&approval_broker),
-                        Some(app.handle().clone()),
-                        Arc::clone(&admin_token),
-                    )
-                    .is_ok()
-                {
-                    APPROVAL_ADMIN_LISTENER_ONLINE.store(true, Ordering::SeqCst);
+                if hook_sock_opt.as_ref() != Some(&admin_sock) {
+                    let admin_token = Arc::new(generate_admin_token());
+                    if write_approval_admin_token(&token_path, &admin_token).is_ok()
+                        && spawn_approval_admin_listener_at(
+                            admin_sock,
+                            Arc::clone(&approval_broker),
+                            Some(app.handle().clone()),
+                            Arc::clone(&admin_token),
+                        )
+                        .is_ok()
+                    {
+                        APPROVAL_ADMIN_LISTENER_ONLINE.store(true, Ordering::SeqCst);
+                    }
                 }
             }
 
-            if let Some(sock_path) = default_approval_socket_path() {
+            if let Some(sock_path) = hook_sock_opt {
                 match spawn_approval_listener_at(
                     sock_path.clone(),
                     Arc::clone(&approval_broker),
@@ -1116,6 +1120,41 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].request_id, "list-req-1");
         assert_eq!(listed[0].summary, "cargo test");
+        // Phase 6 A-1 & A-2: broker truncates oversized fields and admin pool stays isolated from hook saturation
+        let (clamped, _rx3) = broker_arc
+            .register(PendingApprovalRequest {
+                request_id: "clamp-req-1".into(),
+                agent: "A".repeat(200),
+                project: "P".repeat(400),
+                cwd: Some("/".to_string() + &"d".repeat(500)),
+                tool_name: "T".repeat(300),
+                summary: "S".repeat(2000),
+                rule_verdict: Some("V".repeat(300)),
+                created_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::seconds(30),
+            })
+            .unwrap();
+        assert!(clamped.agent.chars().count() <= 64);
+        assert!(clamped.project.chars().count() <= 128);
+        assert!(clamped.cwd.as_deref().unwrap().chars().count() <= 256);
+        assert!(clamped.tool_name.chars().count() <= 128);
+        assert!(clamped.summary.chars().count() <= 512);
+        assert!(clamped.rule_verdict.as_deref().unwrap().chars().count() <= 128);
+
+        // Even if hook worker pool is completely saturated, OperatorAdmin socket STILL answers List immediately!
+        let prev_hook = approval_bridge::ACTIVE_HOOK_WORKERS
+            .swap(approval_bridge::MAX_HOOK_WORKERS, Ordering::SeqCst);
+        let listed_under_saturation = cage_core::approval::list_pending_approvals_with_token_at(
+            &admin_sock,
+            Some(tok.as_str()),
+        )
+        .unwrap();
+        approval_bridge::ACTIVE_HOOK_WORKERS.store(prev_hook, Ordering::SeqCst);
+        assert!(
+            listed_under_saturation.iter().any(|r| r.request_id == "list-req-1"),
+            "admin socket must not be starved by hook socket worker saturation"
+        );
+
         let _ = fs::remove_file(&sock);
         let _ = fs::remove_file(&admin_sock);
 

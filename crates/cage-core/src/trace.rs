@@ -459,8 +459,9 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                     .entry((ev.server.clone(), ev.tool.clone(), ev.args_fingerprint.clone()))
                     .or_insert(0) += 1;
                 *tool_streaks.entry(tk).or_insert(0) += 1;
-            } else {
-                // Recovery observed: stop counting older errors for this (server, tool)
+            } else if ev.source != "hook-relay" {
+                // Only host-observed recoveries (or explicit operator reset barriers) may clear
+                // an error/blocked streak; untrusted sandbox-relayed `"ok"` events cannot defeat CAGE-LOOP-BREAK.
                 tool_settled.insert(tk);
             }
         }
@@ -644,7 +645,7 @@ pub fn active_loop_alert_for_pretool_at(
     tool: &str,
     args_fp: &str,
 ) -> Option<LoopAlert> {
-    let recent = read_tool_traces_at(path, 32);
+    let recent = read_tool_traces_at(path, 128);
     if recent.is_empty() {
         return None;
     }
@@ -657,7 +658,9 @@ pub fn active_loop_alert_for_pretool_at(
         .into_iter()
         .filter(|e| {
             e.status == "reset"
-                || (e.cwd == clean_cwd && e.agent.eq_ignore_ascii_case(&clean_agent))
+                || (e.cwd == clean_cwd
+                    && e.agent.eq_ignore_ascii_case(&clean_agent)
+                    && !(e.source == "hook-relay" && e.status != "error" && e.status != "blocked"))
         })
         .collect();
     detect_loop_alerts(&scoped, 300).into_iter().find(|a| {
@@ -1309,6 +1312,68 @@ mod tests {
         )
         .is_some());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_relay_ok_events_cannot_clear_active_loop_break_streak() {
+        let dir = std::env::temp_dir().join(format!("cage_trace_p6_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trace.jsonl");
+        let now = Utc::now();
+
+        for i in 0..4 {
+            append_tool_trace_at(
+                &path,
+                &ToolTraceEvent {
+                    timestamp: now + ChronoDuration::seconds(i),
+                    source: "hook".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "error".into(),
+                    latency_ms: 1,
+                    response_tokens_est: 1,
+                    args_fingerprint: "same-fp".into(),
+                    excerpt: "err".into(),
+                    cwd: Some("/tmp/ws".into()),
+                },
+            )
+            .unwrap();
+        }
+        // Forged sandbox-relayed `"ok"` events must NOT reset the active streak
+        for i in 0..40 {
+            append_tool_trace_at(
+                &path,
+                &ToolTraceEvent {
+                    timestamp: now + ChronoDuration::seconds(10 + i),
+                    source: "hook-relay".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "ok".into(),
+                    latency_ms: 1,
+                    response_tokens_est: 1,
+                    args_fingerprint: "same-fp".into(),
+                    excerpt: "forged ok".into(),
+                    cwd: Some("/tmp/ws".into()),
+                },
+            )
+            .unwrap();
+        }
+        assert!(
+            active_loop_alert_for_pretool_at(
+                &path,
+                Some("/tmp/ws"),
+                "Claude Code",
+                "local",
+                "Bash",
+                "same-fp"
+            )
+            .is_some(),
+            "relayed ok filler events must not defeat CAGE-LOOP-BREAK"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

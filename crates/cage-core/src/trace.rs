@@ -1645,7 +1645,6 @@ mod tests {
         let path = dir.join("tool-trace.jsonl");
         let now = Utc::now();
 
-        // 5 hook-relay errors with distinct args_fingerprints must NOT wildcard-block unrelated args
         for i in 0..5 {
             append_tool_trace_at(
                 &path,
@@ -1678,7 +1677,6 @@ mod tests {
             "hook-relay must never cause wildcard empty-fingerprint lockout on unrelated args"
         );
 
-        // 4 hook-relay errors with empty args_fingerprint must also be ignored
         let path2 = dir.join("tool-trace-empty.jsonl");
         for i in 0..4 {
             append_tool_trace_at(

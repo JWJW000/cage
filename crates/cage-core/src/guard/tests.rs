@@ -329,7 +329,6 @@ fn permission_request_with_tool_name_records_attention_without_pretooluse_block(
     fs::create_dir_all(&dir).unwrap();
     let attn_path = dir.join("attention-events.jsonl");
 
-    // Non-blocking Warn command records ApprovalWait attention without PreToolUse hard-block
     let perm_payload = json!({
         "hook_event_name": "PermissionRequest",
         "cwd": "/tmp/demo",
@@ -349,7 +348,6 @@ fn permission_request_with_tool_name_records_attention_without_pretooluse_block(
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, crate::attention::AttentionKind::ApprovalWait);
 
-    // Phase 10C: Deterministic Block rules CANNOT be bypassed via PermissionRequest / permission_request / approval_wait!
     for ev_key in ["PermissionRequest", "permission_request", "approval_wait"] {
         let spoofed_perm = json!({
             "event": ev_key,

@@ -203,13 +203,13 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
                 break;
             };
             let open_end = after_name + rel_gt + 1;
-            // Self-closing tag `<tag ... />`
-            if lower.as_bytes().get(open_end.saturating_sub(2)) == Some(&b'/') {
+            let is_self_closing_tag =
+                |bytes: &[u8], end: usize| bytes.get(end.saturating_sub(2)) == Some(&b'/');
+            if is_self_closing_tag(lower.as_bytes(), open_end) {
                 out.replace_range(s..open_end, " ");
                 search_from = s + 1;
                 continue;
             }
-            // Track nesting depth to find the matching closing tag
             let mut depth = 1usize;
             let mut cur = open_end;
             let mut matched_end: Option<usize> = None;
@@ -227,7 +227,7 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
                         if ok {
                             if let Some(gt) = lower[an..].find('>') {
                                 let oe = an + gt + 1;
-                                if lower.as_bytes().get(oe.saturating_sub(2)) != Some(&b'/') {
+                                if !is_self_closing_tag(lower.as_bytes(), oe) {
                                     depth += 1;
                                 }
                                 cur = oe;
@@ -250,8 +250,8 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
                 out.replace_range(s..end, " ");
                 search_from = s + 1;
             } else {
-                // Unclosed tag in ordinary user prose: leave intact instead of truncating the rest.
-                break;
+                // Unclosed tag in ordinary user prose: leave intact and continue scanning later blocks.
+                search_from = open_end;
             }
         }
     }

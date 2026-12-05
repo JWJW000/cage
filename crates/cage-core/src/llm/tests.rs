@@ -296,14 +296,12 @@ fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
 
 #[test]
 fn phase10b_env_allowlist_and_url_credential_redaction() {
-    // Reject arbitrary non-LLM env vars to prevent secret exfiltration via $VAR
     assert!(validate_api_key_env_reference("$AWS_SECRET_ACCESS_KEY").is_err());
     assert!(validate_api_key_env_reference("${GITHUB_TOKEN}").is_err());
     assert!(validate_api_key_env_reference("$CAGE_CREEM_API_KEY").is_err());
     assert!(validate_api_key_env_reference("${OPENAI_API_KEY").is_err());
     assert!(validate_api_key_env_reference("$OPENAI_API_KEY}").is_err());
 
-    // Allowlisted LLM env vars pass validation
     assert_eq!(
         validate_api_key_env_reference("$OPENAI_API_KEY").unwrap(),
         Some("OPENAI_API_KEY".into())
@@ -314,7 +312,6 @@ fn phase10b_env_allowlist_and_url_credential_redaction() {
     );
     assert_eq!(validate_api_key_env_reference("sk-literal").unwrap(), None);
 
-    // redact_url_credentials masks short userinfo and sensitive query keys, keeps benign query & '#'
     assert_eq!(
         redact_url_credentials("https://u:pw@relay.example/v1/chat?api-version=2024-06-01&key=xyz#"),
         "https://[REDACTED]@relay.example/v1/chat?api-version=2024-06-01&key=[REDACTED]#"
@@ -324,7 +321,6 @@ fn phase10b_env_allowlist_and_url_credential_redaction() {
         "https://[REDACTED]@relay.example/v1/models"
     );
 
-    // Canonical origin comparison catches scheme/host/port changes
     assert!(same_url_origin_or_both_empty(
         "https://api.openai.com/v1",
         "https://API.OPENAI.COM:443/v2/chat#"

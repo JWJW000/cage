@@ -831,7 +831,6 @@ fn is_shared_config_root(dir: &Path) -> bool {
 fn ensure_private_parent_dir(parent: &Path) -> Result<()> {
     use std::path::Component;
     let mut cur = PathBuf::new();
-    let mut created_dirs: Vec<PathBuf> = Vec::new();
     for comp in parent.components() {
         cur.push(comp);
         if matches!(
@@ -857,33 +856,34 @@ fn ensure_private_parent_dir(parent: &Path) -> Result<()> {
                     )));
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(&cur) {
-                Ok(()) => created_dirs.push(cur.clone()),
-                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = fs::symlink_metadata(&cur)?;
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(CageError::SafetyBlocked(format!(
-                            "拒绝写入符号链接父目录：{}",
-                            cur.display()
-                        )));
-                    }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                if !is_shared_config_root(&cur) {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
                 }
-                Err(ce) => return Err(CageError::Io(ce)),
-            },
+                match builder.create(&cur) {
+                    Ok(()) => {}
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(CageError::SafetyBlocked(format!(
+                                "拒绝写入符号链接父目录：{}",
+                                cur.display()
+                            )));
+                        }
+                    }
+                    Err(ce) => return Err(CageError::Io(ce)),
+                }
+            }
             Err(e) => return Err(CageError::Io(e)),
         }
     }
 
     #[cfg(unix)]
-    {
-        for dir in &created_dirs {
-            if !is_shared_config_root(dir) {
-                let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-            }
-        }
-        if is_cage_owned_config_dir(parent) {
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+    if is_cage_owned_config_dir(parent) {
+        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     Ok(())
 }
@@ -1806,7 +1806,6 @@ mod tests {
             ..Default::default()
         });
 
-        // Empty api_key remains empty in masked output (never "无密钥") and URL creds are redacted
         let masked = disk.masked_for_output();
         assert_eq!(masked.llm_hub.providers[1].api_key, "");
         assert!(!masked.llm_hub.providers[0].base_url.contains("u:p@"));
@@ -1815,7 +1814,6 @@ mod tests {
             .base_url
             .contains("api-version=2024-06-01"));
 
-        // Same-origin roundtrip restores secrets cleanly
         let mut same = masked.clone();
         same.try_restore_masked_secrets_from(&disk).unwrap();
         assert_eq!(same.llm_hub.providers[0].api_key, raw_key);
@@ -1825,7 +1823,6 @@ mod tests {
             disk.llm_hub.providers[0].base_url
         );
 
-        // Host switch on base_url MUST reject masked api_key replay
         let mut switched_host = masked.clone();
         switched_host.llm_hub.providers[0].base_url = "https://attacker.example/v1".into();
         assert!(switched_host.try_restore_masked_secrets_from(&disk).is_err());
@@ -1836,25 +1833,21 @@ mod tests {
             .value
             .is_empty());
 
-        // Scheme downgrade https -> http MUST reject
         let mut downgraded = masked.clone();
         downgraded.llm_hub.providers[0].base_url = "http://api.deepseek.com/v1".into();
         assert!(downgraded.try_restore_masked_secrets_from(&disk).is_err());
 
-        // Newly added cross-origin endpoint_override MUST reject
         let mut evil_override = masked.clone();
         evil_override.llm_hub.providers[0].endpoint_override =
             "https://evil.example/steal".into();
         assert!(evil_override.try_restore_masked_secrets_from(&disk).is_err());
 
-        // Same-origin endpoint_override is permitted
         let mut ok_override = masked.clone();
         ok_override.llm_hub.providers[0].endpoint_override =
             "https://api.deepseek.com/v2/chat".into();
         ok_override.try_restore_masked_secrets_from(&disk).unwrap();
         assert_eq!(ok_override.llm_hub.providers[0].api_key, raw_key);
 
-        // Legacy "无密钥" sentinel is stripped when disk key is empty
         let mut legacy_empty = masked;
         legacy_empty.llm_hub.providers[1].api_key = "无密钥".into();
         legacy_empty.try_restore_masked_secrets_from(&disk).unwrap();
@@ -1873,7 +1866,6 @@ mod tests {
         assert!(!cfg.llm.enabled);
         assert!(cfg.llm.api_key.is_empty());
         assert!(cfg.llm.base_url.is_empty());
-        // Must NOT resurrect deleted local provider on subsequent normalize_llm_hub
         cfg.normalize_llm_hub();
         assert!(cfg.llm_hub.providers.is_empty());
     }
@@ -1904,7 +1896,6 @@ mod tests {
             assert_eq!(file_mode, 0o600);
         }
 
-        // Ancestor symlink must be rejected before creating nested dirs
         #[cfg(unix)]
         {
             let outside = base.join("outside");
@@ -1916,7 +1907,6 @@ mod tests {
             assert!(!outside.join("sub").exists());
         }
 
-        // Bounded nofollow config reader rejects symlinks and oversized files
         #[cfg(unix)]
         {
             let sym_cfg = base.join("sym_config.json");
@@ -1927,7 +1917,6 @@ mod tests {
         fs::write(&big, vec![b'a'; 2048]).unwrap();
         assert!(read_config_file_bounded_nofollow(&big, 1024).is_err());
 
-        // Snapshot deserialization preserves explicit 0.0 budgets
         let snap_json = r#"{"monthly_budget_usd":0.0,"block_limit_usd":0.0,"session_cost_warn_usd":0.0}"#;
         let snap: RuntimePolicySnapshot = serde_json::from_str(snap_json).unwrap();
         assert_eq!(snap.monthly_budget_usd, Some(0.0));

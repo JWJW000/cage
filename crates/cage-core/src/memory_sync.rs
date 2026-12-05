@@ -631,7 +631,6 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
         if !dot_git_meta.is_file() {
             return Ok(None);
         }
-        // Forged `.git` file pointing at another repo without a bidirectional backlink MUST be rejected.
         let content = read_confined_text_capped(&dot_git, 4096)?.unwrap_or_default();
         let Some(rel) = content.trim().strip_prefix("gitdir:").map(str::trim) else {
             return Err(CageError::SafetyBlocked(
@@ -686,7 +685,6 @@ fn resolve_confined_git_hooks_dir(root: &Path) -> Result<Option<PathBuf>> {
     };
     let common_canon = fs::canonicalize(&common_abs)?;
 
-    // For a regular `.git/` directory, reject forged `.git/commondir` redirecting to another repo!
     if is_dot_git_dir && common_canon != dot_git {
         return Err(CageError::SafetyBlocked(format!(
             "安全护栏：.git 目录的 git-common-dir ({}) 与当前仓库不匹配（疑似伪造 commondir），已拒绝操作",
@@ -1514,7 +1512,6 @@ mod tests {
         ));
         assert!(!outside.join("hooks/post-commit").exists());
 
-        // Phase 10 P0 #3: Forged `.git` file pointing to ANOTHER real git repo MUST be blocked!
         let victim_repo = base.join("victim_repo");
         fs::create_dir_all(&victim_repo).unwrap();
         assert!(std::process::Command::new("git")
@@ -1536,7 +1533,6 @@ mod tests {
         ));
         assert!(!victim_repo.join(".git/hooks/pre-commit").exists());
 
-        // Phase 10 P0 #3b: Forged `.git/commondir` pointing to victim_repo MUST be blocked!
         let evil_commondir = base.join("evil_commondir");
         fs::create_dir_all(&evil_commondir).unwrap();
         assert!(std::process::Command::new("git")
@@ -1556,7 +1552,6 @@ mod tests {
         ));
         assert!(!victim_repo.join(".git/hooks/pre-commit").exists());
 
-        // Phase 10 P0 #3c: Non-git subdirectory inside a real repo MUST NOT mutate parent repo's hooks
         let nested_sub = victim_repo.join("sub/dir");
         fs::create_dir_all(&nested_sub).unwrap();
         assert!(matches!(
@@ -1564,7 +1559,6 @@ mod tests {
             Err(CageError::SafetyBlocked(_))
         ));
 
-        // Phase 10 P1 #9: Non-POSIX-shell Python hook MUST NOT be corrupted
         let py_hook = victim_repo.join(".git/hooks/pre-commit");
         fs::write(&py_hook, "#!/usr/bin/env python3\nprint('ok')\n").unwrap();
         assert!(matches!(
@@ -1576,7 +1570,6 @@ mod tests {
             "#!/usr/bin/env python3\nprint('ok')\n"
         );
 
-        // Phase 10 P1 #8: Fenced SYNC_END_MARKER later in doc must NOT delete custom content between blocks
         let doc_with_fence = "<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->\nold\n<!-- CAGE:SYNC:END -->\n\n## Custom User Rules\nKeep me!\n```md\n<!-- CAGE:SYNC:END -->\n```\n";
         let rendered = render_synced_target_content(Some(doc_with_fence), "AGENTS.md", "new rule", false);
         assert!(

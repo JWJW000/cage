@@ -1069,7 +1069,6 @@ fn phase7_hardens_csv_utf8_gemini_provider_prefix_pricing_and_5h_block() {
 
 #[test]
 fn phase10b_cost_overflow_underflow_aider_and_sqlite_cache_hardening() {
-    // 1. Unbounded days (u32::MAX) must NOT panic with NaiveDate underflow
     let now = Utc::now();
     let ev_huge = UsageEvent {
         session_id: "s-huge".into(),
@@ -1099,13 +1098,11 @@ fn phase10b_cost_overflow_underflow_aider_and_sqlite_cache_hardening() {
     let blk = compute_active_5h_block(&[ev_huge.clone(), ev_huge], now, &cfg);
     assert_eq!(blk.tokens, u64::MAX);
 
-    // 2. Aider parser rejects scientific notation & caps absurd counts
     assert_eq!(parsers_ide::parse_aider_token_count("1e30m"), 0);
     assert_eq!(parsers_ide::parse_aider_token_count("1e12"), 0);
     assert_eq!(parsers_ide::parse_aider_token_count("999999m"), 100_000_000);
     assert_eq!(parsers_ide::parse_aider_token_count("12.5k"), 12_500);
 
-    // 3. maybe_cached_parse_file_checked does NOT poison cache when parser returns false
     let cache = std::sync::Mutex::new(std::collections::HashMap::new());
     let tmp = std::env::temp_dir().join(format!("cage_cost_p10b_{}.db", std::process::id()));
     std::fs::write(&tmp, b"dummy").unwrap();

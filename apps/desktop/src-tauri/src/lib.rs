@@ -1329,7 +1329,6 @@ mod tests {
         assert_eq!(sent_to_ui.llm_hub.providers[0].api_key, raw_key);
         assert_eq!(sent_to_ui.llm_hub.providers[0].custom_headers[0].value, raw_hdr);
 
-        // Phase 10C: RecordTraceEvent rejects empty args_fingerprint and forged cross-workspace cwd
         let empty_fp_msg = ApprovalWireMessage::RecordTraceEvent {
             event: serde_json::json!({
                 "timestamp": Utc::now().to_rfc3339(),
@@ -1382,7 +1381,6 @@ mod tests {
             "forged cross-workspace cwd relay must be rejected"
         );
 
-        // Request concurrency saturation MUST leave telemetry relay workers unstarved
         let prev_req = approval_bridge::ACTIVE_REQUEST_WORKERS
             .swap(approval_bridge::MAX_PENDING_REQUEST_WORKERS, Ordering::SeqCst);
         let req_when_full = ApprovalWireMessage::Request {

@@ -2194,7 +2194,6 @@ mod tests {
             assert!(write_private_export_file(&sym, b"overwrite").is_err());
             assert_eq!(fs::read_to_string(&fpath).unwrap(), "secret-free");
 
-            // write_private_export_file requires existing non-symlink parent dir and rejects symlink ancestors
             let missing_nested = base.join("exports").join("2026").join("cost.csv");
             assert!(write_private_export_file(&missing_nested, b"a,b\n").is_err());
             let real_exports = base.join("exports");
@@ -2204,7 +2203,6 @@ mod tests {
             assert!(write_private_export_file(&sym_dir.join("x.csv"), b"x").is_err());
         }
 
-        // XML escaping for LaunchAgent plist prevents injection
         assert_eq!(
             escape_xml_text("/Applications/Cage & <App> \"'1.app"),
             "/Applications/Cage &amp; &lt;App&gt; &quot;&apos;1.app"

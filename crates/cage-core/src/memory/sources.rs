@@ -326,7 +326,6 @@ pub(super) fn collect_claude_project_memory(
     let matched_dirs = if !exact_dirs.is_empty() {
         exact_dirs
     } else {
-        // Only accept suffix-matched project dirs whose recent session JSONL cwd actually belongs to this project.
         suffix_dirs
             .into_iter()
             .filter(|pdir| claude_project_dir_matches_cwd(pdir, &root_str, &canon_root_str))
@@ -681,7 +680,6 @@ pub(super) fn collect_antigravity_memories(
     ) else {
         return;
     };
-    // Escape SQLite LIKE wildcards (`\`, `%`, `_`) and verify exact workspace path boundaries in Rust.
     let norm_proj = project_path.trim_end_matches('/');
     let escaped = norm_proj
         .replace('\\', "\\\\")

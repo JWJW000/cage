@@ -604,26 +604,22 @@ fn phase10_hardening_traversal_tautology_dedup_selfsync_fence_crlf_mode_and_scri
     fs::create_dir_all(&outside).unwrap();
     fs::write(outside.join("notes.md"), "# Outside\n- untouched\n").unwrap();
 
-    // 1. Non-existent intermediate `..` traversal MUST be blocked by ensure_writable_memory_path_confined
     let evil_traversal = repo.join("nonexistent/../..").join("outside/notes.md");
     assert!(matches!(
         ensure_writable_memory_path_confined(repo.to_str().unwrap(), &evil_traversal),
         Err(CageError::SafetyBlocked(_))
     ));
-    // Case-insensitive `.GIT` component rejected
     assert!(matches!(
         ensure_repo_relative_memory_path_confined(&repo, ".GIT/notes.md"),
         Err(CageError::SafetyBlocked(_))
     ));
 
-    // 2. remove_memory_line_checked_in with project_path=None MUST NOT allow deleting arbitrary non-git files
     let outside_doc = outside.join("notes.md");
     assert!(matches!(
         remove_memory_line_checked_in(&bak, None, outside_doc.to_str().unwrap(), 2, None, None, false),
         Err(CageError::SafetyBlocked(_))
     ));
 
-    // 3. Duplicate canonical spellings in apply_line_replacements_in merge cleanly, preserve CRLF & 0o600 mode
     let doc = repo.join("AGENTS.md");
     fs::write(&doc, "# Rules\r\n- line one\r\n- line two\r\n").unwrap();
     #[cfg(unix)]
@@ -659,7 +655,6 @@ fn phase10_hardening_traversal_tautology_dedup_selfsync_fence_crlf_mode_and_scri
         assert_eq!(mode, 0o600, "atomic_write_text must preserve existing 0o600 mode");
     }
 
-    // 4. DLP secret guard blocks raw secrets in apply_line_replacements_in
     let fake_sk = format!("{}{}", "sk-ant-api03-", "BlockedMemFixSecret1234567890abcd");
     let bad_batch = vec![BatchFixItem {
         source_path: doc.display().to_string(),
@@ -673,7 +668,6 @@ fn phase10_hardening_traversal_tautology_dedup_selfsync_fence_crlf_mode_and_scri
         Err(CageError::SafetyBlocked(_))
     ));
 
-    // 5. Promote respects code fences & CAGE:SYNC blocks and `./AGENTS.md` with also_sync_all never self-syncs
     let fenced_doc = repo.join("AGENTS.md");
     fs::write(
         &fenced_doc,
@@ -703,7 +697,6 @@ fn phase10_hardening_traversal_tautology_dedup_selfsync_fence_crlf_mode_and_scri
         "promoted bullet must be placed AFTER the code fence, not inside it:\n{promoted}"
     );
 
-    // 6. Script fuzzy suggestion replaces cap.get(2) span rather than first occurrence (`npm run run` -> `npm run build`)
     let script_re = Regex::new(r"(?i)\b(npm|yarn|pnpm|bun)\s+(?:run\s+)?([a-zA-Z0-9:_-]{2,32})").unwrap();
     let mut pms = HashSet::new();
     pms.insert("npm".to_string());

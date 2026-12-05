@@ -1253,7 +1253,6 @@ mod tests {
         let ev_ts = DateTime::parse_from_rfc3339("2026-12-05T10:05:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        // Almost-at-limit spend near end of 5h window where ETA exceeds remaining 5 minutes
         let cfg = CageConfig {
             block_limit_usd: 10.0,
             ..Default::default()

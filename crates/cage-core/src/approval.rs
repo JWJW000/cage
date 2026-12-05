@@ -232,7 +232,6 @@ fn verify_socket_parent_safe(sock_path: &Path, create_and_harden: bool) -> Resul
     }
 
     let mut cur = PathBuf::new();
-    let mut created_any = false;
     for comp in parent.components() {
         cur.push(comp);
         if matches!(
@@ -262,9 +261,7 @@ fn verify_socket_parent_safe(sock_path: &Path, create_and_harden: bool) -> Resul
                     #[cfg(unix)]
                     builder.mode(0o700);
                     match builder.create(&cur) {
-                        Ok(()) => {
-                            created_any = true;
-                        }
+                        Ok(()) => {}
                         Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
                             let meta = fs::symlink_metadata(&cur)?;
                             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -282,7 +279,6 @@ fn verify_socket_parent_safe(sock_path: &Path, create_and_harden: bool) -> Resul
             Err(e) => return Err(CageError::Io(e)),
         }
     }
-    let _ = created_any;
 
     if create_and_harden {
         let meta = fs::symlink_metadata(parent)?;
@@ -1221,7 +1217,6 @@ mod tests {
             "default admin token must never be attached to a non-default socket path"
         );
 
-        // World-readable admin token file must be refused
         let loose_tok = real_dir.join("loose.token");
         fs::write(&loose_tok, "secret-token\n").unwrap();
         fs::set_permissions(&loose_tok, fs::Permissions::from_mode(0o644)).unwrap();
@@ -1232,10 +1227,8 @@ mod tests {
             Some("secret-token")
         );
 
-        // Nested ancestor symlink under parent must be rejected
         assert!(bind_approval_listener_at(&sym_parent.join("nested").join("b.sock")).is_err());
 
-        // `ok: false` / `error` response from admin List must return Err instead of Ok(vec![])
         let err_sock = real_dir.join("err.sock");
         let listener = bind_approval_listener_at(&err_sock).unwrap();
         let srv = std::thread::spawn(move || {

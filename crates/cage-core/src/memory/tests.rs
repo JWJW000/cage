@@ -490,7 +490,6 @@ fn phase10_hardening_cjk_negation_no_panic_symlink_env_rejected_large_doc_sha256
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(base.join(".git")).unwrap();
 
-    // 1. Negated CJK proxy rules MUST NOT panic on UTF-8 char boundaries in contains_keyword_bounded
     assert!(!verify::contains_keyword_bounded(
         "禁止开启 tun 模式，不要使用全局代理",
         "开启 tun"
@@ -504,16 +503,13 @@ fn phase10_hardening_cjk_negation_no_panic_symlink_env_rejected_large_doc_sha256
         "直连优先"
     ));
 
-    // 2. Malicious .git/HEAD ref pointing to /dev/zero MUST NOT hang or OOM fingerprint
     fs::write(base.join(".git/HEAD"), "ref: /dev/zero\n").unwrap();
     let _fp = project_cache_fingerprint(&base);
 
-    // 3. CLAUDE.md -> .env symlink MUST NOT be ingested by collect_repo_memory_docs
     fs::write(base.join(".env"), "TOP_SECRET_MARKER=do-not-ingest-p10\n").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink(base.join(".env"), base.join("CLAUDE.md")).unwrap();
 
-    // 4. >260 KB AGENTS.md retains exact full-file SHA-256 (matching disk) so CAS edits succeed
     let mut big_agents = String::from("# 工程规范\n- 禁止开启 tun 模式，不要使用全局代理，网络请求默认直连优先。\n");
     for i in 0..4000 {
         big_agents.push_str(&format!("<!-- padding line {i:04} 0123456789abcdef0123456789abcdef0123456789abcdef -->\n"));
@@ -538,7 +534,6 @@ fn phase10_hardening_cjk_negation_no_panic_symlink_env_rejected_large_doc_sha256
         "truncated >260KB doc must carry real full-file sha256"
     );
 
-    // 5. Ephemeral Claude session summaries MUST NOT be treated as authoritative conflict sources
     let mut sess_fact = agents_fact.clone();
     sess_fact.source_kind = "claude_memory".into();
     sess_fact.source_label = "Claude 会话 · 临时排查".into();

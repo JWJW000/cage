@@ -503,7 +503,6 @@ mod tests {
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("重点安全体检项"));
 
-        // Markdown cell escaping blocks backslash-pipe table breakout, HTML, links, and control chars
         let escaped = escape_md_cell("foo\\|bar <img src=x> [click](https://evil)\x07\nnext");
         assert_eq!(
             escaped,

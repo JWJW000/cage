@@ -470,3 +470,65 @@ use std::os::unix::fs::PermissionsExt;
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn dotfile_captures_iter_gitignore_star_and_grandparent_symlink_hardening() {
+        let root = std::env::temp_dir().join(format!("cage_audit_hard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".docker")).unwrap();
+
+        fs::write(
+            home.join(".npmrc"),
+            "# //registry.npmjs.org/:_authToken=${NPM_TOKEN}\n//registry.npmjs.org/:_authToken=npm_RealToken1234567890abcdef\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".docker/config.json"),
+            r#"{"credHelpers":{"gcr.io":"gcloud"},"auths":{"https://index.docker.io/v1/":{"auth":"dXNlcjpzdXBlcnNlY3JldHBhc3M="}}}"#,
+        )
+        .unwrap();
+
+        let mut findings = Vec::new();
+        super::dotfiles::audit_dotfile_credentials(&home, &mut findings);
+        assert!(findings.iter().any(|f| f.target.contains(".npmrc")));
+        assert!(findings.iter().any(|f| f.target.contains("config.json")));
+
+        assert!(!is_path_gitignored("dev*.env\n", "dev/secrets/.env", ".env"));
+        assert!(is_path_gitignored("dev*.env\n", "dev-local.env", "dev-local.env"));
+
+        let repo = root.join("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(repo.join("apps/api")).unwrap();
+        fs::write(repo.join(".gitignore"), "/.env\n/.env.*\n").unwrap();
+        fs::write(repo.join("apps/api/.env"), "K=V\n").unwrap();
+        fix_gitignore_env(&repo.join("apps/api/.env").display().to_string()).unwrap();
+        let gi_after = fs::read_to_string(repo.join(".gitignore")).unwrap();
+        assert!(is_path_gitignored(&gi_after, "apps/api/.env", ".env"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let ext = root.join("ext/sub");
+            fs::create_dir_all(&ext).unwrap();
+            let pem_hdr = format!("-----{} {}-----", "BEGIN", "PRIVATE KEY");
+            let victim = ext.join("server.KEY");
+            fs::write(&victim, format!("{pem_hdr}\nfake\n")).unwrap();
+            fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+            let ws = root.join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            symlink(root.join("ext"), ws.join("linkdir")).unwrap();
+            assert!(fix_file_permissions_in_home(
+                &ws.join("linkdir/sub/server.KEY").display().to_string(),
+                &home,
+            )
+            .is_err());
+
+            let real_key = ws.join("real.KEY");
+            fs::write(&real_key, format!("{pem_hdr}\nfake\n")).unwrap();
+            fs::set_permissions(&real_key, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(fix_file_permissions_in_home(&real_key.display().to_string(), &home).is_ok());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }

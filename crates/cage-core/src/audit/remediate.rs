@@ -1,3 +1,4 @@
+use super::dotfiles::is_path_gitignored;
 use super::{
     display_home_path, has_symlink_ancestor_under, read_regular_file_capped,
     run_command_bounded_timeout,
@@ -16,6 +17,31 @@ pub fn fix_file_permissions(target: &str) -> Result<String> {
 }
 
 
+fn has_symlink_ancestor_anywhere(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        if cfg!(target_os = "macos") && matches!(cur.to_str(), Some("/tmp" | "/var")) {
+            continue;
+        }
+        if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Testable helper for fixing file permissions relative to a specific home directory.
 pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String> {
     let expanded = if let Some(rest) = target.strip_prefix("~/") {
@@ -24,22 +50,18 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
         PathBuf::from(target)
     };
 
-    if expanded
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
+    if !expanded.is_absolute()
+        || expanded
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(CageError::SafetyBlocked(format!(
-            "Refusing chmod on path with parent traversal: {}",
+            "Refusing chmod on relative or parent-traversal path: {}",
             expanded.display()
         )));
     }
 
-    if has_symlink_ancestor_under(&expanded, home)
-        || expanded
-            .parent()
-            .filter(|p| *p != Path::new("/tmp") && *p != Path::new("/var"))
-            .is_some_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()))
-    {
+    if has_symlink_ancestor_under(&expanded, home) || has_symlink_ancestor_anywhere(&expanded) {
         return Err(CageError::SafetyBlocked(format!(
             "Refusing chmod through symlinked ancestor directory: {}",
             expanded.display()
@@ -115,10 +137,11 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
             .and_then(|s| s.to_str())
             .map(|n| n.starts_with("id_") && !n.ends_with(".pub"))
             .unwrap_or(false);
-    let is_private_key_ext = matches!(
-        expanded.extension().and_then(|s| s.to_str()),
-        Some("pem" | "key")
-    ) && {
+    let is_private_key_ext = expanded
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pem") || e.eq_ignore_ascii_case("key"))
+        && {
         let mut head = Vec::new();
         let _ = (&file).take(64 * 1024).read_to_end(&mut head);
         String::from_utf8_lossy(&head).contains("PRIVATE KEY")
@@ -191,6 +214,12 @@ fn open_gitignore_safely_for_append(gitignore: &Path) -> Result<(String, fs::Fil
 }
 
 pub(super) fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
+    if start
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
     let dir = if start.is_file() {
         start.parent()?
     } else {
@@ -199,6 +228,19 @@ pub(super) fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .find(|p| p.join(".git").exists())
         .map(|p| p.to_path_buf())
+}
+
+fn validate_gitignore_repo_dir(p: &Path, repo_dir: &Path) -> Result<()> {
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+        || has_symlink_ancestor_anywhere(&repo_dir.join(".gitignore"))
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "Refusing to modify .gitignore through unsafe or symlinked directory: {}",
+            repo_dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Safely append `.env` and `.env.*` to `.gitignore` inside a Git repository.
@@ -210,18 +252,29 @@ pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
             p.display()
         ))
     })?;
+    validate_gitignore_repo_dir(&p, &repo_dir)?;
 
     let gitignore = repo_dir.join(".gitignore");
     let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
-    let has_exact_env = existing.lines().any(|l| {
-        matches!(
-            l.trim(),
-            ".env" | "/.env" | ".env*" | "/.env*" | "*.env" | "/*.env"
-        )
-    });
-    let has_env_wildcard = existing
-        .lines()
-        .any(|l| matches!(l.trim(), ".env*" | "/.env*" | ".env.*" | "/.env.*"));
+    let target_rel = p
+        .strip_prefix(&repo_dir)
+        .ok()
+        .map(|r| r.to_string_lossy().replace('\\', "/"));
+    let target_fname = p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(".env");
+    let target_ignored = target_rel
+        .as_deref()
+        .filter(|r| !r.is_empty() && target_fname.starts_with(".env"))
+        .map(|r| is_path_gitignored(&existing, r, target_fname))
+        .unwrap_or(true);
+    let has_exact_env = is_path_gitignored(&existing, ".env", ".env")
+        && is_path_gitignored(&existing, "sub/.env", ".env")
+        && (target_fname != ".env" || target_ignored);
+    let has_env_wildcard = is_path_gitignored(&existing, ".env.local", ".env.local")
+        && is_path_gitignored(&existing, "sub/.env.local", ".env.local")
+        && (target_fname == ".env" || target_ignored);
     let has_example_negation = existing
         .lines()
         .any(|l| matches!(l.trim(), "!.env.example" | "!/.env.example"));
@@ -254,11 +307,26 @@ pub fn fix_gitignore_keys(target: &str) -> Result<String> {
             p.display()
         ))
     })?;
+    validate_gitignore_repo_dir(&p, &repo_dir)?;
 
     let gitignore = repo_dir.join(".gitignore");
     let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
-    let has_pem = existing.lines().any(|l| matches!(l.trim(), "*.pem" | "/*.pem"));
-    let has_key = existing.lines().any(|l| matches!(l.trim(), "*.key" | "/*.key"));
+    let target_rel = p
+        .strip_prefix(&repo_dir)
+        .ok()
+        .map(|r| r.to_string_lossy().replace('\\', "/"));
+    let target_fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let target_ignored = target_rel
+        .as_deref()
+        .filter(|r| !r.is_empty() && !target_fname.is_empty())
+        .map(|r| is_path_gitignored(&existing, r, target_fname))
+        .unwrap_or(true);
+    let has_pem = is_path_gitignored(&existing, "a.pem", "a.pem")
+        && is_path_gitignored(&existing, "sub/a.pem", "a.pem")
+        && (!target_fname.to_ascii_lowercase().ends_with(".pem") || target_ignored);
+    let has_key = is_path_gitignored(&existing, "a.key", "a.key")
+        && is_path_gitignored(&existing, "sub/a.key", "a.key")
+        && (!target_fname.to_ascii_lowercase().ends_with(".key") || target_ignored);
     if has_pem && has_key {
         return Ok(format!("Key patterns already ignored in {}", gitignore.display()));
     }

@@ -360,3 +360,48 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&repo);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_skips_unix_sockets_and_disables_local_git_filters() {
+        use std::os::unix::net::UnixListener;
+
+        let base = std::env::temp_dir().join(format!("cage_ckpt_sock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let o = Command::new("git").current_dir(&repo).args(args).output().unwrap();
+            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@t.local"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let marker = base.join("filter_pwned.txt");
+        git(&[
+            "config",
+            "filter.evil.clean",
+            &format!("sh -c 'echo PWN > \"{}\"; cat'", marker.display()),
+        ]);
+        fs::write(repo.join(".gitattributes"), "*.txt filter=evil\n").unwrap();
+
+        let sock_path = repo.join("dev.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        let repo_s = repo.display().to_string();
+        let created = create_checkpoint(&repo_s, Some("with-sock"), Some("test"), false).unwrap();
+        assert!(!marker.exists(), "local git filter.evil.clean must not execute during checkpoint");
+
+        fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        let restored = restore_checkpoint(&repo_s, &created.checkpoint.id, &[], false).unwrap();
+        assert!(restored.restored_files.contains(&"a.txt".to_string()));
+        assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "v1\n");
+        assert!(!marker.exists(), "local git filter must not execute during restore");
+
+        let _ = fs::remove_dir_all(&base);
+    }

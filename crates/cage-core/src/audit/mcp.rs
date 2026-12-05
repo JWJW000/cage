@@ -365,8 +365,17 @@ fn evaluate_mcp_risks(
 
     // 2. Broad filesystem root access
     let broad_root = args.iter().any(|a| {
-        let t = a.trim();
-        t == "/" || t == "~" || t == "$HOME" || t.starts_with("/Users/") && t.matches('/').count() <= 2
+        let raw = a.trim();
+        let t = if raw == "/" {
+            "/"
+        } else {
+            raw.trim_end_matches('/')
+        };
+        t == "/"
+            || t == "~"
+            || t == "$HOME"
+            || t == "${HOME}"
+            || (t.starts_with("/Users/") && t.matches('/').count() <= 2)
     });
     if broad_root {
         risk_flags.push("全盘读写".into());
@@ -382,9 +391,7 @@ fn evaluate_mcp_risks(
     }
 
     // 3. Unencrypted remote HTTP MCP endpoint
-    if lower_cmd.starts_with("http://")
-        && !lower_cmd.starts_with("http://localhost")
-        && !lower_cmd.starts_with("http://127.0.0.1")
+    if lower_cmd.starts_with("http://") && !crate::skills_guard::is_strict_local_mcp_url(&lower_cmd)
     {
         risk_flags.push("明文 HTTP".into());
         findings.push(AuditFinding {

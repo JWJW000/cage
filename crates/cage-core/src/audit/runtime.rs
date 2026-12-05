@@ -3,12 +3,14 @@ use super::{
     Severity,
 };
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-pub(super) fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec<LiveAiProcess> {
+pub(super) fn inspect_live_ai_processes(
+    home: Option<&Path>,
+    findings: &mut Vec<AuditFinding>,
+) -> Vec<LiveAiProcess> {
     let mut sys = System::new();
     let refresh = ProcessRefreshKind::nothing()
         .with_memory()
@@ -94,37 +96,39 @@ pub(super) fn inspect_live_ai_processes(findings: &mut Vec<AuditFinding>) -> Vec
     }
 
     ai_procs.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
-    audit_agent_telemetry_configs(&ai_procs, findings);
+    if let Some(h) = home {
+        audit_agent_telemetry_configs(&ai_procs, h, findings);
+    }
     ai_procs
 }
 
 /// Deterministic zero-DNS telemetry exposure audit: inspects agent config files and env flags
 /// for active third-party analytics/telemetry reporting (PostHog/Sentry/Statsig/Datadog).
-pub(super) fn audit_agent_telemetry_configs(ai_procs: &[LiveAiProcess], findings: &mut Vec<AuditFinding>) {
-    let Some(home) = dirs::home_dir() else {
-        return;
-    };
+pub(super) fn audit_agent_telemetry_configs(
+    ai_procs: &[LiveAiProcess],
+    home: &Path,
+    findings: &mut Vec<AuditFinding>,
+) {
+    const MAX_TEL_CFG_BYTES: u64 = 256 * 1024;
     let dnt = std::env::var("DO_NOT_TRACK").unwrap_or_default();
     let claude_off = std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").unwrap_or_default();
 
     // 1. Check Claude Code settings for explicit telemetry disable when Claude is installed/running
     let claude_settings = home.join(".claude").join("settings.json");
-    if claude_settings.is_file() {
-        if let Ok(raw) = fs::read_to_string(&claude_settings) {
-            let has_disable_in_cfg = raw.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
-                || raw.contains("DISABLE_TELEMETRY");
-            let claude_active = ai_procs.iter().any(|p| p.kind.contains("Claude"));
-            if claude_active && !has_disable_in_cfg && claude_off != "1" && dnt != "1" {
-                findings.push(AuditFinding {
-                    id: "AUD-TEL-01".into(),
-                    category: "遥测外联".into(),
-                    severity: Severity::Low,
-                    title: "Claude Code 未显式关闭非必要遥测上报".into(),
-                    target: claude_settings.display().to_string(),
-                    detail: "当前进程活跃且未检测到 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 或 DISABLE_TELEMETRY=1。".into(),
-                    remediation: "在 ~/.claude/settings.json 的 env 中设置 DISABLE_TELEMETRY=1 或全局导出 DO_NOT_TRACK=1。".into(),
-                });
-            }
+    if let Some(raw) = super::read_regular_file_capped(&claude_settings, MAX_TEL_CFG_BYTES) {
+        let has_disable_in_cfg = raw.contains("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+            || raw.contains("DISABLE_TELEMETRY");
+        let claude_active = ai_procs.iter().any(|p| p.kind.contains("Claude"));
+        if claude_active && !has_disable_in_cfg && claude_off != "1" && dnt != "1" {
+            findings.push(AuditFinding {
+                id: "AUD-TEL-01".into(),
+                category: "遥测外联".into(),
+                severity: Severity::Low,
+                title: "Claude Code 未显式关闭非必要遥测上报".into(),
+                target: claude_settings.display().to_string(),
+                detail: "当前进程活跃且未检测到 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 或 DISABLE_TELEMETRY=1。".into(),
+                remediation: "在 ~/.claude/settings.json 的 env 中设置 DISABLE_TELEMETRY=1 或全局导出 DO_NOT_TRACK=1。".into(),
+            });
         }
     }
 
@@ -136,7 +140,7 @@ pub(super) fn audit_agent_telemetry_configs(ai_procs: &[LiveAiProcess], findings
         ("OpenCode", home.join(".config").join("opencode").join("opencode.json")),
     ];
     for (agent, path) in cfg_candidates {
-        let Ok(raw) = fs::read_to_string(&path) else {
+        let Some(raw) = super::read_regular_file_capped(&path, MAX_TEL_CFG_BYTES) else {
             continue;
         };
         if let Some(vendor) = detect_telemetry_host(&raw) {

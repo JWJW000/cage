@@ -12,7 +12,9 @@ use crate::{CageError, Result};
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::atomic::Ordering;
 
 /// Capture the entire working tree (tracked + non-ignored untracked files) into a hidden Git ref
@@ -236,16 +238,8 @@ pub fn diff_checkpoint(repo_path: &str, checkpoint_id: &str) -> Result<Checkpoin
     diff_checkpoint_in(&root, checkpoint_id)
 }
 
-fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiffResult> {
-    let root_str = root.display().to_string();
-    let clean_id = validate_checkpoint_id(checkpoint_id)?;
-    let ckpt = list_checkpoints(&root_str)?
-        .into_iter()
-        .find(|c| c.id == clean_id)
-        .ok_or_else(|| CageError::NotFound(format!("未找到影子快照：`{clean_id}`")))?;
-
+fn changed_files_against_tree(root: &Path, tree_sha: &str) -> Result<(String, Vec<String>)> {
     check_oversized_dirty_files(root)?;
-
     let has_head = safe_git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
@@ -260,7 +254,7 @@ fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiff
             "--raw",
             "--no-renames",
             "-z",
-            &ckpt.tree_sha,
+            tree_sha,
             &cur_tree_sha,
         ])
         .output()?;
@@ -271,8 +265,21 @@ fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiff
         )));
     }
     let changed_files = parse_diff_tree_raw_non_gitlink_paths(&name_out.stdout);
+    Ok((cur_tree_sha, changed_files))
+}
 
-    let patch_out = safe_git_cmd(root)
+fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiffResult> {
+    let root_str = root.display().to_string();
+    let clean_id = validate_checkpoint_id(checkpoint_id)?;
+    let ckpt = list_checkpoints(&root_str)?
+        .into_iter()
+        .find(|c| c.id == clean_id)
+        .ok_or_else(|| CageError::NotFound(format!("未找到影子快照：`{clean_id}`")))?;
+
+    let (cur_tree_sha, changed_files) = changed_files_against_tree(root, &ckpt.tree_sha)?;
+
+    let stream_cap = MAX_DIFF_BYTES.saturating_mul(2);
+    let mut child = safe_git_cmd(root)
         .args([
             "-c",
             "core.quotePath=false",
@@ -287,8 +294,45 @@ fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiff
             &ckpt.tree_sha,
             &cur_tree_sha,
         ])
-        .output()?;
-    let raw_patch = crate::guard::redact_secrets_in_text(&String::from_utf8_lossy(&patch_out.stdout));
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut s = Vec::new();
+            let _ = err.take(8192).read_to_end(&mut s);
+            s
+        })
+    });
+    let mut patch_bytes = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        let _ = pipe
+            .take((stream_cap as u64).saturating_add(1))
+            .read_to_end(&mut patch_bytes);
+    }
+    let stream_truncated = patch_bytes.len() > stream_cap;
+    if stream_truncated {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_handle.take() {
+            let _ = h.join();
+        }
+        patch_bytes.truncate(stream_cap);
+    } else {
+        let status = child.wait()?;
+        let err_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        if !status.success() {
+            return Err(CageError::Command(format!(
+                "生成快照补丁失败：{}",
+                String::from_utf8_lossy(&err_bytes).trim()
+            )));
+        }
+    }
+
+    let raw_patch = crate::guard::redact_secrets_in_text(&String::from_utf8_lossy(&patch_bytes));
     let mut additions = 0usize;
     let mut deletions = 0usize;
     for line in raw_patch.lines() {
@@ -299,9 +343,9 @@ fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiff
         }
     }
 
-    let truncated = raw_patch.len() > MAX_DIFF_BYTES;
+    let truncated = stream_truncated || raw_patch.len() > MAX_DIFF_BYTES;
     let patch = if truncated {
-        let mut end = MAX_DIFF_BYTES;
+        let mut end = MAX_DIFF_BYTES.min(raw_patch.len());
         while end > 0 && !raw_patch.is_char_boundary(end) {
             end -= 1;
         }
@@ -358,8 +402,8 @@ pub fn restore_checkpoint(
     }
     let tree_set = parse_ls_tree_non_gitlink_paths(&tree_files_out.stdout);
 
-    let diff = diff_checkpoint_in(&root, &clean_id)?;
-    let changed_set: HashSet<&str> = diff.changed_files.iter().map(String::as_str).collect();
+    let (_, changed_files) = changed_files_against_tree(&root, &ckpt.tree_sha)?;
+    let changed_set: HashSet<&str> = changed_files.iter().map(String::as_str).collect();
     let mut restored_files = Vec::new();
     let mut removed_files = Vec::new();
 
@@ -390,7 +434,7 @@ pub fn restore_checkpoint(
             }
         }
     } else {
-        for f in &diff.changed_files {
+        for f in &changed_files {
             let safe = validate_relative_file_path(&root, f, true)?;
             if tree_set.contains(f) {
                 restored_files.push(safe);

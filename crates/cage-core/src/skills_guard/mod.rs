@@ -4,6 +4,7 @@ mod skills;
 mod tests;
 
 pub use repo_trust::{audit_repo_trust, scrub_repo_local_settings};
+pub(crate) use repo_trust::is_strict_local_mcp_url;
 pub use skills::{scan_skills_security, sync_skill_to_agents};
 #[cfg(test)]
 pub(crate) use repo_trust::scrub_repo_local_settings_with_backup_dir;

@@ -50,12 +50,50 @@ impl Drop for TempIndexGuard {
 pub(super) fn safe_git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).args([
+        "--no-optional-locks",
         "-c",
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
     ]);
     cmd
+}
+
+fn collect_local_git_filter_keys(root: &Path) -> Vec<String> {
+    let Ok(out) = safe_git_cmd(root)
+        .args([
+            "config",
+            "--local",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|k| !k.is_empty() && !k.contains('='))
+        .map(|k| format!("{k}="))
+        .collect()
+}
+
+fn safe_git_cmd_with_filters(root: &Path, disabled_filters: &[String]) -> Command {
+    let mut cmd = safe_git_cmd(root);
+    for kv in disabled_filters {
+        cmd.args(["-c", kv]);
+    }
+    cmd
+}
+
+fn safe_git_worktree_cmd(root: &Path) -> Command {
+    let filters = collect_local_git_filter_keys(root);
+    safe_git_cmd_with_filters(root, &filters)
 }
 
 pub(super) fn resolve_git_root(path: &str) -> Result<PathBuf> {
@@ -237,7 +275,7 @@ pub(super) fn git_branch_and_head(root: &Path) -> (String, String) {
 }
 
 pub(super) fn check_oversized_dirty_files(root: &Path) -> Result<()> {
-    let out = safe_git_cmd(root)
+    let out = safe_git_worktree_cmd(root)
         .args(["ls-files", "--others", "--modified", "--exclude-standard", "-z"])
         .output()?;
     if !out.status.success() {
@@ -262,7 +300,7 @@ pub(super) fn check_oversized_dirty_files(root: &Path) -> Result<()> {
 }
 
 pub(super) fn count_dirty_files(root: &Path) -> usize {
-    safe_git_cmd(root)
+    safe_git_worktree_cmd(root)
         .args(["status", "--porcelain=v1", "-z"])
         .output()
         .ok()
@@ -382,7 +420,9 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
         HashSet::new()
     };
 
-    let cand_out = safe_git_cmd(root)
+    let disabled_filters = collect_local_git_filter_keys(root);
+
+    let cand_out = safe_git_cmd_with_filters(root, &disabled_filters)
         .env("GIT_INDEX_FILE", idx_path)
         .args([
             "ls-files",
@@ -420,8 +460,13 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
                     to_remove.push(path);
                 }
             }
-            Ok(_) => {
+            Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
                 to_add.push(path);
+            }
+            Ok(_) => {
+                if in_head {
+                    to_remove.push(path);
+                }
             }
             Err(_) => {
                 if in_head {
@@ -432,7 +477,7 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
     }
 
     if !to_remove.is_empty() {
-        let mut child = safe_git_cmd(root)
+        let mut child = safe_git_cmd_with_filters(root, &disabled_filters)
             .env("GIT_INDEX_FILE", idx_path)
             .args([
                 "--literal-pathspecs",
@@ -463,7 +508,7 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
     }
 
     if !to_add.is_empty() {
-        let mut child = safe_git_cmd(root)
+        let mut child = safe_git_cmd_with_filters(root, &disabled_filters)
             .env("GIT_INDEX_FILE", idx_path)
             .args([
                 "--literal-pathspecs",
@@ -490,7 +535,7 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
         }
     }
 
-    let tree_out = safe_git_cmd(root)
+    let tree_out = safe_git_cmd_with_filters(root, &disabled_filters)
         .env("GIT_INDEX_FILE", idx_path)
         .args(["write-tree"])
         .output()?;
@@ -508,7 +553,7 @@ pub(super) fn run_git_restore_worktree(root: &Path, commit_sha: &str, paths: &[S
     if paths.is_empty() {
         return Ok(());
     }
-    let mut child = safe_git_cmd(root)
+    let mut child = safe_git_worktree_cmd(root)
         .args([
             "--literal-pathspecs",
             "restore",

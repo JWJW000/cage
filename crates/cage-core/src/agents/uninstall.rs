@@ -123,7 +123,10 @@ pub(super) fn is_trusted_npm_prefix(prefix: &Path, home: &Path) -> bool {
     layout_ok && has_no_symlink_components_under(base_root, &rel)
 }
 
-pub(super) fn extract_npm_package_from_path(real_path: &Path, home: &Path) -> Option<(PathBuf, String)> {
+pub(super) fn extract_npm_package_with_prefix(
+    real_path: &Path,
+    home: &Path,
+) -> Option<(PathBuf, PathBuf, String)> {
     let comps: Vec<String> = real_path
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -151,6 +154,11 @@ pub(super) fn extract_npm_package_from_path(real_path: &Path, home: &Path) -> Op
         return None;
     }
     let bin_npm = prefix.join("bin").join("npm");
+    Some((prefix, bin_npm, pkg))
+}
+
+pub(super) fn extract_npm_package_from_path(real_path: &Path, home: &Path) -> Option<(PathBuf, String)> {
+    let (_, bin_npm, pkg) = extract_npm_package_with_prefix(real_path, home)?;
     Some((bin_npm, pkg))
 }
 
@@ -167,11 +175,25 @@ pub(super) fn extract_brew_formula_from_path(real_path: &Path) -> Option<String>
     Some(formula.to_string())
 }
 
+fn normalize_path_lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn paths_equal_platform(a: &Path, b: &Path) -> bool {
+    let na = normalize_path_lexical(a);
+    let nb = normalize_path_lexical(b);
     if cfg!(target_os = "macos") {
-        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+        na.to_string_lossy()
+            .eq_ignore_ascii_case(&nb.to_string_lossy())
     } else {
-        a == b
+        na == nb
     }
 }
 
@@ -247,10 +269,7 @@ pub(super) fn assert_safe_agent_target(path: &Path, home: &Path) -> Result<()> {
             cur.push(comp);
             if allow_os_root_links && idx == 0 {
                 let s = cur.to_string_lossy();
-                if s.eq_ignore_ascii_case("/tmp")
-                    || s.eq_ignore_ascii_case("/var")
-                    || s.eq_ignore_ascii_case("/etc")
-                {
+                if s.eq_ignore_ascii_case("/tmp") || s.eq_ignore_ascii_case("/var") {
                     continue;
                 }
             }
@@ -605,9 +624,19 @@ pub(super) fn execute_agent_uninstall_in(
             "npm_package" => {
                 let bin_path = PathBuf::from(&item.path);
                 let resolved = fs::canonicalize(&bin_path).unwrap_or_else(|_| bin_path.clone());
-                if let Some((npm_bin, pkg)) = extract_npm_package_from_path(&resolved, home) {
+                if let Some((prefix, npm_bin, pkg)) = extract_npm_package_with_prefix(&resolved, home)
+                {
+                    let is_pnpm_prefix = prefix
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".pnpm-global"));
+                    let use_explicit_prefix = !npm_bin.is_file();
                     let cmd_bin = if npm_bin.is_file() {
                         npm_bin
+                    } else if is_pnpm_prefix && Path::new("/opt/homebrew/bin/pnpm").is_file() {
+                        PathBuf::from("/opt/homebrew/bin/pnpm")
+                    } else if is_pnpm_prefix && Path::new("/usr/local/bin/pnpm").is_file() {
+                        PathBuf::from("/usr/local/bin/pnpm")
                     } else if Path::new("/opt/homebrew/bin/npm").is_file() {
                         PathBuf::from("/opt/homebrew/bin/npm")
                     } else if Path::new("/usr/local/bin/npm").is_file() {
@@ -616,8 +645,20 @@ pub(super) fn execute_agent_uninstall_in(
                         PathBuf::from("npm")
                     };
                     let mut cmd = Command::new(&cmd_bin);
-                    cmd.args(["uninstall", "-g", "--", &pkg]);
-                    if let Some(bin_dir) = cmd_bin.parent() {
+                    let is_pnpm_bin = cmd_bin
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("pnpm"));
+                    if is_pnpm_bin {
+                        cmd.args(["remove", "-g", "--", &pkg]);
+                    } else if use_explicit_prefix {
+                        cmd.args(["uninstall", "-g", "--prefix"])
+                            .arg(&prefix)
+                            .args(["--", &pkg]);
+                    } else {
+                        cmd.args(["uninstall", "-g", "--", &pkg]);
+                    }
+                    if let Some(bin_dir) = cmd_bin.parent().filter(|d| !d.as_os_str().is_empty()) {
                         let existing_path = std::env::var_os("PATH").unwrap_or_default();
                         let mut paths = vec![bin_dir.to_path_buf()];
                         paths.extend(std::env::split_paths(&existing_path));

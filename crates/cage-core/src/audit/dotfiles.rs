@@ -128,72 +128,73 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
         });
     };
 
+    let first_non_comment_secret = |text: &str, re: &Regex, comment_prefixes: &[char]| -> Option<String> {
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.is_empty() || comment_prefixes.iter().any(|&c| trimmed.starts_with(c)) {
+                continue;
+            }
+            for cap in re.captures_iter(trimmed) {
+                if let Some(m) = cap.get(1) {
+                    if is_dotfile_literal_secret(m.as_str()) {
+                        return Some(m.as_str().to_string());
+                    }
+                }
+            }
+        }
+        None
+    };
+
     const MAX_DOTFILE_BYTES: u64 = 256 * 1024;
     // 1. ~/.git-credentials
     let git_cred = home.join(".git-credentials");
     if let Some(text) = read_regular_file_capped(&git_cred, MAX_DOTFILE_BYTES) {
-        if let Some(cap) = re_git_url.captures(&text) {
-            if let Some(m) = cap.get(1) {
-                if is_dotfile_literal_secret(m.as_str()) {
-                    push_cred_finding(
-                        &git_cred,
-                        "Git 凭据文件",
-                        mask_secret_preview(m.as_str()),
-                        "改用系统钥匙串或 git-credential-osxkeychain 替代明文存储。",
-                    );
-                }
-            }
+        if let Some(secret) = first_non_comment_secret(&text, re_git_url, &['#']) {
+            push_cred_finding(
+                &git_cred,
+                "Git 凭据文件",
+                mask_secret_preview(&secret),
+                "改用系统钥匙串或 git-credential-osxkeychain 替代明文存储。",
+            );
         }
     }
 
     // 2. ~/.npmrc
     let npmrc = home.join(".npmrc");
     if let Some(text) = read_regular_file_capped(&npmrc, MAX_DOTFILE_BYTES) {
-        if let Some(cap) = re_npmrc.captures(&text) {
-            if let Some(m) = cap.get(1) {
-                if is_dotfile_literal_secret(m.as_str()) {
-                    push_cred_finding(
-                        &npmrc,
-                        "npm 认证配置",
-                        mask_secret_preview(m.as_str()),
-                        "在 ~/.npmrc 中改用环境变量引用。",
-                    );
-                }
-            }
+        if let Some(secret) = first_non_comment_secret(&text, re_npmrc, &['#', ';']) {
+            push_cred_finding(
+                &npmrc,
+                "npm 认证配置",
+                mask_secret_preview(&secret),
+                "在 ~/.npmrc 中改用环境变量引用。",
+            );
         }
     }
 
     // 3. ~/.pypirc
     let pypirc = home.join(".pypirc");
     if let Some(text) = read_regular_file_capped(&pypirc, MAX_DOTFILE_BYTES) {
-        if let Some(cap) = re_pypirc.captures(&text) {
-            if let Some(m) = cap.get(1) {
-                if is_dotfile_literal_secret(m.as_str()) {
-                    push_cred_finding(
-                        &pypirc,
-                        "PyPI 认证配置",
-                        mask_secret_preview(m.as_str()),
-                        "改用 keyring 或环境变量管理 PyPI 发布令牌。",
-                    );
-                }
-            }
+        if let Some(secret) = first_non_comment_secret(&text, re_pypirc, &['#', ';']) {
+            push_cred_finding(
+                &pypirc,
+                "PyPI 认证配置",
+                mask_secret_preview(&secret),
+                "改用 keyring 或环境变量管理 PyPI 发布令牌。",
+            );
         }
     }
 
     // 4. ~/.netrc
     let netrc = home.join(".netrc");
     if let Some(text) = read_regular_file_capped(&netrc, MAX_DOTFILE_BYTES) {
-        if let Some(cap) = re_netrc.captures(&text) {
-            if let Some(m) = cap.get(1) {
-                if is_dotfile_literal_secret(m.as_str()) {
-                    push_cred_finding(
-                        &netrc,
-                        "netrc 凭据文件",
-                        mask_secret_preview(m.as_str()),
-                        "清理过期凭据并改用系统钥匙串管理。",
-                    );
-                }
-            }
+        if let Some(secret) = first_non_comment_secret(&text, re_netrc, &['#']) {
+            push_cred_finding(
+                &netrc,
+                "netrc 凭据文件",
+                mask_secret_preview(&secret),
+                "清理过期凭据并改用系统钥匙串管理。",
+            );
         }
     }
 
@@ -201,11 +202,23 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
     let docker_cfg = home.join(".docker").join("config.json");
     if let Some(text) = read_regular_file_capped(&docker_cfg, MAX_DOTFILE_BYTES) {
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
-            let has_store = val.get("credsStore").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false)
-                || val.get("credHelpers").and_then(|v| v.as_object()).map(|m| !m.is_empty()).unwrap_or(false);
-            if !has_store {
+            let has_global_store = val
+                .get("credsStore")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            let cred_helpers = val.get("credHelpers").and_then(|v| v.as_object());
+            if !has_global_store {
                 if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
-                    for (_reg, entry) in auths {
+                    for (reg, entry) in auths {
+                        let helper_covers = cred_helpers
+                            .and_then(|m| m.get(reg))
+                            .and_then(|v| v.as_str())
+                            .map(|s| !s.trim().is_empty())
+                            .unwrap_or(false);
+                        if helper_covers {
+                            continue;
+                        }
                         if let Some(auth_val) = entry.get("auth").and_then(|v| v.as_str()) {
                             if is_dotfile_literal_secret(auth_val) {
                                 push_cred_finding(
@@ -226,34 +239,26 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
     // 6. ~/.config/gh/hosts.yml
     let gh_hosts = home.join(".config").join("gh").join("hosts.yml");
     if let Some(text) = read_regular_file_capped(&gh_hosts, MAX_DOTFILE_BYTES) {
-        if let Some(cap) = re_gh_oauth.captures(&text) {
-            if let Some(m) = cap.get(1) {
-                if is_dotfile_literal_secret(m.as_str()) {
-                    push_cred_finding(
-                        &gh_hosts,
-                        "GitHub CLI 配置",
-                        mask_secret_preview(m.as_str()),
-                        "运行 gh auth login 使用安全凭据存储。",
-                    );
-                }
-            }
+        if let Some(secret) = first_non_comment_secret(&text, re_gh_oauth, &['#']) {
+            push_cred_finding(
+                &gh_hosts,
+                "GitHub CLI 配置",
+                mask_secret_preview(&secret),
+                "运行 gh auth login 使用安全凭据存储。",
+            );
         }
     }
 
     // 7. ~/.kube/config
     let kube_cfg = home.join(".kube").join("config");
     if let Some(text) = read_regular_file_capped(&kube_cfg, MAX_DOTFILE_BYTES) {
-        if let Some(cap) = re_kube_secret.captures(&text) {
-            if let Some(m) = cap.get(1) {
-                if is_dotfile_literal_secret(m.as_str()) {
-                    push_cred_finding(
-                        &kube_cfg,
-                        "Kubernetes 配置文件",
-                        mask_secret_preview(m.as_str()),
-                        "改用短期 OIDC 或 exec 凭据插件替代内联静态密钥。",
-                    );
-                }
-            }
+        if let Some(secret) = first_non_comment_secret(&text, re_kube_secret, &['#']) {
+            push_cred_finding(
+                &kube_cfg,
+                "Kubernetes 配置文件",
+                mask_secret_preview(&secret),
+                "改用短期 OIDC 或 exec 凭据插件替代内联静态密钥。",
+            );
         }
     }
 }
@@ -366,7 +371,8 @@ pub(super) fn is_path_gitignored(gitignore_content: &str, rel_path: &str, file_n
         } else if anchored {
             rel_segs.len() == 1 && glob_match_segment(pat, rel_segs[0])
         } else {
-            glob_match_segment(pat, file_name) || glob_match_segment(pat, rel_norm)
+            glob_match_segment(pat, file_name)
+                || rel_segs.iter().any(|seg| glob_match_segment(pat, seg))
         };
 
         if matched {
@@ -514,15 +520,22 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
     }
 
     let scan_one = |cand: &ScannableCandidate| -> Vec<AuditFinding> {
+        use std::io::Read;
         let mut local = Vec::new();
-        let meta = match fs::metadata(&cand.path) {
-            Ok(m) => m,
-            Err(_) => return local,
+        let Some(f) = crate::system::open_regular_nofollow(&cand.path) else {
+            return local;
         };
-        if meta.len() > 256 * 1024 {
+        let Ok(meta) = f.metadata() else {
+            return local;
+        };
+        if !meta.is_file() || meta.len() > 256 * 1024 {
             return local;
         }
-        let Ok(content) = fs::read_to_string(&cand.path) else {
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(65536));
+        if f.take(256 * 1024).read_to_end(&mut bytes).is_err() {
+            return local;
+        }
+        let Ok(content) = String::from_utf8(bytes) else {
             return local;
         };
 

@@ -127,7 +127,13 @@ fn find_app_bundle(home: &Path, names: &[&str]) -> Option<PathBuf> {
 }
 
 pub(super) fn is_protected_system_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            normalized.push(comp);
+        }
+    }
+    let lower = normalized.to_string_lossy().to_ascii_lowercase();
     let trimmed = lower.trim_end_matches('/');
     matches!(
         trimmed,

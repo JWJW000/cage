@@ -261,5 +261,9 @@ use std::path::{Path, PathBuf};
             "Uninstalling Gemini CLI MUST NEVER delete ~/.gemini/antigravity!"
         );
 
+        assert!(super::discover::is_protected_system_path(Path::new("//usr/bin/claude")));
+        assert!(super::discover::is_protected_system_path(Path::new("/./usr/bin/claude")));
+        assert!(assert_safe_agent_target(Path::new("//usr/bin/claude"), &fake_home).is_err());
+
         let _ = fs::remove_dir_all(&root);
     }

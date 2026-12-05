@@ -147,7 +147,9 @@ pub fn run_audit_with_options(opts: &AuditOptions) -> AuditReport {
         let home_ref = opts.home_dir.as_deref();
         let cwds_ref = &unique_cwds;
         let h_fs = s.spawn(move || run_audit_fs_part(home_ref, cwds_ref));
-        let h_rt = s.spawn(|| run_audit_runtime_parts(opts.scan_processes, opts.scan_docker));
+        let h_rt = s.spawn(move || {
+            run_audit_runtime_parts_in(home_ref, opts.scan_processes, opts.scan_docker)
+        });
         let fs = h_fs.join().unwrap_or_else(|_| (vec![], vec![]));
         let rt = h_rt.join().unwrap_or_default();
         (fs, rt)
@@ -207,13 +209,22 @@ pub(crate) fn run_audit_runtime_parts(
     scan_processes: bool,
     scan_docker: bool,
 ) -> AuditRuntimeParts {
+    let home = dirs::home_dir();
+    run_audit_runtime_parts_in(home.as_deref(), scan_processes, scan_docker)
+}
+
+pub(crate) fn run_audit_runtime_parts_in(
+    home_ref: Option<&Path>,
+    scan_processes: bool,
+    scan_docker: bool,
+) -> AuditRuntimeParts {
     let ((ai_processes, ai_findings), (docker, docker_findings)) = std::thread::scope(|s| {
-        let h_ai = s.spawn(|| {
+        let h_ai = s.spawn(move || {
             if !scan_processes {
                 return (vec![], vec![]);
             }
             let mut ai_findings = Vec::new();
-            let procs = inspect_live_ai_processes(&mut ai_findings);
+            let procs = inspect_live_ai_processes(home_ref, &mut ai_findings);
             (procs, ai_findings)
         });
         let h_docker = s.spawn(|| {

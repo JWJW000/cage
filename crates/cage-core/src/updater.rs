@@ -2,12 +2,23 @@ use crate::{CageError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use walkdir::WalkDir;
 
 pub const DEFAULT_RELEASE_REPO: &str = "JWJW000/cage";
+const MAX_CURL_JSON_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CURL_STATUS_STDOUT_BYTES: usize = 16 * 1024;
+const MAX_CURL_STDERR_BYTES: usize = 32 * 1024;
+const MAX_SHA256_FILE_BYTES: u64 = 64 * 1024;
+const MAX_ASSET_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_TAR_ENTRIES: usize = 10_000;
+const MAX_TAR_UNCOMPRESSED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_TAR_LISTING_BYTES: usize = 8 * 1024 * 1024;
+static UPDATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppUpdateInfo {
@@ -99,14 +110,67 @@ pub(crate) fn detect_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
     None
 }
 
+fn next_unique_suffix() -> String {
+    let seq = UPDATE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    format!("{}-{}-{}", std::process::id(), seq, nanos)
+}
+
+fn open_exclusive_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 fn is_dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".cage-update-probe-{}", std::process::id()));
-    match fs::File::create(&probe) {
+    if fs::symlink_metadata(dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return false;
+    }
+    let probe = dir.join(format!(".cage-update-probe-{}", next_unique_suffix()));
+    match open_exclusive_nofollow(&probe) {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
             true
         }
         Err(_) => false,
+    }
+}
+
+struct TempPathGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempPathGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempPathGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            if fs::symlink_metadata(&self.path)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                let _ = fs::remove_dir_all(&self.path);
+            } else {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
     }
 }
 
@@ -204,18 +268,91 @@ fn clear_proxy_env(cmd: &mut Command) {
     }
 }
 
+pub(crate) fn url_host_allows_github_token(safe_url: &str) -> bool {
+    let Some(rest) = safe_url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return false,
+        None => authority,
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "api.github.com" | "github.com"
+    )
+}
+
+fn run_curl_with_bounded_pipes(
+    mut child: std::process::Child,
+    cfg: &str,
+    max_stdout: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(cfg.as_bytes());
+    }
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let out_handle = std::thread::spawn(move || -> (Vec<u8>, bool) {
+        let mut buf = Vec::new();
+        let mut overflow = false;
+        if let Some(pipe) = stdout_pipe {
+            let mut limited = pipe.take((max_stdout as u64).saturating_add(1));
+            let _ = limited.read_to_end(&mut buf);
+            if buf.len() > max_stdout {
+                overflow = true;
+                buf.truncate(max_stdout);
+            }
+        }
+        (buf, overflow)
+    });
+
+    let err_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let mut limited = pipe.take(MAX_CURL_STDERR_BYTES as u64);
+            let _ = limited.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let (stdout_bytes, overflow) = out_handle.join().unwrap_or_default();
+    if overflow {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = err_handle.join();
+        return Err(CageError::SafetyBlocked(
+            "更新服务器响应体积超出安全上限，已中止下载".into(),
+        ));
+    }
+
+    let status = child
+        .wait()
+        .map_err(|e| CageError::Command(format!("网络请求中断: {e}")))?;
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+    Ok((status, stdout_bytes, stderr_bytes))
+}
+
 fn curl_get_direct(
     url: &str,
     accept: &str,
     token: Option<&str>,
     out_file: Option<&Path>,
     timeout_secs: u32,
+    max_filesize: u64,
 ) -> Result<(u16, String)> {
     let safe_url = sanitize_curl_url(url)?;
     let safe_accept = sanitize_curl_header_value(accept)?;
     let safe_token = match token {
-        Some(t) => Some(sanitize_curl_header_value(t)?),
-        None => None,
+        Some(t) if url_host_allows_github_token(&safe_url) => {
+            Some(sanitize_curl_header_value(t)?)
+        }
+        _ => None,
     };
 
     let mut cfg = String::new();
@@ -229,12 +366,18 @@ fn curl_get_direct(
 
     let mut cmd = Command::new("/usr/bin/curl");
     clear_proxy_env(&mut cmd);
-    cmd.arg("--noproxy")
+    cmd.arg("-q")
+        .arg("-g")
+        .arg("--noproxy")
         .arg("*")
         .arg("--proto")
         .arg("=https")
         .arg("--proto-redir")
         .arg("=https")
+        .arg("--max-redirs")
+        .arg("5")
+        .arg("--max-filesize")
+        .arg(max_filesize.to_string())
         .arg("-sS")
         .arg("-L")
         .arg("--connect-timeout")
@@ -244,35 +387,34 @@ fn curl_get_direct(
         .arg("-K")
         .arg("-");
 
-    if let Some(dest) = out_file {
+    let max_stdout = if let Some(dest) = out_file {
         cmd.arg("-o").arg(dest).arg("-w").arg("%{http_code}");
+        MAX_CURL_STATUS_STDOUT_BYTES
     } else {
         cmd.arg("-w").arg("\n__HTTP_STATUS__:%{http_code}");
-    }
+        MAX_CURL_JSON_BYTES
+    };
 
-    let mut child = cmd
+    let child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| CageError::Command(format!("启动 curl 失败: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
+    let (status, stdout_bytes, stderr_bytes) =
+        run_curl_with_bounded_pipes(child, &cfg, max_stdout)?;
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| CageError::Command(format!("网络请求中断: {e}")))?;
-
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let err = crate::guard::redact_secrets_in_text(
+            String::from_utf8_lossy(&stderr_bytes).trim(),
+        );
         return Err(CageError::Command(format!(
             "连接 GitHub Releases 失败（直连）: {err}"
         )));
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout).to_string();
+    let raw = String::from_utf8_lossy(&stdout_bytes).to_string();
     if out_file.is_some() {
         let code = raw.trim().parse::<u16>().unwrap_or(0);
         return Ok((code, String::new()));
@@ -293,11 +435,14 @@ fn curl_download_asset_direct(
     token: Option<&str>,
     dest: &Path,
     timeout_secs: u32,
+    max_filesize: u64,
 ) -> Result<u16> {
     let safe_url = sanitize_curl_url(url)?;
     let safe_token = match token {
-        Some(t) => Some(sanitize_curl_header_value(t)?),
-        None => None,
+        Some(t) if url_host_allows_github_token(&safe_url) => {
+            Some(sanitize_curl_header_value(t)?)
+        }
+        _ => None,
     };
 
     let mut cfg = String::new();
@@ -312,13 +457,17 @@ fn curl_download_asset_direct(
     // Step 1: resolve redirect without `-L` so Authorization is only sent to api.github.com.
     let mut cmd = Command::new("/usr/bin/curl");
     clear_proxy_env(&mut cmd);
-    let mut child = cmd
+    let child = cmd
+        .arg("-q")
+        .arg("-g")
         .arg("--noproxy")
         .arg("*")
         .arg("--proto")
         .arg("=https")
         .arg("--proto-redir")
         .arg("=https")
+        .arg("--max-filesize")
+        .arg(max_filesize.to_string())
         .arg("-sS")
         .arg("--connect-timeout")
         .arg("8")
@@ -336,20 +485,18 @@ fn curl_download_asset_direct(
         .spawn()
         .map_err(|e| CageError::Command(format!("启动 curl 下载失败: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(cfg.as_bytes());
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| CageError::Command(format!("下载请求中断: {e}")))?;
+    let (status, stdout_bytes, stderr_bytes) =
+        run_curl_with_bounded_pipes(child, &cfg, MAX_CURL_STATUS_STDOUT_BYTES)?;
 
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let err = crate::guard::redact_secrets_in_text(
+            String::from_utf8_lossy(&stderr_bytes).trim(),
+        );
         let _ = fs::remove_file(dest);
         return Err(CageError::Command(format!("直连下载更新包失败: {err}")));
     }
 
-    let meta = String::from_utf8_lossy(&output.stdout);
+    let meta = String::from_utf8_lossy(&stdout_bytes);
     let mut lines = meta.lines();
     let code = lines
         .next()
@@ -366,6 +513,7 @@ fn curl_download_asset_direct(
             None, // Never send GitHub Bearer token to S3/CDN pre-signed URL
             Some(dest),
             timeout_secs,
+            max_filesize,
         )?;
         return Ok(final_code);
     }
@@ -511,6 +659,7 @@ pub fn check_for_updates() -> Result<AppUpdateInfo> {
         token.as_deref(),
         None,
         15,
+        MAX_CURL_JSON_BYTES as u64,
     )?;
 
     if code == 404 || code == 401 || code == 403 {
@@ -531,15 +680,20 @@ pub fn check_for_updates() -> Result<AppUpdateInfo> {
     parse_release_payload(&body, &current, std::env::consts::ARCH, app_bundle.as_deref())
 }
 
+fn is_valid_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub(crate) fn compute_file_sha256(path: &Path) -> Result<String> {
     #[cfg(target_os = "macos")]
     let out = Command::new("/usr/bin/shasum")
-        .args(["-a", "256"])
+        .args(["-a", "256", "--"])
         .arg(path)
         .output()
         .map_err(|e| CageError::Command(format!("执行 shasum 校验失败: {e}")))?;
     #[cfg(not(target_os = "macos"))]
     let out = Command::new("sha256sum")
+        .arg("--")
         .arg(path)
         .output()
         .map_err(|e| CageError::Command(format!("执行 sha256sum 校验失败: {e}")))?;
@@ -552,10 +706,29 @@ pub(crate) fn compute_file_sha256(path: &Path) -> Result<String> {
         .next()
         .unwrap_or("")
         .to_ascii_lowercase();
-    if hash.len() != 64 {
+    if !is_valid_sha256_hex(&hash) {
         return Err(CageError::Command("无效的 SHA256 摘要输出".into()));
     }
     Ok(hash)
+}
+
+fn read_sha256_file_bounded(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CageError::SafetyBlocked(
+            "SHA256 校验文件不是普通文件，已拒绝读取".into(),
+        ));
+    }
+    if meta.len() > MAX_SHA256_FILE_BYTES {
+        return Err(CageError::SafetyBlocked(
+            "SHA256 校验文件体积异常，已拒绝读取".into(),
+        ));
+    }
+    let f = fs::File::open(path)?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(4096));
+    f.take(MAX_SHA256_FILE_BYTES).read_to_end(&mut buf)?;
+    String::from_utf8(buf)
+        .map_err(|_| CageError::Command("远端 .sha256 校验文件包含非法非 UTF-8 内容".into()))
 }
 
 pub(crate) fn verify_sha256_against_text(file_path: &Path, expected_text: &str) -> Result<bool> {
@@ -565,7 +738,7 @@ pub(crate) fn verify_sha256_against_text(file_path: &Path, expected_text: &str) 
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if expected.len() != 64 {
+    if !is_valid_sha256_hex(&expected) {
         return Err(CageError::Command("远端 .sha256 校验文件格式异常".into()));
     }
     let actual = compute_file_sha256(file_path)?;
@@ -577,6 +750,306 @@ pub(crate) fn verify_sha256_against_text(file_path: &Path, expected_text: &str) 
         )));
     }
     Ok(true)
+}
+
+fn tar_binary() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "/usr/bin/tar"
+    } else {
+        "tar"
+    }
+}
+
+fn validate_tar_member_path(path: &str) -> Result<Vec<String>> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.chars().any(|c| c.is_control())
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "更新归档包含非法路径条目: {path}"
+        )));
+    }
+    let mut normalized = Vec::new();
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s.is_empty() {
+                    return Err(CageError::SafetyBlocked("更新归档包含空路径段".into()));
+                }
+                normalized.push(s.into_owned());
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "更新归档包含目录逃逸路径: {path}"
+                )));
+            }
+        }
+    }
+    if normalized.is_empty() && path != "." && path != "./" {
+        return Err(CageError::SafetyBlocked(format!(
+            "更新归档包含无效路径: {path}"
+        )));
+    }
+    Ok(normalized)
+}
+
+fn validate_tar_symlink_target(link_parts: &[String], target: &str) -> Result<()> {
+    if target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.chars().any(|c| c.is_control())
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "更新归档包含越界或绝对软链目标: {target}"
+        )));
+    }
+    // Resolve logically relative to link's parent directory inside archive root.
+    let mut depth: isize = (link_parts.len().saturating_sub(1)) as isize;
+    for comp in Path::new(target).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "更新归档包含逃逸解压目录的软链目标: {target}"
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "更新归档包含绝对软链目标: {target}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse one `LC_ALL=C tar -tzvf` line into `(type_char, size_bytes, name_and_link_tail)`.
+fn parse_tar_verbose_line(line: &str) -> Result<(char, u64, &str)> {
+    let mut iter = line.char_indices().peekable();
+    let mut tokens: Vec<(usize, usize, &str)> = Vec::new();
+    while let Some(&(start, ch)) = iter.peek() {
+        if ch.is_ascii_whitespace() {
+            iter.next();
+            continue;
+        }
+        let mut end = start;
+        while let Some(&(i, c)) = iter.peek() {
+            if c.is_ascii_whitespace() {
+                break;
+            }
+            end = i + c.len_utf8();
+            iter.next();
+        }
+        tokens.push((start, end, &line[start..end]));
+        if tokens.len() >= 8 {
+            break;
+        }
+    }
+    let Some(&(_, _, mode)) = tokens.first() else {
+        return Err(CageError::SafetyBlocked("更新归档清单存在空条目".into()));
+    };
+    let entry_type = mode
+        .chars()
+        .next()
+        .ok_or_else(|| CageError::SafetyBlocked("更新归档条目缺少权限字段".into()))?;
+
+    // Check GNU tar layout: mode owner/group size YYYY-MM-DD HH:MM name
+    if tokens.len() >= 5 {
+        let d = tokens[3].2;
+        let t = tokens[4].2;
+        let is_gnu_date = d.len() == 10
+            && d.as_bytes().get(4) == Some(&b'-')
+            && d.as_bytes().get(7) == Some(&b'-')
+            && t.contains(':');
+        if is_gnu_date {
+            let size = tokens[2].2.parse::<u64>().unwrap_or(0);
+            let tail = line[tokens[4].1..].strip_prefix(' ').unwrap_or(line[tokens[4].1..].trim_start());
+            return Ok((entry_type, size, tail));
+        }
+    }
+
+    // Check BSD tar layout (LC_ALL=C): mode nlink owner group size MMM DD HH:MM|YYYY name
+    if tokens.len() >= 8 {
+        let month = tokens[5].2;
+        let is_bsd_month = matches!(
+            month,
+            "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
+        );
+        if is_bsd_month {
+            let size = tokens[4].2.parse::<u64>().unwrap_or(0);
+            let tail = line[tokens[7].1..].strip_prefix(' ').unwrap_or(line[tokens[7].1..].trim_start());
+            return Ok((entry_type, size, tail));
+        }
+    }
+
+    Err(CageError::SafetyBlocked(format!(
+        "无法解析更新归档清单行，已拒绝解压: {line}"
+    )))
+}
+
+pub(crate) fn audit_tar_listing(listing: &str, allow_symlinks: bool) -> Result<()> {
+    let mut entry_count = 0usize;
+    let mut total_bytes = 0u64;
+
+    for raw_line in listing.lines() {
+        if raw_line.trim().is_empty() {
+            continue;
+        }
+        entry_count += 1;
+        if entry_count > MAX_TAR_ENTRIES {
+            return Err(CageError::SafetyBlocked(
+                "更新归档条目数量超出安全上限，已中止解压".into(),
+            ));
+        }
+
+        let (entry_type, size, tail) = parse_tar_verbose_line(raw_line)?;
+        total_bytes = total_bytes.saturating_add(size);
+        if total_bytes > MAX_TAR_UNCOMPRESSED_BYTES {
+            return Err(CageError::SafetyBlocked(
+                "更新归档解压总大小超出安全上限，已中止解压".into(),
+            ));
+        }
+
+        match entry_type {
+            '-' | 'd' => {
+                if tail.contains(" link to ") {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "更新归档包含硬链接条目，已拒绝解压: {tail}"
+                    )));
+                }
+                validate_tar_member_path(tail)?;
+            }
+            'l' => {
+                if !allow_symlinks {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "CLI 更新归档不允许包含符号链接: {tail}"
+                    )));
+                }
+                let Some((link_path, target)) = tail.split_once(" -> ") else {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "无法解析更新归档软链目标: {tail}"
+                    )));
+                };
+                let link_parts = validate_tar_member_path(link_path)?;
+                validate_tar_symlink_target(&link_parts, target)?;
+            }
+            other => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "更新归档包含禁止的文件类型 '{other}'（硬链接/设备/FIFO），已拒绝解压"
+                )));
+            }
+        }
+    }
+
+    if entry_count == 0 {
+        return Err(CageError::SafetyBlocked("更新归档为空，已拒绝安装".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_tar_archive_safely(
+    archive_path: &Path,
+    stage_dir: &Path,
+    allow_symlinks: bool,
+) -> Result<()> {
+    // 1. Pre-audit tar listing before extracting a single byte to disk.
+    let mut list_child = Command::new(tar_binary())
+        .env("LC_ALL", "C")
+        .args(["-tzvf"])
+        .arg(archive_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| CageError::Command(format!("审计更新归档失败: {e}")))?;
+
+    let mut list_buf = Vec::new();
+    if let Some(pipe) = list_child.stdout.take() {
+        let mut limited = pipe.take((MAX_TAR_LISTING_BYTES as u64).saturating_add(1));
+        let _ = limited.read_to_end(&mut list_buf);
+    }
+    if list_buf.len() > MAX_TAR_LISTING_BYTES {
+        let _ = list_child.kill();
+        let _ = list_child.wait();
+        return Err(CageError::SafetyBlocked(
+            "更新归档清单体积超出安全上限，已中止解压".into(),
+        ));
+    }
+    let list_status = list_child
+        .wait()
+        .map_err(|e| CageError::Command(format!("等待归档审计失败: {e}")))?;
+    if !list_status.success() {
+        return Err(CageError::Command("读取更新归档内容清单失败".into()));
+    }
+    let listing = String::from_utf8_lossy(&list_buf);
+    audit_tar_listing(&listing, allow_symlinks)?;
+
+    // 2. Extract with owner/permission/xattr/ACL/fflags stripping.
+    let mut extract = Command::new(tar_binary());
+    extract
+        .arg("-xzf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(stage_dir)
+        .args(["--no-same-owner", "--no-same-permissions"]);
+    #[cfg(target_os = "macos")]
+    extract.args(["--no-xattrs", "--no-acls", "--no-fflags"]);
+
+    let tar_status = extract
+        .status()
+        .map_err(|e| CageError::Command(format!("解压更新包失败: {e}")))?;
+    if !tar_status.success() {
+        return Err(CageError::Command("解压更新归档失败".into()));
+    }
+
+    // 3. Post-extract verification: confirm no extracted symlink escapes stage_dir.
+    let canon_stage = fs::canonicalize(stage_dir)?;
+    for entry in WalkDir::new(stage_dir).follow_links(false) {
+        let entry = entry.map_err(|e| CageError::Command(format!("校验解压目录失败: {e}")))?;
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            if !allow_symlinks {
+                return Err(CageError::SafetyBlocked(
+                    "解压产物中发现意外符号链接，已中止安装".into(),
+                ));
+            }
+            let target = fs::read_link(entry.path())?;
+            if target.is_absolute() {
+                return Err(CageError::SafetyBlocked(
+                    "解压产物包含绝对路径符号链接，已中止安装".into(),
+                ));
+            }
+            if let Ok(resolved) = fs::canonicalize(entry.path()) {
+                if !resolved.starts_with(&canon_stage) {
+                    return Err(CageError::SafetyBlocked(
+                        "解压产物符号链接逃逸解压目录，已中止安装".into(),
+                    ));
+                }
+            }
+        } else if !ft.is_file() && !ft.is_dir() {
+            return Err(CageError::SafetyBlocked(
+                "解压产物包含非法特殊文件类型，已中止安装".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// Download the latest verified macOS app archive from GitHub Release, verify its SHA256 digest,
@@ -629,12 +1102,18 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         });
     }
 
-    fs::create_dir_all(&update_dir)?;
+    ensure_private_dir(&update_dir)?;
     let archive_path = update_dir.join(&safe_asset_name);
     let token = resolve_github_token();
 
     // 1. Download archive (two-step redirect without leaking Bearer token to S3)
-    let code = curl_download_asset_direct(&download_url, token.as_deref(), &archive_path, 180)?;
+    let code = curl_download_asset_direct(
+        &download_url,
+        token.as_deref(),
+        &archive_path,
+        180,
+        MAX_ASSET_DOWNLOAD_BYTES,
+    )?;
     if !(200..300).contains(&code) || !archive_path.exists() {
         let _ = fs::remove_file(&archive_path);
         return Err(CageError::Command(format!(
@@ -650,14 +1129,20 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         )
     })?;
     let sha_path = update_dir.join(format!("{safe_asset_name}.sha256"));
-    let scode = curl_download_asset_direct(sha_url, token.as_deref(), &sha_path, 30)?;
+    let scode = curl_download_asset_direct(
+        sha_url,
+        token.as_deref(),
+        &sha_path,
+        30,
+        MAX_SHA256_FILE_BYTES,
+    )?;
     if !(200..300).contains(&scode) {
         let _ = fs::remove_file(&archive_path);
         return Err(CageError::Command(format!(
             "下载 SHA256 校验文件失败（HTTP {scode}）"
         )));
     }
-    let sha_text = fs::read_to_string(&sha_path)?;
+    let sha_text = read_sha256_file_bounded(&sha_path)?;
     if let Err(e) = verify_sha256_against_text(&archive_path, &sha_text) {
         let _ = fs::remove_file(&archive_path);
         return Err(e);
@@ -668,29 +1153,25 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
     if asset_name.ends_with(".app.tar.gz") {
         let stage_dir = update_dir.join("extracted");
         let _ = fs::remove_dir_all(&stage_dir);
-        fs::create_dir_all(&stage_dir)?;
-        let tar_status = Command::new("/usr/bin/tar")
-            .arg("-xzf")
-            .arg(&archive_path)
-            .arg("-C")
-            .arg(&stage_dir)
-            .status()
-            .map_err(|e| CageError::Command(format!("解压更新包失败: {e}")))?;
-        if !tar_status.success() {
-            return Err(CageError::Command("解压 .app.tar.gz 失败".into()));
-        }
+        ensure_private_dir(&stage_dir)?;
+        extract_tar_archive_safely(&archive_path, &stage_dir, true)?;
+
         let staged_app = stage_dir.join("Cage.app");
-        if !staged_app.join("Contents/Info.plist").exists()
-            || !staged_app.join("Contents/MacOS/cage-desktop").exists()
-        {
+        let staged_meta = fs::symlink_metadata(&staged_app).ok();
+        let plist_meta = fs::symlink_metadata(staged_app.join("Contents/Info.plist")).ok();
+        let bin_meta = fs::symlink_metadata(staged_app.join("Contents/MacOS/cage-desktop")).ok();
+        let valid_bundle = staged_meta.is_some_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            && plist_meta.is_some_and(|m| m.is_file() && !m.file_type().is_symlink())
+            && bin_meta.is_some_and(|m| m.is_file() && !m.file_type().is_symlink());
+        if !valid_bundle {
             return Err(CageError::SafetyBlocked(
-                "解压产物缺少 Cage.app 核心文件，已中止替换".into(),
+                "解压产物缺少 Cage.app 核心文件或包含非法软链，已中止替换".into(),
             ));
         }
 
-        // Clear quarantine attribute so Gatekeeper allows immediate launch
+        // Clear quarantine attribute without following symlinks (-s)
         let _ = Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
+            .args(["-drs", "com.apple.quarantine"])
             .arg(&staged_app)
             .status();
 
@@ -698,22 +1179,95 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         if info.can_auto_replace {
             if let Some(target_str) = info.install_target_path.as_deref() {
                 let target_app = PathBuf::from(target_str);
-                let backup_dir = home.join(".config").join("cage").join("backups").join("app");
-                fs::create_dir_all(&backup_dir)?;
-                let stamp = Utc::now().format("%Y%m%d%H%M%S");
-                let backup_app = backup_dir.join(format!("Cage-v{}-{stamp}.app", info.current_version));
-
-                fs::rename(&target_app, &backup_app).map_err(|e| {
-                    CageError::Command(format!("备份旧版 Cage.app 失败（可能权限不足）: {e}"))
+                let target_meta = fs::symlink_metadata(&target_app).map_err(|e| {
+                    CageError::Command(format!("无法读取当前 Cage.app 元数据: {e}"))
                 })?;
-
-                if let Err(swap_err) = fs::rename(&staged_app, &target_app) {
-                    // Instant rollback if swap fails!
-                    let _ = fs::rename(&backup_app, &target_app);
-                    return Err(CageError::Command(format!(
-                        "替换新版 Cage.app 失败，已自动回滚旧版: {swap_err}"
-                    )));
+                if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+                    return Err(CageError::SafetyBlocked(
+                        "安装目标 Cage.app 不是普通应用目录，已拒绝替换".into(),
+                    ));
                 }
+                let target_parent = target_app.parent().ok_or_else(|| {
+                    CageError::SafetyBlocked("无法确定 Cage.app 安装父目录".into())
+                })?;
+                let safe_current =
+                    validate_safe_release_component(&info.current_version, "当前版本号")
+                        .unwrap_or_else(|_| "prev".into());
+                let backup_dir = home.join(".config").join("cage").join("backups").join("app");
+                ensure_private_dir(&backup_dir)?;
+                let stamp = Utc::now().format("%Y%m%d%H%M%S");
+                let backup_app = backup_dir.join(format!(
+                    "Cage-v{safe_current}-{stamp}-{}.app",
+                    next_unique_suffix()
+                ));
+
+                // Stage on the same volume as `target_app` first so the final swap cannot fail with EXDEV.
+                let same_vol_stage = target_parent.join(format!(
+                    ".Cage-update-stage-{}.app",
+                    next_unique_suffix()
+                ));
+                let mut stage_guard = TempPathGuard::new(same_vol_stage.clone());
+                if fs::rename(&staged_app, &same_vol_stage).is_err() {
+                    let ditto_ok = Command::new("/usr/bin/ditto")
+                        .arg(&staged_app)
+                        .arg(&same_vol_stage)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !ditto_ok {
+                        return Err(CageError::Command(
+                            "跨卷暂存新版 Cage.app 失败，旧版未受影响".into(),
+                        ));
+                    }
+                }
+
+                // Back up existing app before moving the staged app into place.
+                if fs::rename(&target_app, &backup_app).is_err() {
+                    let ditto_ok = Command::new("/usr/bin/ditto")
+                        .arg(&target_app)
+                        .arg(&backup_app)
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !ditto_ok {
+                        return Err(CageError::Command(
+                            "备份旧版 Cage.app 失败（可能权限不足或跨卷）".into(),
+                        ));
+                    }
+                    fs::remove_dir_all(&target_app).map_err(|e| {
+                        CageError::Command(format!(
+                            "移除旧版 Cage.app 失败（完整备份位于 {}）: {e}",
+                            backup_app.display()
+                        ))
+                    })?;
+                }
+
+                if let Err(swap_err) = fs::rename(&same_vol_stage, &target_app) {
+                    // Instant rollback if swap fails; surface exact backup path if rollback also fails!
+                    let rollback_res = fs::rename(&backup_app, &target_app).or_else(|_| {
+                        let ok = Command::new("/usr/bin/ditto")
+                            .arg(&backup_app)
+                            .arg(&target_app)
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        if ok {
+                            Ok(())
+                        } else {
+                            Err(std::io::Error::other("ditto rollback failed"))
+                        }
+                    });
+                    return match rollback_res {
+                        Ok(()) => Err(CageError::Command(format!(
+                            "替换新版 Cage.app 失败，已自动回滚旧版: {swap_err}"
+                        ))),
+                        Err(rb_err) => Err(CageError::Command(format!(
+                            "替换新版 Cage.app 失败 ({swap_err}) 且自动回滚失败 ({rb_err})；请手动从备份恢复: {}",
+                            backup_app.display()
+                        ))),
+                    };
+                }
+                stage_guard.disarm();
 
                 return Ok(AppUpdateInstallResult {
                     dry_run: false,
@@ -795,6 +1349,7 @@ pub fn install_latest_cli_update(
         token.as_deref(),
         None,
         15,
+        MAX_CURL_JSON_BYTES as u64,
     )?;
     if status != 200 {
         return Err(CageError::Command(format!(
@@ -866,26 +1421,39 @@ pub fn install_latest_cli_update(
         });
     }
 
-    let update_dir = dirs::home_dir()
-        .unwrap_or_else(std::env::temp_dir)
+    let home = dirs::home_dir()
+        .ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
+    let update_dir = home
         .join(".config")
         .join("cage")
         .join("updates")
         .join(format!("cli-v{latest_version}"));
-    fs::create_dir_all(&update_dir)?;
+    ensure_private_dir(&update_dir)?;
     let archive_path = update_dir.join(&wanted_name);
     let sha_path = update_dir.join(&wanted_sha);
 
-    let code = curl_download_asset_direct(&bin_url, token.as_deref(), &archive_path, 120)?;
+    let code = curl_download_asset_direct(
+        &bin_url,
+        token.as_deref(),
+        &archive_path,
+        120,
+        MAX_ASSET_DOWNLOAD_BYTES,
+    )?;
     if !(200..300).contains(&code) {
         return Err(CageError::Command(format!("下载 CLI 更新包失败（HTTP {code}）")));
     }
-    let scode = curl_download_asset_direct(&sha_url, token.as_deref(), &sha_path, 30)?;
+    let scode = curl_download_asset_direct(
+        &sha_url,
+        token.as_deref(),
+        &sha_path,
+        30,
+        MAX_SHA256_FILE_BYTES,
+    )?;
     if !(200..300).contains(&scode) {
         let _ = fs::remove_file(&archive_path);
         return Err(CageError::Command(format!("下载 CLI SHA256 失败（HTTP {scode}）")));
     }
-    let sha_text = fs::read_to_string(&sha_path)?;
+    let sha_text = read_sha256_file_bounded(&sha_path)?;
     if let Err(e) = verify_sha256_against_text(&archive_path, &sha_text) {
         let _ = fs::remove_file(&archive_path);
         return Err(e);
@@ -893,36 +1461,51 @@ pub fn install_latest_cli_update(
 
     let stage_dir = update_dir.join("extracted");
     let _ = fs::remove_dir_all(&stage_dir);
-    fs::create_dir_all(&stage_dir)?;
-    let tar_bin = if cfg!(target_os = "macos") {
-        "/usr/bin/tar"
-    } else {
-        "tar"
-    };
-    let status = Command::new(tar_bin)
-        .args(["-xzf"])
-        .arg(&archive_path)
-        .arg("-C")
-        .arg(&stage_dir)
-        .status()
-        .map_err(|e| CageError::Command(format!("解压 CLI 失败: {e}")))?;
-    if !status.success() {
-        return Err(CageError::Command("解压 CLI 归档失败".into()));
-    }
+    ensure_private_dir(&stage_dir)?;
+    extract_tar_archive_safely(&archive_path, &stage_dir, false)?;
+
     let new_bin = stage_dir.join("cage");
-    if !new_bin.is_file() {
-        return Err(CageError::SafetyBlocked("压缩包中未找到 cage 可执行文件".into()));
+    let new_bin_meta = fs::symlink_metadata(&new_bin).ok();
+    if !new_bin_meta.is_some_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+        return Err(CageError::SafetyBlocked(
+            "压缩包中未找到合法 cage 普通可执行文件".into(),
+        ));
     }
-    let backup = current_exe.with_extension("bak");
-    let _ = fs::copy(&current_exe, &backup);
-    let tmp_next = current_exe.with_extension("new");
-    fs::copy(&new_bin, &tmp_next)?;
+
+    let target_dir = current_exe
+        .parent()
+        .ok_or_else(|| CageError::SafetyBlocked("无法确定当前 CLI 所在目录".into()))?;
+    let safe_current = validate_safe_release_component(current_version, "当前版本号")
+        .unwrap_or_else(|_| "prev".into());
+    let backup_dir = home.join(".config").join("cage").join("backups").join("cli");
+    ensure_private_dir(&backup_dir)?;
+    let backup = backup_dir.join(format!(
+        "cage-v{safe_current}-{}-{}",
+        Utc::now().format("%Y%m%d%H%M%S"),
+        next_unique_suffix()
+    ));
+    {
+        let mut src = fs::File::open(&current_exe)?;
+        let mut dst = open_exclusive_nofollow(&backup)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+    }
+
+    let tmp_next = target_dir.join(format!(".cage-update-{}.tmp", next_unique_suffix()));
+    let mut stage_guard = TempPathGuard::new(tmp_next.clone());
+    {
+        let mut src = fs::File::open(&new_bin)?;
+        let mut dst = open_exclusive_nofollow(&tmp_next)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp_next, fs::Permissions::from_mode(0o755));
+        fs::set_permissions(&tmp_next, fs::Permissions::from_mode(0o755))?;
     }
     fs::rename(&tmp_next, &current_exe)?;
+    stage_guard.disarm();
 
     Ok(AppUpdateInstallResult {
         dry_run: false,
@@ -1071,5 +1654,62 @@ mod tests {
         assert!(sanitize_curl_header_value("tok\r\nX: y").is_err());
         assert!(sanitize_curl_header_value("tok\\bad").is_err());
         assert!(sanitize_curl_header_value("tok\0null").is_err());
+    }
+
+    #[test]
+    fn host_gates_github_bearer_token() {
+        assert!(url_host_allows_github_token("https://api.github.com/repos/a/b"));
+        assert!(url_host_allows_github_token("https://github.com/a/b/releases"));
+        assert!(url_host_allows_github_token("https://API.GITHUB.COM:443/repos/a/b"));
+        assert!(!url_host_allows_github_token("https://objects.githubusercontent.com/file"));
+        assert!(!url_host_allows_github_token("https://api.github.com.evil.com/repos"));
+        assert!(!url_host_allows_github_token("https://api.github.com:8443/repos"));
+        assert!(!url_host_allows_github_token("http://api.github.com/repos"));
+    }
+
+    #[test]
+    fn verify_sha256_rejects_non_hex_utf8_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("cage_upd_utf8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("payload.bin");
+        fs::write(&file, b"hello").unwrap();
+
+        // 16 x 4-byte emoji = 64 UTF-8 bytes; slicing at byte 12 would previously pass len==64 or panic.
+        let multibyte_64 = "🔥".repeat(16);
+        assert_eq!(multibyte_64.len(), 64);
+        assert!(verify_sha256_against_text(&file, &multibyte_64).is_err());
+        // 64 ASCII non-hex bytes must also be rejected cleanly.
+        assert!(verify_sha256_against_text(&file, &"z".repeat(64)).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_audit_rejects_traversal_hardlinks_and_escaping_symlinks() {
+        let benign = "-rwxr-xr-x  0 root  wheel   1024 Dec  5 14:15 cage\n";
+        assert!(audit_tar_listing(benign, false).is_ok());
+
+        let traversal = "-rwxr-xr-x  0 root  wheel   1024 Dec  5 14:15 ../evil\n";
+        assert!(audit_tar_listing(traversal, true).is_err());
+
+        let abs = "-rwxr-xr-x  0 root  wheel   1024 Dec  5 14:15 /etc/passwd\n";
+        assert!(audit_tar_listing(abs, true).is_err());
+
+        let hardlink = "hrw-r--r--  0 root  wheel      0 Dec  5 14:15 a link to /etc/passwd\n";
+        assert!(audit_tar_listing(hardlink, true).is_err());
+
+        let device = "crw-r--r--  0 root  wheel      0 Dec  5 14:15 devnull\n";
+        assert!(audit_tar_listing(device, true).is_err());
+
+        let internal_sym = "lrwxr-xr-x  0 root  wheel      0 Dec  5 14:15 Cage.app/Contents/A -> B\n";
+        assert!(audit_tar_listing(internal_sym, true).is_ok());
+        assert!(audit_tar_listing(internal_sym, false).is_err());
+
+        let escaping_sym = "lrwxr-xr-x  0 root  wheel      0 Dec  5 14:15 Cage.app/escape -> ../../etc/passwd\n";
+        assert!(audit_tar_listing(escaping_sym, true).is_err());
+
+        let abs_sym = "lrwxr-xr-x  0 root  wheel      0 Dec  5 14:15 Cage.app/abs -> /etc/passwd\n";
+        assert!(audit_tar_listing(abs_sym, true).is_err());
     }
 }

@@ -4,9 +4,69 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::BufReader;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use walkdir::WalkDir;
+
+const MAX_MEMORY_DOC_READ_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SESSION_SUMMARY_LINE_BYTES: usize = 256 * 1024;
+
+pub(super) fn is_allowed_memory_doc_target(path: &Path) -> bool {
+    if is_sensitive_memory_path(path) {
+        return false;
+    }
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(fname.as_str(), ".cursorrules" | ".windsurfrules" | ".clinerules") {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .as_deref(),
+        Some("md" | "mdc" | "markdown" | "txt")
+    )
+}
+
+pub(super) fn is_sensitive_memory_path(path: &Path) -> bool {
+    for comp in path.components() {
+        let Component::Normal(seg) = comp else {
+            continue;
+        };
+        let lc = seg.to_string_lossy().to_ascii_lowercase();
+        if matches!(
+            lc.as_str(),
+            ".git"
+                | ".ssh"
+                | ".aws"
+                | ".gnupg"
+                | ".env"
+                | ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | "credentials"
+                | "credentials.toml"
+                | "auth.json"
+                | "oauth_creds.json"
+                | "id_rsa"
+                | "id_ed25519"
+                | "id_ecdsa"
+        ) || lc.starts_with(".env.")
+            || lc.ends_with(".pem")
+            || lc.ends_with(".key")
+            || lc.ends_with(".p12")
+            || lc.ends_with(".pfx")
+        {
+            return true;
+        }
+    }
+    false
+}
 
 pub(super) fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
     let mut docs = Vec::new();
@@ -84,7 +144,10 @@ pub(super) fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         let Ok(canon_p) = fs::canonicalize(p) else {
             continue;
         };
-        if !canon_p.starts_with(&canon_root) || !canon_p.is_file() {
+        if !canon_p.starts_with(&canon_root)
+            || !canon_p.is_file()
+            || !is_allowed_memory_doc_target(&canon_p)
+        {
             continue;
         }
 
@@ -129,6 +192,7 @@ pub(super) fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         if let Ok(canon_p) = fs::canonicalize(&p) {
             if canon_p.starts_with(&canon_root)
                 && canon_p.is_file()
+                && is_allowed_memory_doc_target(&canon_p)
                 && seen_paths.insert(canon_p)
             {
                 if let Some(doc) =
@@ -154,7 +218,10 @@ pub(super) fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
                     let Ok(canon_p) = fs::canonicalize(p) else {
                         continue;
                     };
-                    if !canon_p.starts_with(&canon_root) || !canon_p.is_file() {
+                    if !canon_p.starts_with(&canon_root)
+                        || !canon_p.is_file()
+                        || !is_allowed_memory_doc_target(&canon_p)
+                    {
                         continue;
                     }
                     let mtime = fs::metadata(&canon_p)
@@ -217,6 +284,16 @@ pub(super) fn collect_claude_project_memory(
         Ok(r) => r,
         Err(_) => return,
     };
+    let canon_root_str = fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .display()
+        .to_string();
+    let root_str = root.display().to_string();
+    let encoded_canon = canon_root_str.replace(['/', ' ', '_'], "-");
+    let encoded_canon_full = canon_root_str.replace(['/', '.', '_', ' '], "-");
+
+    let mut exact_dirs = Vec::new();
+    let mut suffix_dirs = Vec::new();
     for e in rd.flatten() {
         let pdir = e.path();
         let Ok(dmeta) = fs::symlink_metadata(&pdir) else {
@@ -232,15 +309,31 @@ pub(super) fn collect_claude_project_memory(
             continue;
         }
         let dname = e.file_name().to_string_lossy().into_owned();
-        if dname != encoded
-            && dname != encoded_full
-            && (proj_name_lower.len() < 3
-                || !dname
-                    .to_ascii_lowercase()
-                    .ends_with(&format!("-{proj_name_lower}")))
+        if dname == encoded
+            || dname == encoded_full
+            || dname == encoded_canon
+            || dname == encoded_canon_full
         {
-            continue;
+            exact_dirs.push(pdir);
+        } else if proj_name_lower.len() >= 3
+            && dname
+                .to_ascii_lowercase()
+                .ends_with(&format!("-{proj_name_lower}"))
+        {
+            suffix_dirs.push(pdir);
         }
+    }
+    let matched_dirs = if !exact_dirs.is_empty() {
+        exact_dirs
+    } else {
+        // Only accept suffix-matched project dirs whose recent session JSONL cwd actually belongs to this project.
+        suffix_dirs
+            .into_iter()
+            .filter(|pdir| claude_project_dir_matches_cwd(pdir, &root_str, &canon_root_str))
+            .collect()
+    };
+
+    for pdir in matched_dirs {
         // 1. Explicit ~/.claude/projects/<encoded>/memory/*.md
         let mem_dir = pdir.join("memory");
         if fs::symlink_metadata(&mem_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
@@ -309,6 +402,7 @@ pub(super) fn collect_claude_project_memory(
                         title: format!("Claude 会话 · {}", truncate_chars(&title, 34)),
                         path: sp.display().to_string(),
                         content: summary_md,
+                        full_sha256: None,
                         size_bytes: sz,
                         updated_at: Some(dt),
                         is_readme_like: false,
@@ -328,11 +422,63 @@ pub(super) fn collect_claude_project_memory(
     }
 }
 
+fn claude_project_dir_matches_cwd(pdir: &Path, root_str: &str, canon_root_str: &str) -> bool {
+    let Ok(rd) = fs::read_dir(pdir) else {
+        return false;
+    };
+    let mut saw_any_cwd = false;
+    for entry in rd.flatten().take(8) {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Some(f) = crate::system::open_regular_nofollow(&p) else {
+            continue;
+        };
+        let mut reader = BufReader::new(f);
+        let mut raw = Vec::new();
+        for _ in 0..32 {
+            match crate::transcripts::read_bounded_line(&mut reader, &mut raw, MAX_SESSION_SUMMARY_LINE_BYTES) {
+                Ok(Some(true)) => {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
+                        if let Some(cwd) = v.get("cwd").and_then(|c| c.as_str()) {
+                            saw_any_cwd = true;
+                            let cwd_clean = cwd.trim_end_matches('/');
+                            if cwd_clean == root_str.trim_end_matches('/')
+                                || cwd_clean == canon_root_str.trim_end_matches('/')
+                            {
+                                return true;
+                            }
+                            if let Ok(cc) = fs::canonicalize(cwd_clean) {
+                                if cc.display().to_string().trim_end_matches('/')
+                                    == canon_root_str.trim_end_matches('/')
+                                {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(Some(false)) => continue,
+                _ => break,
+            }
+        }
+    }
+    !saw_any_cwd
+}
+
 pub(super) fn extract_claude_session_summary(path: &Path) -> Option<(String, String)> {
-    let raw = fs::read_to_string(path).ok()?;
+    let file = crate::system::open_regular_nofollow(path)?;
+    let mut reader = BufReader::new(file);
+    let mut raw = Vec::new();
     let mut user_goals = Vec::new();
-    for line in raw.lines().take(120) {
-        let Ok(v) = serde_json::from_str::<Value>(line) else {
+    for _ in 0..120 {
+        match crate::transcripts::read_bounded_line(&mut reader, &mut raw, MAX_SESSION_SUMMARY_LINE_BYTES) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => continue,
+            _ => break,
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
             continue;
         };
         let role = v
@@ -426,7 +572,7 @@ pub(super) fn collect_codex_memories_and_threads(
                             let title = if !slug.is_empty() {
                                 format!("Codex 记忆 · {slug}")
                             } else {
-                                format!("Codex 记忆 · {}", &tid[..tid.len().min(8)])
+                                format!("Codex 记忆 · {}", truncate_chars(tid, 8))
                             };
                             let content = if !raw_mem.trim().is_empty() { raw_mem } else { summary };
                             docs.push(RawSourceDoc {
@@ -436,6 +582,7 @@ pub(super) fn collect_codex_memories_and_threads(
                                 title: title.clone(),
                                 path: mem_db.display().to_string(),
                                 content: content.to_string(),
+                                full_sha256: None,
                                 size_bytes: content.len() as u64,
                                 updated_at: ts,
                                 is_readme_like: false,
@@ -509,6 +656,7 @@ pub(super) fn collect_codex_memories_and_threads(
                                 path: state_db.display().to_string(),
                                 size_bytes: body.len() as u64,
                                 content: body,
+                                full_sha256: None,
                                 updated_at: latest_ts,
                                 is_readme_like: false,
                                 is_historical_archive: false,
@@ -533,25 +681,42 @@ pub(super) fn collect_antigravity_memories(
     ) else {
         return;
     };
-    // Filter directly in SQLite (`title != ''` AND matching workspace URI!) so empty stubs never waste slots!
-    let escaped = project_path.replace('\'', "''");
+    // Escape SQLite LIKE wildcards (`\`, `%`, `_`) and verify exact workspace path boundaries in Rust.
+    let norm_proj = project_path.trim_end_matches('/');
+    let escaped = norm_proj
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+        .replace('\'', "''");
     let sql = format!(
-        "SELECT conversation_id, title, preview, last_modified_time FROM conversation_summaries WHERE title != '' AND workspace_uris LIKE '%{escaped}%' ORDER BY last_modified_time DESC LIMIT 8;"
+        "SELECT conversation_id, title, preview, last_modified_time, workspace_uris FROM conversation_summaries WHERE title != '' AND workspace_uris LIKE '%{escaped}%' ESCAPE '\\' ORDER BY last_modified_time DESC LIMIT 24;"
     );
-    let out = Command::new("/usr/bin/sqlite3")
-        .arg("-readonly")
-        .arg("-json")
-        .arg(&db)
-        .arg(&sql)
-        .output();
-    let stdout = match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
-        _ => return,
+    let rows = crate::cost::run_sqlite_json(&db, &sql);
+    let matches_workspace_uri = |raw_uris: &str| -> bool {
+        let uris: Vec<String> = serde_json::from_str::<Vec<String>>(raw_uris)
+            .unwrap_or_else(|_| vec![raw_uris.to_string()]);
+        uris.into_iter().any(|u| {
+            let cleaned = u
+                .trim()
+                .strip_prefix("file://")
+                .unwrap_or(u.trim())
+                .trim_end_matches('/');
+            cleaned == norm_proj
+                || cleaned
+                    .strip_prefix(norm_proj)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
     };
-    let rows: Vec<Value> = match serde_json::from_str(&stdout) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .filter(|r| {
+            r.get("workspace_uris")
+                .and_then(|v| v.as_str())
+                .map(&matches_workspace_uri)
+                .unwrap_or(false)
+        })
+        .take(8)
+        .collect();
 
     let brain_root = home.join(".gemini").join("antigravity").join("brain");
     let canon_brain_root = crate::system::confined_non_symlink_under(home, &brain_root, true);
@@ -632,6 +797,7 @@ pub(super) fn collect_antigravity_memories(
             path: db.display().to_string(),
             size_bytes: body.len() as u64,
             content: body,
+            full_sha256: None,
             updated_at: latest_dt,
             is_readme_like: false,
             is_historical_archive: false,
@@ -689,14 +855,15 @@ pub(super) fn read_markdown_doc(
     allowed_root: &Path,
 ) -> Option<RawSourceDoc> {
     let canon_path = fs::canonicalize(path).ok()?;
-    if !canon_path.starts_with(allowed_root) {
+    if !canon_path.starts_with(allowed_root) || !is_allowed_memory_doc_target(&canon_path) {
         return None;
     }
-    let meta = fs::metadata(&canon_path).ok()?;
-    if !meta.is_file() || meta.len() == 0 {
+    let meta = fs::symlink_metadata(&canon_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
         return None;
     }
-    let raw = fs::read_to_string(&canon_path).ok()?;
+    let raw = crate::system::read_file_capped_nofollow(&canon_path, MAX_MEMORY_DOC_READ_BYTES)?;
+    let full_sha256 = Some(crate::memory_fix::sha256_text(&raw));
     let content: String = if raw.len() > 260_000 {
         raw.chars().take(100_000).collect()
     } else {
@@ -710,6 +877,7 @@ pub(super) fn read_markdown_doc(
         title: title.into(),
         path: path.display().to_string(),
         content,
+        full_sha256,
         size_bytes: meta.len(),
         updated_at,
         is_readme_like,

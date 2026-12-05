@@ -304,6 +304,7 @@ pub(crate) struct RawSourceDoc {
     pub(crate) title: String,
     pub(crate) path: String,
     pub(crate) content: String,
+    pub(crate) full_sha256: Option<String>,
     pub(crate) size_bytes: u64,
     pub(crate) updated_at: Option<DateTime<Utc>>,
     pub(crate) is_readme_like: bool,
@@ -330,8 +331,7 @@ pub(super) fn load_user_state() -> MemoryUserState {
         Some(p) if p.exists() => p,
         _ => return MemoryUserState::default(),
     };
-    fs::read_to_string(&p)
-        .ok()
+    crate::system::read_file_capped_nofollow(&p, 2 * 1024 * 1024)
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
 }
@@ -342,7 +342,7 @@ fn save_user_state(st: &MemoryUserState) -> Result<()> {
         None => return Ok(()),
     };
     let body = serde_json::to_string_pretty(st)?;
-    atomic_write_text(&p, &format!("{body}\n"))
+    crate::config::write_private_atomic_file(&p, format!("{body}\n").as_bytes())
 }
 
 pub fn toggle_pin_memory_fact(fact_id: &str, pinned: bool) -> Result<()> {
@@ -473,15 +473,23 @@ pub(super) fn project_cache_fingerprint(root: &Path) -> String {
     let mut parts = Vec::with_capacity(28);
     if let Some(git_dir) = crate::memory_sync::resolve_git_dir_pub(root) {
         let git_head = git_dir.join("HEAD");
-        if let Ok(head_txt) = fs::read_to_string(&git_head) {
+        if let Some(head_txt) = crate::system::read_file_capped_nofollow(&git_head, 4096) {
             let trimmed = head_txt.trim();
             parts.push(trimmed.to_string());
             if let Some(ref_path) = trimmed.strip_prefix("ref:") {
-                let ref_file = git_dir.join(ref_path.trim());
-                if let Ok(sha) = fs::read_to_string(&ref_file) {
-                    parts.push(sha.trim().to_string());
-                } else {
-                    parts.push(file_mtime_nanos(&git_dir.join("packed-refs")).to_string());
+                let ref_rel = ref_path.trim();
+                let safe_ref = ref_rel.starts_with("refs/")
+                    && !Path::new(ref_rel).is_absolute()
+                    && Path::new(ref_rel)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_)));
+                if safe_ref {
+                    let ref_file = git_dir.join(ref_rel);
+                    if let Some(sha) = crate::system::read_file_capped_nofollow(&ref_file, 1024) {
+                        parts.push(sha.trim().to_string());
+                    } else {
+                        parts.push(file_mtime_nanos(&git_dir.join("packed-refs")).to_string());
+                    }
                 }
             }
             parts.push(file_mtime_nanos(&git_dir.join("index")).to_string());

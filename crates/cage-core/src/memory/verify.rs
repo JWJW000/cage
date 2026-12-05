@@ -35,7 +35,10 @@ pub(super) fn extract_facts_from_doc(
     let script_re = ctx.script_re;
     let user_state = ctx.user_state;
     let all_lines: Vec<&str> = doc.content.lines().collect();
-    let doc_sha256 = sha256_text(&doc.content);
+    let doc_sha256 = doc
+        .full_sha256
+        .clone()
+        .unwrap_or_else(|| sha256_text(&doc.content));
     let mut out = Vec::new();
     let mut in_code_fence = false;
     let mut in_injected_block = false;
@@ -655,7 +658,11 @@ pub(super) fn contains_keyword_bounded(haystack_lc: &str, kw: &str) -> bool {
                 return true;
             }
         }
-        start = pos + 1;
+        start = haystack_lc[pos..]
+            .chars()
+            .next()
+            .map(|c| pos + c.len_utf8())
+            .unwrap_or(haystack_lc.len());
     }
     false
 }
@@ -667,6 +674,7 @@ pub(super) fn is_authoritative_conflict_source(f: &MemoryFact, archive_source_id
     // Exclude passive/ephemeral chat session logs from overriding curated instruction/project docs (FM-2/FM-3).
     matches!(f.source_kind.as_str(), "instruction" | "doc" | "claude_memory")
         && !f.source_label.starts_with("会话 ·")
+        && !f.source_label.starts_with("Claude 会话 ·")
 }
 
 pub(super) fn detect_cross_doc_conflicts(

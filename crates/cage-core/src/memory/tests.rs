@@ -483,3 +483,69 @@ fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_dr
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase10_hardening_cjk_negation_no_panic_symlink_env_rejected_large_doc_sha256_and_session_conflict_excluded() {
+    let base = std::env::temp_dir().join(format!("cage_mem_p10_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join(".git")).unwrap();
+
+    // 1. Negated CJK proxy rules MUST NOT panic on UTF-8 char boundaries in contains_keyword_bounded
+    assert!(!verify::contains_keyword_bounded(
+        "禁止开启 tun 模式，不要使用全局代理",
+        "开启 tun"
+    ));
+    assert!(!verify::contains_keyword_bounded(
+        "禁止开启 tun 模式，不要使用全局代理",
+        "全局代理"
+    ));
+    assert!(verify::contains_keyword_bounded(
+        "网络规范要求默认直连优先",
+        "直连优先"
+    ));
+
+    // 2. Malicious .git/HEAD ref pointing to /dev/zero MUST NOT hang or OOM fingerprint
+    fs::write(base.join(".git/HEAD"), "ref: /dev/zero\n").unwrap();
+    let _fp = project_cache_fingerprint(&base);
+
+    // 3. CLAUDE.md -> .env symlink MUST NOT be ingested by collect_repo_memory_docs
+    fs::write(base.join(".env"), "TOP_SECRET_MARKER=do-not-ingest-p10\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(base.join(".env"), base.join("CLAUDE.md")).unwrap();
+
+    // 4. >260 KB AGENTS.md retains exact full-file SHA-256 (matching disk) so CAS edits succeed
+    let mut big_agents = String::from("# 工程规范\n- 禁止开启 tun 模式，不要使用全局代理，网络请求默认直连优先。\n");
+    for i in 0..4000 {
+        big_agents.push_str(&format!("<!-- padding line {i:04} 0123456789abcdef0123456789abcdef0123456789abcdef -->\n"));
+    }
+    assert!(big_agents.len() > 260_000);
+    let expected_full_sha = crate::memory_fix::sha256_text(&big_agents);
+    fs::write(base.join("AGENTS.md"), &big_agents).unwrap();
+
+    let detail = inspect_project_memory_fresh(&base.display().to_string()).unwrap();
+    assert!(
+        !detail.sources.iter().any(|s| s.title.eq_ignore_ascii_case("CLAUDE.md")),
+        "symlink CLAUDE.md -> .env must be excluded from memory sources"
+    );
+    let agents_fact = detail
+        .facts
+        .iter()
+        .find(|f| f.detail.contains("直连优先"))
+        .expect("fact extracted from large AGENTS.md");
+    assert_eq!(
+        agents_fact.file_sha256.as_deref(),
+        Some(expected_full_sha.as_str()),
+        "truncated >260KB doc must carry real full-file sha256"
+    );
+
+    // 5. Ephemeral Claude session summaries MUST NOT be treated as authoritative conflict sources
+    let mut sess_fact = agents_fact.clone();
+    sess_fact.source_kind = "claude_memory".into();
+    sess_fact.source_label = "Claude 会话 · 临时排查".into();
+    assert!(!verify::is_authoritative_conflict_source(
+        &sess_fact,
+        &HashSet::new()
+    ));
+
+    let _ = fs::remove_dir_all(&base);
+}

@@ -590,8 +590,18 @@ fn build_repo_truth_with_options(
             pkg_json_paths.push(cand);
         }
     }
+    let canon_root_truth = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for pj in pkg_json_paths {
-        if let Ok(txt) = fs::read_to_string(&pj) {
+        let pj_in_canon = pj
+            .strip_prefix(root)
+            .map(|rel| canon_root_truth.join(rel))
+            .unwrap_or(pj);
+        let Some(safe_pj) =
+            crate::system::confined_non_symlink_under(&canon_root_truth, &pj_in_canon, false)
+        else {
+            continue;
+        };
+        if let Some(txt) = crate::system::read_file_capped_nofollow(&safe_pj, 1024 * 1024) {
             if let Ok(v) = serde_json::from_str::<Value>(&txt) {
                 if !tech_stack.contains(&"Node.js / TypeScript".to_string()) {
                     tech_stack.push("Node.js / TypeScript".into());
@@ -613,7 +623,13 @@ fn build_repo_truth_with_options(
     }
 
     for cargo_rel in ["Cargo.toml", "src-tauri/Cargo.toml", "apps/desktop/src-tauri/Cargo.toml"] {
-        if let Ok(txt) = fs::read_to_string(root.join(cargo_rel)) {
+        let cand = canon_root_truth.join(cargo_rel);
+        let Some(safe_cargo) =
+            crate::system::confined_non_symlink_under(&canon_root_truth, &cand, false)
+        else {
+            continue;
+        };
+        if let Some(txt) = crate::system::read_file_capped_nofollow(&safe_cargo, 1024 * 1024) {
             if !tech_stack.contains(&"Rust".to_string()) {
                 tech_stack.push("Rust".into());
             }

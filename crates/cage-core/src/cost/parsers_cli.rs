@@ -4,7 +4,7 @@ pub(super) use crate::system::{
     open_regular_nofollow as open_cost_file_nofollow,
     read_file_capped_nofollow as read_cost_file_capped_nofollow,
 };
-use chrono::{DateTime, Local, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, Local, NaiveDate, Offset, TimeZone, Utc};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
@@ -20,6 +20,34 @@ use std::time::{Duration, Instant};
 
 pub(super) const MAX_COST_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const MAX_COST_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Lock-free per-worker local-date cache bucketed by 30-minute UTC intervals.
+/// Every IANA DST transition occurs on a `:00` or `:30` boundary, so caching `(utc_secs / 1800, offset)`
+/// is 100% DST-exact while avoiding macOS `localtime_r` global mutex contention across worker threads.
+#[derive(Default)]
+pub(super) struct LocalDateCache {
+    last_half_hour: Option<i64>,
+    last_offset: Option<FixedOffset>,
+}
+
+impl LocalDateCache {
+    #[inline]
+    pub(super) fn date_naive(&mut self, ts: DateTime<Utc>) -> NaiveDate {
+        let bucket = ts.timestamp().div_euclid(1800);
+        let offset = if self.last_half_hour == Some(bucket) {
+            self.last_offset
+        } else {
+            let off = ts.with_timezone(&Local).offset().fix();
+            self.last_half_hour = Some(bucket);
+            self.last_offset = Some(off);
+            Some(off)
+        };
+        match offset {
+            Some(off) => ts.with_timezone(&off).date_naive(),
+            None => ts.with_timezone(&Local).date_naive(),
+        }
+    }
+}
 
 /// Fast byte-slice substring check anchored on the last byte of `needle` (usually rarer than `"` in JSON).
 #[inline]
@@ -391,6 +419,7 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         .unwrap_or_else(|| "claude-session".into());
     let mut session_cwd: Option<String> = None;
     let mut cached_mtime: Option<DateTime<Utc>> = None;
+    let mut date_cache = LocalDateCache::default();
 
     let mut dedup: HashMap<String, UsageEvent> = HashMap::new();
     let mut raw = Vec::with_capacity(8 * 1024);
@@ -467,7 +496,7 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 
         let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
             .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
-        let date = timestamp.with_timezone(&Local).date_naive();
+        let date = date_cache.date_naive(timestamp);
 
         let key = msg
             .id
@@ -570,6 +599,7 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let mut cur_model = "codex-unknown".to_string();
     let mut cur_project = "codex".to_string();
     let mut cached_mtime: Option<DateTime<Utc>> = None;
+    let mut date_cache = LocalDateCache::default();
 
     let mut prev_total_in = 0u64;
     let mut prev_total_cached = 0u64;
@@ -649,7 +679,7 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 
             let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
                 .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
-            let date = timestamp.with_timezone(&Local).date_naive();
+            let date = date_cache.date_naive(timestamp);
 
             let (norm_model, raw_model) = split_model_names(&cur_model);
             out.push(UsageEvent {
@@ -965,6 +995,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     }
     let mut fallback_model_raw = "unknown".to_string();
     let mut cached_mtime: Option<DateTime<Utc>> = None;
+    let mut date_cache = LocalDateCache::default();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut raw = Vec::with_capacity(16 * 1024);
     let mut idx = 0usize;
@@ -1062,7 +1093,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .0
             .or(msg.timestamp.0)
             .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
-        let date = timestamp.with_timezone(&Local).date_naive();
+        let date = date_cache.date_naive(timestamp);
 
         out.push(UsageEvent {
             session_id: session_id.clone(),

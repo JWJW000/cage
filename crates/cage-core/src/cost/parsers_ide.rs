@@ -2,7 +2,7 @@ use super::parsers_cli::{
     bytes_as_cow_str, bytes_contains, normalize_non_cached_input, open_cost_file_nofollow,
     parse_any_timestamp_utc, read_bounded_line, read_bounded_line_bytes,
     read_cost_file_capped_nofollow, run_sqlite_json, split_model_names, FlexibleTimestamp,
-    LenientStr, LenientU64, MAX_COST_JSON_BYTES, MAX_COST_LINE_BYTES,
+    LenientStr, LenientU64, LocalDateCache, MAX_COST_JSON_BYTES, MAX_COST_LINE_BYTES,
 };
 use super::pricing::{file_mtime_utc, parse_timestamp_utc, short_project_name};
 use super::scan::{
@@ -1161,6 +1161,7 @@ fn parse_magpie_line_bytes(
     raw: &[u8],
     path: &Path,
     cached_mtime: &mut Option<DateTime<Utc>>,
+    date_cache: &mut LocalDateCache,
     out: &mut Vec<UsageEvent>,
 ) {
     if raw.is_empty() || raw.len() > MAX_COST_LINE_BYTES || bytes_contains(raw, b"\"kind\":\"mcp\"") {
@@ -1211,7 +1212,7 @@ fn parse_magpie_line_bytes(
         .t
         .0
         .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
-    let date = timestamp.with_timezone(&Local).date_naive();
+    let date = date_cache.date_naive(timestamp);
     let session_id = format!("magpie-{source}-{date}");
 
     out.push(UsageEvent {
@@ -1277,9 +1278,16 @@ pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
                         s.spawn(move || {
                             let mut local = Vec::new();
                             let mut cached_mt = Some(mtime_shared);
+                            let mut date_cache = LocalDateCache::default();
                             for line in data[lo..hi].split(|&b| b == b'\n') {
                                 let clean = line.strip_suffix(b"\r").unwrap_or(line);
-                                parse_magpie_line_bytes(clean, path, &mut cached_mt, &mut local);
+                                parse_magpie_line_bytes(
+                                    clean,
+                                    path,
+                                    &mut cached_mt,
+                                    &mut date_cache,
+                                    &mut local,
+                                );
                             }
                             local
                         })
@@ -1301,12 +1309,13 @@ pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     let mut reader = BufReader::with_capacity(128 * 1024, file);
     let mut raw = Vec::with_capacity(4 * 1024);
     let mut cached_mtime: Option<DateTime<Utc>> = None;
+    let mut date_cache = LocalDateCache::default();
 
     while let Some(ok_len) = read_bounded_line_bytes(&mut reader, &mut raw, MAX_COST_LINE_BYTES) {
         if !ok_len {
             continue;
         }
-        parse_magpie_line_bytes(&raw, path, &mut cached_mtime, out);
+        parse_magpie_line_bytes(&raw, path, &mut cached_mtime, &mut date_cache, out);
     }
 }
 

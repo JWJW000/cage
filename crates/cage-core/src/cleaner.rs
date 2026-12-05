@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -829,14 +830,7 @@ fn dir_size_older_than(path: &Path, min_age: Duration) -> (u64, usize) {
     dir_size_with_age(path, Some(min_age))
 }
 
-fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
-    if fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(true)
-    {
-        return (0, 0);
-    }
-    let now = std::time::SystemTime::now();
+fn walk_dir_size_single(path: &Path, min_age: Option<Duration>, now: std::time::SystemTime) -> (u64, usize) {
     let mut bytes = 0u64;
     let mut count = 0usize;
     let mut it = WalkDir::new(path).follow_links(false).into_iter();
@@ -844,8 +838,7 @@ fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
         let Ok(entry) = entry_res else {
             continue;
         };
-        let rel = entry.path().strip_prefix(path).unwrap_or(entry.path());
-        if !rel.as_os_str().is_empty() && is_blocked_path(rel) {
+        if entry.depth() > 0 && is_blocked_component_name(&entry.file_name().to_string_lossy()) {
             if entry.file_type().is_dir() {
                 it.skip_current_dir();
             }
@@ -868,6 +861,118 @@ fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
                 count += 1;
             }
         }
+    }
+    (bytes, count)
+}
+
+fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if root_meta.file_type().is_symlink() {
+        return (0, 0);
+    }
+    let now = std::time::SystemTime::now();
+    if !root_meta.is_dir() {
+        return walk_dir_size_single(path, min_age, now);
+    }
+
+    // Expand up to 2 shallow levels when a cache root funnels through 1-2 wrapper dirs
+    // (e.g. `.cargo/registry/src/index.crates.io-*/*` or `pnpm/store/v3/files/*`) so
+    // large directory trees fan out cleanly across worker threads.
+    let mut bytes = 0u64;
+    let mut count = 0usize;
+    let mut subdirs: Vec<PathBuf> = vec![path.to_path_buf()];
+    for _ in 0..3 {
+        if subdirs.len() >= 12 || subdirs.is_empty() {
+            break;
+        }
+        if subdirs.len() > 4 {
+            break;
+        }
+        let mut next_dirs = Vec::new();
+        for dir in subdirs {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                if is_blocked_component_name(&name.to_string_lossy()) {
+                    continue;
+                }
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    next_dirs.push(entry.path());
+                } else if ft.is_file() {
+                    if let Ok(m) = entry.metadata() {
+                        if let Some(cutoff) = min_age {
+                            let is_old = m
+                                .modified()
+                                .ok()
+                                .and_then(|mt| now.duration_since(mt).ok())
+                                .map(|age| age >= cutoff)
+                                .unwrap_or(false);
+                            if !is_old {
+                                continue;
+                            }
+                        }
+                        bytes = bytes.saturating_add(m.len());
+                        count += 1;
+                    }
+                }
+            }
+        }
+        subdirs = next_dirs;
+    }
+
+    if subdirs.len() < 12 {
+        for sub in subdirs {
+            let (b, c) = walk_dir_size_single(&sub, min_age, now);
+            bytes = bytes.saturating_add(b);
+            count += c;
+        }
+        return (bytes, count);
+    }
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4)
+        .min(subdirs.len());
+    let next_idx = AtomicUsize::new(0);
+    let sub_slice = &subdirs;
+    let next_ref = &next_idx;
+    let partials: Vec<(u64, usize)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(move || {
+                    let mut lb = 0u64;
+                    let mut lc = 0usize;
+                    loop {
+                        let i = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if i >= sub_slice.len() {
+                            break;
+                        }
+                        let (b, c) = walk_dir_size_single(&sub_slice[i], min_age, now);
+                        lb = lb.saturating_add(b);
+                        lc += c;
+                    }
+                    (lb, lc)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or((0, 0)))
+            .collect()
+    });
+    for (b, c) in partials {
+        bytes = bytes.saturating_add(b);
+        count += c;
     }
     (bytes, count)
 }

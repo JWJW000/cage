@@ -34,6 +34,9 @@ pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
 }
 
 pub fn lookup_model_rates_with_config(model: &str, cfg: &CageConfig) -> ModelRates {
+    if cfg.custom_model_pricing.is_empty() {
+        return lookup_model_rates(model);
+    }
     let raw_lc = model.trim().to_ascii_lowercase();
     let norm_lc = normalize_model_name(model).to_ascii_lowercase();
 

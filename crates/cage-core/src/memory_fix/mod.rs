@@ -214,7 +214,8 @@ pub(crate) fn ensure_repo_relative_memory_path_confined(
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s == ".git" || s == ".env" || s.starts_with(".env.") {
+                let lc = s.to_ascii_lowercase();
+                if lc == ".git" || lc == ".env" || lc.starts_with(".env.") {
                     return Err(CageError::SafetyBlocked(format!(
                         "拒绝将敏感路径 `{clean}` 用作记忆文档目标"
                     )));
@@ -319,6 +320,33 @@ pub(crate) fn ensure_writable_memory_path_confined(
     project_path: &str,
     target: &Path,
 ) -> Result<()> {
+    let target_str = target.to_string_lossy();
+    if target_str.contains('\0') || target_str.contains('\r') || target_str.contains('\n') {
+        return Err(CageError::SafetyBlocked(
+            "安全护栏：写入路径包含非法控制字符".into(),
+        ));
+    }
+    for comp in target.components() {
+        match comp {
+            Component::ParentDir | Component::CurDir => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全护栏：拒绝包含相对遍历段（./ 或 ..）的写入路径 {}",
+                    target.display()
+                )));
+            }
+            Component::Normal(seg) => {
+                let lc = seg.to_string_lossy().to_ascii_lowercase();
+                if lc == ".git" || lc == ".env" || lc.starts_with(".env.") {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "安全护栏：拒绝写入敏感路径 {}",
+                        target.display()
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Walk all existing ancestors of `target` (exempting macOS /tmp and /var system symlinks)
     // so intermediate symlink directories (e.g. `<repo>/.agent -> ~/.gemini/config`) cannot escape.
     {
@@ -506,7 +534,30 @@ pub(crate) fn backup_base_dir() -> Result<PathBuf> {
     Ok(home.join(".config").join("cage").join("backups").join("memory"))
 }
 
+pub(super) fn detect_line_ending(raw: &str) -> &'static str {
+    if raw.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
 pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+    #[cfg(unix)]
+    let existing_mode = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全护栏：拒绝原子覆写符号链接目标 {}",
+                    path.display()
+                )));
+            }
+            use std::os::unix::fs::PermissionsExt;
+            Some(meta.permissions().mode() & 0o777)
+        }
+        Err(_) => None,
+    };
+    #[cfg(not(unix))]
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(CageError::SafetyBlocked(format!(
@@ -531,8 +582,16 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
+            if let Some(mode) = existing_mode {
+                opts.mode(mode);
+            }
         }
         let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        if let Some(mode) = existing_mode {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(mode));
+        }
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
         Ok(())

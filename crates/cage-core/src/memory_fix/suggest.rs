@@ -156,13 +156,23 @@ pub fn compute_suggested_fix(
                 })
                 .collect();
             scored.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let m2 = cap.get(2)?;
+            let rel_s2 = m2.start().saturating_sub(m0.start());
+            let rel_e2 = m2.end().saturating_sub(m0.start());
+            let replace_script_in_cmd = |replacement: &str| -> String {
+                if rel_e2 <= full_match.len() && rel_s2 <= rel_e2 {
+                    format!("{}{}{}", &full_match[..rel_s2], replacement, &full_match[rel_e2..])
+                } else {
+                    full_match.replacen(script_name, replacement, 1)
+                }
+            };
             if let Some((best_script, _)) = scored.first() {
-                let new_cmd = full_match.replacen(script_name, best_script, 1);
+                let new_cmd = replace_script_in_cmd(best_script);
                 let alts: Vec<String> = scored
                     .iter()
                     .skip(1)
                     .take(3)
-                    .map(|(s, _)| full_match.replacen(script_name, s, 1))
+                    .map(|(s, _)| replace_script_in_cmd(s))
                     .collect();
                 if let Some(repl) = replace_token_at_span(raw_line, m0.start(), m0.end(), &new_cmd) {
                     return Some(MemorySuggestedFix {

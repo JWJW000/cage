@@ -138,11 +138,16 @@ pub(super) fn apply_line_replacements_in(
                 "单行替换内容不可包含换行符".into(),
             ));
         }
+        if crate::guard::redact_secrets_in_text(&it.new_line) != it.new_line {
+            return Err(CageError::SafetyBlocked(
+                "安全护栏：替换内容包含疑似敏感密钥，已阻止写入项目记忆文档".into(),
+            ));
+        }
         let canon_key = fs::canonicalize(&p)
             .unwrap_or_else(|_| p.clone())
             .display()
             .to_string();
-        if !seen_line_targets.insert((canon_key, it.line_number)) {
+        if !seen_line_targets.insert((canon_key.clone(), it.line_number)) {
             return Err(CageError::Command(format!(
                 "同一行存在重复冲突的修改项：{}:L{}",
                 short_label(project_path, &it.source_path),
@@ -150,7 +155,7 @@ pub(super) fn apply_line_replacements_in(
             )));
         }
         grouped
-            .entry(it.source_path.clone())
+            .entry(canon_key)
             .or_default()
             .push(it);
     }
@@ -160,10 +165,13 @@ pub(super) fn apply_line_replacements_in(
 
     for (path_str, edits) in &grouped {
         let path = PathBuf::from(path_str);
-        let raw = fs::read_to_string(&path)?;
+        let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
+            .ok_or_else(|| CageError::NotFound(format!("文件不存在: {path_str}")))?;
+        let eol = detect_line_ending(&raw);
         let current_sha = sha256_text(&raw);
         let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
         let label = short_label(project_path, path_str);
+        let mut file_changed = false;
 
         for it in edits {
             let ln = it.line_number;
@@ -212,14 +220,17 @@ pub(super) fn apply_line_replacements_in(
                     new_line: it.new_line.clone(),
                 });
                 lines[ln - 1] = it.new_line.clone();
+                file_changed = true;
             }
         }
 
-        let mut next_content = lines.join("\n");
-        if raw.ends_with('\n') {
-            next_content.push('\n');
+        if file_changed {
+            let mut next_content = lines.join(eol);
+            if raw.ends_with('\n') {
+                next_content.push_str(eol);
+            }
+            staged_writes.push((path, next_content));
         }
-        staged_writes.push((path, next_content));
     }
 
     if diffs.is_empty() {
@@ -234,13 +245,17 @@ pub(super) fn apply_line_replacements_in(
     }
 
     if dry_run {
+        let preview_files: Vec<String> = staged_writes
+            .iter()
+            .map(|(p, _)| p.display().to_string())
+            .collect();
         return Ok(MemoryMutationResult {
             ok: true,
             dry_run: true,
             undo_id: None,
-            changed_files: grouped.keys().cloned().collect(),
+            changed_files: preview_files.clone(),
             diffs: diffs.clone(),
-            message: format!("预览：将更新 {} 个文件共 {} 行", grouped.len(), diffs.len()),
+            message: format!("预览：将更新 {} 个文件共 {} 行", preview_files.len(), diffs.len()),
         });
     }
 
@@ -326,7 +341,8 @@ pub(super) fn resolve_memory_conflict_in(
     let loser_path = PathBuf::from(&loser.source_path);
     validate_writable_doc(&loser_path)?;
     ensure_writable_memory_path_confined(project_path, &loser_path)?;
-    let loser_raw = fs::read_to_string(&loser_path)?;
+    let loser_raw = read_confined_text_capped(&loser_path, 4 * 1024 * 1024)?
+        .ok_or_else(|| CageError::NotFound(format!("文件不存在: {}", loser.source_path)))?;
     let loser_sha = sha256_text(&loser_raw);
     let loser_lines: Vec<&str> = loser_raw.lines().collect();
     if loser_line_num == 0 || loser_line_num > loser_lines.len() {

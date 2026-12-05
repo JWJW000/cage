@@ -585,3 +585,141 @@ fn phase5_memory_fix_blocks_root_home_confinement_and_build_txt_manifests() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase10_hardening_traversal_tautology_dedup_selfsync_fence_crlf_mode_and_script_span() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_mfix_p10_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let outside = base.join("outside");
+    let bak = base.join("bak");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("notes.md"), "# Outside\n- untouched\n").unwrap();
+
+    // 1. Non-existent intermediate `..` traversal MUST be blocked by ensure_writable_memory_path_confined
+    let evil_traversal = repo.join("nonexistent/../..").join("outside/notes.md");
+    assert!(matches!(
+        ensure_writable_memory_path_confined(repo.to_str().unwrap(), &evil_traversal),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    // Case-insensitive `.GIT` component rejected
+    assert!(matches!(
+        ensure_repo_relative_memory_path_confined(&repo, ".GIT/notes.md"),
+        Err(CageError::SafetyBlocked(_))
+    ));
+
+    // 2. remove_memory_line_checked_in with project_path=None MUST NOT allow deleting arbitrary non-git files
+    let outside_doc = outside.join("notes.md");
+    assert!(matches!(
+        remove_memory_line_checked_in(&bak, None, outside_doc.to_str().unwrap(), 2, None, None, false),
+        Err(CageError::SafetyBlocked(_))
+    ));
+
+    // 3. Duplicate canonical spellings in apply_line_replacements_in merge cleanly, preserve CRLF & 0o600 mode
+    let doc = repo.join("AGENTS.md");
+    fs::write(&doc, "# Rules\r\n- line one\r\n- line two\r\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&doc, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let canon_doc = fs::canonicalize(&doc).unwrap();
+    let batch = vec![
+        BatchFixItem {
+            source_path: doc.display().to_string(),
+            line_number: 2,
+            new_line: "- line one updated".into(),
+            expected_old_line: Some("- line one".into()),
+            expected_file_sha256: None,
+        },
+        BatchFixItem {
+            source_path: canon_doc.display().to_string(),
+            line_number: 3,
+            new_line: "- line two updated".into(),
+            expected_old_line: Some("- line two".into()),
+            expected_file_sha256: None,
+        },
+    ];
+    let res = apply_line_replacements_in(&bak, repo.to_str().unwrap(), "p10", "batch", &batch, false).unwrap();
+    assert!(res.ok);
+    let after = fs::read_to_string(&doc).unwrap();
+    assert!(after.contains("- line one updated\r\n- line two updated\r\n"), "got: {after:?}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(&doc).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "atomic_write_text must preserve existing 0o600 mode");
+    }
+
+    // 4. DLP secret guard blocks raw secrets in apply_line_replacements_in
+    let fake_sk = format!("{}{}", "sk-ant-api03-", "BlockedMemFixSecret1234567890abcd");
+    let bad_batch = vec![BatchFixItem {
+        source_path: doc.display().to_string(),
+        line_number: 2,
+        new_line: format!("- key={fake_sk}"),
+        expected_old_line: None,
+        expected_file_sha256: None,
+    }];
+    assert!(matches!(
+        apply_line_replacements_in(&bak, repo.to_str().unwrap(), "dlp", "batch", &bad_batch, false),
+        Err(CageError::SafetyBlocked(_))
+    ));
+
+    // 5. Promote respects code fences & CAGE:SYNC blocks and `./AGENTS.md` with also_sync_all never self-syncs
+    let fenced_doc = repo.join("AGENTS.md");
+    fs::write(
+        &fenced_doc,
+        "<!-- CAGE:SYNC:START source=\"OTHER.md\" -->\n## 项目关键记忆\n- synced copy\n<!-- CAGE:SYNC:END -->\n\n## 项目关键记忆\n```bash\n# shell comment inside fence\necho ok\n```\n\n## Next\n",
+    )
+    .unwrap();
+    let pres = promote_candidate_with_optional_sync_in(
+        &bak,
+        repo.to_str().unwrap(),
+        "cand-p10",
+        "./AGENTS.md",
+        "核心规则写入真实段尾",
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(pres.ok);
+    let promoted = fs::read_to_string(&fenced_doc).unwrap();
+    assert_eq!(
+        promoted.matches("CAGE:SYNC:START").count(),
+        1,
+        "./AGENTS.md must not append self-sync block: {promoted}"
+    );
+    let idx_fence_end = promoted.find("```\n\n- 核心规则写入真实段尾").or_else(|| promoted.find("```\n- 核心规则写入真实段尾"));
+    assert!(
+        idx_fence_end.is_some(),
+        "promoted bullet must be placed AFTER the code fence, not inside it:\n{promoted}"
+    );
+
+    // 6. Script fuzzy suggestion replaces cap.get(2) span rather than first occurrence (`npm run run` -> `npm run build`)
+    let script_re = Regex::new(r"(?i)\b(npm|yarn|pnpm|bun)\s+(?:run\s+)?([a-zA-Z0-9:_-]{2,32})").unwrap();
+    let mut pms = HashSet::new();
+    pms.insert("npm".to_string());
+    let mut scripts = HashSet::new();
+    scripts.insert("runs".to_string());
+    let fix = compute_suggested_fix(
+        "- Execute `npm run run` to start",
+        &[],
+        &HashSet::new(),
+        &HashMap::new(),
+        &pms,
+        &scripts,
+        &script_re,
+    )
+    .expect("fuzzy script fix");
+    assert_eq!(fix.new_token, "npm run runs");
+
+    let _ = fs::remove_dir_all(&base);
+}

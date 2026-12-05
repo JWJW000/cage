@@ -765,10 +765,15 @@ pub(crate) fn analyze_git_diff_impact_with_detail(
 
     // Match related memory facts
     let mut related_facts: Vec<(u8, ImpactFactRef)> = Vec::new();
-    let changed_lower: Vec<String> = changed_files
-        .iter()
-        .map(|c| c.path.to_ascii_lowercase())
-        .collect();
+    let mut changed_lower: Vec<String> = Vec::with_capacity(changed_files.len());
+    for c in &changed_files {
+        changed_lower.push(c.path.to_ascii_lowercase());
+    }
+    for (_, _, old_path) in &raw_changed {
+        if let Some(old) = old_path {
+            changed_lower.push(old.to_ascii_lowercase());
+        }
+    }
     for fact in detail.facts.iter().filter(|f| !f.dismissed) {
         let hit_path = fact.referenced_paths.iter().any(|pc| {
             let norm = pc
@@ -782,12 +787,11 @@ pub(crate) fn analyze_git_diff_impact_with_detail(
         });
         let text_lc = format!("{} {}", fact.title, fact.detail).to_ascii_lowercase();
         let hit_text = !hit_path
-            && changed_files.iter().take(12).any(|c| {
-                c.path
-                    .rsplit('/')
+            && changed_lower.iter().take(24).any(|p| {
+                p.rsplit('/')
                     .next()
                     .filter(|b| b.len() >= 6)
-                    .map(|b| text_lc.contains(&b.to_ascii_lowercase()))
+                    .map(|b| text_lc.contains(b))
                     .unwrap_or(false)
             });
         if hit_path || hit_text {

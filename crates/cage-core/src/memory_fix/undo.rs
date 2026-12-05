@@ -155,7 +155,8 @@ pub(crate) fn create_file_backup(
             post_sha256: None,
         });
     }
-    let pre_raw = fs::read_to_string(target)?;
+    let pre_raw = read_confined_text_capped(target, 4 * 1024 * 1024)?
+        .ok_or_else(|| CageError::NotFound(format!("文件不存在: {}", target.display())))?;
     let pre_hash = sha256_text(&pre_raw);
     let fname = target
         .file_name()
@@ -213,6 +214,7 @@ pub(crate) fn undo_memory_edit_checked_in(
         let entry = history[pos].clone();
 
         // Phase 1: Validate all targets + CAS check before mutating any file on disk.
+        let bak_dir_canon = fs::canonicalize(bak_dir).unwrap_or_else(|_| bak_dir.to_path_buf());
         let mut pre_snapshots: Vec<String> = Vec::new();
         for rec in &entry.files {
             let target = PathBuf::from(&rec.target_path);
@@ -220,7 +222,15 @@ pub(crate) fn undo_memory_edit_checked_in(
             ensure_writable_memory_path_confined(&entry.project_path, &target)?;
             if rec.existed_before {
                 let bak = PathBuf::from(&rec.backup_path);
-                if !bak.is_file() {
+                let safe_bak = crate::system::confined_non_symlink_under(&bak_dir_canon, &bak, false)
+                    .or_else(|| crate::system::confined_non_symlink_under(bak_dir, &bak, false))
+                    .ok_or_else(|| {
+                        CageError::SafetyBlocked(format!(
+                            "安全护栏：撤销备份路径越界或为符号链接: {}",
+                            bak.display()
+                        ))
+                    })?;
+                if !safe_bak.is_file() {
                     return Err(CageError::NotFound(format!(
                         "备份文件缺失，无法撤销: {}",
                         bak.display()
@@ -228,11 +238,8 @@ pub(crate) fn undo_memory_edit_checked_in(
                 }
             }
             if let Some(ref expected_post) = rec.post_sha256 {
-                let current_raw = if target.is_file() {
-                    fs::read_to_string(&target)?
-                } else {
-                    String::new()
-                };
+                let current_raw = read_confined_text_capped(&target, 4 * 1024 * 1024)?
+                    .unwrap_or_default();
                 let current_hash = sha256_text(&current_raw);
                 if &current_hash != expected_post {
                     if !force {
@@ -262,7 +269,16 @@ pub(crate) fn undo_memory_edit_checked_in(
             let target = PathBuf::from(&rec.target_path);
             if rec.existed_before {
                 let bak = PathBuf::from(&rec.backup_path);
-                let content = fs::read_to_string(&bak)?;
+                let safe_bak = crate::system::confined_non_symlink_under(&bak_dir_canon, &bak, false)
+                    .or_else(|| crate::system::confined_non_symlink_under(bak_dir, &bak, false))
+                    .ok_or_else(|| {
+                        CageError::SafetyBlocked(format!(
+                            "安全护栏：撤销备份路径越界或为符号链接: {}",
+                            bak.display()
+                        ))
+                    })?;
+                let content = read_confined_text_capped(&safe_bak, 4 * 1024 * 1024)?
+                    .ok_or_else(|| CageError::NotFound(format!("备份文件缺失: {}", bak.display())))?;
                 atomic_write_text(&target, &content)?;
             } else if target.exists() {
                 fs::remove_file(&target)?;
@@ -334,17 +350,30 @@ pub(crate) fn remove_memory_line_checked_in(
         return Err(CageError::NotFound(format!("文件不存在: {source_path}")));
     }
     validate_writable_doc(&path)?;
+    // When `project_path` is omitted, ONLY derive a project root from an actual `.git` ancestor;
+    // never fall back to `path.parent()` (which would make confinement tautologically true).
     let proj_root = project_path
         .map(|s| s.to_string())
         .unwrap_or_else(|| {
-            path.parent()
-                .map(crate::memory::find_git_root_or_self)
+            let mut cur_opt = path.parent();
+            let mut found_git_root: Option<PathBuf> = None;
+            for _ in 0..8 {
+                let Some(d) = cur_opt else { break };
+                if d.join(".git").exists() {
+                    found_git_root = Some(d.to_path_buf());
+                    break;
+                }
+                cur_opt = d.parent();
+            }
+            found_git_root
                 .map(|p| fs::canonicalize(&p).unwrap_or(p).display().to_string())
                 .unwrap_or_else(|| "__cage_global_memory__".into())
         });
     ensure_writable_memory_path_confined(&proj_root, &path)?;
 
-    let raw = fs::read_to_string(&path)?;
+    let raw = read_confined_text_capped(&path, 4 * 1024 * 1024)?
+        .ok_or_else(|| CageError::NotFound(format!("文件不存在: {source_path}")))?;
+    let eol = detect_line_ending(&raw);
     let current_sha = sha256_text(&raw);
     if let Some(exp_sha) = expected_file_sha256.filter(|s| !s.trim().is_empty()) {
         if exp_sha != current_sha {
@@ -404,9 +433,9 @@ pub(crate) fn remove_memory_line_checked_in(
     let mut bak_rec = create_file_backup(bak_dir, &path, 0)?;
 
     lines.remove(line_number - 1);
-    let mut next_content = lines.join("\n");
+    let mut next_content = lines.join(eol);
     if raw.ends_with('\n') && !next_content.is_empty() {
-        next_content.push('\n');
+        next_content.push_str(eol);
     }
     atomic_write_text(&path, &next_content)?;
     bak_rec.post_sha256 = Some(sha256_text(&next_content));

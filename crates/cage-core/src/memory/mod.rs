@@ -10,7 +10,7 @@ mod tests;
 
 pub use distill::{distill_project_memory_with_llm, test_llm_connection};
 pub(crate) use discover::{
-    collect_all_raw_docs_for_project, discover_project_roots, find_git_root_or_self,
+    collect_all_raw_docs_for_project, discover_project_roots,
 };
 pub(crate) use verify::describes_expected_absent_path;
 

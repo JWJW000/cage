@@ -202,7 +202,8 @@ pub(super) fn load_rust_workspace_crates(
 
 /// Lightly strip `//` and `/* */` comments from tsconfig.json so `serde_json` can parse `paths`.
 fn strip_jsonc_comments(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut out = Vec::with_capacity(raw.len());
     let bytes = raw.as_bytes();
     let mut i = 0;
     let mut in_str = false;
@@ -210,7 +211,7 @@ fn strip_jsonc_comments(raw: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
-            out.push(b as char);
+            out.push(b);
             if escape {
                 escape = false;
             } else if b == b'\\' {
@@ -223,7 +224,7 @@ fn strip_jsonc_comments(raw: &str) -> String {
         }
         if b == b'"' {
             in_str = true;
-            out.push('"');
+            out.push(b'"');
             i += 1;
             continue;
         }
@@ -241,14 +242,16 @@ fn strip_jsonc_comments(raw: &str) -> String {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        out.push(b as char);
+        out.push(b);
         i += 1;
     }
+    let clean = String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     // Remove simple trailing commas before `}` or `]`
     static TRAILING_COMMA_RE: OnceLock<Regex> = OnceLock::new();
     let re = TRAILING_COMMA_RE
         .get_or_init(|| Regex::new(r",(\s*[}\]])").expect("trailing comma regex"));
-    re.replace_all(&out, "$1").into_owned()
+    re.replace_all(&clean, "$1").into_owned()
 }
 
 pub(super) fn load_tsconfig_aliases(root_canon: &Path, rel_set: &HashSet<String>) -> Vec<TsPathAlias> {

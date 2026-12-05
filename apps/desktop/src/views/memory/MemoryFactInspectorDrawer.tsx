@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -352,16 +352,21 @@ export function MemoryFactInspectorDrawer({
     setPromoteDismiss(false);
   }, [activeFact.id]);
 
+  const actionDispatchRef = useRef<{
+    analyze: (fact: MemoryFact) => Promise<void>;
+    edit: (fact: MemoryFact) => void;
+  }>({ analyze: handleAnalyzeFact, edit: openInlineEdit });
+  actionDispatchRef.current = { analyze: handleAnalyzeFact, edit: openInlineEdit };
+
   useEffect(() => {
     if (!pendingAction || pendingAction.factId !== activeFact.id) return;
     onConsumePendingAction();
     if (pendingAction.kind === "analyze") {
-      handleAnalyzeFact(activeFact);
+      void actionDispatchRef.current.analyze(activeFact);
     } else if (pendingAction.kind === "edit") {
-      openInlineEdit(activeFact);
+      actionDispatchRef.current.edit(activeFact);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeFact.id, pendingAction?.seq]);
+  }, [activeFact, pendingAction, onConsumePendingAction]);
 
   useEffect(() => {
     if (!activeSuggested || !effectiveNewToken) {

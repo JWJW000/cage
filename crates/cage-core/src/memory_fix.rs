@@ -720,7 +720,7 @@ pub(crate) fn remove_memory_line_checked_in(
         .map(|s| s.to_string())
         .unwrap_or_else(|| {
             path.parent()
-                .map(crate::memory::find_git_root_or_self_pub)
+                .map(crate::memory::find_git_root_or_self)
                 .map(|p| fs::canonicalize(&p).unwrap_or(p).display().to_string())
                 .unwrap_or_else(|| "__cage_global_memory__".into())
         });

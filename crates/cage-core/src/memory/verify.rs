@@ -270,11 +270,7 @@ pub(super) fn compute_fact_importance(doc: &RawSourceDoc, heading: &str, categor
     score
 }
 
-pub(crate) fn describes_expected_absent_path_pub(text: &str) -> bool {
-    describes_expected_absent_path(text)
-}
-
-pub(super) fn describes_expected_absent_path(text: &str) -> bool {
+pub(crate) fn describes_expected_absent_path(text: &str) -> bool {
     // Strip backticked code spans so filenames like `deleted_ghost.tsx` or `legacy_dispatcher.py` never trigger this!
     let mut prose = String::with_capacity(text.len());
     let mut in_tick = false;

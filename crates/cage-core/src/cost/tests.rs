@@ -108,7 +108,7 @@ fn parses_multi_agent_sources_and_avoids_magpie_double_counting() {
         magpie_usage: Some(mp_path),
         ..Default::default()
     };
-    let (events, files_scanned) = load_events_from_scan(&scan);
+    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
     let report = aggregate_events(&events, files_scanned, None, &CageConfig::default());
 
     assert_eq!(report.total.turns, 6); // 5 native + 1 Orca from Magpie (omp NOT double-counted!)

@@ -53,7 +53,7 @@ pub fn analyze_cache_waste(days: u32) -> CacheWasteReport {
     analyze_cache_waste_from_events(&snap.events, window, &cfg)
 }
 
-pub(crate) fn analyze_cache_waste_from_events(
+pub(super) fn analyze_cache_waste_from_events(
     events: &[UsageEvent],
     days: u32,
     cfg: &CageConfig,
@@ -530,7 +530,7 @@ impl SessionAcc {
     }
 }
 
-pub(crate) fn floor_to_utc_hour(ts_ms: i64) -> i64 {
+fn floor_to_utc_hour(ts_ms: i64) -> i64 {
     ts_ms - ts_ms.rem_euclid(3_600_000)
 }
 

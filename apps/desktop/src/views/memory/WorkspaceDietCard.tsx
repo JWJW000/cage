@@ -58,8 +58,7 @@ export function WorkspaceDietCard({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [detail.summary.path, detail.summary.is_global]);
+  }, [detail.summary.path, detail.summary.is_global, onAnalyzeContextDiet]);
 
   return (
     <div>
@@ -380,17 +379,15 @@ export function WorkspaceDietCard({
                               style={{ color: "var(--coral)" }}
                               onClick={async () => {
                                 await onDisableMcpByName(m.name, m.source_id);
-                                if (onAnalyzeContextDiet) {
-                                  setDietLoading(true);
-                                  try {
-                                    const refreshed = await onAnalyzeContextDiet(
-                                      detail.summary.path,
-                                      dietAgent === "all" ? null : dietAgent
-                                    );
-                                    if (refreshed) setDietReport(refreshed);
-                                  } finally {
-                                    setDietLoading(false);
-                                  }
+                                setDietLoading(true);
+                                try {
+                                  const refreshed = await onAnalyzeContextDiet(
+                                    detail.summary.path,
+                                    dietAgent === "all" ? null : dietAgent
+                                  );
+                                  if (refreshed) setDietReport(refreshed);
+                                } finally {
+                                  setDietLoading(false);
                                 }
                               }}
                             >

@@ -83,8 +83,7 @@ export function RepoPolicyCard({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [detail.summary.path, detail.summary.is_global]);
+  }, [detail.summary.path, detail.summary.is_global, onInspectRepoPolicy]);
 
   return (
     <div>

@@ -608,10 +608,6 @@ pub(super) fn confined_cost_file(scan: &CostScanPaths, file_path: &Path) -> Opti
     }
 }
 
-pub(super) fn load_events_from_scan(scan: &CostScanPaths) -> (Vec<UsageEvent>, usize) {
-    load_events_from_scan_with_cache(scan, true)
-}
-
 pub(crate) fn load_events_from_scan_with_cache(
     scan: &CostScanPaths,
     use_cache: bool,
@@ -689,34 +685,21 @@ pub(crate) fn load_events_from_scan_with_cache(
         }
     }
 
-    // 5. DeepSeek Harness (~/.dsh/sessions/**/session*.jsonl[.zstd])
-    if let Some(dir) = scan.dsh_dir.as_deref() {
-        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
-            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
-                let p = entry.path();
-                if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
-                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, out| {
-                            parse_dsh_session(path, "DeepSeek Harness", out);
-                        }));
-                    }
-                }
-            }
-        }
-    }
-
-    // 6. Cue (~/.cue-dsh/sessions/**/session*.jsonl[.zstd])
-    if let Some(dir) = scan.cue_dir.as_deref() {
-        if let Some(canon_dir) = confined_cost_dir(scan, dir) {
-            for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
-                let p = entry.path();
-                if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
-                    if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                        files_scanned += 1;
-                        events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, out| {
-                            parse_dsh_session(path, "Cue", out);
-                        }));
+    for (opt_dir, label) in [
+        (scan.dsh_dir.as_deref(), "DeepSeek Harness"),
+        (scan.cue_dir.as_deref(), "Cue"),
+    ] {
+        if let Some(dir) = opt_dir {
+            if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
+                    let p = entry.path();
+                    if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
+                        if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
+                            files_scanned += 1;
+                            events.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, out| {
+                                parse_dsh_session(path, label, out);
+                            }));
+                        }
                     }
                 }
             }

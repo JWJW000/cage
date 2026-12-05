@@ -10,9 +10,9 @@ mod tests;
 
 pub use distill::{distill_project_memory_with_llm, test_llm_connection};
 pub(crate) use discover::{
-    collect_all_raw_docs_for_project, discover_project_roots, find_git_root_or_self_pub,
+    collect_all_raw_docs_for_project, discover_project_roots, find_git_root_or_self,
 };
-pub(crate) use verify::describes_expected_absent_path_pub;
+pub(crate) use verify::describes_expected_absent_path;
 
 use crate::memory_fix::{
     atomic_write_text, backup_base_dir, remove_memory_line_checked_in, with_state_file_lock,
@@ -579,10 +579,6 @@ pub fn get_memory_overview_cached(
     get_memory_overview(extra_dirs)
 }
 
-pub(crate) fn stable_hash_pub(input: &str) -> String {
-    stable_hash(input)
-}
-
 pub fn export_project_graph_report(
     project_path: &str,
     write_to_repo: bool,
@@ -618,7 +614,7 @@ pub fn export_project_graph_report(
     })
 }
 
-pub(super) fn stable_hash(input: &str) -> String {
+pub(crate) fn stable_hash(input: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in input.as_bytes() {
         h ^= *b as u64;

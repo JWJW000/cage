@@ -120,11 +120,7 @@ fn has_memory_marker(dir: &Path) -> bool {
     MARKERS.iter().any(|m| dir.join(m).exists())
 }
 
-pub(crate) fn find_git_root_or_self_pub(dir: &Path) -> PathBuf {
-    find_git_root_or_self(dir)
-}
-
-pub(super) fn find_git_root_or_self(dir: &Path) -> PathBuf {
+pub(crate) fn find_git_root_or_self(dir: &Path) -> PathBuf {
     let mut cur = dir.to_path_buf();
     for _ in 0..5 {
         if cur.join(".git").exists() {

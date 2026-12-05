@@ -126,33 +126,3 @@ fn event_loop(
     Ok(())
 }
 
-pub(super) const TAB_TITLES_WIDE: [&str; 7] = [
-    " [1]Overview ",
-    " [2]Sessions ",
-    " [3]Worktrees ",
-    " [4]Ports ",
-    " [5]Cost ",
-    " [6]Guard ",
-    " [7]Checkpoints ",
-];
-
-pub(super) const TAB_TITLES_STD: [&str; 7] = [
-    "[1]Overview",
-    "[2]Sessions",
-    "[3]Worktrees",
-    "[4]Ports",
-    "[5]Cost",
-    "[6]Guard",
-    "[7]Checkpoints",
-];
-
-pub(super) const TAB_TITLES_COMPACT: [&str; 7] = [
-    "[1]Over",
-    "[2]Sess",
-    "[3]WT",
-    "[4]Ports",
-    "[5]Cost",
-    "[6]Guard",
-    "[7]Ckpt",
-];
-

@@ -84,26 +84,31 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
 
         // Support both LSP-style Content-Length framed transport (case-insensitive headers, any order)
         // and standard newline-delimited JSON, echoing responses in the matching framing.
+        fn parse_content_length_header(line: &str) -> Option<std::result::Result<usize, ()>> {
+            line.get(..15)
+                .filter(|p| p.eq_ignore_ascii_case("content-length:"))
+                .map(|_| {
+                    line.get(15..)
+                        .map(str::trim)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&n| n > 0)
+                        .ok_or(())
+                })
+        }
+
         let mut use_content_length = false;
-        let is_cl_header = trimmed
-            .get(..15)
-            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"));
+        let first_cl = parse_content_length_header(trimmed);
         let is_ct_header = trimmed
             .get(..13)
             .is_some_and(|p| p.eq_ignore_ascii_case("content-type:"));
-        let payload = if is_cl_header || is_ct_header {
+        let payload = if first_cl.is_some() || is_ct_header {
             use_content_length = true;
             let mut content_length: Option<usize> = None;
             let mut invalid_cl = false;
-            if is_cl_header {
-                match trimmed
-                    .get(15..)
-                    .map(str::trim)
-                    .and_then(|s| s.parse::<usize>().ok())
-                {
-                    Some(n) if n > 0 => content_length = Some(n),
-                    _ => invalid_cl = true,
-                }
+            match first_cl {
+                Some(Ok(n)) => content_length = Some(n),
+                Some(Err(())) => invalid_cl = true,
+                None => {}
             }
             const MAX_HEADERS: usize = 32;
             let mut header_count = 1usize;
@@ -125,18 +130,10 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
                             header_err = Some("Too many MCP headers".into());
                             break;
                         }
-                        if ht
-                            .get(..15)
-                            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
-                        {
-                            match ht
-                                .get(15..)
-                                .map(str::trim)
-                                .and_then(|s| s.parse::<usize>().ok())
-                            {
-                                Some(n) if n > 0 => content_length = Some(n),
-                                _ => invalid_cl = true,
-                            }
+                        match parse_content_length_header(ht) {
+                            Some(Ok(n)) => content_length = Some(n),
+                            Some(Err(())) => invalid_cl = true,
+                            None => {}
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::InvalidData => {

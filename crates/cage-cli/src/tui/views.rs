@@ -4,7 +4,6 @@ use super::modals::{
     draw_restore_modal,
 };
 use super::state::{AppState, Tab};
-use super::{TAB_TITLES_COMPACT, TAB_TITLES_STD, TAB_TITLES_WIDE};
 use crate::format::{format_bytes, format_countdown, format_tokens, format_usd};
 use cage_core::attention::AttentionKind;
 use cage_core::audit::Severity;
@@ -18,6 +17,36 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Tabs, Wrap};
 use ratatui::Frame;
+
+const TAB_TITLES_WIDE: [&str; 7] = [
+    " [1]Overview ",
+    " [2]Sessions ",
+    " [3]Worktrees ",
+    " [4]Ports ",
+    " [5]Cost ",
+    " [6]Guard ",
+    " [7]Checkpoints ",
+];
+
+const TAB_TITLES_STD: [&str; 7] = [
+    "[1]Overview",
+    "[2]Sessions",
+    "[3]Worktrees",
+    "[4]Ports",
+    "[5]Cost",
+    "[6]Guard",
+    "[7]Checkpoints",
+];
+
+const TAB_TITLES_COMPACT: [&str; 7] = [
+    "[1]Over",
+    "[2]Sess",
+    "[3]WT",
+    "[4]Ports",
+    "[5]Cost",
+    "[6]Guard",
+    "[7]Ckpt",
+];
 
 pub(super) fn draw_ui(f: &mut Frame, app: &mut AppState) {
     let has_appr = !app.pending_approvals.is_empty();

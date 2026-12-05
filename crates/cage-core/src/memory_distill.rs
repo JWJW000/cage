@@ -1,5 +1,5 @@
 use crate::guard::redact_secrets_in_text;
-use crate::memory::{collect_all_raw_docs_for_project, stable_hash_pub};
+use crate::memory::{collect_all_raw_docs_for_project, stable_hash};
 use crate::memory_fix::{
     atomic_write_text, backup_base_dir, promote_candidate_with_optional_sync_in, with_state_file_lock,
 };
@@ -790,7 +790,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
             if !seen_norms.insert(norm.clone()) {
                 continue;
             }
-            let id = format!("cand-{}", stable_hash_pub(&format!("{canon_str}:{norm}")));
+            let id = format!("cand-{}", stable_hash(&format!("{canon_str}:{norm}")));
             if store.decisions.contains_key(&id) {
                 continue;
             }
@@ -958,8 +958,8 @@ fn parse_ai_candidates_json(
             continue;
         }
 
-        let id = format!("cand-{}", stable_hash_pub(&format!("{canon_str}:{norm}")));
-        let legacy_ai_id = format!("cand-ai-{}", stable_hash_pub(&format!("{canon_str}:{norm}")));
+        let id = format!("cand-{}", stable_hash(&format!("{canon_str}:{norm}")));
+        let legacy_ai_id = format!("cand-ai-{}", stable_hash(&format!("{canon_str}:{norm}")));
         if store.decisions.contains_key(&id) || store.decisions.contains_key(&legacy_ai_id) {
             continue;
         }

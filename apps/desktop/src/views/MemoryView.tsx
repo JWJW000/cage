@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { History, RefreshCw, SlidersHorizontal, Sparkles, Wand2 } from "lucide-react";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
@@ -46,7 +46,6 @@ import { MemoryFactInspectorDrawer } from "./memory/MemoryFactInspectorDrawer";
 import { MemoryModals } from "./memory/MemoryModals";
 
 export type { MemorySubTab };
-type SubTab = MemorySubTab;
 
 interface Props {
   status: StatusSnapshot;
@@ -220,7 +219,7 @@ export function MemoryView({
   onOpenPath,
   onCopy,
 }: Props) {
-  const [subTab, setSubTab] = useState<SubTab>("qa");
+  const [subTab, setSubTab] = useState<MemorySubTab>("qa");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [catFilter, setCatFilter] = useState<CatFilter>("all");
   const [query, setQuery] = useState("");
@@ -346,6 +345,8 @@ export function MemoryView({
     const found = detail.facts.find((f) => f.id === factId);
     if (found) setSelectedFact(found);
   };
+
+  const handleConsumeDrawerAction = useCallback(() => setDrawerAction(null), []);
 
   const handleTriggerFactAction = (fact: MemoryFact, kind: "analyze" | "edit") => {
     setSelectedFact(fact);
@@ -613,7 +614,7 @@ export function MemoryView({
               }}
             >
               <div style={{ maxWidth: "100%", overflowX: "auto" }}>
-                <SegmentedControl<SubTab>
+                <SegmentedControl<MemorySubTab>
                   value={subTab}
                   onChange={setSubTab}
                   options={[
@@ -754,7 +755,7 @@ export function MemoryView({
           activeFact={activeFact}
           hasReadyLlm={hasReadyLlm}
           pendingAction={drawerAction}
-          onConsumePendingAction={() => setDrawerAction(null)}
+          onConsumePendingAction={handleConsumeDrawerAction}
           onClose={() => setSelectedFact(null)}
           onOpenLlmSettings={onOpenLlmSettings}
           onRemoveLine={onRemoveLine}

@@ -909,7 +909,7 @@ fn scan_fast_broken_memory_refs(root: &Path, deleted_or_renamed: &[String]) -> V
                 continue;
             }
             // Align with memory.rs: skip lines explicitly documenting removal/migration of a path (FM-7).
-            if crate::memory::describes_expected_absent_path_pub(trimmed) {
+            if crate::memory::describes_expected_absent_path(trimmed) {
                 continue;
             }
             let lower_line = trimmed.to_ascii_lowercase();

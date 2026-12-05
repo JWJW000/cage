@@ -1220,7 +1220,7 @@ pub fn analyze_code_architecture(
         }
         let doc_fact_count = comm_doc_facts.get(&lbl).map(|s| s.len()).unwrap_or(0);
         communities.push(CodeCommunity {
-            id: format!("comm-{}", crate::memory::stable_hash_pub(&lbl)),
+            id: format!("comm-{}", crate::memory::stable_hash(&lbl)),
             label: lbl,
             file_count: members.len(),
             symbol_count,
@@ -1262,7 +1262,7 @@ pub fn analyze_code_architecture(
             let cid = comm_id_by_label
                 .get(clbl.as_str())
                 .map(|s| (*s).to_string())
-                .unwrap_or_else(|| format!("comm-{}", crate::memory::stable_hash_pub(&clbl)));
+                .unwrap_or_else(|| format!("comm-{}", crate::memory::stable_hash(&clbl)));
             Some(GodNode {
                 path: pf.rel_path.clone(),
                 community_id: cid,

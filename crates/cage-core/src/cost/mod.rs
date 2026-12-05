@@ -21,7 +21,6 @@ pub use scan::CostScanPaths;
 pub(crate) use scan::load_events_from_scan_with_cache;
 
 use aggregate::aggregate_events;
-use scan::load_events_from_scan;
 
 use crate::config::CageConfig;
 use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
@@ -186,7 +185,7 @@ pub(crate) fn load_usage_events_shared(
     };
     let roots_key = (cfg.memory_watch_roots.clone(), cfg.trusted_dirs.clone());
     let ttl = std::time::Duration::from_secs(5);
-    let snap = SHARED_USAGE_EVENTS.get_or_load(ttl, force, || {
+    let load_snapshot = || {
         let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
         let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
         let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
@@ -196,19 +195,10 @@ pub(crate) fn load_usage_events_shared(
             events,
             files_scanned,
         }
-    });
+    };
+    let snap = SHARED_USAGE_EVENTS.get_or_load(ttl, force, load_snapshot);
     if snap.home != home || snap.roots_key != roots_key {
-        return SHARED_USAGE_EVENTS.get_or_load(ttl, true, || {
-            let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
-            let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
-            let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
-            SharedUsageSnapshot {
-                home: home.clone(),
-                roots_key: roots_key.clone(),
-                events,
-                files_scanned,
-            }
-        });
+        return SHARED_USAGE_EVENTS.get_or_load(ttl, true, load_snapshot);
     }
     snap
 }
@@ -316,7 +306,7 @@ pub fn analyze_costs_from_paths(
         codex_dir: codex_dir.map(|p| p.to_path_buf()),
         ..Default::default()
     };
-    let (events, files_scanned) = load_events_from_scan(&scan);
+    let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
     aggregate_events(&events, files_scanned, days, &cfg)
 }
 

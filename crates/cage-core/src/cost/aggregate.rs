@@ -269,7 +269,7 @@ pub(crate) fn event_cost_usd_with_config(
     (cost_usd, cache_savings_usd, no_cache_penalty_usd, rates)
 }
 
-pub(super) fn aggregate_events(
+pub(crate) fn aggregate_events(
     events: &[UsageEvent],
     files_scanned: usize,
     days: Option<u32>,

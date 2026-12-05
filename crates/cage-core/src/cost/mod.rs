@@ -8,7 +8,7 @@ mod scan;
 mod tests;
 
 pub use aggregate::{analyze_cache_waste, CacheWasteReport, SessionWasteRow};
-pub(crate) use aggregate::{compute_active_5h_block, event_cost_usd_with_config};
+pub(crate) use aggregate::{aggregate_events, compute_active_5h_block, event_cost_usd_with_config};
 pub(crate) use parsers_cli::{
     parse_any_timestamp_utc, parse_optional_timestamp_value_utc, run_sqlite_json,
 };
@@ -19,8 +19,6 @@ pub use pricing::{
 pub(crate) use pricing::parse_timestamp_utc;
 pub use scan::CostScanPaths;
 pub(crate) use scan::load_events_from_scan_with_cache;
-
-use aggregate::aggregate_events;
 
 use crate::config::CageConfig;
 use chrono::{DateTime, Local, NaiveDate, Utc};

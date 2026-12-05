@@ -1,6 +1,6 @@
-use crate::audit::{run_audit_multi, Severity};
+use crate::audit::{assemble_audit_report, run_audit_fs_part, run_audit_runtime_parts, Severity};
 use crate::config::{load_config, CageConfig};
-use crate::cost::{analyze_costs, CostReport};
+use crate::cost::{aggregate_events, load_usage_events_shared, CostReport};
 use crate::guard::{read_guard_events, GuardDecision};
 use crate::memory::get_memory_overview_cached;
 use crate::orphans::scan_orphan_processes;
@@ -63,13 +63,18 @@ pub fn generate_weekly_report(
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
     let cutoff = Utc::now() - chrono::Duration::days(window_days as i64);
 
-    // Collect independent report data in parallel (offline-only quotas, cached events, full guard log)
-    let (cost, quotas, memory, guard_events, orphans) = std::thread::scope(|s| {
+    // Collect independent report data in parallel: single shared cost-event load for cost + offline quotas,
+    // overlapped with memory discovery, guard log, orphans, and runtime process/docker audit.
+    let now = Utc::now();
+    let (cost, quotas, memory, guard_events, orphans, audit_rt) = std::thread::scope(|s| {
         let cfg_ref = &cfg;
         let home_ref = &home;
-        let h_cost = s.spawn(move || analyze_costs(Some(window_days)));
-        let h_quotas = s.spawn(move || {
-            crate::quota::collect_subscription_quotas_in(home_ref, cfg_ref, &[], Utc::now(), false)
+        let h_cost_quotas = s.spawn(move || {
+            let snap = load_usage_events_shared(cfg_ref, false);
+            let cost_rep = aggregate_events(&snap.events, snap.files_scanned, Some(window_days), cfg_ref);
+            let quota_list =
+                crate::quota::collect_offline_quotas_from_events(home_ref, &snap.events, cfg_ref, now);
+            (cost_rep, quota_list)
         });
         let h_mem = s.spawn(|| get_memory_overview_cached(&[], Duration::from_secs(30)));
         let h_guard = s.spawn(move || {
@@ -79,9 +84,16 @@ pub fn generate_weekly_report(
                 .collect::<Vec<_>>()
         });
         let h_orphans = s.spawn(scan_orphan_processes);
+        let h_audit_rt = s.spawn(|| run_audit_runtime_parts(true, true));
+        let (cost_rep, quota_list) = h_cost_quotas.join().unwrap_or_else(|_| {
+            let snap = load_usage_events_shared(cfg_ref, false);
+            let c = aggregate_events(&snap.events, snap.files_scanned, Some(window_days), cfg_ref);
+            let q = crate::quota::collect_offline_quotas_from_events(home_ref, &snap.events, cfg_ref, now);
+            (c, q)
+        });
         (
-            h_cost.join().unwrap_or_else(|_| analyze_costs(Some(window_days))),
-            h_quotas.join().unwrap_or_default(),
+            cost_rep,
+            quota_list,
             h_mem.join().unwrap_or_else(|_| crate::memory::MemoryOverview {
                 projects: vec![],
                 total_projects: 0,
@@ -91,6 +103,7 @@ pub fn generate_weekly_report(
             }),
             h_guard.join().unwrap_or_default(),
             h_orphans.join().unwrap_or_default(),
+            h_audit_rt.join().unwrap_or_default(),
         )
     });
 
@@ -102,7 +115,8 @@ pub fn generate_weekly_report(
         .filter(|p| p.is_dir())
         .take(8)
         .collect();
-    let audit = run_audit_multi(&project_paths);
+    let audit_fs = run_audit_fs_part(dirs::home_dir().as_deref(), &project_paths);
+    let audit = assemble_audit_report(audit_fs, audit_rt);
 
     let norm_fmt = if format.eq_ignore_ascii_case("html") {
         "html"

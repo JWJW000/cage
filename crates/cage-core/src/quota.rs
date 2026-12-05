@@ -728,6 +728,24 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
     quotas
 }
 
+pub(crate) fn collect_offline_quotas_from_events(
+    home: &Path,
+    events: &[UsageEvent],
+    cfg: &CageConfig,
+    now: DateTime<Utc>,
+) -> Vec<SubscriptionQuota> {
+    let mut quotas = parse_codex_rate_limits(home, now);
+    quotas.extend(collect_local_window_quotas(events, cfg, now, false));
+    if let Some(cursor_q) = collect_cursor_local_quota(home, events, cfg, now) {
+        quotas.push(cursor_q);
+    }
+    for q in &mut quotas {
+        q.used_pct = sanitize_pct(q.used_pct);
+        q.remaining_pct = sanitize_pct(q.remaining_pct);
+    }
+    quotas
+}
+
 pub fn collect_subscription_quotas_in(
     home: &Path,
     cfg: &CageConfig,

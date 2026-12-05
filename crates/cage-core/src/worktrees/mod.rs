@@ -119,6 +119,51 @@ pub(super) fn canonical_path_buf(p: &Path) -> PathBuf {
 }
 
 pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    // Fast path: resolve `<dir>/.git` directly in-process (avoids spawning a `git` subprocess
+    // for every discovered repo root and linked worktree root).
+    let dot_git = dir.join(".git");
+    if let Ok(meta) = fs::metadata(&dot_git) {
+        if meta.is_dir() && (dot_git.join("HEAD").is_file() || dot_git.join("commondir").is_file()) {
+            let commondir_file = dot_git.join("commondir");
+            if let Ok(rel) = fs::read_to_string(&commondir_file) {
+                let rel_trimmed = rel.trim();
+                if !rel_trimmed.is_empty() {
+                    let p = PathBuf::from(rel_trimmed);
+                    let abs = if p.is_absolute() { p } else { dot_git.join(p) };
+                    if abs.is_dir() {
+                        return Some(canonical_path_buf(&abs));
+                    }
+                }
+            }
+            return Some(canonical_path_buf(&dot_git));
+        }
+        if meta.is_file() && meta.len() <= 8192 {
+            if let Ok(raw) = fs::read_to_string(&dot_git) {
+                if let Some(rest) = raw.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:")) {
+                    let gd_raw = rest.trim();
+                    if !gd_raw.is_empty() {
+                        let gd_p = PathBuf::from(gd_raw);
+                        let gd_abs = if gd_p.is_absolute() { gd_p } else { dir.join(gd_p) };
+                        if gd_abs.is_dir() {
+                            let commondir_file = gd_abs.join("commondir");
+                            if let Ok(rel) = fs::read_to_string(&commondir_file) {
+                                let rel_trimmed = rel.trim();
+                                if !rel_trimmed.is_empty() {
+                                    let cp = PathBuf::from(rel_trimmed);
+                                    let c_abs = if cp.is_absolute() { cp } else { gd_abs.join(cp) };
+                                    if c_abs.is_dir() {
+                                        return Some(canonical_path_buf(&c_abs));
+                                    }
+                                }
+                            }
+                            return Some(canonical_path_buf(&gd_abs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let out = Command::new("git")
         .current_dir(dir)
         .args(["rev-parse", "--git-common-dir"])
@@ -296,6 +341,29 @@ pub(super) fn contains_nested_git_metadata(dir: &Path) -> bool {
         }
     }
     false
+}
+
+pub(super) fn detect_default_branch_fast(common_dir: &Path, main_dir: &Path) -> Option<String> {
+    // Fast path: check loose branch refs directly before spawning `git rev-parse`.
+    for cand in ["main", "master"] {
+        if common_dir.join("refs").join("heads").join(cand).is_file() {
+            return Some(cand.into());
+        }
+    }
+    let packed_refs = common_dir.join("packed-refs");
+    if let Ok(meta) = fs::metadata(&packed_refs) {
+        if meta.is_file() && meta.len() <= 512 * 1024 {
+            if let Ok(text) = fs::read_to_string(&packed_refs) {
+                for cand in ["main", "master"] {
+                    let suffix = format!(" refs/heads/{cand}");
+                    if text.lines().any(|l| !l.starts_with('#') && l.trim_end().ends_with(&suffix)) {
+                        return Some(cand.into());
+                    }
+                }
+            }
+        }
+    }
+    detect_default_branch(main_dir)
 }
 
 pub(super) fn detect_default_branch(main_dir: &Path) -> Option<String> {

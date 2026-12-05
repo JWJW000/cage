@@ -285,8 +285,12 @@ pub(super) type DiffRx = std::sync::mpsc::Receiver<(String, Result<WorktreeDiffR
 pub(super) type RefreshRx = std::sync::mpsc::Receiver<CollectedState>;
 pub(super) type FastRefreshRx = std::sync::mpsc::Receiver<FastCollectedState>;
 pub(super) type ApprovalPollRx = std::sync::mpsc::Receiver<Vec<PendingApprovalRequest>>;
+pub(super) type ApprovalResolveTx = std::sync::mpsc::Sender<String>;
 pub(super) type ApprovalResolveRx = std::sync::mpsc::Receiver<String>;
+pub(super) type CheckpointActionTx = std::sync::mpsc::Sender<CheckpointActionResult>;
 pub(super) type CheckpointActionRx = std::sync::mpsc::Receiver<CheckpointActionResult>;
+
+const RESOLVED_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 
 pub(super) const FAST_REFRESH_INTERVAL: Duration = Duration::from_secs(6);
 pub(super) const SLOW_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -324,8 +328,11 @@ pub(super) struct AppState {
     pub(super) refresh_rx: Option<RefreshRx>,
     pub(super) fast_refresh_rx: Option<FastRefreshRx>,
     pub(super) approval_poll_rx: Option<ApprovalPollRx>,
-    pub(super) approval_resolve_rx: Option<ApprovalResolveRx>,
-    pub(super) ckpt_action_rx: Option<CheckpointActionRx>,
+    pub(super) approval_resolve_tx: ApprovalResolveTx,
+    pub(super) approval_resolve_rx: ApprovalResolveRx,
+    pub(super) ckpt_action_tx: CheckpointActionTx,
+    pub(super) ckpt_action_rx: CheckpointActionRx,
+    pub(super) recently_resolved_approvals: std::collections::HashMap<String, Instant>,
     pub(super) refreshing: bool,
     pub(super) last_refresh: Instant,
     pub(super) last_slow_refresh: Instant,
@@ -352,6 +359,8 @@ impl AppState {
 
     pub(super) fn from_parts(cwd: Option<PathBuf>, collected: CollectedState) -> Self {
         let now = Instant::now();
+        let (approval_resolve_tx, approval_resolve_rx) = std::sync::mpsc::channel();
+        let (ckpt_action_tx, ckpt_action_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             tab: Tab::Overview,
             snapshot: collected.snapshot,
@@ -383,8 +392,11 @@ impl AppState {
             refresh_rx: None,
             fast_refresh_rx: None,
             approval_poll_rx: None,
-            approval_resolve_rx: None,
-            ckpt_action_rx: None,
+            approval_resolve_tx,
+            approval_resolve_rx,
+            ckpt_action_tx,
+            ckpt_action_rx,
+            recently_resolved_approvals: std::collections::HashMap::new(),
             refreshing: false,
             last_refresh: now,
             last_slow_refresh: now,
@@ -422,30 +434,72 @@ impl AppState {
         }
     }
 
+    fn apply_pending_approvals(&mut self, next: Vec<PendingApprovalRequest>) -> bool {
+        let now = Instant::now();
+        self.recently_resolved_approvals
+            .retain(|_, ts| now.saturating_duration_since(*ts) < RESOLVED_SUPPRESS_TTL);
+        let filtered: Vec<PendingApprovalRequest> = next
+            .into_iter()
+            .filter(|r| !self.recently_resolved_approvals.contains_key(&r.request_id))
+            .collect();
+        let mut changed = false;
+        if let Some(ref modal) = self.approval_inspect_modal {
+            if !filtered.iter().any(|r| r.request_id == modal.request_id) {
+                self.approval_inspect_modal = None;
+                self.toast = "Approval request expired or already resolved.".into();
+                changed = true;
+            }
+        }
+        let prev_ids: Vec<&str> = self
+            .pending_approvals
+            .iter()
+            .map(|r| r.request_id.as_str())
+            .collect();
+        let next_ids: Vec<&str> = filtered.iter().map(|r| r.request_id.as_str()).collect();
+        if prev_ids != next_ids {
+            self.pending_approvals = filtered;
+            changed = true;
+        }
+        changed
+    }
+
     pub(super) fn poll_diff_rx(&mut self) -> bool {
-        let Some(ref rx) = self.diff_rx else {
-            return false;
+        let res = match self.diff_rx {
+            Some(ref rx) => rx.try_recv(),
+            None => return false,
         };
-        if let Ok((path, res)) = rx.try_recv() {
-            if let Some(ref mut modal) = self.diff_modal {
-                if modal.worktree_path == path {
-                    modal.loading = false;
-                    match res {
-                        Ok(rep) => {
-                            modal.report = Some(rep);
-                            modal.error = None;
-                        }
-                        Err(err) => {
-                            modal.report = None;
-                            modal.error = Some(err);
+        match res {
+            Ok((path, res)) => {
+                if let Some(ref mut modal) = self.diff_modal {
+                    if modal.worktree_path == path {
+                        modal.loading = false;
+                        match res {
+                            Ok(rep) => {
+                                modal.report = Some(rep);
+                                modal.error = None;
+                            }
+                            Err(err) => {
+                                modal.report = None;
+                                modal.error = Some(err);
+                            }
                         }
                     }
                 }
+                self.diff_rx = None;
+                true
             }
-            self.diff_rx = None;
-            return true;
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if let Some(ref mut modal) = self.diff_modal {
+                    if modal.loading {
+                        modal.loading = false;
+                        modal.error = Some("Background diff worker disconnected.".into());
+                    }
+                }
+                self.diff_rx = None;
+                true
+            }
         }
-        false
     }
 
     pub(super) fn trigger_async_refresh(&mut self, fresh: bool, manual: bool) {
@@ -484,51 +538,67 @@ impl AppState {
     pub(super) fn poll_refresh_rx(&mut self) -> bool {
         let mut changed = false;
         if let Some(ref rx) = self.refresh_rx {
-            if let Ok(collected) = rx.try_recv() {
-                self.snapshot = collected.snapshot;
-                self.sessions = collected.sessions;
-                self.attention_events = collected.attention_events;
-                self.pending_approvals = collected.pending_approvals;
-                self.worktrees = collected.worktrees;
-                self.orphans = collected.orphans;
-                self.quotas = collected.quotas;
-                self.cache_waste = collected.cache_waste;
-                self.tool_trace = collected.tool_trace;
-                self.doctor = collected.doctor;
-                self.checkpoints = collected.checkpoints;
-                self.refresh_rx = None;
-                self.refreshing = false;
-                let now = Instant::now();
-                self.last_refresh = now;
-                self.last_slow_refresh = now;
-                self.last_updated_local = Local::now().format("%H:%M:%S").to_string();
-                self.clamp_selections();
-                self.toast = format!("Updated {}", self.last_updated_local);
-                changed = true;
+            match rx.try_recv() {
+                Ok(collected) => {
+                    self.snapshot = collected.snapshot;
+                    self.sessions = collected.sessions;
+                    self.attention_events = collected.attention_events;
+                    self.apply_pending_approvals(collected.pending_approvals);
+                    self.worktrees = collected.worktrees;
+                    self.orphans = collected.orphans;
+                    self.quotas = collected.quotas;
+                    self.cache_waste = collected.cache_waste;
+                    self.tool_trace = collected.tool_trace;
+                    self.doctor = collected.doctor;
+                    self.checkpoints = collected.checkpoints;
+                    self.refresh_rx = None;
+                    self.refreshing = false;
+                    let now = Instant::now();
+                    self.last_refresh = now;
+                    self.last_slow_refresh = now;
+                    self.last_updated_local = Local::now().format("%H:%M:%S").to_string();
+                    self.clamp_selections();
+                    self.toast = format!("Updated {}", self.last_updated_local);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.refresh_rx = None;
+                    self.refreshing = false;
+                    self.toast = "Refresh interrupted.".into();
+                    changed = true;
+                }
             }
         }
         if let Some(ref rx) = self.fast_refresh_rx {
-            if let Ok(fast) = rx.try_recv() {
-                self.sessions = fast.sessions;
-                self.attention_events = fast.attention_events;
-                self.pending_approvals = fast.pending_approvals;
-                self.orphans = fast.orphans;
-                self.tool_trace = fast.tool_trace;
-                self.checkpoints = fast.checkpoints;
-                if let Some(ports) = fast.ports {
-                    self.snapshot.dev_port_count = ports.iter().filter(|p| p.is_dev).count();
-                    self.snapshot.total_dev_memory_bytes = ports
-                        .iter()
-                        .filter(|p| p.is_dev)
-                        .map(|p| p.memory_bytes)
-                        .sum();
-                    self.snapshot.ports = ports;
+            match rx.try_recv() {
+                Ok(fast) => {
+                    self.sessions = fast.sessions;
+                    self.attention_events = fast.attention_events;
+                    self.apply_pending_approvals(fast.pending_approvals);
+                    self.orphans = fast.orphans;
+                    self.tool_trace = fast.tool_trace;
+                    self.checkpoints = fast.checkpoints;
+                    if let Some(ports) = fast.ports {
+                        self.snapshot.dev_port_count = ports.iter().filter(|p| p.is_dev).count();
+                        self.snapshot.total_dev_memory_bytes = ports
+                            .iter()
+                            .filter(|p| p.is_dev)
+                            .map(|p| p.memory_bytes)
+                            .sum();
+                        self.snapshot.ports = ports;
+                    }
+                    self.fast_refresh_rx = None;
+                    self.last_refresh = Instant::now();
+                    self.last_updated_local = Local::now().format("%H:%M:%S").to_string();
+                    self.clamp_selections();
+                    changed = true;
                 }
-                self.fast_refresh_rx = None;
-                self.last_refresh = Instant::now();
-                self.last_updated_local = Local::now().format("%H:%M:%S").to_string();
-                self.clamp_selections();
-                changed = true;
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.fast_refresh_rx = None;
+                    changed = true;
+                }
             }
         }
         changed
@@ -537,19 +607,19 @@ impl AppState {
     pub(super) fn poll_approvals_async(&mut self) -> bool {
         let mut changed = false;
         if let Some(ref rx) = self.approval_poll_rx {
-            if let Ok(next) = rx.try_recv() {
-                let prev_ids: Vec<&str> = self
-                    .pending_approvals
-                    .iter()
-                    .map(|r| r.request_id.as_str())
-                    .collect();
-                let next_ids: Vec<&str> = next.iter().map(|r| r.request_id.as_str()).collect();
-                if prev_ids != next_ids {
-                    self.pending_approvals = next;
-                    changed = true;
+            match rx.try_recv() {
+                Ok(next) => {
+                    if self.apply_pending_approvals(next) {
+                        changed = true;
+                    }
+                    self.approval_poll_rx = None;
+                    self.last_approval_poll = Instant::now();
                 }
-                self.approval_poll_rx = None;
-                self.last_approval_poll = Instant::now();
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.approval_poll_rx = None;
+                    self.last_approval_poll = Instant::now();
+                }
             }
         } else if self.last_approval_poll.elapsed() >= APPROVAL_POLL_INTERVAL {
             let (tx, rx) = std::sync::mpsc::channel();
@@ -564,76 +634,86 @@ impl AppState {
     }
 
     pub(super) fn poll_approval_resolve_rx(&mut self) -> bool {
-        if let Some(ref rx) = self.approval_resolve_rx {
-            if let Ok(msg) = rx.try_recv() {
-                self.toast = msg;
-                self.approval_resolve_rx = None;
-                return true;
-            }
+        let mut changed = false;
+        while let Ok(msg) = self.approval_resolve_rx.try_recv() {
+            self.toast = msg;
+            changed = true;
         }
-        false
+        changed
     }
 
     pub(super) fn poll_ckpt_action_rx(&mut self) -> bool {
-        if let Some(ref rx) = self.ckpt_action_rx {
-            if let Ok(res) = rx.try_recv() {
-                match res {
-                    CheckpointActionResult::Created { toast, checkpoints } => {
-                        self.toast = toast;
-                        if let Some(list) = checkpoints {
-                            self.checkpoints = list;
-                            self.clamp_selections();
-                        }
+        let mut changed = false;
+        while let Ok(res) = self.ckpt_action_rx.try_recv() {
+            match res {
+                CheckpointActionResult::Created { toast, checkpoints } => {
+                    self.toast = toast;
+                    if let Some(list) = checkpoints {
+                        self.checkpoints = list;
+                        self.clamp_selections();
                     }
-                    CheckpointActionResult::Diff {
-                        checkpoint_id,
-                        result,
-                    } => {
-                        if let Some(ref mut modal) = self.checkpoint_diff_modal {
-                            if modal.checkpoint_id == checkpoint_id {
-                                modal.loading = false;
-                                match result {
-                                    Ok(rep) => {
-                                        modal.report = Some(rep);
-                                        modal.error = None;
-                                    }
-                                    Err(err) => {
-                                        modal.report = None;
-                                        modal.error = Some(err);
-                                    }
+                }
+                CheckpointActionResult::Diff {
+                    checkpoint_id,
+                    result,
+                } => {
+                    if let Some(ref mut modal) = self.checkpoint_diff_modal {
+                        if modal.checkpoint_id == checkpoint_id {
+                            modal.loading = false;
+                            match result {
+                                Ok(rep) => {
+                                    modal.report = Some(rep);
+                                    modal.error = None;
+                                }
+                                Err(err) => {
+                                    modal.report = None;
+                                    modal.error = Some(err);
                                 }
                             }
                         }
                     }
-                    CheckpointActionResult::Restored {
-                        toast,
-                        trigger_refresh,
-                    } => {
-                        self.toast = toast;
-                        if trigger_refresh {
-                            self.trigger_fast_refresh();
-                        }
-                    }
-                    CheckpointActionResult::Pruned { toast, checkpoints } => {
-                        self.toast = toast;
-                        if let Some(list) = checkpoints {
-                            self.checkpoints = list;
-                            self.clamp_selections();
-                        }
+                }
+                CheckpointActionResult::Restored {
+                    toast,
+                    trigger_refresh,
+                } => {
+                    self.toast = toast;
+                    if trigger_refresh {
+                        self.trigger_fast_refresh();
                     }
                 }
-                self.ckpt_action_rx = None;
-                return true;
+                CheckpointActionResult::Pruned { toast, checkpoints } => {
+                    self.toast = toast;
+                    if let Some(list) = checkpoints {
+                        self.checkpoints = list;
+                        self.clamp_selections();
+                    }
+                }
             }
+            changed = true;
         }
-        false
+        changed
     }
 
     pub(super) fn resolve_top_approval(&mut self, decision: ApprovalDecision) {
-        if self.pending_approvals.is_empty() {
+        let Some(top_id) = self.pending_approvals.first().map(|r| r.request_id.clone()) else {
             return;
-        }
-        let req = self.pending_approvals.remove(0);
+        };
+        self.resolve_approval_by_id(&top_id, decision);
+    }
+
+    pub(super) fn resolve_approval_by_id(&mut self, request_id: &str, decision: ApprovalDecision) {
+        let Some(pos) = self
+            .pending_approvals
+            .iter()
+            .position(|r| r.request_id == request_id)
+        else {
+            self.toast = "Approval request expired or already resolved.".into();
+            return;
+        };
+        let req = self.pending_approvals.remove(pos);
+        self.recently_resolved_approvals
+            .insert(req.request_id.clone(), Instant::now());
         if self
             .approval_inspect_modal
             .as_ref()
@@ -650,7 +730,7 @@ impl AppState {
         let req_id = req.request_id.clone();
         let tool_name = req.tool_name.clone();
         let agent = req.agent.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = self.approval_resolve_tx.clone();
         std::thread::spawn(move || {
             let reason = match decision {
                 ApprovalDecision::Allow => None,
@@ -668,7 +748,6 @@ impl AppState {
             };
             let _ = tx.send(msg);
         });
-        self.approval_resolve_rx = Some(rx);
     }
 
     pub(super) fn spawn_create_checkpoint(&mut self) {
@@ -677,7 +756,7 @@ impl AppState {
             return;
         };
         let dir = cwd.display().to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = self.ckpt_action_tx.clone();
         self.toast = "Creating shadow checkpoint...".into();
         std::thread::spawn(move || {
             let res = match create_checkpoint(&dir, Some("tui-manual"), Some("tui"), true) {
@@ -700,7 +779,6 @@ impl AppState {
             };
             let _ = tx.send(res);
         });
-        self.ckpt_action_rx = Some(rx);
     }
 
     pub(super) fn spawn_diff_checkpoint(&mut self) {
@@ -712,7 +790,7 @@ impl AppState {
         };
         let ckpt_id = ckpt.id.clone();
         let dir = cwd.display().to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = self.ckpt_action_tx.clone();
         self.checkpoint_diff_modal = Some(CheckpointDiffModalState {
             checkpoint_id: ckpt_id.clone(),
             report: None,
@@ -728,7 +806,6 @@ impl AppState {
                 result,
             });
         });
-        self.ckpt_action_rx = Some(rx);
     }
 
     pub(super) fn spawn_restore_checkpoint(&mut self, ckpt: CheckpointItem) {
@@ -737,7 +814,7 @@ impl AppState {
             return;
         };
         let dir = cwd.display().to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = self.ckpt_action_tx.clone();
         self.toast = format!("Restoring checkpoint {}...", ckpt.id);
         std::thread::spawn(move || {
             let res = match restore_checkpoint(&dir, &ckpt.id, &[], false) {
@@ -760,7 +837,6 @@ impl AppState {
             };
             let _ = tx.send(res);
         });
-        self.ckpt_action_rx = Some(rx);
     }
 
     pub(super) fn spawn_prune_checkpoints(&mut self, keep: usize) {
@@ -769,7 +845,7 @@ impl AppState {
             return;
         };
         let dir = cwd.display().to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = self.ckpt_action_tx.clone();
         self.toast = format!("Pruning checkpoints keeping newest {keep}...");
         std::thread::spawn(move || {
             let res = match prune_checkpoints(&dir, keep, false) {
@@ -791,7 +867,6 @@ impl AppState {
             };
             let _ = tx.send(res);
         });
-        self.ckpt_action_rx = Some(rx);
     }
 
     pub(super) fn open_selected_worktree_diff(&mut self) {

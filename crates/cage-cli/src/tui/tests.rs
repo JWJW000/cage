@@ -656,3 +656,59 @@ fn tui_v35_narrow_80x24_tabs_global_approval_strip_and_prune_confirm() {
     assert_eq!(app.snapshot.total_dev_memory_bytes, 0);
     assert!(app.snapshot.ports.is_empty());
 }
+
+#[test]
+fn tui_phase8_approval_modal_targets_exact_id_handles_disconnects_and_cjk_width() {
+    let now = Utc::now();
+    let req_a = PendingApprovalRequest {
+        request_id: "req-a".into(),
+        agent: "Claude".into(),
+        project: "proj-a".into(),
+        cwd: Some("/tmp/a".into()),
+        tool_name: "Bash".into(),
+        summary: "ls -la".into(),
+        rule_verdict: Some("warn".into()),
+        created_at: now,
+        expires_at: now + chrono::Duration::seconds(30),
+    };
+    let req_b = PendingApprovalRequest {
+        request_id: "req-b".into(),
+        agent: "Codex".into(),
+        project: "proj-b".into(),
+        cwd: Some("/tmp/b".into()),
+        tool_name: "Bash".into(),
+        summary: "terraform destroy".into(),
+        rule_verdict: Some("block".into()),
+        created_at: now,
+        expires_at: now + chrono::Duration::seconds(30),
+    };
+
+    let mut state = empty_collected_state();
+    state.pending_approvals = vec![req_a.clone()];
+    let mut app = AppState::from_parts(None, state);
+
+    // 1. Open inspector on req_a; simulate queue changing to [req_b] only
+    assert!(handle_key_event(&mut app, KeyCode::Char('v')).is_continue());
+    assert_eq!(
+        app.approval_inspect_modal.as_ref().map(|r| r.request_id.as_str()),
+        Some("req-a")
+    );
+    app.pending_approvals = vec![req_b.clone()];
+    // Pressing 'A' in inspector MUST NOT approve unseen req_b!
+    assert!(handle_key_event(&mut app, KeyCode::Char('A')).is_continue());
+    assert_eq!(app.pending_approvals.len(), 1);
+    assert_eq!(app.pending_approvals[0].request_id, "req-b");
+
+    // 2. Disconnected refresh channel clears refreshing flag instead of freezing forever
+    let (tx, rx) = std::sync::mpsc::channel::<CollectedState>();
+    drop(tx);
+    app.refresh_rx = Some(rx);
+    app.refreshing = true;
+    assert!(app.poll_refresh_rx());
+    assert!(!app.refreshing);
+    assert!(app.refresh_rx.is_none());
+
+    // 3. CJK double-width characters count display cells accurately in wrapped_line_count
+    let cjk_lines = vec![ratatui::text::Line::from("中文测试一行")]; // 6 CJK chars = 12 terminal cells
+    assert_eq!(super::modals::wrapped_line_count(&cjk_lines, 6), 2);
+}

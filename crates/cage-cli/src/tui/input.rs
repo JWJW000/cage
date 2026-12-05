@@ -215,15 +215,19 @@ pub(super) fn handle_key_event_with_mods(
     }
 
     // Modal live approval detail inspector
-    if app.approval_inspect_modal.is_some() {
+    if let Some(modal_req_id) = app
+        .approval_inspect_modal
+        .as_ref()
+        .map(|m| m.request_id.clone())
+    {
         match code {
             KeyCode::Char('A') | KeyCode::Char('y') | KeyCode::Char('Y') => {
                 app.approval_inspect_modal = None;
-                app.resolve_top_approval(ApprovalDecision::Allow);
+                app.resolve_approval_by_id(&modal_req_id, ApprovalDecision::Allow);
             }
             KeyCode::Char('D') | KeyCode::Char('n') | KeyCode::Char('N') => {
                 app.approval_inspect_modal = None;
-                app.resolve_top_approval(ApprovalDecision::Deny);
+                app.resolve_approval_by_id(&modal_req_id, ApprovalDecision::Deny);
             }
             KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('q') => {
                 app.approval_inspect_modal = None;

@@ -204,10 +204,7 @@ pub(super) fn wrapped_line_count(lines: &[Line], inner_width: u16) -> usize {
     let w = (inner_width.max(1)) as usize;
     lines
         .iter()
-        .map(|l| {
-            let len: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-            len.max(1).div_ceil(w)
-        })
+        .map(|l| l.width().max(1).div_ceil(w))
         .sum()
 }
 
@@ -248,7 +245,9 @@ pub(super) fn draw_checkpoint_diff_modal(f: &mut Frame, modal: &mut CheckpointDi
             }
         }
         let visual_lines = wrapped_line_count(&lines, inner_w);
-        let max_scroll = visual_lines.saturating_sub(inner_h.max(1)) as u16;
+        let max_scroll = visual_lines
+            .saturating_sub(inner_h.max(1))
+            .min(u16::MAX as usize) as u16;
         if modal.scroll > max_scroll {
             modal.scroll = max_scroll;
         }
@@ -448,7 +447,9 @@ pub(super) fn draw_diff_modal(f: &mut Frame, modal: &mut DiffModalState) {
             }
         }
         let visual_lines = wrapped_line_count(&lines, inner_w);
-        let max_scroll = visual_lines.saturating_sub(inner_h.max(1)) as u16;
+        let max_scroll = visual_lines
+            .saturating_sub(inner_h.max(1))
+            .min(u16::MAX as usize) as u16;
         if modal.scroll > max_scroll {
             modal.scroll = max_scroll;
         }

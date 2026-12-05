@@ -1,0 +1,302 @@
+use super::*;
+use std::collections::HashSet;
+    use std::io::Write;
+
+    #[test]
+    fn extracts_code_imports_clusters_and_god_nodes_deterministically() {
+        let root = std::env::temp_dir().join(format!("cage_graphify_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/core")).unwrap();
+        fs::create_dir_all(root.join("src/ui")).unwrap();
+
+        let files = [
+            (
+                "src/core/types.ts",
+                "// WHY: Shared canonical schema for all modules\nexport interface UserProfile { id: string; }\nexport type Role = 'admin' | 'user';\n",
+            ),
+            (
+                "src/core/store.ts",
+                "import { UserProfile } from './types';\nexport function loadProfile(): UserProfile { return { id: '1' }; }\n",
+            ),
+            (
+                "src/ui/Header.tsx",
+                "import { UserProfile } from '../core/types';\nimport { loadProfile } from '../core/store';\nexport function Header() { return loadProfile(); }\n",
+            ),
+            (
+                "src/ui/Sidebar.tsx",
+                "import { UserProfile } from '../core/types';\nexport function Sidebar() { return null; }\n",
+            ),
+        ];
+
+        let mut rel_paths = HashSet::new();
+        for (rel, body) in files {
+            let full = root.join(rel);
+            let mut f = fs::File::create(&full).unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            rel_paths.insert(rel.to_string());
+        }
+
+        let insights = analyze_code_architecture(&root, &rel_paths, &[]).expect("architecture insights");
+        assert_eq!(insights.files_parsed, 4);
+        assert!(insights.symbols_extracted >= 4);
+        assert!(insights.import_edges_count >= 4);
+        assert_eq!(insights.god_nodes[0].path, "src/core/types.ts");
+        assert_eq!(insights.god_nodes[0].in_degree, 3);
+        assert!(insights.god_nodes[0].undocumented);
+        assert_eq!(insights.inline_rationales.len(), 1);
+        assert_eq!(insights.inline_rationales[0].tag, "WHY");
+        assert!(!insights.communities.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_rust_grouped_workspace_imports_tsconfig_aliases_and_multihop_impact() {
+        let root = std::env::temp_dir().join(format!(
+            "cage_graphify_ws_impact_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("crates/core-lib/src")).unwrap();
+        fs::create_dir_all(root.join("crates/cli-app/src")).unwrap();
+        fs::create_dir_all(root.join("web/src/core")).unwrap();
+        fs::create_dir_all(root.join("web/src/pages")).unwrap();
+
+        let files = [
+            (
+                "crates/core-lib/Cargo.toml",
+                "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/core-lib/src/lib.rs",
+                "pub mod schema;\npub mod engine;\n",
+            ),
+            (
+                "crates/core-lib/src/schema.rs",
+                "pub struct CanonicalConfig { pub enabled: bool }\n",
+            ),
+            (
+                "crates/core-lib/src/engine.rs",
+                "use crate::{schema};\npub fn run_engine(_c: schema::CanonicalConfig) {}\n",
+            ),
+            (
+                "crates/cli-app/Cargo.toml",
+                "[package]\nname = \"cli-app\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/cli-app/src/main.rs",
+                "use core_lib::{engine};\npub fn main_entry() { engine::run_engine(core_lib::schema::CanonicalConfig { enabled: true }); }\n",
+            ),
+            (
+                "web/tsconfig.json",
+                "{\n  // path alias\n  \"compilerOptions\": {\n    \"baseUrl\": \".\",\n    \"paths\": { \"@core/*\": [\"src/core/*\"] },\n  }\n}\n",
+            ),
+            (
+                "web/src/core/api.ts",
+                "export function fetchStatus() { return true; }\n",
+            ),
+            (
+                "web/src/pages/Home.tsx",
+                "import { fetchStatus } from '@core/api';\nexport function Home() { return fetchStatus(); }\n",
+            ),
+            (
+                "AGENTS.md",
+                "# Rules\n- Always update `crates/core-lib/src/schema.rs` carefully.\n",
+            ),
+        ];
+
+        for (rel, body) in files {
+            let full = root.join(rel);
+            let mut f = fs::File::create(&full).unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+        }
+
+        let report =
+            trace_code_impact(&root.display().to_string(), "CanonicalConfig").expect("impact report");
+        assert_eq!(report.matched_files, vec!["crates/core-lib/src/schema.rs"]);
+        assert!(
+            report
+                .direct_dependents
+                .iter()
+                .any(|n| n.path == "crates/core-lib/src/engine.rs"),
+            "engine.rs should directly depend on schema.rs via grouped use crate::{{schema}}"
+        );
+        assert!(
+            report
+                .direct_dependents
+                .iter()
+                .any(|n| n.path == "crates/cli-app/src/main.rs")
+                || report
+                    .transitive_dependents
+                    .iter()
+                    .any(|n| n.path == "crates/cli-app/src/main.rs"),
+            "cli-app/src/main.rs should depend on schema.rs via workspace crate import"
+        );
+        assert!(
+            !report.related_facts.is_empty(),
+            "should link AGENTS.md fact mentioning schema.rs"
+        );
+
+        let web_report =
+            trace_code_impact(&root.display().to_string(), "web/src/core/api.ts").expect("web impact");
+        assert!(
+            web_report
+                .direct_dependents
+                .iter()
+                .any(|n| n.path == "web/src/pages/Home.tsx"),
+            "Home.tsx should resolve @core/api via tsconfig.json paths"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn analyzes_uncommitted_git_diff_blast_radius_and_stale_doc_hints() {
+        let root = std::env::temp_dir().join(format!("cage_git_diff_impact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Rules\n- Keep `src/core.rs` stable.\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/core.rs"), "pub fn core_api() -> u32 { 1 }\n").unwrap();
+        fs::write(
+            root.join("src/svc.rs"),
+            "use crate::core;\npub fn svc() -> u32 { core::core_api() }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/cli.rs"),
+            "use crate::svc;\npub fn run() -> u32 { svc::svc() }\n",
+        )
+        .unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@cage.local"]);
+        git(&["config", "user.name", "Cage Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Warm `MEMORY_DETAIL_CACHE` first, then modify `src/core.rs` without touching AGENTS.md:
+        // Previously this crashed with NotFound because CODE_GRAPH_CACHE was evicted without evicting MEMORY_DETAIL_CACHE (FM-6)!
+        let _ = crate::memory::inspect_project_memory(&root.display().to_string()).unwrap();
+        fs::write(root.join("src/core.rs"), "pub fn core_api() -> u32 { 2 }\n").unwrap();
+
+        let diff_rep = analyze_git_diff_impact(&root.display().to_string(), None).unwrap();
+        assert_eq!(diff_rep.changed_files.len(), 1);
+        assert_eq!(diff_rep.changed_files[0].path, "src/core.rs");
+        assert!(diff_rep.direct_dependents.iter().any(|n| n.path == "src/svc.rs"));
+        assert!(diff_rep.transitive_dependents.iter().any(|n| n.path == "src/cli.rs"));
+        assert!(!diff_rep.related_facts.is_empty());
+        assert!(diff_rep.stale_doc_hints.iter().any(|h| h.doc_path == "AGENTS.md"));
+
+        // Staged rename of `src/core.rs` -> `src/engine.rs`: AGENTS.md still cites `src/core.rs`, so broken-ref hint MUST mention `src/core.rs` (old_path), not `src/engine.rs`!
+        git(&["mv", "src/core.rs", "src/engine.rs"]);
+        let staged_rep =
+            analyze_git_diff_impact_with_options(&root.display().to_string(), None, true).unwrap();
+        assert!(
+            staged_rep
+                .stale_doc_hints
+                .iter()
+                .any(|h| h.reason.contains("src/core.rs")),
+            "expected broken-ref hint for renamed old_path src/core.rs, got: {:?}",
+            staged_rep.stale_doc_hints
+        );
+        // Finding 7: renamed src/core.rs -> src/engine.rs must STILL surface surviving importers src/svc.rs & src/cli.rs!
+        assert!(
+            staged_rep.direct_dependents.iter().any(|n| n.path == "src/svc.rs"),
+            "renamed old_path src/core.rs must preserve direct dependent src/svc.rs: {:?}",
+            staged_rep.direct_dependents
+        );
+        assert!(
+            staged_rep.transitive_dependents.iter().any(|n| n.path == "src/cli.rs"),
+            "renamed old_path src/core.rs must preserve transitive dependent src/cli.rs: {:?}",
+            staged_rep.transitive_dependents
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase7_hardens_graph_symlink_reads_dlp_and_deleted_god_node_impact() {
+        let base = std::env::temp_dir().join(format!("cage_graph_p7_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let fake_sk = format!("{}{}", "sk-ant-api03-", "GraphRationaleLeak9876543210abc");
+        fs::write(
+            root.join("src/types.ts"),
+            format!("// WHY: keep token {fake_sk} isolated in vault\nexport interface User {{ id: string }}\n"),
+        )
+        .unwrap();
+        for i in 1..=5 {
+            fs::write(
+                root.join(format!("src/mod{i}.ts")),
+                "import { User } from './types';\nexport const u: User = { id: '1' };\n",
+            )
+            .unwrap();
+        }
+        fs::write(
+            root.join("CLAUDE.local.md"),
+            format!("# Local Notes\n- Local debug key is {fake_sk}\n"),
+        )
+        .unwrap();
+
+        // Finding 4: symlinked source/config file outside repo MUST be ignored without reading
+        #[cfg(unix)]
+        {
+            let ext_secret = outside.join("secret.py");
+            fs::write(&ext_secret, "# WHY: external host secret LEAK_ME_OUTSIDE_REPO\ndef leak_fn(): pass\n").unwrap();
+            std::os::unix::fs::symlink(&ext_secret, root.join("src/escape.py")).unwrap();
+        }
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "test@cage.local"]);
+        git(&["config", "user.name", "Cage Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // Findings 4 & 6: symlinked external file excluded & GRAPH_REPORT.md redacts secrets from comments + local docs
+        let detail = crate::memory::inspect_project_memory(&root.display().to_string()).unwrap();
+        let md = render_graph_report_markdown(&detail);
+        assert!(
+            !md.contains("LEAK_ME_OUTSIDE_REPO"),
+            "symlinked external source leaked into GRAPH_REPORT.md"
+        );
+        assert!(
+            !md.contains("GraphRationaleLeak9876543210abc"),
+            "raw secret leaked into GRAPH_REPORT.md:\n{md}"
+        );
+
+        // Finding 7: deleting a God Node (`git rm src/types.ts`) MUST still report all 5 direct dependents & god_nodes_touched >= 1!
+        git(&["rm", "-q", "src/types.ts"]);
+        let del_rep = analyze_git_diff_impact_with_options(&root.display().to_string(), None, true).unwrap();
+        assert_eq!(del_rep.direct_dependents.len(), 5, "deleted God Node lost dependents: {del_rep:?}");
+        assert!(del_rep.god_nodes_touched >= 1, "deleted God Node must count as god_nodes_touched: {del_rep:?}");
+        assert!(
+            del_rep.overall_risk_level == "high" || del_rep.overall_risk_level == "medium",
+            "deleted God Node must not report low risk: {del_rep:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

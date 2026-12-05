@@ -1,11 +1,12 @@
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortEntry {
@@ -67,7 +68,8 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
             .with_memory()
             .with_cpu()
             .with_cmd(UpdateKind::Always)
-            .with_cwd(UpdateKind::Always);
+            .with_cwd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always);
         sys.refresh_processes_specifics(ProcessesToUpdate::Some(&target_pids), true, refresh);
     }
 
@@ -76,7 +78,7 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
 
     for ((port, pid), (lsof_name, address)) in dedup {
         let spid = Pid::from_u32(pid);
-        let (process_name, memory_bytes, cpu_percent, command, mut cwd) =
+        let (process_name, memory_bytes, cpu_percent, command, mut cwd, exe_is_system) =
             if let Some(proc_info) = sys.process(spid) {
                 let name = proc_info.name().to_string_lossy().into_owned();
                 let mem = proc_info.memory();
@@ -88,15 +90,17 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
                     .collect::<Vec<_>>()
                     .join(" ");
                 let c = proc_info.cwd().map(|p| p.to_string_lossy().into_owned());
+                let sys_exe = proc_info.exe().is_some_and(is_system_exe_path);
                 (
                     if name.is_empty() { lsof_name } else { name },
                     mem,
                     cpu,
                     cmd,
                     c,
+                    sys_exe,
                 )
             } else {
-                (lsof_name, 0, 0.0, String::new(), None)
+                (lsof_name, 0, 0.0, String::new(), None, false)
             };
 
         let (framework, is_dev) = classify_process(&process_name, &command, port);
@@ -105,7 +109,7 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
             continue;
         }
 
-        if cwd.is_none() {
+        if cwd.is_none() && !exe_is_system && !is_protected_system_process(&process_name) {
             cwd = cwd_cache
                 .entry(pid)
                 .or_insert_with(|| lookup_cwd_via_lsof(pid))
@@ -113,6 +117,7 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
         }
 
         let git_repo = cwd.as_deref().and_then(detect_git_repo_name);
+        let safe_command = sanitize_port_command(&command);
 
         results.push(PortEntry {
             port,
@@ -125,15 +130,48 @@ pub fn scan_ports(dev_only: bool) -> Result<Vec<PortEntry>> {
             cpu_percent,
             cwd,
             git_repo,
-            command: truncate_cmd(&command, 140),
+            command: safe_command,
         });
     }
 
     Ok(results)
 }
 
+fn sanitize_port_command(raw_cmd: &str) -> String {
+    let redacted = crate::guard::redact_secrets_in_text(raw_cmd);
+    truncate_cmd(&redacted, 140)
+}
+
+pub(crate) fn is_system_exe_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.starts_with("/system/")
+        || lower.starts_with("/usr/libexec/")
+        || lower.starts_with("/usr/sbin/")
+        || lower.starts_with("/sbin/")
+}
+
+fn is_self_or_cage_process(pid: u32, name: &str, cmd: &str, exe: Option<&Path>) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    let name_lower = name.trim().to_ascii_lowercase();
+    if matches!(name_lower.as_str(), "cage" | "cage-desktop") {
+        return true;
+    }
+    if let Some(exe_name) = exe
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+    {
+        if matches!(exe_name.as_str(), "cage" | "cage-desktop") {
+            return true;
+        }
+    }
+    let cmd_lower = cmd.to_ascii_lowercase();
+    cmd_lower.contains("cage.app/contents/macos/cage-desktop")
+}
+
 /// Safely terminate process(es) listening on `port`.
-/// Always blocks PID <= 1 and critical macOS system daemons unless `force` is true.
+/// Always blocks PID <= 1, cage itself, and critical macOS system daemons (unless `force` is true for non-cage system daemons).
 pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
     let entries: Vec<PortEntry> = scan_ports(false)?
         .into_iter()
@@ -146,13 +184,44 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         )));
     }
 
+    let refresh = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always);
+    let target_pids: Vec<Pid> = entries.iter().map(|e| Pid::from_u32(e.pid)).collect();
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&target_pids), true, refresh);
+
+    let mut target_meta: HashMap<u32, (Option<u64>, Option<PathBuf>, String)> = HashMap::new();
     for e in &entries {
-        if e.pid <= 1 || (!force && is_protected_system_process(&e.process_name)) {
+        let (start_time, exe, raw_cmd) = if let Some(p) = sys.process(Pid::from_u32(e.pid)) {
+            let cmd = p
+                .cmd()
+                .iter()
+                .map(|s| s.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" ");
+            (Some(p.start_time()), p.exe().map(Path::to_path_buf), cmd)
+        } else {
+            (None, None, e.command.clone())
+        };
+
+        if e.pid <= 1 || is_self_or_cage_process(e.pid, &e.process_name, &raw_cmd, exe.as_deref()) {
+            return Err(CageError::SafetyBlocked(format!(
+                "Refusing to kill protected process '{}' (PID {}) on port {}.",
+                e.process_name, e.pid, port
+            )));
+        }
+        if !force
+            && (is_protected_system_process(&e.process_name)
+                || exe.as_deref().is_some_and(is_system_exe_path))
+        {
             return Err(CageError::SafetyBlocked(format!(
                 "Refusing to kill protected process '{}' (PID {}) on port {}. Pass --force if you are certain.",
                 e.process_name, e.pid, port
             )));
         }
+
+        target_meta.insert(e.pid, (start_time, exe, raw_cmd));
     }
 
     if dry_run {
@@ -174,36 +243,65 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
     let mut used_sigkill = false;
 
     for e in &entries {
-        let pid_str = e.pid.to_string();
-        let term = Command::new("kill")
-            .args(["-TERM", &pid_str])
-            .status()
-            .map_err(|err| CageError::Command(format!("Failed to invoke kill: {err}")))?;
+        let expected_start = target_meta.get(&e.pid).and_then(|m| m.0);
+        if !pid_matches_identity(&mut sys, e.pid, expected_start, refresh) {
+            // Process exited or PID was already reused before we signaled it.
+            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
+                terminated.push(e.pid);
+            }
+            continue;
+        }
 
-        if !term.success() {
-            return Err(CageError::Command(format!(
-                "SIGTERM failed for PID {} (may require elevated permissions)",
-                e.pid
-            )));
+        match send_signal_to_pid(e.pid, SignalKind::Term) {
+            SignalOutcome::Sent => {}
+            SignalOutcome::NotFound => {
+                terminated.push(e.pid);
+                continue;
+            }
+            SignalOutcome::PermissionDenied => {
+                return Err(CageError::Command(format!(
+                    "SIGTERM failed for PID {} (permission denied; may require elevated permissions)",
+                    e.pid
+                )));
+            }
+            SignalOutcome::Failed(code) => {
+                return Err(CageError::Command(format!(
+                    "SIGTERM failed for PID {} (errno {code})",
+                    e.pid
+                )));
+            }
         }
 
         // Wait up to 800ms for graceful shutdown before escalating if --force.
         let mut exited = false;
         for _ in 0..8 {
             thread::sleep(Duration::from_millis(100));
-            if !is_pid_alive(e.pid) {
+            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
                 exited = true;
                 break;
             }
         }
 
-        if !exited && force {
-            let _ = Command::new("kill").args(["-KILL", &pid_str]).status();
-            used_sigkill = true;
-            thread::sleep(Duration::from_millis(100));
+        if !exited && force && pid_matches_identity(&mut sys, e.pid, expected_start, refresh) {
+            match send_signal_to_pid(e.pid, SignalKind::Kill) {
+                SignalOutcome::Sent => {
+                    used_sigkill = true;
+                    thread::sleep(Duration::from_millis(100));
+                }
+                SignalOutcome::NotFound => {
+                    exited = true;
+                }
+                SignalOutcome::PermissionDenied => {
+                    return Err(CageError::Command(format!(
+                        "SIGKILL failed for PID {} (permission denied)",
+                        e.pid
+                    )));
+                }
+                SignalOutcome::Failed(_) => {}
+            }
         }
 
-        if !is_pid_alive(e.pid) || exited {
+        if exited || !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
             terminated.push(e.pid);
         }
     }
@@ -236,12 +334,99 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
     })
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignalKind {
+    Probe,
+    Term,
+    Kill,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignalOutcome {
+    Sent,
+    NotFound,
+    PermissionDenied,
+    Failed(i32),
+}
+
+pub(crate) fn send_signal_to_pid(pid: u32, kind: SignalKind) -> SignalOutcome {
+    if pid <= 1 || pid > i32::MAX as u32 {
+        return SignalOutcome::PermissionDenied;
+    }
+    #[cfg(unix)]
+    {
+        let sig = match kind {
+            SignalKind::Probe => 0,
+            SignalKind::Term => libc::SIGTERM,
+            SignalKind::Kill => libc::SIGKILL,
+        };
+        let rc = unsafe { libc::kill(pid as libc::pid_t, sig) };
+        if rc == 0 {
+            return SignalOutcome::Sent;
+        }
+        let err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(-1);
+        match err {
+            libc::ESRCH => SignalOutcome::NotFound,
+            libc::EPERM => SignalOutcome::PermissionDenied,
+            other => SignalOutcome::Failed(other),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, kind);
+        SignalOutcome::Failed(-1)
+    }
+}
+
+fn pid_matches_identity(
+    sys: &mut System,
+    pid: u32,
+    expected_start: Option<u64>,
+    refresh: ProcessRefreshKind,
+) -> bool {
+    let spid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[spid]), true, refresh);
+    let Some(proc_info) = sys.process(spid) else {
+        return false;
+    };
+    if matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+        return false;
+    }
+    if let Some(exp) = expected_start {
+        if proc_info.start_time() != exp {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_pid_same_and_alive(
+    sys: &mut System,
+    pid: u32,
+    expected_start: Option<u64>,
+    refresh: ProcessRefreshKind,
+) -> bool {
+    let spid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[spid]), true, refresh);
+    match sys.process(spid) {
+        None => false,
+        Some(proc_info) => {
+            if matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+                return false;
+            }
+            if let Some(exp) = expected_start {
+                if proc_info.start_time() != exp {
+                    return false;
+                }
+            }
+            !matches!(
+                send_signal_to_pid(pid, SignalKind::Probe),
+                SignalOutcome::NotFound
+            )
+        }
+    }
 }
 
 pub fn is_protected_system_process(name: &str) -> bool {
@@ -263,22 +448,82 @@ pub fn is_protected_system_process(name: &str) -> bool {
     )
 }
 
-fn run_lsof_listen() -> Result<String> {
-    let output = Command::new("lsof")
-        .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
-        .output()
-        .map_err(|e| CageError::Command(format!("Failed to execute lsof: {e}")))?;
+fn lsof_binary() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/usr/sbin/lsof").is_file() {
+            return "/usr/sbin/lsof";
+        }
+    }
+    "lsof"
+}
 
-    // lsof exits 1 when no matching sockets exist; treat empty stdout cleanly.
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+fn run_command_stdout_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Result<String> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| CageError::Command(format!("Failed to execute {program}: {e}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let reader = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let mut limited = pipe.take(max_bytes as u64);
+            let _ = limited.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    let bytes = reader.join().unwrap_or_default();
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_lsof_listen() -> Result<String> {
+    run_command_stdout_bounded(
+        lsof_binary(),
+        &["-b", "-w", "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"],
+        Duration::from_secs(3),
+        4 * 1024 * 1024,
+    )
 }
 
 fn lookup_cwd_via_lsof(pid: u32) -> Option<String> {
-    let output = Command::new("lsof")
-        .args(["-a", "-d", "cwd", "-p", &pid.to_string(), "-Fn"])
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let pid_str = pid.to_string();
+    let stdout = run_command_stdout_bounded(
+        lsof_binary(),
+        &["-b", "-w", "-a", "-d", "cwd", "-p", &pid_str, "-Fn"],
+        Duration::from_millis(1500),
+        64 * 1024,
+    )
+    .ok()?;
     for line in stdout.lines() {
         if let Some(path) = line.strip_prefix('n') {
             if !path.is_empty() {
@@ -472,5 +717,38 @@ mod tests {
             classify_process("ControlCenter", "/System/Library/CoreServices/ControlCenter.app", 7000),
             ("macOS System".into(), false)
         );
+    }
+
+    #[test]
+    fn redacts_secrets_in_port_command_before_truncation() {
+        let token = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let raw = format!("node server.js --api-key={token} --port 3000");
+        let sanitized = sanitize_port_command(&raw);
+        assert!(
+            !sanitized.contains(&token) && !sanitized.contains("AbCdEfGhIjKlMnOpQrStUvWxYz"),
+            "port command must redact secret token before truncation: {sanitized}"
+        );
+        assert_ne!(sanitized, raw);
+    }
+
+    #[test]
+    fn protects_self_cage_and_system_exe_paths() {
+        assert!(is_self_or_cage_process(std::process::id(), "python3", "python3 app.py", None));
+        assert!(is_self_or_cage_process(99999, "cage", "/usr/local/bin/cage status", None));
+        assert!(is_self_or_cage_process(
+            99999,
+            "helper",
+            "/Applications/Cage.app/Contents/MacOS/cage-desktop",
+            Some(Path::new("/Applications/Cage.app/Contents/MacOS/cage-desktop")),
+        ));
+        assert!(is_system_exe_path(Path::new("/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter")));
+        assert!(is_system_exe_path(Path::new("/usr/libexec/rapportd")));
+        assert!(!is_system_exe_path(Path::new("/opt/homebrew/bin/node")));
+    }
+
+    #[test]
+    fn send_signal_rejects_pid_zero_and_one() {
+        assert_eq!(send_signal_to_pid(0, SignalKind::Probe), SignalOutcome::PermissionDenied);
+        assert_eq!(send_signal_to_pid(1, SignalKind::Term), SignalOutcome::PermissionDenied);
     }
 }

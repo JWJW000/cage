@@ -2,7 +2,7 @@ use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -286,6 +286,17 @@ pub fn scan_caches() -> CleanerReport {
             }
         }
     };
+    let canon_home = match fs::canonicalize(&home) {
+        Ok(h) => h,
+        Err(_) => {
+            return CleanerReport {
+                total_reclaimable_bytes: 0,
+                safe_reclaimable_bytes: 0,
+                categories: vec![],
+                items: vec![],
+            }
+        }
+    };
 
     let running = running_process_names();
 
@@ -295,7 +306,7 @@ pub fn scan_caches() -> CleanerReport {
         let handles: Vec<_> = CACHE_SPECS
             .iter()
             .map(|spec| {
-                let home_ref = &home;
+                let canon_home_ref = &canon_home;
                 let running_ref = &running;
                 s.spawn(move || {
                     let mut total_bytes = 0u64;
@@ -303,10 +314,9 @@ pub fn scan_caches() -> CleanerReport {
                     let mut existing_paths = Vec::new();
 
                     for rel in spec.rel_paths {
-                        let full = home_ref.join(rel);
-                        if full.exists() {
+                        if let Ok(Some(target)) = resolve_confined_cache_dir(canon_home_ref, rel) {
                             existing_paths.push(format!("~/{rel}"));
-                            let (b, f) = dir_size(&full);
+                            let (b, f) = dir_size(&target);
                             total_bytes = total_bytes.saturating_add(b);
                             total_files += f;
                         }
@@ -409,11 +419,14 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
                 cleaned_ids.push(spec.id.into());
                 continue;
             }
-            let before = dir_size(&home.join("Library/pnpm/store")).0;
+            let store_dir = resolve_confined_cache_dir(&canon_home, "Library/pnpm/store")
+                .ok()
+                .flatten();
+            let before = store_dir.as_deref().map(|p| dir_size(p).0).unwrap_or(0);
             let status = Command::new("pnpm").args(["store", "prune"]).status();
             match status {
                 Ok(s) if s.success() => {
-                    let after = dir_size(&home.join("Library/pnpm/store")).0;
+                    let after = store_dir.as_deref().map(|p| dir_size(p).0).unwrap_or(0);
                     freed_bytes += before.saturating_sub(after);
                     cleaned_ids.push(spec.id.into());
                 }
@@ -424,18 +437,14 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
 
         let mut spec_freed = 0u64;
         for rel in spec.rel_paths {
-            let target = home.join(rel);
-            if !target.exists() {
-                continue;
-            }
-            let canon = match fs::canonicalize(&target) {
-                Ok(c) => c,
-                Err(_) => continue,
+            let canon = match resolve_confined_cache_dir(&canon_home, rel) {
+                Ok(Some(c)) => c,
+                Ok(None) => continue,
+                Err(_) => {
+                    skipped.push(format!("{}（安全围栏拦截）", rel));
+                    continue;
+                }
             };
-            if !canon.starts_with(&canon_home) || is_blocked_path(&canon) {
-                skipped.push(format!("{}（安全围栏拦截）", rel));
-                continue;
-            }
 
             if spec.command_mode == Some("older_than_14d") {
                 spec_freed += clean_older_entries(&canon, 14, dry_run);
@@ -475,9 +484,97 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
     })
 }
 
+/// Walk every component from `canon_home` through `rel` using `symlink_metadata`,
+/// rejecting any symlink ancestor, symlink leaf, non-directory leaf, or blocked path.
+fn resolve_confined_cache_dir(
+    canon_home: &Path,
+    rel: &str,
+) -> std::result::Result<Option<PathBuf>, &'static str> {
+    let rel_path = Path::new(rel);
+    let mut cur = canon_home.to_path_buf();
+    let mut saw_component = false;
+
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                saw_component = true;
+                cur.push(seg);
+                let meta = match fs::symlink_metadata(&cur) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                    Err(_) => return Err("unreadable cache path"),
+                };
+                if meta.file_type().is_symlink() {
+                    return Err("symlink component rejected");
+                }
+                if !meta.file_type().is_dir() {
+                    return Err("non-directory component rejected");
+                }
+            }
+            _ => return Err("invalid relative path"),
+        }
+    }
+
+    if !saw_component {
+        return Err("empty relative path");
+    }
+
+    let canon = fs::canonicalize(&cur).map_err(|_| "canonicalize failed")?;
+    if canon == canon_home || !canon.starts_with(canon_home) || is_blocked_path(&canon) {
+        return Err("path escaped confinement or matched blocklist");
+    }
+    Ok(Some(canon))
+}
+
 fn is_blocked_path(path: &Path) -> bool {
-    let s = path.to_string_lossy();
-    BLOCKED_COMPONENTS.iter().any(|b| s.contains(b))
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    BLOCKED_COMPONENTS
+        .iter()
+        .any(|b| lower.contains(&b.to_ascii_lowercase()))
+}
+
+/// Recursively remove or dry-run a cache entry without following symlinks and
+/// enforcing `is_blocked_path` at every depth. Returns `(freed_bytes, fully_removed)`.
+fn clean_tree_safe(path: &Path, dry_run: bool) -> (u64, bool) {
+    if is_blocked_path(path) {
+        return (0, false);
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return (0, false),
+    };
+    if meta.file_type().is_symlink() {
+        return (0, false);
+    }
+    if !meta.is_dir() {
+        let sz = meta.len();
+        if dry_run {
+            return (sz, true);
+        }
+        return if fs::remove_file(path).is_ok() {
+            (sz, true)
+        } else {
+            (0, false)
+        };
+    }
+
+    let entries = match fs::read_dir(path) {
+        Ok(e) => e,
+        Err(_) => return (0, false),
+    };
+    let mut freed = 0u64;
+    let mut all_removed = true;
+    for entry in entries.flatten() {
+        let (child_freed, child_removed) = clean_tree_safe(&entry.path(), dry_run);
+        freed = freed.saturating_add(child_freed);
+        if !child_removed {
+            all_removed = false;
+        }
+    }
+    if all_removed && !dry_run && fs::remove_dir(path).is_err() {
+        return (freed, false);
+    }
+    (freed, all_removed)
 }
 
 fn clean_directory_contents(dir: &Path, dry_run: bool) -> u64 {
@@ -487,33 +584,8 @@ fn clean_directory_contents(dir: &Path, dry_run: bool) -> u64 {
         Err(_) => return 0,
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        if is_blocked_path(&p) {
-            continue;
-        }
-        // Never follow symlinks outside target
-        if let Ok(meta) = fs::symlink_metadata(&p) {
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            let sz = if meta.is_dir() {
-                dir_size(&p).0
-            } else {
-                meta.len()
-            };
-            if dry_run {
-                freed += sz;
-            } else {
-                let res = if meta.is_dir() {
-                    fs::remove_dir_all(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
-                if res.is_ok() {
-                    freed += sz;
-                }
-            }
-        }
+        let (sz, _) = clean_tree_safe(&entry.path(), dry_run);
+        freed = freed.saturating_add(sz);
     }
     freed
 }
@@ -545,33 +617,24 @@ fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
             if !is_old {
                 continue;
             }
-            let sz = if meta.is_dir() {
-                dir_size(&p).0
-            } else {
-                meta.len()
-            };
-            if dry_run {
-                freed += sz;
-            } else {
-                let res = if meta.is_dir() {
-                    fs::remove_dir_all(&p)
-                } else {
-                    fs::remove_file(&p)
-                };
-                if res.is_ok() {
-                    freed += sz;
-                }
-            }
+            let (sz, _) = clean_tree_safe(&p, dry_run);
+            freed = freed.saturating_add(sz);
         }
     }
     freed
 }
 
 pub(crate) fn dir_size(path: &Path) -> (u64, usize) {
+    if fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return (0, 0);
+    }
     let mut bytes = 0u64;
     let mut count = 0usize;
     for entry in WalkDir::new(path).follow_links(false).into_iter().flatten() {
-        if entry.file_type().is_file() {
+        if entry.file_type().is_file() && !is_blocked_path(entry.path()) {
             if let Ok(m) = entry.metadata() {
                 bytes = bytes.saturating_add(m.len());
                 count += 1;
@@ -599,7 +662,61 @@ mod tests {
         assert!(is_blocked_path(Path::new("/Users/dev/.ssh/id_ed25519")));
         assert!(is_blocked_path(Path::new("/Users/dev/.cargo/credentials.toml")));
         assert!(is_blocked_path(Path::new("/Users/dev/Library/Caches/com.anthropic.claudefordesktop/ShipIt")));
+        assert!(is_blocked_path(Path::new("/Users/dev/Library/Caches/com.anthropic.claudefordesktop/shipit")));
+        assert!(is_blocked_path(Path::new("/Users/dev/cache/SETTINGS.JSON")));
         assert!(!is_blocked_path(Path::new("/Users/dev/.cargo/registry/cache")));
+    }
+
+    #[test]
+    fn rejects_symlink_cache_root_and_intermediate_components() {
+        let base = std::env::temp_dir().join(format!("cage_cleaner_sym_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let docs = base.join("Documents");
+        fs::create_dir_all(&docs).unwrap();
+        fs::write(docs.join("important.txt"), b"keep").unwrap();
+        fs::create_dir_all(base.join(".claude")).unwrap();
+
+        #[cfg(unix)]
+        {
+            // Direct symlink leaf pointing inside $HOME (~/Documents)
+            std::os::unix::fs::symlink(&docs, base.join(".claude/cache")).unwrap();
+            let canon_home = fs::canonicalize(&base).unwrap();
+            assert!(
+                resolve_confined_cache_dir(&canon_home, ".claude/cache").is_err(),
+                "symlink cache root pointing into $HOME must be rejected"
+            );
+            assert_eq!(dir_size(&base.join(".claude/cache")), (0, 0));
+
+            // Intermediate symlink parent pointing inside $HOME
+            std::os::unix::fs::symlink(&docs, base.join(".codex")).unwrap();
+            fs::create_dir_all(docs.join("cache")).unwrap();
+            assert!(
+                resolve_confined_cache_dir(&canon_home, ".codex/cache").is_err(),
+                "intermediate symlink parent must be rejected"
+            );
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn preserves_nested_blocked_files_and_symlinks_during_clean() {
+        let dir = std::env::temp_dir().join(format!("cage_cleaner_nested_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("nested/sub")).unwrap();
+        fs::write(dir.join("nested/sub/junk.bin"), vec![1u8; 1024]).unwrap();
+        fs::write(dir.join("nested/sub/SETTINGS.JSON"), b"{\"keep\":true}").unwrap();
+
+        let dry = clean_directory_contents(&dir, true);
+        assert_eq!(dry, 1024);
+
+        let real = clean_directory_contents(&dir, false);
+        assert_eq!(real, 1024);
+        assert!(!dir.join("nested/sub/junk.bin").exists());
+        assert!(
+            dir.join("nested/sub/SETTINGS.JSON").exists(),
+            "nested case-variant blocked file must survive cleanup"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

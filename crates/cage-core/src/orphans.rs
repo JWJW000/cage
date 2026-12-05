@@ -1,10 +1,11 @@
+use crate::ports::{is_system_exe_path, send_signal_to_pid, SignalKind, SignalOutcome};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::process::Command;
+use std::path::Path;
 use std::thread;
 use std::time::Duration;
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OrphanProcess {
@@ -39,7 +40,75 @@ pub fn is_orphan_process_candidate(
     name: &str,
     cmd: &str,
 ) -> Option<&'static str> {
+    is_orphan_process_candidate_with_exe(pid, ppid, name, cmd, None)
+}
+
+fn is_explicit_mcp_binary_name(name: &str) -> bool {
+    name == "mcp"
+        || name == "fastmcp"
+        || name == "mcp-proxy"
+        || name.starts_with("mcp-")
+        || name.starts_with("mcp_")
+        || name.ends_with("-mcp")
+        || name.ends_with("_mcp")
+        || name.ends_with("-mcp-server")
+}
+
+fn is_script_or_pkg_runtime(name: &str) -> bool {
+    matches!(
+        name,
+        "node"
+            | "npx"
+            | "bun"
+            | "bunx"
+            | "deno"
+            | "python"
+            | "python3"
+            | "uv"
+            | "uvx"
+            | "pipx"
+            | "tsx"
+            | "ts-node"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "ruby"
+            | "perl"
+            | "java"
+            | "go"
+            | "codex"
+            | "claude"
+    ) || name.starts_with("python3.")
+        || name.starts_with("python2.")
+}
+
+fn has_explicit_mcp_arg(cmd_lower: &str) -> bool {
+    cmd_lower.contains("mcp-server")
+        || cmd_lower.contains("mcp_server")
+        || cmd_lower.contains("@modelcontextprotocol")
+        || cmd_lower.contains("modelcontextprotocol")
+        || cmd_lower.contains("fastmcp")
+        || cmd_lower.contains("mcp-proxy")
+}
+
+fn has_cli_flag(cmd_lower: &str, flag: &str) -> bool {
+    cmd_lower
+        .split_whitespace()
+        .any(|tok| tok == flag || tok.starts_with(&format!("{flag}=")))
+}
+
+fn is_orphan_process_candidate_with_exe(
+    pid: u32,
+    ppid: u32,
+    name: &str,
+    cmd: &str,
+    exe: Option<&Path>,
+) -> Option<&'static str> {
     if pid <= 1 || pid == std::process::id() || ppid != 1 {
+        return None;
+    }
+
+    if exe.is_some_and(is_system_exe_path) {
         return None;
     }
 
@@ -139,30 +208,39 @@ pub fn is_orphan_process_candidate(
         return None;
     }
 
-    let is_explicit_mcp = c.contains("mcp-server")
-        || c.contains("mcp_server")
-        || c.contains("@modelcontextprotocol")
-        || c.contains("modelcontextprotocol")
-        || c.contains("fastmcp")
-        || c.contains("mcp-proxy")
-        || n == "mcp"
-        || n.starts_with("mcp-")
-        || n.starts_with("mcp_")
-        || n.ends_with("-mcp")
-        || n.ends_with("_mcp")
-        || n.ends_with("-mcp-server");
+    let exe_lower = exe.map(|p| p.to_string_lossy().to_ascii_lowercase());
+    let argv0 = c.split_whitespace().next().unwrap_or("");
+    let exe_path_ref = exe_lower.as_deref().unwrap_or(argv0);
+    let exe_base = exe_path_ref.rsplit('/').next().unwrap_or(exe_path_ref);
 
-    // Protect active desktop GUI app main processes unless headless/MCP/language_server helper
-    if c.contains(".app/contents/macos/")
-        && !(n.contains("headless")
-            || c.contains("chrome-headless-shell")
-            || c.contains("--headless")
-            || c.contains("chromedriver")
-            || c.contains("language_server")
-            || is_explicit_mcp)
-    {
-        return None;
+    let is_explicit_mcp_bin =
+        is_explicit_mcp_binary_name(&n) || is_explicit_mcp_binary_name(exe_base);
+
+    // Protect active desktop GUI app main processes; never let arbitrary argv substrings
+    // (e.g. a workspace directory named "my-mcp-server") bypass .app/Contents/MacOS protection.
+    let is_app_bundle_exe = exe_path_ref.contains(".app/contents/macos/")
+        || (exe_lower.is_none() && c.contains(".app/contents/macos/"));
+    let is_framework_python_app = exe_path_ref.contains("python.app/contents/macos/python");
+
+    if is_app_bundle_exe && !is_framework_python_app {
+        let is_headless_app_helper = n.contains("headless")
+            || exe_base.contains("chrome-headless-shell")
+            || exe_base.contains("chromedriver")
+            || n.contains("language_server")
+            || exe_base.contains("language_server")
+            || is_explicit_mcp_bin
+            || ((n.contains("chrome")
+                || n.contains("chromium")
+                || exe_path_ref.contains("chromium")
+                || exe_path_ref.contains("ms-playwright"))
+                && has_cli_flag(&c, "--headless"));
+        if !is_headless_app_helper {
+            return None;
+        }
     }
+
+    let is_runtime = is_script_or_pkg_runtime(&n) || is_script_or_pkg_runtime(exe_base);
+    let is_explicit_mcp = is_explicit_mcp_bin || (is_runtime && has_explicit_mcp_arg(&c));
 
     if is_explicit_mcp {
         return Some("MCP Server");
@@ -206,6 +284,39 @@ fn format_cmd(proc_info: &sysinfo::Process) -> String {
         .join(" ")
 }
 
+fn sanitize_orphan_cmd(raw: &str) -> String {
+    let redacted = crate::guard::redact_secrets_in_text(raw);
+    const MAX_LEN: usize = 512;
+    if redacted.chars().count() <= MAX_LEN {
+        redacted
+    } else {
+        let mut s: String = redacted.chars().take(MAX_LEN - 1).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn is_owned_by_current_user(proc_info: &sysinfo::Process) -> bool {
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() };
+        if let Some(uid) = proc_info.user_id() {
+            return **uid == euid;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = proc_info;
+    true
+}
+
+fn orphan_refresh_kind() -> ProcessRefreshKind {
+    ProcessRefreshKind::nothing()
+        .with_memory()
+        .with_cmd(UpdateKind::Always)
+        .with_exe(UpdateKind::Always)
+        .with_user(UpdateKind::Always)
+}
+
 static ORPHANS_CACHE: crate::cache::SingleFlightTtlCache<Vec<OrphanProcess>> =
     crate::cache::SingleFlightTtlCache::new();
 
@@ -218,43 +329,111 @@ pub fn scan_orphan_processes_cached(ttl: Duration) -> Vec<OrphanProcess> {
     (*ORPHANS_CACHE.get_or_load(ttl, false, scan_orphan_processes)).clone()
 }
 
-pub fn scan_orphan_processes() -> Vec<OrphanProcess> {
+fn scan_orphan_processes_with_start_times() -> Vec<(OrphanProcess, u64)> {
     let mut sys = System::new();
-    let refresh = ProcessRefreshKind::nothing()
-        .with_memory()
-        .with_cmd(UpdateKind::Always);
+    let refresh = orphan_refresh_kind();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
 
     let mut orphans = Vec::new();
     for (pid, proc_info) in sys.processes() {
+        if !is_owned_by_current_user(proc_info) {
+            continue;
+        }
         let pid_u32 = pid.as_u32();
         let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
         let name = proc_info.name().to_string_lossy().into_owned();
-        let cmd = format_cmd(proc_info);
+        let raw_cmd = format_cmd(proc_info);
 
-        if let Some(category) = is_orphan_process_candidate(pid_u32, ppid, &name, &cmd) {
-            orphans.push(OrphanProcess {
-                pid: pid_u32,
-                ppid,
-                name,
-                cmd,
-                category: category.to_string(),
-                memory_kb: proc_info.memory() / 1024,
-                uptime_secs: proc_info.run_time(),
-            });
+        if let Some(category) =
+            is_orphan_process_candidate_with_exe(pid_u32, ppid, &name, &raw_cmd, proc_info.exe())
+        {
+            orphans.push((
+                OrphanProcess {
+                    pid: pid_u32,
+                    ppid,
+                    name,
+                    cmd: sanitize_orphan_cmd(&raw_cmd),
+                    category: category.to_string(),
+                    memory_kb: proc_info.memory() / 1024,
+                    uptime_secs: proc_info.run_time(),
+                },
+                proc_info.start_time(),
+            ));
         }
     }
 
-    orphans.sort_by(|a, b| b.memory_kb.cmp(&a.memory_kb).then_with(|| a.pid.cmp(&b.pid)));
+    orphans.sort_by(|(a, _), (b, _)| b.memory_kb.cmp(&a.memory_kb).then_with(|| a.pid.cmp(&b.pid)));
     orphans
 }
 
-fn is_pid_alive(pid: u32) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+pub fn scan_orphan_processes() -> Vec<OrphanProcess> {
+    scan_orphan_processes_with_start_times()
+        .into_iter()
+        .map(|(p, _)| p)
+        .collect()
+}
+
+fn verify_orphan_identity(
+    sys: &mut System,
+    pid: u32,
+    expected_start_time: u64,
+    refresh: ProcessRefreshKind,
+) -> std::result::Result<(), &'static str> {
+    let sys_pid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);
+    let Some(proc_info) = sys.process(sys_pid) else {
+        return Err("vanished before signal");
+    };
+    if matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+        return Err("vanished before signal");
+    }
+    if proc_info.start_time() != expected_start_time {
+        return Err("refused: PID recycled before signal");
+    }
+    if !is_owned_by_current_user(proc_info) {
+        return Err("refused: process owned by another user");
+    }
+    let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
+    let name = proc_info.name().to_string_lossy().into_owned();
+    let raw_cmd = format_cmd(proc_info);
+    if is_orphan_process_candidate_with_exe(pid, ppid, &name, &raw_cmd, proc_info.exe()).is_none() {
+        return Err("refused: process changed state");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetLiveness {
+    Alive,
+    Exited,
+    PermissionDenied,
+}
+
+fn check_target_liveness(
+    sys: &mut System,
+    pid: u32,
+    expected_start_time: u64,
+    refresh: ProcessRefreshKind,
+) -> TargetLiveness {
+    let sys_pid = Pid::from_u32(pid);
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);
+    match sys.process(sys_pid) {
+        None => TargetLiveness::Exited,
+        Some(proc_info) => {
+            if matches!(proc_info.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
+                return TargetLiveness::Exited;
+            }
+            if proc_info.start_time() != expected_start_time {
+                // Original target exited and kernel recycled the PID.
+                return TargetLiveness::Exited;
+            }
+            match send_signal_to_pid(pid, SignalKind::Probe) {
+                SignalOutcome::NotFound => TargetLiveness::Exited,
+                SignalOutcome::PermissionDenied => TargetLiveness::PermissionDenied,
+                SignalOutcome::Sent | SignalOutcome::Failed(_) => TargetLiveness::Alive,
+            }
+        }
+    }
 }
 
 pub fn cleanup_orphan_processes(
@@ -262,12 +441,10 @@ pub fn cleanup_orphan_processes(
     dry_run: bool,
 ) -> Result<OrphanCleanupResult> {
     let mut skipped: Vec<OrphanSkippedEntry> = Vec::new();
-    let targets: Vec<OrphanProcess>;
+    let targets_with_start: Vec<(OrphanProcess, u64)>;
     let inspected: usize;
 
-    let refresh = ProcessRefreshKind::nothing()
-        .with_memory()
-        .with_cmd(UpdateKind::Always);
+    let refresh = orphan_refresh_kind();
 
     if let Some(pid_list) = pids {
         let mut unique_pids = Vec::new();
@@ -298,31 +475,45 @@ pub fn cleanup_orphan_processes(
                 });
                 continue;
             };
+            if !is_owned_by_current_user(proc_info) {
+                skipped.push(OrphanSkippedEntry {
+                    pid,
+                    reason: "refused: process owned by another user".into(),
+                });
+                continue;
+            }
             let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
             let name = proc_info.name().to_string_lossy().into_owned();
-            let cmd = format_cmd(proc_info);
-            let Some(category) = is_orphan_process_candidate(pid, ppid, &name, &cmd) else {
+            let raw_cmd = format_cmd(proc_info);
+            let Some(category) =
+                is_orphan_process_candidate_with_exe(pid, ppid, &name, &raw_cmd, proc_info.exe())
+            else {
                 skipped.push(OrphanSkippedEntry {
                     pid,
                     reason: "refused: not an orphan process".into(),
                 });
                 continue;
             };
-            selected.push(OrphanProcess {
-                pid,
-                ppid,
-                name,
-                cmd,
-                category: category.to_string(),
-                memory_kb: proc_info.memory() / 1024,
-                uptime_secs: proc_info.run_time(),
-            });
+            selected.push((
+                OrphanProcess {
+                    pid,
+                    ppid,
+                    name,
+                    cmd: sanitize_orphan_cmd(&raw_cmd),
+                    category: category.to_string(),
+                    memory_kb: proc_info.memory() / 1024,
+                    uptime_secs: proc_info.run_time(),
+                },
+                proc_info.start_time(),
+            ));
         }
-        targets = selected;
+        targets_with_start = selected;
     } else {
-        targets = scan_orphan_processes();
-        inspected = targets.len();
+        targets_with_start = scan_orphan_processes_with_start_times();
+        inspected = targets_with_start.len();
     }
+
+    let targets: Vec<OrphanProcess> = targets_with_start.iter().map(|(p, _)| p.clone()).collect();
 
     if dry_run {
         let message = if targets.is_empty() {
@@ -342,52 +533,111 @@ pub fn cleanup_orphan_processes(
 
     let mut killed_pids = Vec::new();
     let mut sys = System::new();
-    for t in &targets {
-        // Re-verify right before signaling
-        let sys_pid = Pid::from_u32(t.pid);
-        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);
-        let Some(proc_info) = sys.process(sys_pid) else {
+    for (t, expected_start_time) in &targets_with_start {
+        if let Err(reason) = verify_orphan_identity(&mut sys, t.pid, *expected_start_time, refresh)
+        {
             skipped.push(OrphanSkippedEntry {
                 pid: t.pid,
-                reason: "vanished before signal".into(),
-            });
-            continue;
-        };
-        let ppid = proc_info.parent().map(|p| p.as_u32()).unwrap_or(0);
-        let name = proc_info.name().to_string_lossy().into_owned();
-        let cmd = format_cmd(proc_info);
-        if is_orphan_process_candidate(t.pid, ppid, &name, &cmd).is_none() {
-            skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
-                reason: "refused: process changed state".into(),
+                reason: reason.into(),
             });
             continue;
         }
 
-        let pid_str = t.pid.to_string();
-        let _ = Command::new("kill").args(["-TERM", &pid_str]).output();
+        match send_signal_to_pid(t.pid, SignalKind::Term) {
+            SignalOutcome::Sent => {}
+            SignalOutcome::NotFound => {
+                skipped.push(OrphanSkippedEntry {
+                    pid: t.pid,
+                    reason: "vanished before signal".into(),
+                });
+                continue;
+            }
+            SignalOutcome::PermissionDenied => {
+                skipped.push(OrphanSkippedEntry {
+                    pid: t.pid,
+                    reason: "refused: permission denied".into(),
+                });
+                continue;
+            }
+            SignalOutcome::Failed(code) => {
+                skipped.push(OrphanSkippedEntry {
+                    pid: t.pid,
+                    reason: format!("SIGTERM failed (errno {code})"),
+                });
+                continue;
+            }
+        }
 
-        let mut exited = false;
+        let mut liveness = TargetLiveness::Alive;
         for _ in 0..12 {
-            if !is_pid_alive(t.pid) {
-                exited = true;
+            liveness = check_target_liveness(&mut sys, t.pid, *expected_start_time, refresh);
+            if liveness != TargetLiveness::Alive {
                 break;
             }
             thread::sleep(Duration::from_millis(50));
         }
 
-        if !exited {
-            let _ = Command::new("kill").args(["-KILL", &pid_str]).output();
-            thread::sleep(Duration::from_millis(100));
-        }
-
-        if !is_pid_alive(t.pid) {
-            killed_pids.push(t.pid);
-        } else {
+        if liveness == TargetLiveness::PermissionDenied {
             skipped.push(OrphanSkippedEntry {
                 pid: t.pid,
-                reason: "process survived SIGKILL".into(),
+                reason: "refused: permission denied".into(),
             });
+            continue;
+        }
+
+        if liveness == TargetLiveness::Alive {
+            // Re-verify identity & start_time right before SIGKILL to defeat PID reuse races.
+            if let Err(reason) =
+                verify_orphan_identity(&mut sys, t.pid, *expected_start_time, refresh)
+            {
+                if reason == "vanished before signal"
+                    || reason == "refused: PID recycled before signal"
+                {
+                    killed_pids.push(t.pid);
+                } else {
+                    skipped.push(OrphanSkippedEntry {
+                        pid: t.pid,
+                        reason: reason.into(),
+                    });
+                }
+                continue;
+            }
+            match send_signal_to_pid(t.pid, SignalKind::Kill) {
+                SignalOutcome::Sent => {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                SignalOutcome::NotFound => {
+                    killed_pids.push(t.pid);
+                    continue;
+                }
+                SignalOutcome::PermissionDenied => {
+                    skipped.push(OrphanSkippedEntry {
+                        pid: t.pid,
+                        reason: "refused: permission denied".into(),
+                    });
+                    continue;
+                }
+                SignalOutcome::Failed(code) => {
+                    skipped.push(OrphanSkippedEntry {
+                        pid: t.pid,
+                        reason: format!("SIGKILL failed (errno {code})"),
+                    });
+                    continue;
+                }
+            }
+            liveness = check_target_liveness(&mut sys, t.pid, *expected_start_time, refresh);
+        }
+
+        match liveness {
+            TargetLiveness::Exited => killed_pids.push(t.pid),
+            TargetLiveness::PermissionDenied => skipped.push(OrphanSkippedEntry {
+                pid: t.pid,
+                reason: "refused: permission denied".into(),
+            }),
+            TargetLiveness::Alive => skipped.push(OrphanSkippedEntry {
+                pid: t.pid,
+                reason: "process survived SIGKILL".into(),
+            }),
         }
     }
 
@@ -547,6 +797,74 @@ mod tests {
             is_orphan_process_candidate(37111, 1, "mcp-proxy", "mcp-proxy --port 8080"),
             Some("MCP Server")
         );
+    }
+
+    #[test]
+    fn protects_gui_apps_and_non_runtimes_opening_mcp_named_paths() {
+        // GUI app whose argument mentions an mcp-server directory must NEVER be killed.
+        assert_eq!(
+            is_orphan_process_candidate_with_exe(
+                37201,
+                1,
+                "Cursor",
+                "/Applications/Cursor.app/Contents/MacOS/Cursor /Users/dev/my-mcp-server",
+                Some(Path::new("/Applications/Cursor.app/Contents/MacOS/Cursor")),
+            ),
+            None
+        );
+        assert_eq!(
+            is_orphan_process_candidate(
+                37202,
+                1,
+                "Cursor",
+                "/Applications/Cursor.app/Contents/MacOS/Cursor /Users/dev/fastmcp",
+            ),
+            None
+        );
+        // Non-runtime CLI tool inspecting an mcp-server file must not be classified as MCP Server.
+        assert_eq!(
+            is_orphan_process_candidate(
+                37203,
+                1,
+                "vim",
+                "vim /Users/dev/my-mcp-server/README.md",
+            ),
+            None
+        );
+        // System binary exe must always be rejected even if cmd looks suspicious.
+        assert_eq!(
+            is_orphan_process_candidate_with_exe(
+                37204,
+                1,
+                "python3",
+                "python3 mcp-server",
+                Some(Path::new("/usr/libexec/some-daemon")),
+            ),
+            None
+        );
+        // Framework Python.app runtime running an explicit mcp-server must still be detected.
+        assert_eq!(
+            is_orphan_process_candidate_with_exe(
+                37205,
+                1,
+                "Python",
+                "/opt/homebrew/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python -c mcp-server",
+                Some(Path::new(
+                    "/opt/homebrew/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python"
+                )),
+            ),
+            Some("MCP Server")
+        );
+    }
+
+    #[test]
+    fn redacts_and_truncates_orphan_cmd() {
+        let secret = format!("{}{}", "ghp_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
+        let long_pad = "x".repeat(700);
+        let raw = format!("node mcp-server --token={secret} --pad={long_pad}");
+        let out = sanitize_orphan_cmd(&raw);
+        assert!(!out.contains(&secret));
+        assert!(out.chars().count() <= 512);
     }
 
     #[test]

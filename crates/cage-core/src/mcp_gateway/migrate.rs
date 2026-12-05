@@ -1,0 +1,253 @@
+use super::catalog::{is_self_gateway_spec, source_priority};
+use super::{
+    default_gateway_vault_path, load_gateway_vault_at, save_gateway_vault_at, GatewayMigrateResult,
+};
+use crate::mcp::{list_mcp_server_specs_in, McpServerSpec};
+use crate::{CageError, Result};
+use chrono::Utc;
+use std::collections::HashSet;
+use std::path::Path;
+
+/// Migrate enabled direct MCP servers from a client config into Cage's private Gateway Vault
+/// (`~/.config/cage/gateway-upstreams.json`), losslessly disable them in the client config so
+/// cold-start tokens actually drop 85%+, and register `cage-gateway`. With `rollback == true`,
+/// restores the previously migrated servers back into the client config.
+pub fn migrate_client_to_gateway(
+    agent_id: &str,
+    dry_run: bool,
+    rollback: bool,
+) -> Result<GatewayMigrateResult> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位用户主目录".into()))?;
+    let vault_path = default_gateway_vault_path()
+        .ok_or_else(|| CageError::NotFound("无法定位 Gateway Vault 路径".into()))?;
+    migrate_client_to_gateway_in(&home, &vault_path, agent_id, dry_run, rollback)
+}
+
+pub(crate) fn migrate_client_to_gateway_in(
+    home: &Path,
+    vault_path: &Path,
+    agent_id: &str,
+    dry_run: bool,
+    rollback: bool,
+) -> Result<GatewayMigrateResult> {
+    let norm = agent_id.trim().to_ascii_lowercase();
+    let target_agents: Vec<&str> = if norm == "all" || norm.is_empty() {
+        vec!["claude", "codex", "cursor", "gemini", "opencode", "antigravity"]
+    } else {
+        vec![norm.as_str()]
+    };
+
+    let mut vault = load_gateway_vault_at(vault_path);
+    if vault.version == 0 {
+        vault.version = 1;
+    }
+
+    let mut migrated_servers = Vec::new();
+    let mut restored_servers = Vec::new();
+    let mut skipped_servers = Vec::new();
+    let mut gateway_registered = false;
+
+    if rollback {
+        for aid in &target_agents {
+            let Some((src_id, src_label, cfg_path, is_toml)) =
+                crate::mcp::resolve_source_in(home, aid)
+            else {
+                continue;
+            };
+            let Some(backed_up) = vault.client_backups.get(&src_id).cloned() else {
+                continue;
+            };
+            if !cfg_path.is_file() {
+                continue;
+            }
+            for name in &backed_up {
+                match crate::mcp::toggle_mcp_at_path_for_source(
+                    &cfg_path, &src_id, &src_label, is_toml, name, true, dry_run,
+                ) {
+                    Ok(_) => restored_servers.push(format!("{src_id}::{name}")),
+                    Err(_) => skipped_servers.push(format!("{src_id}::{name}")),
+                }
+            }
+            if !dry_run {
+                vault.client_backups.remove(&src_id);
+            }
+        }
+        if !dry_run {
+            let still_referenced: HashSet<String> = vault
+                .client_backups
+                .values()
+                .flat_map(|v| v.iter().map(|s| s.to_ascii_lowercase()))
+                .collect();
+            vault
+                .upstreams
+                .retain(|k, _| still_referenced.contains(&k.to_ascii_lowercase()));
+            vault.updated_at = Some(Utc::now());
+            save_gateway_vault_at(vault_path, &vault)?;
+        }
+        let msg = if restored_servers.is_empty() {
+            "未发现可回滚的网关迁移记录".to_string()
+        } else if dry_run {
+            format!("预演：将回滚恢复 {} 个直连 MCP 服务", restored_servers.len())
+        } else {
+            format!("已回滚恢复 {} 个直连 MCP 服务", restored_servers.len())
+        };
+        return Ok(GatewayMigrateResult {
+            agent_id: norm,
+            dry_run,
+            rollback: true,
+            migrated_servers,
+            restored_servers,
+            skipped_servers,
+            gateway_registered: false,
+            vault_path: vault_path.display().to_string(),
+            message: msg,
+        });
+    }
+
+    let all_specs = list_mcp_server_specs_in(Some(home), None);
+    for aid in &target_agents {
+        let Some((src_id, src_label, cfg_path, is_toml)) =
+            crate::mcp::resolve_source_in(home, aid)
+        else {
+            continue;
+        };
+        if !cfg_path.is_file() {
+            continue;
+        }
+        let client_specs: Vec<McpServerSpec> = all_specs
+            .iter()
+            .filter(|s| {
+                s.enabled
+                    && s.source_id.eq_ignore_ascii_case(&src_id)
+                    && !is_self_gateway_spec(s)
+                    && !s.name.eq_ignore_ascii_case("cage")
+            })
+            .cloned()
+            .collect();
+
+        let mut moved_for_client = vault
+            .client_backups
+            .get(&src_id)
+            .cloned()
+            .unwrap_or_default();
+
+        for spec in client_specs {
+            let name = spec.name.clone();
+            match crate::mcp::toggle_mcp_at_path_for_source(
+                &cfg_path, &src_id, &src_label, is_toml, &name, false, dry_run,
+            ) {
+                Ok(_) => {
+                    migrated_servers.push(format!("{src_id}::{name}"));
+                    if !dry_run {
+                        // Preserve higher-priority source_id (e.g. pinned `claude` over `cursor`)
+                        // so existing SHA-256 pins continue verifying cleanly across multi-client migration!
+                        let key = name.to_ascii_lowercase();
+                        let keep_existing = vault.upstreams.get(&key).is_some_and(|existing| {
+                            source_priority(&existing.source_id) < source_priority(&spec.source_id)
+                        });
+                        if !keep_existing {
+                            vault.upstreams.insert(key, spec);
+                        }
+                        if !moved_for_client.iter().any(|n| n == &name) {
+                            moved_for_client.push(name);
+                        }
+                    }
+                }
+                Err(_) => skipped_servers.push(format!("{src_id}::{name}")),
+            }
+        }
+        if !dry_run && !moved_for_client.is_empty() {
+            vault.client_backups.insert(src_id.clone(), moved_for_client);
+        }
+        if register_gateway_client_in(home, &src_id, dry_run).is_ok() {
+            gateway_registered = true;
+        }
+    }
+
+    if !dry_run {
+        vault.updated_at = Some(Utc::now());
+        save_gateway_vault_at(vault_path, &vault)?;
+    }
+
+    let msg = if migrated_servers.is_empty() {
+        if gateway_registered {
+            "客户端已接入 cage-gateway，无可迁移的直连 MCP 服务".to_string()
+        } else {
+            "未发现可迁移的直连 MCP 服务".to_string()
+        }
+    } else if dry_run {
+        format!(
+            "预演：将迁移 {} 个直连 MCP 至网关 Vault 并关闭直连加载",
+            migrated_servers.len()
+        )
+    } else {
+        format!(
+            "已迁移 {} 个直连 MCP 至网关 Vault 并启用按需代理",
+            migrated_servers.len()
+        )
+    };
+
+    Ok(GatewayMigrateResult {
+        agent_id: norm,
+        dry_run,
+        rollback: false,
+        migrated_servers,
+        restored_servers,
+        skipped_servers,
+        gateway_registered,
+        vault_path: vault_path.display().to_string(),
+        message: msg,
+    })
+}
+
+pub fn register_gateway_client(
+    agent_id: &str,
+    dry_run: bool,
+) -> Result<crate::mcp::McpActionResult> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位用户主目录".into()))?;
+    register_gateway_client_in(&home, agent_id, dry_run)
+}
+
+pub(crate) fn register_gateway_client_in(
+    home: &Path,
+    agent_id: &str,
+    dry_run: bool,
+) -> Result<crate::mcp::McpActionResult> {
+    crate::mcp::register_named_mcp_server_in(
+        home,
+        agent_id,
+        "cage-gateway",
+        &["mcp", "gateway"],
+        "Cage Lazy MCP Gateway",
+        dry_run,
+    )
+}
+
+pub fn register_gateway_multi(
+    agent_id: &str,
+    dry_run: bool,
+) -> Result<Vec<crate::mcp::McpActionResult>> {
+    let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法定位用户主目录".into()))?;
+    register_gateway_multi_in(&home, agent_id, dry_run)
+}
+
+pub(crate) fn register_gateway_multi_in(
+    home: &Path,
+    agent_id: &str,
+    dry_run: bool,
+) -> Result<Vec<crate::mcp::McpActionResult>> {
+    crate::mcp::register_named_mcp_multi_in(
+        home,
+        agent_id,
+        "cage-gateway",
+        &["mcp", "gateway"],
+        "Cage Lazy MCP Gateway",
+        dry_run,
+    )
+}
+
+pub fn get_mcp_gateway_clients_status() -> crate::mcp::CageMcpStatusOverview {
+    let home = dirs::home_dir();
+    crate::mcp::get_named_mcp_status_in(home.as_deref(), "cage-gateway")
+}
+

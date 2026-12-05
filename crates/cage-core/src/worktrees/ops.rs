@@ -21,10 +21,7 @@ pub fn commit_worktree(
     }
 
     if stage_all {
-        let add_out = Command::new("git")
-            .current_dir(&wt_canon)
-            .args(["add", "-A"])
-            .output()?;
+        let add_out = git_safe_cmd(&wt_canon).args(["add", "-A"]).output()?;
         if !add_out.status.success() {
             return Err(CageError::Command(format!(
                 "暂存工作区变更失败：{}",
@@ -37,11 +34,20 @@ pub fn commit_worktree(
         let report = crate::git_gate::run_pre_commit_gate(&wt_str, false)?;
         if !report.passed {
             if stage_all {
-                // Restore index cleanly so blocked commits don't leave everything staged behind.
-                let _ = Command::new("git")
-                    .current_dir(&wt_canon)
-                    .args(["reset", "--quiet"])
-                    .output();
+                // Restore index cleanly so blocked commits don't leave everything staged behind
+                // (including unborn-HEAD repos where `git reset` fails without HEAD).
+                let has_head = git_safe_cmd(&wt_canon)
+                    .args(["rev-parse", "--verify", "HEAD"])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if has_head {
+                    let _ = git_safe_cmd(&wt_canon).args(["reset", "--quiet"]).output();
+                } else {
+                    let _ = git_safe_cmd(&wt_canon)
+                        .args(["rm", "-r", "--cached", "--quiet", "--", "."])
+                        .output();
+                }
             }
             let reason = if report.blocked_reasons.is_empty() {
                 "预检未通过，已拦截提交".into()
@@ -81,8 +87,7 @@ pub fn commit_worktree(
     };
 
     // Check if there are staged changes
-    let has_staged = Command::new("git")
-        .current_dir(&wt_canon)
+    let has_staged = git_safe_cmd(&wt_canon)
         .args(["diff", "--cached", "--quiet"])
         .status()
         .map(|s| !s.success())
@@ -100,7 +105,7 @@ pub fn commit_worktree(
 
     let commit_out = Command::new("git")
         .current_dir(&wt_canon)
-        .args(["commit", "-m", msg])
+        .args(["-c", "core.fsmonitor=false", "commit", "-m", msg])
         .output()?;
     if !commit_out.status.success() {
         return Err(CageError::Command(format!(
@@ -109,8 +114,7 @@ pub fn commit_worktree(
         )));
     }
 
-    let sha_out = Command::new("git")
-        .current_dir(&wt_canon)
+    let sha_out = git_safe_cmd(&wt_canon)
         .args(["rev-parse", "--short", "HEAD"])
         .output()?;
     let commit_sha = if sha_out.status.success() {
@@ -151,12 +155,13 @@ pub(super) fn path_enters_git_metadata(wt_canon: &Path, resolved: &Path) -> bool
 pub(super) fn validate_worktree_relative_path(wt_canon: &Path, raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_start_matches("./").trim_end_matches('/');
     if trimmed.is_empty()
+        || trimmed.starts_with(':')
         || trimmed.contains('\0')
         || trimmed.contains('\r')
         || trimmed.contains('\n')
     {
         return Err(CageError::SafetyBlocked(
-            "文件路径不能为空或包含非法控制字符".into(),
+            "文件路径不能为空、不能以 Git 路径魔数 `:` 开头或包含非法控制字符".into(),
         ));
     }
     let rel = Path::new(trimmed);
@@ -289,8 +294,7 @@ pub fn discard_worktree_changes(
     .ok()
     .map(|r| r.checkpoint.id);
 
-    let has_head = Command::new("git")
-        .current_dir(&wt_canon)
+    let has_head = git_safe_cmd(&wt_canon)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .map(|o| o.status.success())
@@ -298,25 +302,21 @@ pub fn discard_worktree_changes(
 
     for rel in &validated {
         let in_head = has_head
-            && Command::new("git")
-                .current_dir(&wt_canon)
+            && git_safe_cmd(&wt_canon)
                 .args(["cat-file", "-e", &format!("HEAD:{rel}")])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
 
         if in_head {
-            let st = Command::new("git")
-                .current_dir(&wt_canon)
+            let st = git_safe_cmd(&wt_canon)
                 .args(["restore", "--source=HEAD", "--staged", "--worktree", "--", rel])
                 .status()?;
             if !st.success() {
-                let _ = Command::new("git")
-                    .current_dir(&wt_canon)
+                let _ = git_safe_cmd(&wt_canon)
                     .args(["reset", "-q", "HEAD", "--", rel])
                     .status();
-                let out = Command::new("git")
-                    .current_dir(&wt_canon)
+                let out = git_safe_cmd(&wt_canon)
                     .args(["checkout", "HEAD", "--", rel])
                     .output()?;
                 if !out.status.success() {
@@ -327,21 +327,18 @@ pub fn discard_worktree_changes(
                 }
             }
         } else {
-            let in_index = Command::new("git")
-                .current_dir(&wt_canon)
+            let in_index = git_safe_cmd(&wt_canon)
                 .args(["ls-files", "--error-unmatch", "--", rel])
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if in_index {
                 if has_head {
-                    let _ = Command::new("git")
-                        .current_dir(&wt_canon)
+                    let _ = git_safe_cmd(&wt_canon)
                         .args(["reset", "-q", "HEAD", "--", rel])
                         .output();
                 } else {
-                    let _ = Command::new("git")
-                        .current_dir(&wt_canon)
+                    let _ = git_safe_cmd(&wt_canon)
                         .args(["rm", "-f", "--cached", "--", rel])
                         .output();
                 }
@@ -359,8 +356,7 @@ pub fn discard_worktree_changes(
                             "拒绝整目录丢弃含嵌套 Git 仓库或工作区的目录：`{rel}`"
                         )));
                     }
-                    let clean_out = Command::new("git")
-                        .current_dir(&wt_canon)
+                    let clean_out = git_safe_cmd(&wt_canon)
                         .args(["clean", "-fd", "--", rel])
                         .output()?;
                     if !clean_out.status.success() {

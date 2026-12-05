@@ -37,7 +37,14 @@ pub(crate) fn is_secret_env_key_name(key: &str) -> bool {
         || up.starts_with("AUTH_")
         || up == "AUTHORIZATION"
         || up == "DATABASE_URL"
+        || up.ends_with("_DATABASE_URL")
         || up == "REDIS_URL"
+        || up.ends_with("_REDIS_URL")
+        || up == "DSN"
+        || up.ends_with("_DSN")
+        || up == "WEBHOOK_URL"
+        || up.ends_with("_WEBHOOK_URL")
+        || up.ends_with("_CONNECTION_STRING")
         || up.starts_with("AWS_")
         || up.starts_with("AZURE_")
         || up.starts_with("GCP_")
@@ -51,6 +58,25 @@ pub(crate) fn is_secret_env_key_name(key: &str) -> bool {
                 | "GH_TOKEN"
                 | "ANTHROPIC_API_KEY"
                 | "OPENAI_API_KEY"
+                | "ANTHROPIC_BASE_URL"
+                | "OPENAI_BASE_URL"
+                | "ANTHROPIC_CUSTOM_HEADERS"
+                | "LD_PRELOAD"
+                | "LD_LIBRARY_PATH"
+                | "DYLD_INSERT_LIBRARIES"
+                | "DYLD_LIBRARY_PATH"
+                | "DYLD_FRAMEWORK_PATH"
+                | "NODE_OPTIONS"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "PYTHONPATH"
+                | "PYTHONSTARTUP"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_EXEC_PATH"
+                | "CAGE_SKIP_HOOK"
+                | "CAGE_TOOL_TRACE_FILE"
                 | "CAGE_APPROVAL_SOCK"
                 | "CAGE_APPROVAL_ADMIN_SOCK"
                 | "CAGE_APPROVAL_ADMIN_TOKEN_FILE"

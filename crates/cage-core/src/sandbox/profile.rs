@@ -101,6 +101,7 @@ fn resolve_worktree_git_protected_paths(workspace: &Path) -> (bool, Vec<PathBuf>
             };
             extra.push(resolved_gd.join("hooks"));
             extra.push(resolved_gd.join("config"));
+            extra.push(resolved_gd.join("config.worktree"));
 
             let commondir_file = resolved_gd.join("commondir");
             if let Ok(mut cf) = fs::File::open(&commondir_file) {
@@ -116,6 +117,7 @@ fn resolve_worktree_git_protected_paths(workspace: &Path) -> (bool, Vec<PathBuf>
                     };
                     extra.push(resolved_cd.join("hooks"));
                     extra.push(resolved_cd.join("config"));
+                    extra.push(resolved_cd.join("config.worktree"));
                 }
             }
             break;
@@ -454,11 +456,11 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     );
     if profile != SandboxProfileKind::Workspace {
         push_unique_rel_paths(&mut denied_read_paths, home, &home_canon, &agent_auth_rels);
-        for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-            let s = sock.to_string();
-            if !denied_read_paths.contains(&s) {
-                denied_read_paths.push(s);
-            }
+    }
+    for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+        let s = sock.to_string();
+        if !denied_read_paths.contains(&s) {
+            denied_read_paths.push(s);
         }
     }
 
@@ -481,11 +483,59 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         &home_canon,
         &global_guardrail_write_rels,
     );
+    for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+        let s = sock.to_string();
+        if !denied_global_write_paths.contains(&s) {
+            denied_global_write_paths.push(s);
+        }
+    }
+    // Also kernel-deny custom approval admin socket / token file paths from host_env if set
+    for (env_k, env_v) in host_env {
+        if matches!(
+            env_k.as_str(),
+            "CAGE_APPROVAL_ADMIN_SOCK" | "CAGE_APPROVAL_ADMIN_TOKEN_FILE"
+        ) {
+            let trimmed = env_v.trim();
+            if trimmed.starts_with('/') {
+                for p in canonical_pair(Path::new(trimmed)) {
+                    if !denied_read_paths.contains(&p) {
+                        denied_read_paths.push(p.clone());
+                    }
+                    if !denied_global_write_paths.contains(&p) {
+                        denied_global_write_paths.push(p);
+                    }
+                }
+            }
+        }
+    }
     if profile != SandboxProfileKind::Workspace {
-        for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-            let s = sock.to_string();
-            if !denied_global_write_paths.contains(&s) {
-                denied_global_write_paths.push(s);
+        if let Some((_, ssh_sock)) = host_env.iter().find(|(k, _)| k == "SSH_AUTH_SOCK") {
+            let s = ssh_sock.trim();
+            if s.starts_with('/') {
+                let sp = Path::new(s);
+                for p in canonical_pair(sp) {
+                    if !denied_read_paths.contains(&p) {
+                        denied_read_paths.push(p.clone());
+                    }
+                    if !denied_global_write_paths.contains(&p) {
+                        denied_global_write_paths.push(p);
+                    }
+                }
+                if let Some(parent) = sp.parent() {
+                    let ps = parent.to_string_lossy();
+                    if ps.starts_with("/private/tmp/com.apple.launchd.")
+                        || ps.starts_with("/tmp/com.apple.launchd.")
+                    {
+                        for p in canonical_pair(parent) {
+                            if !denied_read_paths.contains(&p) {
+                                denied_read_paths.push(p.clone());
+                            }
+                            if !denied_global_write_paths.contains(&p) {
+                                denied_global_write_paths.push(p);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -552,10 +602,17 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             let ws_deny_rels = [
                 ".git/hooks",
                 ".git/config",
+                ".git/config.worktree",
                 ".claude/settings.json",
                 ".claude/settings.local.json",
+                ".codex/config.toml",
+                ".codex/hooks.json",
+                ".gemini/settings.json",
                 ".cursor/hooks.json",
+                ".cursor/mcp.json",
                 ".vscode/tasks.json",
+                ".vscode/settings.json",
+                ".vscode/mcp.json",
                 ".mcp.json",
             ];
             push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &ws_deny_rels);
@@ -614,21 +671,36 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         &mut denied_unix_sockets,
         home,
         &home_canon,
-        &[".config/cage/approval-admin.sock"],
+        &[".config/cage/approval-admin.sock", ".docker/run/docker.sock"],
     );
-    if profile != SandboxProfileKind::Workspace {
-        for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-            let s = sock.to_string();
-            if !denied_unix_sockets.contains(&s) {
-                denied_unix_sockets.push(s);
+    for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+        let s = sock.to_string();
+        if !denied_unix_sockets.contains(&s) {
+            denied_unix_sockets.push(s);
+        }
+    }
+    if let Some((_, admin_sock)) = host_env.iter().find(|(k, _)| k == "CAGE_APPROVAL_ADMIN_SOCK") {
+        let s = admin_sock.trim();
+        if s.starts_with('/') {
+            for p in canonical_pair(Path::new(s)) {
+                if !denied_unix_sockets.contains(&p) {
+                    denied_unix_sockets.push(p);
+                }
             }
         }
+    }
+    if matches!(
+        profile,
+        SandboxProfileKind::Offline | SandboxProfileKind::Review
+    ) {
         push_unique_rel_paths(
             &mut denied_unix_sockets,
             home,
             &home_canon,
-            &[".docker/run/docker.sock"],
+            &[".config/cage/approval.sock"],
         );
+    }
+    if profile != SandboxProfileKind::Workspace {
         if let Some((_, ssh_sock)) = host_env.iter().find(|(k, _)| k == "SSH_AUTH_SOCK") {
             let s = ssh_sock.trim();
             if s.starts_with('/') {

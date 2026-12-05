@@ -133,8 +133,7 @@ pub(super) fn ensure_valid_git_worktree(worktree_path: &str) -> Result<PathBuf> 
         )));
     }
     let canon = fs::canonicalize(raw)?;
-    let out = Command::new("git")
-        .current_dir(&canon)
+    let out = git_safe_cmd(&canon)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()?;
     if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
@@ -143,8 +142,7 @@ pub(super) fn ensure_valid_git_worktree(worktree_path: &str) -> Result<PathBuf> 
             canon.display()
         )));
     }
-    let top_out = Command::new("git")
-        .current_dir(&canon)
+    let top_out = git_safe_cmd(&canon)
         .args(["rev-parse", "--show-toplevel"])
         .output()?;
     let toplevel = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
@@ -158,8 +156,7 @@ pub(super) fn ensure_valid_git_worktree(worktree_path: &str) -> Result<PathBuf> 
 }
 
 pub(super) fn current_worktree_branch(wt_canon: &Path) -> String {
-    let out = Command::new("git")
-        .current_dir(wt_canon)
+    let out = git_safe_cmd(wt_canon)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output();
     match out {
@@ -207,8 +204,7 @@ pub fn inspect_worktree_diff(
         None => None,
     };
 
-    let has_head = Command::new("git")
-        .current_dir(&wt_canon)
+    let has_head = git_safe_cmd(&wt_canon)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .map(|o| o.status.success())
@@ -264,8 +260,7 @@ pub fn inspect_worktree_diff(
     }
 
     if validated_base.is_some() || has_head {
-        let ns_out = Command::new("git")
-            .current_dir(&wt_canon)
+        let ns_out = git_safe_cmd(&wt_canon)
             .args([
                 "diff",
                 "--name-status",
@@ -289,7 +284,7 @@ pub fn inspect_worktree_diff(
                 args.push(f);
             }
             args.extend(["--name-status", "-M", "-z", "--"]);
-            let ns_out = Command::new("git").current_dir(&wt_canon).args(&args).output()?;
+            let ns_out = git_safe_cmd(&wt_canon).args(&args).output()?;
             if ns_out.status.success() {
                 parse_diff_name_status_z(&ns_out.stdout, &mut tracked_entries, &mut seen_paths);
             }
@@ -298,8 +293,7 @@ pub fn inspect_worktree_diff(
 
     let mut untracked_files: Vec<String> = Vec::new();
     if include_untracked {
-        let u_out = Command::new("git")
-            .current_dir(&wt_canon)
+        let u_out = git_safe_cmd(&wt_canon)
             .args([
                 "ls-files",
                 "--others",
@@ -332,8 +326,7 @@ pub fn inspect_worktree_diff(
     for (status, rel_path) in tracked_entries.into_iter().take(MAX_DIFF_FILES) {
         let mut raw_patch = String::new();
         if validated_base.is_some() || has_head {
-            let out = Command::new("git")
-                .current_dir(&wt_canon)
+            let out = git_safe_cmd(&wt_canon)
                 .args([
                     "-c",
                     "core.quotePath=false",
@@ -349,8 +342,7 @@ pub fn inspect_worktree_diff(
                 .output()?;
             raw_patch = String::from_utf8_lossy(&out.stdout).into_owned();
         } else {
-            let out_cached = Command::new("git")
-                .current_dir(&wt_canon)
+            let out_cached = git_safe_cmd(&wt_canon)
                 .args([
                     "-c",
                     "core.quotePath=false",
@@ -364,8 +356,7 @@ pub fn inspect_worktree_diff(
                     &rel_path,
                 ])
                 .output()?;
-            let out_wt = Command::new("git")
-                .current_dir(&wt_canon)
+            let out_wt = git_safe_cmd(&wt_canon)
                 .args([
                     "-c",
                     "core.quotePath=false",

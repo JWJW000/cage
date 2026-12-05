@@ -61,9 +61,35 @@ pub(super) fn validate_branch_slug(raw: &str) -> Result<String> {
 
 fn ensure_git_info_exclude(common_dir: &Path, entries: &[&str]) -> Result<()> {
     let info_dir = common_dir.join("info");
-    fs::create_dir_all(&info_dir)?;
+    if let Ok(m) = fs::symlink_metadata(&info_dir) {
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝写入符号链接形态的 Git info 目录：{}",
+                info_dir.display()
+            )));
+        }
+    } else {
+        fs::create_dir(&info_dir)?;
+    }
     let exclude_path = info_dir.join("exclude");
-    let mut existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    let mut existing = match fs::symlink_metadata(&exclude_path) {
+        Ok(m) => {
+            if m.file_type().is_symlink() || !m.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝写入符号链接形态的 Git exclude 文件：{}",
+                    exclude_path.display()
+                )));
+            }
+            crate::system::read_file_capped_nofollow(&exclude_path, 256 * 1024).ok_or_else(|| {
+                CageError::SafetyBlocked(format!(
+                    "Git exclude 文件过大或不可读：{}",
+                    exclude_path.display()
+                ))
+            })?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(CageError::Io(e)),
+    };
     let existing_lines: HashSet<String> = existing
         .lines()
         .map(|l| l.trim().to_string())
@@ -81,7 +107,16 @@ fn ensure_git_info_exclude(common_dir: &Path, entries: &[&str]) -> Result<()> {
         }
     }
     if changed {
-        fs::write(&exclude_path, existing)?;
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&exclude_path)?;
+        f.write_all(existing.as_bytes())?;
     }
     Ok(())
 }
@@ -93,7 +128,7 @@ fn collect_worktreeinclude_candidates(main_repo: &Path) -> Vec<String> {
         ".envrc".to_string(),
     ];
     let inc_path = main_repo.join(".worktreeinclude");
-    let Ok(raw) = fs::read_to_string(&inc_path) else {
+    let Some(raw) = crate::system::read_file_capped_nofollow(&inc_path, 64 * 1024) else {
         return out;
     };
     for line in raw.lines() {
@@ -219,8 +254,7 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
 
     fs::create_dir_all(&wt_root)?;
 
-    let branch_exists = Command::new("git")
-        .current_dir(&main_repo_canon)
+    let branch_exists = git_safe_cmd(&main_repo_canon)
         .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
         .status()
         .map(|s| s.success())
@@ -228,18 +262,15 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
 
     let wt_path_str = wt_path.display().to_string();
     let add_out = if branch_exists {
-        Command::new("git")
-            .current_dir(&main_repo_canon)
+        git_safe_cmd(&main_repo_canon)
             .args(["worktree", "add", "--", &wt_path_str, &branch])
             .output()?
     } else if let Some(ref b_ref) = base_ref {
-        Command::new("git")
-            .current_dir(&main_repo_canon)
+        git_safe_cmd(&main_repo_canon)
             .args(["worktree", "add", "-b", &branch, "--", &wt_path_str, b_ref])
             .output()?
     } else {
-        Command::new("git")
-            .current_dir(&main_repo_canon)
+        git_safe_cmd(&main_repo_canon)
             .args(["worktree", "add", "-b", &branch, "--", &wt_path_str])
             .output()?
     };
@@ -284,20 +315,39 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
                 if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
                     continue;
                 }
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
+                crate::system::ensure_non_symlink_parent_dirs(&dst)?;
+                let Some(src_file) = crate::system::open_regular_nofollow(&src_canon) else {
+                    continue;
+                };
+                const MAX_COPY_ENV_BYTES: u64 = 4 * 1024 * 1024;
+                if src_file
+                    .metadata()
+                    .map(|m| m.len() > MAX_COPY_ENV_BYTES)
+                    .unwrap_or(true)
+                {
+                    continue;
                 }
-                fs::copy(&src_canon, &dst)?;
+                let mut dst_opts = fs::OpenOptions::new();
+                dst_opts.write(true).create_new(true);
                 #[cfg(unix)]
                 {
+                    use std::os::unix::fs::OpenOptionsExt;
                     let fname = Path::new(&dst_clean_rel)
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
-                    if fname.starts_with(".env") {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
-                    }
+                    let mode = if fname.starts_with(".env") { 0o600 } else { 0o644 };
+                    dst_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut dst_file = match dst_opts.open(&dst) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                use std::io::Read;
+                let mut limited_src = src_file.take(MAX_COPY_ENV_BYTES);
+                if std::io::copy(&mut limited_src, &mut dst_file).is_err() {
+                    let _ = fs::remove_file(&dst);
+                    continue;
                 }
                 copied_env_files.push(dst_clean_rel);
             }

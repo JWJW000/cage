@@ -307,11 +307,13 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
             continue;
         }
         let fresh_start = p.start_time();
-        if let Some(orig_start) = scanned_start {
-            if fresh_start != *orig_start {
-                already_gone.insert(e.pid);
-                continue;
-            }
+        let Some(orig_start) = scanned_start else {
+            already_gone.insert(e.pid);
+            continue;
+        };
+        if fresh_start != *orig_start {
+            already_gone.insert(e.pid);
+            continue;
         }
         let fresh_name = p.name().to_string_lossy().into_owned();
         let exe = p.exe().map(Path::to_path_buf);
@@ -379,8 +381,12 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         let Some(&expected_start) = target_start_times.get(&e.pid) else {
             continue;
         };
-        if !pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh) {
-            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
+        if !pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh)
+            || !pid_still_listening_on_port(e.pid, port)
+        {
+            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh)
+                || !pid_still_listening_on_port(e.pid, port)
+            {
                 terminated.push(e.pid);
             }
             continue;
@@ -419,6 +425,7 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         if !exited
             && force
             && pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh)
+            && pid_still_listening_on_port(e.pid, port)
         {
             match send_signal_to_pid(e.pid, SignalKind::Kill) {
                 SignalOutcome::Sent => {
@@ -476,6 +483,33 @@ pub(crate) enum SignalKind {
     Probe,
     Term,
     Kill,
+}
+
+fn pid_still_listening_on_port(pid: u32, port: u16) -> bool {
+    let Ok(out) = Command::new("lsof")
+        .args([
+            "-b",
+            "-w",
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            &format!("-iTCP:{port}"),
+            "-sTCP:LISTEN",
+            "-F",
+            "p",
+        ])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let want = format!("p{pid}");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .any(|l| l.trim() == want)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

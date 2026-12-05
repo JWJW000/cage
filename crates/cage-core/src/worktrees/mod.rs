@@ -114,13 +114,31 @@ pub(super) struct ParsedPorcelainWorktree {
     is_prunable: bool,
 }
 
+pub(super) fn git_safe_cmd(dir: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(dir)
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.pager=cat",
+        ]);
+    cmd
+}
+
 pub(super) fn canonical_path_buf(p: &Path) -> PathBuf {
     fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 fn resolve_commondir(git_dir: &Path) -> PathBuf {
     let commondir_file = git_dir.join("commondir");
-    if let Ok(rel) = fs::read_to_string(&commondir_file) {
+    if let Some(rel) = crate::system::read_file_capped_nofollow(&commondir_file, 8192) {
         let rel_trimmed = rel.trim();
         if !rel_trimmed.is_empty() {
             let p = PathBuf::from(rel_trimmed);
@@ -135,12 +153,15 @@ fn resolve_commondir(git_dir: &Path) -> PathBuf {
 
 pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     let dot_git = dir.join(".git");
-    if let Ok(meta) = fs::metadata(&dot_git) {
-        if meta.is_dir() && (dot_git.join("HEAD").is_file() || dot_git.join("commondir").is_file()) {
+    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && (dot_git.join("HEAD").is_file() || dot_git.join("commondir").is_file())
+        {
             return Some(resolve_commondir(&dot_git));
         }
-        if meta.is_file() && meta.len() <= 8192 {
-            if let Ok(raw) = fs::read_to_string(&dot_git) {
+        if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= 8192 {
+            if let Some(raw) = crate::system::read_file_capped_nofollow(&dot_git, 8192) {
                 if let Some(rest) = raw.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:")) {
                     let gd_raw = rest.trim();
                     if !gd_raw.is_empty() {
@@ -155,8 +176,7 @@ pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
         }
     }
 
-    let out = Command::new("git")
-        .current_dir(dir)
+    let out = git_safe_cmd(dir)
         .args(["rev-parse", "--git-common-dir"])
         .output()
         .ok()?;
@@ -173,8 +193,7 @@ pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
 }
 
 pub(super) fn list_porcelain_worktrees(repo_dir: &Path) -> Vec<ParsedPorcelainWorktree> {
-    let Ok(out) = Command::new("git")
-        .current_dir(repo_dir)
+    let Ok(out) = git_safe_cmd(repo_dir)
         .args(["-c", "core.quotePath=false", "worktree", "list", "--porcelain"])
         .output()
     else {
@@ -278,8 +297,7 @@ pub(super) fn parse_porcelain_z(stdout: &[u8], include_rename_old: bool) -> Vec<
 }
 
 pub(super) fn collect_dirty_files(wt_dir: &Path) -> Vec<String> {
-    let Ok(out) = Command::new("git")
-        .current_dir(wt_dir)
+    let Ok(out) = git_safe_cmd(wt_dir)
         .args(["status", "--porcelain=v1", "-z", "-unormal"])
         .output()
     else {
@@ -292,8 +310,7 @@ pub(super) fn collect_dirty_files(wt_dir: &Path) -> Vec<String> {
 }
 
 pub(super) fn collect_discard_targets(wt_dir: &Path) -> Vec<String> {
-    let Ok(out) = Command::new("git")
-        .current_dir(wt_dir)
+    let Ok(out) = git_safe_cmd(wt_dir)
         .args(["status", "--porcelain=v1", "-z", "-uall"])
         .output()
     else {
@@ -358,8 +375,7 @@ pub(super) fn detect_default_branch_fast(common_dir: &Path, main_dir: &Path) -> 
 
 fn detect_default_branch(main_dir: &Path) -> Option<String> {
     for cand in ["main", "master"] {
-        let ok = Command::new("git")
-            .current_dir(main_dir)
+        let ok = git_safe_cmd(main_dir)
             .args(["rev-parse", "--verify", "--quiet", cand])
             .output()
             .map(|o| o.status.success())
@@ -372,8 +388,7 @@ fn detect_default_branch(main_dir: &Path) -> Option<String> {
 }
 
 pub(super) fn is_head_merged_into(wt_dir: &Path, default_branch: &str) -> bool {
-    Command::new("git")
-        .current_dir(wt_dir)
+    git_safe_cmd(wt_dir)
         .args(["merge-base", "--is-ancestor", "HEAD", default_branch])
         .output()
         .map(|o| o.status.success())
@@ -381,8 +396,7 @@ pub(super) fn is_head_merged_into(wt_dir: &Path, default_branch: &str) -> bool {
 }
 
 pub(super) fn last_commit_epoch(wt_dir: &Path) -> Option<i64> {
-    let out = Command::new("git")
-        .current_dir(wt_dir)
+    let out = git_safe_cmd(wt_dir)
         .args(["log", "-1", "--format=%ct"])
         .output()
         .ok()?;

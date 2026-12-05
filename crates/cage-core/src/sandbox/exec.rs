@@ -78,15 +78,35 @@ pub fn run_sandboxed_command_with_options(
             },
         );
         let (mut filtered_env, _) = scrub_environment(&host_env, eff_env, &eff_pass_env);
-        // Never leak Cage approval admin/socket override env vars into sandboxed child processes.
+        // Never leak Cage approval admin/socket or hook-bypass override env vars into sandboxed children.
+        // In Offline/Review profiles, also strip inherited proxy vars (unless explicitly passed) so
+        // localhost proxy listeners cannot be abused as covert outbound network tunnels.
+        let strip_proxies = matches!(
+            eff_profile,
+            SandboxProfileKind::Offline | SandboxProfileKind::Review
+        );
         filtered_env.retain(|(k, _)| {
-            !matches!(
+            if matches!(
                 k.as_str(),
                 "CAGE_APPROVAL_SOCK"
                     | "CAGE_APPROVAL_ADMIN_SOCK"
                     | "CAGE_APPROVAL_ADMIN_TOKEN_FILE"
                     | "CAGE_APPROVAL_ADMIN_TOKEN"
-            )
+                    | "CAGE_SKIP_HOOK"
+                    | "CAGE_TOOL_TRACE_FILE"
+            ) {
+                return false;
+            }
+            if strip_proxies
+                && matches!(
+                    k.to_ascii_uppercase().as_str(),
+                    "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "FTP_PROXY"
+                )
+                && !eff_pass_env.iter().any(|p| p.trim() == k)
+            {
+                return false;
+            }
+            true
         });
 
         // Pass SBPL inline via `-p` so SIGINT/SIGTERM never leaves orphaned temp `.sb` files behind.

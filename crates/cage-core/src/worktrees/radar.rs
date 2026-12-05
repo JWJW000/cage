@@ -597,8 +597,7 @@ pub fn prune_worktree(
     }
 
     if !target_exists || wt.is_prunable {
-        let prune_out = Command::new("git")
-            .current_dir(&main_path)
+        let prune_out = git_safe_cmd(Path::new(&main_path))
             .args(["worktree", "prune"])
             .output()?;
         if !prune_out.status.success() {
@@ -619,20 +618,17 @@ pub fn prune_worktree(
     if force {
         args.push("--force");
     }
+    args.push("--");
     args.push(&target_str);
 
-    let out = Command::new("git")
-        .current_dir(&main_path)
-        .args(&args)
-        .output()?;
+    let out = git_safe_cmd(Path::new(&main_path)).args(&args).output()?;
     if !out.status.success() {
         return Err(CageError::Command(format!(
             "移除 worktree 失败：{}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let _ = Command::new("git")
-        .current_dir(&main_path)
+    let _ = git_safe_cmd(Path::new(&main_path))
         .args(["worktree", "prune"])
         .output();
 

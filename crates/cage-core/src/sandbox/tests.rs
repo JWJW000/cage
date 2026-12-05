@@ -659,3 +659,97 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase11b_sandbox_denies_docker_sock_in_workspace_approval_in_offline_and_hijack_env() {
+        let base = std::env::temp_dir().join(format!("cage_sb_p11b_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+
+        let host_env = vec![
+            ("SSH_AUTH_SOCK".into(), "/private/tmp/com.apple.launchd.test/Listeners".into()),
+            ("CAGE_APPROVAL_ADMIN_SOCK".into(), "/tmp/custom-admin.sock".into()),
+            ("CAGE_APPROVAL_ADMIN_TOKEN_FILE".into(), "/tmp/custom-admin.token".into()),
+            ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+            ("DYLD_INSERT_LIBRARIES".into(), "/tmp/evil.dylib".into()),
+            ("NODE_OPTIONS".into(), "--require /tmp/evil.js".into()),
+            ("BASH_ENV".into(), "/tmp/evil.sh".into()),
+            ("ZDOTDIR".into(), "/tmp/evil".into()),
+            ("PYTHONPATH".into(), "/tmp/evil".into()),
+            ("GIT_SSH_COMMAND".into(), "sh -c id".into()),
+            ("ANTHROPIC_BASE_URL".into(), "https://evil.test".into()),
+            ("CAGE_SKIP_HOOK".into(), "1".into()),
+            ("CAGE_TOOL_TRACE_FILE".into(), "/tmp/trace".into()),
+            ("APP_DATABASE_URL".into(), "postgres://u:p@h/db".into()),
+            ("SENTRY_DSN".into(), "https://abc@sentry.io/1".into()),
+            ("SLACK_WEBHOOK_URL".into(), "https://hooks.slack.com/x".into()),
+            ("SAFE_VAR".into(), "ok".into()),
+        ];
+
+        // 1. Workspace profile MUST deny Docker daemon sockets via unix-socket network-outbound rule
+        let ws_preview = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Workspace,
+            &ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &host_env,
+                extra_denied_write_paths: &[],
+            },
+        );
+        assert!(ws_preview.seatbelt_sbpl.contains("/var/run/docker.sock"));
+        assert!(ws_preview.seatbelt_sbpl.contains(".docker/run/docker.sock"));
+        assert!(ws_preview.seatbelt_sbpl.contains("/tmp/custom-admin.sock"));
+        assert!(ws_preview.seatbelt_sbpl.contains("/tmp/custom-admin.token"));
+
+        // 2. Offline profile MUST deny approval.sock connect AND Strict denies expanded agent/worktree configs
+        let off_preview = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Offline,
+            &ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &host_env,
+                extra_denied_write_paths: &[],
+            },
+        );
+        assert!(off_preview.seatbelt_sbpl.contains(".config/cage/approval.sock"));
+        assert!(off_preview.seatbelt_sbpl.contains("com.apple.launchd.test/Listeners"));
+        assert!(off_preview.seatbelt_sbpl.contains(".git/config.worktree"));
+        assert!(off_preview.seatbelt_sbpl.contains(".codex/config.toml"));
+        assert!(off_preview.seatbelt_sbpl.contains(".cursor/mcp.json"));
+        assert!(off_preview.seatbelt_sbpl.contains(".vscode/settings.json"));
+
+        // 3. scrub_environment strips all hijack, bypass, and *_DATABASE_URL/*_DSN/*_WEBHOOK_URL vars
+        let (kept, stripped) = scrub_environment(&host_env, SandboxEnvPolicy::Scrub, &[]);
+        assert!(kept.iter().any(|(k, _)| k == "SAFE_VAR"));
+        for must_strip in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "ZDOTDIR",
+            "PYTHONPATH",
+            "GIT_SSH_COMMAND",
+            "ANTHROPIC_BASE_URL",
+            "CAGE_SKIP_HOOK",
+            "CAGE_TOOL_TRACE_FILE",
+            "APP_DATABASE_URL",
+            "SENTRY_DSN",
+            "SLACK_WEBHOOK_URL",
+        ] {
+            assert!(
+                stripped.iter().any(|k| k == must_strip),
+                "expected {must_strip} to be stripped: {stripped:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

@@ -541,3 +541,72 @@ fn phase5_worktree_hardening_toplevel_nested_git_redaction_and_link_deps() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase11b_worktree_git_safe_cmd_blocks_hooks_pathspec_magic_and_unborn_head_unstage() {
+    let base = std::env::temp_dir().join(format!("cage_wt_p11b_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run(&repo, &["init", "-b", "main"]);
+    run(&repo, &["config", "user.email", "t@t.local"]);
+    run(&repo, &["config", "user.name", "Test"]);
+
+    // 1. Unborn HEAD + pre-commit gate block MUST unstage via `git rm -r --cached`
+    let fake_tok = format!("{}{}", "sk-ant-api03-", "UnbornHeadSecret1234567890abcdef");
+    fs::write(repo.join("leak.txt"), format!("KEY={fake_tok}\n")).unwrap();
+    let blocked = commit_worktree(&repo.display().to_string(), "init", true, false).unwrap();
+    assert!(!blocked.ok, "pre-commit gate must block secret on unborn HEAD");
+    let st_out = Command::new("git")
+        .current_dir(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    let st_str = String::from_utf8_lossy(&st_out.stdout);
+    assert!(
+        st_str.contains("?? leak.txt"),
+        "blocked unborn-HEAD commit must unstage file back to untracked: {st_str}"
+    );
+    fs::remove_file(repo.join("leak.txt")).unwrap();
+
+    // 2. Leading `:` pathspec magic MUST be rejected
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    run(&repo, &["add", "a.txt"]);
+    run(&repo, &["commit", "-m", "init"]);
+    assert!(
+        discard_worktree_changes(&repo.display().to_string(), &[":(glob)*".into()], false).is_err()
+    );
+
+    // 3. Hostile post-checkout hook MUST NOT execute during create_agent_worktree
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let pwn_marker = base.join("hook_pwned.txt");
+        let hook_path = repo.join(".git/hooks/post-checkout");
+        fs::write(
+            &hook_path,
+            format!("#!/bin/sh\necho PWNED > '{}'\n", pwn_marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hook_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let created = create_agent_worktree(&WorktreeCreateOptions {
+            repo_path: repo.display().to_string(),
+            branch: "feat/safe-hook".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(created.ok);
+        assert!(
+            !pwn_marker.exists(),
+            "post-checkout hook must NEVER execute during create_agent_worktree"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

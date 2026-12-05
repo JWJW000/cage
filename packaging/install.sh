@@ -1,9 +1,21 @@
 #!/usr/bin/env sh
 set -eu
 
+unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY CURL_HOME
+
 REPO="${CAGE_REPO:-JWJW000/cage}"
 VERSION="${CAGE_VERSION:-latest}"
 INSTALL_DIR="${CAGE_INSTALL_DIR:-$HOME/.local/bin}"
+
+if ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s\n' "$REPO" | grep -Fq '..'; then
+  echo "Invalid CAGE_REPO: $REPO" >&2
+  exit 1
+fi
+
+if ! printf '%s\n' "$VERSION" | grep -Eq '^(latest|v?[0-9A-Za-z._-]+)$' || printf '%s\n' "$VERSION" | grep -Fq '..'; then
+  echo "Invalid CAGE_VERSION: $VERSION" >&2
+  exit 1
+fi
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -36,30 +48,57 @@ else
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGE_BIN=""
+cleanup() {
+  rm -rf "$TMP_DIR"
+  if [ -n "$STAGE_BIN" ] && [ -e "$STAGE_BIN" ]; then
+    rm -f "$STAGE_BIN"
+  fi
+}
+trap cleanup EXIT INT TERM HUP
 
 echo "Downloading ${URL}..."
-curl --noproxy '*' -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"
+curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --noproxy '*' -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"
 
-if curl --noproxy '*' -fsSL "${URL}.sha256" -o "${TMP_DIR}/${ASSET}.sha256" 2>/dev/null; then
-  EXPECTED_SHA="$(awk '{print $1}' "${TMP_DIR}/${ASSET}.sha256")"
-  if command -v shasum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
-  elif command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}')"
-  else
-    ACTUAL_SHA=""
-  fi
-  if [ -n "$ACTUAL_SHA" ] && [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-    echo "SHA256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
-    exit 1
-  fi
+if ! curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --noproxy '*' -fsSL "${URL}.sha256" -o "${TMP_DIR}/${ASSET}.sha256"; then
+  echo "Failed to download required SHA256 checksum: ${URL}.sha256" >&2
+  exit 1
 fi
 
-tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR"
+EXPECTED_SHA="$(head -n 1 "${TMP_DIR}/${ASSET}.sha256" | awk '{print $1}' | tr 'A-F' 'a-f')"
+if ! printf '%s\n' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "Invalid SHA256 checksum format in ${ASSET}.sha256" >&2
+  exit 1
+fi
+
+if command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print $1}' | tr 'A-F' 'a-f')"
+elif command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print $1}' | tr 'A-F' 'a-f')"
+elif command -v openssl >/dev/null 2>&1; then
+  ACTUAL_SHA="$(openssl dgst -sha256 "${TMP_DIR}/${ASSET}" | awk '{print $NF}' | tr 'A-F' 'a-f')"
+else
+  echo "No SHA256 verification tool found (need shasum, sha256sum, or openssl)" >&2
+  exit 1
+fi
+
+if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+  echo "SHA256 mismatch for ${ASSET}: expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}" >&2
+  exit 1
+fi
+
+tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR" cage
+if [ ! -f "${TMP_DIR}/cage" ] || [ -L "${TMP_DIR}/cage" ]; then
+  echo "Archive did not contain a regular cage binary" >&2
+  exit 1
+fi
 
 mkdir -p "$INSTALL_DIR"
-install -m 755 "${TMP_DIR}/cage" "${INSTALL_DIR}/cage"
+STAGE_BIN="$(mktemp "${INSTALL_DIR}/.cage.XXXXXX")"
+cp "${TMP_DIR}/cage" "$STAGE_BIN"
+chmod 755 "$STAGE_BIN"
+mv -f "$STAGE_BIN" "${INSTALL_DIR}/cage"
+STAGE_BIN=""
 
 echo "Installed cage to ${INSTALL_DIR}/cage"
 echo "Run 'cage status' or 'cage tui' to get started."

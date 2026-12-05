@@ -13,9 +13,13 @@ cask "cage" do
   app "Cage.app"
   binary "#{appdir}/Cage.app/Contents/MacOS/cage"
 
+  uninstall quit:      "dev.cageapp.desktop",
+            launchctl: "dev.cageapp.desktop"
+
   zap trash: [
     "~/.config/cage",
     "~/Library/Application Support/dev.cageapp.desktop",
+    "~/Library/LaunchAgents/dev.cageapp.desktop.plist",
     "~/Library/Preferences/dev.cageapp.desktop.plist",
   ]
 end

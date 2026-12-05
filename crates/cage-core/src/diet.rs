@@ -170,65 +170,150 @@ fn should_skip_walk_dir(name: &str) -> bool {
     )
 }
 
-fn read_existing_ignore_patterns(root: &Path) -> HashSet<String> {
+const MAX_IGNORE_BYTES: u64 = 256 * 1024;
+
+fn open_and_read_confined_file(
+    path: &Path,
+    allowed_root_canon: &Path,
+    max_bytes: u64,
+) -> Option<(PathBuf, u64, String)> {
     use std::io::Read;
-    const MAX_IGNORE_BYTES: u64 = 256 * 1024;
-    let mut patterns = HashSet::new();
+    let canon = fs::canonicalize(path).ok()?;
+    if !canon.starts_with(allowed_root_canon) {
+        return None;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(&canon).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    if f.take(max_bytes + 1).read_to_end(&mut buf).is_err() || buf.len() as u64 > max_bytes {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    Some((canon, meta.len(), text))
+}
+
+fn read_existing_ignore_patterns(root: &Path) -> Vec<String> {
+    let mut patterns = Vec::new();
     let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     for file in [".claudeignore", ".cursorignore"] {
         let p = root.join(file);
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        let Some((_, _, raw)) = open_and_read_confined_file(&p, &root_canon, MAX_IGNORE_BYTES)
+        else {
             continue;
         };
-        if meta.file_type().is_symlink() {
-            let Ok(canon) = fs::canonicalize(&p) else {
-                continue;
-            };
-            if !canon.starts_with(&root_canon) {
-                continue;
-            }
-        }
-        let Ok(real_meta) = fs::metadata(&p) else {
-            continue;
-        };
-        if !real_meta.is_file() || real_meta.len() > MAX_IGNORE_BYTES {
-            continue;
-        }
-        let Ok(f) = fs::File::open(&p) else {
-            continue;
-        };
-        let mut raw = String::new();
-        if f.take(MAX_IGNORE_BYTES + 1)
-            .read_to_string(&mut raw)
-            .is_ok()
-            && raw.len() as u64 <= MAX_IGNORE_BYTES
-        {
-            for line in raw.lines() {
-                let t = line.trim();
-                if !t.is_empty() && !t.starts_with('#') {
-                    patterns.insert(t.trim_end_matches('/').to_string());
-                }
+        let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        for line in raw.lines() {
+            let t = line.trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                patterns.push(t.to_string());
             }
         }
     }
     patterns
 }
 
-fn pattern_matches_rel(pattern: &str, rel: &str) -> bool {
-    let p = pattern.trim().trim_start_matches("./").trim_end_matches('/');
+fn wildcard_glob_match(pat: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pat.split('*').collect();
+    if parts.len() == 1 {
+        return text == pat;
+    }
+    let last_idx = parts.len() - 1;
+    let mut rest = text;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            let Some(r) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = r;
+        } else if idx == last_idx {
+            if !rest.ends_with(part) {
+                return false;
+            }
+            rest = "";
+        } else if let Some(pos) = rest.find(part) {
+            rest = &rest[pos + part.len()..];
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+fn pattern_matches_rel_single(raw_pattern: &str, rel: &str) -> bool {
+    let mut p = raw_pattern.trim();
+    if let Some(unescaped) = p.strip_prefix("\\#") {
+        p = unescaped;
+        let full = format!("#{p}");
+        return pattern_matches_rel_core(&full, rel);
+    }
+    if let Some(unescaped) = p.strip_prefix("\\!") {
+        p = unescaped;
+        let full = format!("!{p}");
+        return pattern_matches_rel_core(&full, rel);
+    }
+    pattern_matches_rel_core(p, rel)
+}
+
+fn pattern_matches_rel_core(raw_pattern: &str, rel: &str) -> bool {
+    let rel = rel.trim_start_matches("./");
+    let p = raw_pattern
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/');
     if p.is_empty() {
         return false;
     }
-    if rel == p || rel.starts_with(&format!("{p}/")) {
-        return true;
+    if let Some(rest) = p.strip_prefix("**/") {
+        if pattern_matches_rel_core(rest, rel) {
+            return true;
+        }
+        for (idx, _) in rel.match_indices('/') {
+            let suffix = &rel[idx + 1..];
+            if pattern_matches_rel_core(rest, suffix) {
+                return true;
+            }
+        }
+        return false;
     }
-    if let Some(ext) = p.strip_prefix("*.") {
-        return rel.ends_with(&format!(".{ext}"));
+    if p.contains('*') {
+        if p.contains('/') {
+            return wildcard_glob_match(p, rel);
+        }
+        let fname = rel.rsplit('/').next().unwrap_or(rel);
+        return wildcard_glob_match(p, rel) || wildcard_glob_match(p, fname);
     }
-    if let Some(name) = p.strip_prefix("**/") {
-        return rel == name || rel.ends_with(&format!("/{name}"));
+    rel == p || rel.starts_with(&format!("{p}/"))
+}
+
+fn is_rel_ignored_by_patterns(patterns: &[String], rel: &str) -> bool {
+    let mut ignored = false;
+    for pat in patterns {
+        let trimmed = pat.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(neg) = trimmed.strip_prefix('!') {
+            if pattern_matches_rel_single(neg, rel) {
+                ignored = false;
+            }
+        } else if pattern_matches_rel_single(trimmed, rel) {
+            ignored = true;
+        }
     }
-    false
+    ignored
 }
 
 fn suggest_ignore_pattern_for_rel(rel: &str) -> String {
@@ -492,14 +577,19 @@ pub fn analyze_context_diet_for_agent(
         )));
     }
     let home = dirs::home_dir();
-    let mut rep = analyze_context_diet_with_mcp(&root, home.as_deref(), true)?;
+    let (mut rep, inst_owners) = analyze_context_diet_with_mcp_and_owners(&root, home.as_deref(), true)?;
     if let Some(af) = agent_filter
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty() && s != "all")
     {
         if let Some(bd) = rep.by_agent.iter().find(|b| b.agent_id == af).cloned() {
-            rep.instruction_files
-                .retain(|f| instruction_owner_agents(&f.relative_path).contains(&af.as_str()));
+            rep.instruction_files = rep
+                .instruction_files
+                .into_iter()
+                .zip(inst_owners)
+                .filter(|(_, owners)| owners.contains(&af.as_str()))
+                .map(|(f, _)| f)
+                .collect();
             rep.heavy_mcp_servers
                 .retain(|m| mcp_source_to_agent(&m.source_id) == Some(af.as_str()));
             rep.instruction_tokens = bd.instruction_tokens;
@@ -528,44 +618,60 @@ pub fn analyze_context_diet_for_agent(
     Ok(rep)
 }
 
+#[cfg(test)]
 fn analyze_context_diet_with_mcp(
     root: &Path,
     home: Option<&Path>,
     include_global_mcp: bool,
 ) -> Result<ContextDietReport> {
+    analyze_context_diet_with_mcp_and_owners(root, home, include_global_mcp).map(|(r, _)| r)
+}
+
+fn analyze_context_diet_with_mcp_and_owners(
+    root: &Path,
+    home: Option<&Path>,
+    include_global_mcp: bool,
+) -> Result<(ContextDietReport, Vec<Vec<&'static str>>)> {
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let home_canon = home.map(|h| fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
     let mut instruction_files: Vec<DietInstructionFile> = Vec::new();
+    let mut instruction_owners: Vec<Vec<&'static str>> = Vec::new();
+    let mut canon_to_inst_idx: HashMap<PathBuf, usize> = HashMap::new();
     let mut seen_canon_paths: HashSet<PathBuf> = HashSet::new();
     let mut normalized_hashes: HashMap<String, String> = HashMap::new();
 
     let mut inspect_instruction = |path: &Path, rel: String, scope: &str| {
-        let Ok(meta) = fs::symlink_metadata(path) else {
+        let allowed_root = if scope == "global" {
+            match home_canon.as_deref() {
+                Some(hc) => hc,
+                None => return,
+            }
+        } else {
+            root_canon.as_path()
+        };
+        let Ok(canon) = fs::canonicalize(path) else {
             return;
         };
-        if meta.file_type().is_symlink() {
-            let Ok(canon) = fs::canonicalize(path) else {
-                return;
-            };
-            // Containment check: repo instruction symlinks MUST stay inside `root`
-            if scope == "repo" && !canon.starts_with(root) {
-                return;
-            }
-            if !seen_canon_paths.insert(canon) {
-                return;
-            }
-        } else if let Ok(canon) = fs::canonicalize(path) {
-            if !seen_canon_paths.insert(canon) {
-                return;
-            }
-        }
-        let Ok(real_meta) = fs::metadata(path) else {
-            return;
-        };
-        if !real_meta.is_file() || real_meta.len() > MAX_INSTRUCTION_READ_BYTES {
+        if !canon.starts_with(allowed_root) {
             return;
         }
-        let Ok(text) = fs::read_to_string(path) else {
+        let owners = instruction_owner_agents(&rel);
+        if let Some(&idx) = canon_to_inst_idx.get(&canon) {
+            // Merge owner agents across symlinked duplicates (e.g. CLAUDE.md -> AGENTS.md)
+            // so per-agent breakdowns never zero out one agent depending on WalkDir order!
+            for &ag in owners {
+                if !instruction_owners[idx].contains(&ag) {
+                    instruction_owners[idx].push(ag);
+                }
+            }
+            return;
+        }
+        let Some((_, byte_len, text)) =
+            open_and_read_confined_file(&canon, allowed_root, MAX_INSTRUCTION_READ_BYTES)
+        else {
             return;
         };
+        seen_canon_paths.insert(canon.clone());
         let lines = text.lines().count();
         let tokens_est = estimate_text_tokens(&text);
         let norm = normalize_for_dedup(&text);
@@ -580,12 +686,15 @@ fn analyze_context_diet_with_mcp(
         } else {
             None
         };
+        let idx = instruction_files.len();
+        canon_to_inst_idx.insert(canon, idx);
+        instruction_owners.push(owners.to_vec());
         instruction_files.push(DietInstructionFile {
             path: path.display().to_string(),
             relative_path: rel,
             scope: scope.into(),
             lines,
-            bytes: real_meta.len(),
+            bytes: byte_len,
             tokens_est,
             over_budget: lines > 200 || tokens_est > 2_500,
             duplicate_of,
@@ -634,9 +743,7 @@ fn analyze_context_diet_with_mcp(
         }
         if let Ok(meta) = entry.metadata() {
             if meta.len() >= LARGE_FILE_THRESHOLD_BYTES {
-                let already_ignored = existing_ignores
-                    .iter()
-                    .any(|p| pattern_matches_rel(p, &rel));
+                let already_ignored = is_rel_ignored_by_patterns(&existing_ignores, &rel);
                 large_files.push(DietLargeFile {
                     suggested_pattern: suggest_ignore_pattern_for_rel(&rel),
                     relative_path: rel,
@@ -679,16 +786,34 @@ fn analyze_context_diet_with_mcp(
         }
     }
 
-    instruction_files.sort_by_key(|f| std::cmp::Reverse(f.tokens_est));
+    // Sort instruction_files and instruction_owners together by tokens_est descending
+    let mut paired_inst: Vec<(DietInstructionFile, Vec<&'static str>)> = instruction_files
+        .into_iter()
+        .zip(instruction_owners)
+        .collect();
+    paired_inst.sort_by_key(|(f, _)| std::cmp::Reverse(f.tokens_est));
+    let (instruction_files, instruction_owners): (Vec<_>, Vec<_>) = paired_inst.into_iter().unzip();
+
     // Sort unignored large files first so gitignored build artifacts never evict real unignored bloat!
     large_files.sort_by_key(|f| (f.already_ignored, std::cmp::Reverse(f.bytes)));
     large_files.truncate(12);
 
+    let existing_ignore_keys: HashSet<String> = existing_ignores
+        .iter()
+        .filter(|p| !p.starts_with('!'))
+        .map(|p| p.trim().trim_start_matches("./").trim_end_matches('/').to_string())
+        .collect();
     let mut suggested_claudeignore_patterns: Vec<String> = Vec::new();
     let mut seen_pat: HashSet<String> = HashSet::new();
     for lf in &large_files {
+        let key = lf
+            .suggested_pattern
+            .trim()
+            .trim_start_matches("./")
+            .trim_end_matches('/')
+            .to_string();
         if !lf.already_ignored
-            && !existing_ignores.contains(lf.suggested_pattern.trim_end_matches('/'))
+            && !existing_ignore_keys.contains(&key)
             && seen_pat.insert(lf.suggested_pattern.clone())
         {
             suggested_claudeignore_patterns.push(lf.suggested_pattern.clone());
@@ -773,12 +898,14 @@ fn analyze_context_diet_with_mcp(
     .map(|(aid, name)| {
         let inst_tok: usize = instruction_files
             .iter()
-            .filter(|f| instruction_owner_agents(&f.relative_path).contains(&aid))
-            .map(|f| f.tokens_est)
+            .zip(instruction_owners.iter())
+            .filter(|(_, owners)| owners.contains(&aid))
+            .map(|(f, _)| f.tokens_est)
             .sum();
         let has_over = instruction_files
             .iter()
-            .any(|f| f.over_budget && instruction_owner_agents(&f.relative_path).contains(&aid));
+            .zip(instruction_owners.iter())
+            .any(|(f, owners)| f.over_budget && owners.contains(&aid));
         let raw_mcp_tok = *agent_mcp_tokens.get(aid).unwrap_or(&0);
         let eff_mcp_tok = if aid == "claude" && tool_search_enabled {
             (raw_mcp_tok as f64 * 0.30).round() as usize
@@ -818,33 +945,38 @@ fn analyze_context_diet_with_mcp(
         &suggested_claudeignore_patterns,
     );
 
-    Ok(ContextDietReport {
-        generated_at: Utc::now(),
-        project_path: root.display().to_string(),
-        cold_start_tokens_total,
-        instruction_tokens,
-        mcp_schema_tokens,
-        mcp_raw_tokens,
-        skills_tokens,
-        context_window_tokens: CONTEXT_WINDOW_TOKENS,
-        context_budget_pct,
-        grade,
-        tool_search_enabled,
-        instruction_files,
-        heavy_mcp_servers,
-        large_unignored_files: large_files,
-        suggested_claudeignore_patterns,
-        recommendations,
-        by_agent,
-    })
+    Ok((
+        ContextDietReport {
+            generated_at: Utc::now(),
+            project_path: root.display().to_string(),
+            cold_start_tokens_total,
+            instruction_tokens,
+            mcp_schema_tokens,
+            mcp_raw_tokens,
+            skills_tokens,
+            context_window_tokens: CONTEXT_WINDOW_TOKENS,
+            context_budget_pct,
+            grade,
+            tool_search_enabled,
+            instruction_files,
+            heavy_mcp_servers,
+            large_unignored_files: large_files,
+            suggested_claudeignore_patterns,
+            recommendations,
+            by_agent,
+        },
+        instruction_owners,
+    ))
 }
 
-/// Safely append sanitized ignore patterns into `<project_path>/.claudeignore`.
+/// Safely append sanitized ignore patterns into `<project_path>/.claudeignore` using
+/// `O_NOFOLLOW` bounded read and atomic temp-file rename.
 pub fn apply_claudeignore_diet(
     project_path: &str,
     patterns: &[String],
     dry_run: bool,
 ) -> Result<ClaudeIgnoreApplyResult> {
+    use std::io::{Read, Write};
     let root = fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
     if !root.is_dir() {
         return Err(CageError::NotFound(format!(
@@ -854,28 +986,67 @@ pub fn apply_claudeignore_diet(
     }
     let ignore_path = root.join(".claudeignore");
     let mut existing_raw = String::new();
-    if let Ok(meta) = fs::symlink_metadata(&ignore_path) {
-        if meta.file_type().is_symlink() {
-            return Err(CageError::SafetyBlocked(
-                "拒绝写入符号链接形态的 .claudeignore".into(),
-            ));
+    #[cfg(unix)]
+    let mut existing_mode: Option<u32> = None;
+
+    match fs::symlink_metadata(&ignore_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CageError::SafetyBlocked(
+                    "拒绝写入符号链接形态的 .claudeignore".into(),
+                ));
+            }
+            if !meta.is_file() {
+                return Err(CageError::SafetyBlocked(
+                    "拒绝写入非普通文件形态的 .claudeignore".into(),
+                ));
+            }
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(libc::O_NOFOLLOW);
+            }
+            let f = opts.open(&ignore_path)?;
+            let fmeta = f.metadata()?;
+            if !fmeta.is_file() {
+                return Err(CageError::SafetyBlocked(
+                    "拒绝写入非普通文件形态的 .claudeignore".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                existing_mode = Some(fmeta.permissions().mode() & 0o777);
+            }
+            let mut bytes = Vec::new();
+            f.take(MAX_IGNORE_BYTES + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_IGNORE_BYTES {
+                return Err(CageError::SafetyBlocked(
+                    ".claudeignore 体积超过 256 KB 安全上限，已中止写入".into(),
+                ));
+            }
+            existing_raw = String::from_utf8(bytes).map_err(|_| {
+                CageError::Command(
+                    ".claudeignore 包含非 UTF-8 字节，已中止写入以防覆盖原有规则".into(),
+                )
+            })?;
         }
-        if !meta.is_file() {
-            return Err(CageError::SafetyBlocked(
-                "拒绝写入非普通文件形态的 .claudeignore".into(),
-            ));
-        }
-        let bytes = fs::read(&ignore_path)?;
-        existing_raw = String::from_utf8(bytes).map_err(|_| {
-            CageError::Command(
-                ".claudeignore 包含非 UTF-8 字节，已中止写入以防覆盖原有规则".into(),
-            )
-        })?;
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CageError::Io(e)),
     }
 
     let existing_set: HashSet<String> = existing_raw
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(&existing_raw)
         .lines()
-        .map(|l| l.trim().trim_end_matches('/').to_string())
+        .map(|l| {
+            l.trim()
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string()
+        })
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
         .collect();
 
@@ -884,8 +1055,10 @@ pub fn apply_claudeignore_diet(
     let mut seen_new = HashSet::new();
 
     for raw in patterns {
-        let trimmed = raw.trim();
+        let trimmed = raw.trim().trim_start_matches("./");
+        let stripped_wildcards = trimmed.trim_matches(|c| matches!(c, '*' | '/' | '.'));
         if trimmed.is_empty()
+            || stripped_wildcards.is_empty()
             || trimmed.contains('\n')
             || trimmed.contains('\r')
             || trimmed.contains('\0')
@@ -900,7 +1073,7 @@ pub fn apply_claudeignore_diet(
         } else {
             trimmed.to_string()
         };
-        let norm_key = pat.trim_end_matches('/').to_string();
+        let norm_key = pat.trim_start_matches("./").trim_end_matches('/').to_string();
         if existing_set.contains(&norm_key) || !seen_new.insert(norm_key) {
             skipped_patterns.push(pat);
             continue;
@@ -923,7 +1096,39 @@ pub fn apply_claudeignore_diet(
             next.push_str(pat);
             next.push('\n');
         }
-        fs::write(&ignore_path, next)?;
+
+        // Atomic sibling temp write + rename (refusing symlink target)
+        let tmp_name = format!(
+            ".claudeignore.cage.{}.{}.tmp",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let tmp_path = root.join(tmp_name);
+        let mut w_opts = fs::OpenOptions::new();
+        w_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            w_opts.mode(existing_mode.unwrap_or(0o644)).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut tmp_file = w_opts.open(&tmp_path)?;
+        if let Err(e) = tmp_file.write_all(next.as_bytes()).and_then(|_| tmp_file.sync_all()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CageError::Io(e));
+        }
+        drop(tmp_file);
+        if let Ok(meta) = fs::symlink_metadata(&ignore_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CageError::SafetyBlocked(
+                    "拒绝覆盖符号链接形态的 .claudeignore".into(),
+                ));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, &ignore_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CageError::Io(e));
+        }
     }
 
     Ok(ClaudeIgnoreApplyResult {
@@ -1089,5 +1294,95 @@ mod tests {
         .is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase9_hardening_escaped_ignore_roundtrip_globs_symlink_owners_and_global_confinement() {
+        let root = std::env::temp_dir().join(format!(
+            "cage-diet-p9-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let fake_home = root.join("home");
+        let outside = root.join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. Escaped `\#dump.bin` round-trips cleanly to `already_ignored == true`
+        fs::write(repo.join("#dump.bin"), vec![b'a'; 600 * 1024]).unwrap();
+        let rep1 = analyze_context_diet_with_mcp(&repo, None, false).unwrap();
+        assert!(rep1.suggested_claudeignore_patterns.contains(&"\\#dump.bin".to_string()));
+        let applied = apply_claudeignore_diet(
+            &repo.display().to_string(),
+            &rep1.suggested_claudeignore_patterns,
+            false,
+        )
+        .unwrap();
+        assert_eq!(applied.added_patterns, vec!["\\#dump.bin"]);
+        let rep2 = analyze_context_diet_with_mcp(&repo, None, false).unwrap();
+        assert!(
+            rep2.large_unignored_files
+                .iter()
+                .all(|f| f.relative_path != "#dump.bin" || f.already_ignored),
+            "escaped \\#dump.bin must match #dump.bin after apply: {:?}",
+            rep2.large_unignored_files
+        );
+
+        // 2. Glob & negation matching + catch-all `*` rejection
+        let pats = vec![
+            "**/dist/".into(),
+            "**/*.log".into(),
+            "data/*.bin".into(),
+            "!data/keep.bin".into(),
+        ];
+        assert!(is_rel_ignored_by_patterns(&pats, "packages/web/dist/bundle.js"));
+        assert!(is_rel_ignored_by_patterns(&pats, "a/b/debug.log"));
+        assert!(is_rel_ignored_by_patterns(&pats, "data/blob.bin"));
+        assert!(!is_rel_ignored_by_patterns(&pats, "data/keep.bin"));
+
+        let wild = apply_claudeignore_diet(
+            &repo.display().to_string(),
+            &["*".into(), "**".into(), "**/*".into()],
+            false,
+        )
+        .unwrap();
+        assert!(wild.added_patterns.is_empty(), "catch-all wildcards must be rejected");
+
+        // 3. Symlinked CLAUDE.md -> AGENTS.md keeps BOTH claude and codex instruction tokens non-zero
+        // AND global symlink escaping $HOME is blocked
+        #[cfg(unix)]
+        {
+            fs::write(repo.join("AGENTS.md"), "# Shared engineering rules\n".repeat(40)).unwrap();
+            std::os::unix::fs::symlink(repo.join("AGENTS.md"), repo.join("CLAUDE.md")).unwrap();
+            fs::write(outside.join("secret.md"), "# OUTSIDE_SECRET_DOC\n".repeat(30)).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("secret.md"),
+                fake_home.join(".claude/CLAUDE.md"),
+            )
+            .unwrap();
+
+            let rep3 = analyze_context_diet_with_mcp(&repo, Some(&fake_home), false).unwrap();
+            assert_eq!(rep3.instruction_files.len(), 1, "global escaping symlink must be excluded and repo symlink deduplicated");
+            let claude_tok = rep3
+                .by_agent
+                .iter()
+                .find(|a| a.agent_id == "claude")
+                .unwrap()
+                .instruction_tokens;
+            let codex_tok = rep3
+                .by_agent
+                .iter()
+                .find(|a| a.agent_id == "codex")
+                .unwrap()
+                .instruction_tokens;
+            assert!(claude_tok > 0, "claude must inherit tokens from CLAUDE.md -> AGENTS.md symlink");
+            assert!(codex_tok > 0, "codex must retain tokens from AGENTS.md");
+            assert_eq!(claude_tok, codex_tok);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

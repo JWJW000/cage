@@ -1,0 +1,503 @@
+use super::*;
+
+// ============================================================================
+// Live MCP `tools/list` Probing (Stdio & HTTP/SSE/Streamable-HTTP)
+// ============================================================================
+
+pub(super) struct ChildGuard {
+    child: Child,
+}
+
+impl ChildGuard {
+    pub(super) fn new(child: Child) -> Self {
+        Self { child }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Ok(Some(_)) = self.child.try_wait() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        if let Ok(Some(_)) = self.child.try_wait() {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_JSONRPC_HEADERS: usize = 32;
+const MAX_JSONRPC_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CURL_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const MAX_CURL_STDERR_BYTES: usize = 64 * 1024;
+pub(super) const MAX_CURL_HEADER_BYTES: usize = 64 * 1024;
+pub(super) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) struct TempFileGuard {
+    pub(super) path: PathBuf,
+}
+
+impl TempFileGuard {
+    /// Atomically create a private (`0600`, `O_EXCL | O_NOFOLLOW`) temporary file.
+    pub(super) fn create_private(prefix: &str, ext: &str) -> Result<(Self, fs::File)> {
+        let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        for attempt in 0..8u32 {
+            let p = std::env::temp_dir().join(format!(
+                "{prefix}_{}_{}_{}_{}.{}",
+                std::process::id(),
+                nanos,
+                rand_like_tid(),
+                attempt,
+                ext
+            ));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            match opts.open(&p) {
+                Ok(file) => return Ok((Self { path: p }, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(CageError::Io(e)),
+            }
+        }
+        Err(CageError::Command("Failed allocating unique private temp file".into()))
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Read up to `max_bytes` of a single `\n`-terminated line from `br`, preventing unbounded OOM.
+pub(crate) fn read_bounded_line<R: BufRead>(
+    br: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> std::io::Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let avail = br.fill_buf()?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take_len = nl + 1;
+            let allowed = max_bytes.saturating_sub(raw.len()).min(take_len);
+            raw.extend_from_slice(&avail[..allowed]);
+            br.consume(take_len);
+            total += take_len;
+            break;
+        } else {
+            let len = avail.len();
+            let allowed = max_bytes.saturating_sub(raw.len()).min(len);
+            if allowed > 0 {
+                raw.extend_from_slice(&avail[..allowed]);
+            }
+            br.consume(len);
+            total += len;
+            if total > max_bytes {
+                // Drain until newline or EOF so the stream stays framed, without storing excess bytes.
+                loop {
+                    let more = br.fill_buf()?;
+                    if more.is_empty() {
+                        break;
+                    }
+                    if let Some(nl) = more.iter().position(|&b| b == b'\n') {
+                        br.consume(nl + 1);
+                        break;
+                    }
+                    let mlen = more.len();
+                    br.consume(mlen);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "line exceeded max byte limit",
+                ));
+            }
+        }
+    }
+    *out = String::from_utf8_lossy(&raw).into_owned();
+    Ok(total)
+}
+
+fn rand_like_tid() -> u64 {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn expand_env_value(val: &str) -> String {
+    if let Some(inner) = val.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        if let Ok(v) = std::env::var(inner) {
+            return v;
+        }
+    } else if let Some(var_name) = val.strip_prefix('$') {
+        if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if let Ok(v) = std::env::var(var_name) {
+                return v;
+            }
+        }
+    }
+    val.to_string()
+}
+
+fn parse_jsonrpc_from_reader<R: Read>(reader: R, tx: mpsc::Sender<Value>) {
+    let mut br = BufReader::new(reader);
+    let mut line = String::new();
+    while let Ok(n) = read_bounded_line(&mut br, &mut line, MAX_JSONRPC_LINE_BYTES) {
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let payload = if trimmed
+            .get(..15)
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
+        {
+            let len: usize = trimmed[15..].trim().parse().unwrap_or(0);
+            let mut hdr_count = 0usize;
+            let mut hdr_ok = true;
+            loop {
+                hdr_count += 1;
+                if hdr_count > MAX_JSONRPC_HEADERS {
+                    hdr_ok = false;
+                    break;
+                }
+                match read_bounded_line(&mut br, &mut line, 16 * 1024) {
+                    Ok(0) | Err(_) => {
+                        hdr_ok = false;
+                        break;
+                    }
+                    Ok(_) if line.trim().is_empty() => break,
+                    Ok(_) => {}
+                }
+            }
+            if !hdr_ok || len == 0 || len > MAX_JSONRPC_FRAME_BYTES {
+                if !hdr_ok {
+                    break;
+                }
+                continue;
+            }
+            let mut buf = Vec::with_capacity(len.min(64 * 1024));
+            if br.by_ref().take(len as u64).read_to_end(&mut buf).is_err() || buf.len() != len {
+                break;
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        } else if trimmed.starts_with('{') {
+            trimmed.to_string()
+        } else {
+            continue;
+        };
+
+        if let Ok(val) = serde_json::from_str::<Value>(&payload) {
+            if tx.send(val).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+fn wait_for_jsonrpc_id(
+    rx: &mpsc::Receiver<Value>,
+    expected_id: u64,
+    deadline: Instant,
+) -> std::result::Result<Value, String> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err("MCP probe timed out waiting for JSON-RPC response".into());
+        }
+        let rem = deadline.saturating_duration_since(now);
+        match rx.recv_timeout(rem) {
+            Ok(val) => {
+                let id_matches = val.get("id").and_then(|v| v.as_u64()) == Some(expected_id);
+                if !id_matches {
+                    continue;
+                }
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("JSON-RPC error");
+                    return Err(format!("JSON-RPC error: {msg}"));
+                }
+                return Ok(val);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return Err("MCP probe timed out waiting for JSON-RPC response".into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("MCP server closed stdout unexpectedly".into());
+            }
+        }
+    }
+}
+
+pub(super) struct ProbeOutput {
+    pub(super) tools: Vec<McpToolInfo>,
+    pub(super) instructions: Option<String>,
+}
+
+pub(super) fn extract_init_instructions(init_resp: &Value) -> Option<String> {
+    init_resp
+        .get("result")
+        .and_then(|r| r.get("instructions"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn parse_tools_from_result(result: &Value) -> Vec<McpToolInfo> {
+    let Some(arr) = result.get("tools").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut tools = Vec::with_capacity(arr.len());
+    for item in arr {
+        let name = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty());
+        let description = item
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let schema_val = item
+            .get("inputSchema")
+            .or_else(|| item.get("input_schema"))
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let annotations_val = item.get("annotations").filter(|v| !v.is_null()).cloned();
+        let output_schema_val = item
+            .get("outputSchema")
+            .or_else(|| item.get("output_schema"))
+            .filter(|v| !v.is_null())
+            .cloned();
+        let input_schema_json = canonical_json_string(&schema_val);
+        let annotations_json = annotations_val.as_ref().map(canonical_json_string);
+        let output_schema_json = output_schema_val.as_ref().map(canonical_json_string);
+        let schema_sha256 = compute_tool_schema_sha256_full(
+            &name,
+            title.as_deref(),
+            &description,
+            &schema_val,
+            output_schema_val.as_ref(),
+            annotations_val.as_ref(),
+        );
+        let risk_findings = scan_tool_poisoning_full(
+            &name,
+            title.as_deref(),
+            &description,
+            &schema_val,
+            output_schema_val.as_ref(),
+            annotations_val.as_ref(),
+        );
+        tools.push(McpToolInfo {
+            name,
+            title,
+            description,
+            input_schema_json,
+            annotations_json,
+            output_schema_json,
+            schema_sha256,
+            risk_findings,
+        });
+    }
+    tools
+}
+
+pub(super) fn probe_stdio(
+    spec: &McpServerSpec,
+    timeout: Duration,
+    untrusted_project: bool,
+) -> std::result::Result<ProbeOutput, String> {
+    let cmd_str = spec
+        .command
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Missing stdio command".to_string())?;
+
+    let mut cmd = Command::new(cmd_str);
+    cmd.args(&spec.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    if untrusted_project {
+        // Scrub inherited host secrets and refuse $VAR host env expansion for untrusted repo .mcp.json.
+        cmd.env_clear();
+        let host_env: Vec<(String, String)> = std::env::vars().collect();
+        let (safe_env, _) = crate::sandbox::scrub_environment(
+            &host_env,
+            crate::sandbox::SandboxEnvPolicy::Scrub,
+            &[],
+        );
+        for (k, v) in safe_env {
+            cmd.env(k, v);
+        }
+        for (k, v) in &spec.env {
+            cmd.env(k, v);
+        }
+    } else {
+        for (k, v) in &spec.env {
+            cmd.env(k, expand_env_value(v));
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn '{cmd_str}': {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "Failed to open child stdin".to_string())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to open child stdout".to_string())?;
+    let stderr = child.stderr.take();
+
+    let guard = ChildGuard::new(child);
+
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || parse_jsonrpc_from_reader(stdout, tx));
+
+    let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let stderr_buf_bg = std::sync::Arc::clone(&stderr_buf);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(se) = stderr {
+            let _ = se.take(8192).read_to_end(&mut buf);
+        }
+        let msg = crate::guard::redact_secrets_in_text(String::from_utf8_lossy(&buf).trim());
+        if let Ok(mut slot) = stderr_buf_bg.lock() {
+            *slot = msg;
+        }
+    });
+
+    let read_stderr = || -> String {
+        std::thread::sleep(Duration::from_millis(10));
+        stderr_buf
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    };
+
+    let deadline = Instant::now() + timeout;
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "cage",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+    if let Err(e) = writeln!(stdin, "{}", init_req) {
+        drop(stdin);
+        drop(guard);
+        let se_msg = read_stderr();
+        return Err(if se_msg.is_empty() {
+            format!("Failed writing initialize: {e}")
+        } else {
+            format!("Failed writing initialize: {e} ({se_msg})")
+        });
+    }
+    let _ = stdin.flush();
+
+    let init_resp = match wait_for_jsonrpc_id(&rx, 1, deadline) {
+        Ok(resp) => resp,
+        Err(e) => {
+            drop(stdin);
+            drop(guard);
+            let se_msg = read_stderr();
+            return Err(if se_msg.is_empty() {
+                e
+            } else {
+                format!("{e} ({se_msg})")
+            });
+        }
+    };
+    let instructions = extract_init_instructions(&init_resp);
+
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let _ = writeln!(stdin, "{}", notif);
+    let _ = stdin.flush();
+
+    let mut all_tools = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut req_id = 2u64;
+
+    for _page in 0..10 {
+        let params = match &cursor {
+            Some(c) => json!({ "cursor": c }),
+            None => json!({}),
+        };
+        let list_req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "tools/list",
+            "params": params
+        });
+        if let Err(e) = writeln!(stdin, "{}", list_req) {
+            return Err(format!("Failed writing tools/list: {e}"));
+        }
+        let _ = stdin.flush();
+
+        let resp = wait_for_jsonrpc_id(&rx, req_id, deadline)?;
+        let result = resp.get("result").cloned().unwrap_or_else(|| json!({}));
+        all_tools.extend(parse_tools_from_result(&result));
+
+        let next = result
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        if let Some(c) = next {
+            cursor = Some(c);
+            req_id += 1;
+        } else {
+            break;
+        }
+    }
+
+    drop(stdin);
+    Ok(ProbeOutput {
+        tools: all_tools,
+        instructions,
+    })
+}
+

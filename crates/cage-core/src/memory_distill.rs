@@ -1,13 +1,13 @@
 use crate::guard::redact_secrets_in_text;
 use crate::memory::{collect_all_raw_docs_for_project, stable_hash};
 use crate::memory_fix::{
-    atomic_write_text, backup_base_dir, promote_candidate_with_optional_sync_in, with_state_file_lock,
+    backup_base_dir, promote_candidate_with_optional_sync_in, with_state_file_lock,
 };
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -73,7 +73,7 @@ fn load_state_in(path: &Path) -> CandidateStateStore {
 
 fn save_state_in(path: &Path, store: &CandidateStateStore) -> Result<()> {
     let body = format!("{}\n", serde_json::to_string_pretty(store)?);
-    atomic_write_text(path, &body)
+    crate::config::write_private_atomic_file(path, body.as_bytes())
 }
 
 /// Look up a recently harvested candidate's suggested Markdown line (covers both deterministic & AI harvest runs).
@@ -127,23 +127,34 @@ fn persist_harvested_candidates_in(path: &Path, candidates: &[MemoryCandidate]) 
 }
 
 fn read_head_and_tail(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<String> {
-    let mut f = File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
     if len == 0 {
         return None;
     }
-    if len <= head_bytes + tail_bytes {
-        let mut buf = Vec::with_capacity(len as usize);
-        f.read_to_end(&mut buf).ok()?;
+    let total_cap = head_bytes.saturating_add(tail_bytes);
+    if len <= total_cap {
+        let mut buf = Vec::with_capacity(len.min(total_cap) as usize);
+        f.by_ref().take(total_cap).read_to_end(&mut buf).ok()?;
         return Some(String::from_utf8_lossy(&buf).into_owned());
     }
-    let mut head_buf = vec![0u8; head_bytes as usize];
-    let n_head = f.read(&mut head_buf).ok()?;
-    head_buf.truncate(n_head);
+    let mut head_buf = Vec::with_capacity(head_bytes as usize);
+    f.by_ref().take(head_bytes).read_to_end(&mut head_buf).ok()?;
 
     f.seek(SeekFrom::End(-(tail_bytes as i64))).ok()?;
-    let mut tail_buf = Vec::new();
-    f.read_to_end(&mut tail_buf).ok()?;
+    let mut tail_buf = Vec::with_capacity(tail_bytes as usize);
+    f.by_ref().take(tail_bytes).read_to_end(&mut tail_buf).ok()?;
 
     let head_s = String::from_utf8_lossy(&head_buf);
     let tail_s = String::from_utf8_lossy(&tail_buf);
@@ -818,7 +829,11 @@ pub(crate) fn harvest_session_memory_candidates_in(
     }
 
     if !use_ai || candidates.is_empty() {
-        persist_harvested_candidates_in(state_path, &candidates);
+        // Re-filter deterministic fallback against fresh state in case a user dismissed/approved candidates while LLM ran.
+    if let Ok(fresh_store) = with_state_file_lock(state_path, || Ok(load_state_in(state_path))) {
+        candidates.retain(|c| !fresh_store.decisions.contains_key(&c.id));
+    }
+    persist_harvested_candidates_in(state_path, &candidates);
         return Ok(CandidateHarvestResult {
             project_path: canon_str,
             mode: "deterministic".into(),
@@ -892,6 +907,10 @@ pub(crate) fn harvest_session_memory_candidates_in(
             Err(err) => Some(format!("AI 提炼调用失败，已回退为确定性结果：{err}")),
         };
 
+    // Re-filter deterministic fallback against fresh state in case a user dismissed/approved candidates while LLM ran.
+    if let Ok(fresh_store) = with_state_file_lock(state_path, || Ok(load_state_in(state_path))) {
+        candidates.retain(|c| !fresh_store.decisions.contains_key(&c.id));
+    }
     persist_harvested_candidates_in(state_path, &candidates);
     Ok(CandidateHarvestResult {
         project_path: canon_str,
@@ -972,7 +991,7 @@ fn parse_ai_candidates_json(
             .get("title")
             .and_then(|v| v.as_str())
             .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_string())
+            .map(|s| redact_secrets_in_text(s.trim()))
             .unwrap_or_else(|| bullet.trim_start_matches("- ").chars().take(48).collect());
         let primary_src = source_refs.first().copied();
         out.push(MemoryCandidate {
@@ -1094,14 +1113,26 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
     )?;
 
     if !dry_run {
-        with_state_file_lock(state_path, || {
+        let concurrently_dismissed = with_state_file_lock(state_path, || {
             let mut store = load_state_in(state_path);
+            if store.decisions.get(candidate_id).map(String::as_str) == Some("dismissed") {
+                return Ok(true);
+            }
             store
                 .decisions
                 .insert(candidate_id.to_string(), "approved".into());
             store.cached_lines.remove(candidate_id);
-            save_state_in(state_path, &store)
+            save_state_in(state_path, &store)?;
+            Ok(false)
         })?;
+        if concurrently_dismissed {
+            if let Some(ref uid) = res.undo_id {
+                let _ = crate::memory_fix::undo_memory_edit_checked_in(bak_dir, uid, true);
+            }
+            return Err(CageError::SafetyBlocked(format!(
+                "候选记忆 {candidate_id} 在写入期间已被并发忽略，已自动回滚变更。"
+            )));
+        }
     }
 
     let synced_files = res.changed_files.clone();
@@ -1455,6 +1486,75 @@ mod tests {
         assert!(!fs::read_to_string(canon.join("CLAUDE.md"))
             .unwrap()
             .contains("cargo clippy"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase7_hardens_distill_dlp_sync_title_redaction_and_0600_state() {
+        let base = std::env::temp_dir().join(format!("cage_distill_p7_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let state = base.join("state.json");
+        let bak = base.join("_bak");
+        fs::create_dir_all(&repo).unwrap();
+        let canon = fs::canonicalize(&repo).unwrap();
+        let canon_str = canon.display().to_string();
+
+        let fake_sk = format!("{}{}", "sk-ant-api03-", "DistillSecretLeak1234567890abcd");
+
+        // Finding 3a: AI candidate title MUST be redacted by parse_ai_candidates_json
+        let ai_raw = format!(
+            r#"[{{"reasoning":"test","source_ids":[],"category":"gotcha","title":"Avoid leaking {fake_sk}","rule":"- Never commit {fake_sk} in configs"}}]"#
+        );
+        let store = CandidateStateStore::default();
+        let parsed = parse_ai_candidates_json(&ai_raw, &canon_str, &store, &[], &[]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(
+            !parsed[0].title.contains("DistillSecretLeak1234567890abcd"),
+            "AI candidate title leaked raw secret: {}",
+            parsed[0].title
+        );
+
+        // Finding 3b: approving secret content_line MUST be blocked
+        let err1 = approve_memory_candidate_in_with_bak(
+            &state,
+            &bak,
+            &canon_str,
+            "cand-secret-line",
+            "AGENTS.md",
+            &format!("Use key {fake_sk} in CI"),
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err1, CageError::SafetyBlocked(_)));
+        assert!(!canon.join("AGENTS.md").exists());
+
+        // Finding 3c: approving benign candidate with also_sync_all=true when AGENTS.md already has a secret MUST block sync replication
+        fs::write(canon.join("AGENTS.md"), format!("# Rules\n- legacy {fake_sk}\n")).unwrap();
+        let err2 = approve_memory_candidate_in_with_bak(
+            &state,
+            &bak,
+            &canon_str,
+            "cand-benign-sync",
+            "AGENTS.md",
+            "发布前必须执行完整单元测试",
+            true,
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err2, CageError::SafetyBlocked(_)));
+        assert!(!canon.join("CLAUDE.md").exists());
+
+        // Finding 9: state file and backup ledger use 0600 permissions on Unix
+        dismiss_memory_candidate_in(&state, "cand-perm-check").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&state).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "state file must be 0600, got {mode:o}");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

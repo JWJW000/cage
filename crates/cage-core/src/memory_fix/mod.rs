@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -194,24 +194,158 @@ pub(super) fn validate_writable_doc(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Rejects direct symlink targets and ensures the canonical path stays confined inside either
+/// Reject symlinks at every intermediate component under `root` and guarantee the target path
+/// remains strictly inside `root` (never permitting escapes into `~/.claude`, `~/.gemini`, etc.).
+pub(crate) fn ensure_repo_relative_memory_path_confined(
+    root: &Path,
+    rel: &str,
+) -> Result<PathBuf> {
+    let clean = rel.trim().trim_start_matches("./");
+    if clean.is_empty()
+        || clean.contains("..")
+        || clean.starts_with('/')
+        || clean.starts_with('\\')
+        || clean.contains('\0')
+    {
+        return Err(CageError::SafetyBlocked("无效的目标文档相对路径".into()));
+    }
+    let rel_path = Path::new(clean);
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".git" || s == ".env" || s.starts_with(".env.") {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝将敏感路径 `{clean}` 用作记忆文档目标"
+                    )));
+                }
+            }
+            _ => {
+                return Err(CageError::SafetyBlocked("无效的目标文档相对路径".into()));
+            }
+        }
+    }
+    let root_canon = fs::canonicalize(root)?;
+    let home_canon = dirs::home_dir().and_then(|h| fs::canonicalize(&h).ok());
+    if root_canon.parent().is_none() || home_canon.as_ref().is_some_and(|h| h == &root_canon) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：拒绝使用过宽的项目根目录 {}",
+            root_canon.display()
+        )));
+    }
+    let mut cur = root_canon.clone();
+    for comp in rel_path.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "安全护栏：拒绝跟随符号链接目标 `{clean}`"
+                    )));
+                }
+            }
+        }
+    }
+    validate_writable_doc(&cur)?;
+    if cur.exists() {
+        let resolved = fs::canonicalize(&cur)?;
+        if !resolved.starts_with(&root_canon) {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全护栏：写入目标 `{clean}` 超出项目目录边界"
+            )));
+        }
+    }
+    Ok(cur)
+}
+
+/// Read an optional UTF-8 regular file with `O_NOFOLLOW` and a hard byte cap.
+/// Returns `Ok(None)` when the path does not exist, and `Err(SafetyBlocked)` on symlinks or oversize files.
+pub(crate) fn read_confined_text_capped(path: &Path, max_bytes: usize) -> Result<Option<String>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全护栏：拒绝读取符号链接文档 {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Ok(None);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CageError::Io(e)),
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全护栏：拒绝读取符号链接文档 {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(CageError::Io(e)),
+    };
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：文档体积超出上限 ({} KiB)：{}",
+            max_bytes / 1024,
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| CageError::SafetyBlocked(format!("文档包含非 UTF-8 内容：{}", path.display())))
+}
+
+/// Rejects direct or intermediate symlink targets and ensures the canonical path stays confined inside either
 /// `project_path` (when a local directory) or a known user agent-memory root (`~/.claude`, `~/.codex`, etc.).
 pub(crate) fn ensure_writable_memory_path_confined(
     project_path: &str,
     target: &Path,
 ) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(target) {
-        if meta.file_type().is_symlink() {
-            return Err(CageError::SafetyBlocked(format!(
-                "安全护栏：拒绝写入符号链接目标 {}",
-                target.display()
-            )));
+    // Walk all existing ancestors of `target` (exempting macOS /tmp and /var system symlinks)
+    // so intermediate symlink directories (e.g. `<repo>/.agent -> ~/.gemini/config`) cannot escape.
+    {
+        let mut check_anc: Vec<PathBuf> = Vec::new();
+        let mut cur_opt = Some(target);
+        while let Some(p) = cur_opt {
+            if p == Path::new("/") || p == Path::new("/tmp") || p == Path::new("/var") {
+                break;
+            }
+            check_anc.push(p.to_path_buf());
+            cur_opt = p.parent();
+        }
+        for p in check_anc {
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "安全护栏：拒绝通过符号链接路径写入 {}",
+                        target.display()
+                    )));
+                }
+            }
         }
     }
+
     let resolved = if target.exists() {
         fs::canonicalize(target)?
     } else {
-        // Walk up to the nearest existing ancestor to detect escaping symlinked parent dirs.
         let mut cur = target.parent();
         let mut suffix_parts = Vec::new();
         if let Some(fname) = target.file_name() {
@@ -219,17 +353,7 @@ pub(crate) fn ensure_writable_memory_path_confined(
         }
         let canon_ancestor = loop {
             match cur {
-                Some(p) if p.exists() => {
-                    if let Ok(m) = fs::symlink_metadata(p) {
-                        if m.file_type().is_symlink() {
-                            return Err(CageError::SafetyBlocked(format!(
-                                "安全护栏：拒绝通过符号链接目录写入 {}",
-                                target.display()
-                            )));
-                        }
-                    }
-                    break fs::canonicalize(p)?;
-                }
+                Some(p) if p.exists() => break fs::canonicalize(p)?,
                 Some(p) => {
                     if let Some(name) = p.file_name() {
                         suffix_parts.push(name.to_os_string());
@@ -263,6 +387,16 @@ pub(crate) fn ensure_writable_memory_path_confined(
                 return Err(CageError::SafetyBlocked(format!(
                     "安全护栏：拒绝使用过宽的项目根目录 {}",
                     c.display()
+                )));
+            }
+            // If the lexical target lies under the project root, enforce strict repo-only confinement.
+            if target.starts_with(&proj_pb) || target.starts_with(&c) {
+                if resolved.starts_with(&c) {
+                    return Ok(());
+                }
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全护栏：项目内目标 {} 超出当前仓库目录边界",
+                    target.display()
                 )));
             }
             allowed_roots.push(c);
@@ -309,9 +443,14 @@ pub(crate) fn with_state_file_lock<T, F: FnOnce() -> Result<T>>(
     let _inproc = FILE_LOCK_MUTEX
         .get_or_init(|| Mutex::new(()))
         .lock()
-        .map_err(|_| CageError::Command("内部状态锁已损坏".into()))?;
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = target_file.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let lock_name = format!(
         ".{}.lock",
@@ -327,16 +466,26 @@ pub(crate) fn with_state_file_lock<T, F: FnOnce() -> Result<T>>(
 
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
         let lock_file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)?;
-        let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(CageError::Io(std::io::Error::last_os_error()));
+        loop {
+            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return Err(CageError::Io(err));
         }
         let res = f();
         let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
@@ -358,8 +507,15 @@ pub(crate) fn backup_base_dir() -> Result<PathBuf> {
     Ok(home.join(".config").join("cage").join("backups").join("memory"))
 }
 
-
 pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全护栏：拒绝原子覆写符号链接目标 {}",
+                path.display()
+            )));
+        }
+    }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let orig_name = path
@@ -369,15 +525,27 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     let pid = std::process::id();
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{orig_name}.{pid}.{seq}.cage.tmp"));
-    {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
+    let write_res: std::io::Result<()> = (|| {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp)?;
         f.write_all(content.as_bytes())?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CageError::Io(err));
     }
-    fs::rename(&tmp, path)?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(CageError::Io(err));
+    }
     Ok(())
 }
 
@@ -430,7 +598,7 @@ pub use undo::{
 };
 pub(crate) use undo::{
     create_file_backup, record_undo_entry_in, record_undo_entry_with_candidate_in,
-    remove_memory_line_checked_in,
+    remove_memory_line_checked_in, undo_memory_edit_checked_in,
 };
 #[cfg(test)]
-pub(crate) use undo::{undo_memory_edit_checked_in, undo_memory_edit_in};
+pub(crate) use undo::undo_memory_edit_in;

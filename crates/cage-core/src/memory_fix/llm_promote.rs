@@ -342,12 +342,7 @@ pub(super) fn promote_memory_to_doc_in(
         return Err(CageError::NotFound("仅支持写入本地项目目录".into()));
     }
     let clean_rel = target_rel_path.trim().trim_start_matches('/');
-    if clean_rel.is_empty() || clean_rel.contains("..") {
-        return Err(CageError::SafetyBlocked("无效的目标文档相对路径".into()));
-    }
-    let target = root.join(clean_rel);
-    validate_writable_doc(&target)?;
-    ensure_writable_memory_path_confined(project_path, &target)?;
+    let target = ensure_repo_relative_memory_path_confined(&root, clean_rel)?;
 
     let body_text = content_line
         .replace(['\r', '\n'], " ")
@@ -361,12 +356,13 @@ pub(super) fn promote_memory_to_doc_in(
     } else {
         format!("- {body_text}")
     };
+    if crate::guard::redact_secrets_in_text(&bullet_line) != bullet_line {
+        return Err(CageError::SafetyBlocked(
+            "安全护栏：写入内容包含疑似敏感密钥，已阻止写入项目记忆文档".into(),
+        ));
+    }
 
-    let existing = if target.exists() {
-        fs::read_to_string(&target)?
-    } else {
-        String::new()
-    };
+    let existing = read_confined_text_capped(&target, 2 * 1024 * 1024)?.unwrap_or_default();
 
     // Idempotency guard: prevent duplicate bullets when promoting/approving an already-present rule.
     let norm_new: String = bullet_line
@@ -489,12 +485,7 @@ pub(crate) fn promote_candidate_with_optional_sync_in(
         return Err(CageError::NotFound("仅支持写入本地项目目录".into()));
     }
     let clean_rel = target_rel_path.trim().trim_start_matches('/');
-    if clean_rel.is_empty() || clean_rel.contains("..") {
-        return Err(CageError::SafetyBlocked("无效的目标文档相对路径".into()));
-    }
-    let target = root.join(clean_rel);
-    validate_writable_doc(&target)?;
-    ensure_writable_memory_path_confined(project_path, &target)?;
+    let target = ensure_repo_relative_memory_path_confined(&root, clean_rel)?;
 
     let body_text = content_line
         .replace(['\r', '\n'], " ")
@@ -508,12 +499,13 @@ pub(crate) fn promote_candidate_with_optional_sync_in(
     } else {
         format!("- {body_text}")
     };
+    if crate::guard::redact_secrets_in_text(&bullet_line) != bullet_line {
+        return Err(CageError::SafetyBlocked(
+            "安全护栏：写入内容包含疑似敏感密钥，已阻止写入项目记忆文档".into(),
+        ));
+    }
 
-    let existing = if target.exists() {
-        fs::read_to_string(&target)?
-    } else {
-        String::new()
-    };
+    let existing = read_confined_text_capped(&target, 2 * 1024 * 1024)?.unwrap_or_default();
 
     let norm_new: String = bullet_line
         .trim_start_matches(['-', '*', ' '])

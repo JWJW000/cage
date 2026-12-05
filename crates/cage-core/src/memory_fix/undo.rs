@@ -51,11 +51,10 @@ fn retain_bounded_history(entries: &[MemoryUndoEntry]) -> (Vec<MemoryUndoEntry>,
 }
 
 fn save_all_history_in(bak_dir: &Path, entries: &[MemoryUndoEntry]) -> Result<()> {
-    fs::create_dir_all(bak_dir)?;
     let p = history_file_in(bak_dir);
     let (retained, gc_baks) = retain_bounded_history(entries);
     let body = format!("{}\n", serde_json::to_string_pretty(&retained)?);
-    atomic_write_text(&p, &body)?;
+    crate::config::write_private_atomic_file(&p, body.as_bytes())?;
     // Garbage-collect evicted .bak files inside bak_dir to avoid disk/plaintext leakage (FM-9).
     if let Ok(canon_bak_dir) = fs::canonicalize(bak_dir) {
         for bak_str in gc_baks {
@@ -167,7 +166,7 @@ pub(crate) fn create_file_backup(
     let pid = std::process::id();
     let uniq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let bak = bak_dir.join(format!("{fname}.{stamp}.{pid}.{uniq}.{seq}.bak"));
-    atomic_write_text(&bak, &pre_raw)?;
+    crate::config::write_private_atomic_file(&bak, pre_raw.as_bytes())?;
     Ok(MemoryUndoFileRecord {
         target_path: target.display().to_string(),
         backup_path: bak.display().to_string(),

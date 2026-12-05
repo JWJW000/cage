@@ -71,7 +71,10 @@ pub fn list_mcp_server_specs_in(home: Option<&Path>, cwd: Option<&Path>) -> Vec<
 
     if let Some(c) = cwd {
         let project_mcp = c.join(".mcp.json");
-        if project_mcp.is_file() {
+        if fs::symlink_metadata(&project_mcp)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+        {
             let src = SourceSpec {
                 id: "project-mcp",
                 label: "Project .mcp.json",
@@ -99,9 +102,16 @@ fn canonical_dir_str(path: &Path) -> String {
 }
 
 fn collect_json_mcp_specs(src: &SourceSpec, cwd: Option<&Path>, out: &mut Vec<McpServerSpec>) {
-    let text = match fs::read_to_string(&src.path) {
-        Ok(t) => t,
-        Err(_) => return,
+    let text = if src.id == "project-mcp" {
+        match crate::system::read_file_capped_nofollow(&src.path, 4 * 1024 * 1024) {
+            Some(t) => t,
+            None => return,
+        }
+    } else {
+        match fs::read_to_string(&src.path) {
+            Ok(t) => t,
+            Err(_) => return,
+        }
     };
     let val: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
@@ -529,7 +539,10 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
                 .get("enabled")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true);
-            let url = cfg.get("url").and_then(|v| v.as_str());
+            let url = cfg
+                .get("url")
+                .or_else(|| cfg.get("http_url"))
+                .and_then(|v| v.as_str());
             let cmd = cfg.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let args: Vec<String> = cfg
                 .get("args")
@@ -613,7 +626,7 @@ fn quick_risk_flags(
     if args.iter().any(|a| matches!(a.trim(), "/" | "~" | "$HOME")) {
         flags.push("全盘读写".into());
     }
-    if lc.starts_with("http://") && !lc.starts_with("http://127.0.0.1") && !lc.starts_with("http://localhost") {
+    if lc.starts_with("http://") && !is_local_http_endpoint(&lc) {
         flags.push("明文 HTTP".into());
     }
     if ln.contains("computer-use") {
@@ -720,16 +733,65 @@ fn probe_mcp_health(transport: &str, cmd_or_url: &str, bin: &str) -> String {
     }
 }
 
-fn extract_host_port(url: &str) -> Option<String> {
-    let rest = url
+fn is_local_http_endpoint(lower_url: &str) -> bool {
+    let Some(rest) = lower_url
         .strip_prefix("http://")
-        .or_else(|| url.strip_prefix("https://"))?;
-    let is_https = url.starts_with("https://");
-    let authority = rest.split('/').next()?;
-    if authority.contains(':') {
-        Some(authority.to_string())
+        .or_else(|| lower_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
     } else {
-        Some(format!("{authority}:{}", if is_https { 443 } else { 80 }))
+        host_port.split(':').next().unwrap_or("")
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+}
+
+fn extract_host_port(url: &str) -> Option<String> {
+    let lower = url.trim();
+    let (is_https, rest) = if lower
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        (true, &lower[8..])
+    } else if lower
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        (false, &lower[7..])
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    let default_port = if is_https { 443 } else { 80 };
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        if let Some(p_str) = after.strip_prefix(':') {
+            let port: u16 = p_str.parse().ok()?;
+            Some(format!("[{host}]:{port}"))
+        } else if after.is_empty() {
+            Some(format!("[{host}]:{default_port}"))
+        } else {
+            None
+        }
+    } else if let Some((host, p_str)) = host_port.rsplit_once(':') {
+        let port: u16 = p_str.parse().ok()?;
+        if host.is_empty() {
+            return None;
+        }
+        Some(format!("{host}:{port}"))
+    } else {
+        Some(format!("{host_port}:{default_port}"))
     }
 }
 
@@ -830,10 +892,16 @@ fn scan_recent_mcp_tool_usage_14d() -> Option<std::collections::HashMap<String, 
                 continue;
             };
             for ent in rd.flatten() {
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = ent.path();
-                if p.is_dir() && depth < 4 {
+                if ft.is_dir() && depth < 4 {
                     stack.push((p, depth + 1));
-                } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                } else if ft.is_file() && p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
                     if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
                         if mt >= cutoff {
                             files.push((p, mt));
@@ -849,7 +917,7 @@ fn scan_recent_mcp_tool_usage_14d() -> Option<std::collections::HashMap<String, 
     files.sort_by_key(|a| std::cmp::Reverse(a.1));
     let mut counts: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for (fp, _) in files.into_iter().take(30) {
-        let Ok(mut f) = fs::File::open(&fp) else {
+        let Some(mut f) = crate::system::open_regular_nofollow(&fp) else {
             continue;
         };
         let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -857,7 +925,7 @@ fn scan_recent_mcp_tool_usage_14d() -> Option<std::collections::HashMap<String, 
             let _ = f.seek(SeekFrom::End(-180_000));
         }
         let mut buf = Vec::new();
-        if f.read_to_end(&mut buf).is_err() {
+        if f.take(256 * 1024).read_to_end(&mut buf).is_err() {
             continue;
         }
         let text = String::from_utf8_lossy(&buf);

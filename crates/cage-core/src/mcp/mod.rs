@@ -29,7 +29,7 @@ pub(crate) use skills::uninstall_skill_at_path;
 use crate::{CageError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -288,13 +288,24 @@ pub(super) fn normalized_to_opencode_entry(val: &Value) -> Value {
     if let Some(url) = obj
         .get("url")
         .or_else(|| obj.get("serverUrl"))
+        .or_else(|| obj.get("httpUrl"))
+        .or_else(|| obj.get("http_url"))
         .and_then(|v| v.as_str())
     {
-        return json!({
-            "type": "remote",
-            "url": url,
-            "enabled": true
-        });
+        let mut out = serde_json::Map::new();
+        out.insert("type".into(), Value::String("remote".into()));
+        out.insert("url".into(), Value::String(url.to_string()));
+        out.insert("enabled".into(), Value::Bool(true));
+        if let Some(hdrs) = obj
+            .get("headers")
+            .or_else(|| obj.get("http_headers"))
+            .and_then(|v| v.as_object())
+        {
+            if !hdrs.is_empty() {
+                out.insert("headers".into(), Value::Object(hdrs.clone()));
+            }
+        }
+        return Value::Object(out);
     }
     let mut cmd_arr: Vec<Value> = Vec::new();
     if let Some(cmd) = obj.get("command").and_then(|v| v.as_str()) {
@@ -322,7 +333,14 @@ pub(super) fn opencode_entry_to_normalized(cfg: &Value) -> Value {
         return cfg.clone();
     };
     if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
-        return json!({ "url": url });
+        let mut out = serde_json::Map::new();
+        out.insert("url".into(), Value::String(url.to_string()));
+        if let Some(hdrs) = obj.get("headers").and_then(|v| v.as_object()) {
+            if !hdrs.is_empty() {
+                out.insert("headers".into(), Value::Object(hdrs.clone()));
+            }
+        }
+        return Value::Object(out);
     }
     if let Some(arr) = obj.get("command").and_then(|v| v.as_array()) {
         let strs: Vec<String> = arr
@@ -414,50 +432,237 @@ pub(super) fn atomic_write_text(path: &Path, content: &str) -> Result<()> {
     crate::config::write_private_atomic_file(path, content.as_bytes())
 }
 
-pub(super) fn toml_section_matches_mcp(header_line: &str, server_name: &str) -> bool {
-    let t = header_line.trim();
-    if !t.starts_with('[') || !t.ends_with(']') {
-        return false;
+fn strip_toml_inline_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_double = false,
+                _ => {}
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' => return line[..idx].trim_end(),
+            _ => {}
+        }
     }
-    let inner = t[1..t.len() - 1].trim();
+    line.trim_end()
+}
+
+fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        key.to_string()
+    } else {
+        toml::Value::String(key.to_string()).to_string()
+    }
+}
+
+fn toml_key_segment_matches(seg: &str, server_name: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed == server_name {
+        return true;
+    }
+    if let Ok(toml::Value::String(decoded)) = trimmed.parse::<toml::Value>() {
+        return decoded == server_name;
+    }
+    false
+}
+
+fn parse_toml_header_inner(line: &str) -> Option<&str> {
+    let code = strip_toml_inline_comment(line).trim();
+    if code.starts_with("[[") && code.ends_with("]]") && code.len() > 4 {
+        Some(code[2..code.len() - 2].trim())
+    } else if code.starts_with('[') && code.ends_with(']') && code.len() > 2 {
+        Some(code[1..code.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+/// Update multiline TOML string / bracket depth state across `line`, returning whether `line`
+/// started outside any multiline string or array.
+fn advance_toml_multiline_state(line: &str, in_ml_delim: &mut Option<&'static str>, bracket_depth: &mut usize) -> bool {
+    let started_top_level = in_ml_delim.is_none() && *bracket_depth == 0;
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        if let Some(delim) = *in_ml_delim {
+            let db = delim.as_bytes();
+            if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if i + 3 <= bytes.len() && &bytes[i..i + 3] == db {
+                *in_ml_delim = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"\"\"\"" {
+            *in_ml_delim = Some("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"'''" {
+            *in_ml_delim = Some("'''");
+            i += 3;
+            continue;
+        }
+        match bytes[i] {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'[' => *bracket_depth += 1,
+            b']' => *bracket_depth = bracket_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+    started_top_level
+}
+
+pub(super) fn toml_section_matches_mcp(header_line: &str, server_name: &str) -> bool {
+    let Some(inner) = parse_toml_header_inner(header_line) else {
+        return false;
+    };
     let Some(rest) = inner.strip_prefix("mcp_servers.") else {
         return false;
     };
     let rest = rest.trim();
-    rest == server_name
-        || rest == format!("\"{server_name}\"")
-        || rest.starts_with(&format!("{server_name}."))
-        || rest.starts_with(&format!("\"{server_name}\"."))
+    if toml_key_segment_matches(rest, server_name) {
+        return true;
+    }
+    // Check subtables: `[mcp_servers.<name>.env]` or `[mcp_servers."<name>".env]`
+    if let Some(quoted_end) = if let Some(inner_d) = rest.strip_prefix('"') {
+        let mut esc = false;
+        inner_d.char_indices().find_map(|(i, c)| {
+            if esc {
+                esc = false;
+                None
+            } else if c == '\\' {
+                esc = true;
+                None
+            } else if c == '"' {
+                Some(i + 2)
+            } else {
+                None
+            }
+        })
+    } else if let Some(inner_s) = rest.strip_prefix('\'') {
+        inner_s.find('\'').map(|i| i + 2)
+    } else {
+        None
+    } {
+        let head = &rest[..quoted_end];
+        let tail = rest[quoted_end..].trim_start();
+        return tail.starts_with('.') && toml_key_segment_matches(head, server_name);
+    }
+    if let Some((head, _)) = rest.split_once('.') {
+        return toml_key_segment_matches(head, server_name);
+    }
+    false
+}
+
+fn toml_header_is_exact_mcp_server(header_line: &str, server_name: &str) -> bool {
+    let Some(inner) = parse_toml_header_inner(header_line) else {
+        return false;
+    };
+    inner
+        .strip_prefix("mcp_servers.")
+        .is_some_and(|rest| toml_key_segment_matches(rest, server_name))
 }
 
 pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, enable: bool) -> String {
     let mut lines: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-    let target_header = |l: &str| {
-        let t = l.trim();
-        t == format!("[mcp_servers.{name}]") || t == format!("[mcp_servers.\"{name}\"]")
-    };
-    if let Some(hdr_idx) = lines.iter().position(|l| target_header(l)) {
+    let mut in_ml_delim: Option<&'static str> = None;
+    let mut bracket_depth = 0usize;
+    let mut hdr_idx_opt: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let top = advance_toml_multiline_state(line, &mut in_ml_delim, &mut bracket_depth);
+        if top && toml_header_is_exact_mcp_server(line, name) {
+            hdr_idx_opt = Some(idx);
+            break;
+        }
+    }
+    if let Some(hdr_idx) = hdr_idx_opt {
         let mut insert_at = hdr_idx + 1;
         let mut replaced = false;
+        let mut ml: Option<&'static str> = None;
+        let mut bd = 0usize;
         for (i, line) in lines.iter_mut().enumerate().skip(hdr_idx + 1) {
-            let t = line.trim();
-            if t.starts_with('[') {
+            let top = advance_toml_multiline_state(line, &mut ml, &mut bd);
+            if !top {
+                insert_at = i + 1;
+                continue;
+            }
+            let code = strip_toml_inline_comment(line).trim();
+            if code.starts_with('[') && parse_toml_header_inner(line).is_some() {
                 insert_at = i;
                 break;
             }
-            if t.starts_with("enabled") && t.contains('=') {
-                *line = format!("enabled = {enable}");
-                replaced = true;
-                break;
+            if let Some((k, _)) = code.split_once('=') {
+                let key = k.trim();
+                if key == "enabled" || key == "\"enabled\"" || key == "'enabled'" {
+                    *line = format!("enabled = {enable}");
+                    replaced = true;
+                    break;
+                }
             }
             insert_at = i + 1;
         }
         if !replaced {
             lines.insert(insert_at, format!("enabled = {enable}"));
         }
-        return format!("{}\n", lines.join("\n"));
+        let candidate = format!("{}\n", lines.join("\n"));
+        if candidate.parse::<toml::Value>().is_ok() {
+            return candidate;
+        }
     }
-    // Fallback if server was defined inline under [mcp_servers]
+    // Fallback if server was defined inline under [mcp_servers] or line edit produced invalid TOML
     if let Ok(mut doc) = text.parse::<toml::Value>() {
         if let Some(srv) = doc
             .get_mut("mcp_servers")
@@ -478,10 +683,12 @@ pub(super) fn remove_toml_mcp_section_preserving_comments(text: &str, name: &str
     let mut out: Vec<&str> = Vec::new();
     let mut skipping = false;
     let mut removed_any = false;
+    let mut in_ml_delim: Option<&'static str> = None;
+    let mut bracket_depth = 0usize;
     for line in text.lines() {
-        let t = line.trim();
-        if t.starts_with('[') && t.ends_with(']') {
-            if toml_section_matches_mcp(t, name) {
+        let top = advance_toml_multiline_state(line, &mut in_ml_delim, &mut bracket_depth);
+        if top && parse_toml_header_inner(line).is_some() {
+            if toml_section_matches_mcp(line, name) {
                 skipping = true;
                 removed_any = true;
                 continue;
@@ -494,13 +701,21 @@ pub(super) fn remove_toml_mcp_section_preserving_comments(text: &str, name: &str
         }
     }
     if removed_any {
-        return format!("{}\n", out.join("\n").trim_end());
+        let candidate = if out.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", out.join("\n").trim_end())
+        };
+        if candidate.parse::<toml::Value>().is_ok() {
+            return candidate;
+        }
     }
     if let Ok(mut doc) = text.parse::<toml::Value>() {
         if let Some(tbl) = doc.get_mut("mcp_servers").and_then(|v| v.as_table_mut()) {
-            tbl.remove(name);
-            if let Ok(rendered) = toml::to_string_pretty(&doc) {
-                return rendered;
+            if tbl.remove(name).is_some() {
+                if let Ok(rendered) = toml::to_string_pretty(&doc) {
+                    return rendered;
+                }
             }
         }
     }
@@ -517,13 +732,14 @@ pub(super) fn append_toml_mcp_section_preserving_comments(
     if !out.is_empty() {
         out.push_str("\n\n");
     }
+    let key = format_toml_key(name);
+    let cmd_toml = toml::Value::String(command.to_string()).to_string();
     let args_toml: Vec<String> = args
         .iter()
-        .map(|a| format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\"")))
+        .map(|a| toml::Value::String((*a).to_string()).to_string())
         .collect();
-    let cmd_esc = command.replace('\\', "\\\\").replace('"', "\\\"");
     out.push_str(&format!(
-        "[mcp_servers.{name}]\ncommand = \"{cmd_esc}\"\nargs = [{}]\nenabled = true\n",
+        "[mcp_servers.{key}]\ncommand = {cmd_toml}\nargs = [{}]\nenabled = true\n",
         args_toml.join(", ")
     ));
     out
@@ -546,6 +762,8 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
     if let Some(url) = obj
         .get("url")
         .or_else(|| obj.get("serverUrl"))
+        .or_else(|| obj.get("httpUrl"))
+        .or_else(|| obj.get("http_url"))
         .and_then(|v| v.as_str())
     {
         tbl.insert("url".into(), toml::Value::String(url.to_string()));
@@ -561,6 +779,21 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
             tbl.insert("env".into(), toml::Value::Table(env_tbl));
         }
     }
+    if let Some(hdr_obj) = obj
+        .get("headers")
+        .or_else(|| obj.get("http_headers"))
+        .and_then(|v| v.as_object())
+    {
+        let mut hdr_tbl = toml::map::Map::new();
+        for (k, v) in hdr_obj {
+            if let Some(s) = v.as_str() {
+                hdr_tbl.insert(k.clone(), toml::Value::String(s.to_string()));
+            }
+        }
+        if !hdr_tbl.is_empty() {
+            tbl.insert("http_headers".into(), toml::Value::Table(hdr_tbl));
+        }
+    }
     if tbl.is_empty() {
         None
     } else {
@@ -569,21 +802,39 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
 }
 
 pub(super) fn create_backup(path: &Path) -> Result<String> {
-    let stamp = Utc::now().format("%Y%m%d%H%M%S");
+    static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let stamp = Utc::now().format("%Y%m%d%H%M%S%3f");
     let fname = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config".into());
+    let parent_tag: String = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| {
+            s.to_string_lossy()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(24)
+                .collect()
+        })
+        .unwrap_or_default();
+    let base_name = if parent_tag.is_empty() {
+        fname.clone()
+    } else {
+        format!("{parent_tag}_{fname}")
+    };
     let raw = fs::read(path)?;
     if let Some(home) = dirs::home_dir() {
-        let cage_dir = home.join(".config").join("cage");
+        let cfg_dir = home.join(".config");
+        let cage_dir = cfg_dir.join("cage");
         let bak_dir = cage_dir.join("backups");
-        let dir_safe = fs::symlink_metadata(&cage_dir)
-            .map(|m| !m.file_type().is_symlink() && m.is_dir())
-            .unwrap_or(true)
-            && fs::symlink_metadata(&bak_dir)
+        let dir_safe = [&cfg_dir, &cage_dir, &bak_dir].iter().all(|d| {
+            fs::symlink_metadata(d)
                 .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                .unwrap_or(true);
+                .unwrap_or(true)
+        });
         if dir_safe && fs::create_dir_all(&bak_dir).is_ok() {
             #[cfg(unix)]
             {
@@ -591,12 +842,12 @@ pub(super) fn create_backup(path: &Path) -> Result<String> {
                 let _ = fs::set_permissions(&cage_dir, fs::Permissions::from_mode(0o700));
                 let _ = fs::set_permissions(&bak_dir, fs::Permissions::from_mode(0o700));
             }
-            let bak = bak_dir.join(format!("{fname}.{stamp}.bak"));
+            let bak = bak_dir.join(format!("{base_name}.{stamp}.{seq}.bak"));
             crate::config::write_private_atomic_file(&bak, &raw)?;
             return Ok(bak.display().to_string());
         }
     }
-    let bak = path.with_file_name(format!("{fname}.cage-bak-{stamp}"));
+    let bak = path.with_file_name(format!("{fname}.cage-bak-{stamp}-{seq}"));
     crate::config::write_private_atomic_file(&bak, &raw)?;
     Ok(bak.display().to_string())
 }
@@ -664,10 +915,11 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
         ));
     }
 
-    let cage_dir = home.join(".config").join("cage");
+    let cfg_dir = home.join(".config");
+    let cage_dir = cfg_dir.join("cage");
     let trash_root = cage_dir.join("trash");
     let trash_dir = trash_root.join(category);
-    for dir in [&cage_dir, &trash_root, &trash_dir] {
+    for dir in [&cfg_dir, &cage_dir, &trash_root, &trash_dir] {
         if let Ok(m) = fs::symlink_metadata(dir) {
             if m.file_type().is_symlink() {
                 return Err(CageError::SafetyBlocked(format!(

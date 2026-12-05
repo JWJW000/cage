@@ -77,6 +77,9 @@ pub(crate) fn register_named_mcp_server_in(
             &cage_bin,
             args,
         );
+        if let Err(e) = updated.parse::<toml::Value>() {
+            return Err(CageError::Command(format!("生成的 TOML 配置不合法：{e}")));
+        }
         atomic_write_text(&spec.path, &updated)?;
     } else {
         let mut root: Value = if spec.path.is_file() {
@@ -143,6 +146,12 @@ pub(crate) fn register_named_mcp_server_in(
                     "args": args
                 }),
             );
+            if let Some(dis) = root_obj
+                .get_mut("_cage_disabled_mcpServers")
+                .and_then(|v| v.as_object_mut())
+            {
+                dis.remove(server_name);
+            }
         }
         let pretty = serde_json::to_string_pretty(&root)?;
         atomic_write_text(&spec.path, &format!("{pretty}\n"))?;

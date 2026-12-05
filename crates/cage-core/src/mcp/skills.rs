@@ -246,7 +246,23 @@ pub(crate) fn uninstall_skill_at_path(
         .parent()
         .ok_or_else(|| CageError::SafetyBlocked("无法解析目标父目录".into()))?;
     let target = target_parent.join(&target_name);
-    if fs::symlink_metadata(target_parent)
+    // Walk every ancestor component from `home` down to `target_parent` so a symlinked
+    // intermediate directory (e.g. `~/.claude` -> `/etc`) cannot bypass the allowlist check.
+    if let Ok(rel_parent) = target_parent.strip_prefix(home) {
+        let mut cursor = home.to_path_buf();
+        for comp in rel_parent.components() {
+            cursor.push(comp);
+            if fs::symlink_metadata(&cursor)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全拦截：白名单祖先目录 {} 为符号链接，已拒绝卸载",
+                    cursor.display()
+                )));
+            }
+        }
+    } else if fs::symlink_metadata(target_parent)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {

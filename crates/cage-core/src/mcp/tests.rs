@@ -1,6 +1,7 @@
 use super::discover::json_entry_to_managed;
 use super::manage::sync_mcp_between_paths;
 use super::*;
+use serde_json::json;
 
 #[test]
 fn toggles_json_mcp_server_losslessly_with_backup() {
@@ -229,4 +230,79 @@ fn phase6_trailing_slash_symlink_skill_unlinks_safely_and_inventory_redacts_secr
     );
 
     let _ = fs::remove_dir_all(&fake_home);
+}
+
+#[test]
+fn phase11a_toml_editor_preserves_comments_enabled_tools_multiline_and_headers() {
+    // 1. Inline comment on header + enabled_tools must NOT be overwritten when toggling `enabled`
+    let src = "# User header comment\n[mcp_servers.alpha] # keep comment\ncommand = \"node\"\nenabled_tools = [\"read\"]\n\n[mcp_servers.beta]\ncommand = \"python3\"\n";
+    let disabled = set_toml_mcp_enabled_preserving_comments(src, "alpha", false);
+    assert!(disabled.contains("# User header comment"));
+    assert!(disabled.contains("enabled_tools = [\"read\"]"));
+    assert!(disabled.contains("enabled = false"));
+    let parsed: toml::Value = disabled.parse().unwrap();
+    assert_eq!(parsed["mcp_servers"]["alpha"]["enabled"].as_bool(), Some(false));
+    assert_eq!(
+        parsed["mcp_servers"]["alpha"]["enabled_tools"][0].as_str(),
+        Some("read")
+    );
+
+    // 2. Removing a non-existent section MUST preserve comments instead of re-serializing AST
+    let untouched = remove_toml_mcp_section_preserving_comments(src, "nonexistent");
+    assert_eq!(untouched, src);
+
+    // 3. Non-bare server name (dots/spaces) gets properly quoted & validates as TOML
+    let appended =
+        append_toml_mcp_section_preserving_comments(src, "my.srv/v1", "/opt/bin/cage", &["mcp", "serve"]);
+    let parsed_app: toml::Value = appended.parse().unwrap();
+    assert_eq!(
+        parsed_app["mcp_servers"]["my.srv/v1"]["command"].as_str(),
+        Some("/opt/bin/cage")
+    );
+
+    // 4. Headers & httpUrl preserved in JSON -> TOML and OpenCode conversions
+    let remote = json!({
+        "httpUrl": "https://mcp.example.com/v1",
+        "headers": { "X-Api": "abc" }
+    });
+    let oc = normalized_to_opencode_entry(&remote);
+    assert_eq!(oc["url"], "https://mcp.example.com/v1");
+    assert_eq!(oc["headers"]["X-Api"], "abc");
+    let round = opencode_entry_to_normalized(&oc);
+    assert_eq!(round["headers"]["X-Api"], "abc");
+    let t = json_server_to_toml(&remote).unwrap();
+    assert_eq!(t["url"].as_str(), Some("https://mcp.example.com/v1"));
+    assert_eq!(t["http_headers"]["X-Api"].as_str(), Some("abc"));
+
+    // 5. Symlinked ancestor directory (~/.claude -> outside) MUST block skill uninstall
+    #[cfg(unix)]
+    {
+        let base = std::env::temp_dir().join(format!("cage_mcp_p11c_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let outside = base.join("outside_dir");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(outside.join("skills/target")).unwrap();
+        fs::write(outside.join("skills/target/SKILL.md"), "# do not touch\n").unwrap();
+        std::os::unix::fs::symlink(&outside, fake_home.join(".claude")).unwrap();
+
+        let evil_path = fake_home.join(".claude/skills/target");
+        let err = uninstall_skill_at_path(&evil_path, &fake_home, false);
+        assert!(err.is_err(), "symlinked ~/.claude ancestor must be rejected");
+        assert!(outside.join("skills/target/SKILL.md").exists());
+
+        // 6. Toggle enable=true flips inline `"enabled": false` in mcpServers
+        let cfg_path = base.join("cursor_mcp.json");
+        fs::write(
+            &cfg_path,
+            json!({"mcpServers":{"s1":{"command":"node","enabled":false}}}).to_string(),
+        )
+        .unwrap();
+        toggle_mcp_at_path_for_source(&cfg_path, "cursor", "Cursor", false, "s1", true, false)
+            .unwrap();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(after["mcpServers"]["s1"]["enabled"], json!(true));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

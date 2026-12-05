@@ -82,6 +82,9 @@ pub(crate) fn toggle_mcp_at_path_for_source(
 
         let backup = create_backup(path)?;
         let updated = set_toml_mcp_enabled_preserving_comments(&text, name, enable);
+        if let Err(e) = updated.parse::<toml::Value>() {
+            return Err(CageError::Command(format!("更新后的 TOML 配置不合法：{e}")));
+        }
         atomic_write_text(path, &updated)?;
         return Ok(McpActionResult {
             source: source_label.into(),
@@ -166,6 +169,50 @@ pub(crate) fn toggle_mcp_at_path_for_source(
         .unwrap_or(false);
 
     if already_in_target && !exists_in_source {
+        let inline_disabled = enable
+            && obj
+                .get("mcpServers")
+                .and_then(|v| v.as_object())
+                .and_then(|m| m.get(name))
+                .and_then(|v| v.get("enabled"))
+                .and_then(|v| v.as_bool())
+                == Some(false);
+        if inline_disabled {
+            if dry_run {
+                return Ok(McpActionResult {
+                    source: source_label.into(),
+                    name: name.into(),
+                    enabled: true,
+                    dry_run: true,
+                    config_path: path.display().to_string(),
+                    backup_path: None,
+                    message: format!(
+                        "Dry-run: would back up {} and set `mcpServers.{name}.enabled = true`.",
+                        path.display()
+                    ),
+                });
+            }
+            if let Some(entry_obj) = obj
+                .get_mut("mcpServers")
+                .and_then(|v| v.as_object_mut())
+                .and_then(|m| m.get_mut(name))
+                .and_then(|v| v.as_object_mut())
+            {
+                entry_obj.insert("enabled".into(), json!(true));
+            }
+            let backup = create_backup(path)?;
+            let pretty = serde_json::to_string_pretty(&root)?;
+            atomic_write_text(path, &format!("{pretty}\n"))?;
+            return Ok(McpActionResult {
+                source: source_label.into(),
+                name: name.into(),
+                enabled: true,
+                dry_run: false,
+                config_path: path.display().to_string(),
+                backup_path: Some(backup),
+                message: format!("Enabled MCP server '{name}' in {source_label}."),
+            });
+        }
         return Ok(McpActionResult {
             source: source_label.into(),
             name: name.into(),
@@ -294,6 +341,9 @@ pub(crate) fn uninstall_mcp_at_path(
         }
         let backup = create_backup(path)?;
         let updated = remove_toml_mcp_section_preserving_comments(&text, name);
+        if let Err(e) = updated.parse::<toml::Value>() {
+            return Err(CageError::Command(format!("移除后的 TOML 配置不合法：{e}")));
+        }
         atomic_write_text(path, &updated)?;
         return Ok(McpUninstallResult {
             source: source_label.into(),
@@ -457,11 +507,13 @@ pub(super) fn sync_mcp_between_paths(
             .map(|t| t.keys().cloned().collect())
             .unwrap_or_default();
 
-        for (name, _) in &source_entries {
+        let mut toml_candidates: Vec<(String, toml::Value)> = Vec::new();
+        for (name, val) in &source_entries {
             if existing_names.contains(name) {
                 skipped_existing.push(name.clone());
-            } else {
+            } else if let Some(tval) = json_server_to_toml(val) {
                 added.push(name.clone());
+                toml_candidates.push((name.clone(), tval));
             }
         }
 
@@ -506,12 +558,8 @@ pub(super) fn sync_mcp_between_paths(
             .as_table_mut()
             .ok_or_else(|| CageError::Command("Target `mcp_servers` is not a table".into()))?;
 
-        for (name, val) in source_entries {
-            if added.contains(&name) {
-                if let Some(tval) = json_server_to_toml(&val) {
-                    mcp_tbl.insert(name, tval);
-                }
-            }
+        for (name, tval) in toml_candidates {
+            mcp_tbl.insert(name, tval);
         }
 
         let rendered = toml::to_string_pretty(&doc)
@@ -636,6 +684,16 @@ pub(super) fn sync_mcp_between_paths(
                 val
             };
             target_map.insert(name, formatted);
+        }
+    }
+    if to_spec.id != "opencode" && to_spec.id != "zcode" {
+        if let Some(dis) = root_obj
+            .get_mut("_cage_disabled_mcpServers")
+            .and_then(|v| v.as_object_mut())
+        {
+            for name in &added {
+                dis.remove(name);
+            }
         }
     }
 

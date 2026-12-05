@@ -1,0 +1,789 @@
+use super::{scrub_environment, SandboxEnvPolicy, SandboxProfileKind, SandboxProfilePreview};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn sbpl_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn normalize_sbpl_path(p: &Path) -> String {
+    let raw = p.display().to_string();
+    let mut collapsed = String::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for ch in raw.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            prev_slash = false;
+            collapsed.push(ch);
+        }
+    }
+    if collapsed.len() > 1 {
+        collapsed.trim_end_matches('/').to_string()
+    } else {
+        collapsed
+    }
+}
+
+fn canonical_pair(p: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let raw = normalize_sbpl_path(p);
+    out.push(raw.clone());
+    if let Some(canon) = crate::system::canonicalize_deepest_existing(p) {
+        let cs = normalize_sbpl_path(&canon);
+        if cs != raw {
+            out.push(cs);
+        }
+    }
+    out
+}
+
+fn push_unique_rel_paths(out: &mut Vec<String>, home: &Path, home_canon: &Path, rels: &[&str]) {
+    for rel in rels {
+        for base in [home, home_canon] {
+            let p = base.join(rel);
+            for s in canonical_pair(&p) {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+}
+
+fn sbpl_path_matcher(p: &str) -> String {
+    let is_file_like = p.ends_with(".json")
+        || p.ends_with(".toml")
+        || p.ends_with(".sock")
+        || p.ends_with(".netrc")
+        || p.ends_with(".git-credentials")
+        || p.ends_with(".npmrc")
+        || p.ends_with(".pypirc")
+        || p.ends_with(".git/config");
+    if is_file_like {
+        format!("  (literal \"{}\")\n", sbpl_escape(p))
+    } else {
+        format!("  (subpath \"{}\")\n", sbpl_escape(p))
+    }
+}
+
+/// Inspect `<workspace>/.git`. If it is a regular file or symlink (e.g. Git worktree or submodule),
+/// returns `(true, extra_git_protected_paths)` containing `<gitdir>/{hooks,config}` and `<commondir>/{hooks,config}`.
+fn resolve_worktree_git_protected_paths(workspace: &Path) -> (bool, Vec<PathBuf>) {
+    let dot_git = workspace.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return (false, Vec::new());
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        return (false, Vec::new());
+    }
+    let mut extra = Vec::new();
+    let Ok(mut f) = fs::File::open(&dot_git) else {
+        return (true, extra);
+    };
+    let mut raw = String::new();
+    use std::io::Read;
+    let _ = f.by_ref().take(4096).read_to_string(&mut raw);
+    for line in raw.lines() {
+        if let Some(rest) = line.trim().strip_prefix("gitdir:") {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let gd = PathBuf::from(trimmed);
+            let resolved_gd = if gd.is_absolute() {
+                gd
+            } else {
+                workspace.join(gd)
+            };
+            extra.push(resolved_gd.join("hooks"));
+            extra.push(resolved_gd.join("config"));
+
+            let commondir_file = resolved_gd.join("commondir");
+            if let Ok(mut cf) = fs::File::open(&commondir_file) {
+                let mut cd_raw = String::new();
+                let _ = cf.by_ref().take(4096).read_to_string(&mut cd_raw);
+                let cd_str = cd_raw.trim();
+                if !cd_str.is_empty() {
+                    let cd_path = PathBuf::from(cd_str);
+                    let resolved_cd = if cd_path.is_absolute() {
+                        cd_path
+                    } else {
+                        resolved_gd.join(cd_path)
+                    };
+                    extra.push(resolved_cd.join("hooks"));
+                    extra.push(resolved_cd.join("config"));
+                }
+            }
+            break;
+        }
+    }
+    (true, extra)
+}
+
+fn collect_protected_parent_dirs(
+    protected_targets: &[String],
+    allowed_write_roots: &[String],
+    ws_roots: &[String],
+) -> Vec<String> {
+    let mut parents: Vec<String> = Vec::new();
+    for root in ws_roots {
+        if !root.is_empty() && root != "/" && !parents.contains(root) {
+            parents.push(root.clone());
+        }
+    }
+    let is_inside_root = |ps: &str, roots: &[String]| -> bool {
+        roots
+            .iter()
+            .any(|r| !r.is_empty() && r != "/" && ps.starts_with(&format!("{r}/")))
+    };
+    let is_exact_root = |ps: &str, roots: &[String]| -> bool {
+        roots.iter().any(|r| !r.is_empty() && r == ps)
+    };
+
+    for raw in protected_targets {
+        let mut cur = Path::new(raw);
+        while let Some(parent) = cur.parent() {
+            let ps = normalize_sbpl_path(parent);
+            if ps.is_empty() || ps == "/" {
+                break;
+            }
+            if is_exact_root(&ps, ws_roots) {
+                if !parents.contains(&ps) {
+                    parents.push(ps.clone());
+                }
+                // Continue walking upward if ws_root itself lies strictly inside an allowed write root
+                // (e.g. Review workspace at /private/tmp/work/repo under /private/tmp).
+                if is_inside_root(&ps, allowed_write_roots) {
+                    cur = parent;
+                    continue;
+                }
+                break;
+            }
+            if is_inside_root(&ps, ws_roots) || is_inside_root(&ps, allowed_write_roots) {
+                if !parents.contains(&ps) {
+                    parents.push(ps);
+                }
+                cur = parent;
+            } else {
+                // e.g. policy_root/.cage.toml when workspace is a subdirectory of policy_root:
+                // protect the enclosing policy_root directory against rename as well.
+                if raw.ends_with("/.cage.toml") && !parents.contains(&ps) {
+                    parents.push(ps);
+                }
+                break;
+            }
+        }
+    }
+    parents
+}
+
+/// Generate a deterministic macOS Seatbelt (SBPL) profile enforcing kernel-level isolation.
+/// Note: In Apple Seatbelt, the LAST matching rule wins.
+pub fn preview_sandbox_profile(
+    profile: SandboxProfileKind,
+    workspace: &Path,
+    extra_write_paths: &[PathBuf],
+) -> SandboxProfilePreview {
+    preview_sandbox_profile_with_options(profile, workspace, extra_write_paths, None, &[])
+}
+
+fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Merge repository `.cage.toml` policy monotonically onto caller-requested sandbox options.
+/// Tightenings (`strict`/`offline`/`review`, `scrub`, `protected_write_paths`) ALWAYS apply;
+/// relaxations (`allowed_write_paths`, `pass_env`, `inherit`) apply ONLY when the repo is trusted.
+pub(super) fn merge_repo_policy_into_sandbox(
+    home: &Path,
+    profile: SandboxProfileKind,
+    workspace: &Path,
+    extra_write_paths: &[PathBuf],
+    env_policy: Option<SandboxEnvPolicy>,
+    pass_env: &[String],
+    policy_ctx: Option<(PathBuf, crate::policy::RepoPolicySpec, String)>,
+) -> (
+    SandboxProfileKind,
+    Vec<PathBuf>,
+    SandboxEnvPolicy,
+    Vec<String>,
+    Vec<PathBuf>,
+) {
+    let mut eff_profile = profile;
+    let mut eff_writes = extra_write_paths.to_vec();
+    let mut eff_pass_env = pass_env.to_vec();
+    let mut eff_denies: Vec<PathBuf> = Vec::new();
+    let mut eff_env = env_policy.unwrap_or_else(|| SandboxEnvPolicy::default_for_profile(profile));
+
+    if let Some((policy_root, repo_policy, trust_state)) = policy_ctx {
+        let trusted = trust_state == "trusted";
+
+        if let Some(ref prof_str) = repo_policy.sandbox_profile {
+            if let Ok(repo_prof) = SandboxProfileKind::parse(prof_str) {
+                let next_prof = eff_profile.max_strict(repo_prof);
+                if next_prof != eff_profile {
+                    eff_profile = next_prof;
+                    if env_policy.is_none() {
+                        eff_env = SandboxEnvPolicy::default_for_profile(eff_profile);
+                    }
+                }
+            }
+        }
+
+        if let Some(ref ep_str) = repo_policy.env_policy {
+            if ep_str.eq_ignore_ascii_case("scrub") {
+                // Scrub is monotonic tightening and always overrides Inherit
+                eff_env = SandboxEnvPolicy::Scrub;
+            } else if ep_str.eq_ignore_ascii_case("inherit")
+                && trusted
+                && env_policy.is_none()
+                && eff_profile == SandboxProfileKind::Workspace
+            {
+                eff_env = SandboxEnvPolicy::Inherit;
+            }
+        }
+
+        // Always protect the enclosing repo's `.cage.toml` even when workspace is a subdirectory.
+        let policy_toml = policy_root.join(".cage.toml");
+        if !eff_denies.contains(&policy_toml) {
+            eff_denies.push(policy_toml);
+        }
+
+        // Protected write paths are ALWAYS enforced as kernel write denies (trusted or untrusted)
+        for rel in &repo_policy.protected_write_paths {
+            let clean = rel.trim().trim_end_matches('/');
+            if !clean.is_empty() {
+                eff_denies.push(policy_root.join(clean));
+                let ws_rel = workspace.join(clean);
+                if !eff_denies.contains(&ws_rel) {
+                    eff_denies.push(ws_rel);
+                }
+            }
+        }
+
+        // Relaxations ONLY when trusted
+        if trusted {
+            if eff_profile != SandboxProfileKind::Review {
+                for allowed in &repo_policy.allowed_write_paths {
+                    if crate::policy::is_hard_denied_allowed_write_path(allowed).is_some() {
+                        continue;
+                    }
+                    let p = expand_home_path(allowed, home);
+                    if !eff_writes.contains(&p) {
+                        eff_writes.push(p);
+                    }
+                }
+            }
+            for key in &repo_policy.pass_env {
+                let k = key.trim();
+                if !k.is_empty() && !eff_pass_env.iter().any(|x| x == k) {
+                    eff_pass_env.push(k.to_string());
+                }
+            }
+        }
+    }
+
+    (eff_profile, eff_writes, eff_env, eff_pass_env, eff_denies)
+}
+
+pub fn preview_sandbox_profile_with_options(
+    profile: SandboxProfileKind,
+    workspace: &Path,
+    extra_write_paths: &[PathBuf],
+    env_policy: Option<SandboxEnvPolicy>,
+    pass_env: &[String],
+) -> SandboxProfilePreview {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let host_env: Vec<(String, String)> = std::env::vars().collect();
+    let policy_ctx = crate::policy::load_effective_policy_for_cwd(workspace);
+    let (eff_profile, eff_writes, eff_env, eff_pass_env, eff_denies) =
+        merge_repo_policy_into_sandbox(
+            &home,
+            profile,
+            workspace,
+            extra_write_paths,
+            env_policy,
+            pass_env,
+            policy_ctx,
+        );
+    preview_sandbox_profile_in_with_env_and_denies(
+        &home,
+        eff_profile,
+        workspace,
+        SandboxPreviewOpts {
+            extra_write_paths: &eff_writes,
+            env_policy: Some(eff_env),
+            pass_env: &eff_pass_env,
+            host_env: &host_env,
+            extra_denied_write_paths: &eff_denies,
+        },
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn preview_sandbox_profile_in(
+    home: &Path,
+    profile: SandboxProfileKind,
+    workspace: &Path,
+    extra_write_paths: &[PathBuf],
+) -> SandboxProfilePreview {
+    preview_sandbox_profile_in_with_env(home, profile, workspace, extra_write_paths, None, &[], &[])
+}
+
+#[cfg(test)]
+pub(crate) fn preview_sandbox_profile_in_with_env(
+    home: &Path,
+    profile: SandboxProfileKind,
+    workspace: &Path,
+    extra_write_paths: &[PathBuf],
+    env_policy: Option<SandboxEnvPolicy>,
+    pass_env: &[String],
+    host_env: &[(String, String)],
+) -> SandboxProfilePreview {
+    preview_sandbox_profile_in_with_env_and_denies(
+        home,
+        profile,
+        workspace,
+        SandboxPreviewOpts {
+            extra_write_paths,
+            env_policy,
+            pass_env,
+            host_env,
+            extra_denied_write_paths: &[],
+        },
+    )
+}
+
+pub(crate) struct SandboxPreviewOpts<'a> {
+    pub(crate) extra_write_paths: &'a [PathBuf],
+    pub(crate) env_policy: Option<SandboxEnvPolicy>,
+    pub(crate) pass_env: &'a [String],
+    pub(crate) host_env: &'a [(String, String)],
+    pub(crate) extra_denied_write_paths: &'a [PathBuf],
+}
+
+pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
+    home: &Path,
+    profile: SandboxProfileKind,
+    workspace: &Path,
+    opts: SandboxPreviewOpts<'_>,
+) -> SandboxProfilePreview {
+    let SandboxPreviewOpts {
+        extra_write_paths,
+        env_policy,
+        pass_env,
+        host_env,
+        extra_denied_write_paths,
+    } = opts;
+    let resolved_env_policy = env_policy.unwrap_or_else(|| SandboxEnvPolicy::default_for_profile(profile));
+    let (_, stripped_env_keys) = scrub_environment(host_env, resolved_env_policy, pass_env);
+
+    let ws_canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let ws_str = normalize_sbpl_path(&ws_canon);
+    let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+
+    // Sensitive credential directories & files kernel-denied for read across ALL profiles.
+    let always_denied_read_rels = [
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".config/gh",
+        ".config/cage",
+        ".docker/config.json",
+        ".docker/run/docker.sock",
+        ".netrc",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        "Library/Application Support/Google/Chrome",
+        "Library/Safari",
+    ];
+    // Agent OAuth / Keychain auth stores: blocked for read in Strict/Offline/Review,
+    // allowed for read (never write) in Workspace so OAuth-logged-in agents still launch cleanly.
+    let agent_auth_rels = [
+        ".claude/.credentials.json",
+        ".codex/auth.json",
+        ".gemini/oauth_creds.json",
+        ".local/share/opencode/auth.json",
+        ".claude.json",
+        "Library/Keychains",
+    ];
+    // Global agent hooks/settings & shell/git/launch persistence targets always protected from writes.
+    let global_guardrail_write_rels = [
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".claude.json",
+        ".codex/hooks.json",
+        ".codex/config.toml",
+        ".cursor/hooks.json",
+        ".gemini/settings.json",
+        ".local/bin",
+        "Library/LaunchAgents",
+        ".gitconfig",
+        ".config/git",
+        ".config/fish",
+        ".zshenv",
+        ".zshrc",
+        ".zprofile",
+        ".zlogin",
+        ".zlogout",
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".profile",
+    ];
+
+    let mut denied_read_paths: Vec<String> = Vec::new();
+    push_unique_rel_paths(
+        &mut denied_read_paths,
+        home,
+        &home_canon,
+        &always_denied_read_rels,
+    );
+    if profile != SandboxProfileKind::Workspace {
+        push_unique_rel_paths(&mut denied_read_paths, home, &home_canon, &agent_auth_rels);
+        for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+            let s = sock.to_string();
+            if !denied_read_paths.contains(&s) {
+                denied_read_paths.push(s);
+            }
+        }
+    }
+
+    let mut denied_global_write_paths: Vec<String> = Vec::new();
+    push_unique_rel_paths(
+        &mut denied_global_write_paths,
+        home,
+        &home_canon,
+        &always_denied_read_rels,
+    );
+    push_unique_rel_paths(
+        &mut denied_global_write_paths,
+        home,
+        &home_canon,
+        &agent_auth_rels,
+    );
+    push_unique_rel_paths(
+        &mut denied_global_write_paths,
+        home,
+        &home_canon,
+        &global_guardrail_write_rels,
+    );
+    if profile != SandboxProfileKind::Workspace {
+        for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+            let s = sock.to_string();
+            if !denied_global_write_paths.contains(&s) {
+                denied_global_write_paths.push(s);
+            }
+        }
+    }
+
+    // Allowed write roots: strictly workspace + temp/device + safe agent runtime session dirs
+    // (`Review` profile excludes workspace, extra_write_paths, and agent runtime write dirs).
+    let mut allowed_write_paths: Vec<String> = Vec::new();
+    if profile != SandboxProfileKind::Review {
+        for p in canonical_pair(workspace) {
+            if !allowed_write_paths.contains(&p) {
+                allowed_write_paths.push(p);
+            }
+        }
+    }
+    for base in ["/tmp", "/private/tmp", "/private/var/folders", "/dev"] {
+        let s = base.to_string();
+        if !allowed_write_paths.contains(&s) {
+            allowed_write_paths.push(s);
+        }
+    }
+    // Agent session & cache subdirectories (never granting write to settings/hooks/auth files)
+    let agent_rw_rels: &[&str] = match profile {
+        SandboxProfileKind::Workspace => &[
+            ".claude/projects",
+            ".claude/todos",
+            ".claude/debug",
+            ".codex/sessions",
+            ".cache",
+            "Library/Caches",
+        ],
+        SandboxProfileKind::Strict | SandboxProfileKind::Offline => &[
+            ".claude/projects",
+            ".claude/todos",
+            ".codex/sessions",
+        ],
+        SandboxProfileKind::Review => &[],
+    };
+    push_unique_rel_paths(&mut allowed_write_paths, home, &home_canon, agent_rw_rels);
+    if profile != SandboxProfileKind::Review {
+        for extra in extra_write_paths {
+            let expanded = expand_home_path(&extra.display().to_string(), home);
+            for p in canonical_pair(&expanded) {
+                if p.is_empty() || p == "/" {
+                    continue;
+                }
+                if !allowed_write_paths.contains(&p) {
+                    allowed_write_paths.push(p);
+                }
+            }
+        }
+    }
+
+    let mut denied_workspace_writes: Vec<String> = Vec::new();
+    // Always protect `.cage.toml` against agent self-tampering across ALL profiles (including Workspace).
+    push_unique_rel_paths(
+        &mut denied_workspace_writes,
+        workspace,
+        &ws_canon,
+        &[".cage.toml"],
+    );
+    match profile {
+        SandboxProfileKind::Workspace => {}
+        SandboxProfileKind::Strict | SandboxProfileKind::Offline => {
+            let ws_deny_rels = [
+                ".git/hooks",
+                ".git/config",
+                ".claude/settings.json",
+                ".claude/settings.local.json",
+                ".cursor/hooks.json",
+                ".vscode/tasks.json",
+                ".mcp.json",
+            ];
+            push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &ws_deny_rels);
+
+            // In Git worktrees/submodules, `<workspace>/.git` is a regular pointer file (`gitdir: ...`).
+            // Deny writing to `.git` itself as well as the resolved `<gitdir>`/`<commondir>` hooks & config.
+            let (git_is_pointer, extra_git_paths) = resolve_worktree_git_protected_paths(workspace);
+            if git_is_pointer {
+                push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &[".git"]);
+                for gp in extra_git_paths {
+                    for s in canonical_pair(&gp) {
+                        if !denied_workspace_writes.contains(&s) {
+                            denied_workspace_writes.push(s);
+                        }
+                    }
+                }
+            }
+        }
+        SandboxProfileKind::Review => {
+            let ws_deny_rels = [".git", ".claude", ".mcp.json", ".vscode", ".cursor"];
+            push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &ws_deny_rels);
+        }
+    }
+    for extra_deny in extra_denied_write_paths {
+        for p in canonical_pair(extra_deny) {
+            if !denied_workspace_writes.contains(&p) {
+                denied_workspace_writes.push(p);
+            }
+        }
+    }
+
+    let mut sbpl = String::new();
+    sbpl.push_str("(version 1)\n");
+    sbpl.push_str(";; Generated by Cage native macOS Seatbelt sandbox\n");
+    sbpl.push_str("(allow default)\n\n");
+
+    // 1. Deny all file writes globally, then carve out strictly allowed write subpaths
+    sbpl.push_str("(deny file-write*)\n");
+    sbpl.push_str("(allow file-write*\n");
+    for p in &allowed_write_paths {
+        sbpl.push_str(&format!("  (subpath \"{}\")\n", sbpl_escape(p)));
+    }
+    sbpl.push_str(")\n\n");
+
+    // 2. Always deny writing to credential stores and global guardrail configs (even when workspace == $HOME)
+    sbpl.push_str("(deny file-write*\n");
+    for p in &denied_global_write_paths {
+        sbpl.push_str(&sbpl_path_matcher(p));
+    }
+    sbpl.push_str(")\n\n");
+
+    // Pre-compute denied Unix sockets so their parent directories inside writable roots (e.g. /tmp, /private/var/folders)
+    // are also protected against parent-directory rename swaps.
+    let mut denied_unix_sockets: Vec<String> = Vec::new();
+    push_unique_rel_paths(
+        &mut denied_unix_sockets,
+        home,
+        &home_canon,
+        &[".config/cage/approval-admin.sock"],
+    );
+    if profile != SandboxProfileKind::Workspace {
+        for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
+            let s = sock.to_string();
+            if !denied_unix_sockets.contains(&s) {
+                denied_unix_sockets.push(s);
+            }
+        }
+        push_unique_rel_paths(
+            &mut denied_unix_sockets,
+            home,
+            &home_canon,
+            &[".docker/run/docker.sock"],
+        );
+        if let Some((_, ssh_sock)) = host_env.iter().find(|(k, _)| k == "SSH_AUTH_SOCK") {
+            let s = ssh_sock.trim();
+            if s.starts_with('/') {
+                for p in canonical_pair(Path::new(s)) {
+                    if !denied_unix_sockets.contains(&p) {
+                        denied_unix_sockets.push(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Strict / Offline / Review: block persistence files (and entire workspace in Review),
+    // and block unlinking/renaming intermediate parent directories for ALL denied read/write/socket
+    // targets inside any writable root so protected files cannot be bypassed via parent directory rename.
+    let ws_roots = canonical_pair(workspace);
+    let mut all_parent_protect_targets: Vec<String> = Vec::new();
+    all_parent_protect_targets.extend(denied_workspace_writes.iter().cloned());
+    all_parent_protect_targets.extend(denied_global_write_paths.iter().cloned());
+    all_parent_protect_targets.extend(denied_read_paths.iter().cloned());
+    all_parent_protect_targets.extend(denied_unix_sockets.iter().cloned());
+    if profile == SandboxProfileKind::Review {
+        all_parent_protect_targets.extend(ws_roots.iter().cloned());
+    }
+    let protected_parents = collect_protected_parent_dirs(
+        &all_parent_protect_targets,
+        &allowed_write_paths,
+        &ws_roots,
+    );
+    if profile == SandboxProfileKind::Review || !denied_workspace_writes.is_empty() || !protected_parents.is_empty() {
+        if profile == SandboxProfileKind::Review || !denied_workspace_writes.is_empty() {
+            sbpl.push_str("(deny file-write*\n");
+            if profile == SandboxProfileKind::Review {
+                for p in &ws_roots {
+                    sbpl.push_str(&format!("  (subpath \"{}\")\n", sbpl_escape(p)));
+                }
+            }
+            for p in &denied_workspace_writes {
+                sbpl.push_str(&sbpl_path_matcher(p));
+            }
+            sbpl.push_str(")\n");
+        }
+        if !protected_parents.is_empty() {
+            sbpl.push_str("(deny file-write-unlink file-write-create\n");
+            for dir in &protected_parents {
+                sbpl.push_str(&format!("  (literal \"{}\")\n", sbpl_escape(dir)));
+            }
+            sbpl.push_str(")\n");
+        }
+        sbpl.push('\n');
+    }
+
+    // 4. Deny reading sensitive credentials, keys, Cage config, and browser profiles
+    sbpl.push_str("(deny file-read*\n");
+    for p in &denied_read_paths {
+        sbpl.push_str(&sbpl_path_matcher(p));
+    }
+    sbpl.push_str(")\n");
+
+    // 4b. Permit narrow IPC access to Cage's own Hook-only approval socket & read-only policy/pin/budget
+    // snapshots (including `file-read-metadata` so lstat/metadata works inside Seatbelt) while keeping
+    // `config.json`, `approval-admin.sock`, and `approval-admin.token` strictly kernel-denied.
+    {
+        let mut ro_snapshot_paths = Vec::new();
+        push_unique_rel_paths(
+            &mut ro_snapshot_paths,
+            home,
+            &home_canon,
+            &[
+                ".config/cage/budget-cache.json",
+                ".config/cage/runtime-policy-snapshot.json",
+                ".config/cage/mcp-pins.json",
+                ".config/cage/trusted-policies.json",
+                ".config/cage/mcp-gateway-catalog.json",
+            ],
+        );
+        sbpl.push_str("\n(allow file-read-data file-read-metadata\n");
+        for p in &ro_snapshot_paths {
+            sbpl.push_str(&format!("  (literal \"{}\")\n", sbpl_escape(p)));
+        }
+        sbpl.push_str(")\n");
+
+        if matches!(
+            profile,
+            SandboxProfileKind::Workspace | SandboxProfileKind::Strict
+        ) {
+            let mut sock_paths = Vec::new();
+            push_unique_rel_paths(
+                &mut sock_paths,
+                home,
+                &home_canon,
+                &[".config/cage/approval.sock"],
+            );
+            sbpl.push_str("(allow file-read-data file-read-metadata file-write-data\n");
+            for p in &sock_paths {
+                sbpl.push_str(&format!("  (literal \"{}\")\n", sbpl_escape(p)));
+            }
+            sbpl.push_str(")\n");
+        }
+    }
+
+    // 5. Network & Unix socket hardening:
+    // - Always deny connecting to Cage's operator-only `approval-admin.sock`.
+    // - In Strict / Offline / Review, deny Docker daemon sockets & inherited SSH_AUTH_SOCK.
+    // - In Offline / Review, deny all outbound IP except localhost and block mDNSResponder socket.
+    let network_mode = if matches!(
+        profile,
+        SandboxProfileKind::Offline | SandboxProfileKind::Review
+    ) {
+        sbpl.push_str("\n(deny network-outbound)\n");
+        sbpl.push_str("(allow network-outbound\n");
+        sbpl.push_str("  (remote ip \"localhost:*\")\n");
+        sbpl.push_str("  (remote unix-socket)\n");
+        sbpl.push_str(")\n");
+        for sock in ["/var/run/mDNSResponder", "/private/var/run/mDNSResponder"] {
+            let s = sock.to_string();
+            if !denied_unix_sockets.contains(&s) {
+                denied_unix_sockets.push(s);
+            }
+        }
+        "loopback-only".to_string()
+    } else {
+        "allow-outbound".to_string()
+    };
+
+    if !denied_unix_sockets.is_empty() {
+        sbpl.push_str("(deny network-outbound\n");
+        for sock in &denied_unix_sockets {
+            sbpl.push_str(&format!(
+                "  (remote unix-socket (path-literal \"{}\"))\n",
+                sbpl_escape(sock)
+            ));
+        }
+        sbpl.push_str(")\n");
+    }
+
+    let pstr = profile.as_str();
+    let sample_commands = vec![
+        format!("cage run --profile {pstr} -- claude"),
+        format!("cage run --profile {pstr} -- codex"),
+        format!("cage run --profile {pstr} -- opencode"),
+    ];
+
+    SandboxProfilePreview {
+        profile: pstr.into(),
+        workspace: ws_str,
+        supported_on_os: cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").is_file(),
+        denied_read_paths,
+        allowed_write_paths,
+        denied_workspace_writes,
+        network_mode,
+        seatbelt_sbpl: sbpl,
+        sample_commands,
+        env_policy: resolved_env_policy.as_str().to_string(),
+        stripped_env_keys,
+    }
+}
+

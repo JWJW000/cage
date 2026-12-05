@@ -1,0 +1,661 @@
+use super::profile::merge_repo_policy_into_sandbox;
+use super::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::Command;
+
+
+    #[test]
+    fn generates_seatbelt_profiles_for_workspace_strict_and_offline() {
+        let home = PathBuf::from("/Users/tester");
+        let ws = PathBuf::from("/Users/tester/repo/");
+
+        let p_ws = preview_sandbox_profile_in(&home, SandboxProfileKind::Workspace, &ws, &[]);
+        assert_eq!(p_ws.workspace, "/Users/tester/repo");
+        assert!(p_ws.seatbelt_sbpl.contains("(deny file-write*)"));
+        assert!(p_ws.seatbelt_sbpl.contains("/Users/tester/.ssh"));
+        assert!(p_ws.seatbelt_sbpl.contains("/Users/tester/.config/cage"));
+        // Workspace mode preserves read access to OAuth credentials while still denying writes to them.
+        assert!(!p_ws
+            .denied_read_paths
+            .iter()
+            .any(|p| p.ends_with(".claude/.credentials.json")));
+        assert!(p_ws.seatbelt_sbpl.contains("/Users/tester/.claude/.credentials.json"));
+        assert!(!p_ws.seatbelt_sbpl.contains("(deny network-outbound)"));
+
+        let p_strict = preview_sandbox_profile_in(&home, SandboxProfileKind::Strict, &ws, &[]);
+        assert!(p_strict.seatbelt_sbpl.contains(".git/hooks"));
+        assert!(p_strict.seatbelt_sbpl.contains(".git/config"));
+        assert!(p_strict.seatbelt_sbpl.contains(".vscode/tasks.json"));
+        assert!(p_strict.seatbelt_sbpl.contains(".claude/settings.json"));
+        assert!(p_strict
+            .denied_read_paths
+            .iter()
+            .any(|p| p.ends_with(".claude/.credentials.json")));
+
+        let p_off = preview_sandbox_profile_in(&home, SandboxProfileKind::Offline, &ws, &[]);
+        assert!(p_off.seatbelt_sbpl.contains("(deny network-outbound)"));
+        assert!(p_off.seatbelt_sbpl.contains("(remote ip \"localhost:*\")"));
+        assert!(!p_off.seatbelt_sbpl.contains("127.0.0.1"));
+        assert_eq!(p_off.network_mode, "loopback-only");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn enforces_real_macos_seatbelt_write_and_credential_isolation() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("cage_sb_live_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws = base.join("ws with space");
+        let outside = base.join("outside");
+        fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+        fs::create_dir_all(fake_home.join(".config/cage")).unwrap();
+        fs::create_dir_all(fake_home.join(".claude")).unwrap();
+        fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let secret_file = fake_home.join(".ssh/id_test");
+        fs::write(&secret_file, "SECRET_KEY_MATERIAL").unwrap();
+        let oauth_file = fake_home.join(".claude/.credentials.json");
+        fs::write(&oauth_file, r#"{"access":"ok"}"#).unwrap();
+        let git_config = ws.join(".git/config");
+        fs::write(&git_config, "[core]\n\trepositoryformatversion = 0\n").unwrap();
+
+        let preview = preview_sandbox_profile_in(&fake_home, SandboxProfileKind::Strict, &ws, &[]);
+
+        // 1. Writing inside workspace (with space in path) MUST succeed
+        let ok_target = ws.join("allowed.txt");
+        let out_ok = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo hi > '{}'", ok_target.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_ok.status.success(),
+            "write inside workspace should succeed: stderr={}",
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+        assert!(ok_target.is_file());
+
+        // 2. Reading denied ~/.ssh secret MUST be blocked by macOS kernel
+        let out_read = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/cat",
+                &secret_file.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_read.status.success(),
+            "reading denied credential path must fail under Seatbelt"
+        );
+        assert!(!String::from_utf8_lossy(&out_read.stdout).contains("SECRET_KEY_MATERIAL"));
+
+        // 3. Writing to .git/hooks AND .git/config inside workspace under Strict MUST be blocked
+        let hook_target = ws.join(".git/hooks/post-checkout");
+        let out_hook = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo evil > '{}'", hook_target.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out_hook.status.success());
+        assert!(!hook_target.exists());
+
+        let out_gcfg = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo hooksPath=/tmp/evil >> '{}'", git_config.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_gcfg.status.success(),
+            "writing .git/config under strict Seatbelt profile must be kernel-denied"
+        );
+
+        // 4. Offline profile MUST compile & execute cleanly on macOS (no exit-65 SBPL syntax error!)
+        let off_preview =
+            preview_sandbox_profile_in(&fake_home, SandboxProfileKind::Offline, &ws, &[]);
+        let out_off = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &off_preview.seatbelt_sbpl, "--", "/bin/echo", "offline-ok"])
+            .output()
+            .unwrap();
+        assert!(
+            out_off.status.success(),
+            "offline Seatbelt profile failed with code {:?}: stderr={}",
+            out_off.status.code(),
+            String::from_utf8_lossy(&out_off.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out_off.stdout).trim(), "offline-ok");
+
+        // 5. Workspace == $HOME MUST still deny writes to ~/.ssh & ~/.config/cage while allowing OAuth read
+        let home_ws_preview =
+            preview_sandbox_profile_in(&fake_home, SandboxProfileKind::Workspace, &fake_home, &[]);
+        let ssh_auth = fake_home.join(".ssh/authorized_keys");
+        let out_ssh_write = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &home_ws_preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo evil > '{}'", ssh_auth.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_ssh_write.status.success(),
+            "writing ~/.ssh when workspace==$HOME must be kernel-denied"
+        );
+        assert!(!ssh_auth.exists());
+
+        let out_oauth_read = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &home_ws_preview.seatbelt_sbpl,
+                "--",
+                "/bin/cat",
+                &oauth_file.display().to_string(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_oauth_read.status.success(),
+            "workspace profile must allow reading agent OAuth credentials"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scrub_environment_strips_secret_keys_and_dlp_values_while_preserving_pass_env() {
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+        let fake_oai = format!("{}{}", "sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+        let fake_aws = format!("{}{}", "AKIA", "1234567890ABCDEF");
+        let host_env = vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("HOME".to_string(), "/Users/tester".to_string()),
+            ("LC_ALL".to_string(), "en_US.UTF-8".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), fake_ant.clone()),
+            ("AWS_ACCESS_KEY_ID".to_string(), fake_aws),
+            ("GITHUB_TOKEN".to_string(), "ghp_1234567890".to_string()),
+            ("MY_CUSTOM_PLAIN_VAR".to_string(), fake_oai.clone()),
+            ("MY_SAFE_FLAG".to_string(), "enabled".to_string()),
+            ("OPENAI_API_KEY".to_string(), fake_oai),
+        ];
+
+        let (kept, stripped) = scrub_environment(
+            &host_env,
+            SandboxEnvPolicy::Scrub,
+            &["OPENAI_API_KEY".to_string()],
+        );
+        assert!(kept.iter().any(|(k, _)| k == "PATH"));
+        assert!(kept.iter().any(|(k, _)| k == "LC_ALL"));
+        assert!(kept.iter().any(|(k, _)| k == "MY_SAFE_FLAG"));
+        assert!(kept.iter().any(|(k, _)| k == "OPENAI_API_KEY"));
+        assert!(!kept.iter().any(|(k, _)| k == "ANTHROPIC_API_KEY"));
+        assert!(!kept.iter().any(|(k, _)| k == "AWS_ACCESS_KEY_ID"));
+        assert!(!kept.iter().any(|(k, _)| k == "GITHUB_TOKEN"));
+        assert!(!kept.iter().any(|(k, _)| k == "MY_CUSTOM_PLAIN_VAR"));
+
+        assert!(stripped.contains(&"ANTHROPIC_API_KEY".to_string()));
+        assert!(stripped.contains(&"AWS_ACCESS_KEY_ID".to_string()));
+        assert!(stripped.contains(&"GITHUB_TOKEN".to_string()));
+        assert!(stripped.contains(&"MY_CUSTOM_PLAIN_VAR".to_string()));
+        assert!(!stripped.contains(&"OPENAI_API_KEY".to_string()));
+        // Never leak secret values into stripped_env_keys
+        for s in &stripped {
+            assert!(!s.contains("sk-ant"));
+            assert!(!s.contains("sk-proj"));
+            assert!(!s.contains("AKIA"));
+        }
+
+        let (kept_inherit, stripped_inherit) =
+            scrub_environment(&host_env, SandboxEnvPolicy::Inherit, &[]);
+        assert_eq!(kept_inherit.len(), host_env.len());
+        assert!(stripped_inherit.is_empty());
+
+        // Legacy SandboxProfilePreview JSON without env_policy / stripped_env_keys deserializes cleanly
+        let legacy_preview_json = r#"{
+            "profile":"strict","workspace":"/tmp/ws","supported_on_os":true,
+            "denied_read_paths":[],"allowed_write_paths":[],"denied_workspace_writes":[],
+            "network_mode":"allow-outbound","seatbelt_sbpl":"","sample_commands":[]
+        }"#;
+        let parsed: SandboxProfilePreview = serde_json::from_str(legacy_preview_json).unwrap();
+        assert_eq!(parsed.env_policy, "scrub");
+        assert!(parsed.stripped_env_keys.is_empty());
+    }
+
+    #[test]
+    fn review_profile_parses_defaults_to_scrub_and_excludes_workspace_writes() {
+        assert_eq!(SandboxProfileKind::parse("review").unwrap(), SandboxProfileKind::Review);
+        assert_eq!(SandboxProfileKind::parse("read-only").unwrap(), SandboxProfileKind::Review);
+        assert_eq!(SandboxProfileKind::parse("readonly").unwrap(), SandboxProfileKind::Review);
+        assert_eq!(
+            SandboxEnvPolicy::default_for_profile(SandboxProfileKind::Review),
+            SandboxEnvPolicy::Scrub
+        );
+        assert_eq!(
+            SandboxEnvPolicy::default_for_profile(SandboxProfileKind::Workspace),
+            SandboxEnvPolicy::Inherit
+        );
+
+        let home = PathBuf::from("/Users/tester");
+        let ws = PathBuf::from("/Users/tester/repo");
+        let extra = PathBuf::from("/Users/tester/extra_dir");
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+        let host_env = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), fake_ant),
+        ];
+        let preview = preview_sandbox_profile_in_with_env(
+            &home,
+            SandboxProfileKind::Review,
+            &ws,
+            &[extra],
+            None,
+            &[],
+            &host_env,
+        );
+        assert_eq!(preview.profile, "review");
+        assert_eq!(preview.env_policy, "scrub");
+        assert_eq!(preview.stripped_env_keys, vec!["ANTHROPIC_API_KEY"]);
+        assert_eq!(preview.network_mode, "loopback-only");
+        assert!(!preview.allowed_write_paths.iter().any(|p| p.contains("/repo")));
+        assert!(!preview.allowed_write_paths.iter().any(|p| p.contains("extra_dir")));
+        assert!(preview.denied_workspace_writes.iter().any(|p| p.ends_with(".git")));
+        assert!(preview.denied_workspace_writes.iter().any(|p| p.ends_with(".claude")));
+        assert!(preview.denied_workspace_writes.iter().any(|p| p.ends_with(".mcp.json")));
+        assert!(preview.denied_workspace_writes.iter().any(|p| p.ends_with(".vscode")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn review_profile_kernel_denies_workspace_write_even_inside_tmpdir() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("cage_sb_review_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws = base.join("repo");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(ws.join(".git")).unwrap();
+
+        let preview = preview_sandbox_profile_in_with_env(
+            &fake_home,
+            SandboxProfileKind::Review,
+            &ws,
+            &[],
+            None,
+            &[],
+            &[],
+        );
+
+        let ws_target = ws.join("should_not_write.txt");
+        let out = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo evil > '{}'", ws_target.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(!ws_target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn repo_policy_merges_monotonically_and_protects_cage_toml_even_in_workspace() {
+        let base = std::env::temp_dir().join(format!("cage_sb_policy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("repo");
+        let extra_cache = base.join("cache");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(ws.join("infra")).unwrap();
+        fs::create_dir_all(&extra_cache).unwrap();
+
+        let repo_spec = crate::policy::RepoPolicySpec {
+            sandbox_profile: Some("strict".into()),
+            env_policy: Some("scrub".into()),
+            protected_write_paths: vec!["infra/".into()],
+            allowed_write_paths: vec![extra_cache.display().to_string()],
+            pass_env: vec!["BUILD_TAG".into()],
+            ..Default::default()
+        };
+
+        // Untrusted: strict + scrub + protected_write_paths apply; allowed_write_paths & pass_env do NOT
+        let (p1, w1, e1, pe1, d1) = merge_repo_policy_into_sandbox(
+            &home,
+            SandboxProfileKind::Workspace,
+            &ws,
+            &[],
+            Some(SandboxEnvPolicy::Inherit),
+            &[],
+            Some((ws.clone(), repo_spec.clone(), "untrusted".into())),
+        );
+        assert_eq!(p1, SandboxProfileKind::Strict);
+        assert_eq!(e1, SandboxEnvPolicy::Scrub);
+        assert!(w1.is_empty());
+        assert!(pe1.is_empty());
+        assert!(d1.iter().any(|p| p.ends_with("infra")));
+
+        // Trusted: unlocks safe allowed_write_paths & pass_env while still protecting infra & .cage.toml
+        let (p2, w2, e2, pe2, d2) = merge_repo_policy_into_sandbox(
+            &home,
+            SandboxProfileKind::Workspace,
+            &ws,
+            &[],
+            None,
+            &[],
+            Some((ws.clone(), repo_spec, "trusted".into())),
+        );
+        assert_eq!(p2, SandboxProfileKind::Strict);
+        assert_eq!(e2, SandboxEnvPolicy::Scrub);
+        assert_eq!(w2, vec![extra_cache]);
+        assert_eq!(pe2, vec!["BUILD_TAG"]);
+        assert!(d2.iter().any(|p| p.ends_with("infra")));
+
+        // Workspace profile ALWAYS denies writes to .cage.toml
+        let prev_ws = preview_sandbox_profile_in_with_env_and_denies(
+            &home,
+            SandboxProfileKind::Workspace,
+            &ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: None,
+                pass_env: &[],
+                host_env: &[],
+                extra_denied_write_paths: &d2,
+            },
+        );
+        assert!(prev_ws
+            .denied_workspace_writes
+            .iter()
+            .any(|p| p.ends_with(".cage.toml")));
+        assert!(prev_ws
+            .denied_workspace_writes
+            .iter()
+            .any(|p| p.ends_with("infra")));
+        assert!(prev_ws.seatbelt_sbpl.contains(".cage.toml"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_blocks_parent_dir_rename_bypass_and_allows_policy_snapshot_metadata() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("cage_sb_w7_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws = base.join("repo");
+        fs::create_dir_all(fake_home.join(".config/cage")).unwrap();
+        fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        fs::write(ws.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+        fs::write(fake_home.join(".config/cage/config.json"), r#"{"api_key":"SECRET"}"#).unwrap();
+        fs::write(
+            fake_home.join(".config/cage/approval-admin.token"),
+            "deadbeef",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".config/cage/runtime-policy-snapshot.json"),
+            r#"{"budget_guard_mode":"warn"}"#,
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".config/cage/budget-cache.json"),
+            r#"{"today_usd":1.5,"block_usd":1.5,"month_usd":1.5,"updated_at_secs":1700000000}"#,
+        )
+        .unwrap();
+
+        let preview = preview_sandbox_profile_in(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &ws,
+            &[PathBuf::from("~/extra_ok")],
+        );
+        assert!(
+            preview
+                .allowed_write_paths
+                .iter()
+                .any(|p| p.ends_with("home/extra_ok")),
+            "expected ~/ expansion on extra_write_paths"
+        );
+
+        // 1. Parent-directory rename attack `mv .git .git_tmp` MUST be kernel-denied!
+        let out_mv = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("mv '{}/.git' '{}/.git_tmp'", ws.display(), ws.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_mv.status.success(),
+            "renaming .git directory under Strict Seatbelt must be kernel-denied"
+        );
+        assert!(ws.join(".git/config").is_file());
+
+        // 2. Normal git index writes inside .git/ STILL succeed
+        let out_git_ok = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo ok > '{}/.git/index_test'", ws.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_git_ok.status.success(),
+            "creating normal file inside .git/ should still succeed: stderr={}",
+            String::from_utf8_lossy(&out_git_ok.stderr)
+        );
+
+        // 3. Carve-out metadata + read on runtime-policy-snapshot.json & budget-cache.json SUCCEED
+        let snap_path = fake_home.join(".config/cage/runtime-policy-snapshot.json");
+        let out_snap = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("test -f '{}' && cat '{}'", snap_path.display(), snap_path.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out_snap.status.success()
+                && String::from_utf8_lossy(&out_snap.stdout).contains("budget_guard_mode"),
+            "policy snapshot must be stat+readable inside Seatbelt: stderr={}",
+            String::from_utf8_lossy(&out_snap.stderr)
+        );
+
+        // 4. config.json and approval-admin.token remain strictly kernel-denied
+        for secret in ["config.json", "approval-admin.token"] {
+            let sp = fake_home.join(".config/cage").join(secret);
+            let out_sec = Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-p",
+                    &preview.seatbelt_sbpl,
+                    "--",
+                    "/bin/cat",
+                    &sp.display().to_string(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !out_sec.status.success(),
+                "{secret} must remain unreadable inside Seatbelt"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn seatbelt_blocks_worktree_git_pointer_overwrite_parent_rename_and_symlink_ancestor_create() {
+        if !Path::new("/usr/bin/sandbox-exec").is_file() {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("cage_sb_p6_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let work_parent = base.join("work_parent");
+        let ws = work_parent.join("wt_repo");
+        let real_git_common = base.join("main_repo/.git");
+        let real_gitdir = real_git_common.join("worktrees/wt_repo");
+        fs::create_dir_all(fake_home.join(".config/cage")).unwrap();
+        fs::create_dir_all(fake_home.join("Library/LaunchAgents")).unwrap();
+        fs::create_dir_all(ws.join("config/claude")).unwrap();
+        fs::create_dir_all(real_gitdir.join("hooks")).unwrap();
+        fs::create_dir_all(real_git_common.join("hooks")).unwrap();
+        fs::write(fake_home.join(".config/cage/approval-admin.token"), "tok").unwrap();
+        fs::write(real_git_common.join("config"), "[core]\n").unwrap();
+        fs::write(real_gitdir.join("commondir"), "../..\n").unwrap();
+        // Worktree `.git` pointer file
+        fs::write(ws.join(".git"), format!("gitdir: {}\n", real_gitdir.display())).unwrap();
+        // S-3: `.claude` is a symlink to `config/claude` while `settings.local.json` does NOT exist yet
+        std::os::unix::fs::symlink(ws.join("config/claude"), ws.join(".claude")).unwrap();
+
+        let preview = preview_sandbox_profile_in(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &ws,
+            &[],
+        );
+
+        // S-1: Overwriting `.git` pointer file in Strict Seatbelt MUST be kernel-denied
+        let out_ptr = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo 'gitdir: /tmp/evil' > '{}/.git'", ws.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_ptr.status.success(),
+            "overwriting worktree .git pointer file must be kernel-denied"
+        );
+
+        // S-3: Creating non-existent `.claude/settings.local.json` through symlinked `.claude` MUST be kernel-denied
+        let out_sym = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!("echo '{{}}' > '{}/.claude/settings.local.json'", ws.display()),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_sym.status.success(),
+            "creating .claude/settings.local.json via symlinked .claude must be kernel-denied"
+        );
+        assert!(!ws.join("config/claude/settings.local.json").exists());
+
+        // S-2a: When workspace == $HOME, renaming `$HOME/.config` MUST be kernel-denied and LaunchAgents blocked
+        let home_preview = preview_sandbox_profile_in(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &fake_home,
+            &[],
+        );
+        let out_mv_cfg = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &home_preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "mv '{}/.config' '{}/.config_bak'",
+                    fake_home.display(),
+                    fake_home.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_mv_cfg.status.success(),
+            "renaming $HOME/.config when workspace == $HOME must be kernel-denied"
+        );
+        assert!(home_preview.seatbelt_sbpl.contains("Library/LaunchAgents"));
+        assert!(home_preview.seatbelt_sbpl.contains(".local/bin"));
+        assert!(home_preview.seatbelt_sbpl.contains(".claude.json"));
+
+        // S-2b: In Review profile with workspace nested under /tmp, renaming workspace's parent MUST be kernel-denied
+        let review_preview = preview_sandbox_profile_in(
+            &fake_home,
+            SandboxProfileKind::Review,
+            &ws,
+            &[],
+        );
+        let out_mv_parent = Command::new("/usr/bin/sandbox-exec")
+            .args([
+                "-p",
+                &review_preview.seatbelt_sbpl,
+                "--",
+                "/bin/sh",
+                "-c",
+                &format!(
+                    "mv '{}' '{}_bak'",
+                    work_parent.display(),
+                    work_parent.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out_mv_parent.status.success(),
+            "renaming parent directory of Review workspace under /tmp must be kernel-denied"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

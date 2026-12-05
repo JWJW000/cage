@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import type { ThemeMode } from "./views/SettingsView";
 
-export const APP_VERSION = "0.6.0";
+export const APP_VERSION = "0.7.0";
 
 const MenuBarPopover = lazy(() =>
   import("./views/MenuBarPopover").then((m) => ({ default: m.MenuBarPopover }))

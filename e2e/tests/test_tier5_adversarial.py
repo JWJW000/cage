@@ -346,7 +346,7 @@ for line in sys.stdin:
         cage_bin = resolve_cage_bin()
         ver = subprocess.run([cage_bin, "--version"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("cage 0.6.0", ver.stdout)
+        self.assertIn("cage 0.7.0", ver.stdout)
 
         # Verify cage-core Gap 8 unit test explicitly against non-cage file preservation
         res = subprocess.run(

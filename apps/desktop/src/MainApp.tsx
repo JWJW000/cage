@@ -1189,7 +1189,7 @@ export function MainApp({
           {license?.active ? (
             <span className="tag emerald" style={{ fontSize: 10 }}>专业版</span>
           ) : (
-            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.6.0"}</span>
+            <span className="muted mono" style={{ fontSize: 10.5 }}>v{updateInfo?.current_version ?? "0.7.0"}</span>
           )}
         </div>
 

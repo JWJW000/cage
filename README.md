@@ -1,9 +1,9 @@
-# `cage` v0.6.0 — Runtime Guardian & Dev Control Plane for Coding Agents
+# `cage` v0.7.0 — Runtime Guardian & Dev Control Plane for Coding Agents
 
 **Zero telemetry. Zero cloud account. Zero kernel extensions. Direct-first networking.**  
 `cage` pairs an **open-source Rust CLI & interactive TUI** (MIT) with a **native macOS Tauri 2 + React control plane (`Cage.app`)** so you can monitor, govern, and audit every AI coding agent, MCP server, Git worktree, sandboxed session, and local dev process on your machine.
 
-> **v0.6.0 Highlights:** Lightweight menu bar **popover** control center, live coding-agent session command center & cross-agent handoff/resume, isolated Git worktree provisioning & diff review gate, macOS Seatbelt kernel sandbox with env scrubbing & launch presets, interactive Desktop approval bridge & focus alerts, instant agent attention alerts, safe **orphan** process cleanup, live MCP `tools/list` supply-chain security (Tool **Poisoning**, Tool **Shadowing**, and **SHA256** schema pinning), Lazy MCP Gateway, hook-level secret **DLP**, 16 native offline agent billing parsers + Magpie fallback, live subscription **quotas**, CSV/JSON/MD/HTML **export**, 6-tab `cage tui`, and bundled `cage` CLI inside `Cage.app`.
+> **v0.7.0 Highlights:** Shadow workspace **checkpoints** (`cage checkpoint`), live tool-call **trace** forensics (`cage trace`), environment self-diagnostics (`cage doctor`), context-bloat **diet** optimizer (`cage diet`), declarative `.cage.toml` repo **policy** engine (`cage policy`), **CI** security gate (`cage ci`), lightweight menu bar **popover** control center, live coding-agent session command center & cross-agent handoff/resume, isolated Git worktree provisioning & diff review gate, macOS Seatbelt kernel sandbox with env scrubbing & launch presets, interactive Desktop approval bridge & focus alerts, instant agent attention alerts, safe **orphan** process cleanup, live MCP `tools/list` supply-chain security (Tool **Poisoning**, Tool **Shadowing**, and **SHA256** schema pinning), Lazy MCP Gateway, hook-level secret **DLP**, 16 native offline agent billing parsers + Magpie fallback, live subscription **quotas**, CSV/JSON/MD/HTML **export**, 7-tab `cage tui`, bundled `cage` CLI inside `Cage.app`, and 34–46% faster `status`/`ports`/`memory` hot paths.
 
 ---
 
@@ -53,6 +53,12 @@
 | **`cage sessions [search\|replay\|export\|handoff\|resume] [--kill PID] [--minutes N]`** | Live agent session center, PID termination, transcript search/replay/export, DLP-redacted handoff briefs, and terminal resume. |
 | **`cage worktrees [list\|doctor\|prune\|diff\|commit\|discard\|create]`** | Multi-worktree collision/bloat radar, unified diff review, gate-enforced commit, canonical discard, and isolated `.worktrees/<slug>` provisioning. |
 | **`cage gate pre-commit\|install\|uninstall\|status`** | Git pre-commit guardrail gate blocking staged secrets, forbidden files, and critical repo-trust poisoning. |
+| **`cage checkpoint list\|create\|diff\|restore\|prune`** | Lightweight shadow workspace snapshots with secret-redacted diffing and safe rollback. |
+| **`cage trace [stats\|tail\|clear]`** | Live tool-call latency, token, and error tracing across guard hooks and MCP Gateway. |
+| **`cage doctor [--json]`** | End-to-end health diagnostics across agent hooks, MCP pins, sandbox, and runtime hygiene. |
+| **`cage diet [--json]`** | Audit context/token bloat across agent rule files, MCP schemas, and prompt caches. |
+| **`cage policy [show\|init\|trust\|untrust\|check]`** | Inspect, initialize, trust, and enforce declarative `.cage.toml` repository security policies. |
+| **`cage ci [--base REF] [--format text\|json\|sarif]`** | Non-interactive CI security & repo-trust gate with SARIF reporting. |
 | **`cage run [--profile workspace\|strict\|offline\|review] [--env-policy scrub\|inherit] [--pass-env VAR] [--allow-write DIR] [--preset NAME] [--dry-run] -- <CMD...>`** | Run any coding agent or command inside macOS Seatbelt kernel sandbox with dual-layer env secret scrubbing. |
 | **`cage presets list\|add\|remove`** | Manage secret-free quick launch presets (`--agent`, `--profile`, `--env-policy`, `--terminal`, `--pass-env`, `--allow-write`, `--prompt-prefix`). |
 | **`cage clean [--all] [--id ID] [--dry-run]`** | Scan and safely clean regenerable AI, IDE, and package-manager caches. |
@@ -90,7 +96,7 @@ See [packaging/homebrew/cage.rb](packaging/homebrew/cage.rb) and [packaging/home
 
 ### 2. macOS DMG (`Cage.app`) & In-App `PATH` Install
 
-1. Download `Cage-v0.6.0-macos-arm64.dmg` from GitHub Releases and drag **`Cage.app`** into `/Applications`.
+1. Download `Cage-v0.7.0-macos-arm64.dmg` from GitHub Releases and drag **`Cage.app`** into `/Applications`.
 2. Open **Cage** from the menu bar, navigate to **设置与授权**, and click **安装到 PATH** to link the bundled CLI (`Cage.app/Contents/MacOS/cage`) into `/opt/homebrew/bin/cage`, `/usr/local/bin/cage`, or `~/.local/bin/cage`.
 
 ### 3. Shell Installer & Direct Source Build
@@ -124,13 +130,13 @@ pnpm tauri build --bundles app
 
 ```text
 ├── crates/
-│   ├── cage-core/                       # MIT Rust engine (agents, approval, attention, audit, cleaner, config, cost, git_gate, guard, llm, mcp, mcp_gateway, mcp_security, mcp_server, memory, memory_distill, memory_fix, memory_graph, memory_qa, memory_sync, orphans, ports, quota, report, sandbox, sessions, skills_guard, system, transcripts, updater, worktrees)
-│   └── cage-cli/                        # MIT single-binary CLI & 6-tab ratatui TUI
+│   ├── cage-core/                       # MIT Rust engine (agents, approval, attention, audit, checkpoint, ci, cleaner, config, cost/, diet, doctor, git_gate, guard/, llm/, mcp, mcp_gateway, mcp_security/, mcp_server, memory/, memory_distill, memory_fix/, memory_graph, memory_qa, memory_sync, orphans, policy, ports, quota, report, sandbox, sessions, skills_guard, system, trace, transcripts/, updater, worktrees/)
+│   └── cage-cli/                        # MIT single-binary CLI & 7-tab ratatui TUI
 ├── apps/
 │   └── desktop/                         # Tauri 2 + React macOS menubar popover & 7-view control plane (Cage.app)
 ├── packaging/
-│   ├── homebrew/cage.rb                 # Homebrew Formula (v0.6.0)
-│   ├── homebrew/Casks/cage.rb           # Homebrew Cask for Cage.app + bundled CLI (v0.6.0)
+│   ├── homebrew/cage.rb                 # Homebrew Formula (v0.7.0)
+│   ├── homebrew/Casks/cage.rb           # Homebrew Cask for Cage.app + bundled CLI (v0.7.0)
 │   └── install.sh                       # Direct-first shell installer with SHA256 verification
 ├── .github/workflows/
 │   ├── ci.yml                           # Workspace Rust tests/Clippy, Desktop UI build, Tauri Clippy & packaging lint

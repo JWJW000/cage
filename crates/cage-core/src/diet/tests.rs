@@ -1,0 +1,263 @@
+use super::analyze::analyze_context_diet_with_mcp;
+use super::ignore::{git_ignored_set, is_rel_ignored_by_patterns, pattern_matches_rel_single};
+use super::*;
+use chrono::Utc;
+use std::fs;
+
+#[test]
+fn analyzes_overlong_duplicates_and_writes_claudeignore() {
+    let base = std::env::temp_dir().join(format!(
+        "cage-diet-test-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    fs::create_dir_all(base.join("dist")).unwrap();
+
+    let big_md = (0..240)
+        .map(|i| format!("- Rule line {i}: always keep modules clean and tested"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(base.join("CLAUDE.md"), &big_md).unwrap();
+    fs::write(base.join("AGENTS.md"), &big_md).unwrap();
+    fs::write(base.join("dist/bundle.min.js"), vec![b'a'; 600 * 1024]).unwrap();
+
+    let rep = analyze_context_diet_with_mcp(&base, None, false).unwrap();
+    assert_eq!(rep.instruction_files.len(), 2);
+    assert!(rep.instruction_files.iter().all(|f| f.over_budget));
+    assert!(rep.instruction_files.iter().any(|f| f.duplicate_of.is_some()));
+    assert!(rep
+        .suggested_claudeignore_patterns
+        .iter()
+        .any(|p| p == "dist/"));
+    assert!(rep.instruction_tokens > 2_000);
+
+    let dry = apply_claudeignore_diet(
+        &base.display().to_string(),
+        &rep.suggested_claudeignore_patterns,
+        true,
+    )
+    .unwrap();
+    assert!(dry.added_patterns.contains(&"dist/".to_string()));
+    assert!(!base.join(".claudeignore").exists());
+
+    let applied = apply_claudeignore_diet(
+        &base.display().to_string(),
+        &rep.suggested_claudeignore_patterns,
+        false,
+    )
+    .unwrap();
+    assert!(applied.added_patterns.contains(&"dist/".to_string()));
+    assert!(base.join(".claudeignore").is_file());
+
+    let rep2 = analyze_context_diet_with_mcp(&base, None, false).unwrap();
+    assert!(rep2.suggested_claudeignore_patterns.is_empty());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn wave7_diet_includes_opencode_antigravity_and_prioritizes_unignored_large_files_without_pipe_deadlock()
+{
+    let base = std::env::temp_dir().join(format!(
+        "cage-diet-w7-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join(".agent/rules")).unwrap();
+    fs::create_dir_all(base.join("ignored_dir")).unwrap();
+    fs::create_dir_all(base.join("unignored_dir")).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&base)
+        .args(["init"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    fs::write(base.join(".gitignore"), "ignored_dir/\n").unwrap();
+    fs::write(base.join("AGENTS.md"), "# Agent rules\n").unwrap();
+    fs::write(base.join(".agent/rules/style.md"), "# Antigravity rule\n").unwrap();
+
+    let big_ign = vec![b'x'; 2 * 1024 * 1024];
+    for i in 0..15 {
+        fs::write(base.join(format!("ignored_dir/blob_{i}.bin")), &big_ign).unwrap();
+    }
+    fs::write(base.join("unignored_dir/data.jsonl"), vec![b'a'; 600 * 1024]).unwrap();
+
+    let many_paths: Vec<String> = (0..1_500)
+        .map(|i| format!("ignored_dir/very_long_synthetic_path_segment_for_pipe_buffer_{i}.bin"))
+        .collect();
+    let ignored = git_ignored_set(&base, &many_paths);
+    assert_eq!(ignored.len(), 1_500);
+
+    let rep = analyze_context_diet_with_mcp(&base, None, false).unwrap();
+    assert!(
+        rep.by_agent.iter().any(|a| a.agent_id == "opencode"),
+        "expected opencode in by_agent"
+    );
+    assert!(
+        rep.by_agent.iter().any(|a| a.agent_id == "antigravity"),
+        "expected antigravity in by_agent"
+    );
+    assert!(
+        rep.large_unignored_files
+            .iter()
+            .any(|f| f.relative_path == "unignored_dir/data.jsonl" && !f.already_ignored),
+        "unignored large file must survive truncate(12) ahead of gitignored blobs"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn adversarial_hardening_preserves_non_utf8_claudeignore_and_escapes_hash_bang_patterns() {
+    let base = std::env::temp_dir().join(format!(
+        "cage-diet-adv-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let orig_bytes = b"secrets/\n# latin1 \xff\nvendor/\n";
+    fs::write(base.join(".claudeignore"), orig_bytes).unwrap();
+    let err = apply_claudeignore_diet(&base.display().to_string(), &["huge.dat".into()], false);
+    assert!(
+        err.is_err(),
+        "non-UTF8 .claudeignore must not be silently truncated"
+    );
+    assert_eq!(fs::read(base.join(".claudeignore")).unwrap(), orig_bytes);
+
+    fs::remove_file(base.join(".claudeignore")).unwrap();
+    let r1 = apply_claudeignore_diet(
+        &base.display().to_string(),
+        &["#dump.bin".into(), "!important.bin".into(), "dist/".into()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        r1.added_patterns,
+        vec!["\\#dump.bin", "\\!important.bin", "dist/"]
+    );
+    let r2 = apply_claudeignore_diet(
+        &base.display().to_string(),
+        &["#dump.bin".into(), "!important.bin".into(), "dist".into()],
+        false,
+    )
+    .unwrap();
+    assert!(r2.added_patterns.is_empty(), "second apply must be idempotent");
+
+    assert!(analyze_context_diet_for_agent(
+        &base.display().to_string(),
+        Some("unknown_agent_xyz")
+    )
+    .is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn phase9_hardening_escaped_ignore_roundtrip_globs_symlink_owners_and_global_confinement() {
+    let root = std::env::temp_dir().join(format!(
+        "cage-diet-p9-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let repo = root.join("repo");
+    let fake_home = root.join("home");
+    let outside = root.join("outside");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    fs::write(repo.join("#dump.bin"), vec![b'a'; 600 * 1024]).unwrap();
+    let rep1 = analyze_context_diet_with_mcp(&repo, None, false).unwrap();
+    assert!(rep1
+        .suggested_claudeignore_patterns
+        .contains(&"\\#dump.bin".to_string()));
+    let applied = apply_claudeignore_diet(
+        &repo.display().to_string(),
+        &rep1.suggested_claudeignore_patterns,
+        false,
+    )
+    .unwrap();
+    assert_eq!(applied.added_patterns, vec!["\\#dump.bin"]);
+    let rep2 = analyze_context_diet_with_mcp(&repo, None, false).unwrap();
+    assert!(
+        rep2.large_unignored_files
+            .iter()
+            .all(|f| f.relative_path != "#dump.bin" || f.already_ignored),
+        "escaped \\#dump.bin must match #dump.bin after apply: {:?}",
+        rep2.large_unignored_files
+    );
+
+    let pats = vec![
+        "**/dist/".into(),
+        "**/*.log".into(),
+        "data/*.bin".into(),
+        "!data/keep.bin".into(),
+    ];
+    assert!(is_rel_ignored_by_patterns(&pats, "packages/web/dist/bundle.js"));
+    assert!(is_rel_ignored_by_patterns(&pats, "a/b/debug.log"));
+    assert!(is_rel_ignored_by_patterns(&pats, "data/blob.bin"));
+    assert!(!is_rel_ignored_by_patterns(&pats, "data/keep.bin"));
+
+    let wild = apply_claudeignore_diet(
+        &repo.display().to_string(),
+        &["*".into(), "**".into(), "**/*".into()],
+        false,
+    )
+    .unwrap();
+    assert!(
+        wild.added_patterns.is_empty(),
+        "catch-all wildcards must be rejected"
+    );
+
+    #[cfg(unix)]
+    {
+        fs::write(
+            repo.join("AGENTS.md"),
+            "# Shared engineering rules\n".repeat(40),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(repo.join("AGENTS.md"), repo.join("CLAUDE.md")).unwrap();
+        fs::write(outside.join("secret.md"), "# OUTSIDE_SECRET_DOC\n".repeat(30)).unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.md"),
+            fake_home.join(".claude/CLAUDE.md"),
+        )
+        .unwrap();
+
+        let rep3 = analyze_context_diet_with_mcp(&repo, Some(&fake_home), false).unwrap();
+        assert_eq!(
+            rep3.instruction_files.len(),
+            1,
+            "global escaping symlink must be excluded and repo symlink deduplicated"
+        );
+        let claude_tok = rep3
+            .by_agent
+            .iter()
+            .find(|a| a.agent_id == "claude")
+            .unwrap()
+            .instruction_tokens;
+        let codex_tok = rep3
+            .by_agent
+            .iter()
+            .find(|a| a.agent_id == "codex")
+            .unwrap()
+            .instruction_tokens;
+        assert!(
+            claude_tok > 0,
+            "claude must inherit tokens from CLAUDE.md -> AGENTS.md symlink"
+        );
+        assert!(codex_tok > 0, "codex must retain tokens from AGENTS.md");
+        assert_eq!(claude_tok, codex_tok);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+
+    let evil_glob = format!("{}secret.txt", "**/".repeat(10_000));
+    assert!(pattern_matches_rel_single(&evil_glob, "a/b/c/secret.txt"));
+    assert!(!pattern_matches_rel_single(&evil_glob, "a/b/c/other.txt"));
+}

@@ -258,7 +258,7 @@ fn collect_dirty_files(wt_dir: &Path) -> Vec<String> {
 fn collect_discard_targets(wt_dir: &Path) -> Vec<String> {
     let Ok(out) = Command::new("git")
         .current_dir(wt_dir)
-        .args(["status", "--porcelain=v1", "-z", "-unormal"])
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
         .output()
     else {
         return Vec::new();
@@ -267,6 +267,35 @@ fn collect_discard_targets(wt_dir: &Path) -> Vec<String> {
         return Vec::new();
     }
     parse_porcelain_z(&out.stdout, true)
+        .into_iter()
+        .filter(|rel| {
+            let trimmed = rel.trim_end_matches('/');
+            if trimmed == ".worktrees" || trimmed.starts_with(".worktrees/") {
+                return false;
+            }
+            let full = wt_dir.join(trimmed);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                if !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && contains_nested_git_metadata(&full)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+fn contains_nested_git_metadata(dir: &Path) -> bool {
+    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name == ".git" || name == ".worktrees" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn detect_default_branch(main_dir: &Path) -> Option<String> {
@@ -1005,7 +1034,18 @@ fn ensure_valid_git_worktree(worktree_path: &str) -> Result<PathBuf> {
             canon.display()
         )));
     }
-    Ok(canon)
+    let top_out = Command::new("git")
+        .current_dir(&canon)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    let toplevel = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if !top_out.status.success() || toplevel.is_empty() {
+        return Err(CageError::NotFound(format!(
+            "无法解析 Git 工作区根目录：{}",
+            canon.display()
+        )));
+    }
+    Ok(fs::canonicalize(PathBuf::from(toplevel))?)
 }
 
 fn current_worktree_branch(wt_canon: &Path) -> String {
@@ -1049,7 +1089,9 @@ pub fn inspect_worktree_diff(
 ) -> Result<WorktreeDiffReport> {
     let wt_canon = ensure_valid_git_worktree(worktree_path)?;
     let wt_str = wt_canon.display().to_string();
-    let branch = current_worktree_branch(&wt_canon);
+    let branch = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&current_worktree_branch(
+        &wt_canon,
+    )));
 
     let validated_base = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => Some(validate_git_ref(r)?),
@@ -1189,6 +1231,7 @@ pub fn inspect_worktree_diff(
                     "diff",
                     "--no-color",
                     "--no-ext-diff",
+                    "--no-textconv",
                     "-M",
                     &eff_base,
                     "--",
@@ -1206,6 +1249,7 @@ pub fn inspect_worktree_diff(
                     "--cached",
                     "--no-color",
                     "--no-ext-diff",
+                    "--no-textconv",
                     "-M",
                     "--",
                     &rel_path,
@@ -1219,6 +1263,7 @@ pub fn inspect_worktree_diff(
                     "diff",
                     "--no-color",
                     "--no-ext-diff",
+                    "--no-textconv",
                     "-M",
                     "--",
                     &rel_path,
@@ -1247,7 +1292,7 @@ pub fn inspect_worktree_diff(
             continue;
         }
 
-        let clean = sanitize_diff_text(&raw_patch);
+        let clean = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&raw_patch));
         let (add, del) = count_patch_add_del(&clean);
         total_additions += add;
         total_deletions += del;
@@ -1302,13 +1347,15 @@ pub fn inspect_worktree_diff(
             });
             continue;
         }
-        let text = sanitize_diff_text(&String::from_utf8_lossy(&bytes));
+        let text =
+            crate::guard::redact_secrets_in_text(&sanitize_diff_text(&String::from_utf8_lossy(&bytes)));
         let lines: Vec<&str> = text.lines().collect();
         let line_count = lines.len().max(1);
         total_additions += lines.len();
 
+        let header_path = crate::guard::redact_secrets_in_text(&display_path);
         let mut synth = format!(
-            "--- /dev/null\n+++ b/{display_path}\n@@ -0,0 +1,{line_count} @@\n"
+            "--- /dev/null\n+++ b/{header_path}\n@@ -0,0 +1,{line_count} @@\n"
         );
         for l in &lines {
             synth.push('+');
@@ -1339,19 +1386,38 @@ pub fn inspect_worktree_diff(
         truncated_total = true;
     }
 
-    let secret_scan = crate::git_gate::scan_working_tree_secrets(
+    let mut secret_scan = crate::git_gate::scan_working_tree_secrets(
         &wt_canon,
         validated_base.as_deref(),
         &changed_paths,
         &untracked_files,
     )?;
+    secret_scan.repo_path = crate::guard::redact_secrets_in_text(&secret_scan.repo_path);
+    secret_scan.mode = crate::guard::redact_secrets_in_text(&secret_scan.mode);
+    for finding in &mut secret_scan.findings {
+        finding.file = crate::guard::redact_secrets_in_text(&finding.file);
+    }
 
-    let diff_impact = crate::memory_graph::analyze_git_diff_impact_with_options(
+    let mut diff_impact = crate::memory_graph::analyze_git_diff_impact_with_options(
         &wt_str,
         validated_base.as_deref(),
         false,
     )
     .ok();
+    if let Some(ref mut impact) = diff_impact {
+        impact.base_ref = crate::guard::redact_secrets_in_text(&impact.base_ref);
+        impact.risk_summary = crate::guard::redact_secrets_in_text(&impact.risk_summary);
+        for rf in &mut impact.related_facts {
+            rf.title = crate::guard::redact_secrets_in_text(&rf.title);
+            rf.source_label = crate::guard::redact_secrets_in_text(&rf.source_label);
+        }
+        for hint in &mut impact.stale_doc_hints {
+            hint.doc_path = crate::guard::redact_secrets_in_text(&hint.doc_path);
+            hint.reason = crate::guard::redact_secrets_in_text(&hint.reason);
+        }
+    }
+
+    let eff_base = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&eff_base));
 
     Ok(WorktreeDiffReport {
         worktree_path: wt_str,
@@ -1375,7 +1441,9 @@ pub fn commit_worktree(
 ) -> Result<WorktreeCommitResult> {
     let wt_canon = ensure_valid_git_worktree(worktree_path)?;
     let wt_str = wt_canon.display().to_string();
-    let branch = current_worktree_branch(&wt_canon);
+    let branch = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&current_worktree_branch(
+        &wt_canon,
+    )));
 
     let msg = message.trim();
     if msg.is_empty() || msg.contains('\0') {
@@ -1715,7 +1783,24 @@ pub fn discard_worktree_changes(
                 if meta.file_type().is_symlink() {
                     fs::remove_file(&full)?;
                 } else if meta.is_dir() {
-                    fs::remove_dir_all(&full)?;
+                    if rel == ".worktrees"
+                        || rel.starts_with(".worktrees/")
+                        || contains_nested_git_metadata(&full)
+                    {
+                        return Err(CageError::SafetyBlocked(format!(
+                            "拒绝整目录丢弃含嵌套 Git 仓库或工作区的目录：`{rel}`"
+                        )));
+                    }
+                    let clean_out = Command::new("git")
+                        .current_dir(&wt_canon)
+                        .args(["clean", "-fd", "--", rel])
+                        .output()?;
+                    if !clean_out.status.success() {
+                        return Err(CageError::Command(format!(
+                            "清理未跟踪目录 `{rel}` 失败：{}",
+                            String::from_utf8_lossy(&clean_out.stderr).trim()
+                        )));
+                    }
                 } else {
                     fs::remove_file(&full)?;
                 }
@@ -2066,14 +2151,32 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
         for dep in ["node_modules", ".venv", "target"] {
             let src = main_repo_canon.join(dep);
             let dst = wt_canon.join(dep);
-            if src.is_dir() && !dst.exists() && fs::symlink_metadata(&dst).is_err() {
+            let Ok(src_meta) = fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+                continue;
+            }
+            let Ok(src_canon) = fs::canonicalize(&src) else {
+                continue;
+            };
+            if !src_canon.starts_with(&main_repo_canon)
+                || path_enters_git_metadata(&main_repo_canon, &src_canon)
+            {
+                continue;
+            }
+            if !dst.exists() && fs::symlink_metadata(&dst).is_err() {
                 #[cfg(unix)]
                 {
-                    if std::os::unix::fs::symlink(&src, &dst).is_ok() {
+                    if std::os::unix::fs::symlink(&src_canon, &dst).is_ok() {
                         linked_deps.push(dep.to_string());
                     }
                 }
             }
+        }
+        if !linked_deps.is_empty() {
+            let dep_refs: Vec<&str> = linked_deps.iter().map(String::as_str).collect();
+            let _ = ensure_git_info_exclude(&common_dir, &dep_refs);
         }
     }
 
@@ -2248,6 +2351,12 @@ mod tests {
         assert_eq!(diff.total_files, 3);
         assert!(diff.diff_impact.is_none()); // docs-only repo has no parsed code graph -> None
         assert!(!diff.secret_scan.findings.is_empty());
+        let secret_file = diff.files.iter().find(|f| f.path == "secret.txt").unwrap();
+        assert!(
+            !secret_file.patch.contains(&fake_ant),
+            "inspect_worktree_diff must redact secrets inside file.patch: {}",
+            secret_file.patch
+        );
         let readme = diff.files.iter().find(|f| f.path == "README.md").unwrap();
         assert!(!readme.patch.contains('\x1b'));
         let bin = diff.files.iter().find(|f| f.path == "bin.dat").unwrap();
@@ -2513,6 +2622,122 @@ mod tests {
             );
             assert!(fs::read_dir(&outside).unwrap().next().is_none());
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase5_worktree_hardening_toplevel_nested_git_redaction_and_link_deps() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_wt_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let outside = base.join("outside_deps");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "external").unwrap();
+
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} in {} failed: {}",
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["config", "user.email", "test@cage.local"]);
+        git_in(&repo, &["config", "user.name", "Cage Test"]);
+        fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
+        fs::write(repo.join("sub/notes.txt"), "committed sub file\n").unwrap();
+        git_in(&repo, &["add", ".gitignore", "sub/notes.txt"]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        // 1. Subdirectory discard must resolve --show-toplevel and NEVER delete committed sub/notes.txt
+        fs::write(repo.join("notes.txt"), "untracked root file\n").unwrap();
+        let res = discard_worktree_changes(&repo.join("sub").display().to_string(), &[], false).unwrap();
+        assert!(res.ok);
+        assert!(
+            repo.join("sub/notes.txt").is_file(),
+            "committed sub/notes.txt must remain intact"
+        );
+        assert!(
+            !repo.join("notes.txt").exists(),
+            "untracked root notes.txt should be discarded"
+        );
+
+        // 2. Discard all must preserve gitignored files inside untracked dir AND nested git repos
+        fs::create_dir_all(repo.join("draft")).unwrap();
+        fs::write(repo.join("draft/temp.txt"), "untracked\n").unwrap();
+        fs::write(repo.join("draft/local.env"), "KEEP_ME=1\n").unwrap();
+
+        let nested = repo.join(".claude/worktrees/agent-wt");
+        fs::create_dir_all(&nested).unwrap();
+        git_in(&nested, &["init", "-q", "-b", "main"]);
+        fs::write(nested.join("work.rs"), "fn important() {}\n").unwrap();
+
+        let disc = discard_worktree_changes(&repo.display().to_string(), &[], false).unwrap();
+        assert!(disc.ok);
+        assert!(!repo.join("draft/temp.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.join("draft/local.env")).unwrap(),
+            "KEEP_ME=1\n",
+            "gitignored file inside untracked dir must survive discard"
+        );
+        assert!(
+            nested.join("work.rs").is_file(),
+            "nested git worktree must survive discard all"
+        );
+
+        // Explicit discard of directory containing nested .git must be blocked
+        assert!(
+            discard_worktree_changes(&repo.display().to_string(), &[".claude".into()], false)
+                .is_err()
+        );
+        assert!(nested.join("work.rs").is_file());
+
+        // 3. link_deps must refuse symlinked node_modules pointing outside repo
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, repo.join("node_modules")).unwrap();
+            let created = create_agent_worktree(&WorktreeCreateOptions {
+                repo_path: repo.display().to_string(),
+                branch: "feat/safe-link-deps".into(),
+                copy_env: false,
+                link_deps: true,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(
+                created.linked_deps.is_empty(),
+                "symlinked node_modules must NOT be linked into agent worktree"
+            );
+            assert!(
+                fs::symlink_metadata(Path::new(&created.worktree_path).join("node_modules"))
+                    .is_err()
+            );
+            // Explicit discard of .worktrees must be blocked
+            assert!(
+                discard_worktree_changes(&repo.display().to_string(), &[".worktrees".into()], false)
+                    .is_err()
+            );
+        }
+
+        // 4. Truncate-after-redact: secret crossing 64 KB boundary in tracked diff must be redacted
+        let mut big = "a".repeat(65_500);
+        let secret_val = format!("{}{}", "sk-ant-api03-", "BoundarySecret99887766554433221100");
+        big.push('\n');
+        big.push_str(&format!("TOKEN={secret_val}\n"));
+        fs::write(repo.join("sub/notes.txt"), big).unwrap();
+        let diff = inspect_worktree_diff(&repo.display().to_string(), None, true).unwrap();
+        let notes = diff.files.iter().find(|f| f.path == "sub/notes.txt").unwrap();
+        assert!(!notes.patch.contains("BoundarySecret99887766554433221100"));
 
         let _ = fs::remove_dir_all(&base);
     }

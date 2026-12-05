@@ -691,6 +691,7 @@ pub(crate) fn scan_working_tree_secrets(
                 "--unified=0",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "-M",
                 base,
                 "--",
@@ -709,6 +710,7 @@ pub(crate) fn scan_working_tree_secrets(
                 "--unified=0",
                 "--no-color",
                 "--no-ext-diff",
+                "--no-textconv",
                 "-M",
                 "HEAD",
                 "--",
@@ -719,8 +721,8 @@ pub(crate) fn scan_working_tree_secrets(
         }
     } else {
         for sub in [
-            vec!["-c", "core.quotePath=false", "diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff", "-M"],
-            vec!["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "-M"],
+            vec!["-c", "core.quotePath=false", "diff", "--cached", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "-M"],
+            vec!["-c", "core.quotePath=false", "diff", "--unified=0", "--no-color", "--no-ext-diff", "--no-textconv", "-M"],
         ] {
             let out = Command::new("git").current_dir(&root).args(&sub).output()?;
             if out.status.success() {

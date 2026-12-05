@@ -2,17 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
-  Activity,
   AlertTriangle,
-  Bell,
-  Check,
-  ExternalLink,
   Moon,
   RefreshCw,
   Shield,
   Sun,
-  Terminal,
-  Trash2,
 } from "lucide-react";
 import { Sparkline } from "../components/charts/Sparkline";
 import { loadDemoData } from "../demoLoader";
@@ -26,8 +20,9 @@ import type {
   SubscriptionQuota,
   TrayPopoverState,
 } from "../types";
-import { fmtBytes, fmtMoney } from "../utils";
-import { ApprovalCountdown } from "../components/ui/ApprovalCountdown";
+import { fmtMoney } from "../utils";
+import { PopoverApprovalsCard } from "./popover/PopoverApprovalsCard";
+import { PopoverRuntimeSections } from "./popover/PopoverRuntimeSections";
 
 interface Props {
   isDemo: boolean;
@@ -66,7 +61,6 @@ export function MenuBarPopover({
   const [cleaningOrphans, setCleaningOrphans] = useState(false);
   const [confirmOrphans, setConfirmOrphans] = useState(false);
   const [resolvingIds, setResolvingIds] = useState<Record<string, boolean>>({});
-  const [expandedApprovalId, setExpandedApprovalId] = useState<string | null>(null);
   const [launchingPreset, setLaunchingPreset] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -661,342 +655,33 @@ export function MenuBarPopover({
         )}
       </section>
 
-      {/* Attention Alerts & Interactive Approvals */}
-      <section className="popover-card">
-        <div className="popover-section-head">
-          <span className="popover-section-title">
-            <Bell
-              size={11}
-              style={{
-                color:
-                  pendingApprovals.length > 0 || pendingEvents.length > 0
-                    ? "var(--amber)"
-                    : "var(--ink-tertiary)",
-              }}
-            />
-            <span>待处理 · {pendingEvents.length + pendingApprovals.length}</span>
-          </span>
-          {pendingEvents.length > 0 && (
-            <button
-              type="button"
-              className="btn ghost sm"
-              style={{ height: 20, padding: "0 6px", fontSize: 10.5 }}
-              onClick={handleClearAttention}
-            >
-              清空
-            </button>
-          )}
-        </div>
+      <PopoverApprovalsCard
+        pendingApprovals={pendingApprovals}
+        pendingEvents={pendingEvents}
+        nowMs={nowMs}
+        resolvingIds={resolvingIds}
+        onResolveApproval={handleResolveApproval}
+        onFocusLiveSession={handleFocusLiveSession}
+        onFocusAttention={handleFocusAttention}
+        onAckAttention={handleAckAttention}
+        onClearAttention={handleClearAttention}
+      />
 
-        {pendingApprovals.length === 0 && pendingEvents.length === 0 ? (
-          <div className="muted" style={{ fontSize: 11.5, padding: "4px 0" }}>
-            暂无待审批或完成提醒
-          </div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0 }}>
-            {pendingApprovals.slice(0, 3).map((req) => {
-              const expired = new Date(req.expires_at).getTime() <= Date.now();
-              const busy = Boolean(resolvingIds[req.request_id]);
-              return (
-                <div key={req.request_id} className="popover-approval-card">
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                      minWidth: 0,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
-                      <span className={`tag ${expired ? "muted" : "amber"}`} style={{ fontSize: 10, padding: "0 5px", flexShrink: 0 }}>
-                        {expired ? "已超时" : "实时审批"}
-                      </span>
-                      <span className="truncate" style={{ fontSize: 11.5, fontWeight: 600 }}>
-                        {req.agent} · {req.project}
-                      </span>
-                    </div>
-                    <ApprovalCountdown expiresAt={req.expires_at} />
-                  </div>
-                  <div
-                    className={`muted mono ${expandedApprovalId === req.request_id ? "" : "truncate"}`}
-                    style={{
-                      fontSize: 10.5,
-                      cursor: "pointer",
-                      whiteSpace: expandedApprovalId === req.request_id ? "pre-wrap" : undefined,
-                      wordBreak: expandedApprovalId === req.request_id ? "break-all" : undefined,
-                    }}
-                    title="点击展开或收起完整命令"
-                    onClick={() =>
-                      setExpandedApprovalId((prev) =>
-                        prev === req.request_id ? null : req.request_id
-                      )
-                    }
-                  >
-                    {req.tool_name} · {req.summary}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                    <button
-                      type="button"
-                      className="btn success sm"
-                      style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
-                      disabled={expired || busy}
-                      onClick={() => handleResolveApproval(req, true)}
-                    >
-                      {busy ? "处理中" : "放行"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn danger sm"
-                      style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
-                      disabled={expired || busy}
-                      onClick={() => handleResolveApproval(req, false)}
-                    >
-                      拒绝
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost sm"
-                      style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
-                      onClick={() => handleFocusLiveSession(req.agent, req.cwd ?? "")}
-                    >
-                      聚焦
-                    </button>
-                  </div>
-                </div>
-              );
-            })}
-            {pendingEvents.slice(0, 3).map((ev) => (
-              <div key={ev.id} className="popover-row">
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                    <span
-                      className={`tag ${ev.event_type === "approval_wait" ? "amber" : "emerald"}`}
-                      style={{ fontSize: 10, padding: "0 5px" }}
-                    >
-                      {ev.event_type === "approval_wait" ? "审批" : "完成"}
-                    </span>
-                    <span className="truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
-                      {ev.agent} · {ev.project}
-                    </span>
-                  </div>
-                  <div className="muted truncate" style={{ fontSize: 10.5, marginTop: 2 }}>
-                    {ev.message}
-                  </div>
-                </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                  <button
-                    type="button"
-                    className="btn sm"
-                    style={{ height: 22, padding: "0 6px", fontSize: 10.5 }}
-                    onClick={() => handleFocusAttention(ev)}
-                  >
-                    聚焦
-                  </button>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    style={{ width: 22, height: 22 }}
-                    title="确认已读"
-                    onClick={() => handleAckAttention(ev.id)}
-                  >
-                    <Check size={11} />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Live Agent Sessions */}
-      {liveSessions && popoverLiveSessions.length > 0 && (
-        <section className="popover-card">
-          <div className="popover-section-head">
-            <span
-              className="popover-section-title"
-              style={{ cursor: "pointer" }}
-              onClick={() => handleOpenMainWindow("overview")}
-            >
-              <Activity size={11} style={{ color: "var(--accent)" }} />
-              <span>实时会话 · {liveSessions.total_count}</span>
-            </span>
-            <span className="muted mono" style={{ fontSize: 10 }}>
-              {liveSessions.working_count} 活跃 · {liveSessions.stalled_count} 卡住
-            </span>
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-            {popoverLiveSessions.slice(0, 3).map((s) => {
-              const stTone =
-                s.state === "waiting_approval"
-                  ? "amber"
-                  : s.state === "working"
-                  ? "emerald"
-                  : s.state === "stalled"
-                  ? "coral"
-                  : "muted";
-              const stLabel =
-                s.state === "waiting_approval"
-                  ? "审批"
-                  : s.state === "working"
-                  ? "活跃"
-                  : s.state === "stalled"
-                  ? "卡住"
-                  : "空闲";
-              return (
-                <button
-                  key={s.id}
-                  type="button"
-                  className="popover-row"
-                  style={{ width: "100%", border: "none", textAlign: "left", cursor: "pointer", color: "inherit" }}
-                  title="点击聚焦终端或编辑器窗口"
-                  onClick={() => handleFocusLiveSession(s.agent_name, s.project_path)}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                      <span className={`tag ${stTone}`} style={{ fontSize: 10, padding: "0 5px" }}>
-                        {stLabel}
-                      </span>
-                      <span className="truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
-                        {s.agent_name} · {s.project_name}
-                      </span>
-                    </div>
-                    <div className="muted mono truncate" style={{ fontSize: 10, marginTop: 2 }}>
-                      {s.last_tool ? `${s.last_tool} · ` : ""}上下文 {s.context_pct}%
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
-      )}
-
-      {/* Dev Ports */}
-      <section className="popover-card">
-        <div className="popover-section-head">
-          <span
-            className="popover-section-title"
-            style={{ cursor: "pointer" }}
-            onClick={() => handleOpenMainWindow("runtime")}
-          >
-            开发端口 · {state?.dev_port_count ?? 0}
-          </span>
-        </div>
-        {!state || state.dev_ports.length === 0 ? (
-          <div className="muted" style={{ fontSize: 11.5 }}>
-            暂无活跃开发端口
-          </div>
-        ) : (
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            {state.dev_ports.slice(0, 4).map((p) => (
-              <button
-                key={`${p.port}-${p.pid}`}
-                type="button"
-                className="popover-port-btn"
-                onClick={() => handleOpenPort(p.port)}
-              >
-                <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <span className="dot emerald" />
-                  <span className="mono" style={{ fontWeight: 700, color: "var(--accent)" }}>
-                    :{p.port}
-                  </span>
-                  <span className="truncate" style={{ fontSize: 11.5 }}>
-                    {p.framework}
-                  </span>
-                </span>
-                <span style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                  <span className="muted truncate" style={{ fontSize: 10.5, maxWidth: 88 }}>
-                    {p.git_repo ?? p.process_name}
-                  </span>
-                  <ExternalLink size={11} className="muted" />
-                </span>
-              </button>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* Quick-Launch Presets */}
-      {launchPresets.length > 0 && (
-        <section className="popover-card">
-          <div className="popover-section-head">
-            <span
-              className="popover-section-title"
-              style={{ cursor: "pointer" }}
-              onClick={() => handleOpenMainWindow("guard")}
-            >
-              <Terminal size={11} style={{ color: "var(--accent)" }} />
-              <span>沙箱快捷启动 · {launchPresets.length}</span>
-            </span>
-          </div>
-          <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-            {launchPresets.slice(0, 4).map((p) => (
-              <button
-                key={p.name}
-                type="button"
-                className="btn sm"
-                style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-                disabled={launchingPreset === p.name}
-                title={`${p.agent} · ${p.sandbox_profile}`}
-                onClick={() => handleLaunchPreset(p)}
-              >
-                <Terminal size={10} />
-                <span>{launchingPreset === p.name ? "启动中" : p.name}</span>
-              </button>
-            ))}
-          </div>
-        </section>
-      )}
-
-      {/* Orphans Footer */}
-      <section className="popover-card popover-footer-card">
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 11.5, fontWeight: 600 }}>
-            孤儿进程 · {state?.orphan_count ?? 0}
-          </div>
-          <div className="muted mono" style={{ fontSize: 10.5 }}>
-            {state && state.orphan_count > 0
-              ? `占用 ${fmtBytes(state.orphan_memory_kb * 1024)}`
-              : "运行环境干净"}
-          </div>
-        </div>
-        {confirmOrphans ? (
-          <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-            <button
-              type="button"
-              className="btn ghost sm"
-              style={{ height: 24, padding: "0 7px", fontSize: 11 }}
-              onClick={() => setConfirmOrphans(false)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="btn danger sm"
-              style={{ height: 24, padding: "0 9px", fontSize: 11 }}
-              disabled={cleaningOrphans}
-              onClick={() => {
-                setConfirmOrphans(false);
-                handleCleanupOrphans();
-              }}
-            >
-              确认清理
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            className="btn danger sm"
-            style={{ height: 24, padding: "0 9px", fontSize: 11, flexShrink: 0 }}
-            disabled={cleaningOrphans || !state || state.orphan_count === 0}
-            onClick={() => setConfirmOrphans(true)}
-          >
-            <Trash2 size={11} />
-            <span>{cleaningOrphans ? "清理中" : "清理孤儿"}</span>
-          </button>
-        )}
-      </section>
+      <PopoverRuntimeSections
+        state={state}
+        liveSessions={liveSessions}
+        popoverLiveSessions={popoverLiveSessions}
+        launchPresets={launchPresets}
+        launchingPreset={launchingPreset}
+        confirmOrphans={confirmOrphans}
+        cleaningOrphans={cleaningOrphans}
+        onSetConfirmOrphans={setConfirmOrphans}
+        onOpenMainWindow={handleOpenMainWindow}
+        onFocusLiveSession={handleFocusLiveSession}
+        onOpenPort={handleOpenPort}
+        onLaunchPreset={handleLaunchPreset}
+        onCleanupOrphans={handleCleanupOrphans}
+      />
     </div>
   );
 }

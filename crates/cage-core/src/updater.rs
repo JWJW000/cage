@@ -817,8 +817,7 @@ fn validate_tar_symlink_target(link_parts: &[String], target: &str) -> Result<()
     Ok(())
 }
 
-/// Parse one `LC_ALL=C tar -tzvf` line into `(type_char, size_bytes, name_and_link_tail)`.
-fn parse_tar_verbose_line(line: &str) -> Result<(char, u64, &str)> {
+fn parse_tar_verbose_line(line: &str, require_numeric_owner: bool) -> Result<(char, u64, &str)> {
     let mut iter = line.char_indices().peekable();
     let mut tokens: Vec<(usize, usize, &str)> = Vec::new();
     while let Some(&(start, ch)) = iter.peek() {
@@ -849,30 +848,64 @@ fn parse_tar_verbose_line(line: &str) -> Result<(char, u64, &str)> {
 
     // Check GNU tar layout: mode owner/group size YYYY-MM-DD HH:MM name
     if tokens.len() >= 5 {
+        let owner_group = tokens[1].2;
+        let size_tok = tokens[2].2;
         let d = tokens[3].2;
         let t = tokens[4].2;
-        let is_gnu_date = d.len() == 10
-            && d.as_bytes().get(4) == Some(&b'-')
-            && d.as_bytes().get(7) == Some(&b'-')
-            && t.contains(':');
-        if is_gnu_date {
-            let size = tokens[2].2.parse::<u64>().unwrap_or(0);
-            let tail = line[tokens[4].1..].strip_prefix(' ').unwrap_or(line[tokens[4].1..].trim_start());
-            return Ok((entry_type, size, tail));
+        let is_gnu_owner = owner_group.split_once('/').is_some_and(|(u, g)| {
+            !u.is_empty()
+                && !g.is_empty()
+                && (!require_numeric_owner
+                    || (u.bytes().all(|b| b.is_ascii_digit())
+                        && g.bytes().all(|b| b.is_ascii_digit())))
+        });
+        let db = d.as_bytes();
+        let is_gnu_date = db.len() == 10
+            && db[4] == b'-'
+            && db[7] == b'-'
+            && db[0..4].iter().all(|b| b.is_ascii_digit())
+            && db[5..7].iter().all(|b| b.is_ascii_digit())
+            && db[8..10].iter().all(|b| b.is_ascii_digit())
+            && t.split(':').count() >= 2
+            && t.split(':')
+                .all(|seg| seg.len() == 2 && seg.bytes().all(|b| b.is_ascii_digit()));
+        if is_gnu_owner && is_gnu_date {
+            if let Ok(size) = size_tok.parse::<u64>() {
+                let tail = line[tokens[4].1..]
+                    .strip_prefix(' ')
+                    .unwrap_or(line[tokens[4].1..].trim_start());
+                return Ok((entry_type, size, tail));
+            }
         }
     }
 
     // Check BSD tar layout (LC_ALL=C): mode nlink owner group size MMM DD HH:MM|YYYY name
     if tokens.len() >= 8 {
+        let nlink_ok = tokens[1].2.parse::<u64>().is_ok();
+        let owner_ok = !require_numeric_owner
+            || (tokens[2].2.bytes().all(|b| b.is_ascii_digit())
+                && !tokens[2].2.is_empty()
+                && tokens[3].2.bytes().all(|b| b.is_ascii_digit())
+                && !tokens[3].2.is_empty());
         let month = tokens[5].2;
         let is_bsd_month = matches!(
             month,
             "Jan" | "Feb" | "Mar" | "Apr" | "May" | "Jun" | "Jul" | "Aug" | "Sep" | "Oct" | "Nov" | "Dec"
         );
-        if is_bsd_month {
-            let size = tokens[4].2.parse::<u64>().unwrap_or(0);
-            let tail = line[tokens[7].1..].strip_prefix(' ').unwrap_or(line[tokens[7].1..].trim_start());
-            return Ok((entry_type, size, tail));
+        let day_ok = tokens[6].2.parse::<u8>().is_ok_and(|d| (1..=31).contains(&d));
+        let year_or_time = tokens[7].2;
+        let yt_ok = (year_or_time.len() == 4 && year_or_time.bytes().all(|b| b.is_ascii_digit()))
+            || (year_or_time.len() == 5
+                && year_or_time.as_bytes()[2] == b':'
+                && year_or_time.as_bytes()[0..2].iter().all(|b| b.is_ascii_digit())
+                && year_or_time.as_bytes()[3..5].iter().all(|b| b.is_ascii_digit()));
+        if nlink_ok && owner_ok && is_bsd_month && day_ok && yt_ok {
+            if let Ok(size) = tokens[4].2.parse::<u64>() {
+                let tail = line[tokens[7].1..]
+                    .strip_prefix(' ')
+                    .unwrap_or(line[tokens[7].1..].trim_start());
+                return Ok((entry_type, size, tail));
+            }
         }
     }
 
@@ -881,7 +914,16 @@ fn parse_tar_verbose_line(line: &str) -> Result<(char, u64, &str)> {
     )))
 }
 
-pub(crate) fn audit_tar_listing(listing: &str, allow_symlinks: bool) -> Result<()> {
+#[cfg(test)]
+fn audit_tar_listing(listing: &str, allow_symlinks: bool) -> Result<()> {
+    audit_tar_listing_inner(listing, allow_symlinks, false)
+}
+
+fn audit_tar_listing_inner(
+    listing: &str,
+    allow_symlinks: bool,
+    require_numeric_owner: bool,
+) -> Result<()> {
     let mut entry_count = 0usize;
     let mut total_bytes = 0u64;
 
@@ -896,7 +938,7 @@ pub(crate) fn audit_tar_listing(listing: &str, allow_symlinks: bool) -> Result<(
             ));
         }
 
-        let (entry_type, size, tail) = parse_tar_verbose_line(raw_line)?;
+        let (entry_type, size, tail) = parse_tar_verbose_line(raw_line, require_numeric_owner)?;
         total_bytes = total_bytes.saturating_add(size);
         if total_bytes > MAX_TAR_UNCOMPRESSED_BYTES {
             return Err(CageError::SafetyBlocked(
@@ -917,6 +959,11 @@ pub(crate) fn audit_tar_listing(listing: &str, allow_symlinks: bool) -> Result<(
                 if !allow_symlinks {
                     return Err(CageError::SafetyBlocked(format!(
                         "CLI 更新归档不允许包含符号链接: {tail}"
+                    )));
+                }
+                if tail.matches(" -> ").count() != 1 {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "更新归档软链格式异常，已拒绝解压: {tail}"
                     )));
                 }
                 let Some((link_path, target)) = tail.split_once(" -> ") else {
@@ -948,13 +995,22 @@ pub(crate) fn extract_tar_archive_safely(
 ) -> Result<()> {
     let mut list_child = Command::new(tar_binary())
         .env("LC_ALL", "C")
-        .args(["-tzvf"])
+        .args(["--numeric-owner", "-tzvf"])
         .arg(archive_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| CageError::Command(format!("审计更新归档失败: {e}")))?;
+
+    // Drain stderr concurrently on a bounded thread to prevent pipe buffer deadlocks.
+    let stderr_handle = list_child.stderr.take().map(|err_pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = err_pipe.take(64 * 1024);
+            let _ = limited.read_to_end(&mut buf);
+        })
+    });
 
     let mut list_buf = Vec::new();
     if let Some(pipe) = list_child.stdout.take() {
@@ -964,6 +1020,9 @@ pub(crate) fn extract_tar_archive_safely(
     if list_buf.len() > MAX_TAR_LISTING_BYTES {
         let _ = list_child.kill();
         let _ = list_child.wait();
+        if let Some(h) = stderr_handle {
+            let _ = h.join();
+        }
         return Err(CageError::SafetyBlocked(
             "更新归档清单体积超出安全上限，已中止解压".into(),
         ));
@@ -971,11 +1030,14 @@ pub(crate) fn extract_tar_archive_safely(
     let list_status = list_child
         .wait()
         .map_err(|e| CageError::Command(format!("等待归档审计失败: {e}")))?;
+    if let Some(h) = stderr_handle {
+        let _ = h.join();
+    }
     if !list_status.success() {
         return Err(CageError::Command("读取更新归档内容清单失败".into()));
     }
     let listing = String::from_utf8_lossy(&list_buf);
-    audit_tar_listing(&listing, allow_symlinks)?;
+    audit_tar_listing_inner(&listing, allow_symlinks, true)?;
 
     let mut extract = Command::new(tar_binary());
     extract
@@ -1010,10 +1072,17 @@ pub(crate) fn extract_tar_archive_safely(
                     "解压产物包含绝对路径符号链接，已中止安装".into(),
                 ));
             }
-            if let Ok(resolved) = fs::canonicalize(entry.path()) {
-                if !resolved.starts_with(&canon_stage) {
+            match fs::canonicalize(entry.path()) {
+                Ok(resolved) => {
+                    if !resolved.starts_with(&canon_stage) {
+                        return Err(CageError::SafetyBlocked(
+                            "解压产物符号链接逃逸解压目录，已中止安装".into(),
+                        ));
+                    }
+                }
+                Err(_) => {
                     return Err(CageError::SafetyBlocked(
-                        "解压产物符号链接逃逸解压目录，已中止安装".into(),
+                        "解压产物包含悬空或不可解析符号链接，已中止安装".into(),
                     ));
                 }
             }
@@ -1021,6 +1090,84 @@ pub(crate) fn extract_tar_archive_safely(
             return Err(CageError::SafetyBlocked(
                 "解压产物包含非法特殊文件类型，已中止安装".into(),
             ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+struct UpdateLockGuard {
+    _file: fs::File,
+}
+
+#[cfg(unix)]
+fn acquire_update_lock(updates_root: &Path) -> Result<UpdateLockGuard> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::io::AsRawFd;
+    ensure_private_dir(updates_root)?;
+    let lock_path = updates_root.join(".update.lock");
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全拦截：更新锁文件不是普通文件 {}",
+                lock_path.display()
+            )));
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            return Ok(UpdateLockGuard { _file: file });
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(CageError::Io(err));
+        }
+    }
+}
+
+fn check_cli_exe_replaceable(current_exe: &Path) -> Result<()> {
+    let mut check_paths = vec![current_exe.to_path_buf()];
+    if let Ok(canon) = fs::canonicalize(current_exe) {
+        if canon != current_exe {
+            check_paths.push(canon);
+        }
+    }
+    for p in &check_paths {
+        let s = p.to_string_lossy();
+        let lower = s.to_ascii_lowercase();
+        if s.starts_with("/opt/homebrew/")
+            || s.starts_with("/usr/local/Cellar/")
+            || s.starts_with("/home/linuxbrew/")
+            || lower.contains("/cellar/cage/")
+        {
+            return Err(CageError::SafetyBlocked(format!(
+                "当前 CLI 由 Homebrew 管理（{}），请运行 `brew upgrade cage` 更新",
+                p.display()
+            )));
+        }
+        if lower.contains(".app/contents/") {
+            return Err(CageError::SafetyBlocked(format!(
+                "当前 CLI 位于已签名桌面应用包内（{}），请通过桌面端更新 Cage.app",
+                p.display()
+            )));
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(current_exe) {
+        if meta.file_type().is_symlink() {
+            return Err(CageError::SafetyBlocked(format!(
+                "当前 CLI 入口为符号链接（{}），已拒绝直接原地覆盖",
+                current_exe.display()
+            )));
         }
     }
     Ok(())
@@ -1086,8 +1233,13 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         });
     }
 
-    ensure_private_dir(&update_dir)?;
-    let archive_path = update_dir.join(&safe_asset_name);
+    let updates_root = home.join(".config").join("cage").join("updates");
+    #[cfg(unix)]
+    let _update_lock = acquire_update_lock(&updates_root)?;
+    let run_dir = update_dir.join(format!("run-{}", next_unique_suffix()));
+    ensure_private_dir(&run_dir)?;
+    let mut run_dir_guard = TempPathGuard::new(run_dir.clone());
+    let archive_path = run_dir.join(&safe_asset_name);
     let token = resolve_github_token();
 
     // 1. Download archive (two-step redirect without leaking Bearer token to S3)
@@ -1112,7 +1264,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             "该版本发布页缺少 .sha256 校验文件，为确保完整性已拒绝自动安装".into(),
         )
     })?;
-    let sha_path = update_dir.join(format!("{safe_asset_name}.sha256"));
+    let sha_path = run_dir.join(format!("{safe_asset_name}.sha256"));
     let scode = curl_download_asset_direct(
         sha_url,
         token.as_deref(),
@@ -1135,8 +1287,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
 
     // 3. Extract `.app.tar.gz` if archive, or open `.dmg`
     if asset_name.ends_with(".app.tar.gz") {
-        let stage_dir = update_dir.join("extracted");
-        let _ = fs::remove_dir_all(&stage_dir);
+        let stage_dir = run_dir.join("extracted");
         ensure_private_dir(&stage_dir)?;
         extract_tar_archive_safely(&archive_path, &stage_dir, true)?;
 
@@ -1205,7 +1356,16 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
                     }
                 }
 
-                if fs::rename(&target_app, &backup_app).is_err() {
+                if let Err(rename_err) = fs::rename(&target_app, &backup_app) {
+                    #[cfg(unix)]
+                    let is_exdev = rename_err.raw_os_error() == Some(libc::EXDEV);
+                    #[cfg(not(unix))]
+                    let is_exdev = false;
+                    if !is_exdev {
+                        return Err(CageError::Command(format!(
+                            "备份旧版 Cage.app 失败，旧版未受影响: {rename_err}"
+                        )));
+                    }
                     let ditto_ok = Command::new("/usr/bin/ditto")
                         .arg(&target_app)
                         .arg(&backup_app)
@@ -1214,15 +1374,27 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
                         .unwrap_or(false);
                     if !ditto_ok {
                         return Err(CageError::Command(
-                            "备份旧版 Cage.app 失败（可能权限不足或跨卷）".into(),
+                            "跨卷备份旧版 Cage.app 失败，旧版未受影响".into(),
                         ));
                     }
-                    fs::remove_dir_all(&target_app).map_err(|e| {
-                        CageError::Command(format!(
-                            "移除旧版 Cage.app 失败（完整备份位于 {}）: {e}",
-                            backup_app.display()
-                        ))
-                    })?;
+                    if let Err(rm_err) = fs::remove_dir_all(&target_app) {
+                        let rb_ok = Command::new("/usr/bin/ditto")
+                            .arg(&backup_app)
+                            .arg(&target_app)
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        return Err(CageError::Command(if rb_ok {
+                            format!(
+                                "移除旧版 Cage.app 失败，已从备份自动回滚旧版: {rm_err}"
+                            )
+                        } else {
+                            format!(
+                                "移除旧版 Cage.app 失败且自动回滚失败（完整备份位于 {}）: {rm_err}",
+                                backup_app.display()
+                            )
+                        }));
+                    }
                 }
 
                 if let Err(swap_err) = fs::rename(&same_vol_stage, &target_app) {
@@ -1267,7 +1439,8 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             }
         }
 
-        // Dev mode / read-only volume: reveal staged Cage.app in Finder
+        // Dev mode / read-only volume: keep extracted Cage.app and reveal in Finder
+        run_dir_guard.disarm();
         if std::env::var_os("CAGE_NO_REVEAL").is_none() {
             let _ = Command::new("/usr/bin/open")
                 .arg("-R")
@@ -1289,7 +1462,8 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         });
     }
 
-    // Fallback: `.dmg` asset -> open directly
+    // Fallback: `.dmg` asset -> keep run_dir and open directly
+    run_dir_guard.disarm();
     let _ = Command::new("/usr/bin/open").arg(&archive_path).spawn();
     Ok(AppUpdateInstallResult {
         dry_run: false,
@@ -1387,6 +1561,7 @@ pub fn install_latest_cli_update(
     })?;
 
     let current_exe = std::env::current_exe()?;
+    check_cli_exe_replaceable(&current_exe)?;
     if dry_run {
         return Ok(AppUpdateInstallResult {
             dry_run: true,
@@ -1405,14 +1580,16 @@ pub fn install_latest_cli_update(
 
     let home = dirs::home_dir()
         .ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
-    let update_dir = home
-        .join(".config")
-        .join("cage")
-        .join("updates")
-        .join(format!("cli-v{latest_version}"));
-    ensure_private_dir(&update_dir)?;
-    let archive_path = update_dir.join(&wanted_name);
-    let sha_path = update_dir.join(&wanted_sha);
+    let updates_root = home.join(".config").join("cage").join("updates");
+    #[cfg(unix)]
+    let _update_lock = acquire_update_lock(&updates_root)?;
+    let run_dir = updates_root
+        .join(format!("cli-v{latest_version}"))
+        .join(format!("run-{}", next_unique_suffix()));
+    ensure_private_dir(&run_dir)?;
+    let _run_dir_guard = TempPathGuard::new(run_dir.clone());
+    let archive_path = run_dir.join(&wanted_name);
+    let sha_path = run_dir.join(&wanted_sha);
 
     let code = curl_download_asset_direct(
         &bin_url,
@@ -1422,6 +1599,7 @@ pub fn install_latest_cli_update(
         MAX_ASSET_DOWNLOAD_BYTES,
     )?;
     if !(200..300).contains(&code) {
+        let _ = fs::remove_file(&archive_path);
         return Err(CageError::Command(format!("下载 CLI 更新包失败（HTTP {code}）")));
     }
     let scode = curl_download_asset_direct(
@@ -1441,8 +1619,7 @@ pub fn install_latest_cli_update(
         return Err(e);
     }
 
-    let stage_dir = update_dir.join("extracted");
-    let _ = fs::remove_dir_all(&stage_dir);
+    let stage_dir = run_dir.join("extracted");
     ensure_private_dir(&stage_dir)?;
     extract_tar_archive_safely(&archive_path, &stage_dir, false)?;
 
@@ -1693,5 +1870,50 @@ mod tests {
 
         let abs_sym = "lrwxr-xr-x  0 root  wheel      0 Dec  5 14:15 Cage.app/abs -> /etc/passwd\n";
         assert!(audit_tar_listing(abs_sym, true).is_err());
+
+        // Reject spoofed uname/gname trying to smuggle GNU date into BSD listing
+        let spoofed = "-rw-r--r--  0 0 2026-01-01 00:00 999999999 Jan  1  1970 ../evil\n";
+        assert!(audit_tar_listing(spoofed, true).is_err());
+
+        // Reject ambiguous multiple " -> " delimiters in symlink names
+        let multi_arrow = "lrwxr-xr-x  0 0  0      0 Dec  5 14:15 Cage.app/x -> a/b/c/d -> ../../etc/passwd\n";
+        assert!(audit_tar_listing(multi_arrow, true).is_err());
+    }
+
+    #[test]
+    fn extract_tar_rejects_chained_dangling_symlinks_and_protects_brew_and_app_cli() {
+        // 1. Refuse overwriting Homebrew-managed or .app-bundled CLI binaries
+        assert!(check_cli_exe_replaceable(Path::new("/opt/homebrew/bin/cage")).is_err());
+        assert!(check_cli_exe_replaceable(Path::new("/opt/homebrew/Cellar/cage/0.7.0/bin/cage")).is_err());
+        assert!(check_cli_exe_replaceable(Path::new("/Applications/Cage.app/Contents/MacOS/cage")).is_err());
+        assert!(check_cli_exe_replaceable(Path::new("/Users/dev/.local/bin/cage")).is_ok());
+
+        // 2. Real tar archive with chained dangling relative symlink escaping stage_dir MUST be rejected
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(format!("cage_upd_tar_chain_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src");
+            let stage = root.join("stage");
+            fs::create_dir_all(src.join("Cage.app/a/b/c")).unwrap();
+            fs::create_dir_all(&stage).unwrap();
+            std::os::unix::fs::symlink("../../..", src.join("Cage.app/a/b/c/up")).unwrap();
+            std::os::unix::fs::symlink("up/../../nonexistent_outside", src.join("Cage.app/a/b/c/esc")).unwrap();
+
+            let archive = root.join("evil.tar.gz");
+            assert!(Command::new(tar_binary())
+                .args(["-czf"])
+                .arg(&archive)
+                .arg("-C")
+                .arg(&src)
+                .arg("Cage.app")
+                .status()
+                .unwrap()
+                .success());
+
+            let res = extract_tar_archive_safely(&archive, &stage, true);
+            assert!(res.is_err(), "chained dangling escaping symlink must fail post-extraction audit");
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

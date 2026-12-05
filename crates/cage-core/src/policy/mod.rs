@@ -17,6 +17,7 @@ pub use render::{
 pub use rules::{
     evaluate_mcp_tool_rule, parse_mcp_tool_rule, McpToolRuleAction, McpToolRuleMatch,
 };
+pub(crate) use eval::inspect_repo_policy_bytes;
 pub(crate) use rules::is_hard_denied_allowed_write_path;
 
 use crate::Result;

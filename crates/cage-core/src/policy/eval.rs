@@ -255,8 +255,38 @@ pub fn inspect_repo_policy(project_path: &str) -> Result<RepoPolicyReport> {
     inspect_repo_policy_with(project_path, &store_path, &cfg)
 }
 
+/// Inspect a pre-read `.cage.toml` byte blob (e.g. from the staged Git index) against
+/// the canonical repository's trust store and global config, preventing index/worktree split bypasses.
+pub(crate) fn inspect_repo_policy_bytes(
+    project_path: &str,
+    raw_bytes: Option<Vec<u8>>,
+) -> Result<RepoPolicyReport> {
+    let store_path = default_trusted_policies_path().unwrap_or_else(|| {
+        std::env::temp_dir().join("cage-trusted-policies.json")
+    });
+    let cfg = load_config();
+    inspect_repo_policy_bytes_with(project_path, raw_bytes, &store_path, &cfg)
+}
+
 pub fn inspect_repo_policy_with(
     project_path: &str,
+    store_path: &Path,
+    global_cfg: &CageConfig,
+) -> Result<RepoPolicyReport> {
+    let root = fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+    if !root.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "仓库目录不存在：{}",
+            root.display()
+        )));
+    }
+    let raw_bytes = read_policy_file_safe(&root)?.map(|(_, b)| b);
+    inspect_repo_policy_bytes_with(project_path, raw_bytes, store_path, global_cfg)
+}
+
+fn inspect_repo_policy_bytes_with(
+    project_path: &str,
+    raw_bytes_opt: Option<Vec<u8>>,
     store_path: &Path,
     global_cfg: &CageConfig,
 ) -> Result<RepoPolicyReport> {
@@ -270,7 +300,7 @@ pub fn inspect_repo_policy_with(
     let root_str = root.display().to_string();
     let default_policy_path = root.join(".cage.toml").display().to_string();
 
-    let Some((policy_path, raw_bytes)) = read_policy_file_safe(&root)? else {
+    let Some(raw_bytes) = raw_bytes_opt else {
         return Ok(RepoPolicyReport {
             project_path: root_str,
             policy_path: default_policy_path,
@@ -286,6 +316,7 @@ pub fn inspect_repo_policy_with(
             parse_error: None,
         });
     };
+    let policy_path = root.join(".cage.toml");
 
     let digest = sha256_hex(&raw_bytes);
     let store = load_trust_store_at(store_path);

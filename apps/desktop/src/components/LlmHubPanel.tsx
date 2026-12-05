@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Download, Plus, Search, Sparkles } from "lucide-react";
 import { MacPopUpButton } from "./ui/MacPopUpButton";
 import { MacToggle } from "./ui/MacToggle";
@@ -77,6 +77,21 @@ export function LlmHubPanel({
   const [selectedPicks, setSelectedPicks] = useState<Record<string, "add" | "replace">>({});
   const [showSkippedBySource, setShowSkippedBySource] = useState<Record<string, boolean>>({});
 
+  const configRef = useRef(config);
+  configRef.current = config;
+  const hubRef = useRef(hub);
+  hubRef.current = hub;
+  const discoverSeqRef = useRef(0);
+  const importModalOpenRef = useRef(false);
+  importModalOpenRef.current = importModalOpen;
+
+  useEffect(() => {
+    return () => {
+      importModalOpenRef.current = false;
+      discoverSeqRef.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     if (hub.providers.length === 0) {
       if (selectedId) setSelectedId("");
@@ -120,18 +135,26 @@ export function LlmHubPanel({
     return list;
   }, [hub.providers]);
 
-  const updateHub = (nextHub: LlmHubConfig) => {
+  const mutateHub = (updater: (cur: LlmHubConfig) => LlmHubConfig) => {
+    const latestConfig = configRef.current;
+    const latestHub: LlmHubConfig = latestConfig.llm_hub ?? hubRef.current;
+    const nextHub = updater(latestHub);
+    hubRef.current = nextHub;
     onSaveConfig({
-      ...config,
+      ...latestConfig,
       llm_hub: nextHub,
     });
   };
 
+  const updateHub = (nextHub: LlmHubConfig) => {
+    mutateHub(() => nextHub);
+  };
+
   const updateProvider = (id: string, patch: Partial<LlmProviderConfig>) => {
-    updateHub({
-      ...hub,
-      providers: hub.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
-    });
+    mutateHub((cur) => ({
+      ...cur,
+      providers: cur.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+    }));
   };
 
   const handleAddFromPreset = (preset: LlmPresetDef) => {
@@ -219,23 +242,27 @@ export function LlmHubPanel({
     setNewModelInput("");
   };
 
-  const handleFetchClick = async () => {
-    if (!activeProvider) return;
+  const handleFetchClick = async (providerOverride?: LlmProviderConfig) => {
+    const target = providerOverride ?? activeProvider;
+    if (!target) return;
+    const targetId = target.id;
     setFetchingModels(true);
     try {
-      const res = await onFetchModels(activeProvider);
+      const res = await onFetchModels(target);
       if (res?.ok && res.models.length > 0) {
-        const nextDefault =
-          hub.default_model ??
-          (res.models.find((m) => m.enabled)
-            ? { provider_id: activeProvider.id, model_id: res.models.find((m) => m.enabled)!.id }
-            : null);
-        updateHub({
-          ...hub,
-          providers: hub.providers.map((p) =>
-            p.id === activeProvider.id ? { ...p, models: res.models } : p
-          ),
-          default_model: nextDefault,
+        mutateHub((cur) => {
+          if (!cur.providers.some((p) => p.id === targetId)) return cur;
+          const firstEnabled = res.models.find((m) => m.enabled);
+          const nextDefault =
+            cur.default_model ??
+            (firstEnabled ? { provider_id: targetId, model_id: firstEnabled.id } : null);
+          return {
+            ...cur,
+            providers: cur.providers.map((p) =>
+              p.id === targetId ? { ...p, models: res.models } : p
+            ),
+            default_model: nextDefault,
+          };
         });
       }
     } finally {
@@ -243,19 +270,34 @@ export function LlmHubPanel({
     }
   };
 
-  const handleTestClick = async (modelId?: string) => {
-    if (!activeProvider) return;
-    const targetKey = modelId ? `${activeProvider.id}::${modelId}` : activeProvider.id;
+  const handleTestClick = async (modelId?: string, providerOverride?: LlmProviderConfig) => {
+    const target = providerOverride ?? activeProvider;
+    if (!target) return;
+    const targetId = target.id;
+    const targetKey = modelId ? `${targetId}::${modelId}` : targetId;
     setTestingTarget(targetKey);
     try {
-      const res = await onTestProvider(activeProvider, modelId);
+      const res = await onTestProvider(target, modelId);
       if (res) {
-        setTestResults((prev) => ({ ...prev, [activeProvider.id]: res }));
+        setTestResults((prev) => ({ ...prev, [targetId]: res }));
         if (res.ok && res.model_id) {
-          updateProvider(activeProvider.id, {
-            models: activeProvider.models.map((m) =>
-              m.id === res.model_id ? { ...m, last_latency_ms: res.latency_ms } : m
-            ),
+          const testedModelId = res.model_id;
+          const latencyMs = res.latency_ms;
+          mutateHub((cur) => {
+            if (!cur.providers.some((p) => p.id === targetId)) return cur;
+            return {
+              ...cur,
+              providers: cur.providers.map((p) =>
+                p.id === targetId
+                  ? {
+                      ...p,
+                      models: p.models.map((m) =>
+                        m.id === testedModelId ? { ...m, last_latency_ms: latencyMs } : m
+                      ),
+                    }
+                  : p
+              ),
+            };
           });
         }
       }
@@ -265,11 +307,14 @@ export function LlmHubPanel({
   };
 
   const openImportModal = async () => {
+    const seq = ++discoverSeqRef.current;
+    importModalOpenRef.current = true;
     setImportModalOpen(true);
     setScanningLocal(true);
     setShowSkippedBySource({});
     try {
       const sources = await onDiscoverLocal();
+      if (discoverSeqRef.current !== seq || !importModalOpenRef.current) return;
       setLocalSources(sources);
       const bestByIdentity = new Map<string, { pickKey: string; modelCount: number }>();
       for (const s of sources) {
@@ -290,7 +335,9 @@ export function LlmHubPanel({
       }
       setSelectedPicks(defaults);
     } finally {
-      setScanningLocal(false);
+      if (discoverSeqRef.current === seq) {
+        setScanningLocal(false);
+      }
     }
   };
 

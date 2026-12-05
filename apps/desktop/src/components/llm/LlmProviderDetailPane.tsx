@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -42,12 +43,32 @@ interface Props {
   testingTarget: string | null;
   updateHub: (nextHub: LlmHubConfig) => void;
   updateProvider: (id: string, patch: Partial<LlmProviderConfig>) => void;
-  onTestClick: (modelId?: string) => void;
+  onTestClick: (modelId?: string, providerOverride?: LlmProviderConfig) => void;
   onDismissTestResult: (providerId: string) => void;
-  onFetchClick: () => void;
+  onFetchClick: (providerOverride?: LlmProviderConfig) => void;
   onAddManualModel: () => void;
   onDeleteProvider: (id: string) => void;
   onOpenExternalUrl: (url: string) => void;
+}
+
+interface HeaderDraftRow {
+  key: string;
+  origKey: string;
+  value: string;
+  savedHint: string;
+  dirty: boolean;
+}
+
+function originOfUrl(raw: string): string {
+  const s = raw.trim().replace(/#$/, "");
+  if (!s) return "";
+  try {
+    const u = new URL(s);
+    const port = u.port || (u.protocol === "https:" ? "443" : u.protocol === "http:" ? "80" : "");
+    return `${u.protocol}//${u.hostname.toLowerCase()}:${port}`;
+  } catch {
+    return s;
+  }
 }
 
 export function LlmProviderDetailPane({
@@ -77,6 +98,125 @@ export function LlmProviderDetailPane({
   onDeleteProvider,
   onOpenExternalUrl,
 }: Props) {
+  const [baseUrlDraft, setBaseUrlDraft] = useState(activeProvider.base_url);
+  const [baseUrlDirty, setBaseUrlDirty] = useState(false);
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [apiKeyDirty, setApiKeyDirty] = useState(false);
+  const [clearSavedKey, setClearSavedKey] = useState(false);
+  const [headersDraft, setHeadersDraft] = useState<HeaderDraftRow[]>(() =>
+    activeProvider.custom_headers.map((h) => ({
+      key: h.key,
+      origKey: h.key,
+      value: "",
+      savedHint: h.value,
+      dirty: false,
+    }))
+  );
+  const [headersDirty, setHeadersDirty] = useState(false);
+
+  const savedHeadersSig = JSON.stringify(activeProvider.custom_headers);
+
+  useEffect(() => {
+    setBaseUrlDraft(activeProvider.base_url);
+    setBaseUrlDirty(false);
+    setApiKeyDraft("");
+    setApiKeyDirty(false);
+    setClearSavedKey(false);
+    setHeadersDraft(
+      activeProvider.custom_headers.map((h) => ({
+        key: h.key,
+        origKey: h.key,
+        value: "",
+        savedHint: h.value,
+        dirty: false,
+      }))
+    );
+    setHeadersDirty(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeProvider.id]);
+
+  useEffect(() => {
+    if (!baseUrlDirty) setBaseUrlDraft(activeProvider.base_url);
+  }, [activeProvider.base_url, baseUrlDirty]);
+
+  useEffect(() => {
+    if (!headersDirty) {
+      setHeadersDraft(
+        activeProvider.custom_headers.map((h) => ({
+          key: h.key,
+          origKey: h.key,
+          value: "",
+          savedHint: h.value,
+          dirty: false,
+        }))
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedHeadersSig, headersDirty]);
+
+  const savedKeyHint = activeProvider.api_key.trim();
+  const hasSavedKey = savedKeyHint.length > 0 && !clearSavedKey;
+  const originChanged =
+    baseUrlDirty && originOfUrl(baseUrlDraft) !== originOfUrl(activeProvider.base_url);
+  const needsKeyForOriginChange =
+    originChanged && hasSavedKey && !apiKeyDirty && apiKeyDraft.trim().length === 0;
+  const hasConnectionDraft = baseUrlDirty || apiKeyDirty || clearSavedKey || headersDirty;
+
+  const buildDraftPatch = (): Partial<LlmProviderConfig> => {
+    const nextApiKey = clearSavedKey
+      ? ""
+      : apiKeyDirty
+        ? apiKeyDraft
+        : activeProvider.api_key;
+    const nextHeaders = headersDirty
+      ? headersDraft.map((h) => ({
+          key: h.key,
+          value:
+            h.dirty || !h.savedHint || h.key.toLowerCase() !== h.origKey.toLowerCase()
+              ? h.value
+              : h.savedHint,
+        }))
+      : activeProvider.custom_headers;
+    return {
+      base_url: baseUrlDraft,
+      api_key: nextApiKey,
+      custom_headers: nextHeaders,
+    };
+  };
+
+  const effectiveProvider: LlmProviderConfig = {
+    ...activeProvider,
+    ...buildDraftPatch(),
+  };
+
+  const commitConnectionDraft = () => {
+    if (!hasConnectionDraft || needsKeyForOriginChange) return;
+    updateProvider(activeProvider.id, buildDraftPatch());
+    setBaseUrlDirty(false);
+    setApiKeyDraft("");
+    setApiKeyDirty(false);
+    setClearSavedKey(false);
+    setHeadersDirty(false);
+  };
+
+  const resetConnectionDraft = () => {
+    setBaseUrlDraft(activeProvider.base_url);
+    setBaseUrlDirty(false);
+    setApiKeyDraft("");
+    setApiKeyDirty(false);
+    setClearSavedKey(false);
+    setHeadersDraft(
+      activeProvider.custom_headers.map((h) => ({
+        key: h.key,
+        origKey: h.key,
+        value: "",
+        savedHint: h.value,
+        dirty: false,
+      }))
+    );
+    setHeadersDirty(false);
+  };
+
   return (
     <div className="llm-detail-pane">
       <div className="inset-group">
@@ -98,8 +238,8 @@ export function LlmProviderDetailPane({
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
               className="btn sm"
-              disabled={testingTarget !== null}
-              onClick={() => onTestClick()}
+              disabled={testingTarget !== null || needsKeyForOriginChange}
+              onClick={() => onTestClick(undefined, effectiveProvider)}
             >
               <Zap
                 size={12}
@@ -190,17 +330,39 @@ export function LlmProviderDetailPane({
           className="list-row"
           style={{ flexDirection: "column", alignItems: "stretch", gap: 7, padding: "11px 14px" }}
         >
-          <div style={{ fontWeight: 500 }}>API 地址</div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ fontWeight: 500 }}>API 地址</div>
+            {hasConnectionDraft && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <button className="btn sm ghost" onClick={resetConnectionDraft}>
+                  重置
+                </button>
+                <button
+                  className="btn sm primary"
+                  disabled={needsKeyForOriginChange}
+                  onClick={commitConnectionDraft}
+                >
+                  保存变更
+                </button>
+              </div>
+            )}
+          </div>
           <input
             className="mac-input mono"
             style={{ width: "100%" }}
             placeholder="https://api.deepseek.com/v1"
             title="末尾加 # 可强制原样请求，不自动追加路径"
-            value={activeProvider.base_url}
-            onChange={(e) => updateProvider(activeProvider.id, { base_url: e.target.value })}
+            value={baseUrlDraft}
+            onChange={(e) => {
+              setBaseUrlDraft(e.target.value);
+              setBaseUrlDirty(e.target.value !== activeProvider.base_url);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") commitConnectionDraft();
+            }}
           />
           <div className="llm-endpoint-preview">
-            POST {previewChatEndpoint(activeProvider, previewModel)}
+            POST {previewChatEndpoint(effectiveProvider, previewModel)}
           </div>
         </div>
 
@@ -208,19 +370,44 @@ export function LlmProviderDetailPane({
           className="list-row"
           style={{ flexDirection: "column", alignItems: "stretch", gap: 7, padding: "11px 14px" }}
         >
-          <div style={{ fontWeight: 500 }}>API Key</div>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <div style={{ fontWeight: 500 }}>API Key</div>
+            {hasSavedKey && (
+              <button
+                className="btn sm ghost"
+                onClick={() => {
+                  setClearSavedKey(true);
+                  setApiKeyDraft("");
+                  setApiKeyDirty(false);
+                }}
+              >
+                清除密钥
+              </button>
+            )}
+          </div>
           <div style={{ display: "flex", gap: 6 }}>
             <input
               className="mac-input mono"
               style={{ flex: 1, minWidth: 0 }}
               type={showKey ? "text" : "password"}
               placeholder={
-                activeProvider.preset === "ollama" || activeProvider.preset === "lmstudio"
-                  ? "本地服务可留空"
-                  : "sk-... 或 $API_KEY"
+                needsKeyForOriginChange
+                  ? "地址已变更，请输入新 API Key"
+                  : hasSavedKey
+                    ? `已保存 · ${savedKeyHint}`
+                    : activeProvider.preset === "ollama" || activeProvider.preset === "lmstudio"
+                      ? "本地服务可留空"
+                      : "sk-... 或 $API_KEY"
               }
-              value={activeProvider.api_key}
-              onChange={(e) => updateProvider(activeProvider.id, { api_key: e.target.value })}
+              value={apiKeyDraft}
+              onChange={(e) => {
+                setApiKeyDraft(e.target.value);
+                setApiKeyDirty(true);
+                setClearSavedKey(false);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") commitConnectionDraft();
+              }}
             />
             <button
               className="icon-btn"
@@ -244,8 +431,8 @@ export function LlmProviderDetailPane({
           </span>
           <button
             className="btn sm"
-            disabled={fetchingModels}
-            onClick={onFetchClick}
+            disabled={fetchingModels || needsKeyForOriginChange}
+            onClick={() => onFetchClick(effectiveProvider)}
           >
             <RefreshCw size={11} className={fetchingModels ? "spin" : ""} />
             <span>{fetchingModels ? "同步中..." : "同步模型"}</span>
@@ -326,7 +513,7 @@ export function LlmProviderDetailPane({
                       <button
                         className="btn ghost sm"
                         disabled={testingTarget !== null}
-                        onClick={() => onTestClick(m.id)}
+                        onClick={() => onTestClick(m.id, effectiveProvider)}
                         title="测试此模型连通与延迟"
                       >
                         <Zap size={11} className={testingTarget === testKey ? "spin" : ""} />
@@ -434,20 +621,33 @@ export function LlmProviderDetailPane({
               className="list-row"
               style={{ flexDirection: "column", alignItems: "stretch", gap: 8, padding: "11px 14px" }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                 <div style={{ fontWeight: 500 }}>自定义请求头</div>
-                <button
-                  className="btn sm"
-                  onClick={() =>
-                    updateProvider(activeProvider.id, {
-                      custom_headers: [...activeProvider.custom_headers, { key: "", value: "" }],
-                    })
-                  }
-                >
-                  <Plus size={11} /> 添加
-                </button>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  {headersDirty && (
+                    <button
+                      className="btn sm primary"
+                      disabled={needsKeyForOriginChange}
+                      onClick={commitConnectionDraft}
+                    >
+                      保存请求头
+                    </button>
+                  )}
+                  <button
+                    className="btn sm"
+                    onClick={() => {
+                      setHeadersDraft((prev) => [
+                        ...prev,
+                        { key: "", origKey: "", value: "", savedHint: "", dirty: true },
+                      ]);
+                      setHeadersDirty(true);
+                    }}
+                  >
+                    <Plus size={11} /> 添加
+                  </button>
+                </div>
               </div>
-              {activeProvider.custom_headers.map((h, idx) => (
+              {headersDraft.map((h, idx) => (
                 <div key={idx} style={{ display: "flex", gap: 6 }}>
                   <input
                     className="mac-input mono"
@@ -455,31 +655,38 @@ export function LlmProviderDetailPane({
                     placeholder="Header"
                     value={h.key}
                     onChange={(e) => {
-                      const next = activeProvider.custom_headers.map((item, i) =>
-                        i === idx ? { ...item, key: e.target.value } : item
+                      const val = e.target.value;
+                      setHeadersDraft((prev) =>
+                        prev.map((item, i) => (i === idx ? { ...item, key: val } : item))
                       );
-                      updateProvider(activeProvider.id, { custom_headers: next });
+                      setHeadersDirty(true);
                     }}
                   />
                   <input
                     className="mac-input mono"
                     style={{ flex: 1 }}
-                    placeholder="Value"
+                    placeholder={
+                      !h.dirty && h.savedHint && h.key.toLowerCase() === h.origKey.toLowerCase()
+                        ? `已保存 · ${h.savedHint}`
+                        : "Value"
+                    }
                     value={h.value}
                     onChange={(e) => {
-                      const next = activeProvider.custom_headers.map((item, i) =>
-                        i === idx ? { ...item, value: e.target.value } : item
+                      const val = e.target.value;
+                      setHeadersDraft((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, value: val, dirty: true } : item
+                        )
                       );
-                      updateProvider(activeProvider.id, { custom_headers: next });
+                      setHeadersDirty(true);
                     }}
                   />
                   <button
                     className="icon-btn"
-                    onClick={() =>
-                      updateProvider(activeProvider.id, {
-                        custom_headers: activeProvider.custom_headers.filter((_, i) => i !== idx),
-                      })
-                    }
+                    onClick={() => {
+                      setHeadersDraft((prev) => prev.filter((_, i) => i !== idx));
+                      setHeadersDirty(true);
+                    }}
                   >
                     <X size={12} />
                   </button>

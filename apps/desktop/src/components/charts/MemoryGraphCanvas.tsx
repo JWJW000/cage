@@ -762,14 +762,16 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
   };
 
   const handlePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!dragRef.current) return;
-    const dx = e.clientX - dragRef.current.startX;
-    const dy = e.clientY - dragRef.current.startY;
-    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) dragRef.current.moved = true;
+    const drag = dragRef.current;
+    if (!drag) return;
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    const { origTx, origTy } = drag;
+    if (Math.abs(dx) > 3 || Math.abs(dy) > 3) drag.moved = true;
     setCam((prev) => ({
       ...prev,
-      tx: dragRef.current!.origTx + dx,
-      ty: dragRef.current!.origTy + dy,
+      tx: origTx + dx,
+      ty: origTy + dy,
     }));
   };
 

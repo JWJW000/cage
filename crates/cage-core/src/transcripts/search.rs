@@ -620,3 +620,159 @@ pub(crate) fn search_session_transcripts_in(
     }
 }
 
+/// Match a session's `project_path` against a requested `project_filter` using whole path-component
+/// boundaries, never matching empty strings, `/`, `$HOME`, or sibling path prefixes (`/work/app` vs `/work/app-secret`).
+pub(crate) fn path_matches_project_boundary(candidate: &str, filter: &str) -> bool {
+    let cand_trim = candidate.trim().trim_end_matches('/');
+    let filt_trim = filter.trim().trim_end_matches('/');
+    if cand_trim.is_empty() || filt_trim.is_empty() {
+        return false;
+    }
+    let norm = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        if cfg!(target_os = "macos") {
+            PathBuf::from(canon.to_string_lossy().to_ascii_lowercase())
+        } else {
+            canon
+        }
+    };
+    let cand_p = norm(cand_trim);
+    let filt_p = norm(filt_trim);
+    if cand_p == filt_p {
+        return true;
+    }
+    if cand_p.starts_with(&filt_p) {
+        return true;
+    }
+    if filt_p.starts_with(&cand_p) {
+        if cand_p == Path::new("/") {
+            return false;
+        }
+        if let Some(home) = dirs::home_dir() {
+            let home_norm = norm(&home.to_string_lossy());
+            if cand_p == home_norm || home_norm.starts_with(&cand_p) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn extract_transcript_head_meta(cand: &CandidateTranscriptFile) -> Option<(String, String)> {
+    let default_sid = cand
+        .path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    if cand.agent_id == "gemini" {
+        let raw = read_file_to_string_bounded(&cand.path, MAX_GEMINI_JSON_BYTES).ok()?;
+        let val: Value = serde_json::from_str(&raw).ok()?;
+        let sid = val
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or(default_sid);
+        let proj = val
+            .get("projectPath")
+            .or_else(|| val.get("cwd"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        return (!sid.is_empty()).then_some((sid, proj));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = opts.open(&cand.path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = BufReader::new(f);
+    let mut sid = default_sid;
+    let mut proj = String::new();
+    let mut line_buf = Vec::new();
+    let mut lines_seen = 0usize;
+    while lines_seen < 64 {
+        match read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
+            Ok(Some(true)) => {
+                lines_seen += 1;
+                let Ok(line) = std::str::from_utf8(&line_buf) else {
+                    continue;
+                };
+                if !line.contains("\"cwd\"")
+                    && !line.contains("\"session_meta\"")
+                    && !line.contains("\"sessionId\"")
+                {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(line) {
+                    if proj.is_empty() {
+                        if let Some(c) = v
+                            .get("cwd")
+                            .or_else(|| v.get("payload").and_then(|p| p.get("cwd")))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            proj = c.to_string();
+                        }
+                    }
+                    if let Some(s) = v
+                        .get("sessionId")
+                        .or_else(|| v.get("payload").and_then(|p| p.get("id")))
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        sid = s.to_string();
+                    }
+                    if !proj.is_empty() && !sid.is_empty() {
+                        break;
+                    }
+                }
+            }
+            Ok(Some(false)) => {
+                lines_seen += 1;
+            }
+            _ => break,
+        }
+    }
+    (!sid.is_empty()).then_some((sid, proj))
+}
+
+pub(crate) fn find_latest_session_id_for_project(
+    project_filter: Option<&str>,
+    days: u32,
+) -> Option<String> {
+    let home = dirs::home_dir()?;
+    find_latest_session_id_for_project_in(&home, project_filter, days)
+}
+
+pub(crate) fn find_latest_session_id_for_project_in(
+    home: &Path,
+    project_filter: Option<&str>,
+    days: u32,
+) -> Option<String> {
+    let cutoff = Utc::now() - chrono::Duration::days(days.clamp(1, 365) as i64);
+    let files = collect_transcript_files(home, None, Some(cutoff));
+    for cand in files.iter().take(200) {
+        let Some((sid, proj)) = extract_transcript_head_meta(cand) else {
+            continue;
+        };
+        if let Some(pf) = project_filter {
+            if path_matches_project_boundary(&proj, pf) {
+                return Some(sid);
+            }
+        } else {
+            return Some(sid);
+        }
+    }
+    None
+}
+

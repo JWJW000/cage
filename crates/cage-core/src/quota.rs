@@ -7,11 +7,44 @@ use crate::cost::{
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use walkdir::WalkDir;
+
+const MAX_CODEX_WALK_ENTRIES: usize = 4096;
+const MAX_CODEX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CODEX_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CLAUDE_CREDS_BYTES: u64 = 64 * 1024;
+const MAX_CLAUDE_TOKEN_LEN: usize = 4096;
+const MAX_CLAUDE_USAGE_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_CLAUDE_USAGE_STDERR_BYTES: usize = 16 * 1024;
+
+fn open_regular_nofollow(path: &Path) -> Option<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    Some(file)
+}
+
+fn read_stream_bounded<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let _ = reader.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
+    let exceeded = buf.len() > cap;
+    if exceeded {
+        buf.truncate(cap);
+    }
+    (buf, exceeded)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubscriptionQuota {
@@ -87,7 +120,9 @@ fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQ
 
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = WalkDir::new(&sessions_dir)
         .follow_links(false)
+        .max_depth(6)
         .into_iter()
+        .take(MAX_CODEX_WALK_ENTRIES)
         .filter_map(|e| e.ok())
         .filter(|e| {
             !e.file_type().is_symlink()
@@ -115,15 +150,34 @@ fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQ
     )> = None;
 
     for (file_mtime, path) in files.into_iter().take(25) {
-        let Ok(file) = File::open(&path) else {
+        let Some(mut file) = open_regular_nofollow(&path) else {
             continue;
         };
-        let reader = BufReader::new(file);
-        for line in reader.lines().map_while(std::result::Result::ok) {
+        let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut reader = if file_len > MAX_CODEX_TAIL_BYTES {
+            let seek_to = file_len.saturating_sub(MAX_CODEX_TAIL_BYTES);
+            let _ = file.seek(SeekFrom::Start(seek_to));
+            let mut r = BufReader::new(file.take(MAX_CODEX_TAIL_BYTES));
+            let mut discard = Vec::new();
+            let _ = crate::transcripts::read_bounded_line(&mut r, &mut discard, MAX_CODEX_LINE_BYTES);
+            r
+        } else {
+            BufReader::new(file.take(MAX_CODEX_TAIL_BYTES))
+        };
+        let mut line_buf = Vec::new();
+        while let Ok(Some(within_limit)) =
+            crate::transcripts::read_bounded_line(&mut reader, &mut line_buf, MAX_CODEX_LINE_BYTES)
+        {
+            if !within_limit {
+                continue;
+            }
+            let Ok(line) = std::str::from_utf8(&line_buf) else {
+                continue;
+            };
             if !line.contains("\"rate_limits\"") {
                 continue;
             }
-            let Ok(obj) = serde_json::from_str::<Value>(&line) else {
+            let Ok(obj) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
             if obj.get("type").and_then(|v| v.as_str()) != Some("event_msg") {
@@ -244,7 +298,7 @@ fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQ
 
 pub(crate) fn sanitize_claude_oauth_token(raw: &str) -> Option<String> {
     let trimmed = raw.trim_matches(|c| c == ' ' || c == '\t');
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > MAX_CLAUDE_TOKEN_LEN {
         return None;
     }
     if trimmed.chars().any(|c| {
@@ -277,7 +331,19 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
     ) else {
         return Vec::new();
     };
-    let Ok(txt) = std::fs::read_to_string(&creds_path) else {
+    let Some(creds_file) = open_regular_nofollow(&creds_path) else {
+        return Vec::new();
+    };
+    let mut txt_bytes = Vec::new();
+    if creds_file
+        .take(MAX_CLAUDE_CREDS_BYTES + 1)
+        .read_to_end(&mut txt_bytes)
+        .is_err()
+        || txt_bytes.len() as u64 > MAX_CLAUDE_CREDS_BYTES
+    {
+        return Vec::new();
+    }
+    let Ok(txt) = String::from_utf8(txt_bytes) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<Value>(&txt) else {
@@ -299,12 +365,16 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
     };
 
     let mut cmd = Command::new("/usr/bin/curl");
-    cmd.arg("--noproxy")
+    cmd.arg("-q")
+        .arg("-g")
+        .arg("--noproxy")
         .arg("*")
         .arg("--proto")
         .arg("=https")
         .arg("--proto-redir")
         .arg("=https")
+        .arg("--max-filesize")
+        .arg(MAX_CLAUDE_USAGE_STDOUT_BYTES.to_string())
         .arg("-sS")
         .arg("--connect-timeout")
         .arg("2")
@@ -314,6 +384,7 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
         .arg("-")
         .arg("-w")
         .arg("\n__HTTP_STATUS__:%{http_code}")
+        .env_remove("CURL_HOME")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -325,13 +396,31 @@ fn probe_claude_oauth_direct(home: &Path, now: DateTime<Utc>) -> Vec<Subscriptio
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(cfg_stdin.as_bytes());
     }
-    let Ok(output) = child.wait_with_output() else {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_stream_bounded(p, MAX_CLAUDE_USAGE_STDOUT_BYTES))
+            .unwrap_or_else(|| (Vec::new(), false))
+    });
+    let err_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_stream_bounded(p, MAX_CLAUDE_USAGE_STDERR_BYTES))
+            .unwrap_or_else(|| (Vec::new(), false))
+    });
+    let Ok(status) = child.wait() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = out_handle.join();
+        let _ = err_handle.join();
         return Vec::new();
     };
-    if !output.status.success() {
+    let (stdout_bytes, stdout_exceeded) = out_handle.join().unwrap_or_else(|_| (Vec::new(), true));
+    let _ = err_handle.join();
+    if !status.success() || stdout_exceeded {
         return Vec::new();
     }
-    let raw = String::from_utf8_lossy(&output.stdout);
+    let raw = String::from_utf8_lossy(&stdout_bytes);
     let Some((body, status_str)) = raw.rsplit_once("\n__HTTP_STATUS__:") else {
         return Vec::new();
     };
@@ -505,6 +594,25 @@ fn collect_local_window_quotas(
     out
 }
 
+fn utc_month_bounds(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>) {
+    let year = now.year();
+    let month = now.month();
+    let start = Utc
+        .with_ymd_and_hms(year, month, 1, 0, 0, 0)
+        .single()
+        .unwrap_or(now);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let end = Utc
+        .with_ymd_and_hms(next_year, next_month, 1, 0, 0, 0)
+        .single()
+        .unwrap_or_else(|| start + Duration::days(30));
+    (start, end)
+}
+
 fn collect_cursor_local_quota(
     home: &Path,
     events: &[UsageEvent],
@@ -529,18 +637,18 @@ fn collect_cursor_local_quota(
         .filter(|s| !s.is_empty())
         .map(|s| s.trim_matches('"').to_string())?;
 
-    let cutoff_30d = now - Duration::days(30);
+    let (month_start, reset_at) = utc_month_bounds(now);
     let cursor_cost: f64 = events
         .iter()
-        .filter(|e| e.source == "Cursor" && e.timestamp >= cutoff_30d)
+        .filter(|e| e.source == "Cursor" && e.timestamp >= month_start && e.timestamp <= now)
         .map(|e| event_cost_usd_with_config(e, cfg).0)
         .sum();
     let budget = cfg.monthly_budget_usd.max(1.0);
     let used_pct = sanitize_pct((cursor_cost / budget) * 100.0);
     let remaining_pct = sanitize_pct(100.0 - used_pct);
-    let reset_at = next_utc_monday_midnight(now);
     let reset_in_secs = (reset_at - now).num_seconds().max(0) as u64;
-    let burn_rate_status = compute_burn_rate_status(used_pct, 43200, reset_in_secs);
+    let month_window_mins = ((reset_at - month_start).num_minutes().max(1)) as u64;
+    let burn_rate_status = compute_burn_rate_status(used_pct, month_window_mins, reset_in_secs);
 
     Some(SubscriptionQuota {
         provider: "Cursor".to_string(),
@@ -557,9 +665,12 @@ fn collect_cursor_local_quota(
 
 static CLAUDE_OAUTH_QUOTA_CACHE: crate::cache::SingleFlightTtlCache<Vec<SubscriptionQuota>> =
     crate::cache::SingleFlightTtlCache::new();
+static CODEX_RATE_LIMIT_CACHE: crate::cache::SingleFlightTtlCache<Vec<SubscriptionQuota>> =
+    crate::cache::SingleFlightTtlCache::new();
 
 pub fn invalidate_quota_cache() {
     CLAUDE_OAUTH_QUOTA_CACHE.invalidate();
+    CODEX_RATE_LIMIT_CACHE.invalidate();
 }
 
 pub fn collect_subscription_quotas(cfg: &CageConfig) -> Vec<SubscriptionQuota> {
@@ -567,6 +678,7 @@ pub fn collect_subscription_quotas(cfg: &CageConfig) -> Vec<SubscriptionQuota> {
 }
 
 /// Cached, single-flight quota collection:
+/// - Reuses 5s TTL single-flight cache for Codex session rate limits
 /// - Reuses 60s TTL single-flight cache for the Anthropic OAuth HTTPS probe (avoiding repeated `/usr/bin/curl` on 8s/20s ticks)
 /// - Reuses shared 5s single-flight `UsageEvent` snapshot instead of duplicating the 17-tool disk scan
 pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<SubscriptionQuota> {
@@ -576,8 +688,14 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
     let now = Utc::now();
     let mut quotas = Vec::new();
 
-    // 1. Codex CLI session rate_limits
-    quotas.extend(parse_codex_rate_limits(&home, now));
+    // 1. Codex CLI session rate_limits (5s TTL single-flight cache)
+    let codex_quotas = (*CODEX_RATE_LIMIT_CACHE.get_or_load(
+        std::time::Duration::from_secs(5),
+        force,
+        || parse_codex_rate_limits(&home, now),
+    ))
+    .clone();
+    quotas.extend(codex_quotas);
 
     // 2. Single-flight 60s TTL Claude OAuth direct probe
     let live_claude = (*CLAUDE_OAUTH_QUOTA_CACHE.get_or_load(
@@ -1104,5 +1222,45 @@ mod tests {
 
         let quotas = probe_claude_oauth_direct(&home.path, now);
         assert!(quotas.is_empty());
+    }
+
+    #[test]
+    fn phase7_quota_hardening_month_bounds_token_cap_and_bounded_codex_lines() {
+        // Q1: oversized token rejected
+        let huge_tok = "a".repeat(MAX_CLAUDE_TOKEN_LEN + 1);
+        assert!(sanitize_claude_oauth_token(&huge_tok).is_none());
+
+        // Q3: utc_month_bounds produces actual next 1st-of-month and Day-1 high burn triggers warning ETA
+        let dec2 = DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (ms, me) = utc_month_bounds(dec2);
+        assert_eq!(ms.to_rfc3339(), "2026-12-01T00:00:00+00:00");
+        assert_eq!(me.to_rfc3339(), "2027-01-01T00:00:00+00:00");
+        let reset_secs = (me - dec2).num_seconds() as u64;
+        let window_mins = (me - ms).num_minutes() as u64;
+        let burn = compute_burn_rate_status(65.0, window_mins, reset_secs);
+        assert!(
+            burn.starts_with("warning · ETA"),
+            "Day-1 65% burn on 31d month must project warning ETA, got: {burn}"
+        );
+
+        // Q2: Codex JSONL with a >1 MiB garbage line followed by a valid rate_limits line does not OOM/abort
+        let home = TempHome::new("bounded_codex");
+        let sess_dir = home.path.join(".codex/sessions/2026/12");
+        std::fs::create_dir_all(&sess_dir).unwrap();
+        let huge_line = "x".repeat(MAX_CODEX_LINE_BYTES + 128);
+        let valid_line = r#"{"timestamp":"2026-12-05T10:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"plan_type":"plus","primary":{"used_percent":42.0,"window_minutes":300,"resets_at":1796500000}}}}"#;
+        std::fs::write(
+            sess_dir.join("rollout-bounded.jsonl"),
+            format!("{huge_line}\n{valid_line}\n"),
+        )
+        .unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-05T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let quotas = parse_codex_rate_limits(&home.path, now);
+        assert_eq!(quotas.len(), 1);
+        assert!((quotas[0].used_pct - 42.0).abs() < 0.01);
     }
 }

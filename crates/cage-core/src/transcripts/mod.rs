@@ -20,7 +20,7 @@ pub(super) const MAX_GEMINI_JSON_BYTES: u64 = 16 * 1024 * 1024;
 /// Read one newline-delimited line without allocating beyond `max_bytes`.
 /// Returns `Ok(Some(true))` for a line within limit, `Ok(Some(false))` if skipped
 /// because it exceeded `max_bytes`, or `Ok(None)` at EOF.
-pub(super) fn read_bounded_line<R: BufRead>(
+pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
@@ -340,5 +340,10 @@ pub use replay::replay_session_transcript;
 #[cfg(test)]
 pub(crate) use replay::replay_session_transcript_in;
 pub use search::search_session_transcripts;
+pub(crate) use search::{
+    find_latest_session_id_for_project, path_matches_project_boundary,
+};
 #[cfg(test)]
-pub(crate) use search::search_session_transcripts_in;
+pub(crate) use search::{
+    find_latest_session_id_for_project_in, search_session_transcripts_in,
+};

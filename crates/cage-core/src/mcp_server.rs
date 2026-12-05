@@ -131,7 +131,13 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
                             break;
                         }
                         match parse_content_length_header(ht) {
-                            Some(Ok(n)) => content_length = Some(n),
+                            Some(Ok(n)) => {
+                                if content_length.is_some() {
+                                    invalid_cl = true;
+                                } else {
+                                    content_length = Some(n);
+                                }
+                            }
                             Some(Err(())) => invalid_cl = true,
                             None => {}
                         }
@@ -232,8 +238,52 @@ pub(crate) fn jsonrpc_error(id: Value, code: i64, message: &str) -> Value {
     })
 }
 
-/// Process a single JSON-RPC 2.0 MCP message. Returns `None` for notifications (no `id`).
+/// Process a JSON-RPC 2.0 MCP message (single request or batch array).
+/// Returns `None` for notifications (no `id`) or all-notification batches.
 pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
+    if let Some(batch) = req.as_array() {
+        if batch.is_empty() {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: empty JSON-RPC batch",
+            ));
+        }
+        const MAX_BATCH_ITEMS: usize = 64;
+        if batch.len() > MAX_BATCH_ITEMS {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: JSON-RPC batch exceeds 64 items",
+            ));
+        }
+        let mut responses = Vec::new();
+        for item in batch {
+            if !item.is_object() {
+                responses.push(jsonrpc_error(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: batch element must be a JSON-RPC object",
+                ));
+                continue;
+            }
+            if let Some(resp) = handle_single_jsonrpc_object(item) {
+                responses.push(resp);
+            }
+        }
+        return (!responses.is_empty()).then_some(Value::Array(responses));
+    }
+    if !req.is_object() {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON-RPC object",
+        ));
+    }
+    handle_single_jsonrpc_object(req)
+}
+
+fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     // Notifications without `id` expect no response
     let id = req.get("id")?.clone();
@@ -1555,26 +1605,17 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
                 let live = crate::sessions::scan_live_sessions(240);
                 let live_match = live.sessions.iter().find(|s| {
                     proj_filter.is_none_or(|p| {
-                        s.project_path.eq_ignore_ascii_case(p)
-                            || s.project_path.contains(p)
-                            || p.contains(&s.project_path)
+                        crate::transcripts::path_matches_project_boundary(&s.project_path, p)
                     })
                 });
                 if let Some(ls) = live_match {
                     ls.id.clone()
+                } else if let Some(sid) =
+                    crate::transcripts::find_latest_session_id_for_project(proj_filter, 14)
+                {
+                    sid
                 } else {
-                    let search = crate::transcripts::search_session_transcripts(
-                        "",
-                        None,
-                        proj_filter,
-                        Some(14),
-                        1,
-                    );
-                    if let Some(first) = search.hits.first() {
-                        first.session_id.clone()
-                    } else {
-                        return Ok("No recent coding session found for handoff.".into());
-                    }
+                    return Ok("No recent coding session found for handoff.".into());
                 }
             };
             let report =
@@ -1614,7 +1655,11 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .ok_or_else(|| CageError::Command("Missing required integer argument: line_number".into()))?;
-            let new_line = require_str(args, "new_line")?;
+            let new_line = args
+                .get("new_line")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| CageError::Command("Missing required string argument: new_line".into()))?;
             let expected_old_line = args.get("expected_old_line").and_then(|v| v.as_str());
             let expected_file_sha256 = args.get("expected_file_sha256").and_then(|v| v.as_str());
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -2166,6 +2211,95 @@ mod tests {
             "Conflict error leaked raw secret: {text}"
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase7_mcp_duplicate_cl_batches_handoff_boundaries_and_indent_preservation() {
+        // M2a: Duplicate Content-Length header rejected with -32600
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let dup_cl = format!(
+            "Content-Length: 5\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut out = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(dup_cl.as_bytes()), &mut out).unwrap();
+        let reply = String::from_utf8(out).unwrap();
+        assert!(reply.contains("-32600"), "duplicate Content-Length must error: {reply}");
+
+        // M2b: Empty batch & non-object return -32600; valid batch returns array response
+        let empty_batch = handle_jsonrpc_message(&json!([])).unwrap();
+        assert_eq!(empty_batch["error"]["code"], -32600);
+        let scalar = handle_jsonrpc_message(&json!(123)).unwrap();
+        assert_eq!(scalar["error"]["code"], -32600);
+        let batch_resp = handle_jsonrpc_message(&json!([
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 11, "method": "ping"}
+        ]))
+        .unwrap();
+        let arr = batch_resp.as_array().expect("batch must return JSON array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], 10);
+        assert_eq!(arr[1]["id"], 11);
+
+        // M1: Project boundary matching rejects empty, root, and sibling prefixes
+        assert!(!crate::transcripts::path_matches_project_boundary("", "/work/app"));
+        assert!(!crate::transcripts::path_matches_project_boundary("/work/app-secret", "/work/app"));
+        assert!(!crate::transcripts::path_matches_project_boundary("/", "/work/app"));
+        assert!(crate::transcripts::path_matches_project_boundary("/work/app", "/work/app"));
+        assert!(crate::transcripts::path_matches_project_boundary("/work/app/sub", "/work/app"));
+
+        // M1b: 14-day recency fallback resolves matching project transcript
+        let home = std::env::temp_dir().join(format!("cage_mcp_p7_m1_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        let proj_dir = home.join(".claude/projects/demo");
+        fs::create_dir_all(&proj_dir).unwrap();
+        fs::write(
+            proj_dir.join("sess-target.jsonl"),
+            "{\"sessionId\":\"sess-target\",\"cwd\":\"/work/target-repo\",\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hello\"}}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::transcripts::find_latest_session_id_for_project_in(&home, Some("/work/target-repo"), 14)
+                .as_deref(),
+            Some("sess-target")
+        );
+        assert!(
+            crate::transcripts::find_latest_session_id_for_project_in(&home, Some("/work/target-repo-other"), 14)
+                .is_none()
+        );
+        let _ = fs::remove_dir_all(&home);
+
+        // M3: edit_project_memory_line preserves leading indentation in new_line
+        let root = std::env::temp_dir().join(format!("cage_mcp_p7_m3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let doc = root.join("AGENTS.md");
+        fs::write(&doc, "# Rules\n  - old nested bullet\n").unwrap();
+        let edit_resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "edit_project_memory_line",
+                "arguments": {
+                    "project_path": root.to_str().unwrap(),
+                    "source_path": doc.to_str().unwrap(),
+                    "line_number": 2,
+                    "new_line": "  - preserved nested bullet",
+                    "dry_run": false
+                }
+            }
+        }))
+        .unwrap();
+        assert!(edit_resp.get("error").is_none());
+        let updated = fs::read_to_string(&doc).unwrap();
+        assert!(
+            updated.contains("\n  - preserved nested bullet\n"),
+            "leading indentation was stripped: {updated:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

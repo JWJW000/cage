@@ -527,7 +527,15 @@ pub(super) fn maybe_cached_parse_batch(
     out
 }
 
-pub(super) fn maybe_cached_parse_file<F>(
+pub(super) fn clear_jsonl_event_cache() {
+    if let Some(cache) = JSONL_EVENT_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
+
+pub(super) fn maybe_cached_parse_file_checked<F>(
     cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
     use_cache: bool,
     p: &Path,
@@ -535,11 +543,11 @@ pub(super) fn maybe_cached_parse_file<F>(
     parser: F,
 ) -> Vec<UsageEvent>
 where
-    F: FnOnce(&Path, &mut Vec<UsageEvent>),
+    F: FnOnce(&Path, &mut Vec<UsageEvent>) -> bool,
 {
     if !use_cache {
         let mut parsed = Vec::new();
-        parser(p, &mut parsed);
+        let _ = parser(p, &mut parsed);
         return parsed;
     }
 
@@ -563,21 +571,39 @@ where
     }
 
     let mut parsed = Vec::new();
-    parser(p, &mut parsed);
-    if let Ok(mut guard) = cache.lock() {
-        insert_cached_jsonl_entry(
-            &mut guard,
-            p.to_path_buf(),
-            CachedJsonlFile {
-                mtime,
-                len,
-                extra_mtime,
-                extra_len,
-                events: parsed.clone(),
-            },
-        );
+    let cacheable = parser(p, &mut parsed);
+    if cacheable {
+        if let Ok(mut guard) = cache.lock() {
+            insert_cached_jsonl_entry(
+                &mut guard,
+                p.to_path_buf(),
+                CachedJsonlFile {
+                    mtime,
+                    len,
+                    extra_mtime,
+                    extra_len,
+                    events: parsed.clone(),
+                },
+            );
+        }
     }
     parsed
+}
+
+pub(super) fn maybe_cached_parse_file<F>(
+    cache: &Mutex<HashMap<PathBuf, CachedJsonlFile>>,
+    use_cache: bool,
+    p: &Path,
+    extra_sidecar: Option<&Path>,
+    parser: F,
+) -> Vec<UsageEvent>
+where
+    F: FnOnce(&Path, &mut Vec<UsageEvent>),
+{
+    maybe_cached_parse_file_checked(cache, use_cache, p, extra_sidecar, |path, out| {
+        parser(path, out);
+        true
+    })
 }
 
 pub(super) fn confined_cost_sqlite_db(scan: &CostScanPaths, db_path: &Path) -> Option<PathBuf> {
@@ -729,7 +755,13 @@ pub(crate) fn load_events_from_scan_with_cache(
                 if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
                     n += 1;
                     let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
-                    out.extend(maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_alma_sqlite));
+                    out.extend(maybe_cached_parse_file_checked(
+                        cache,
+                        use_cache,
+                        &canon_db,
+                        Some(&wal),
+                        parse_alma_sqlite,
+                    ));
                 }
             }
             (out, n)
@@ -821,7 +853,13 @@ pub(crate) fn load_events_from_scan_with_cache(
                 if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
                     n += 1;
                     let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
-                    out.extend(maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_opencode_sqlite));
+                    out.extend(maybe_cached_parse_file_checked(
+                        cache,
+                        use_cache,
+                        &canon_db,
+                        Some(&wal),
+                        parse_opencode_sqlite,
+                    ));
                 }
             }
             if let Some(dir) = scan.opencode_legacy_dir.as_deref() {
@@ -878,8 +916,13 @@ pub(crate) fn load_events_from_scan_with_cache(
                 if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
                     n += 1;
                     let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
-                    let parsed =
-                        maybe_cached_parse_file(cache, use_cache, &canon_db, Some(&wal), parse_cursor_sqlite);
+                    let parsed = maybe_cached_parse_file_checked(
+                        cache,
+                        use_cache,
+                        &canon_db,
+                        Some(&wal),
+                        parse_cursor_sqlite,
+                    );
                     for ev in parsed {
                         if let Some(bid) = ev.dedup_id.as_ref() {
                             if !seen_cursor_bubbles.insert(bid.clone()) {

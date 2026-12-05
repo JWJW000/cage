@@ -58,7 +58,10 @@ pub(super) fn analyze_cache_waste_from_events(
     days: u32,
     cfg: &CageConfig,
 ) -> CacheWasteReport {
-    let min_date = Local::now().date_naive() - Duration::days(days.saturating_sub(1) as i64);
+    let min_date = Local::now()
+        .date_naive()
+        .checked_sub_signed(Duration::days(days.saturating_sub(1) as i64))
+        .unwrap_or(NaiveDate::MIN);
     let mut by_session: HashMap<(String, String), Vec<&UsageEvent>> = HashMap::new();
     let mut total_cost_usd = 0.0f64;
     let mut total_prompt_tokens = 0u64;
@@ -277,7 +280,8 @@ pub(crate) fn aggregate_events(
 ) -> CostReport {
     let cutoff: Option<NaiveDate> = days.map(|d| {
         let now = Local::now().date_naive();
-        now - Duration::days(d.saturating_sub(1) as i64)
+        now.checked_sub_signed(Duration::days(d.saturating_sub(1) as i64))
+            .unwrap_or(NaiveDate::MIN)
     });
 
     let mut total = TokenBucket::default();
@@ -335,7 +339,10 @@ pub(crate) fn aggregate_events(
             .or_default()
             .add(&bucket);
 
-        let turn_ctx = ev.input_tokens + ev.cache_write_tokens + ev.cache_read_tokens;
+        let turn_ctx = ev
+            .input_tokens
+            .saturating_add(ev.cache_write_tokens)
+            .saturating_add(ev.cache_read_tokens);
         let session_key = format!("{}::{}", ev.source, ev.session_id);
         let acc = sessions_map
             .entry(session_key)
@@ -354,12 +361,14 @@ pub(crate) fn aggregate_events(
                 cost_usd: 0.0,
                 latest_cache_read_rate: rates.cache_read,
             });
-        acc.turns += 1;
-        acc.input_tokens += ev.input_tokens;
-        acc.cache_write_tokens += ev.cache_write_tokens;
-        acc.cache_read_tokens += ev.cache_read_tokens;
-        acc.output_tokens += ev.output_tokens;
-        acc.cost_usd += cost_usd;
+        acc.turns = acc.turns.saturating_add(1);
+        acc.input_tokens = acc.input_tokens.saturating_add(ev.input_tokens);
+        acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(ev.cache_write_tokens);
+        acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(ev.cache_read_tokens);
+        acc.output_tokens = acc.output_tokens.saturating_add(ev.output_tokens);
+        if cost_usd.is_finite() {
+            acc.cost_usd += cost_usd;
+        }
         if ev.timestamp >= acc.last_active {
             acc.last_active = ev.timestamp;
             acc.model = ev.model.clone();
@@ -468,9 +477,14 @@ pub(super) struct SessionAcc {
 
 impl SessionAcc {
     fn finalize(self, cfg: &CageConfig) -> SessionCostRow {
-        let denom = self.input_tokens + self.cache_write_tokens + self.cache_read_tokens;
+        let denom = self
+            .input_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.cache_read_tokens);
         let cache_hit_pct = if denom > 0 {
-            ((self.cache_read_tokens as f64 / denom as f64) * 100.0).round() as u8
+            (((self.cache_read_tokens as f64 / denom as f64) * 100.0)
+                .round()
+                .clamp(0.0, 100.0)) as u8
         } else {
             0
         };
@@ -604,8 +618,14 @@ pub(crate) fn compute_active_5h_block(
 
     for ev in &cur_events {
         let (c, _, _, _) = event_cost_usd_with_config(ev, cfg);
-        cost_usd += c;
-        tokens += ev.input_tokens + ev.cache_write_tokens + ev.cache_read_tokens + ev.output_tokens;
+        if c.is_finite() {
+            cost_usd += c;
+        }
+        tokens = tokens
+            .saturating_add(ev.input_tokens)
+            .saturating_add(ev.cache_write_tokens)
+            .saturating_add(ev.cache_read_tokens)
+            .saturating_add(ev.output_tokens);
         let offset_ms = (ev.timestamp.timestamp_millis() - start_ms).max(0);
         let idx = ((offset_ms / (30 * 60 * 1000)) as usize).min(9);
         sparkline[idx] += c;

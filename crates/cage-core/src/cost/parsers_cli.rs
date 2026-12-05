@@ -486,7 +486,7 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         let cache_read_tokens = usage.cache_read_input_tokens;
         let output_tokens = usage.output_tokens;
 
-        if input_tokens + cache_write_tokens + cache_read_tokens + output_tokens == 0 {
+        if input_tokens == 0 && cache_write_tokens == 0 && cache_read_tokens == 0 && output_tokens == 0 {
             continue;
         }
 
@@ -704,8 +704,14 @@ pub(super) fn normalize_non_cached_input(
     output: u64,
     reported_total: u64,
 ) -> u64 {
-    if reported_total > 0 && raw_in + cache_read + cache_write + output > reported_total {
-        raw_in.saturating_sub(cache_read + cache_write)
+    if reported_total > 0
+        && raw_in
+            .saturating_add(cache_read)
+            .saturating_add(cache_write)
+            .saturating_add(output)
+            > reported_total
+    {
+        raw_in.saturating_sub(cache_read.saturating_add(cache_write))
     } else {
         raw_in
     }
@@ -1074,7 +1080,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         let output = usage.output.0.or(usage.output_tokens.0).unwrap_or(0);
         let total = usage.total_tokens.0.unwrap_or(0);
         let input_tokens = normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
-        if input_tokens + cache_write + cache_read + output == 0 {
+        if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
             continue;
         }
 
@@ -1108,7 +1114,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     }
 }
 
-pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> bool {
     let queries = [
         "SELECT u.thread_id AS sid, u.model AS model, u.input_tokens AS inp, u.output_tokens AS outp, \
          COALESCE(u.cached_input_tokens, 0) AS cr, COALESCE(u.cache_write_input_tokens, 0) AS cw, \
@@ -1126,8 +1132,13 @@ pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
          LEFT JOIN workspaces w ON t.workspace_id = w.id",
     ];
 
+    let mut any_query_succeeded = false;
     for sql in queries {
-        for row in run_sqlite_json(db_path, sql) {
+        let Some(rows) = run_sqlite_json_checked(db_path, sql) else {
+            continue;
+        };
+        any_query_succeeded = true;
+        for row in rows {
             let raw_in = row.get("inp").and_then(|v| v.as_u64()).unwrap_or(0);
             let output = row.get("outp").and_then(|v| v.as_u64()).unwrap_or(0);
             let cache_read = row.get("cr").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1135,7 +1146,7 @@ pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             let total = row.get("tot").and_then(|v| v.as_u64()).unwrap_or(0);
             let input_tokens =
                 normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
-            if input_tokens + cache_write + cache_read + output == 0 {
+            if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
                 continue;
             }
             let (model, raw_model) = row
@@ -1174,6 +1185,7 @@ pub(super) fn parse_alma_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             });
         }
     }
+    any_query_succeeded
 }
 
 pub(super) fn is_dsh_session_file(path: &Path) -> bool {
@@ -1282,7 +1294,7 @@ pub(super) fn parse_dsh_session(path: &Path, source_label: &str, out: &mut Vec<U
                 let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 let input_tokens =
                     normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
-                if input_tokens + cache_write + cache_read + output == 0 {
+                if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
                     continue;
                 }
                 let timestamp = parse_any_timestamp_utc(obj.get("time"), path);
@@ -1340,7 +1352,7 @@ pub(super) fn parse_zcode_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         let cache_write = usage.get("cacheWriteTokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let total = usage.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let input_tokens = normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
-        if input_tokens + cache_write + cache_read + output == 0 {
+        if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
             continue;
         }
         let (model, raw_model) = obj
@@ -1423,7 +1435,7 @@ pub(super) fn parse_workbuddy_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let input_tokens = normalize_non_cached_input(raw_in, cache_read, 0, output, total);
-        if input_tokens + cache_read + output == 0 {
+        if input_tokens == 0 && cache_read == 0 && output == 0 {
             continue;
         }
         let (model, raw_model) = pd
@@ -1476,7 +1488,7 @@ pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         let output = obj.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
         let cache_read = obj.get("cachedInput").and_then(|v| v.as_u64()).unwrap_or(0);
         let input_tokens = raw_in.saturating_sub(cache_read);
-        if input_tokens + cache_read + output == 0 {
+        if input_tokens == 0 && cache_read == 0 && output == 0 {
             continue;
         }
         let (model, raw_model) = obj
@@ -1519,19 +1531,22 @@ pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
     }
 }
 
-pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> bool {
     let sql = "SELECT s.id, s.directory, s.model, s.tokens_input, s.tokens_output, s.tokens_cache_read, \
                s.tokens_cache_write, s.time_updated, s.time_created, \
                COALESCE((SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'assistant'), 1) AS msg_turns \
                FROM session_v2 s \
                WHERE (COALESCE(s.tokens_input,0) + COALESCE(s.tokens_output,0) + \
                       COALESCE(s.tokens_cache_read,0) + COALESCE(s.tokens_cache_write,0)) > 0";
-    for row in run_sqlite_json(db_path, sql) {
+    let Some(rows) = run_sqlite_json_checked(db_path, sql) else {
+        return false;
+    };
+    for row in rows {
         let input_tokens = row.get("tokens_input").and_then(|v| v.as_u64()).unwrap_or(0);
         let output = row.get("tokens_output").and_then(|v| v.as_u64()).unwrap_or(0);
         let cache_read = row.get("tokens_cache_read").and_then(|v| v.as_u64()).unwrap_or(0);
         let cache_write = row.get("tokens_cache_write").and_then(|v| v.as_u64()).unwrap_or(0);
-        if input_tokens + output + cache_read + cache_write == 0 {
+        if input_tokens == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
             continue;
         }
         let msg_turns = row
@@ -1587,11 +1602,12 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
                 input_tokens: per_in + if last { rem_in } else { 0 },
                 cache_write_tokens: per_cw + if last { rem_cw } else { 0 },
                 cache_read_tokens: per_cr + if last { rem_cr } else { 0 },
-                output_tokens: per_out + if last { rem_out } else { 0 },
+                output_tokens: per_out.saturating_add(if last { rem_out } else { 0 }),
                 dedup_id: None,
             });
         }
     }
+    true
 }
 
 pub(super) fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>) {
@@ -1618,7 +1634,7 @@ pub(super) fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>)
         .and_then(|c| c.get("write"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-    if input_tokens + output + cache_read + cache_write == 0 {
+    if input_tokens == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
         return;
     }
     let (model, raw_model) = obj
@@ -1730,9 +1746,9 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
         };
         let raw_in = tokens.input;
         let cache_read = tokens.cached;
-        let output = tokens.output + tokens.thoughts;
+        let output = tokens.output.saturating_add(tokens.thoughts);
         let input_tokens = raw_in.saturating_sub(cache_read);
-        if input_tokens + cache_read + output == 0 {
+        if input_tokens == 0 && cache_read == 0 && output == 0 {
             continue;
         }
         let (model, raw_model) = msg

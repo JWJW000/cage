@@ -39,9 +39,22 @@ pub(crate) fn escape_html(raw: &str) -> String {
 }
 
 fn escape_md_cell(raw: &str) -> String {
-    raw.replace('|', "\\|")
-        .replace(['\r', '\n'], " ")
-        .replace('`', "'")
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '`' => out.push('\''),
+            '\r' | '\n' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Generate a standalone offline Markdown or self-contained HTML security & AI cost report.
@@ -489,6 +502,13 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
         assert!(!html.contains("<script>alert(1)</script>"));
         assert!(html.contains("重点安全体检项"));
+
+        // Markdown cell escaping blocks backslash-pipe table breakout, HTML, links, and control chars
+        let escaped = escape_md_cell("foo\\|bar <img src=x> [click](https://evil)\x07\nnext");
+        assert_eq!(
+            escaped,
+            "foo\\\\\\|bar &lt;img src=x&gt; \\[click\\](https://evil) next"
+        );
     }
 
     #[test]

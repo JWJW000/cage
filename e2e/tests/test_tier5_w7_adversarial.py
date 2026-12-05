@@ -37,7 +37,7 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
                 srv.listen(4)
                 srv.settimeout(4.0)
                 ready.set()
-                for _ in range(2):
+                for _ in range(3):
                     conn, _ = srv.accept()
                     with conn:
                         data = b""
@@ -65,27 +65,43 @@ class TestTier5W7Adversarial(IsolatedE2ETestCase):
         t.start()
         self.assertTrue(ready.wait(timeout=2.0))
 
-        # 1. Valid token from approval-admin.token succeeds on admin socket
+        # 1. Valid explicit token file succeeds on explicit admin socket
         ok_res = self.cage(
             ["attention", "pending", "--json"],
-            env_extra={"CAGE_APPROVAL_ADMIN_SOCK": str(admin_sock)},
+            env_extra={
+                "CAGE_APPROVAL_ADMIN_SOCK": str(admin_sock),
+                "CAGE_APPROVAL_ADMIN_TOKEN_FILE": str(tok_file),
+            },
         )
         self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
         self.assertEqual(json.loads(ok_res.stdout), [])
 
-        # 2. Wrong token is rejected cleanly by broker
-        tok_file.write_text("wrong-token-attacker", encoding="utf-8")
-        bad_res = self.cage(
+        # 2. Custom CAGE_APPROVAL_ADMIN_SOCK alone MUST NOT leak default ~/.config/cage/approval-admin.token
+        no_leak_res = self.cage(
             ["attention", "pending", "--json"],
             env_extra={"CAGE_APPROVAL_ADMIN_SOCK": str(admin_sock)},
         )
+        self.assertNotEqual(no_leak_res.returncode, 0)
+
+        # 3. Wrong explicit token is rejected cleanly by broker with non-zero exit
+        tok_file.write_text("wrong-token-attacker", encoding="utf-8")
+        bad_res = self.cage(
+            ["attention", "pending", "--json"],
+            env_extra={
+                "CAGE_APPROVAL_ADMIN_SOCK": str(admin_sock),
+                "CAGE_APPROVAL_ADMIN_TOKEN_FILE": str(tok_file),
+            },
+        )
         t.join(timeout=3.0)
-        self.assertGreaterEqual(len(received), 2)
+        self.assertGreaterEqual(len(received), 3)
         self.assertEqual(received[0].get("token"), "secret-admin-token-w7-test")
-        self.assertEqual(received[1].get("token"), "wrong-token-attacker")
-        # Either exits non-zero or reports error on unauthorized
-        if bad_res.returncode == 0:
-            self.assertNotIn("secret", bad_res.stdout)
+        self.assertIsNone(
+            received[1].get("token"),
+            "Custom CAGE_APPROVAL_ADMIN_SOCK must not receive default approval-admin.token",
+        )
+        self.assertEqual(received[2].get("token"), "wrong-token-attacker")
+        self.assertNotEqual(bad_res.returncode, 0)
+        self.assertNotIn("secret", bad_res.stdout)
 
     def test_t5_w7_02_untrusted_project_mcp_json_cannot_shadow_gateway(self):
         ws = self.make_git_workspace("t5_w7_untrusted_mcp")

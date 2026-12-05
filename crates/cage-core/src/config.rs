@@ -176,11 +176,19 @@ pub struct ModelPricingOverride {
     pub cache_write_per_m: f64,
 }
 
+const MAX_MODEL_PRICING_RATE_USD_PER_M: f64 = 100_000.0;
+
 impl ModelPricingOverride {
     pub fn validate(&self) -> Result<()> {
-        if self.model_pattern.trim().is_empty() {
+        let pat = self.model_pattern.trim();
+        if pat.is_empty() {
             return Err(crate::CageError::SafetyBlocked(
                 "model_pattern cannot be empty".into(),
+            ));
+        }
+        if pat.chars().any(|c| c.is_control()) {
+            return Err(crate::CageError::SafetyBlocked(
+                "model_pattern cannot contain control characters".into(),
             ));
         }
         for (label, val) in [
@@ -189,9 +197,9 @@ impl ModelPricingOverride {
             ("cache_read_per_m", self.cache_read_per_m),
             ("cache_write_per_m", self.cache_write_per_m),
         ] {
-            if !val.is_finite() || val < 0.0 {
+            if !val.is_finite() || !(0.0..=MAX_MODEL_PRICING_RATE_USD_PER_M).contains(&val) {
                 return Err(crate::CageError::SafetyBlocked(format!(
-                    "{label} must be a finite non-negative number"
+                    "{label} must be a finite number in 0..={MAX_MODEL_PRICING_RATE_USD_PER_M}"
                 )));
             }
         }
@@ -199,7 +207,13 @@ impl ModelPricingOverride {
     }
 
     pub fn sanitized(&self) -> Self {
-        let clamp_rate = |v: f64| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+        let clamp_rate = |v: f64| {
+            if v.is_finite() && v >= 0.0 {
+                v.min(MAX_MODEL_PRICING_RATE_USD_PER_M)
+            } else {
+                0.0
+            }
+        };
         Self {
             model_pattern: self.model_pattern.trim().to_string(),
             input_per_m: clamp_rate(self.input_per_m),
@@ -1481,6 +1495,20 @@ mod tests {
         assert_eq!(san.output_per_m, 0.0);
         assert_eq!(san.cache_read_per_m, 0.0);
         assert_eq!(san.cache_write_per_m, 0.0);
+
+        let huge = ModelPricingOverride {
+            model_pattern: "gpt-4o".into(),
+            input_per_m: 1e308,
+            ..valid.clone()
+        };
+        assert!(huge.validate().is_err());
+        assert_eq!(huge.sanitized().input_per_m, MAX_MODEL_PRICING_RATE_USD_PER_M);
+
+        let ctrl_pat = ModelPricingOverride {
+            model_pattern: "gpt-4o\nbad".into(),
+            ..valid
+        };
+        assert!(ctrl_pat.validate().is_err());
     }
 
     #[test]

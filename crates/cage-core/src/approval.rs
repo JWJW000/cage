@@ -52,6 +52,10 @@ pub struct ApprovalDecisionMessage {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalListResponse {
     #[serde(default)]
+    pub ok: Option<bool>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
     pub pending: Vec<PendingApprovalRequest>,
 }
 
@@ -132,10 +136,16 @@ fn resolve_admin_token_for_socket(sock_path: &Path) -> Option<String> {
             return read_approval_admin_token(Path::new(&trimmed));
         }
     }
-    let has_explicit_admin_sock = std::env::var_os("CAGE_APPROVAL_ADMIN_SOCK")
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-    let default_admin_sock = dirs::home_dir().map(|h| h.join(".config/cage/approval-admin.sock"));
-    if has_explicit_admin_sock || default_admin_sock.as_deref() == Some(sock_path) {
+    let default_admin_sock = dirs::home_dir().map(|h| h.join(".config/cage/approval-admin.sock"))?;
+    let is_default_sock = default_admin_sock == sock_path
+        || match (
+            fs::canonicalize(&default_admin_sock),
+            fs::canonicalize(sock_path),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        };
+    if is_default_sock {
         let tok_path = dirs::home_dir().map(|h| h.join(".config/cage/approval-admin.token"))?;
         return read_approval_admin_token(&tok_path);
     }
@@ -220,26 +230,59 @@ fn verify_socket_parent_safe(sock_path: &Path, create_and_harden: bool) -> Resul
     if parent.as_os_str().is_empty() || is_system_temp_root(parent) {
         return Ok(());
     }
-    if let Ok(meta) = fs::symlink_metadata(parent) {
-        if meta.file_type().is_symlink() {
-            return Err(CageError::SafetyBlocked(
-                "拒绝使用符号链接父目录承载审批 Socket".into(),
-            ));
+
+    let mut cur = PathBuf::new();
+    let mut created_any = false;
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
         }
-        if !meta.is_dir() {
-            return Err(CageError::SafetyBlocked(
-                "审批 Socket 父路径不是目录".into(),
-            ));
+        let is_os_root_symlink =
+            cur == Path::new("/tmp") || cur == Path::new("/var") || cur == Path::new("/etc");
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(
+                        "拒绝使用符号链接父目录承载审批 Socket".into(),
+                    ));
+                }
+                if !meta.is_dir() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(
+                        "审批 Socket 父路径不是目录".into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if create_and_harden {
+                    let mut builder = fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    builder.mode(0o700);
+                    match builder.create(&cur) {
+                        Ok(()) => {
+                            created_any = true;
+                        }
+                        Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&cur)?;
+                            if meta.file_type().is_symlink() || !meta.is_dir() {
+                                return Err(CageError::SafetyBlocked(
+                                    "拒绝使用符号链接父目录承载审批 Socket".into(),
+                                ));
+                            }
+                        }
+                        Err(ce) => return Err(CageError::Io(ce)),
+                    }
+                } else {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(CageError::Io(e)),
         }
-    } else if create_and_harden {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.create(parent)?;
-    } else {
-        return Ok(());
     }
+    let _ = created_any;
 
     if create_and_harden {
         let meta = fs::symlink_metadata(parent)?;
@@ -262,9 +305,47 @@ fn verify_socket_parent_safe(sock_path: &Path, create_and_harden: bool) -> Resul
     Ok(())
 }
 
+fn fill_csprng_bytes(bytes: &mut [u8]) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    {
+        unsafe {
+            libc::arc4random_buf(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len());
+        }
+        true
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    {
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            if f.read_exact(bytes).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
 /// Generate a 256-bit cryptographically random hex bearer token for operator admin IPC.
 pub fn generate_admin_token() -> String {
     let mut bytes = [0u8; 32];
+    if fill_csprng_bytes(&mut bytes) {
+        let mut out = String::with_capacity(64);
+        for b in bytes {
+            out.push_str(&format!("{b:02x}"));
+        }
+        return out;
+    }
     if let Ok(mut f) = File::open("/dev/urandom") {
         if f.read_exact(&mut bytes).is_ok() {
             let mut out = String::with_capacity(64);
@@ -286,8 +367,14 @@ pub fn read_approval_admin_token(path: &Path) -> Option<String> {
     if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 256 {
         return None;
     }
-    fs::read_to_string(path)
-        .ok()
+    #[cfg(unix)]
+    {
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid || (meta.mode() & 0o077) != 0 {
+            return None;
+        }
+    }
+    crate::system::read_file_capped_nofollow(path, 256)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -670,6 +757,18 @@ pub fn list_pending_approvals_with_token_at(
                 return Ok(Vec::new());
             }
             let resp: ApprovalListResponse = serde_json::from_str(trimmed)?;
+            if resp.ok == Some(false)
+                || resp
+                    .error
+                    .as_deref()
+                    .is_some_and(|msg| !msg.trim().is_empty())
+            {
+                return Err(CageError::SafetyBlocked(
+                    resp.error
+                        .filter(|e| !e.trim().is_empty())
+                        .unwrap_or_else(|| "审批管理通道拒绝访问".into()),
+                ));
+            }
             Ok(resp.pending)
         }
         Err(_) => Ok(Vec::new()),
@@ -1005,6 +1104,38 @@ mod tests {
             None,
             "default admin token must never be attached to a non-default socket path"
         );
+
+        // World-readable admin token file must be refused
+        let loose_tok = real_dir.join("loose.token");
+        fs::write(&loose_tok, "secret-token\n").unwrap();
+        fs::set_permissions(&loose_tok, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(read_approval_admin_token(&loose_tok), None);
+        fs::set_permissions(&loose_tok, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            read_approval_admin_token(&loose_tok).as_deref(),
+            Some("secret-token")
+        );
+
+        // Nested ancestor symlink under parent must be rejected
+        assert!(bind_approval_listener_at(&sym_parent.join("nested").join("b.sock")).is_err());
+
+        // `ok: false` / `error` response from admin List must return Err instead of Ok(vec![])
+        let err_sock = real_dir.join("err.sock");
+        let listener = bind_approval_listener_at(&err_sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = read_line_bounded_with_deadline(
+                    &mut s,
+                    MAX_APPROVAL_LINE_BYTES,
+                    Instant::now() + Duration::from_secs(2),
+                );
+                let _ = s.write_all(b"{\"ok\":false,\"error\":\"unauthorized\"}\n");
+            }
+        });
+        let list_res = list_pending_approvals_with_token_at(&err_sock, Some("bad"));
+        let _ = srv.join();
+        assert!(list_res.is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

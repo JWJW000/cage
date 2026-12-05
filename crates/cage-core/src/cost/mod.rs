@@ -40,18 +40,27 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn total_tokens(&self) -> u64 {
-        self.input_tokens + self.cache_write_tokens + self.cache_read_tokens + self.output_tokens
+        self.input_tokens
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(self.output_tokens)
     }
 
     fn add(&mut self, other: &TokenBucket) {
-        self.input_tokens += other.input_tokens;
-        self.cache_write_tokens += other.cache_write_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
-        self.output_tokens += other.output_tokens;
-        self.cost_usd += other.cost_usd;
-        self.cache_savings_usd += other.cache_savings_usd;
-        self.no_cache_penalty_usd += other.no_cache_penalty_usd;
-        self.turns += other.turns;
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        if other.cost_usd.is_finite() {
+            self.cost_usd += other.cost_usd;
+        }
+        if other.cache_savings_usd.is_finite() {
+            self.cache_savings_usd += other.cache_savings_usd;
+        }
+        if other.no_cache_penalty_usd.is_finite() {
+            self.no_cache_penalty_usd += other.no_cache_penalty_usd;
+        }
+        self.turns = self.turns.saturating_add(other.turns);
     }
 }
 
@@ -169,6 +178,7 @@ static SHARED_USAGE_EVENTS: crate::cache::SingleFlightTtlCache<SharedUsageSnapsh
 
 pub fn invalidate_cost_events_cache() {
     SHARED_USAGE_EVENTS.invalidate();
+    scan::clear_jsonl_event_cache();
 }
 
 pub(crate) fn load_usage_events_shared(

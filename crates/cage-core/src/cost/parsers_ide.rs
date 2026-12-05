@@ -1,7 +1,8 @@
 use super::parsers_cli::{
     bytes_as_cow_str, bytes_contains, normalize_non_cached_input, open_cost_file_nofollow,
     parse_any_timestamp_utc, read_bounded_line, read_bounded_line_bytes,
-    read_cost_file_capped_nofollow, run_sqlite_json, split_model_names, FlexibleTimestamp,
+    read_cost_file_capped_nofollow, run_sqlite_json, run_sqlite_json_checked, split_model_names,
+    FlexibleTimestamp,
     LenientStr, LenientU64, LocalDateCache, MAX_COST_JSON_BYTES, MAX_COST_LINE_BYTES,
 };
 use super::pricing::{file_mtime_utc, parse_timestamp_utc, short_project_name};
@@ -33,10 +34,13 @@ pub(super) fn strip_file_uri_project(raw: &str) -> Option<String> {
     Some(short_project_name(path_str))
 }
 
-pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
+pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> bool {
     let mut composer_projects: HashMap<String, String> = HashMap::new();
     let comp_sql = "SELECT key, CAST(value AS TEXT) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%'";
-    for row in run_sqlite_json(db_path, comp_sql) {
+    let Some(comp_rows) = run_sqlite_json_checked(db_path, comp_sql) else {
+        return false;
+    };
+    for row in comp_rows {
         let key = row.get("key").and_then(|v| v.as_str()).unwrap_or("");
         let fallback_cid = key.strip_prefix("composerData:").unwrap_or("");
         let Some(val_str) = row.get("val").and_then(|v| v.as_str()) else {
@@ -69,7 +73,10 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
 
     let mut seen_bubbles: HashSet<String> = HashSet::new();
     let bub_sql = "SELECT key, CAST(value AS TEXT) AS val FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'";
-    for row in run_sqlite_json(db_path, bub_sql) {
+    let Some(bub_rows) = run_sqlite_json_checked(db_path, bub_sql) else {
+        return false;
+    };
+    for row in bub_rows {
         let key = row.get("key").and_then(|v| v.as_str()).unwrap_or("");
         let Some(val_str) = row.get("val").and_then(|v| v.as_str()) else {
             continue;
@@ -123,7 +130,7 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
         } else {
             raw_in
         };
-        if input_tokens + cache_write + cache_read + output == 0 {
+        if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
             continue;
         }
 
@@ -195,6 +202,7 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) {
             dedup_id: (!bubble_id.is_empty()).then(|| bubble_id.to_string()),
         });
     }
+    true
 }
 
 pub(super) fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
@@ -249,7 +257,7 @@ pub(super) fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         } else {
             raw_in
         };
-        if input_tokens + cache_write + cache_read + output == 0 {
+        if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
             continue;
         }
         let (model, raw_model) = obj
@@ -357,7 +365,7 @@ pub(super) fn parse_antigravity_record_into(
     } else {
         raw_in
     };
-    if input_tokens + cache_write + cache_read + output == 0 {
+    if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
         return;
     }
 
@@ -676,7 +684,7 @@ pub(super) fn parse_cline_ui_messages(
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
 
-        if input_tokens + output_tokens + cache_write_tokens + cache_read_tokens == 0 {
+        if input_tokens == 0 && output_tokens == 0 && cache_write_tokens == 0 && cache_read_tokens == 0 {
             continue;
         }
 
@@ -761,7 +769,7 @@ pub(super) fn parse_cline_api_history(
             .or_else(|| usage.get("cacheReads"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        if input_tokens + output_tokens + cache_write_tokens + cache_read_tokens == 0 {
+        if input_tokens == 0 && output_tokens == 0 && cache_write_tokens == 0 && cache_read_tokens == 0 {
             continue;
         }
         let (model, raw_model) = item
@@ -858,35 +866,34 @@ pub(super) fn parse_cline_like_tasks_dir(
     }
 }
 
+const MAX_AIDER_TURN_TOKENS: u64 = 100_000_000;
+
 pub(super) fn parse_aider_token_count(raw: &str) -> u64 {
     let cleaned = raw
         .trim()
         .trim_end_matches('.')
         .replace(',', "")
         .to_ascii_lowercase();
-    if cleaned.is_empty() {
+    if cleaned.is_empty() || cleaned.contains('e') || cleaned.contains('+') || cleaned.contains('-') {
         return 0;
     }
-    if let Some(num) = cleaned.strip_suffix('k') {
-        num.parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| (v * 1_000.0).round() as u64)
-            .unwrap_or(0)
+    let (num_str, mult) = if let Some(num) = cleaned.strip_suffix('k') {
+        (num, 1_000.0)
     } else if let Some(num) = cleaned.strip_suffix('m') {
-        num.parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| (v * 1_000_000.0).round() as u64)
-            .unwrap_or(0)
+        (num, 1_000_000.0)
     } else {
-        cleaned
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .map(|v| v.round() as u64)
-            .unwrap_or(0)
+        (cleaned.as_str(), 1.0)
+    };
+    if num_str.is_empty() {
+        return 0;
     }
+    num_str
+        .parse::<f64>()
+        .ok()
+        .map(|v| v * mult)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (v.round().min(MAX_AIDER_TURN_TOKENS as f64)) as u64)
+        .unwrap_or(0)
 }
 
 pub(super) fn parse_aider_tokens_line(line: &str) -> Option<(u64, u64, u64, u64)> {
@@ -936,7 +943,7 @@ pub(super) fn parse_aider_tokens_line(line: &str) -> Option<(u64, u64, u64, u64)
         }
     }
 
-    if sent + received + cache_write + cache_read == 0 {
+    if sent == 0 && received == 0 && cache_write == 0 && cache_read == 0 {
         None
     } else {
         Some((sent, cache_write, cache_read, received))
@@ -1070,7 +1077,7 @@ pub(super) fn parse_aider_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .get("cache_write_tokens")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        if input_tokens + output_tokens + cache_read_tokens + cache_write_tokens == 0 {
+        if input_tokens == 0 && output_tokens == 0 && cache_read_tokens == 0 && cache_write_tokens == 0 {
             continue;
         }
         let (model, raw_model) = obj
@@ -1195,7 +1202,7 @@ fn parse_magpie_line_bytes(
     let cache_read = obj.cache_read.0.unwrap_or(0);
     let cache_write = obj.cache_write.0.unwrap_or(0);
     let input_tokens = raw_in.saturating_sub(cache_read);
-    if input_tokens + cache_read + cache_write + output == 0 {
+    if input_tokens == 0 && cache_read == 0 && cache_write == 0 && output == 0 {
         return;
     }
     let Some(source) = obj.agent.as_deref().and_then(map_magpie_agent_to_source) else {

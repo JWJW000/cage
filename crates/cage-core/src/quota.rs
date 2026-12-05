@@ -495,13 +495,17 @@ fn collect_local_window_quotas(
         };
         let burn_rate_status = if !block.active {
             "idle".to_string()
-        } else if block.usd_per_hour > 0.0 && block.cost_usd < limit {
-            let eta_mins = (((limit - block.cost_usd) / block.usd_per_hour) * 60.0).round() as u64;
-            let eta_mins = eta_mins.max(1);
-            if block.status == "exceeds" {
-                format!("exceeds · ETA {eta_mins}m")
-            } else if block.status == "warning" {
-                format!("warning · ETA {eta_mins}m")
+        } else if block.usd_per_hour.is_finite() && block.usd_per_hour > 0.0 && block.cost_usd < limit {
+            let eta_secs = ((limit - block.cost_usd) / block.usd_per_hour) * 3600.0;
+            if eta_secs.is_finite() && eta_secs > 0.0 && eta_secs < (reset_in_secs as f64) {
+                let eta_mins = ((eta_secs / 60.0).round() as u64).max(1);
+                if block.status == "exceeds" {
+                    format!("exceeds · ETA {eta_mins}m")
+                } else if block.status == "warning" {
+                    format!("warning · ETA {eta_mins}m")
+                } else {
+                    block.status.clone()
+                }
             } else {
                 block.status.clone()
             }
@@ -1238,5 +1242,45 @@ mod tests {
         let quotas = parse_codex_rate_limits(&home.path, now);
         assert_eq!(quotas.len(), 1);
         assert!((quotas[0].used_pct - 42.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn phase10b_local_5h_burn_eta_clamps_within_window_and_never_overflows() {
+        let home = TempHome::new("eta_clamp");
+        let now = DateTime::parse_from_rfc3339("2026-12-05T14:55:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let ev_ts = DateTime::parse_from_rfc3339("2026-12-05T10:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // Almost-at-limit spend near end of 5h window where ETA exceeds remaining 5 minutes
+        let cfg = CageConfig {
+            block_limit_usd: 10.0,
+            ..Default::default()
+        };
+        let ev = crate::cost::UsageEvent {
+            session_id: "s-eta".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            raw_model: None,
+            project: "demo".into(),
+            timestamp: ev_ts,
+            date: ev_ts.with_timezone(&chrono::Local).date_naive(),
+            input_tokens: 2_500_000, // $7.50 -> 75% warning, $1.55/h -> ETA ~96m > 5m remaining
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            dedup_id: None,
+        };
+        let quotas = collect_offline_quotas_from_events(&home.path, &[ev], &cfg, now);
+        let blk = quotas
+            .iter()
+            .find(|q| q.source == "local_5h_block")
+            .expect("expected local_5h_block quota");
+        assert!(
+            !blk.burn_rate_status.contains("ETA"),
+            "ETA beyond remaining window reset must be suppressed, got: {}",
+            blk.burn_rate_status
+        );
     }
 }

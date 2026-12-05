@@ -26,6 +26,13 @@ def _read_tauri_src() -> str:
     )
 
 
+def _read_memory_src() -> str:
+    mem_dir = REPO_ROOT / "crates" / "cage-core" / "src" / "memory"
+    if mem_dir.is_dir():
+        return "\n".join(p.read_text(encoding="utf-8") for p in sorted(mem_dir.rglob("*.rs")))
+    return (REPO_ROOT / "crates" / "cage-core" / "src" / "memory.rs").read_text(encoding="utf-8")
+
+
 def _extract_rust_fn_body(src: str, fn_name: str) -> str:
     idx = src.find(f"fn {fn_name}(")
     if idx == -1:
@@ -108,7 +115,7 @@ class TestTier1W4SecurityWorktreesSandbox(IsolatedE2ETestCase):
 
     def test_t1_w4_s0_02_validate_safe_export_path_wired_all_exporters(self):
         lib_rs = _read_tauri_src()
-        memory_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "memory.rs").read_text(encoding="utf-8")
+        memory_rs = _read_memory_src()
         system_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "system.rs").read_text(encoding="utf-8")
 
         lib_validator = _extract_rust_fn_body(lib_rs, "validate_safe_export_path")

@@ -23,7 +23,11 @@ from e2e.lib.fixtures import (
 )
 from e2e.tests.test_tier1_r4_r5_packaging_ui_copy import _collect_ui_copy_violations
 from e2e.tests.test_tier1_w4_handoff_approval_tui_presets import _run_tui_pty
-from e2e.tests.test_tier1_w4_security_worktrees_sandbox import _extract_rust_fn_body, _read_tauri_src
+from e2e.tests.test_tier1_w4_security_worktrees_sandbox import (
+    _extract_rust_fn_body,
+    _read_memory_src,
+    _read_tauri_src,
+)
 
 
 def _tok(*parts) -> str:
@@ -89,7 +93,7 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
 
     def test_t2_w4_s0_03_sec03_all_exporters_and_graph_report_enforce_canonical_path(self):
         lib_rs = _read_tauri_src()
-        memory_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "memory.rs").read_text(encoding="utf-8")
+        memory_rs = _read_memory_src()
         system_rs = (REPO_ROOT / "crates" / "cage-core" / "src" / "system.rs").read_text(encoding="utf-8")
         for fn_name in (
             "export_weekly_report",

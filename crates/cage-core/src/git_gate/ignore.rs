@@ -2,7 +2,7 @@ use super::MAX_CAGEIGNORE_BYTES;
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Component, Path};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 pub(super) fn is_lockfile(path: &str) -> bool {
     let fname = Path::new(path)
@@ -90,8 +90,7 @@ fn parse_cageignore_raw(raw: &str) -> Vec<String> {
 }
 
 pub(super) fn read_git_blob_capped(root: &Path, spec: &str, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
-    let mut child = Command::new("git")
-        .current_dir(root)
+    let mut child = super::safe_git_cmd(root)
         .args(["cat-file", "-p", spec])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -113,6 +112,50 @@ pub(super) fn read_git_blob_capped(root: &Path, spec: &str, max_bytes: usize) ->
         return None;
     }
     Some((buf, false))
+}
+
+pub(super) fn run_git_diff_capped(
+    root: &Path,
+    args: &[String],
+    max_bytes: usize,
+) -> crate::Result<(Vec<u8>, bool)> {
+    let mut child = super::safe_git_cmd(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stderr_handle = child.stderr.take().map(|err| {
+        std::thread::spawn(move || {
+            let mut s = Vec::new();
+            let _ = err.take(8192).read_to_end(&mut s);
+            s
+        })
+    });
+    let mut buf = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        let _ = pipe.take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf);
+    }
+    if buf.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Some(h) = stderr_handle.take() {
+            let _ = h.join();
+        }
+        buf.truncate(max_bytes);
+        return Ok((buf, true));
+    }
+    let status = child.wait()?;
+    let err_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(crate::CageError::Command(format!(
+            "读取 Git Diff 失败：{}",
+            String::from_utf8_lossy(&err_bytes).trim()
+        )));
+    }
+    Ok((buf, false))
 }
 
 pub(super) fn read_confined_repo_file_bytes(root: &Path, rel: &str, max_bytes: usize) -> Option<Vec<u8>> {

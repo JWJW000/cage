@@ -197,15 +197,29 @@ pub(super) fn parse_hunk_header(header: &str) -> (usize, usize, usize) {
 }
 
 pub(super) fn is_repo_trust_sensitive_path(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    lower == ".mcp.json"
-        || lower == "agents.md"
-        || lower == "claude.md"
-        || lower == "gemini.md"
-        || lower == ".cursorrules"
-        || lower == ".windsurfrules"
-        || lower == ".github/copilot-instructions.md"
-        || lower.starts_with(".claude/settings")
+    let lower = path.trim_end_matches('/').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".mcp.json"
+            | "agents.md"
+            | "claude.md"
+            | "gemini.md"
+            | ".cursorrules"
+            | ".windsurfrules"
+            | ".github"
+            | ".github/copilot-instructions.md"
+            | ".claude"
+            | ".claude/commands"
+            | ".claude/rules"
+            | ".claude/skills"
+            | ".agents"
+            | ".agents/skills"
+            | ".codex"
+            | ".codex/skills"
+            | ".cursor"
+            | ".cursor/rules"
+            | ".git/hooks"
+    ) || lower.starts_with(".claude/settings")
         || lower.starts_with(".claude/commands/")
         || lower.starts_with(".claude/rules/")
         || lower.starts_with(".claude/skills/")

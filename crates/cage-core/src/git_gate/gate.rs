@@ -12,7 +12,6 @@ use chrono::Utc;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -145,8 +144,7 @@ impl Drop for StageDirGuard {
 pub(crate) fn audit_staged_repo_trust_report(
     root: &Path,
 ) -> Result<crate::skills_guard::RepoTrustReport> {
-    let ls_out = Command::new("git")
-        .current_dir(root)
+    let ls_out = super::safe_git_cmd(root)
         .args(["ls-files", "--stage", "-z"])
         .output()?;
     if !ls_out.status.success() {
@@ -167,7 +165,9 @@ pub(crate) fn audit_staged_repo_trust_report(
             continue;
         };
         let meta_part = String::from_utf8_lossy(&entry[..tab_pos]);
-        let mode = meta_part.split_whitespace().next().unwrap_or("");
+        let mut meta_parts = meta_part.split_whitespace();
+        let mode = meta_parts.next().unwrap_or("");
+        let oid = meta_parts.next().unwrap_or("");
         let rel = String::from_utf8_lossy(&entry[tab_pos + 1..]).into_owned();
         if !is_repo_trust_sensitive_path(&rel) {
             continue;
@@ -206,9 +206,23 @@ pub(crate) fn audit_staged_repo_trust_report(
             });
             continue;
         }
-        let spec = format!(":{rel}");
+        let spec = if !oid.is_empty() && oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            oid.to_string()
+        } else {
+            format!(":0:{rel}")
+        };
         let Some((bytes, truncated)) = read_git_blob_capped(root, &spec, MAX_STAGED_TRUST_BLOB_BYTES)
         else {
+            extra_findings.push(RepoTrustFinding {
+                id: "TRUST-BLOB-ERR".into(),
+                severity: Severity::Critical,
+                category: "暂存对象异常".into(),
+                file: rel,
+                title: "暂存区信任敏感文件无法读取对象内容".into(),
+                detail: "无法读取暂存对象（可能处于未合并冲突态或对象损坏），已按 fail-closed 拦截。".into(),
+                remediation: "解决索引冲突并重新暂存后再提交。".into(),
+                auto_fixable: false,
+            });
             continue;
         };
         if truncated {
@@ -243,8 +257,7 @@ pub(crate) fn audit_staged_repo_trust_report(
 
 /// Read the staged index view of `.cage.toml` (fail-closed on symlink, gitlink, or >128 KB oversize).
 pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
-    let ls_out = Command::new("git")
-        .current_dir(root)
+    let ls_out = super::safe_git_cmd(root)
         .args(["ls-files", "--stage", "-z", "--", ".cage.toml"])
         .output()?;
     if !ls_out.status.success() {
@@ -260,18 +273,24 @@ pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
     let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
         return Ok(None);
     };
-    let mode = String::from_utf8_lossy(&entry[..tab_pos])
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let meta_str = String::from_utf8_lossy(&entry[..tab_pos]);
+    let mut meta_parts = meta_str.split_whitespace();
+    let mode = meta_parts.next().unwrap_or("");
+    let oid = meta_parts.next().unwrap_or("");
     if mode == "120000" || mode == "160000" {
         return Err(CageError::SafetyBlocked(
             "安全拦截：暂存区 .cage.toml 不允许为符号链接或子模块".into(),
         ));
     }
-    let Some((bytes, truncated)) = read_git_blob_capped(root, ":.cage.toml", 128 * 1024) else {
-        return Ok(None);
+    let spec = if !oid.is_empty() && oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        oid.to_string()
+    } else {
+        ":0:.cage.toml".to_string()
+    };
+    let Some((bytes, truncated)) = read_git_blob_capped(root, &spec, 128 * 1024) else {
+        return Err(CageError::SafetyBlocked(
+            "安全拦截：无法读取暂存区 .cage.toml 对象内容".into(),
+        ));
     };
     if truncated {
         return Err(CageError::SafetyBlocked(
@@ -301,8 +320,7 @@ pub fn run_pre_commit_gate(
     let root = fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
     let secrets = scan_git_diff_secrets(&root.display().to_string(), true, None)?;
 
-    let ns_out = Command::new("git")
-        .current_dir(&root)
+    let ns_out = super::safe_git_cmd(&root)
         .args([
             "-c",
             "core.quotePath=false",

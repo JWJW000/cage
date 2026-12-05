@@ -309,3 +309,73 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn gate_catches_symlink_trust_dir_root_partial_rename_from_ignored_and_stage_prefix_name() {
+        let base = std::env::temp_dir().join(format!("cage_gate_hard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("ignored_dir")).unwrap();
+        fs::create_dir_all(base.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let o = Command::new("git").current_dir(&base).args(args).output().unwrap();
+            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@t.local"]);
+        git(&["config", "user.name", "Test"]);
+
+        let fake_sk = format!("{}{}", "sk-ant-api03-", "RenameSecret1234567890abcdefghijklmnop");
+        fs::write(base.join(".cageignore"), "ignored_dir/\n").unwrap();
+        let mut content = String::new();
+        for i in 0..20 {
+            content.push_str(&format!("const LINE_{i} = {i};\n"));
+        }
+        content.push_str(&format!("const KEY = \"{fake_sk}\";\n"));
+        fs::write(base.join("ignored_dir/secrets.txt"), &content).unwrap();
+        git(&["add", ".cageignore", "ignored_dir/secrets.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        git(&["mv", "ignored_dir/secrets.txt", "src/leaked.rs"]);
+        let mut modified = content.clone();
+        modified.push_str("// harmless edit\n");
+        fs::write(base.join("src/leaked.rs"), &modified).unwrap();
+        git(&["add", "src/leaked.rs"]);
+
+        let rep = scan_git_diff_secrets(&base.display().to_string(), true, None).unwrap();
+        assert!(
+            rep.findings.iter().any(|f| f.file == "src/leaked.rs"),
+            "partial-similarity rename from ignored path must be scanned: {:?}",
+            rep.findings
+        );
+
+        git(&["reset", "-q", "--hard", "HEAD"]);
+        fs::write(base.join(".gitattributes"), "1:secret.bin -diff\n").unwrap();
+        fs::write(base.join("1:secret.bin"), format!("TOKEN={fake_sk}\n")).unwrap();
+        git(&["add", ".gitattributes", "1:secret.bin"]);
+        let rep2 = scan_git_diff_secrets(&base.display().to_string(), true, None).unwrap();
+        assert!(
+            rep2.findings.iter().any(|f| f.file == "1:secret.bin"),
+            "stage-prefix filename `1:secret.bin` must be scanned via :0:rel: {:?}",
+            rep2.findings
+        );
+
+        #[cfg(unix)]
+        {
+            git(&["reset", "-q", "--hard", "HEAD"]);
+            fs::create_dir_all(base.join(".claude")).unwrap();
+            std::os::unix::fs::symlink("../payload", base.join(".claude/skills")).unwrap();
+            git(&["add", ".claude/skills"]);
+            let gate = run_pre_commit_gate(&base.display().to_string(), false).unwrap();
+            assert!(!gate.passed);
+            assert!(
+                gate.critical_trust_findings
+                    .iter()
+                    .any(|f| f.id == "TRUST-SYMLINK-01" && f.file == ".claude/skills"),
+                "staged symlink at .claude/skills root must trigger TRUST-SYMLINK-01: {:?}",
+                gate.critical_trust_findings
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

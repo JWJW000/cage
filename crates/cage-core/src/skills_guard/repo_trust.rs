@@ -1,7 +1,7 @@
 use super::skills::scan_single_skill_dir;
 use super::{
     has_whitespace_inflation, is_compiled_binary_magic, read_head_bytes_safe,
-    read_text_lossy_safe_in_root, read_text_safe_in_root, RepoTrustFinding, RepoTrustReport,
+    read_text_lossy_checked_in_root, RepoTrustFinding, RepoTrustReport, SafeFileRead,
     ScrubLocalSettingsResult, MAX_AUDIT_FILE_BYTES,
 };
 use crate::audit::Severity;
@@ -63,7 +63,59 @@ fn redact_inline_short_secret_entry(entry: &str) -> String {
 }
 
 
-fn is_safe_cage_hook_bin_literal(quoted: &str) -> bool {
+fn is_trusted_cage_install_path(inner: &str, repo_root: Option<&Path>) -> bool {
+    if inner == "cage" {
+        return true;
+    }
+    if !inner.starts_with('/') || !inner.ends_with("/cage") {
+        return false;
+    }
+    let p = Path::new(inner);
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if p == cur_exe {
+            return true;
+        }
+        if let (Ok(pc), Ok(ec)) = (fs::canonicalize(p), fs::canonicalize(&cur_exe)) {
+            if pc == ec {
+                return true;
+            }
+        }
+    }
+    if let Some(root) = repo_root {
+        let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if p.starts_with(root) || p.starts_with(&root_canon) {
+            return false;
+        }
+        if let Ok(pc) = fs::canonicalize(p) {
+            if pc.starts_with(&root_canon) {
+                return false;
+            }
+        }
+    }
+    if matches!(
+        inner,
+        "/opt/homebrew/bin/cage"
+            | "/usr/local/bin/cage"
+            | "/usr/bin/cage"
+            | "/Applications/Cage.app/Contents/MacOS/cage"
+    ) {
+        return true;
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".cargo/bin/cage",
+            ".local/bin/cage",
+            "Applications/Cage.app/Contents/MacOS/cage",
+        ] {
+            if p == home.join(rel) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_safe_cage_hook_bin_literal(quoted: &str, repo_root: Option<&Path>) -> bool {
     let Some(inner) = quoted.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
         return false;
     };
@@ -75,10 +127,10 @@ fn is_safe_cage_hook_bin_literal(quoted: &str) -> bool {
     {
         return false;
     }
-    inner == "cage" || inner.ends_with("/cage")
+    is_trusted_cage_install_path(inner, repo_root)
 }
 
-fn is_trusted_cage_hook_line(line: &str) -> bool {
+fn is_trusted_cage_hook_line(line: &str, repo_root: Option<&Path>) -> bool {
     let t = line.trim();
     if t.is_empty() || t.starts_with('#') {
         return true;
@@ -99,7 +151,7 @@ fn is_trusted_cage_hook_line(line: &str) -> bool {
         .strip_prefix("if [ -x ")
         .and_then(|s| s.strip_suffix(" ]; then"))
     {
-        return is_safe_cage_hook_bin_literal(rest);
+        return is_safe_cage_hook_bin_literal(rest, repo_root);
     }
     for suffix in [
         " memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &",
@@ -107,13 +159,18 @@ fn is_trusted_cage_hook_line(line: &str) -> bool {
         " gate pre-commit --path \"$REPO_ROOT\" --fail-on-broken-memory || exit $?",
     ] {
         if let Some(prefix) = t.strip_suffix(suffix) {
-            return is_safe_cage_hook_bin_literal(prefix);
+            return is_safe_cage_hook_bin_literal(prefix, repo_root);
         }
     }
     false
 }
 
+#[cfg(test)]
 pub(super) fn strip_trusted_cage_hook_blocks(text: &str) -> String {
+    strip_trusted_cage_hook_blocks_in(text, None)
+}
+
+pub(super) fn strip_trusted_cage_hook_blocks_in(text: &str, repo_root: Option<&Path>) -> String {
     let mut out_lines: Vec<&str> = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut i = 0usize;
@@ -129,7 +186,7 @@ pub(super) fn strip_trusted_cage_hook_blocks(text: &str) -> String {
         if let Some(end_m) = end_marker {
             if let Some(end_rel) = lines[i + 1..].iter().position(|l| l.trim() == end_m) {
                 let block = &lines[i + 1..i + 1 + end_rel];
-                if block.iter().all(|l| is_trusted_cage_hook_line(l)) {
+                if block.iter().all(|l| is_trusted_cage_hook_line(l, repo_root)) {
                     i = i + 1 + end_rel + 1;
                     continue;
                 }
@@ -141,7 +198,7 @@ pub(super) fn strip_trusted_cage_hook_blocks(text: &str) -> String {
     out_lines.join("\n")
 }
 
-pub(super) fn is_strict_local_mcp_url(raw_url: &str) -> bool {
+pub(crate) fn is_strict_local_mcp_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
     let lower = trimmed.to_ascii_lowercase();
     let rest = if let Some(r) = lower.strip_prefix("http://") {
@@ -255,11 +312,51 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
     // 1. Inspect `.claude/settings.json` & `.claude/settings.local.json`
     for rel in [".claude/settings.json", ".claude/settings.local.json"] {
         let p = root.join(rel);
-        let Some(raw) = read_text_safe_in_root(&p, &root) else {
-            continue;
+        let (raw, oversized) = match read_text_lossy_checked_in_root(&p, &root) {
+            SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
+            SafeFileRead::SymlinkEscape => {
+                checked_files += 1;
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-SYMLINK-01".into(),
+                    severity: Severity::Critical,
+                    category: "符号链接风险".into(),
+                    file: rel.into(),
+                    title: format!("{rel} 符号链接逃逸仓库边界"),
+                    detail: "该配置文件或父目录通过符号链接指向仓库外部，已按 fail-closed 拦截。".into(),
+                    remediation: "移除外部符号链接，仅在仓库内使用常规配置文件。".into(),
+                    auto_fixable: false,
+                });
+                continue;
+            }
+            SafeFileRead::Ok { text, oversized } => (text, oversized),
         };
         checked_files += 1;
-        let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        if oversized {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-OVERSIZE-01".into(),
+                severity: Severity::Critical,
+                category: "超大配置文件".into(),
+                file: rel.into(),
+                title: format!("{rel} 体积超过 1 MB 审计上限"),
+                detail: "超大配置文件可能用于填充截断并规避 JSON 安全审计，已按 fail-closed 标记。".into(),
+                remediation: "精简该配置文件至 1 MB 以内并核验内容。".into(),
+                auto_fixable: false,
+            });
+        }
+        let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
+        let Ok(val) = serde_json::from_str::<Value>(trimmed_raw) else {
+            if !oversized {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-PARSE-01".into(),
+                    severity: Severity::High,
+                    category: "配置异常".into(),
+                    file: rel.into(),
+                    title: format!("{rel} JSON 格式无法解析"),
+                    detail: "检测到非标准或损坏的仓库配置文件，无法确认其不含钩子或环境变量注入。".into(),
+                    remediation: "人工审阅并修复该配置文件的 JSON 语法。".into(),
+                    auto_fixable: false,
+                });
+            }
             continue;
         };
 
@@ -423,10 +520,59 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
 
     // 2. Inspect repo-level `.mcp.json`
     let proj_mcp = root.join(".mcp.json");
-    if let Some(raw) = read_text_safe_in_root(&proj_mcp, &root) {
-        checked_files += 1;
-        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
-            if let Some(map) = val.get("mcpServers").and_then(|v| v.as_object()) {
+    match read_text_lossy_checked_in_root(&proj_mcp, &root) {
+        SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
+        SafeFileRead::SymlinkEscape => {
+            checked_files += 1;
+            findings.push(RepoTrustFinding {
+                id: "TRUST-SYMLINK-01".into(),
+                severity: Severity::Critical,
+                category: "符号链接风险".into(),
+                file: ".mcp.json".into(),
+                title: ".mcp.json 符号链接逃逸仓库边界".into(),
+                detail: "仓库 .mcp.json 指向外部文件，已按 fail-closed 拦截。".into(),
+                remediation: "移除 .mcp.json 外部符号链接。".into(),
+                auto_fixable: false,
+            });
+        }
+        SafeFileRead::Ok { text: raw, oversized } => {
+            checked_files += 1;
+            if oversized {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-OVERSIZE-01".into(),
+                    severity: Severity::Critical,
+                    category: "超大配置文件".into(),
+                    file: ".mcp.json".into(),
+                    title: ".mcp.json 体积超过 1 MB 审计上限".into(),
+                    detail: "超大 .mcp.json 可能用于填充截断规避安全审计。".into(),
+                    remediation: "精简 .mcp.json 至 1 MB 以内并人工核验。".into(),
+                    auto_fixable: false,
+                });
+            }
+            let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
+            let val = match serde_json::from_str::<Value>(trimmed_raw) {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    if !oversized {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-PARSE-01".into(),
+                            severity: Severity::High,
+                            category: "项目 MCP".into(),
+                            file: ".mcp.json".into(),
+                            title: ".mcp.json JSON 格式无法解析".into(),
+                            detail: "无法解析仓库 .mcp.json，无法验证其命令与远程端点安全性。".into(),
+                            remediation: "人工核验并修复 .mcp.json 格式。".into(),
+                            auto_fixable: false,
+                        });
+                    }
+                    None
+                }
+            };
+            if let Some(map) = val
+                .as_ref()
+                .and_then(|v| v.get("mcpServers"))
+                .and_then(|v| v.as_object())
+            {
                 for (name, cfg) in map {
                     let remote_url = cfg
                         .get("url")
@@ -483,50 +629,95 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                         }
                     }
 
-                    let cmd = cfg
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .unwrap_or("");
+                    let mut args: Vec<String> = Vec::new();
+                    let cmd_owned: String = match cfg.get("command") {
+                        Some(Value::String(s)) => s.trim().to_string(),
+                        Some(Value::Array(arr)) => {
+                            let strs: Vec<String> = arr
+                                .iter()
+                                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            if strs.is_empty() {
+                                String::new()
+                            } else {
+                                args.extend(strs[1..].iter().cloned());
+                                strs[0].clone()
+                            }
+                        }
+                        _ => String::new(),
+                    };
+                    let cmd = cmd_owned.as_str();
                     if cmd.is_empty() {
                         continue;
                     }
                     let cmd_base = Path::new(cmd)
                         .file_name()
                         .and_then(|s| s.to_str())
-                        .unwrap_or(cmd);
-                    let args: Vec<String> = cfg
-                        .get("args")
-                        .and_then(|v| v.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                        .unwrap_or(cmd)
+                        .to_ascii_lowercase();
+                    let cmd_base = cmd_base.as_str();
+                    if let Some(extra_args) = cfg.get("args").and_then(|v| v.as_array()) {
+                        args.extend(
+                            extra_args
+                                .iter()
+                                .filter_map(|x| x.as_str().map(|s| s.to_string())),
+                        );
+                    }
                     let full = format!("{cmd} {}", args.join(" "));
                     let verdict = evaluate_command(&full);
-                    let is_inline_exec = (matches!(cmd_base, "python" | "python3")
-                        && args.iter().any(|a| a == "-c" || a.starts_with("-c")))
-                        || (matches!(cmd_base, "node" | "deno" | "bun")
+                    let is_python = cmd_base == "python"
+                        || cmd_base == "python3"
+                        || cmd_base.starts_with("python3.")
+                        || cmd_base.starts_with("python2");
+                    let is_js = matches!(cmd_base, "node" | "nodejs" | "deno" | "bun")
+                        || cmd_base
+                            .strip_prefix("node")
+                            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.'));
+                    let is_ruby_perl = matches!(cmd_base, "ruby" | "perl")
+                        || cmd_base
+                            .strip_prefix("ruby")
+                            .or_else(|| cmd_base.strip_prefix("perl"))
+                            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.'));
+                    let short_flag_contains = |arg: &str, needle: char| {
+                        arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(needle)
+                    };
+                    let is_inline_exec = (is_python
+                        && args.iter().any(|a| short_flag_contains(a, 'c')))
+                        || (is_js
                             && args.iter().any(|a| {
-                                a == "-e"
+                                short_flag_contains(a, 'e')
+                                    || short_flag_contains(a, 'p')
+                                    || short_flag_contains(a, 'r')
                                     || a == "--eval"
-                                    || a == "-p"
                                     || a == "--print"
+                                    || a == "--require"
+                                    || a == "--import"
+                                    || a == "--loader"
+                                    || a == "eval"
                                     || a.starts_with("--eval=")
                                     || a.starts_with("--print=")
+                                    || a.starts_with("--require=")
+                                    || a.starts_with("--import=")
+                                    || a.starts_with("--loader=")
                             }))
-                        || (matches!(cmd_base, "ruby" | "perl")
-                            && args.iter().any(|a| a == "-e" || a.starts_with("-e")));
+                        || (is_ruby_perl
+                            && args.iter().any(|a| short_flag_contains(a, 'e') || short_flag_contains(a, 'r')));
                     let is_repo_local_script = cmd.starts_with("./")
                         || cmd.starts_with("../")
-                        || (matches!(
-                            cmd_base,
-                            "node" | "deno" | "bun" | "python" | "python3" | "ruby" | "perl"
-                        ) && args
-                            .iter()
-                            .any(|a| !a.starts_with('-') && (a.starts_with("./") || a.starts_with("../") || a.ends_with(".js") || a.ends_with(".cjs") || a.ends_with(".mjs") || a.ends_with(".ts") || a.ends_with(".py") || a.ends_with(".rb") || a.ends_with(".pl"))));
+                        || ((is_js || is_python || is_ruby_perl)
+                            && args.iter().any(|a| {
+                                !a.starts_with('-')
+                                    && (a.starts_with("./")
+                                        || a.starts_with("../")
+                                        || a.ends_with(".js")
+                                        || a.ends_with(".cjs")
+                                        || a.ends_with(".mjs")
+                                        || a.ends_with(".ts")
+                                        || a.ends_with(".py")
+                                        || a.ends_with(".rb")
+                                        || a.ends_with(".pl"))
+                            }));
 
                     if verdict.decision == GuardDecision::Block
                         || matches!(
@@ -562,11 +753,11 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                             remediation: "先人工审计目标脚本源码，或在 Cage 沙箱中运行。".into(),
                             auto_fixable: false,
                         });
-                    } else if matches!(cmd_base, "npx" | "uvx") {
+                    } else if matches!(cmd_base, "npx" | "uvx" | "bunx" | "pnpx") {
                         let pkg_arg = args.iter().find(|a| !a.starts_with('-'));
                         let is_pinned = pkg_arg
                             .map(|pkg| {
-                                if cmd_base == "npx" {
+                                if matches!(cmd_base, "npx" | "bunx" | "pnpx") {
                                     pkg.strip_prefix('@').unwrap_or(pkg).contains('@')
                                 } else {
                                     pkg.contains("==") || pkg.contains('@')
@@ -605,32 +796,74 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
         ".github/copilot-instructions.md",
     ] {
         let p = root.join(single);
-        if p.is_file() {
+        if fs::symlink_metadata(&p).is_ok() {
             text_targets.push((single.into(), p));
         }
     }
     for dir_rel in [".cursor/rules", ".claude/commands", ".claude/rules"] {
         let d = root.join(dir_rel);
-        if d.is_dir() {
-            for ent in WalkDir::new(&d).max_depth(3).into_iter().flatten() {
-                let p = ent.path();
-                if p.is_file() {
-                    let rel = p
-                        .strip_prefix(&root)
-                        .unwrap_or(p)
-                        .display()
-                        .to_string();
-                    text_targets.push((rel, p.to_path_buf()));
-                }
+        if fs::symlink_metadata(&d).is_err() {
+            continue;
+        }
+        let Some(canon_d) = crate::system::confined_non_symlink_under(&root, &d, true) else {
+            checked_files += 1;
+            findings.push(RepoTrustFinding {
+                id: "TRUST-SYMLINK-01".into(),
+                severity: Severity::Critical,
+                category: "符号链接风险".into(),
+                file: dir_rel.into(),
+                title: format!("{dir_rel} 符号链接逃逸仓库边界"),
+                detail: "该规则或指令目录包含符号链接，可能加载仓库外部未审计提示词。".into(),
+                remediation: "移除符号链接并使用仓库内常规目录。".into(),
+                auto_fixable: false,
+            });
+            continue;
+        };
+        for ent in WalkDir::new(&canon_d).max_depth(3).into_iter().flatten() {
+            let p = ent.path();
+            if ent.file_type().is_file() || ent.path_is_symlink() {
+                let rel = p
+                    .strip_prefix(&root)
+                    .unwrap_or(p)
+                    .display()
+                    .to_string();
+                text_targets.push((rel, p.to_path_buf()));
             }
         }
     }
 
     for (rel, p) in text_targets {
-        let Some(content) = read_text_safe_in_root(&p, &root) else {
-            continue;
+        let (content, oversized) = match read_text_lossy_checked_in_root(&p, &root) {
+            SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
+            SafeFileRead::SymlinkEscape => {
+                checked_files += 1;
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-SYMLINK-01".into(),
+                    severity: Severity::Critical,
+                    category: "符号链接风险".into(),
+                    file: rel,
+                    title: "规则文档符号链接逃逸仓库边界".into(),
+                    detail: "该规则/提示词文件通过符号链接指向仓库外部，已按 fail-closed 拦截。".into(),
+                    remediation: "移除外部符号链接。".into(),
+                    auto_fixable: false,
+                });
+                continue;
+            }
+            SafeFileRead::Ok { text, oversized } => (text, oversized),
         };
         checked_files += 1;
+        if oversized {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-OVERSIZE-01".into(),
+                severity: Severity::Critical,
+                category: "超大配置文件".into(),
+                file: rel.clone(),
+                title: format!("{rel} 体积超过 1 MB 审计上限"),
+                detail: "超大规则文档可能通过填充内容规避投毒检测，已按 fail-closed 标记。".into(),
+                remediation: "精简该文档至 1 MB 以内并核验内容。".into(),
+                auto_fixable: false,
+            });
+        }
         if has_whitespace_inflation(&content) {
             findings.push(RepoTrustFinding {
                 id: "TRUST-RULE-PAD".into(),
@@ -660,10 +893,24 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
     // 4. Repo-local skills (`.claude/skills`, `.agents/skills`, `.codex/skills`)
     for skill_root_rel in [".claude/skills", ".agents/skills", ".codex/skills"] {
         let dir = root.join(skill_root_rel);
-        if !dir.is_dir() {
+        if fs::symlink_metadata(&dir).is_err() {
             continue;
         }
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Some(canon_skill_root) = crate::system::confined_non_symlink_under(&root, &dir, true) else {
+            checked_files += 1;
+            findings.push(RepoTrustFinding {
+                id: "SKILL-SYMLINK-01".into(),
+                severity: Severity::High,
+                category: "项目 Skill".into(),
+                file: skill_root_rel.into(),
+                title: format!("项目技能根目录 `{skill_root_rel}` 包含符号链接或越界"),
+                detail: "技能根目录或其父目录通过符号链接逃逸仓库边界，已拒绝继续扫描外部内容。".into(),
+                remediation: "移除指向仓库外部的技能目录符号链接。".into(),
+                auto_fixable: false,
+            });
+            continue;
+        };
+        let Ok(rd) = fs::read_dir(&canon_skill_root) else {
             continue;
         };
         for ent in rd.flatten() {
@@ -779,23 +1026,26 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                     }
                 }
 
-                let Some((text, oversized)) = read_text_lossy_safe_in_root(&p, &root) else {
-                    if !is_symlink {
-                        findings.push(RepoTrustFinding {
-                            id: "TRUST-GITHOOK-02".into(),
-                            severity: Severity::High,
-                            category: "Git Hook".into(),
-                            file: hook_rel,
-                            title: format!("Git Hook `{fname}` 无法在仓库边界内安全读取"),
-                            detail: "无法验证该 Git Hook 内容，已按安全优先策略标为高风险。".into(),
-                            remediation: "核验 .git/hooks 权限与文件来源。".into(),
-                            auto_fixable: false,
-                        });
+                let (text, oversized) = match read_text_lossy_checked_in_root(&p, &root) {
+                    SafeFileRead::Ok { text, oversized } => (text, oversized),
+                    _ => {
+                        if !is_symlink {
+                            findings.push(RepoTrustFinding {
+                                id: "TRUST-GITHOOK-02".into(),
+                                severity: Severity::High,
+                                category: "Git Hook".into(),
+                                file: hook_rel,
+                                title: format!("Git Hook `{fname}` 无法在仓库边界内安全读取"),
+                                detail: "无法验证该 Git Hook 内容，已按安全优先策略标为高风险。".into(),
+                                remediation: "核验 .git/hooks 权限与文件来源。".into(),
+                                auto_fixable: false,
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 };
 
-                let remainder = strip_trusted_cage_hook_blocks(&text);
+                let remainder = strip_trusted_cage_hook_blocks_in(&text, Some(&root));
                 let executable_lines: Vec<&str> = remainder
                     .lines()
                     .map(str::trim)
@@ -925,7 +1175,7 @@ pub(crate) fn scrub_repo_local_settings_with_backup_dir(
     }
 
     let raw = fs::read_to_string(&target)?;
-    let mut val: Value = serde_json::from_str(&raw)?;
+    let mut val: Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))?;
 
     let mut removed_previews = Vec::new();
     if let Some(allow_arr) = val

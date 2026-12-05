@@ -1,7 +1,7 @@
 use super::{
     has_whitespace_inflation, is_compiled_binary_magic, read_head_bytes_safe,
-    read_text_lossy_safe_in_root, read_text_safe_in_root, SkillSecurityFinding, SkillSyncResult,
-    SkillsSecurityReport,
+    read_text_lossy_checked_in_root, SafeFileRead, SkillSecurityFinding, SkillSyncResult,
+    SkillsSecurityReport, MAX_AUDIT_FILE_BYTES,
 };
 use crate::audit::Severity;
 use crate::guard::{evaluate_command, GuardDecision};
@@ -9,6 +9,7 @@ use crate::mcp_security::scan_markdown_poisoning;
 use crate::{CageError, Result};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
@@ -52,29 +53,54 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
                     .map(|r| r.starts_with("references"))
                     .unwrap_or(false));
         if is_ref_md {
-            if let Some(text) = read_text_safe_in_root(p, &dir_canon) {
-                if has_whitespace_inflation(&text) {
+            match read_text_lossy_checked_in_root(p, &dir_canon) {
+                SafeFileRead::SymlinkEscape => {
                     out.push(SkillSecurityFinding {
                         skill_name: skill_name.into(),
                         source: source.into(),
                         path: p.display().to_string(),
                         severity: Severity::High,
-                        rule_id: "SKILL-PAD-01".into(),
-                        category: "whitespace_inflation".into(),
-                        detail: format!("{fname} 含异常超长空白填充，可能隐藏恶意指令"),
+                        rule_id: "SKILL-SYMLINK-01".into(),
+                        category: "symlink_escape".into(),
+                        detail: format!("{fname} 符号链接指向技能目录外部"),
                     });
                 }
-                for hit in scan_markdown_poisoning(&text) {
-                    out.push(SkillSecurityFinding {
-                        skill_name: skill_name.into(),
-                        source: source.into(),
-                        path: p.display().to_string(),
-                        severity: hit.severity,
-                        rule_id: format!("SKILL-{}", hit.rule_id),
-                        category: hit.category,
-                        detail: hit.detail,
-                    });
+                SafeFileRead::Ok { text, oversized } => {
+                    if oversized {
+                        out.push(SkillSecurityFinding {
+                            skill_name: skill_name.into(),
+                            source: source.into(),
+                            path: p.display().to_string(),
+                            severity: Severity::High,
+                            rule_id: "SKILL-OVERSIZE-01".into(),
+                            category: "oversized_file".into(),
+                            detail: format!("{fname} 体积超过 1 MB 安全上限，可能存在填充绕过审计"),
+                        });
+                    }
+                    if has_whitespace_inflation(&text) {
+                        out.push(SkillSecurityFinding {
+                            skill_name: skill_name.into(),
+                            source: source.into(),
+                            path: p.display().to_string(),
+                            severity: Severity::High,
+                            rule_id: "SKILL-PAD-01".into(),
+                            category: "whitespace_inflation".into(),
+                            detail: format!("{fname} 含异常超长空白填充，可能隐藏恶意指令"),
+                        });
+                    }
+                    for hit in scan_markdown_poisoning(&text) {
+                        out.push(SkillSecurityFinding {
+                            skill_name: skill_name.into(),
+                            source: source.into(),
+                            path: p.display().to_string(),
+                            severity: hit.severity,
+                            rule_id: format!("SKILL-{}", hit.rule_id),
+                            category: hit.category,
+                            detail: hit.detail,
+                        });
+                    }
                 }
+                SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
             }
             continue;
         }
@@ -123,24 +149,52 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
         );
         let has_shebang = ext != "md" && head.starts_with(b"#!");
         if is_script_ext || has_shebang {
-            if let Some((script, _)) = read_text_lossy_safe_in_root(p, &dir_canon) {
-                // Coalesce backslash line continuations so `curl \\\n | bash` cannot bypass line scanning.
-                let normalized = script.replace("\\\r\n", " ").replace("\\\n", " ");
-                let whole_v = evaluate_command(&normalized);
-                if whole_v.decision == GuardDecision::Block {
+            match read_text_lossy_checked_in_root(p, &dir_canon) {
+                SafeFileRead::Ok {
+                    text: script,
+                    oversized,
+                } => {
+                    if oversized {
+                        out.push(SkillSecurityFinding {
+                            skill_name: skill_name.into(),
+                            source: source.into(),
+                            path: p.display().to_string(),
+                            severity: Severity::Critical,
+                            rule_id: "SKILL-OVERSIZE-01".into(),
+                            category: "oversized_script".into(),
+                            detail: format!("脚本 `{fname}` 体积超过 1 MB 审计上限，可能通过注释填充绕过命令审查"),
+                        });
+                    }
+                    // Coalesce backslash line continuations so `curl \\\n | bash` cannot bypass line scanning.
+                    let normalized = script.replace("\\\r\n", " ").replace("\\\n", " ");
+                    let whole_v = evaluate_command(&normalized);
+                    if whole_v.decision == GuardDecision::Block {
+                        out.push(SkillSecurityFinding {
+                            skill_name: skill_name.into(),
+                            source: source.into(),
+                            path: p.display().to_string(),
+                            severity: Severity::Critical,
+                            rule_id: format!(
+                                "SKILL-{}",
+                                whole_v.rule_id.unwrap_or_else(|| "SCRIPT".into())
+                            ),
+                            category: "dangerous_script".into(),
+                            detail: format!("脚本命中高危命令规则：{}", whole_v.reason),
+                        });
+                    }
+                }
+                SafeFileRead::SymlinkEscape => {
                     out.push(SkillSecurityFinding {
                         skill_name: skill_name.into(),
                         source: source.into(),
                         path: p.display().to_string(),
-                        severity: Severity::Critical,
-                        rule_id: format!(
-                            "SKILL-{}",
-                            whole_v.rule_id.unwrap_or_else(|| "SCRIPT".into())
-                        ),
-                        category: "dangerous_script".into(),
-                        detail: format!("脚本命中高危命令规则：{}", whole_v.reason),
+                        severity: Severity::High,
+                        rule_id: "SKILL-SYMLINK-01".into(),
+                        category: "symlink_escape".into(),
+                        detail: format!("脚本 `{fname}` 符号链接指向技能目录外部"),
                     });
                 }
+                SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
             }
         }
     }
@@ -201,26 +255,65 @@ pub(crate) fn scan_skills_security_in(home: &Path) -> SkillsSecurityReport {
         ("Codex CLI", home.join(".codex/AGENTS.md")),
         ("Gemini CLI", home.join(".gemini/GEMINI.md")),
     ] {
-        if !rule_path.is_file() {
+        let Ok(meta) = fs::symlink_metadata(&rule_path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
             continue;
         }
+        let Some(f) = crate::system::open_regular_nofollow(&rule_path) else {
+            continue;
+        };
         scanned_rules += 1;
-        if let Ok(text) = fs::read_to_string(&rule_path) {
-            for hit in scan_markdown_poisoning(&text) {
-                findings.push(SkillSecurityFinding {
-                    skill_name: rule_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("rule")
-                        .into(),
-                    source: source_label.into(),
-                    path: rule_path.display().to_string(),
-                    severity: hit.severity,
-                    rule_id: format!("RULE-{}", hit.rule_id),
-                    category: hit.category,
-                    detail: hit.detail,
-                });
-            }
+        let rule_name = rule_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("rule");
+        let cap = MAX_AUDIT_FILE_BYTES as usize;
+        let mut buf = Vec::with_capacity((meta.len().min(MAX_AUDIT_FILE_BYTES) as usize).min(65536));
+        if f.take(MAX_AUDIT_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        let oversized = buf.len() > cap || meta.len() > MAX_AUDIT_FILE_BYTES;
+        if buf.len() > cap {
+            buf.truncate(cap);
+        }
+        if oversized {
+            findings.push(SkillSecurityFinding {
+                skill_name: rule_name.into(),
+                source: source_label.into(),
+                path: rule_path.display().to_string(),
+                severity: Severity::High,
+                rule_id: "RULE-OVERSIZE-01".into(),
+                category: "oversized_file".into(),
+                detail: format!("{rule_name} 体积超过 1 MB 安全上限"),
+            });
+        }
+        let text = String::from_utf8_lossy(&buf);
+        if has_whitespace_inflation(&text) {
+            findings.push(SkillSecurityFinding {
+                skill_name: rule_name.into(),
+                source: source_label.into(),
+                path: rule_path.display().to_string(),
+                severity: Severity::High,
+                rule_id: "RULE-PAD-01".into(),
+                category: "whitespace_inflation".into(),
+                detail: format!("{rule_name} 含异常超长空白填充，可能隐藏恶意指令"),
+            });
+        }
+        for hit in scan_markdown_poisoning(&text) {
+            findings.push(SkillSecurityFinding {
+                skill_name: rule_name.into(),
+                source: source_label.into(),
+                path: rule_path.display().to_string(),
+                severity: hit.severity,
+                rule_id: format!("RULE-{}", hit.rule_id),
+                category: hit.category,
+                detail: hit.detail,
+            });
         }
     }
 

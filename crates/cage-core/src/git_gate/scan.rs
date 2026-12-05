@@ -5,10 +5,11 @@ use super::helpers::{
 use super::ignore::{
     is_forbidden_credential_file, is_lockfile, load_cageignore_patterns,
     load_cageignore_patterns_for_mode, matches_cageignore, read_confined_repo_file_bytes,
-    read_git_blob_capped,
+    read_git_blob_capped, run_git_diff_capped,
 };
 use super::{
-    StagedSecretFinding, StagedSecretsReport, MAX_UNTRACKED_SCAN_BYTES,
+    safe_git_cmd, StagedSecretFinding, StagedSecretsReport, MAX_GIT_DIFF_BYTES,
+    MAX_UNTRACKED_SCAN_BYTES,
 };
 use crate::audit::Severity;
 use crate::guard::scan_secret_dlp_hits;
@@ -16,7 +17,6 @@ use crate::{CageError, Result};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Scan staged index diff (or `base_ref...HEAD`) for leaked API keys, tokens, DB URIs,
 /// multi-line PEM private keys, and forbidden credential files.
@@ -100,8 +100,7 @@ pub fn scan_git_diff_secrets(
                 ]],
             )
         } else {
-            let has_head = Command::new("git")
-                .current_dir(&root)
+            let has_head = safe_git_cmd(&root)
                 .args(["rev-parse", "--verify", "HEAD"])
                 .output()
                 .map(|o| o.status.success())
@@ -198,19 +197,17 @@ pub fn scan_git_diff_secrets(
     let mut active_files: HashSet<String> = HashSet::new();
     let mut forbidden_reported: HashSet<String> = HashSet::new();
     let mut diff_candidate_files: Vec<String> = Vec::new();
+    let mut force_blob_scan: HashSet<String> = HashSet::new();
 
     for ns_args in &name_status_cmds {
-        let ns_out = Command::new("git")
-            .current_dir(&root)
-            .args(ns_args)
-            .output()?;
+        let ns_out = safe_git_cmd(&root).args(ns_args).output()?;
         if !ns_out.status.success() {
             return Err(CageError::Command(format!(
                 "读取 Git 改动列表失败：{}",
                 String::from_utf8_lossy(&ns_out.stderr).trim()
             )));
         }
-        for (st, path, _old_path) in parse_name_status_z(&ns_out.stdout) {
+        for (st, path, old_path) in parse_name_status_z(&ns_out.stdout) {
             if st == 'D' || path.is_empty() {
                 continue;
             }
@@ -236,6 +233,13 @@ pub fn scan_git_diff_secrets(
                 skipped_ignored_files += 1;
                 continue;
             }
+            if matches!(st, 'R' | 'C') {
+                if let Some(ref old_p) = old_path {
+                    if is_lockfile(old_p) || matches_cageignore(old_p, &ignore_patterns) {
+                        force_blob_scan.insert(path.clone());
+                    }
+                }
+            }
             if active_files.insert(path.clone()) {
                 scanned_files += 1;
                 diff_candidate_files.push(path);
@@ -245,8 +249,7 @@ pub fn scan_git_diff_secrets(
 
     let mut untracked_secret_files: Vec<String> = Vec::new();
     if !staged_only && clean_base.is_none() {
-        if let Ok(st_out) = Command::new("git")
-            .current_dir(&root)
+        if let Ok(st_out) = safe_git_cmd(&root)
             .args([
                 "-c",
                 "core.quotePath=false",
@@ -295,19 +298,14 @@ pub fn scan_git_diff_secrets(
 
     let mut seen_file_line: HashSet<(String, usize, String)> = HashSet::new();
     let mut scanned_by_text_diff: HashSet<String> = HashSet::new();
+    let mut diff_truncated = false;
     for diff_args in &diff_cmds {
-        let diff_out = Command::new("git")
-            .current_dir(&root)
-            .args(diff_args)
-            .output()?;
-        if !diff_out.status.success() {
-            return Err(CageError::Command(format!(
-                "读取 Git Diff 失败：{}",
-                String::from_utf8_lossy(&diff_out.stderr).trim()
-            )));
+        let (diff_bytes, truncated) = run_git_diff_capped(&root, diff_args, MAX_GIT_DIFF_BYTES)?;
+        if truncated {
+            diff_truncated = true;
         }
         scan_diff_text_secrets_tracking(
-            &String::from_utf8_lossy(&diff_out.stdout),
+            &String::from_utf8_lossy(&diff_bytes),
             &ignore_patterns,
             &mut seen_file_line,
             &mut findings,
@@ -315,17 +313,15 @@ pub fn scan_git_diff_secrets(
         );
     }
 
-    // Fallback blob scan for active diff files that emitted NO text hunks
-    // (e.g. `.gitattributes` `-diff`/`binary`, NUL bytes, UTF-16, or 100%-similarity renames from ignored paths).
     for rel in &diff_candidate_files {
-        if scanned_by_text_diff.contains(rel) {
+        if !diff_truncated && !force_blob_scan.contains(rel) && scanned_by_text_diff.contains(rel) {
             continue;
         }
         let blob_opt = if clean_base.is_some() {
             read_git_blob_capped(&root, &format!("HEAD:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
                 .map(|(b, _)| b)
         } else if staged_only {
-            read_git_blob_capped(&root, &format!(":{rel}"), MAX_UNTRACKED_SCAN_BYTES)
+            read_git_blob_capped(&root, &format!(":0:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
                 .map(|(b, _)| b)
         } else {
             read_confined_repo_file_bytes(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
@@ -375,10 +371,25 @@ fn scan_diff_text_secrets_tracking(
     let mut hunk_old_rem = 0usize;
     let mut hunk_new_rem = 0usize;
     let mut in_pem_block = false;
+    let mut renamed_from_ignored = false;
 
     for raw_line in diff_text.lines() {
         let in_hunk = hunk_old_rem > 0 || hunk_new_rem > 0;
         if !in_hunk {
+            if raw_line.starts_with("diff --git ") {
+                renamed_from_ignored = false;
+                continue;
+            }
+            if let Some(old_raw) = raw_line
+                .strip_prefix("rename from ")
+                .or_else(|| raw_line.strip_prefix("copy from "))
+            {
+                let old_p = unquote_git_diff_path(old_raw);
+                if is_lockfile(&old_p) || matches_cageignore(&old_p, ignore_patterns) {
+                    renamed_from_ignored = true;
+                }
+                continue;
+            }
             if let Some(rest) = raw_line.strip_prefix("+++ ") {
                 in_pem_block = false;
                 if rest == "/dev/null" {
@@ -389,13 +400,14 @@ fn scan_diff_text_secrets_tracking(
                     skip_cur_file = is_lockfile(&p)
                         || (is_forbidden_credential_file(&p).is_none()
                             && matches_cageignore(&p, ignore_patterns));
-                    if !skip_cur_file {
+                    if !skip_cur_file && !renamed_from_ignored {
                         if let Some(ref mut set) = scanned_by_text_diff {
                             set.insert(p.clone());
                         }
                     }
                     cur_file = p;
                 }
+                renamed_from_ignored = false;
                 continue;
             }
             if raw_line.starts_with("Binary files ") {
@@ -491,8 +503,7 @@ pub(crate) fn scan_working_tree_secrets(
     let root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let ignore_patterns = load_cageignore_patterns(&root);
 
-    let has_head = Command::new("git")
-        .current_dir(&root)
+    let has_head = safe_git_cmd(&root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
         .map(|o| o.status.success())
@@ -505,101 +516,83 @@ pub(crate) fn scan_working_tree_secrets(
         .to_string();
 
     let mut diff_texts: Vec<String> = Vec::new();
+    let mut diff_truncated = false;
     if let Some(base) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
         validate_git_base_ref(base)?;
-        let out = Command::new("git")
-            .current_dir(&root)
-            .args([
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "-c",
-                "diff.noprefix=false",
-                "diff",
-                "--unified=0",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
-                base,
-                "--",
-            ])
-            .output()?;
-        if !out.status.success() {
-            return Err(CageError::Command(format!(
-                "读取工作区 Git Diff 失败：{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        diff_texts.push(String::from_utf8_lossy(&out.stdout).into_owned());
+        let args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "-c".into(),
+            "diff.mnemonicPrefix=false".into(),
+            "-c".into(),
+            "diff.noprefix=false".into(),
+            "diff".into(),
+            "--unified=0".into(),
+            "--no-color".into(),
+            "--no-ext-diff".into(),
+            "--no-textconv".into(),
+            "-M".into(),
+            base.into(),
+            "--".into(),
+        ];
+        let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES)?;
+        diff_truncated |= trunc;
+        diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
     } else if has_head {
-        let out = Command::new("git")
-            .current_dir(&root)
-            .args([
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "-c",
-                "diff.noprefix=false",
-                "diff",
-                "--unified=0",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
-                "HEAD",
-                "--",
-            ])
-            .output()?;
-        if !out.status.success() {
-            return Err(CageError::Command(format!(
-                "读取工作区 Git Diff 失败：{}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            )));
-        }
-        diff_texts.push(String::from_utf8_lossy(&out.stdout).into_owned());
+        let args: Vec<String> = vec![
+            "-c".into(),
+            "core.quotePath=false".into(),
+            "-c".into(),
+            "diff.mnemonicPrefix=false".into(),
+            "-c".into(),
+            "diff.noprefix=false".into(),
+            "diff".into(),
+            "--unified=0".into(),
+            "--no-color".into(),
+            "--no-ext-diff".into(),
+            "--no-textconv".into(),
+            "-M".into(),
+            "HEAD".into(),
+            "--".into(),
+        ];
+        let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES)?;
+        diff_truncated |= trunc;
+        diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
     } else {
         for sub in [
             vec![
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "-c",
-                "diff.noprefix=false",
-                "diff",
-                "--cached",
-                "--unified=0",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
+                "-c".into(),
+                "core.quotePath=false".into(),
+                "-c".into(),
+                "diff.mnemonicPrefix=false".into(),
+                "-c".into(),
+                "diff.noprefix=false".into(),
+                "diff".into(),
+                "--cached".into(),
+                "--unified=0".into(),
+                "--no-color".into(),
+                "--no-ext-diff".into(),
+                "--no-textconv".into(),
+                "-M".into(),
             ],
             vec![
-                "-c",
-                "core.quotePath=false",
-                "-c",
-                "diff.mnemonicPrefix=false",
-                "-c",
-                "diff.noprefix=false",
-                "diff",
-                "--unified=0",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
+                "-c".into(),
+                "core.quotePath=false".into(),
+                "-c".into(),
+                "diff.mnemonicPrefix=false".into(),
+                "-c".into(),
+                "diff.noprefix=false".into(),
+                "diff".into(),
+                "--unified=0".into(),
+                "--no-color".into(),
+                "--no-ext-diff".into(),
+                "--no-textconv".into(),
+                "-M".into(),
             ],
         ] {
-            let out = Command::new("git").current_dir(&root).args(&sub).output()?;
-            if !out.status.success() {
-                return Err(CageError::Command(format!(
-                    "读取工作区 Git Diff 失败：{}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
-            diff_texts.push(String::from_utf8_lossy(&out.stdout).into_owned());
+            let (bytes, trunc) = run_git_diff_capped(&root, &sub, MAX_GIT_DIFF_BYTES)?;
+            diff_truncated |= trunc;
+            diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
         }
     }
 
@@ -652,7 +645,7 @@ pub(crate) fn scan_working_tree_secrets(
 
     for rel in changed_paths {
         if rel.is_empty()
-            || scanned_by_text_diff.contains(rel)
+            || (!diff_truncated && scanned_by_text_diff.contains(rel))
             || is_lockfile(rel)
             || (is_forbidden_credential_file(rel).is_none()
                 && matches_cageignore(rel, &ignore_patterns))

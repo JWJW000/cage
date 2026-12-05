@@ -18,28 +18,65 @@ use std::path::Path;
 
 pub(super) const MAX_AUDIT_FILE_BYTES: u64 = 1024 * 1024; // 1 MB safety cap against symlink/DoS files
 
-pub(super) fn read_text_safe_in_root(path: &Path, root: &Path) -> Option<String> {
-    let _meta = fs::symlink_metadata(path).ok()?;
-    // Always verify canonical containment (guards against symlinked ancestor dirs such as `.claude -> /outside`)
-    let canon = fs::canonicalize(path).ok()?;
-    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if !canon.starts_with(&root_canon) {
-        return None;
-    }
-    let real_meta = fs::metadata(&canon).ok()?;
-    if !real_meta.is_file() || real_meta.len() > MAX_AUDIT_FILE_BYTES {
-        return None;
-    }
-    fs::read_to_string(&canon).ok()
+pub(super) enum SafeFileRead {
+    NotFound,
+    SymlinkEscape,
+    NotRegular,
+    Ok { text: String, oversized: bool },
 }
 
+pub(super) fn read_text_lossy_checked_in_root(path: &Path, root: &Path) -> SafeFileRead {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(_) => return SafeFileRead::NotFound,
+    };
+    let canon = match fs::canonicalize(path) {
+        Ok(c) => c,
+        Err(_) => {
+            return if meta.file_type().is_symlink() {
+                SafeFileRead::SymlinkEscape
+            } else {
+                SafeFileRead::NotFound
+            };
+        }
+    };
+    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if !canon.starts_with(&root_canon) {
+        return SafeFileRead::SymlinkEscape;
+    }
+    let Ok(real_meta) = fs::symlink_metadata(&canon) else {
+        return SafeFileRead::NotFound;
+    };
+    if !real_meta.is_file() {
+        return SafeFileRead::NotRegular;
+    }
+    let Some(f) = crate::system::open_regular_nofollow(&canon) else {
+        return SafeFileRead::NotRegular;
+    };
+    let cap = MAX_AUDIT_FILE_BYTES as usize;
+    let mut buf = Vec::with_capacity((real_meta.len().min(MAX_AUDIT_FILE_BYTES) as usize).min(65536));
+    if f.take(MAX_AUDIT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .is_err()
+    {
+        return SafeFileRead::NotRegular;
+    }
+    let oversized = buf.len() > cap || real_meta.len() > MAX_AUDIT_FILE_BYTES;
+    if buf.len() > cap {
+        buf.truncate(cap);
+    }
+    SafeFileRead::Ok {
+        text: String::from_utf8_lossy(&buf).into_owned(),
+        oversized,
+    }
+}
 
 pub(super) fn read_head_bytes_safe(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    let mut f = fs::File::open(path).ok()?;
+    let mut f = crate::system::open_regular_nofollow(path)?;
     let mut buf = vec![0u8; max_bytes.min(meta.len() as usize)];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
@@ -61,25 +98,6 @@ pub(super) fn is_compiled_binary_magic(head: &[u8]) -> bool {
             | [0x00, b'a', b's', b'm'] // WebAssembly
     )
 }
-
-pub(super) fn read_text_lossy_safe_in_root(path: &Path, root: &Path) -> Option<(String, bool)> {
-    let _meta = fs::symlink_metadata(path).ok()?;
-    let canon = fs::canonicalize(path).ok()?;
-    let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    if !canon.starts_with(&root_canon) {
-        return None;
-    }
-    let real_meta = fs::metadata(&canon).ok()?;
-    if !real_meta.is_file() {
-        return None;
-    }
-    let oversized = real_meta.len() > MAX_AUDIT_FILE_BYTES;
-    let f = fs::File::open(&canon).ok()?;
-    let mut buf = Vec::with_capacity((real_meta.len().min(MAX_AUDIT_FILE_BYTES) as usize).min(65536));
-    f.take(MAX_AUDIT_FILE_BYTES).read_to_end(&mut buf).ok()?;
-    Some((String::from_utf8_lossy(&buf).into_owned(), oversized))
-}
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoTrustFinding {

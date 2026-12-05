@@ -1,0 +1,515 @@
+use super::*;
+
+/// Scan parallel Git worktrees across all discovered projects, active coding-agent sessions,
+/// and listening dev ports — surfacing live cross-worktree file collisions, semantic 1-hop
+/// dependency collisions, missing `.env` files, and optional cache bloat sizing.
+pub fn scan_worktrees(extra_dirs: &[PathBuf], include_bloat: bool) -> WorktreeRadarReport {
+    let sessions_rep = scan_live_sessions_cached(90, Duration::from_secs(10));
+    let ports = scan_ports(true).unwrap_or_default();
+    let mut candidate_roots = discover_project_roots(extra_dirs);
+    if let Ok(cwd) = std::env::current_dir() {
+        candidate_roots.push(cwd);
+    }
+    for s in &sessions_rep.sessions {
+        if !s.project_path.is_empty() && s.project_path != "unknown" {
+            candidate_roots.push(PathBuf::from(&s.project_path));
+        }
+    }
+    for p in &ports {
+        if let Some(ref c) = p.cwd {
+            candidate_roots.push(PathBuf::from(c));
+        }
+    }
+    scan_worktrees_from_inputs(
+        &candidate_roots,
+        &sessions_rep.sessions,
+        &ports,
+        include_bloat,
+        Utc::now(),
+    )
+}
+
+pub(crate) fn scan_worktrees_from_inputs(
+    candidate_roots: &[PathBuf],
+    sessions: &[LiveAgentSession],
+    ports: &[PortEntry],
+    include_bloat: bool,
+    now: DateTime<Utc>,
+) -> WorktreeRadarReport {
+    // 1. Deduplicate Git repos by canonicalized `--git-common-dir`
+    let mut unique_repos: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for raw in candidate_roots {
+        if !raw.is_dir() {
+            continue;
+        }
+        if let Some(common) = git_common_dir(raw) {
+            unique_repos
+                .entry(common)
+                .or_insert_with(|| canonical_path_buf(raw));
+        }
+    }
+
+    let mut repo_groups: Vec<WorktreeRepoGroup> = Vec::new();
+    let mut all_collisions: Vec<WorktreeCollision> = Vec::new();
+    let mut total_worktrees = 0usize;
+    let mut missing_env_count = 0usize;
+    let mut prunable_count = 0usize;
+    let mut total_bloat_bytes = 0u64;
+
+    let repo_list: Vec<(PathBuf, PathBuf)> = unique_repos.into_iter().collect();
+
+    for (common_dir, sample_dir) in repo_list {
+        let porcelain = list_porcelain_worktrees(&sample_dir);
+        if porcelain.is_empty() {
+            continue;
+        }
+        let main_path = porcelain[0].path.clone();
+        let repo_name = main_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        let default_branch = detect_default_branch(&main_path);
+
+        // Identify `.env` / `.env.local` present in main worktree to detect missing env in linked worktrees
+        let main_env_files: Vec<&'static str> = [".env", ".env.local"]
+            .into_iter()
+            .filter(|f| main_path.join(f).is_file())
+            .collect();
+
+        let wt_roots: Vec<PathBuf> = porcelain.iter().map(|w| w.path.clone()).collect();
+
+        // Map sessions & ports to exact worktree via longest-prefix canonical matching
+        let mut sessions_by_wt: HashMap<usize, Vec<WorktreeSessionBadge>> = HashMap::new();
+        for s in sessions {
+            if let Some(idx) = longest_matching_worktree_idx(&s.project_path, &wt_roots) {
+                sessions_by_wt
+                    .entry(idx)
+                    .or_default()
+                    .push(WorktreeSessionBadge {
+                        id: s.id.clone(),
+                        agent_id: s.agent_id.clone(),
+                        agent_name: s.agent_name.clone(),
+                        state: s.state.clone(),
+                        pid: s.pid,
+                        last_tool: s.last_tool.clone(),
+                        session_cost_usd: s.session_cost_usd,
+                    });
+            }
+        }
+        let mut ports_by_wt: HashMap<usize, Vec<WorktreePortBadge>> = HashMap::new();
+        for p in ports {
+            if let Some(ref c) = p.cwd {
+                if let Some(idx) = longest_matching_worktree_idx(c, &wt_roots) {
+                    ports_by_wt.entry(idx).or_default().push(WorktreePortBadge {
+                        port: p.port,
+                        framework: p.framework.clone(),
+                        pid: p.pid,
+                        memory_bytes: p.memory_bytes,
+                    });
+                }
+            }
+        }
+
+        // Parallel per-worktree inspection (dirty files, merge status, last commit, optional bloat)
+        let per_wt_data: Vec<(Vec<String>, bool, Option<i64>, u64)> = std::thread::scope(|s| {
+            let handles: Vec<_> = porcelain
+                .iter()
+                .enumerate()
+                .map(|(idx, wt)| {
+                    let def_br = default_branch.as_deref();
+                    s.spawn(move || {
+                        if !wt.path.is_dir() {
+                            return (Vec::new(), false, None, 0u64);
+                        }
+                        let dirty = collect_dirty_files(&wt.path);
+                        let merged = if idx == 0 {
+                            false
+                        } else {
+                            def_br
+                                .map(|b| is_head_merged_into(&wt.path, b))
+                                .unwrap_or(false)
+                        };
+                        let last_ts = last_commit_epoch(&wt.path);
+                        let bloat = if include_bloat {
+                            measure_worktree_bloat_bytes(&wt.path)
+                        } else {
+                            0
+                        };
+                        (dirty, merged, last_ts, bloat)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| (Vec::new(), false, None, 0)))
+                .collect()
+        });
+
+        let mut worktrees: Vec<WorktreeItem> = Vec::with_capacity(porcelain.len());
+        let mut repo_bloat = 0u64;
+
+        for (idx, (wt, (dirty_files, is_merged, last_ts, bloat_bytes))) in
+            porcelain.iter().zip(per_wt_data).enumerate()
+        {
+            let is_main = idx == 0;
+            let name = wt
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("worktree")
+                .to_string();
+            let active_sessions = sessions_by_wt.remove(&idx).unwrap_or_default();
+            let active_ports = ports_by_wt.remove(&idx).unwrap_or_default();
+            let missing_env_files: Vec<String> = if is_main || !wt.path.is_dir() {
+                Vec::new()
+            } else {
+                main_env_files
+                    .iter()
+                    .filter(|f| !wt.path.join(f).is_file())
+                    .map(|f| (*f).to_string())
+                    .collect()
+            };
+            if !missing_env_files.is_empty() {
+                missing_env_count += 1;
+            }
+            let last_commit_at = last_ts
+                .and_then(|secs| DateTime::from_timestamp(secs, 0))
+                .map(|dt| dt.to_rfc3339());
+            let idle_days = last_ts
+                .map(|secs| (now.timestamp() - secs).max(0) / 86_400)
+                .unwrap_or(0);
+            let is_stale_clean = !is_main && dirty_files.is_empty() && idle_days >= 14;
+            let has_live_agent = active_sessions
+                .iter()
+                .any(|s| s.pid.is_some() || matches!(s.state.as_str(), "working" | "waiting_approval"));
+
+            let prune_block_reason = if is_main {
+                Some("主工作区不可移除".into())
+            } else if wt.is_locked {
+                Some("工作区已锁定 (locked)".into())
+            } else if has_live_agent {
+                Some("存在活跃 Coding Agent 会话".into())
+            } else if !active_ports.is_empty() {
+                Some(format!("存在 {} 个监听中的开发端口", active_ports.len()))
+            } else if !dirty_files.is_empty() {
+                Some(format!("存在 {} 个未提交改动", dirty_files.len()))
+            } else {
+                None
+            };
+            let safe_to_prune = prune_block_reason.is_none() && (wt.is_prunable || is_merged || is_stale_clean);
+            if safe_to_prune {
+                prunable_count += 1;
+            }
+            repo_bloat = repo_bloat.saturating_add(bloat_bytes);
+            total_bloat_bytes = total_bloat_bytes.saturating_add(bloat_bytes);
+            total_worktrees += 1;
+
+            worktrees.push(WorktreeItem {
+                path: wt.path.display().to_string(),
+                name,
+                branch: if wt.branch.is_empty() {
+                    "(detached)".into()
+                } else {
+                    wt.branch.clone()
+                },
+                head_short: wt.head.chars().take(8).collect(),
+                is_main,
+                is_detached: wt.is_detached,
+                is_locked: wt.is_locked,
+                is_prunable: wt.is_prunable,
+                is_merged,
+                is_stale_clean,
+                dirty_count: dirty_files.len(),
+                dirty_files,
+                missing_env_files,
+                bloat_bytes,
+                last_commit_at,
+                active_sessions,
+                active_ports,
+                safe_to_prune,
+                prune_block_reason,
+            });
+        }
+
+        // 2. Cross-worktree file collision radar (exact same file + optional 1-hop semantic dependency collision)
+        let mut repo_collisions: Vec<WorktreeCollision> = Vec::new();
+        if worktrees.len() >= 2 {
+            let mut file_owners: HashMap<String, Vec<usize>> = HashMap::new();
+            for (idx, wt) in worktrees.iter().enumerate() {
+                for f in &wt.dirty_files {
+                    file_owners.entry(f.clone()).or_default().push(idx);
+                }
+            }
+            let mut exact_collided_pairs: HashSet<(usize, usize, String)> = HashSet::new();
+            for (file_path, idxs) in &file_owners {
+                if idxs.len() < 2 {
+                    continue;
+                }
+                let active_wt_count = idxs
+                    .iter()
+                    .filter(|&&i| {
+                        worktrees[i].active_sessions.iter().any(|s| {
+                            matches!(s.state.as_str(), "working" | "waiting_approval")
+                                || s.pid.is_some()
+                        })
+                    })
+                    .count();
+                let severity = if active_wt_count >= 2 {
+                    "critical"
+                } else if active_wt_count >= 1 {
+                    "high"
+                } else {
+                    "medium"
+                };
+                let wt_labels: Vec<String> = idxs
+                    .iter()
+                    .map(|&i| format!("{} ({})", worktrees[i].name, worktrees[i].branch))
+                    .collect();
+                let mut agents: Vec<String> = Vec::new();
+                for &i in idxs {
+                    for s in &worktrees[i].active_sessions {
+                        let lbl = format!("{}@{}", s.agent_name, worktrees[i].branch);
+                        if !agents.contains(&lbl) {
+                            agents.push(lbl);
+                        }
+                    }
+                }
+                for a in 0..idxs.len() {
+                    for b in (a + 1)..idxs.len() {
+                        exact_collided_pairs.insert((idxs[a], idxs[b], file_path.clone()));
+                    }
+                }
+                let detail = format!(
+                    "{} 同时修改了 `{file_path}`{}",
+                    wt_labels.join(" 与 "),
+                    if active_wt_count >= 2 {
+                        "，多 Agent 并行写入存在极高合并冲突风险"
+                    } else if active_wt_count == 1 {
+                        "，含活跃 Agent 正在编辑"
+                    } else {
+                        ""
+                    }
+                );
+                repo_collisions.push(WorktreeCollision {
+                    repo_name: repo_name.clone(),
+                    repo_common_dir: common_dir.display().to_string(),
+                    severity: severity.into(),
+                    kind: "same_file".into(),
+                    file_path: file_path.clone(),
+                    related_file_path: None,
+                    worktrees: wt_labels,
+                    agents,
+                    detail,
+                });
+            }
+
+            // Semantic 1-hop dependency collision using cached project code graph (zero extra disk I/O)
+            for i in 0..worktrees.len() {
+                let active_i = worktrees[i]
+                    .active_sessions
+                    .iter()
+                    .any(|s| matches!(s.state.as_str(), "working" | "waiting_approval") || s.pid.is_some());
+                if !active_i || worktrees[i].dirty_files.is_empty() {
+                    continue;
+                }
+                for j in (i + 1)..worktrees.len() {
+                    let active_j = worktrees[j].active_sessions.iter().any(|s| {
+                        matches!(s.state.as_str(), "working" | "waiting_approval") || s.pid.is_some()
+                    });
+                    if !active_j || worktrees[j].dirty_files.is_empty() {
+                        continue;
+                    }
+                    if let Some((fa, fb)) = crate::memory_graph::find_direct_dependency_pair(
+                        &main_path,
+                        &worktrees[i].dirty_files,
+                        &worktrees[j].dirty_files,
+                    ) {
+                        let wt_labels = vec![
+                            format!("{} ({})", worktrees[i].name, worktrees[i].branch),
+                            format!("{} ({})", worktrees[j].name, worktrees[j].branch),
+                        ];
+                        let agents: Vec<String> = worktrees[i]
+                            .active_sessions
+                            .iter()
+                            .chain(worktrees[j].active_sessions.iter())
+                            .map(|s| s.agent_name.clone())
+                            .collect();
+                        repo_collisions.push(WorktreeCollision {
+                            repo_name: repo_name.clone(),
+                            repo_common_dir: common_dir.display().to_string(),
+                            severity: "high".into(),
+                            kind: "semantic_dependency".into(),
+                            file_path: fa.clone(),
+                            related_file_path: Some(fb.clone()),
+                            worktrees: wt_labels,
+                            agents,
+                            detail: format!(
+                                "跨 Worktree 耦合修改：`{fa}` 与 `{fb}` 存在直接 1 跳依赖关系"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        repo_collisions.sort_by_key(|c| match c.severity.as_str() {
+            "critical" => 0u8,
+            "high" => 1u8,
+            _ => 2u8,
+        });
+        all_collisions.extend(repo_collisions.clone());
+
+        repo_groups.push(WorktreeRepoGroup {
+            repo_name,
+            common_dir: common_dir.display().to_string(),
+            main_worktree_path: main_path.display().to_string(),
+            worktrees,
+            collisions: repo_collisions,
+            total_bloat_bytes: repo_bloat,
+        });
+    }
+
+    // Sort repos: colliding / multi-worktree repos first, then alphabetically
+    repo_groups.sort_by(|a, b| {
+        b.collisions
+            .len()
+            .cmp(&a.collisions.len())
+            .then(b.worktrees.len().cmp(&a.worktrees.len()))
+            .then(a.repo_name.cmp(&b.repo_name))
+    });
+    all_collisions.sort_by_key(|c| match c.severity.as_str() {
+        "critical" => 0u8,
+        "high" => 1u8,
+        _ => 2u8,
+    });
+
+    let multi_worktree_repos = repo_groups.iter().filter(|r| r.worktrees.len() >= 2).count();
+    let critical_collisions = all_collisions
+        .iter()
+        .filter(|c| c.severity == "critical")
+        .count();
+
+    WorktreeRadarReport {
+        generated_at: now,
+        total_repos: repo_groups.len(),
+        multi_worktree_repos,
+        total_worktrees,
+        collision_count: all_collisions.len(),
+        critical_collisions,
+        missing_env_count,
+        prunable_count,
+        total_bloat_bytes,
+        repos: repo_groups,
+        collisions: all_collisions,
+    }
+}
+
+/// Safely remove a linked Git worktree via `git worktree remove` + `git worktree prune`.
+/// Always refuses main worktrees; refuses locked, dirty, active-agent, or live-port worktrees unless `force == true`.
+pub fn prune_worktree(
+    worktree_path: &str,
+    force: bool,
+    dry_run: bool,
+) -> Result<WorktreePruneResult> {
+    let raw_target = PathBuf::from(worktree_path.trim());
+    let target = canonical_path_buf(&raw_target);
+    let target_exists = target.exists();
+    let extra_roots: Vec<PathBuf> = if target_exists {
+        vec![target.clone()]
+    } else {
+        raw_target
+            .parent()
+            .filter(|p| p.exists())
+            .map(|p| vec![p.to_path_buf()])
+            .unwrap_or_default()
+    };
+    let report = scan_worktrees(&extra_roots, false);
+    let target_str = target.display().to_string();
+    let raw_str = raw_target.display().to_string();
+
+    let found = report.repos.iter().find_map(|repo| {
+        repo.worktrees
+            .iter()
+            .find(|w| w.path == target_str || w.path == raw_str)
+            .map(|w| (repo.main_worktree_path.clone(), w.clone()))
+    });
+
+    let Some((main_path, wt)) = found else {
+        return Err(CageError::NotFound(if !target_exists {
+            format!("工作区路径不存在且未登记为可清理的 Git Worktree：{target_str}")
+        } else {
+            format!("未识别为有效的 Git Worktree：{target_str}")
+        }));
+    };
+    if wt.is_main {
+        return Err(CageError::SafetyBlocked(
+            "拒绝移除 Git 主工作区（仅允许清理派生的 linked worktree）".into(),
+        ));
+    }
+    if !force {
+        if let Some(reason) = wt.prune_block_reason {
+            return Err(CageError::SafetyBlocked(format!(
+                "已拒绝清理 worktree `{}`：{reason}（如确认强制移除请传 --force）",
+                wt.name
+            )));
+        }
+    }
+
+    if dry_run {
+        return Ok(WorktreePruneResult {
+            ok: true,
+            path: wt.path.clone(),
+            dry_run: true,
+            message: format!("[预览] 将移除 linked worktree `{}` ({})", wt.name, wt.branch),
+        });
+    }
+
+    if !target_exists || wt.is_prunable {
+        let prune_out = Command::new("git")
+            .current_dir(&main_path)
+            .args(["worktree", "prune"])
+            .output()?;
+        if !prune_out.status.success() {
+            return Err(CageError::Command(format!(
+                "git worktree prune 失败：{}",
+                String::from_utf8_lossy(&prune_out.stderr).trim()
+            )));
+        }
+        return Ok(WorktreePruneResult {
+            ok: true,
+            path: wt.path,
+            dry_run: false,
+            message: format!("已清理失效的 linked worktree `{}` ({})", wt.name, wt.branch),
+        });
+    }
+
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&target_str);
+
+    let out = Command::new("git")
+        .current_dir(&main_path)
+        .args(&args)
+        .output()?;
+    if !out.status.success() {
+        return Err(CageError::Command(format!(
+            "移除 worktree 失败：{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let _ = Command::new("git")
+        .current_dir(&main_path)
+        .args(["worktree", "prune"])
+        .output();
+
+    Ok(WorktreePruneResult {
+        ok: true,
+        path: target_str,
+        dry_run: false,
+        message: format!("已清理 linked worktree `{}` ({})", wt.name, wt.branch),
+    })
+}
+

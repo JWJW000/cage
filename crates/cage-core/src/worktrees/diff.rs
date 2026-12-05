@@ -1,0 +1,544 @@
+use super::*;
+
+// ---------------------------------------------------------------------------
+// W4-F1: Worktree Diff Review, Pre-Commit Gate & Safe Discard
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeDiffFile {
+    pub path: String,
+    pub status: String, // "M" | "A" | "D" | "R" | "U"
+    pub additions: usize,
+    pub deletions: usize,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub patch: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeDiffReport {
+    pub worktree_path: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub total_files: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
+    pub truncated_total: bool,
+    pub files: Vec<WorktreeDiffFile>,
+    pub secret_scan: crate::git_gate::StagedSecretsReport,
+    pub diff_impact: Option<crate::memory_graph::GitDiffImpactReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeCommitResult {
+    pub ok: bool,
+    pub worktree_path: String,
+    pub branch: String,
+    pub commit_sha: Option<String>,
+    pub gate_report: crate::git_gate::PreCommitGateReport,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeDiscardResult {
+    pub ok: bool,
+    pub worktree_path: String,
+    pub dry_run: bool,
+    pub discarded_files: Vec<String>,
+    #[serde(default)]
+    pub safety_checkpoint_id: Option<String>,
+    pub message: String,
+}
+
+const MAX_DIFF_FILE_BYTES: usize = 64 * 1024;
+const MAX_DIFF_TOTAL_BYTES: usize = 256 * 1024;
+const MAX_DIFF_FILES: usize = 200;
+
+pub(super) fn validate_git_ref(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CageError::SafetyBlocked("Git 引用不能为空".into()));
+    }
+    if trimmed.starts_with('-')
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+        || trimmed.ends_with(".lock")
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "非法的 Git 引用名称：`{trimmed}`"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(super) fn sanitize_diff_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_control() && c != '\n' && c != '\t' {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+pub(super) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
+pub(super) fn ensure_valid_git_worktree(worktree_path: &str) -> Result<PathBuf> {
+    let raw = Path::new(worktree_path);
+    if !raw.is_dir() {
+        return Err(CageError::NotFound(format!(
+            "工作区目录不存在：{}",
+            raw.display()
+        )));
+    }
+    let canon = fs::canonicalize(raw)?;
+    let out = Command::new("git")
+        .current_dir(&canon)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()?;
+    if !out.status.success() || String::from_utf8_lossy(&out.stdout).trim() != "true" {
+        return Err(CageError::NotFound(format!(
+            "目录不是有效的 Git 工作区：{}",
+            canon.display()
+        )));
+    }
+    let top_out = Command::new("git")
+        .current_dir(&canon)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()?;
+    let toplevel = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if !top_out.status.success() || toplevel.is_empty() {
+        return Err(CageError::NotFound(format!(
+            "无法解析 Git 工作区根目录：{}",
+            canon.display()
+        )));
+    }
+    Ok(fs::canonicalize(PathBuf::from(toplevel))?)
+}
+
+pub(super) fn current_worktree_branch(wt_canon: &Path) -> String {
+    let out = Command::new("git")
+        .current_dir(wt_canon)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            let b = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if b.is_empty() {
+                "(detached)".into()
+            } else {
+                b
+            }
+        }
+        _ => "(unborn)".into(),
+    }
+}
+
+fn count_patch_add_del(patch: &str) -> (usize, usize) {
+    let mut add = 0usize;
+    let mut del = 0usize;
+    for line in patch.lines() {
+        if line.starts_with("+++ ") || line.starts_with("--- ") {
+            continue;
+        }
+        if line.starts_with('+') {
+            add += 1;
+        } else if line.starts_with('-') {
+            del += 1;
+        }
+    }
+    (add, del)
+}
+
+pub fn inspect_worktree_diff(
+    worktree_path: &str,
+    base_ref: Option<&str>,
+    include_untracked: bool,
+) -> Result<WorktreeDiffReport> {
+    let wt_canon = ensure_valid_git_worktree(worktree_path)?;
+    let wt_str = wt_canon.display().to_string();
+    let branch = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&current_worktree_branch(
+        &wt_canon,
+    )));
+
+    let validated_base = match base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(validate_git_ref(r)?),
+        None => None,
+    };
+
+    let has_head = Command::new("git")
+        .current_dir(&wt_canon)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    let eff_base = if let Some(ref b) = validated_base {
+        b.clone()
+    } else if has_head {
+        "HEAD".to_string()
+    } else {
+        "(unborn)".to_string()
+    };
+
+    // Collect changed tracked files (status + path)
+    let mut tracked_entries: Vec<(String, String)> = Vec::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+
+    fn parse_diff_name_status_z(
+        stdout: &[u8],
+        tracked_entries: &mut Vec<(String, String)>,
+        seen_paths: &mut HashSet<String>,
+    ) {
+        let mut iter = stdout.split(|&b| b == 0);
+        while let Some(st_bytes) = iter.next() {
+            if st_bytes.is_empty() {
+                continue;
+            }
+            let st_str = String::from_utf8_lossy(st_bytes);
+            let st_char = st_str.chars().next().unwrap_or('M');
+            let status = match st_char {
+                'A' => "A",
+                'D' => "D",
+                'R' => "R",
+                _ => "M",
+            }
+            .to_string();
+            let path = if st_char == 'R' || st_char == 'C' {
+                let _old = iter.next();
+                let Some(new_bytes) = iter.next() else {
+                    break;
+                };
+                String::from_utf8_lossy(new_bytes).into_owned()
+            } else {
+                let Some(p_bytes) = iter.next() else {
+                    break;
+                };
+                String::from_utf8_lossy(p_bytes).into_owned()
+            };
+            if !path.is_empty() && seen_paths.insert(path.clone()) {
+                tracked_entries.push((status, path));
+            }
+        }
+    }
+
+    if validated_base.is_some() || has_head {
+        let ns_out = Command::new("git")
+            .current_dir(&wt_canon)
+            .args([
+                "diff",
+                "--name-status",
+                "-M",
+                "-z",
+                &eff_base,
+                "--",
+            ])
+            .output()?;
+        if !ns_out.status.success() {
+            return Err(CageError::Command(format!(
+                "读取工作区 diff 列表失败：{}",
+                String::from_utf8_lossy(&ns_out.stderr).trim()
+            )));
+        }
+        parse_diff_name_status_z(&ns_out.stdout, &mut tracked_entries, &mut seen_paths);
+    } else {
+        for extra_flag in [Some("--cached"), None] {
+            let mut args = vec!["diff"];
+            if let Some(f) = extra_flag {
+                args.push(f);
+            }
+            args.extend(["--name-status", "-M", "-z", "--"]);
+            let ns_out = Command::new("git").current_dir(&wt_canon).args(&args).output()?;
+            if ns_out.status.success() {
+                parse_diff_name_status_z(&ns_out.stdout, &mut tracked_entries, &mut seen_paths);
+            }
+        }
+    }
+
+    let mut untracked_files: Vec<String> = Vec::new();
+    if include_untracked {
+        let u_out = Command::new("git")
+            .current_dir(&wt_canon)
+            .args([
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ])
+            .output()?;
+        if u_out.status.success() {
+            for p_bytes in u_out.stdout.split(|&b| b == 0) {
+                if p_bytes.is_empty() {
+                    continue;
+                }
+                let p = String::from_utf8_lossy(p_bytes).into_owned();
+                if !p.is_empty() && seen_paths.insert(p.clone()) {
+                    untracked_files.push(p);
+                }
+            }
+        }
+    }
+
+    let changed_paths: Vec<String> = tracked_entries.iter().map(|(_, p)| p.clone()).collect();
+    let total_files = tracked_entries.len() + untracked_files.len();
+
+    let mut files: Vec<WorktreeDiffFile> = Vec::new();
+    let mut total_additions = 0usize;
+    let mut total_deletions = 0usize;
+    let mut total_bytes = 0usize;
+    let mut truncated_total = false;
+
+    for (status, rel_path) in tracked_entries.into_iter().take(MAX_DIFF_FILES) {
+        let mut raw_patch = String::new();
+        if validated_base.is_some() || has_head {
+            let out = Command::new("git")
+                .current_dir(&wt_canon)
+                .args([
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    &eff_base,
+                    "--",
+                    &rel_path,
+                ])
+                .output()?;
+            raw_patch = String::from_utf8_lossy(&out.stdout).into_owned();
+        } else {
+            let out_cached = Command::new("git")
+                .current_dir(&wt_canon)
+                .args([
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--cached",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    "--",
+                    &rel_path,
+                ])
+                .output()?;
+            let out_wt = Command::new("git")
+                .current_dir(&wt_canon)
+                .args([
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "-M",
+                    "--",
+                    &rel_path,
+                ])
+                .output()?;
+            raw_patch.push_str(&String::from_utf8_lossy(&out_cached.stdout));
+            raw_patch.push_str(&String::from_utf8_lossy(&out_wt.stdout));
+        }
+
+        let is_binary = raw_patch.contains("\nBinary files ")
+            || raw_patch.starts_with("Binary files ")
+            || raw_patch.contains("\nGIT binary patch")
+            || raw_patch.as_bytes()[..raw_patch.len().min(8192)].contains(&0);
+
+        let display_path = sanitize_diff_text(&rel_path);
+        if is_binary {
+            files.push(WorktreeDiffFile {
+                path: display_path,
+                status,
+                additions: 0,
+                deletions: 0,
+                is_binary: true,
+                truncated: false,
+                patch: String::new(),
+            });
+            continue;
+        }
+
+        let clean = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&raw_patch));
+        let (add, del) = count_patch_add_del(&clean);
+        total_additions += add;
+        total_deletions += del;
+
+        let remaining = MAX_DIFF_TOTAL_BYTES.saturating_sub(total_bytes);
+        let cap = MAX_DIFF_FILE_BYTES.min(remaining);
+        let (patch, mut truncated) = truncate_utf8_bytes(&clean, cap);
+        if clean.len() > remaining {
+            truncated_total = true;
+            truncated = true;
+        }
+        total_bytes = total_bytes.saturating_add(patch.len());
+
+        files.push(WorktreeDiffFile {
+            path: display_path,
+            status,
+            additions: add,
+            deletions: del,
+            is_binary: false,
+            truncated,
+            patch,
+        });
+    }
+
+    let remaining_slots = MAX_DIFF_FILES.saturating_sub(files.len());
+    for rel_path in untracked_files.iter().take(remaining_slots) {
+        let full = wt_canon.join(rel_path);
+        let Ok(meta) = fs::symlink_metadata(&full) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let display_path = sanitize_diff_text(rel_path);
+        const MAX_UNTRACKED_READ: u64 = 256 * 1024;
+        let file_exceeded_cap = meta.len() > MAX_UNTRACKED_READ;
+        let mut bytes = Vec::with_capacity(meta.len().min(MAX_UNTRACKED_READ) as usize);
+        if let Ok(f) = fs::File::open(&full) {
+            use std::io::Read;
+            let _ = f.take(MAX_UNTRACKED_READ).read_to_end(&mut bytes);
+        }
+        let is_binary = bytes[..bytes.len().min(8192)].contains(&0);
+        if is_binary {
+            files.push(WorktreeDiffFile {
+                path: display_path,
+                status: "U".into(),
+                additions: 0,
+                deletions: 0,
+                is_binary: true,
+                truncated: false,
+                patch: String::new(),
+            });
+            continue;
+        }
+        let text =
+            crate::guard::redact_secrets_in_text(&sanitize_diff_text(&String::from_utf8_lossy(&bytes)));
+        let lines: Vec<&str> = text.lines().collect();
+        let line_count = lines.len().max(1);
+        total_additions += lines.len();
+
+        let header_path = crate::guard::redact_secrets_in_text(&display_path);
+        let mut synth = format!(
+            "--- /dev/null\n+++ b/{header_path}\n@@ -0,0 +1,{line_count} @@\n"
+        );
+        for l in &lines {
+            synth.push('+');
+            synth.push_str(l);
+            synth.push('\n');
+        }
+        let remaining = MAX_DIFF_TOTAL_BYTES.saturating_sub(total_bytes);
+        let cap = MAX_DIFF_FILE_BYTES.min(remaining);
+        let (patch, mut truncated) = truncate_utf8_bytes(&synth, cap);
+        if file_exceeded_cap || synth.len() > remaining {
+            truncated_total = true;
+            truncated = true;
+        }
+        total_bytes = total_bytes.saturating_add(patch.len());
+
+        files.push(WorktreeDiffFile {
+            path: display_path,
+            status: "U".into(),
+            additions: lines.len(),
+            deletions: 0,
+            is_binary: false,
+            truncated,
+            patch,
+        });
+    }
+
+    if total_files > MAX_DIFF_FILES {
+        truncated_total = true;
+    }
+
+    let mut secret_scan = crate::git_gate::scan_working_tree_secrets(
+        &wt_canon,
+        validated_base.as_deref(),
+        &changed_paths,
+        &untracked_files,
+    )?;
+    secret_scan.repo_path = crate::guard::redact_secrets_in_text(&secret_scan.repo_path);
+    secret_scan.mode = crate::guard::redact_secrets_in_text(&secret_scan.mode);
+    for finding in &mut secret_scan.findings {
+        finding.file = crate::guard::redact_secrets_in_text(&finding.file);
+    }
+
+    let mut diff_impact = crate::memory_graph::analyze_git_diff_impact_with_options(
+        &wt_str,
+        validated_base.as_deref(),
+        false,
+    )
+    .ok();
+    if let Some(ref mut impact) = diff_impact {
+        impact.base_ref = crate::guard::redact_secrets_in_text(&impact.base_ref);
+        impact.risk_summary = crate::guard::redact_secrets_in_text(&impact.risk_summary);
+        for rf in &mut impact.related_facts {
+            rf.title = crate::guard::redact_secrets_in_text(&rf.title);
+            rf.source_label = crate::guard::redact_secrets_in_text(&rf.source_label);
+        }
+        for hint in &mut impact.stale_doc_hints {
+            hint.doc_path = crate::guard::redact_secrets_in_text(&hint.doc_path);
+            hint.reason = crate::guard::redact_secrets_in_text(&hint.reason);
+        }
+    }
+
+    let eff_base = crate::guard::redact_secrets_in_text(&sanitize_diff_text(&eff_base));
+
+    Ok(WorktreeDiffReport {
+        worktree_path: wt_str,
+        branch,
+        base_ref: eff_base,
+        total_files,
+        total_additions,
+        total_deletions,
+        truncated_total,
+        files,
+        secret_scan,
+        diff_impact,
+    })
+}
+

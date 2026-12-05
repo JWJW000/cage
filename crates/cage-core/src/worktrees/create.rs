@@ -1,0 +1,376 @@
+use super::*;
+use super::diff::{ensure_valid_git_worktree, validate_git_ref};
+use super::ops::{path_enters_git_metadata, validate_worktree_relative_path};
+
+// ---------------------------------------------------------------------------
+// W4-F2: Isolated Worktree Provisioning
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeCreateOptions {
+    pub repo_path: String,
+    pub branch: String,
+    pub base_ref: Option<String>,
+    pub copy_env: bool,
+    pub allocate_port: bool,
+    pub link_deps: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeCreateResult {
+    pub ok: bool,
+    pub repo_path: String,
+    pub worktree_path: String,
+    pub branch: String,
+    pub copied_env_files: Vec<String>,
+    pub linked_deps: Vec<String>,
+    pub allocated_port: Option<u16>,
+    pub repo_trust: crate::skills_guard::RepoTrustReport,
+    #[serde(default)]
+    pub launched_terminal: Option<String>,
+    pub message: String,
+}
+
+static BRANCH_SLUG_RE: OnceLock<Regex> = OnceLock::new();
+
+pub(super) fn validate_branch_slug(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 120 {
+        return Err(CageError::SafetyBlocked(
+            "分支名称不能为空且长度不能超过 120 字符".into(),
+        ));
+    }
+    let re = BRANCH_SLUG_RE.get_or_init(|| {
+        Regex::new(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$").expect("valid branch slug regex")
+    });
+    if !re.is_match(trimmed)
+        || trimmed.contains("..")
+        || trimmed.contains("//")
+        || trimmed.contains("@{")
+        || trimmed.ends_with(".lock")
+        || trimmed.ends_with('/')
+        || trimmed.ends_with('.')
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "非法的分支名称：`{trimmed}`"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn ensure_git_info_exclude(common_dir: &Path, entries: &[&str]) -> Result<()> {
+    let info_dir = common_dir.join("info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    let mut existing = fs::read_to_string(&exclude_path).unwrap_or_default();
+    let existing_lines: HashSet<String> = existing
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut changed = false;
+    for entry in entries {
+        if !existing_lines.contains(*entry) {
+            if !existing.is_empty() && !existing.ends_with('\n') {
+                existing.push('\n');
+            }
+            existing.push_str(entry);
+            existing.push('\n');
+            changed = true;
+        }
+    }
+    if changed {
+        fs::write(&exclude_path, existing)?;
+    }
+    Ok(())
+}
+
+fn collect_worktreeinclude_candidates(main_repo: &Path) -> Vec<String> {
+    let mut out = vec![
+        ".env".to_string(),
+        ".env.local".to_string(),
+        ".envrc".to_string(),
+    ];
+    let inc_path = main_repo.join(".worktreeinclude");
+    let Ok(raw) = fs::read_to_string(&inc_path) else {
+        return out;
+    };
+    for line in raw.lines() {
+        let pat = line.trim().trim_start_matches("./");
+        if pat.is_empty()
+            || pat.starts_with('#')
+            || pat.starts_with('/')
+            || pat.starts_with('-')
+            || pat.contains("..")
+            || pat.chars().any(|c| c.is_control())
+        {
+            continue;
+        }
+        if !pat.contains('*') {
+            if !out.contains(&pat.to_string()) {
+                out.push(pat.to_string());
+            }
+            continue;
+        }
+        // Simple wildcard support inside root or subdirectory (e.g. `.env.*` or `config/*.local.json`)
+        let pat_path = Path::new(pat);
+        let (dir_rel, file_pat) = match (pat_path.parent(), pat_path.file_name()) {
+            (Some(p), Some(f)) => (p, f.to_string_lossy().to_string()),
+            _ => continue,
+        };
+        let search_dir = if dir_rel.as_os_str().is_empty() {
+            main_repo.to_path_buf()
+        } else {
+            main_repo.join(dir_rel)
+        };
+        let Ok(rd) = fs::read_dir(&search_dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let matches = if let Some((prefix, suffix)) = file_pat.split_once('*') {
+                fname.starts_with(prefix) && fname.ends_with(suffix)
+            } else {
+                fname == file_pat
+            };
+            if matches {
+                let rel = if dir_rel.as_os_str().is_empty() {
+                    fname
+                } else {
+                    format!("{}/{}", dir_rel.display(), fname)
+                };
+                if !out.contains(&rel) {
+                    out.push(rel);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn allocate_free_ephemeral_port() -> Option<u16> {
+    let used: HashSet<u16> = scan_ports(false)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.port)
+        .collect();
+    for port in (3001..=3999).chain(8001..=8999) {
+        if used.contains(&port) {
+            continue;
+        }
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            return Some(port);
+        }
+    }
+    None
+}
+
+pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCreateResult> {
+    let repo_canon = ensure_valid_git_worktree(&opts.repo_path)?;
+    let branch = validate_branch_slug(&opts.branch)?;
+    let base_ref = match opts.base_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(validate_git_ref(r)?),
+        None => None,
+    };
+
+    let common_dir = git_common_dir(&repo_canon)
+        .ok_or_else(|| CageError::NotFound("无法解析 Git common dir".into()))?;
+    let porcelain = list_porcelain_worktrees(&repo_canon);
+    let main_repo = porcelain
+        .first()
+        .map(|w| w.path.clone())
+        .unwrap_or_else(|| repo_canon.clone());
+    let main_repo_canon = fs::canonicalize(&main_repo).unwrap_or(main_repo);
+
+    let slug = branch.replace('/', "-");
+    if slug.is_empty() || slug.contains("..") {
+        return Err(CageError::SafetyBlocked("非法的 worktree 目录名".into()));
+    }
+
+    let wt_root = main_repo_canon.join(".worktrees");
+    if let Ok(meta) = fs::symlink_metadata(&wt_root) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CageError::SafetyBlocked(format!(
+                "`.worktrees` 必须是普通目录（禁止符号链接）：{}",
+                wt_root.display()
+            )));
+        }
+    }
+    let wt_path = wt_root.join(&slug);
+    if let Ok(meta) = fs::symlink_metadata(&wt_path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(CageError::SafetyBlocked(format!(
+                "目标工作区路径已存在且非空目录：{}",
+                wt_path.display()
+            )));
+        }
+        let non_empty = fs::read_dir(&wt_path)
+            .map(|mut rd| rd.next().is_some())
+            .unwrap_or(true);
+        if non_empty {
+            return Err(CageError::SafetyBlocked(format!(
+                "目标工作区目录非空，拒绝覆盖：{}",
+                wt_path.display()
+            )));
+        }
+    }
+
+    fs::create_dir_all(&wt_root)?;
+
+    let branch_exists = Command::new("git")
+        .current_dir(&main_repo_canon)
+        .args(["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    let wt_path_str = wt_path.display().to_string();
+    let add_out = if branch_exists {
+        Command::new("git")
+            .current_dir(&main_repo_canon)
+            .args(["worktree", "add", "--", &wt_path_str, &branch])
+            .output()?
+    } else if let Some(ref b_ref) = base_ref {
+        Command::new("git")
+            .current_dir(&main_repo_canon)
+            .args(["worktree", "add", "-b", &branch, "--", &wt_path_str, b_ref])
+            .output()?
+    } else {
+        Command::new("git")
+            .current_dir(&main_repo_canon)
+            .args(["worktree", "add", "-b", &branch, "--", &wt_path_str])
+            .output()?
+    };
+
+    if !add_out.status.success() {
+        return Err(CageError::Command(format!(
+            "创建隔离工作区失败：{}",
+            String::from_utf8_lossy(&add_out.stderr).trim()
+        )));
+    }
+
+    let wt_canon = fs::canonicalize(&wt_path)?;
+    if !wt_canon.starts_with(&main_repo_canon) {
+        return Err(CageError::SafetyBlocked(format!(
+            "隔离工作区路径越界：{}",
+            wt_canon.display()
+        )));
+    }
+    ensure_git_info_exclude(&common_dir, &[".worktrees/", ".env.cage.local"])?;
+
+    let mut copied_env_files: Vec<String> = Vec::new();
+    if opts.copy_env {
+        for rel in collect_worktreeinclude_candidates(&main_repo_canon) {
+            if let Ok(clean_rel) = validate_worktree_relative_path(&main_repo_canon, &rel) {
+                let src = main_repo_canon.join(&clean_rel);
+                let Ok(src_meta) = fs::symlink_metadata(&src) else {
+                    continue;
+                };
+                if src_meta.file_type().is_symlink() || !src_meta.is_file() {
+                    continue;
+                }
+                let Ok(src_canon) = fs::canonicalize(&src) else {
+                    continue;
+                };
+                if !src_canon.starts_with(&main_repo_canon) {
+                    continue;
+                }
+                let Ok(dst_clean_rel) = validate_worktree_relative_path(&wt_canon, &clean_rel) else {
+                    continue;
+                };
+                let dst = wt_canon.join(&dst_clean_rel);
+                if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+                    continue;
+                }
+                if let Some(parent) = dst.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&src_canon, &dst)?;
+                #[cfg(unix)]
+                {
+                    let fname = Path::new(&dst_clean_rel)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    if fname.starts_with(".env") {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                    }
+                }
+                copied_env_files.push(dst_clean_rel);
+            }
+        }
+    }
+
+    let mut allocated_port = None;
+    if opts.allocate_port {
+        if let Some(port) = allocate_free_ephemeral_port() {
+            let env_cage = wt_canon.join(".env.cage.local");
+            if !env_cage.exists() && fs::symlink_metadata(&env_cage).is_err() {
+                use std::io::Write;
+                #[cfg(unix)]
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut fopts = fs::OpenOptions::new();
+                fopts.create_new(true).write(true);
+                #[cfg(unix)]
+                fopts.mode(0o600);
+                let mut f = fopts.open(&env_cage)?;
+                writeln!(f, "PORT={port}")?;
+            }
+            allocated_port = Some(port);
+        }
+    }
+
+    let mut linked_deps: Vec<String> = Vec::new();
+    if opts.link_deps {
+        for dep in ["node_modules", ".venv", "target"] {
+            let src = main_repo_canon.join(dep);
+            let dst = wt_canon.join(dep);
+            let Ok(src_meta) = fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+                continue;
+            }
+            let Ok(src_canon) = fs::canonicalize(&src) else {
+                continue;
+            };
+            if !src_canon.starts_with(&main_repo_canon)
+                || path_enters_git_metadata(&main_repo_canon, &src_canon)
+            {
+                continue;
+            }
+            if !dst.exists() && fs::symlink_metadata(&dst).is_err() {
+                #[cfg(unix)]
+                {
+                    if std::os::unix::fs::symlink(&src_canon, &dst).is_ok() {
+                        linked_deps.push(dep.to_string());
+                    }
+                }
+            }
+        }
+        if !linked_deps.is_empty() {
+            let dep_refs: Vec<&str> = linked_deps.iter().map(String::as_str).collect();
+            let _ = ensure_git_info_exclude(&common_dir, &dep_refs);
+        }
+    }
+
+    let wt_canon_str = wt_canon.display().to_string();
+    let repo_trust = crate::skills_guard::audit_repo_trust(&wt_canon_str)?;
+
+    Ok(WorktreeCreateResult {
+        ok: true,
+        repo_path: main_repo_canon.display().to_string(),
+        worktree_path: wt_canon_str.clone(),
+        branch: branch.clone(),
+        copied_env_files,
+        linked_deps,
+        allocated_port,
+        repo_trust,
+        launched_terminal: None,
+        message: format!("已创建隔离工作区 `{branch}` ({wt_canon_str})"),
+    })
+}
+

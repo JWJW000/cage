@@ -1,0 +1,543 @@
+use super::*;
+
+
+#[test]
+fn detects_nested_worktree_sessions_file_collisions_missing_env_and_safe_prune() {
+    let base = std::env::temp_dir().join(format!("cage_wt_radar_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let main_repo = base.join("app");
+    let nested_wt = main_repo.join(".claude/worktrees/feat-auth");
+    let clean_wt = base.join("app-clean-wt");
+    fs::create_dir_all(main_repo.join("src")).unwrap();
+
+    let git = |dir: &Path, args: &[&str]| {
+        let st = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} in {} failed", dir.display());
+    };
+    git(&main_repo, &["init", "-q", "-b", "main"]);
+    git(&main_repo, &["config", "user.email", "test@cage.local"]);
+    git(&main_repo, &["config", "user.name", "Cage Test"]);
+    fs::write(main_repo.join("src/auth.rs"), "pub fn login() {}\n").unwrap();
+    fs::write(main_repo.join(".gitignore"), ".env\n.claude/\n").unwrap();
+    fs::write(main_repo.join(".env"), "PORT=3000\n").unwrap();
+    git(&main_repo, &["add", "src/auth.rs", ".gitignore"]);
+    git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+    git(
+        &main_repo,
+        &["worktree", "add", "-q", "-b", "feat/auth", &nested_wt.display().to_string()],
+    );
+    git(
+        &main_repo,
+        &["worktree", "add", "-q", "-b", "chore/merged", &clean_wt.display().to_string()],
+    );
+
+    // Both main_repo and nested_wt modify `src/auth.rs` simultaneously!
+    fs::write(main_repo.join("src/auth.rs"), "pub fn login() { /* main */ }\n").unwrap();
+    fs::write(nested_wt.join("src/auth.rs"), "pub fn login() { /* wt */ }\n").unwrap();
+
+    let now = Utc::now();
+    let make_sess = |id: &str, agent: &str, path: &Path, pid: u32| LiveAgentSession {
+        id: id.into(),
+        agent_id: agent.into(),
+        agent_name: agent.into(),
+        project_name: "app".into(),
+        project_path: path.display().to_string(),
+        state: "working".into(),
+        model: None,
+        last_tool: Some("Edit".into()),
+        git_branch: None,
+        attention_message: None,
+        last_activity_at: now.to_rfc3339(),
+        active_duration_secs: 30,
+        idle_secs: 5,
+        turns: 2,
+        context_tokens: 1000,
+        context_limit_tokens: 200_000,
+        context_pct: 1,
+        pid: Some(pid),
+        memory_bytes: 0,
+        session_cost_usd: 0.1,
+        cache_hit_pct: 80,
+        transcript_path: None,
+    };
+    let sessions = vec![
+        make_sess("s1", "Claude Code", &main_repo, 11111),
+        make_sess("s2", "Codex CLI", &nested_wt, 22222),
+    ];
+
+    // Passing both main_repo and nested_wt must deduplicate to 1 repo with 3 worktrees!
+    let report = scan_worktrees_from_inputs(
+        &[main_repo.clone(), nested_wt.clone()],
+        &sessions,
+        &[],
+        false,
+        now,
+    );
+    assert_eq!(report.total_repos, 1);
+    assert_eq!(report.multi_worktree_repos, 1);
+    assert_eq!(report.total_worktrees, 3);
+    assert_eq!(report.critical_collisions, 1);
+    assert_eq!(report.collisions[0].file_path, "src/auth.rs");
+    assert_eq!(report.collisions[0].severity, "critical");
+
+    // Verify nested worktree session was matched to nested_wt (NOT main_repo!) via longest prefix
+    let repo = &report.repos[0];
+    let main_wt_item = repo.worktrees.iter().find(|w| w.is_main).unwrap();
+    let nested_wt_item = repo
+        .worktrees
+        .iter()
+        .find(|w| w.branch == "feat/auth")
+        .unwrap();
+    let clean_wt_item = repo
+        .worktrees
+        .iter()
+        .find(|w| w.branch == "chore/merged")
+        .unwrap();
+    assert_eq!(main_wt_item.active_sessions.len(), 1);
+    assert_eq!(main_wt_item.active_sessions[0].agent_name, "Claude Code");
+    assert_eq!(nested_wt_item.active_sessions.len(), 1);
+    assert_eq!(nested_wt_item.active_sessions[0].agent_name, "Codex CLI");
+    assert!(nested_wt_item.missing_env_files.contains(&".env".to_string()));
+    assert!(!nested_wt_item.safe_to_prune);
+    assert!(clean_wt_item.safe_to_prune && clean_wt_item.is_merged);
+
+    // Safe prune: refuses main_repo and dirty nested_wt; succeeds on clean merged worktree
+    assert!(prune_worktree(&main_repo.display().to_string(), true, true).is_err());
+    assert!(prune_worktree(&nested_wt.display().to_string(), false, true).is_err());
+    let dry = prune_worktree(&clean_wt.display().to_string(), false, true).unwrap();
+    assert!(dry.ok && dry.dry_run);
+    let real = prune_worktree(&clean_wt.display().to_string(), false, false).unwrap();
+    assert!(real.ok && !real.dry_run);
+    assert!(!clean_wt.exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn w4_f1_inspect_commit_gate_and_safe_discard_worktree() {
+    let base = std::env::temp_dir().join(format!("cage_wt_f1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |args: &[&str]| {
+        let st = Command::new("git").current_dir(&repo).args(args).status().unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@cage.local"]);
+    git(&["config", "user.name", "Cage Test"]);
+    fs::write(repo.join("README.md"), "# Test Repo\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Reject invalid base_ref
+    assert!(inspect_worktree_diff(&repo.display().to_string(), Some("-exec=evil"), true).is_err());
+    assert!(inspect_worktree_diff(&repo.display().to_string(), Some("a..b"), true).is_err());
+
+    // Modify tracked file with ANSI escape in content? Wait: ANSI in diff output, plus untracked secret
+    let fake_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
+    fs::write(repo.join("README.md"), "# Test Repo\n\x1b[31mred\x1b[0m\n").unwrap();
+    fs::write(repo.join("secret.txt"), format!("KEY={fake_ant}\n")).unwrap();
+    fs::write(repo.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
+
+    let diff = inspect_worktree_diff(&repo.display().to_string(), None, true).unwrap();
+    assert_eq!(diff.branch, "main");
+    assert_eq!(diff.total_files, 3);
+    assert!(diff.diff_impact.is_none()); // docs-only repo has no parsed code graph -> None
+    assert!(!diff.secret_scan.findings.is_empty());
+    let secret_file = diff.files.iter().find(|f| f.path == "secret.txt").unwrap();
+    assert!(
+        !secret_file.patch.contains(&fake_ant),
+        "inspect_worktree_diff must redact secrets inside file.patch: {}",
+        secret_file.patch
+    );
+    let readme = diff.files.iter().find(|f| f.path == "README.md").unwrap();
+    assert!(!readme.patch.contains('\x1b'));
+    let bin = diff.files.iter().find(|f| f.path == "bin.dat").unwrap();
+    assert!(bin.is_binary);
+
+    // Commit must be blocked by pre-commit gate (secret in secret.txt)
+    let blocked = commit_worktree(&repo.display().to_string(), "add secret", true, false).unwrap();
+    assert!(!blocked.ok);
+    assert!(blocked.commit_sha.is_none());
+    assert!(!blocked.gate_report.passed);
+
+    // Empty commit message rejected
+    assert!(commit_worktree(&repo.display().to_string(), "   ", false, false).is_err());
+
+    // Discard dry-run makes zero disk writes; rejects traversal / .git / abs paths
+    assert!(discard_worktree_changes(&repo.display().to_string(), &["../escape".into()], true).is_err());
+    assert!(discard_worktree_changes(&repo.display().to_string(), &[".git/config".into()], true).is_err());
+    assert!(discard_worktree_changes(&repo.display().to_string(), &["/etc/passwd".into()], true).is_err());
+
+    #[cfg(unix)]
+    {
+        let outside_dir = base.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("target.txt"), "keep").unwrap();
+        std::os::unix::fs::symlink(&outside_dir, repo.join("sym_dir")).unwrap();
+        assert!(
+            discard_worktree_changes(&repo.display().to_string(), &["sym_dir/target.txt".into()], false)
+                .is_err()
+        );
+        // SEC-08 regression: trailing slash on symlink-to-dir must also be rejected and leave outside_dir intact
+        assert!(
+            discard_worktree_changes(&repo.display().to_string(), &["sym_dir/".into()], false)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(outside_dir.join("target.txt")).unwrap(), "keep");
+        let _ = fs::remove_file(repo.join("sym_dir"));
+
+        // SEC-08 regression: symlink pointing to `.git` must NOT allow mutating `.git/config`
+        std::os::unix::fs::symlink(repo.join(".git"), repo.join("sym_git")).unwrap();
+        let git_cfg_before = fs::read_to_string(repo.join(".git/config")).unwrap();
+        assert!(
+            discard_worktree_changes(&repo.display().to_string(), &["sym_git/config".into()], false)
+                .is_err()
+        );
+        assert!(
+            discard_worktree_changes(&repo.display().to_string(), &["sym_git/hooks/pre-commit".into()], false)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(repo.join(".git/config")).unwrap(), git_cfg_before);
+        // Unlinking the rogue symlink itself via `files = &[]` removes `sym_git` without touching `.git/config`
+        let unlink_res = discard_worktree_changes(&repo.display().to_string(), &["sym_git".into()], false).unwrap();
+        assert!(unlink_res.ok);
+        assert!(fs::symlink_metadata(repo.join("sym_git")).is_err());
+        assert_eq!(fs::read_to_string(repo.join(".git/config")).unwrap(), git_cfg_before);
+    }
+
+    let dry = discard_worktree_changes(&repo.display().to_string(), &[], true).unwrap();
+    assert!(dry.ok && dry.dry_run);
+    assert!(repo.join("secret.txt").is_file());
+
+    // Real discard restores README.md and removes secret.txt (staged-new) and bin.dat
+    let real = discard_worktree_changes(&repo.display().to_string(), &[], false).unwrap();
+    assert!(real.ok && !real.dry_run);
+    assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "# Test Repo\n");
+    assert!(!repo.join("secret.txt").exists());
+    assert!(!repo.join("bin.dat").exists());
+
+    // Clean commit with special quotes in message (Command::arg)
+    fs::write(repo.join("README.md"), "# Updated\n").unwrap();
+    let ok_commit = commit_worktree(
+        &repo.display().to_string(),
+        "feat: quote \"safe\" 'test'",
+        true,
+        false,
+    )
+    .unwrap();
+    assert!(ok_commit.ok);
+    assert!(ok_commit.commit_sha.is_some());
+
+    // Bypass gate commits cleanly when explicitly requested
+    fs::write(repo.join("bypass_note.txt"), format!("KEY={fake_ant}\n")).unwrap();
+    let bypassed =
+        commit_worktree(&repo.display().to_string(), "bypass test", true, true).unwrap();
+    assert!(bypassed.ok);
+    assert!(bypassed.commit_sha.is_some());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn w4_f2_create_agent_worktree_validates_slug_copies_env_and_allocates_port() {
+    let base = std::env::temp_dir().join(format!("cage_wt_f2_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let outside = base.join("outside_secret");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(&outside, "OUTSIDE=1\n").unwrap();
+
+    let git = |args: &[&str]| {
+        let st = Command::new("git").current_dir(&repo).args(args).status().unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@cage.local"]);
+    git(&["config", "user.name", "Cage Test"]);
+    fs::write(repo.join("app.txt"), "hello\n").unwrap();
+    fs::write(repo.join(".env"), "API_URL=http://localhost:3000\n").unwrap();
+    fs::write(repo.join(".worktreeinclude"), ".env\nconfig/*.local\n../outside_secret\n").unwrap();
+    fs::create_dir_all(repo.join("config")).unwrap();
+    fs::write(repo.join("config/dev.local"), "DEV=1\n").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, repo.join(".env.local")).unwrap();
+    }
+    git(&["add", "app.txt"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // Invalid branch slugs rejected
+    for bad in ["", "-bad", "feat..auth", "feat//auth", "feat;rm", "feat.lock", "feat/"] {
+        let res = create_agent_worktree(&WorktreeCreateOptions {
+            repo_path: repo.display().to_string(),
+            branch: bad.into(),
+            ..Default::default()
+        });
+        assert!(res.is_err(), "branch `{bad}` should be rejected");
+    }
+
+    let created = create_agent_worktree(&WorktreeCreateOptions {
+        repo_path: repo.display().to_string(),
+        branch: "feat/agent-one".into(),
+        base_ref: None,
+        copy_env: true,
+        allocate_port: true,
+        link_deps: false,
+    })
+    .unwrap();
+
+    assert!(created.ok);
+    let wt = PathBuf::from(&created.worktree_path);
+    assert!(wt.ends_with(".worktrees/feat-agent-one"));
+    assert!(created.copied_env_files.contains(&".env".to_string()));
+    assert!(created.copied_env_files.contains(&"config/dev.local".to_string()));
+    // Escaping symlink .env.local must NOT be copied!
+    assert!(!created.copied_env_files.contains(&".env.local".to_string()));
+    assert!(!wt.join(".env.local").exists());
+    assert!(created.allocated_port.is_some());
+    let env_cage = fs::read_to_string(wt.join(".env.cage.local")).unwrap();
+    assert!(env_cage.starts_with("PORT="));
+
+    // .git/info/exclude must contain .worktrees/ and .env.cage.local
+    let exclude = fs::read_to_string(repo.join(".git/info/exclude")).unwrap();
+    assert!(exclude.contains(".worktrees/"));
+    assert!(exclude.contains(".env.cage.local"));
+
+    // Re-creating non-empty target directory fails
+    let dup = create_agent_worktree(&WorktreeCreateOptions {
+        repo_path: repo.display().to_string(),
+        branch: "feat/agent-one".into(),
+        ..Default::default()
+    });
+    assert!(dup.is_err());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn w4_f1_discard_restores_git_rm_and_git_mv_and_diff_handles_control_char_filenames() {
+    let base = std::env::temp_dir().join(format!("cage_wt_f1_reg_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(&repo).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@cage.local"]);
+    git(&["config", "user.name", "Cage Test"]);
+    fs::write(repo.join("note.txt"), "original note\n").unwrap();
+    let evil_name = "evil_\x1b[31mred\x1b[0m.txt";
+    fs::write(repo.join(evil_name), "line1\n").unwrap();
+    git(&["add", "note.txt", evil_name]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    // 1. Staged deletion (`git rm`) -> discard must restore note.txt cleanly
+    git(&["rm", "-q", "note.txt"]);
+    assert!(!repo.join("note.txt").exists());
+    let res_rm = discard_worktree_changes(&repo.display().to_string(), &[], false).unwrap();
+    assert!(res_rm.ok);
+    assert_eq!(fs::read_to_string(repo.join("note.txt")).unwrap(), "original note\n");
+    assert_eq!(git(&["status", "--porcelain"]), "");
+
+    // 2. Rename (`git mv`) -> discard must remove moved.txt and restore note.txt cleanly
+    git(&["mv", "note.txt", "moved.txt"]);
+    let res_mv = discard_worktree_changes(&repo.display().to_string(), &[], false).unwrap();
+    assert!(res_mv.ok);
+    assert!(!repo.join("moved.txt").exists());
+    assert_eq!(fs::read_to_string(repo.join("note.txt")).unwrap(), "original note\n");
+    assert_eq!(git(&["status", "--porcelain"]), "");
+
+    // 3. Control-character filenames (both tracked-modified and untracked) in inspect_worktree_diff
+    fs::write(repo.join(evil_name), "line1\nline2\n").unwrap();
+    let untracked_evil = "untracked_\x1b[32mgreen\x1b[0m.txt";
+    fs::write(repo.join(untracked_evil), "hello\n").unwrap();
+
+    let diff = inspect_worktree_diff(&repo.display().to_string(), None, true).unwrap();
+    assert_eq!(diff.total_files, 2);
+    assert_eq!(diff.files.len(), 2);
+
+    let tracked_f = diff.files.iter().find(|f| f.status == "M").unwrap();
+    assert_eq!(tracked_f.path, "evil_red.txt");
+    assert!(!tracked_f.path.contains('\x1b'));
+    assert!(!tracked_f.patch.contains('\x1b'));
+    assert!(tracked_f.patch.contains("+line2"));
+
+    let untracked_f = diff.files.iter().find(|f| f.status == "U").unwrap();
+    assert_eq!(untracked_f.path, "untracked_green.txt");
+    assert!(!untracked_f.path.contains('\x1b'));
+    assert!(!untracked_f.patch.contains('\x1b'));
+    assert!(untracked_f.patch.contains("+hello"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn create_agent_worktree_rejects_symlinked_worktrees_root() {
+    let base = std::env::temp_dir().join(format!("cage_wt_symroot_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let outside = base.join("outside_wt");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let git = |args: &[&str]| {
+        let out = Command::new("git").current_dir(&repo).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.email", "test@cage.local"]);
+    git(&["config", "user.name", "Cage Test"]);
+    fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-q", "-m", "init"]);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, repo.join(".worktrees")).unwrap();
+        let err = create_agent_worktree(&WorktreeCreateOptions {
+            repo_path: repo.display().to_string(),
+            branch: "feat/evil-sym".into(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(".worktrees"),
+            "expected .worktrees symlink rejection, got: {err}"
+        );
+        assert!(fs::read_dir(&outside).unwrap().next().is_none());
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn phase5_worktree_hardening_toplevel_nested_git_redaction_and_link_deps() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_wt_p5_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let repo = base.join("repo");
+    let outside = base.join("outside_deps");
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "external").unwrap();
+
+    let git_in = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git_in(&repo, &["init", "-q", "-b", "main"]);
+    git_in(&repo, &["config", "user.email", "test@cage.local"]);
+    git_in(&repo, &["config", "user.name", "Cage Test"]);
+    fs::write(repo.join(".gitignore"), "*.env\n").unwrap();
+    fs::write(repo.join("sub/notes.txt"), "committed sub file\n").unwrap();
+    git_in(&repo, &["add", ".gitignore", "sub/notes.txt"]);
+    git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+    // 1. Subdirectory discard must resolve --show-toplevel and NEVER delete committed sub/notes.txt
+    fs::write(repo.join("notes.txt"), "untracked root file\n").unwrap();
+    let res = discard_worktree_changes(&repo.join("sub").display().to_string(), &[], false).unwrap();
+    assert!(res.ok);
+    assert!(
+        repo.join("sub/notes.txt").is_file(),
+        "committed sub/notes.txt must remain intact"
+    );
+    assert!(
+        !repo.join("notes.txt").exists(),
+        "untracked root notes.txt should be discarded"
+    );
+
+    // 2. Discard all must preserve gitignored files inside untracked dir AND nested git repos
+    fs::create_dir_all(repo.join("draft")).unwrap();
+    fs::write(repo.join("draft/temp.txt"), "untracked\n").unwrap();
+    fs::write(repo.join("draft/local.env"), "KEEP_ME=1\n").unwrap();
+
+    let nested = repo.join(".claude/worktrees/agent-wt");
+    fs::create_dir_all(&nested).unwrap();
+    git_in(&nested, &["init", "-q", "-b", "main"]);
+    fs::write(nested.join("work.rs"), "fn important() {}\n").unwrap();
+
+    let disc = discard_worktree_changes(&repo.display().to_string(), &[], false).unwrap();
+    assert!(disc.ok);
+    assert!(!repo.join("draft/temp.txt").exists());
+    assert_eq!(
+        fs::read_to_string(repo.join("draft/local.env")).unwrap(),
+        "KEEP_ME=1\n",
+        "gitignored file inside untracked dir must survive discard"
+    );
+    assert!(
+        nested.join("work.rs").is_file(),
+        "nested git worktree must survive discard all"
+    );
+
+    // Explicit discard of directory containing nested .git must be blocked
+    assert!(
+        discard_worktree_changes(&repo.display().to_string(), &[".claude".into()], false)
+            .is_err()
+    );
+    assert!(nested.join("work.rs").is_file());
+
+    // 3. link_deps must refuse symlinked node_modules pointing outside repo
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, repo.join("node_modules")).unwrap();
+        let created = create_agent_worktree(&WorktreeCreateOptions {
+            repo_path: repo.display().to_string(),
+            branch: "feat/safe-link-deps".into(),
+            copy_env: false,
+            link_deps: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            created.linked_deps.is_empty(),
+            "symlinked node_modules must NOT be linked into agent worktree"
+        );
+        assert!(
+            fs::symlink_metadata(Path::new(&created.worktree_path).join("node_modules"))
+                .is_err()
+        );
+        // Explicit discard of .worktrees must be blocked
+        assert!(
+            discard_worktree_changes(&repo.display().to_string(), &[".worktrees".into()], false)
+                .is_err()
+        );
+    }
+
+    // 4. Truncate-after-redact: secret crossing 64 KB boundary in tracked diff must be redacted
+    let mut big = "a".repeat(65_500);
+    let secret_val = format!("{}{}", "sk-ant-api03-", "BoundarySecret99887766554433221100");
+    big.push('\n');
+    big.push_str(&format!("TOKEN={secret_val}\n"));
+    fs::write(repo.join("sub/notes.txt"), big).unwrap();
+    let diff = inspect_worktree_diff(&repo.display().to_string(), None, true).unwrap();
+    let notes = diff.files.iter().find(|f| f.path == "sub/notes.txt").unwrap();
+    assert!(!notes.patch.contains("BoundarySecret99887766554433221100"));
+
+    let _ = fs::remove_dir_all(&base);
+}

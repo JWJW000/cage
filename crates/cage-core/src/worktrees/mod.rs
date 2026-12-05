@@ -1,0 +1,399 @@
+use crate::memory::discover_project_roots;
+use crate::ports::{scan_ports, PortEntry};
+use crate::sessions::{scan_live_sessions_cached, LiveAgentSession};
+use crate::{CageError, Result};
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeSessionBadge {
+    pub id: String,
+    pub agent_id: String,
+    pub agent_name: String,
+    pub state: String,
+    pub pid: Option<u32>,
+    pub last_tool: Option<String>,
+    pub session_cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreePortBadge {
+    pub port: u16,
+    pub framework: String,
+    pub pid: u32,
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeItem {
+    pub path: String,
+    pub name: String,
+    pub branch: String,
+    pub head_short: String,
+    pub is_main: bool,
+    pub is_detached: bool,
+    pub is_locked: bool,
+    pub is_prunable: bool,
+    pub is_merged: bool,
+    pub is_stale_clean: bool,
+    pub dirty_files: Vec<String>,
+    pub dirty_count: usize,
+    pub missing_env_files: Vec<String>,
+    pub bloat_bytes: u64,
+    pub last_commit_at: Option<String>,
+    pub active_sessions: Vec<WorktreeSessionBadge>,
+    pub active_ports: Vec<WorktreePortBadge>,
+    pub safe_to_prune: bool,
+    pub prune_block_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeCollision {
+    pub repo_name: String,
+    pub repo_common_dir: String,
+    /// "critical" | "high" | "medium"
+    pub severity: String,
+    /// "same_file" | "semantic_dependency"
+    pub kind: String,
+    pub file_path: String,
+    pub related_file_path: Option<String>,
+    pub worktrees: Vec<String>,
+    pub agents: Vec<String>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeRepoGroup {
+    pub repo_name: String,
+    pub common_dir: String,
+    pub main_worktree_path: String,
+    pub worktrees: Vec<WorktreeItem>,
+    pub collisions: Vec<WorktreeCollision>,
+    pub total_bloat_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreeRadarReport {
+    pub generated_at: DateTime<Utc>,
+    pub total_repos: usize,
+    pub multi_worktree_repos: usize,
+    pub total_worktrees: usize,
+    pub collision_count: usize,
+    pub critical_collisions: usize,
+    pub missing_env_count: usize,
+    pub prunable_count: usize,
+    pub total_bloat_bytes: u64,
+    pub repos: Vec<WorktreeRepoGroup>,
+    pub collisions: Vec<WorktreeCollision>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorktreePruneResult {
+    pub ok: bool,
+    pub path: String,
+    pub dry_run: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct ParsedPorcelainWorktree {
+    pub(super) path: PathBuf,
+    head: String,
+    pub(super) branch: String,
+    is_detached: bool,
+    is_bare: bool,
+    is_locked: bool,
+    is_prunable: bool,
+}
+
+pub(super) fn canonical_path_buf(p: &Path) -> PathBuf {
+    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(raw);
+    let abs = if p.is_absolute() { p } else { dir.join(p) };
+    Some(canonical_path_buf(&abs))
+}
+
+pub(super) fn list_porcelain_worktrees(repo_dir: &Path) -> Vec<ParsedPorcelainWorktree> {
+    let Ok(out) = Command::new("git")
+        .current_dir(repo_dir)
+        .args(["-c", "core.quotePath=false", "worktree", "list", "--porcelain"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut items = Vec::new();
+    let mut cur: Option<ParsedPorcelainWorktree> = None;
+
+    for line in text.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            if let Some(item) = cur.take() {
+                if !item.is_bare {
+                    items.push(item);
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("worktree ") {
+            if let Some(item) = cur.take() {
+                if !item.is_bare {
+                    items.push(item);
+                }
+            }
+            cur = Some(ParsedPorcelainWorktree {
+                path: canonical_path_buf(Path::new(rest.trim())),
+                head: String::new(),
+                branch: String::new(),
+                is_detached: false,
+                is_bare: false,
+                is_locked: false,
+                is_prunable: false,
+            });
+        } else if let Some(ref mut item) = cur {
+            if let Some(h) = t.strip_prefix("HEAD ") {
+                item.head = h.trim().to_string();
+            } else if let Some(b) = t.strip_prefix("branch ") {
+                let clean = b
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(b.trim())
+                    .to_string();
+                item.branch = clean;
+            } else if t == "detached" {
+                item.is_detached = true;
+            } else if t == "bare" {
+                item.is_bare = true;
+            } else if t == "locked" || t.starts_with("locked ") {
+                item.is_locked = true;
+            } else if t == "prunable" || t.starts_with("prunable ") {
+                item.is_prunable = true;
+            }
+        }
+    }
+    if let Some(item) = cur.take() {
+        if !item.is_bare {
+            items.push(item);
+        }
+    }
+    items
+}
+
+pub(super) fn parse_porcelain_z(stdout: &[u8], include_rename_old: bool) -> Vec<String> {
+    let mut files = Vec::new();
+    let mut iter = stdout.split(|&b| b == 0);
+    while let Some(rec_bytes) = iter.next() {
+        if rec_bytes.is_empty() {
+            continue;
+        }
+        let rec = String::from_utf8_lossy(rec_bytes);
+        if rec.len() < 4 {
+            continue;
+        }
+        let xy = &rec[..2];
+        let first = rec[3..].trim_start_matches("./").to_string();
+        if !first.is_empty() && !files.contains(&first) {
+            files.push(first);
+        }
+        let is_rename_or_copy = xy.starts_with('R')
+            || xy.starts_with('C')
+            || xy.ends_with('R')
+            || xy.ends_with('C');
+        if is_rename_or_copy {
+            if let Some(old_bytes) = iter.next() {
+                if include_rename_old {
+                    let old_path = String::from_utf8_lossy(old_bytes)
+                        .trim_start_matches("./")
+                        .to_string();
+                    if !old_path.is_empty() && !files.contains(&old_path) {
+                        files.push(old_path);
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+pub(super) fn collect_dirty_files(wt_dir: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .current_dir(wt_dir)
+        .args(["status", "--porcelain=v1", "-z", "-unormal"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_porcelain_z(&out.stdout, false)
+}
+
+pub(super) fn collect_discard_targets(wt_dir: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .current_dir(wt_dir)
+        .args(["status", "--porcelain=v1", "-z", "-uall"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_porcelain_z(&out.stdout, true)
+        .into_iter()
+        .filter(|rel| {
+            let trimmed = rel.trim_end_matches('/');
+            if trimmed == ".worktrees" || trimmed.starts_with(".worktrees/") {
+                return false;
+            }
+            let full = wt_dir.join(trimmed);
+            if let Ok(meta) = fs::symlink_metadata(&full) {
+                if !meta.file_type().is_symlink()
+                    && meta.is_dir()
+                    && contains_nested_git_metadata(&full)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect()
+}
+
+pub(super) fn contains_nested_git_metadata(dir: &Path) -> bool {
+    for entry in walkdir::WalkDir::new(dir).follow_links(false).into_iter().flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name == ".git" || name == ".worktrees" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn detect_default_branch(main_dir: &Path) -> Option<String> {
+    for cand in ["main", "master"] {
+        let ok = Command::new("git")
+            .current_dir(main_dir)
+            .args(["rev-parse", "--verify", "--quiet", cand])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if ok {
+            return Some(cand.into());
+        }
+    }
+    None
+}
+
+pub(super) fn is_head_merged_into(wt_dir: &Path, default_branch: &str) -> bool {
+    Command::new("git")
+        .current_dir(wt_dir)
+        .args(["merge-base", "--is-ancestor", "HEAD", default_branch])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+pub(super) fn last_commit_epoch(wt_dir: &Path) -> Option<i64> {
+    let out = Command::new("git")
+        .current_dir(wt_dir)
+        .args(["log", "-1", "--format=%ct"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<i64>().ok()
+}
+
+pub(super) fn measure_worktree_bloat_bytes(wt_dir: &Path) -> u64 {
+    let mut total = 0u64;
+    for sub in ["target", "node_modules", ".venv", ".next", "dist"] {
+        let p = wt_dir.join(sub);
+        if !p.is_dir() {
+            continue;
+        }
+        // Prefer native `du -sk` for fast size accounting on large Rust `target/` or `node_modules/`.
+        if let Ok(out) = Command::new("du").args(["-sk"]).arg(&p).output() {
+            if out.status.success() {
+                if let Some(kb) = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .next()
+                    .and_then(|n| n.parse::<u64>().ok())
+                {
+                    total = total.saturating_add(kb.saturating_mul(1024));
+                    continue;
+                }
+            }
+        }
+        total = total.saturating_add(crate::cleaner::dir_size(&p).0);
+    }
+    total
+}
+
+/// Match a session or port path to the LONGEST matching worktree root (handles nested `.claude/worktrees/<wt>`).
+pub(super) fn longest_matching_worktree_idx(target_path: &str, wt_roots: &[PathBuf]) -> Option<usize> {
+    let trimmed = target_path.trim();
+    if trimmed.is_empty() || trimmed == "unknown" {
+        return None;
+    }
+    let canon = canonical_path_buf(Path::new(trimmed));
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, root) in wt_roots.iter().enumerate() {
+        if canon == *root || canon.starts_with(root) {
+            let depth = root.as_os_str().len();
+            if best.is_none_or(|(_, best_len)| depth > best_len) {
+                best = Some((idx, depth));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+
+
+mod create;
+mod diff;
+mod ops;
+mod radar;
+
+#[cfg(test)]
+mod tests;
+
+pub use create::{create_agent_worktree, WorktreeCreateOptions, WorktreeCreateResult};
+pub use diff::{
+    inspect_worktree_diff, WorktreeCommitResult, WorktreeDiffFile, WorktreeDiffReport,
+    WorktreeDiscardResult,
+};
+pub use ops::{commit_worktree, discard_worktree_changes};
+pub use radar::{prune_worktree, scan_worktrees};
+#[cfg(test)]
+pub(crate) use radar::scan_worktrees_from_inputs;

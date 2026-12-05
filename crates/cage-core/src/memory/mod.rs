@@ -639,16 +639,26 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
     let projects_paths = discover_project_roots(extra_dirs);
     let mut summaries = Vec::new();
 
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let paths_ref = &projects_paths;
+    let next_ref = &next_idx;
     let (global_summary, repo_summaries) = std::thread::scope(|s| {
         let h_global = s.spawn(inspect_global_memory_summary);
 
-        let chunk_size = projects_paths.len().div_ceil(6).max(1);
-        let mut handles = Vec::new();
-        for chunk in projects_paths.chunks(chunk_size) {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 10))
+            .unwrap_or(6)
+            .min(projects_paths.len().max(1));
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
             handles.push(s.spawn(move || {
                 let mut part = Vec::new();
-                for root in chunk {
-                    let summary = inspect_project_summary(root);
+                loop {
+                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= paths_ref.len() {
+                        break;
+                    }
+                    let summary = inspect_project_summary(&paths_ref[idx]);
                     if summary.total_sources > 0 {
                         part.push(summary);
                     }

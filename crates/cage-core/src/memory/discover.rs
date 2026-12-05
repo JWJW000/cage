@@ -369,6 +369,31 @@ fn inspect_project_memory_with_mode(
     let name_ref = name.as_str();
     let path_ref = path_str.as_str();
 
+    // Fast path for summary overview: collect lightweight repo/Claude memory docs first so
+    // repos with zero memory sources skip expensive `git ls-files` / `git log` / `WalkDir` truth builds!
+    if summary_only && !include_deep_sources {
+        let mut raw_docs = collect_repo_memory_docs(root);
+        let mut timeline = Vec::new();
+        if let Some(h) = home_ref {
+            collect_claude_project_memory(h, root, &mut raw_docs, &mut timeline, false);
+        }
+        if raw_docs.is_empty() {
+            return empty_project_detail(&path_str, &name, false);
+        }
+        let truth = build_repo_truth_with_options(root, is_git, false);
+        return assemble_project_detail(AssembleProjectInput {
+            project_path: &path_str,
+            project_name: &name,
+            is_global: false,
+            is_git,
+            include_architecture: false,
+            summary_only: true,
+            raw_docs,
+            truth,
+            timeline,
+        });
+    }
+
     let (truth, raw_docs, mut timeline, git_timeline) = std::thread::scope(|s| {
         let h_truth = s.spawn(|| build_repo_truth_with_options(root, is_git, include_detail_git));
         let h_docs = s.spawn(move || {
@@ -461,7 +486,15 @@ fn build_repo_truth_with_options(
             let h_ls = s.spawn(|| {
                 Command::new("git")
                     .current_dir(root)
-                    .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+                    .args([
+                        "--no-optional-locks",
+                        "-c",
+                        "core.fsmonitor=false",
+                        "ls-files",
+                        "--cached",
+                        "--others",
+                        "--exclude-standard",
+                    ])
                     .output()
                     .ok()
                     .filter(|o| o.status.success())
@@ -719,7 +752,14 @@ fn sample_git_activity(
             }
             Command::new("git")
                 .current_dir(root)
-                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .args([
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "rev-parse",
+                    "--abbrev-ref",
+                    "HEAD",
+                ])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -729,7 +769,16 @@ fn sample_git_activity(
         let h_log = s.spawn(|| {
             Command::new("git")
                 .current_dir(root)
-                .args(["log", "-n", "12", "--name-only", "--format=___CAGE_TS___%cI"])
+                .args([
+                    "--no-optional-locks",
+                    "-c",
+                    "core.fsmonitor=false",
+                    "log",
+                    "-n",
+                    "12",
+                    "--name-only",
+                    "--format=___CAGE_TS___%cI",
+                ])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())

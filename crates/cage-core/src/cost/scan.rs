@@ -689,10 +689,9 @@ pub(crate) fn load_events_from_scan_with_cache(
                         if !entry.file_type().is_symlink()
                             && entry.file_type().is_file()
                             && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                            && p.starts_with(&canon_dir)
                         {
-                            if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                claude_paths.push(canon_p);
-                            }
+                            claude_paths.push(p.to_path_buf());
                         }
                     }
                     n = claude_paths.len();
@@ -713,10 +712,9 @@ pub(crate) fn load_events_from_scan_with_cache(
                         if !entry.file_type().is_symlink()
                             && entry.file_type().is_file()
                             && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                            && p.starts_with(&canon_dir)
                         {
-                            if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                codex_paths.push(canon_p);
-                            }
+                            codex_paths.push(p.to_path_buf());
                         }
                     }
                     n = codex_paths.len();
@@ -735,10 +733,9 @@ pub(crate) fn load_events_from_scan_with_cache(
                         if !entry.file_type().is_symlink()
                             && entry.file_type().is_file()
                             && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                            && p.starts_with(&canon_dir)
                         {
-                            if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                omp_paths.push(canon_p);
-                            }
+                            omp_paths.push(p.to_path_buf());
                         }
                     }
                 }
@@ -778,13 +775,15 @@ pub(crate) fn load_events_from_scan_with_cache(
                     if let Some(canon_dir) = confined_cost_dir(scan, dir) {
                         for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                             let p = entry.path();
-                            if !entry.file_type().is_symlink() && entry.file_type().is_file() && is_dsh_session_file(p) {
-                                if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                    n += 1;
-                                    out.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, |path, buf| {
-                                        parse_dsh_session(path, label, buf);
-                                    }));
-                                }
+                            if !entry.file_type().is_symlink()
+                                && entry.file_type().is_file()
+                                && is_dsh_session_file(p)
+                                && p.starts_with(&canon_dir)
+                            {
+                                n += 1;
+                                out.extend(maybe_cached_parse_file(cache, use_cache, p, None, |path, buf| {
+                                    parse_dsh_session(path, label, buf);
+                                }));
                             }
                         }
                     }
@@ -798,10 +797,9 @@ pub(crate) fn load_events_from_scan_with_cache(
                         if !entry.file_type().is_symlink()
                             && entry.file_type().is_file()
                             && p.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                            && p.starts_with(&canon_dir)
                         {
-                            if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                paths.push(canon_p);
-                            }
+                            paths.push(p.to_path_buf());
                         }
                     }
                     n += paths.len();
@@ -870,10 +868,9 @@ pub(crate) fn load_events_from_scan_with_cache(
                         if !entry.file_type().is_symlink()
                             && entry.file_type().is_file()
                             && p.extension().and_then(|s| s.to_str()) == Some("json")
+                            && p.starts_with(&canon_dir)
                         {
-                            if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                paths.push(canon_p);
-                            }
+                            paths.push(p.to_path_buf());
                         }
                     }
                     n += paths.len();
@@ -894,11 +891,10 @@ pub(crate) fn load_events_from_scan_with_cache(
                         let is_chat_json = !entry.file_type().is_symlink()
                             && entry.file_type().is_file()
                             && p.extension().and_then(|s| s.to_str()) == Some("json")
-                            && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("chats");
+                            && p.parent().and_then(|d| d.file_name()).and_then(|s| s.to_str()) == Some("chats")
+                            && p.starts_with(&canon_dir);
                         if is_chat_json {
-                            if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                gemini_paths.push(canon_p);
-                            }
+                            gemini_paths.push(p.to_path_buf());
                         }
                     }
                     n = gemini_paths.len();
@@ -944,11 +940,10 @@ pub(crate) fn load_events_from_scan_with_cache(
                                 .and_then(|s| s.to_str())
                                 .map(|nm| nm.contains("usage") || nm.contains("token"))
                                 .unwrap_or(false)
+                            && p.starts_with(&canon_dir)
                         {
-                            if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                n += 1;
-                                out.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_cursor_jsonl));
-                            }
+                            n += 1;
+                            out.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_cursor_jsonl));
                         }
                     }
                 }
@@ -1002,22 +997,18 @@ pub(crate) fn load_events_from_scan_with_cache(
                             if fname.contains(".aider.tags.cache") {
                                 continue;
                             }
-                            if fname.ends_with(".jsonl") {
-                                if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                    n += 1;
-                                    out.extend(maybe_cached_parse_file(cache, use_cache, &canon_p, None, parse_aider_jsonl));
-                                }
-                            } else if fname.ends_with(".history.md") {
-                                if let Some(canon_p) = crate::system::confined_non_symlink_under(&canon_dir, p, false) {
-                                    n += 1;
-                                    out.extend(maybe_cached_parse_file(
-                                        cache,
-                                        use_cache,
-                                        &canon_p,
-                                        None,
-                                        |path, buf| parse_aider_history_md(path, home_ref, buf),
-                                    ));
-                                }
+                            if fname.ends_with(".jsonl") && p.starts_with(&canon_dir) {
+                                n += 1;
+                                out.extend(maybe_cached_parse_file(cache, use_cache, p, None, parse_aider_jsonl));
+                            } else if fname.ends_with(".history.md") && p.starts_with(&canon_dir) {
+                                n += 1;
+                                out.extend(maybe_cached_parse_file(
+                                    cache,
+                                    use_cache,
+                                    p,
+                                    None,
+                                    |path, buf| parse_aider_history_md(path, home_ref, buf),
+                                ));
                             }
                         }
                     }

@@ -418,17 +418,21 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
         }
 
         if spec.command_mode == Some("pnpm_prune") {
+            let store_dir = match resolve_confined_cache_dir(&canon_home, "Library/pnpm/store") {
+                Ok(opt) => opt,
+                Err(_) => {
+                    skipped.push(format!("{}（安全围栏拦截）", spec.name));
+                    continue;
+                }
+            };
             if dry_run {
                 cleaned_ids.push(spec.id.into());
                 continue;
             }
-            let store_dir = resolve_confined_cache_dir(&canon_home, "Library/pnpm/store")
-                .ok()
-                .flatten();
             let before = store_dir.as_deref().map(|p| dir_size(p).0).unwrap_or(0);
-            let status = Command::new("pnpm").args(["store", "prune"]).status();
-            match status {
-                Ok(s) if s.success() => {
+            let output = Command::new("pnpm").args(["store", "prune"]).output();
+            match output {
+                Ok(out) if out.status.success() => {
                     let after = store_dir.as_deref().map(|p| dir_size(p).0).unwrap_or(0);
                     freed_bytes += before.saturating_sub(after);
                     cleaned_ids.push(spec.id.into());
@@ -442,21 +446,41 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
         let mut had_valid_path = false;
         let mut had_blocked_path = false;
         for rel in spec.rel_paths {
-            let canon = match resolve_confined_cache_dir(&canon_home, rel) {
-                Ok(Some(c)) => c,
-                Ok(None) => continue,
-                Err(_) => {
-                    had_blocked_path = true;
-                    skipped.push(format!("{}（安全围栏拦截）", rel));
-                    continue;
+            #[cfg(unix)]
+            {
+                let root_fd = match open_confined_cache_dir_fd(&canon_home, rel) {
+                    Ok(Some(fd)) => fd,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        had_blocked_path = true;
+                        skipped.push(format!("{}（安全围栏拦截）", rel));
+                        continue;
+                    }
+                };
+                had_valid_path = true;
+                if spec.command_mode == Some("older_than_14d") {
+                    spec_freed += clean_older_entries_fd(root_fd.0, 14, dry_run);
+                } else {
+                    spec_freed += clean_directory_contents_fd(root_fd.0, dry_run);
                 }
-            };
-            had_valid_path = true;
-
-            if spec.command_mode == Some("older_than_14d") {
-                spec_freed += clean_older_entries(&canon, 14, dry_run);
-            } else {
-                spec_freed += clean_directory_contents(&canon, dry_run);
+            }
+            #[cfg(not(unix))]
+            {
+                let canon = match resolve_confined_cache_dir(&canon_home, rel) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => continue,
+                    Err(_) => {
+                        had_blocked_path = true;
+                        skipped.push(format!("{}（安全围栏拦截）", rel));
+                        continue;
+                    }
+                };
+                had_valid_path = true;
+                if spec.command_mode == Some("older_than_14d") {
+                    spec_freed += clean_older_entries(&canon, 14, dry_run);
+                } else {
+                    spec_freed += clean_directory_contents(&canon, dry_run);
+                }
             }
         }
 
@@ -586,28 +610,78 @@ fn open_dir_nofollow(path: &Path) -> Option<FdGuard> {
     }
 }
 
-/// TOCTOU-safe directory-fd recursive cleanup on Unix using `openat(O_NOFOLLOW|O_DIRECTORY)`,
-/// `fstatat(AT_SYMLINK_NOFOLLOW)`, and `unlinkat`. Never follows symlinks and enforces
-/// component-level blocklist & optional leaf-file age cutoff at every depth.
+const MAX_CLEAN_DEPTH: usize = 64;
+
+#[cfg(unix)]
+fn open_confined_cache_dir_fd(
+    canon_home: &Path,
+    rel: &str,
+) -> std::result::Result<Option<FdGuard>, &'static str> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(mut cur_fd) = open_dir_nofollow(canon_home) else {
+        return Err("cannot open home directory");
+    };
+    let mut saw_component = false;
+    for comp in Path::new(rel).components() {
+        let Component::Normal(seg) = comp else {
+            return Err("invalid relative path");
+        };
+        let seg_str = seg.to_string_lossy();
+        if is_blocked_component_name(&seg_str) {
+            return Err("path matched blocklist");
+        }
+        saw_component = true;
+        let Ok(cseg) = CString::new(seg.as_bytes()) else {
+            return Err("invalid path component");
+        };
+        let next_fd = unsafe {
+            libc::openat(
+                cur_fd.0,
+                cseg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.kind() {
+                std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err("symlink or non-directory component rejected"),
+            };
+        }
+        cur_fd = FdGuard(next_fd);
+    }
+    if !saw_component {
+        return Err("empty relative path");
+    }
+    Ok(Some(cur_fd))
+}
+
 #[cfg(unix)]
 fn clean_dir_fd_contents(
     dir_fd: libc::c_int,
     dry_run: bool,
     min_age: Option<Duration>,
     now_secs: i64,
-) -> (u64, bool) {
+    depth: usize,
+) -> (u64, bool, bool) {
     use std::ffi::{CStr, CString};
+
+    if depth >= MAX_CLEAN_DEPTH {
+        return (0, false, false);
+    }
 
     let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
-        return (0, false);
+        return (0, false, false);
     }
     let dirp = unsafe { libc::fdopendir(dup_fd) };
     if dirp.is_null() {
         unsafe {
             libc::close(dup_fd);
         }
-        return (0, false);
+        return (0, false, false);
     }
 
     let mut names: Vec<CString> = Vec::new();
@@ -630,6 +704,7 @@ fn clean_dir_fd_contents(
         libc::closedir(dirp);
     }
 
+    let had_entries = !names.is_empty();
     let mut freed = 0u64;
     let mut all_removed = true;
     for cname in names {
@@ -664,11 +739,22 @@ fn clean_dir_fd_contents(
                 continue;
             }
             let child_guard = FdGuard(child_fd);
-            let (child_freed, child_removed) =
-                clean_dir_fd_contents(child_guard.0, dry_run, min_age, now_secs);
+            let (child_freed, child_removed, child_had_entries) =
+                clean_dir_fd_contents(child_guard.0, dry_run, min_age, now_secs, depth + 1);
             drop(child_guard);
             freed = freed.saturating_add(child_freed);
-            if child_removed {
+            let dir_old_enough = match min_age {
+                None => true,
+                Some(cutoff) => {
+                    if child_had_entries {
+                        true
+                    } else {
+                        let age_secs = now_secs.saturating_sub(st.st_mtime);
+                        age_secs >= 0 && (age_secs as u64) >= cutoff.as_secs()
+                    }
+                }
+            };
+            if child_removed && dir_old_enough {
                 if !dry_run {
                     let rm_rc = unsafe {
                         libc::unlinkat(dir_fd, cname.as_ptr(), libc::AT_REMOVEDIR)
@@ -703,7 +789,7 @@ fn clean_dir_fd_contents(
             all_removed = false;
         }
     }
-    (freed, all_removed)
+    (freed, all_removed, had_entries)
 }
 
 #[cfg(not(unix))]
@@ -768,55 +854,64 @@ fn clean_tree_safe_fallback(
     (freed, all_removed)
 }
 
+#[cfg(all(unix, test))]
 fn clean_directory_contents(dir: &Path, dry_run: bool) -> u64 {
-    #[cfg(unix)]
-    {
-        let Some(root_fd) = open_dir_nofollow(dir) else {
-            return 0;
-        };
-        let (freed, _) = clean_dir_fd_contents(root_fd.0, dry_run, None, 0);
-        freed
-    }
-    #[cfg(not(unix))]
-    {
-        let now = std::time::SystemTime::now();
-        let mut freed = 0u64;
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let (sz, _) = clean_tree_safe_fallback(&entry.path(), dry_run, None, now);
-                freed = freed.saturating_add(sz);
-            }
-        }
-        freed
-    }
+    let Some(root_fd) = open_dir_nofollow(dir) else {
+        return 0;
+    };
+    clean_directory_contents_fd(root_fd.0, dry_run)
 }
 
+#[cfg(all(unix, test))]
+fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
+    let Some(root_fd) = open_dir_nofollow(dir) else {
+        return 0;
+    };
+    clean_older_entries_fd(root_fd.0, max_age_days, dry_run)
+}
+
+#[cfg(unix)]
+fn clean_directory_contents_fd(dir_fd: libc::c_int, dry_run: bool) -> u64 {
+    let (freed, _, _) = clean_dir_fd_contents(dir_fd, dry_run, None, 0, 0);
+    freed
+}
+
+#[cfg(unix)]
+fn clean_older_entries_fd(dir_fd: libc::c_int, max_age_days: u64, dry_run: bool) -> u64 {
+    let cutoff = Duration::from_secs(max_age_days * 86_400);
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (freed, _, _) = clean_dir_fd_contents(dir_fd, dry_run, Some(cutoff), now_secs, 0);
+    freed
+}
+
+#[cfg(not(unix))]
+fn clean_directory_contents(dir: &Path, dry_run: bool) -> u64 {
+    let now = std::time::SystemTime::now();
+    let mut freed = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let (sz, _) = clean_tree_safe_fallback(&entry.path(), dry_run, None, now);
+            freed = freed.saturating_add(sz);
+        }
+    }
+    freed
+}
+
+#[cfg(not(unix))]
 fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
     let cutoff = Duration::from_secs(max_age_days * 86_400);
-    #[cfg(unix)]
-    {
-        let Some(root_fd) = open_dir_nofollow(dir) else {
-            return 0;
-        };
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let (freed, _) = clean_dir_fd_contents(root_fd.0, dry_run, Some(cutoff), now_secs);
-        freed
-    }
-    #[cfg(not(unix))]
-    {
-        let now = std::time::SystemTime::now();
-        let mut freed = 0u64;
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let (sz, _) = clean_tree_safe_fallback(&entry.path(), dry_run, Some(cutoff), now);
-                freed = freed.saturating_add(sz);
-            }
+    let now = std::time::SystemTime::now();
+    let mut freed = 0u64;
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let (sz, _) = clean_tree_safe_fallback(&entry.path(), dry_run, Some(cutoff), now);
+            freed = freed.saturating_add(sz);
         }
-        freed
     }
+    freed
 }
 
 pub(crate) fn dir_size(path: &Path) -> (u64, usize) {
@@ -830,7 +925,10 @@ fn dir_size_older_than(path: &Path, min_age: Duration) -> (u64, usize) {
 fn walk_dir_size_single(path: &Path, min_age: Option<Duration>, now: std::time::SystemTime) -> (u64, usize) {
     let mut bytes = 0u64;
     let mut count = 0usize;
-    let mut it = WalkDir::new(path).follow_links(false).into_iter();
+    let mut it = WalkDir::new(path)
+        .max_depth(MAX_CLEAN_DEPTH)
+        .follow_links(false)
+        .into_iter();
     while let Some(entry_res) = it.next() {
         let Ok(entry) = entry_res else {
             continue;
@@ -1156,6 +1254,11 @@ mod tests {
             assert_eq!(freed, 512);
             assert!(!old_file.exists(), "old leaf file should be deleted");
             assert!(fresh_file.exists(), "fresh leaf file inside old session dir MUST survive");
+
+            let fresh_empty = age_dir.join("fresh-empty");
+            fs::create_dir_all(&fresh_empty).unwrap();
+            let _ = clean_older_entries(&age_dir, 14, false);
+            assert!(fresh_empty.exists(), "fresh empty subdir must not be deleted by clean_older_entries");
         }
         let _ = fs::remove_dir_all(&age_dir);
 

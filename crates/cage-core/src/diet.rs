@@ -182,14 +182,11 @@ fn open_and_read_confined_file(
     if !canon.starts_with(allowed_root_canon) {
         return None;
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+    let pre_meta = fs::symlink_metadata(&canon).ok()?;
+    if !pre_meta.is_file() || pre_meta.len() > max_bytes {
+        return None;
     }
-    let f = opts.open(&canon).ok()?;
+    let f = crate::system::open_regular_nofollow(&canon)?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > max_bytes {
         return None;
@@ -267,27 +264,7 @@ fn pattern_matches_rel_single(raw_pattern: &str, rel: &str) -> bool {
     pattern_matches_rel_core(p, rel)
 }
 
-fn pattern_matches_rel_core(raw_pattern: &str, rel: &str) -> bool {
-    let rel = rel.trim_start_matches("./");
-    let p = raw_pattern
-        .trim()
-        .trim_start_matches("./")
-        .trim_end_matches('/');
-    if p.is_empty() {
-        return false;
-    }
-    if let Some(rest) = p.strip_prefix("**/") {
-        if pattern_matches_rel_core(rest, rel) {
-            return true;
-        }
-        for (idx, _) in rel.match_indices('/') {
-            let suffix = &rel[idx + 1..];
-            if pattern_matches_rel_core(rest, suffix) {
-                return true;
-            }
-        }
-        return false;
-    }
+fn pattern_matches_rel_plain(p: &str, rel: &str) -> bool {
     if p.contains('*') {
         if p.contains('/') {
             return wildcard_glob_match(p, rel);
@@ -296,6 +273,35 @@ fn pattern_matches_rel_core(raw_pattern: &str, rel: &str) -> bool {
         return wildcard_glob_match(p, rel) || wildcard_glob_match(p, fname);
     }
     rel == p || rel.starts_with(&format!("{p}/"))
+}
+
+fn pattern_matches_rel_core(raw_pattern: &str, rel: &str) -> bool {
+    let rel = rel.trim_start_matches("./");
+    let mut p = raw_pattern
+        .trim()
+        .trim_start_matches("./")
+        .trim_end_matches('/');
+    let mut has_leading_globstar = false;
+    while let Some(rest) = p.strip_prefix("**/") {
+        has_leading_globstar = true;
+        p = rest.trim_start_matches("./");
+    }
+    if p.is_empty() {
+        return false;
+    }
+    if has_leading_globstar {
+        if pattern_matches_rel_plain(p, rel) {
+            return true;
+        }
+        for (idx, _) in rel.match_indices('/') {
+            let suffix = &rel[idx + 1..];
+            if pattern_matches_rel_plain(p, suffix) {
+                return true;
+            }
+        }
+        return false;
+    }
+    pattern_matches_rel_plain(p, rel)
 }
 
 fn is_rel_ignored_by_patterns(patterns: &[String], rel: &str) -> bool {
@@ -442,7 +448,16 @@ fn git_ignored_set(root: &Path, rel_paths: &[String]) -> HashSet<String> {
     }
     let Ok(mut child) = Command::new("git")
         .current_dir(root)
-        .args(["check-ignore", "-z", "--stdin"])
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "check-ignore",
+            "-z",
+            "--stdin",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1366,5 +1381,9 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+
+        let evil_glob = format!("{}secret.txt", "**/".repeat(10_000));
+        assert!(pattern_matches_rel_single(&evil_glob, "a/b/c/secret.txt"));
+        assert!(!pattern_matches_rel_single(&evil_glob, "a/b/c/other.txt"));
     }
 }

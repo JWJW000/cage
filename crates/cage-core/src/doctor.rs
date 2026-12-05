@@ -177,8 +177,10 @@ fn read_pin_store_safe(home: &Path, path: &Path) -> bool {
             _ => false,
         };
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return true;
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return false;
@@ -437,7 +439,13 @@ pub fn run_doctor_with_options(
                     sock_invalid = true;
                 } else {
                     match std::os::unix::net::UnixStream::connect(&p) {
-                        Ok(_) => sock_online = true,
+                        Ok(stream) => {
+                            if crate::approval::verify_peer_uid(&stream).is_ok() {
+                                sock_online = true;
+                            } else {
+                                sock_invalid = true;
+                            }
+                        }
                         Err(e)
                             if matches!(
                                 e.kind(),

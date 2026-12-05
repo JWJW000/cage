@@ -56,28 +56,65 @@ pub fn current_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
+fn parse_semver_full(raw: &str) -> Option<(u64, u64, u64, Vec<String>)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let (core, is_pre) = match trimmed.split_once('-') {
-        Some((c, _)) => (c, true),
-        None => (trimmed, false),
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre_ids) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            let ids: Vec<String> = pre.split('.').map(str::to_string).collect();
+            if ids.iter().any(|s| s.is_empty()) {
+                return None;
+            }
+            (c, ids)
+        }
+        None => (without_build, Vec::new()),
     };
-    let core = core.split('+').next().unwrap_or(core);
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch, is_pre))
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, pre_ids))
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, bool)> {
+    let (major, minor, patch, pre) = parse_semver_full(raw)?;
+    Some((major, minor, patch, !pre.is_empty()))
+}
+
+fn cmp_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(nx), Ok(ny)) => nx.cmp(&ny),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
+    match (parse_semver_full(current), parse_semver_full(latest)) {
         (Some((c1, c2, c3, c_pre)), Some((l1, l2, l3, l_pre))) => {
             if (l1, l2, l3) != (c1, c2, c3) {
                 return (l1, l2, l3) > (c1, c2, c3);
             }
-            // Stable release (is_pre == false) is newer than same-version prerelease (is_pre == true)
-            c_pre && !l_pre
+            match (c_pre.is_empty(), l_pre.is_empty()) {
+                (true, true) => false,
+                (false, true) => true,
+                (true, false) => false,
+                (false, false) => cmp_prerelease(&l_pre, &c_pre) == std::cmp::Ordering::Greater,
+            }
         }
         _ => false,
     }
@@ -1174,11 +1211,46 @@ fn check_cli_exe_replaceable(current_exe: &Path) -> Result<()> {
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
+    crate::system::ensure_non_symlink_parent_dirs(dir)?;
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝在符号链接或非目录路径上初始化私有目录：{}",
+                    dir.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir)?;
+        }
+        Err(e) => return Err(CageError::Io(e)),
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(dir.as_os_str().as_bytes())
+            .map_err(|_| CageError::SafetyBlocked("私有目录路径包含空字节".into()))?;
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(CageError::SafetyBlocked(format!(
+                "无法以安全方式打开私有目录：{}",
+                dir.display()
+            )));
+        }
+        let rc = unsafe { libc::fchmod(fd, 0o700) };
+        unsafe {
+            libc::close(fd);
+        }
+        if rc != 0 {
+            return Err(CageError::Io(std::io::Error::last_os_error()));
+        }
     }
     Ok(())
 }
@@ -1187,6 +1259,18 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// back up the current `Cage.app`, and atomically swap in the new version (or open in Finder in dev mode).
 pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
     let info = check_for_updates()?;
+    if !info.has_update {
+        return Ok(AppUpdateInstallResult {
+            dry_run,
+            installed_version: info.current_version.clone(),
+            replaced_in_place: false,
+            target_path: info.install_target_path.unwrap_or_default(),
+            backup_path: None,
+            sha256_verified: false,
+            should_relaunch: false,
+            message: format!("当前已是最新版本 v{}", info.current_version),
+        });
+    }
     let asset_name = info
         .asset_name
         .clone()
@@ -1902,7 +1986,19 @@ mod tests {
 
             let res = extract_tar_archive_safely(&archive, &stage, true);
             assert!(res.is_err(), "chained dangling escaping symlink must fail post-extraction audit");
+
+            let sym_dir = root.join("sym_priv");
+            let ext_dir = root.join("ext_priv");
+            fs::create_dir_all(&ext_dir).unwrap();
+            std::os::unix::fs::symlink(&ext_dir, &sym_dir).unwrap();
+            assert!(ensure_private_dir(&sym_dir).is_err());
+
             let _ = fs::remove_dir_all(&root);
         }
+
+        assert!(!is_newer_version("1.0.0+git-abc123", "1.0.0"));
+        assert!(is_newer_version("1.0.0-rc.1", "1.0.0+git-abc123"));
+        assert!(is_newer_version("1.0.0-beta.1", "1.0.0-beta.2"));
+        assert!(parse_semver("1.2.3.garbage").is_none());
     }
 }

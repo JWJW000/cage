@@ -1,7 +1,7 @@
 use crate::{CageError, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -315,15 +315,47 @@ fn fill_csprng_bytes(bytes: &mut [u8]) -> bool {
         }
         true
     }
+    #[cfg(target_os = "linux")]
+    {
+        let mut filled = 0usize;
+        while filled < bytes.len() {
+            let rc = unsafe {
+                libc::getrandom(
+                    bytes[filled..].as_mut_ptr() as *mut libc::c_void,
+                    bytes.len() - filled,
+                    0,
+                )
+            };
+            if rc > 0 {
+                filled += rc as usize;
+            } else {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+        }
+        if filled == bytes.len() {
+            return true;
+        }
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
+            if f.read_exact(bytes).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
     #[cfg(not(any(
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
         target_os = "openbsd",
-        target_os = "netbsd"
+        target_os = "netbsd",
+        target_os = "linux"
     )))]
     {
-        if let Ok(mut f) = File::open("/dev/urandom") {
+        if let Ok(mut f) = fs::File::open("/dev/urandom") {
             if f.read_exact(bytes).is_ok() {
                 return true;
             }
@@ -342,16 +374,7 @@ pub fn generate_admin_token() -> String {
         }
         return out;
     }
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            let mut out = String::with_capacity(64);
-            for b in bytes {
-                out.push_str(&format!("{b:02x}"));
-            }
-            return out;
-        }
-    }
-    format!("{}{}", generate_request_id(), generate_request_id())
+    panic!("OS CSPRNG unavailable; refusing to mint predictable approval admin token");
 }
 
 pub fn write_approval_admin_token(path: &Path, token: &str) -> Result<()> {
@@ -390,14 +413,12 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 
 pub fn generate_request_id() -> String {
     let mut bytes = [0u8; 16];
-    if let Ok(mut f) = File::open("/dev/urandom") {
-        if f.read_exact(&mut bytes).is_ok() {
-            let mut out = String::with_capacity(32);
-            for b in bytes {
-                out.push_str(&format!("{b:02x}"));
-            }
-            return out;
+    if fill_csprng_bytes(&mut bytes) {
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            out.push_str(&format!("{b:02x}"));
         }
+        return out;
     }
     let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64;
     let pid = std::process::id() as u64;
@@ -591,6 +612,22 @@ pub fn peer_process_cwd(pid: u32) -> Option<PathBuf> {
     }
 }
 
+fn is_broad_shared_ancestor(p: &Path) -> bool {
+    if matches!(
+        p.to_str(),
+        Some("/" | "/Users" | "/home" | "/tmp" | "/private/tmp" | "/var" | "/private/var")
+    ) {
+        return true;
+    }
+    if let Some(home) = dirs::home_dir() {
+        let canon_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+        if p == home || p == canon_home {
+            return true;
+        }
+    }
+    false
+}
+
 /// Verify that a relayed `cwd` claim belongs to the connecting peer's actual workspace hierarchy
 /// (either equal, an ancestor workspace root, or a subdirectory), defeating cross-workspace DoS.
 pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
@@ -604,8 +641,11 @@ pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
     }
     let canon_peer = fs::canonicalize(peer_cwd).unwrap_or_else(|_| peer_cwd.to_path_buf());
     if let Ok(canon_claimed) = fs::canonicalize(claimed_path) {
-        if canon_claimed == Path::new("/") {
-            return canon_peer == Path::new("/");
+        if canon_claimed == canon_peer {
+            return true;
+        }
+        if is_broad_shared_ancestor(&canon_claimed) {
+            return false;
         }
         return canon_claimed.starts_with(&canon_peer) || canon_peer.starts_with(&canon_claimed);
     }
@@ -630,12 +670,26 @@ pub fn bind_approval_listener_at(sock_path: &Path) -> Result<UnixListener> {
                 ));
             }
         }
-        if UnixStream::connect(sock_path).is_ok() {
-            return Err(CageError::Command(
-                "审批 Socket 已被另一个运行中的监听实例占用".into(),
-            ));
+        match UnixStream::connect(sock_path) {
+            Ok(_) => {
+                return Err(CageError::Command(
+                    "审批 Socket 已被另一个运行中的监听实例占用".into(),
+                ));
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                ) =>
+            {
+                fs::remove_file(sock_path)?;
+            }
+            Err(e) => {
+                return Err(CageError::Command(format!(
+                    "无法确认既有审批 Socket 状态，拒绝覆盖：{e}"
+                )));
+            }
         }
-        fs::remove_file(sock_path)?;
     }
 
     let listener = UnixListener::bind(sock_path)?;
@@ -1244,6 +1298,10 @@ mod tests {
         let list_res = list_pending_approvals_with_token_at(&err_sock, Some("bad"));
         let _ = srv.join();
         assert!(list_res.is_err());
+
+        assert!(!claimed_cwd_matches_peer("/tmp", &real_dir));
+        assert!(!claimed_cwd_matches_peer("/Users", &real_dir));
+        assert!(claimed_cwd_matches_peer(&real_dir.display().to_string(), &real_dir));
 
         let _ = fs::remove_dir_all(&base);
     }

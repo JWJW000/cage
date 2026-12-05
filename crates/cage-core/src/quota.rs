@@ -52,10 +52,12 @@ fn format_window_label(window_minutes: u64) -> String {
     }
 }
 
-fn compute_burn_rate_status(used_pct: f64, window_minutes: u64, reset_in_secs: u64) -> String {
+fn compute_burn_rate_status_with_elapsed(
+    used_pct: f64,
+    elapsed_secs: u64,
+    reset_in_secs: u64,
+) -> String {
     let pct = sanitize_pct(used_pct);
-    let total_secs = window_minutes.saturating_mul(60);
-    let elapsed_secs = total_secs.saturating_sub(reset_in_secs);
 
     let eta_mins = if pct > 1.0 && elapsed_secs >= 300 && reset_in_secs > 0 && pct < 100.0 {
         let rate_per_sec = pct / (elapsed_secs as f64);
@@ -82,6 +84,12 @@ fn compute_burn_rate_status(used_pct: f64, window_minutes: u64, reset_in_secs: u
     } else {
         "ok".to_string()
     }
+}
+
+fn compute_burn_rate_status(used_pct: f64, window_minutes: u64, reset_in_secs: u64) -> String {
+    let total_secs = window_minutes.saturating_mul(60);
+    let elapsed_secs = total_secs.saturating_sub(reset_in_secs);
+    compute_burn_rate_status_with_elapsed(used_pct, elapsed_secs, reset_in_secs)
 }
 
 fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<SubscriptionQuota> {
@@ -544,7 +552,8 @@ fn collect_local_window_quotas(
         let remaining_pct = sanitize_pct(100.0 - used_pct);
         let reset_at = next_utc_monday_midnight(now);
         let reset_in_secs = (reset_at - now).num_seconds().max(0) as u64;
-        let burn_rate_status = compute_burn_rate_status(used_pct, 10080, reset_in_secs);
+        let burn_rate_status =
+            compute_burn_rate_status_with_elapsed(used_pct, 7 * 86_400, reset_in_secs);
         out.push(SubscriptionQuota {
             provider: "Local Budget".to_string(),
             plan: "7d Rolling".to_string(),
@@ -1280,6 +1289,36 @@ mod tests {
             !blk.burn_rate_status.contains("ETA"),
             "ETA beyond remaining window reset must be suppressed, got: {}",
             blk.burn_rate_status
+        );
+
+        let mon_now = Utc.with_ymd_and_hms(2026, 4, 6, 0, 10, 0).unwrap();
+        let sun_ts = Utc.with_ymd_and_hms(2026, 4, 5, 12, 0, 0).unwrap();
+        let sun_ev = crate::cost::UsageEvent {
+            session_id: "s-mon".into(),
+            source: "Claude Code".into(),
+            model: "claude-sonnet-4-5".into(),
+            raw_model: None,
+            project: "demo".into(),
+            timestamp: sun_ts,
+            date: sun_ts.with_timezone(&chrono::Local).date_naive(),
+            input_tokens: 5_000_000, // $15 = 15% of $100 monthly budget
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            dedup_id: None,
+        };
+        let mon_cfg = CageConfig {
+            monthly_budget_usd: 100.0,
+            ..Default::default()
+        };
+        let mon_q = collect_offline_quotas_from_events(&home.path, &[sun_ev], &mon_cfg, mon_now);
+        let q7 = mon_q
+            .iter()
+            .find(|q| q.source == "local_7d_rolling")
+            .expect("expected local_7d_rolling");
+        assert_eq!(
+            q7.burn_rate_status, "ok",
+            "Monday 00:10 UTC with 15% prior 7d spend must NOT trigger false burn-rate alert"
         );
     }
 }

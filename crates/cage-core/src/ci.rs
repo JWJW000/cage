@@ -602,15 +602,50 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
                             findings,
                         )
                     }
-                    Err(_) => (
-                        CiEngineSummary {
-                            engine: "impact".into(),
-                            status: "pass".into(),
-                            finding_count: 0,
-                            detail: "无 Git 变更影响数据".into(),
-                        },
-                        Vec::new(),
-                    ),
+                    Err(err) => {
+                        let is_safety = matches!(err, CageError::SafetyBlocked(_));
+                        let safe_err = crate::guard::redact_secrets_in_text(&err.to_string());
+                        if is_safety || br.is_some() {
+                            let sev = if is_safety {
+                                Severity::Critical
+                            } else {
+                                Severity::High
+                            };
+                            let rule_id = if is_safety {
+                                "CAGE-CI-BLOCKED"
+                            } else {
+                                "CAGE-CI-ENGINE-ERR"
+                            };
+                            (
+                                CiEngineSummary {
+                                    engine: "impact".into(),
+                                    status: "fail".into(),
+                                    finding_count: 1,
+                                    detail: format!("影响面分析失败 · {safe_err}"),
+                                },
+                                vec![CiFinding {
+                                    rule_id: rule_id.into(),
+                                    engine: "impact".into(),
+                                    severity: sev,
+                                    file: None,
+                                    line: None,
+                                    title: "代码影响面分析引擎异常或命中安全拦截".into(),
+                                    detail: safe_err,
+                                    remediation: "检查 Git 基准分支参数与仓库状态。".into(),
+                                }],
+                            )
+                        } else {
+                            (
+                                CiEngineSummary {
+                                    engine: "impact".into(),
+                                    status: "pass".into(),
+                                    finding_count: 0,
+                                    detail: "无 Git 变更影响数据".into(),
+                                },
+                                Vec::new(),
+                            )
+                        }
+                    }
                 }
             };
 
@@ -958,6 +993,13 @@ pub fn init_ci_workflow(
     }
     let clean_base = base_branch.trim();
     if clean_base.is_empty()
+        || clean_base.starts_with('-')
+        || clean_base.starts_with('/')
+        || clean_base.ends_with('/')
+        || clean_base.starts_with('.')
+        || clean_base.ends_with('.')
+        || clean_base.contains("..")
+        || clean_base.contains("//")
         || !clean_base
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '/' | '.'))
@@ -969,14 +1011,22 @@ pub fn init_ci_workflow(
     let gh_dir = root.join(".github");
     let wf_dir = gh_dir.join("workflows");
     let wf_path = wf_dir.join("cage-ci.yml");
-    for check in [&gh_dir, &wf_dir, &wf_path] {
+    for check in [&gh_dir, &wf_dir] {
         if let Ok(meta) = fs::symlink_metadata(check) {
-            if meta.file_type().is_symlink() {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(CageError::SafetyBlocked(format!(
-                    "拒绝向符号链接路径写入工作流：{}",
+                    "拒绝向符号链接或非目录路径写入工作流：{}",
                     check.display()
                 )));
             }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&wf_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝覆盖符号链接或非常规工作流文件：{}",
+                wf_path.display()
+            )));
         }
     }
 
@@ -1042,8 +1092,31 @@ jobs:
         });
     }
 
-    fs::create_dir_all(&wf_dir)?;
-    fs::write(&wf_path, &yaml)?;
+    crate::system::ensure_non_symlink_parent_dirs(&wf_path)?;
+    if let Ok(meta) = fs::symlink_metadata(&wf_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝覆盖符号链接或非常规工作流文件：{}",
+                wf_path.display()
+            )));
+        }
+    }
+    let tmp_wf = wf_dir.join(format!(".cage-ci.yml.tmp.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_wf);
+    {
+        use std::io::Write;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = opts.open(&tmp_wf)?;
+        f.write_all(yaml.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_wf, &wf_path)?;
     Ok(CiInitResult {
         workflow_path: wf_path.display().to_string(),
         dry_run: false,
@@ -1322,6 +1395,19 @@ mod tests {
         assert!(!staged_split.passed, "--staged must audit index blobs for trust and policy");
         assert!(staged_split.findings.iter().any(|f| f.engine == "trust"));
         assert!(staged_split.findings.iter().any(|f| f.engine == "policy" && f.rule_id == "CAGE-POLICY-SYNTAX"));
+
+        assert!(init_ci_workflow(&base.display().to_string(), "main..HEAD", true).is_err());
+        assert!(init_ci_workflow(&base.display().to_string(), "-bad", true).is_err());
+        let imp_bad = run_ci_check(&CiCheckOptions {
+            repo_path: base.display().to_string(),
+            base_ref: Some("--bad-ref".into()),
+            staged: false,
+            skip_checks: vec!["secrets".into(), "trust".into(), "policy".into(), "memory".into()],
+            fail_on: "high".into(),
+        })
+        .unwrap();
+        assert!(!imp_bad.passed, "impact engine must fail closed on SafetyBlocked --base");
+        assert!(imp_bad.findings.iter().any(|f| f.engine == "impact" && f.rule_id == "CAGE-CI-BLOCKED"));
 
         let _ = fs::remove_dir_all(&base);
     }

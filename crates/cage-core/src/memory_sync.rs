@@ -216,6 +216,63 @@ fn count_diff_lines(old: &str, new: &str) -> usize {
     changed
 }
 
+fn validate_canonical_sync_source(root: &Path, canonical_rel: &str) -> Result<PathBuf> {
+    if canonical_rel.is_empty()
+        || canonical_rel.contains("..")
+        || canonical_rel.starts_with('/')
+        || canonical_rel.starts_with('\\')
+        || canonical_rel.contains('\0')
+    {
+        return Err(CageError::SafetyBlocked("无效的主规则文档相对路径".into()));
+    }
+    let rel_path = Path::new(canonical_rel);
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::Normal(seg) => {
+                let s = seg.to_string_lossy();
+                if s == ".git" || s == ".env" || s.starts_with(".env.") {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝将敏感文件 `{canonical_rel}` 作为规则同步源"
+                    )));
+                }
+            }
+            _ => {
+                return Err(CageError::SafetyBlocked("无效的主规则文档相对路径".into()));
+            }
+        }
+    }
+    let canonical_full = root.join(rel_path);
+    if !is_writable_memory_doc(&canonical_full) {
+        return Err(CageError::SafetyBlocked(format!(
+            "主规则源 `{canonical_rel}` 必须是合法的 Markdown 或 Agent 规则文档"
+        )));
+    }
+    let root_canon = fs::canonicalize(root)?;
+    // Walk relative path components to reject intermediate or leaf symlinks.
+    let mut cur = root_canon.clone();
+    for comp in rel_path.components() {
+        if let std::path::Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "安全护栏：拒绝跟随符号链接主规则源 `{canonical_rel}`"
+                    )));
+                }
+            }
+        }
+    }
+    if canonical_full.exists() {
+        let resolved = fs::canonicalize(&canonical_full)?;
+        if !resolved.starts_with(&root_canon) {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全护栏：主规则源 `{canonical_rel}` 超出项目目录边界"
+            )));
+        }
+    }
+    Ok(canonical_full)
+}
+
 /// Preview syncing a canonical project instruction file (`AGENTS.md`, `CLAUDE.md`, etc.)
 /// into all cross-agent target rule files without modifying disk.
 pub fn preview_canonical_rule_sync(
@@ -229,10 +286,7 @@ pub fn preview_canonical_rule_sync(
         )));
     }
     let (canonical_rel, available_sources) = pick_canonical_rel(&root, canonical_rel_path);
-    if canonical_rel.contains("..") {
-        return Err(CageError::SafetyBlocked("无效的主规则文档相对路径".into()));
-    }
-    let canonical_full = root.join(&canonical_rel);
+    let canonical_full = validate_canonical_sync_source(&root, &canonical_rel)?;
     let canonical_exists = canonical_full.is_file();
     let canonical_body = if canonical_exists {
         fs::read_to_string(&canonical_full)?
@@ -330,10 +384,7 @@ fn apply_canonical_rule_sync_in(
         )));
     }
     let (canonical_rel, _) = pick_canonical_rel(&root, canonical_rel_path);
-    if canonical_rel.contains("..") {
-        return Err(CageError::SafetyBlocked("无效的主规则文档相对路径".into()));
-    }
-    let canonical_full = root.join(&canonical_rel);
+    let canonical_full = validate_canonical_sync_source(&root, &canonical_rel)?;
     if !canonical_full.is_file() {
         return Err(CageError::NotFound(format!(
             "未找到主规则文件 {canonical_rel}，请先创建后再同步"
@@ -343,6 +394,11 @@ fn apply_canonical_rule_sync_in(
     if canonical_body.trim().is_empty() {
         return Err(CageError::Command(format!(
             "{canonical_rel} 内容为空，无需同步"
+        )));
+    }
+    if crate::guard::redact_secrets_in_text(&canonical_body) != canonical_body {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：主规则文件 `{canonical_rel}` 包含疑似敏感密钥，已阻止同步扩散至其他 Agent 规则文件"
         )));
     }
 
@@ -954,5 +1010,70 @@ mod tests {
         assert!(!after_uninstall.contains(HOOK_START_MARKER));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase5_rule_sync_blocks_env_symlinks_and_secret_exfiltration() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sync_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        let bak = base.join("_bak");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        // 1. `.env` as canonical source must be rejected
+        fs::write(repo.join(".env"), "API_KEY=plain\n").unwrap();
+        assert!(matches!(
+            apply_canonical_rule_sync_in(
+                &bak,
+                repo.to_str().unwrap(),
+                Some(".env"),
+                &["claude_md".into()],
+                false,
+            ),
+            Err(CageError::SafetyBlocked(_))
+        ));
+
+        // 2. Symlink pointing outside repo must be rejected
+        #[cfg(unix)]
+        {
+            let secret_doc = outside.join("private.md");
+            fs::write(&secret_doc, "# Private Host Doc\n").unwrap();
+            std::os::unix::fs::symlink(&secret_doc, repo.join("link.md")).unwrap();
+            assert!(matches!(
+                apply_canonical_rule_sync_in(
+                    &bak,
+                    repo.to_str().unwrap(),
+                    Some("link.md"),
+                    &["claude_md".into()],
+                    false,
+                ),
+                Err(CageError::SafetyBlocked(_))
+            ));
+        }
+
+        // 3. Canonical AGENTS.md containing raw secret must be refused before replication
+        let fake_key = format!("{}{}", "sk-ant-api03-", "SyncLeakSecret112233445566778899");
+        fs::write(repo.join("AGENTS.md"), format!("# Rules\n- use {fake_key}\n")).unwrap();
+        assert!(matches!(
+            apply_canonical_rule_sync_in(
+                &bak,
+                repo.to_str().unwrap(),
+                Some("AGENTS.md"),
+                &["claude_md".into()],
+                false,
+            ),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        assert!(!repo.join("CLAUDE.md").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

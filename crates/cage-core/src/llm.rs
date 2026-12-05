@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 // ---------------------------------------------------------------------------
@@ -475,17 +476,104 @@ pub fn mask_api_key(raw: &str) -> String {
     format!("{prefix}••••{suffix}")
 }
 
+fn is_ipv4_loopback(host: &str) -> bool {
+    let mut parts = host.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first != "127" {
+        return false;
+    }
+    let mut count = 1usize;
+    for part in parts {
+        if part.is_empty() || part.parse::<u8>().is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
 pub fn is_local_endpoint(url: &str) -> bool {
-    let lc = url.to_ascii_lowercase();
-    lc.contains("://127.0.0.1")
-        || lc.contains("://localhost")
-        || lc.contains("://[::1]")
-        || lc.contains("://0.0.0.0")
+    let h = host_of(url);
+    h == "localhost" || h == "::1" || h == "0.0.0.0" || is_ipv4_loopback(&h)
+}
+
+fn redact_display_url(raw: &str) -> String {
+    let no_frag = raw.split('#').next().unwrap_or(raw);
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag);
+    crate::guard::redact_secrets_in_text(no_query)
+}
+
+fn validate_model_id_for_url(provider: &LlmProviderConfig, model_id: &str) -> std::result::Result<(), String> {
+    let interpolates_url = provider.endpoint_override.contains("{model}")
+        || provider.base_url.contains("{model}")
+        || provider.protocol == "gemini";
+    if !interpolates_url {
+        return Ok(());
+    }
+    let trimmed = model_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '?' | '#' | '{' | '}' | '[' | ']' | '%' | '"' | '\'')
+        })
+    {
+        return Err("模型 ID 包含不允许用于 URL 路径的特殊字符".into());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Low-Level Secure Direct-First HTTP Runner (Headers via curl `-K -` stdin)
 // ---------------------------------------------------------------------------
+
+const MAX_LLM_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LLM_STDERR_BYTES: usize = 64 * 1024;
+static LLM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempPayloadGuard(PathBuf);
+
+impl Drop for TempPayloadGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn write_private_temp_payload(bytes: &[u8]) -> std::result::Result<TempPayloadGuard, String> {
+    let pid = std::process::id();
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    for _ in 0..8 {
+        let seq = LLM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let p = std::env::temp_dir().join(format!("cage_llm_{pid}_{nanos}_{seq}.json"));
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&p) {
+            Ok(mut f) => {
+                let guard = TempPayloadGuard(p);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    f.set_permissions(fs::Permissions::from_mode(0o600))
+                        .map_err(|e| format!("设置临时请求权限失败: {e}"))?;
+                }
+                f.write_all(bytes)
+                    .map_err(|e| format!("写入临时请求失败: {e}"))?;
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建临时请求失败: {e}")),
+        }
+    }
+    Err("创建唯一临时请求文件失败".into())
+}
 
 struct HttpReply {
     status: u16,
@@ -532,6 +620,9 @@ fn sanitize_http_url(raw: &str) -> std::result::Result<String, String> {
     {
         return Err("请求 URL 缺少合法主机名".into());
     }
+    if authority.contains('@') {
+        return Err("请求 URL 不允许在主机名中内嵌账号密码".into());
+    }
     Ok(format!("{scheme}://{rest}"))
 }
 
@@ -548,6 +639,16 @@ fn clear_proxy_env(cmd: &mut Command) {
     }
 }
 
+fn read_stream_bounded<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let _ = reader.by_ref().take((cap + 1) as u64).read_to_end(&mut buf);
+    let exceeded = buf.len() > cap;
+    if exceeded {
+        buf.truncate(cap);
+    }
+    (buf, exceeded)
+}
+
 fn curl_request(
     method: &str,
     url: &str,
@@ -558,37 +659,44 @@ fn curl_request(
     max_time_secs: u32,
 ) -> std::result::Result<HttpReply, String> {
     let safe_url = sanitize_http_url(url)?;
+    let effective_use_proxy = use_proxy && !is_local_endpoint(&safe_url);
     let start = Instant::now();
-    let mut tmp_payload: Option<PathBuf> = None;
+    let mut _tmp_payload: Option<TempPayloadGuard> = None;
 
     let mut cmd = Command::new("/usr/bin/curl");
-    cmd.args(["-sS", "--proto", "=http,https", "--proto-redir", "=http,https"])
-        .arg("--connect-timeout")
-        .arg(connect_timeout_secs.max(1).to_string())
-        .arg("--max-time")
-        .arg(max_time_secs.max(2).to_string())
-        .arg("-X")
-        .arg(method)
-        .arg("-K")
-        .arg("-")
-        .arg("-w")
-        .arg("\n__CAGE_HTTP_STATUS__:%{http_code}");
+    cmd.args([
+        "-q",
+        "-g",
+        "-sS",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-filesize",
+        &MAX_LLM_STDOUT_BYTES.to_string(),
+    ])
+    .arg("--connect-timeout")
+    .arg(connect_timeout_secs.max(1).to_string())
+    .arg("--max-time")
+    .arg(max_time_secs.max(2).to_string())
+    .arg("-X")
+    .arg(method)
+    .arg("-K")
+    .arg("-")
+    .arg("-w")
+    .arg("\n__CAGE_HTTP_STATUS__:%{http_code}");
 
-    if !use_proxy {
+    if !effective_use_proxy {
         clear_proxy_env(&mut cmd);
         cmd.args(["--noproxy", "*"]);
     }
 
     if let Some(payload) = body_json {
-        let p = std::env::temp_dir().join(format!(
-            "cage_llm_{}_{}.json",
-            std::process::id(),
-            Utc::now().timestamp_nanos_opt().unwrap_or(0)
-        ));
         let bytes = serde_json::to_vec(payload).map_err(|e| format!("序列化请求体失败: {e}"))?;
-        fs::write(&p, bytes).map_err(|e| format!("写入临时请求失败: {e}"))?;
-        cmd.arg("--data-binary").arg(format!("@{}", p.display()));
-        tmp_payload = Some(p);
+        let guard = write_private_temp_payload(&bytes)?;
+        cmd.arg("--data-binary")
+            .arg(format!("@{}", guard.0.display()));
+        _tmp_payload = Some(guard);
     }
 
     cmd.stdin(Stdio::piped())
@@ -612,16 +720,38 @@ fn curl_request(
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(cfg_stdin.as_bytes());
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("等待网络响应失败: {e}"))?;
-    if let Some(p) = tmp_payload {
-        let _ = fs::remove_file(p);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let ((stdout_bytes, stdout_overflow), (stderr_bytes, _)) = std::thread::scope(|s| {
+        let h_out = s.spawn(move || {
+            stdout_pipe
+                .map(|p| read_stream_bounded(p, MAX_LLM_STDOUT_BYTES))
+                .unwrap_or_default()
+        });
+        let h_err = s.spawn(move || {
+            stderr_pipe
+                .map(|p| read_stream_bounded(p, MAX_LLM_STDERR_BYTES))
+                .unwrap_or_default()
+        });
+        (
+            h_out.join().unwrap_or_default(),
+            h_err.join().unwrap_or_default(),
+        )
+    });
+    if stdout_overflow {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("上游响应体积超过 16 MiB 安全上限".into());
     }
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待网络响应失败: {e}"))?;
 
     let latency_ms = start.elapsed().as_millis() as u64;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let err = crate::guard::redact_secrets_in_text(
+            String::from_utf8_lossy(&stderr_bytes).trim(),
+        );
         return Err(if err.is_empty() {
             "网络连接失败".into()
         } else {
@@ -629,7 +759,7 @@ fn curl_request(
         });
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
+    let raw = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let (body, status) = if let Some((b, code_s)) = raw.rsplit_once("\n__CAGE_HTTP_STATUS__:") {
         (b.to_string(), code_s.trim().parse::<u16>().unwrap_or(0))
     } else {
@@ -701,17 +831,29 @@ fn diagnostic_hint_for(status: u16, err: Option<&str>, provider: &LlmProviderCon
     }
 }
 
+fn extract_non_null_error_field(v: &Value) -> Option<String> {
+    let err = v.get("error").filter(|e| !e.is_null())?;
+    err.get("message")
+        .and_then(|m| m.as_str())
+        .or_else(|| err.as_str())
+        .map(|s| crate::guard::redact_secrets_in_text(s.trim()))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Some(crate::guard::redact_secrets_in_text(&truncate_str(
+                &err.to_string(),
+                160,
+            )))
+        })
+}
+
 fn extract_error_message(body: &str) -> Option<String> {
     let v: Value = serde_json::from_str(body).ok()?;
-    v.get("error")
-        .and_then(|e| {
-            e.get("message")
-                .and_then(|m| m.as_str())
-                .or_else(|| e.as_str())
-        })
-        .or_else(|| v.get("message").and_then(|m| m.as_str()))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    extract_non_null_error_field(&v).or_else(|| {
+        v.get("message")
+            .and_then(|m| m.as_str())
+            .map(|s| crate::guard::redact_secrets_in_text(s.trim()))
+            .filter(|s| !s.is_empty())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +917,14 @@ fn execute_provider_chat(
         });
     }
 
+    if let Err(msg) = validate_model_id_for_url(provider, model_id) {
+        return Err(CallFailure {
+            http_status: 0,
+            is_timeout_or_network: false,
+            message: format!("服务商「{}」{msg}", provider.name),
+        });
+    }
+
     let endpoint = resolve_chat_endpoint(provider, model_id);
     let headers = build_auth_headers(provider, &api_key);
     let body = build_chat_payload(
@@ -803,8 +953,9 @@ fn execute_provider_chat(
     })?;
 
     if !(200..300).contains(&reply.status) {
-        let api_msg = extract_error_message(&reply.body)
-            .unwrap_or_else(|| truncate_str(reply.body.trim(), 160));
+        let api_msg = extract_error_message(&reply.body).unwrap_or_else(|| {
+            crate::guard::redact_secrets_in_text(&truncate_str(reply.body.trim(), 160))
+        });
         return Err(CallFailure {
             http_status: reply.status,
             is_timeout_or_network: false,
@@ -818,14 +969,12 @@ fn execute_provider_chat(
         message: format!("{} 响应非合法 JSON: {e}", provider.name),
     })?;
 
-    if let Some(err_msg) = extract_error_message(&reply.body) {
-        if val.get("error").is_some() {
-            return Err(CallFailure {
-                http_status: reply.status,
-                is_timeout_or_network: false,
-                message: format!("{} 接口报错: {err_msg}", provider.name),
-            });
-        }
+    if let Some(err_msg) = extract_non_null_error_field(&val) {
+        return Err(CallFailure {
+            http_status: reply.status,
+            is_timeout_or_network: false,
+            message: format!("{} 接口报错: {err_msg}", provider.name),
+        });
     }
 
     let text = extract_chat_text(&provider.protocol, &val).ok_or_else(|| CallFailure {
@@ -1026,8 +1175,11 @@ fn resolve_role_target<'a>(
     if let Some(found) = pick_ref(hub.default_model.as_ref()) {
         return Some(found);
     }
-    // Fallback to first enabled provider with an enabled model
-    hub.providers.iter().find(|p| p.enabled).and_then(|p| {
+    // Fallback to first enabled provider that actually has a model configured
+    hub.providers.iter().find_map(|p| {
+        if !p.enabled {
+            return None;
+        }
         p.models
             .iter()
             .find(|m| m.enabled)
@@ -1123,12 +1275,13 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
         .unwrap_or_default();
 
     let resolved_url = resolve_chat_endpoint(provider, &chosen_model);
+    let display_url = redact_display_url(&resolved_url);
     if resolved_url.is_empty() {
         return LlmTestResult {
             ok: false,
             http_status: 0,
             latency_ms: 0,
-            resolved_url,
+            resolved_url: display_url,
             model_id: chosen_model,
             reply_preview: String::new(),
             diagnostic_hint: "请先填写接口地址 (Base URL)。".into(),
@@ -1140,11 +1293,23 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
             ok: false,
             http_status: 0,
             latency_ms: 0,
-            resolved_url,
+            resolved_url: display_url,
             model_id: chosen_model,
             reply_preview: String::new(),
             diagnostic_hint: "请先点击「拉取模型列表」或手动添加一个模型 ID。".into(),
             error: Some("未指定测试模型".into()),
+        };
+    }
+    if let Err(msg) = validate_model_id_for_url(provider, &chosen_model) {
+        return LlmTestResult {
+            ok: false,
+            http_status: 0,
+            latency_ms: 0,
+            resolved_url: display_url,
+            model_id: chosen_model,
+            reply_preview: String::new(),
+            diagnostic_hint: msg.clone(),
+            error: Some(msg),
         };
     }
 
@@ -1155,7 +1320,7 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
                 ok: false,
                 http_status: 0,
                 latency_ms: 0,
-                resolved_url,
+                resolved_url: display_url,
                 model_id: chosen_model,
                 reply_preview: String::new(),
                 diagnostic_hint: e.clone(),
@@ -1186,28 +1351,72 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
     ) {
         Ok(reply) => {
             if (200..300).contains(&reply.status) {
-                let preview = serde_json::from_str::<Value>(&reply.body)
-                    .ok()
-                    .and_then(|v| extract_chat_text(&provider.protocol, &v))
-                    .unwrap_or_else(|| "OK".into());
-                LlmTestResult {
-                    ok: true,
-                    http_status: reply.status,
-                    latency_ms: reply.latency_ms,
-                    resolved_url,
-                    model_id: chosen_model,
-                    reply_preview: truncate_str(preview.trim(), 40),
-                    diagnostic_hint: format!("HTTP {} · {} ms · 连通正常", reply.status, reply.latency_ms),
-                    error: None,
+                match serde_json::from_str::<Value>(&reply.body) {
+                    Ok(val) => {
+                        if let Some(err_msg) = extract_non_null_error_field(&val) {
+                            LlmTestResult {
+                                ok: false,
+                                http_status: reply.status,
+                                latency_ms: reply.latency_ms,
+                                resolved_url: display_url,
+                                model_id: chosen_model,
+                                reply_preview: String::new(),
+                                diagnostic_hint: format!("HTTP {} 但接口返回错误字段", reply.status),
+                                error: Some(err_msg),
+                            }
+                        } else if let Some(preview) = extract_chat_text(&provider.protocol, &val) {
+                            LlmTestResult {
+                                ok: true,
+                                http_status: reply.status,
+                                latency_ms: reply.latency_ms,
+                                resolved_url: display_url,
+                                model_id: chosen_model,
+                                reply_preview: crate::guard::redact_secrets_in_text(&truncate_str(
+                                    preview.trim(),
+                                    40,
+                                )),
+                                diagnostic_hint: format!(
+                                    "HTTP {} · {} ms · 连通正常",
+                                    reply.status, reply.latency_ms
+                                ),
+                                error: None,
+                            }
+                        } else {
+                            LlmTestResult {
+                                ok: false,
+                                http_status: reply.status,
+                                latency_ms: reply.latency_ms,
+                                resolved_url: display_url,
+                                model_id: chosen_model,
+                                reply_preview: String::new(),
+                                diagnostic_hint: "接口返回 2xx 但响应缺少有效模型回复内容，请检查协议类型或路径。".into(),
+                                error: Some("响应中未包含有效聊天文本".into()),
+                            }
+                        }
+                    }
+                    Err(_) => LlmTestResult {
+                        ok: false,
+                        http_status: reply.status,
+                        latency_ms: reply.latency_ms,
+                        resolved_url: display_url,
+                        model_id: chosen_model,
+                        reply_preview: String::new(),
+                        diagnostic_hint: "接口返回非 JSON 内容（可能为网关登录页或错误路径），请检查 Base URL。".into(),
+                        error: Some(crate::guard::redact_secrets_in_text(&truncate_str(
+                            reply.body.trim(),
+                            120,
+                        ))),
+                    },
                 }
             } else {
-                let err_msg = extract_error_message(&reply.body)
-                    .unwrap_or_else(|| truncate_str(reply.body.trim(), 140));
+                let err_msg = extract_error_message(&reply.body).unwrap_or_else(|| {
+                    crate::guard::redact_secrets_in_text(&truncate_str(reply.body.trim(), 140))
+                });
                 LlmTestResult {
                     ok: false,
                     http_status: reply.status,
                     latency_ms: reply.latency_ms,
-                    resolved_url,
+                    resolved_url: display_url,
                     model_id: chosen_model,
                     reply_preview: String::new(),
                     diagnostic_hint: diagnostic_hint_for(reply.status, None, provider),
@@ -1215,16 +1424,19 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
                 }
             }
         }
-        Err(e) => LlmTestResult {
-            ok: false,
-            http_status: 0,
-            latency_ms: 0,
-            resolved_url,
-            model_id: chosen_model,
-            reply_preview: String::new(),
-            diagnostic_hint: diagnostic_hint_for(0, Some(&e), provider),
-            error: Some(e),
-        },
+        Err(e) => {
+            let safe_e = crate::guard::redact_secrets_in_text(&e);
+            LlmTestResult {
+                ok: false,
+                http_status: 0,
+                latency_ms: 0,
+                resolved_url: display_url,
+                model_id: chosen_model,
+                reply_preview: String::new(),
+                diagnostic_hint: diagnostic_hint_for(0, Some(&safe_e), provider),
+                error: Some(safe_e),
+            }
+        }
     }
 }
 
@@ -1239,10 +1451,11 @@ pub struct LlmFetchModelsResult {
 
 pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResult {
     let endpoint = resolve_models_endpoint(provider);
+    let display_endpoint = redact_display_url(&endpoint);
     if endpoint.is_empty() {
         return LlmFetchModelsResult {
             ok: false,
-            endpoint,
+            endpoint: display_endpoint,
             latency_ms: 0,
             models: Vec::new(),
             message: "请先填写接口地址 (Base URL)。".into(),
@@ -1254,7 +1467,7 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
         Err(e) => {
             return LlmFetchModelsResult {
                 ok: false,
-                endpoint,
+                endpoint: display_endpoint,
                 latency_ms: 0,
                 models: Vec::new(),
                 message: e,
@@ -1266,13 +1479,14 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
     let reply = match curl_request("GET", &endpoint, &headers, None, provider.use_proxy, 6, 15) {
         Ok(r) => r,
         Err(e) => {
-            let hint = diagnostic_hint_for(0, Some(&e), provider);
+            let safe_e = crate::guard::redact_secrets_in_text(&e);
+            let hint = diagnostic_hint_for(0, Some(&safe_e), provider);
             return LlmFetchModelsResult {
                 ok: false,
-                endpoint,
+                endpoint: display_endpoint,
                 latency_ms: 0,
                 models: Vec::new(),
-                message: format!("拉取模型列表失败：{e}。{hint}"),
+                message: format!("拉取模型列表失败：{safe_e}。{hint}"),
             };
         }
     };
@@ -1281,7 +1495,7 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
         let hint = diagnostic_hint_for(reply.status, None, provider);
         return LlmFetchModelsResult {
             ok: false,
-            endpoint,
+            endpoint: display_endpoint,
             latency_ms: reply.latency_ms,
             models: Vec::new(),
             message: format!(
@@ -1295,7 +1509,7 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
     if parsed.is_empty() {
         return LlmFetchModelsResult {
             ok: false,
-            endpoint,
+            endpoint: display_endpoint,
             latency_ms: reply.latency_ms,
             models: Vec::new(),
             message: "接口未返回模型数组，请尝试手动添加模型 ID。".into(),
@@ -1321,7 +1535,7 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
 
     LlmFetchModelsResult {
         ok: true,
-        endpoint,
+        endpoint: display_endpoint,
         latency_ms: reply.latency_ms,
         models: items,
         message: format!("已同步 {} 个模型（{} ms）", total, reply.latency_ms),
@@ -1661,7 +1875,16 @@ pub(crate) fn host_of(raw: &str) -> String {
         .split_once("://")
         .map(|(_, rest)| rest)
         .unwrap_or(s);
-    let host_port = without_scheme.split('/').next().unwrap_or("");
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        if let Some((v6, _)) = after_bracket.split_once(']') {
+            return v6.to_ascii_lowercase();
+        }
+    }
     host_port
         .split(':')
         .next()
@@ -1783,7 +2006,7 @@ fn read_source_wrapper(
             name: name.into(),
             path: path.display().to_string(),
             found: true,
-            error: Some(err),
+            error: Some(crate::guard::redact_secrets_in_text(&err)),
             entries: Vec::new(),
         },
     }
@@ -2607,7 +2830,7 @@ fn read_opencode_source(cfg_path: &Path, auth_path: &Path) -> RawImportSource {
                                 endpoint_override: String::new(),
                                 api_key: key.to_string(),
                                 enabled: true,
-                                use_proxy: pr.recommended_proxy,
+                                use_proxy: false,
                                 timeout_secs: 60,
                                 custom_headers: Vec::new(),
                                 models: pr.default_models.iter().map(|m| make_model_item(m)).collect(),
@@ -2628,7 +2851,7 @@ fn read_opencode_source(cfg_path: &Path, auth_path: &Path) -> RawImportSource {
         name: "OpenCode".into(),
         path: display_path,
         found: true,
-        error: err_msg,
+        error: err_msg.map(|e| crate::guard::redact_secrets_in_text(&e)),
         entries,
     }
 }
@@ -2746,7 +2969,7 @@ fn read_env_vars_source() -> RawImportSource {
                         endpoint_override: String::new(),
                         api_key: format!("${env_var}"), // Reference only — never duplicates plaintext!
                         enabled: true,
-                        use_proxy: preset.recommended_proxy,
+                        use_proxy: false,
                         timeout_secs: 60,
                         custom_headers: Vec::new(),
                         models: preset.default_models.iter().map(|m| make_model_item(m)).collect(),
@@ -2806,11 +3029,11 @@ fn extract_models_from_settings(settings: &Value) -> Vec<String> {
     out
 }
 
-/// Strip BOM and JSONC `//` / `/* */` comments outside quoted strings.
+/// Strip BOM and JSONC `//` / `/* */` comments outside quoted strings while preserving UTF-8 bytes.
 pub(crate) fn strip_json_comments(input: &str) -> String {
     let s = input.trim_start_matches('\u{feff}');
     let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     let mut in_str = false;
     let mut escaped = false;
@@ -2818,7 +3041,7 @@ pub(crate) fn strip_json_comments(input: &str) -> String {
     while i < bytes.len() {
         let ch = bytes[i];
         if in_str {
-            out.push(ch as char);
+            out.push(ch);
             if escaped {
                 escaped = false;
             } else if ch == b'\\' {
@@ -2831,7 +3054,7 @@ pub(crate) fn strip_json_comments(input: &str) -> String {
         }
         if ch == b'"' {
             in_str = true;
-            out.push('"');
+            out.push(b'"');
             i += 1;
             continue;
         }
@@ -2850,21 +3073,10 @@ pub(crate) fn strip_json_comments(input: &str) -> String {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        // Preserve multi-byte UTF-8 chars cleanly
-        if ch < 0x80 {
-            out.push(ch as char);
-            i += 1;
-        } else {
-            let rest = &s[i..];
-            if let Some(c) = rest.chars().next() {
-                out.push(c);
-                i += c.len_utf8();
-            } else {
-                break;
-            }
-        }
+        out.push(ch);
+        i += 1;
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn truncate_str(s: &str, max_chars: usize) -> String {
@@ -3060,5 +3272,109 @@ X-Tenant = "team-a"
         assert!(sanitize_http_url("https://attacker.invalid/\"\nheader=\"X:1").is_err());
         assert!(curl_request("GET", "file:///etc/passwd", &[], None, false, 1, 2).is_err());
         assert!(curl_request("GET", "https://attacker.invalid/\\", &[], None, false, 1, 2).is_err());
+    }
+
+    #[test]
+    fn phase5_llm_hardening_hosts_utf8_comments_fallback_and_validation() {
+        // 1. Exact loopback & IPv6 host_of / is_local_endpoint checks
+        assert_eq!(host_of("http://[::1]:11434/v1"), "::1");
+        assert_eq!(host_of("https://user:pass@api.openai.com/v1"), "api.openai.com");
+        assert!(is_local_endpoint("http://127.0.0.1:11434/v1"));
+        assert!(is_local_endpoint("http://localhost:1234/v1"));
+        assert!(is_local_endpoint("http://[::1]:11434/v1"));
+        assert!(!is_local_endpoint("https://localhost.attacker.example/v1"));
+        assert!(!is_local_endpoint("https://127.0.0.1.attacker.example/v1"));
+        assert!(!is_local_endpoint("https://127.0.0.1@attacker.example/v1"));
+        assert!(!is_local_endpoint("https://attacker.example/?x=http://127.0.0.1"));
+
+        // 2. Reject userinfo@ in sanitize_http_url and strip query in display URL
+        assert!(sanitize_http_url("https://user:pass@api.openai.com/v1").is_err());
+        assert_eq!(
+            redact_display_url("https://generativelanguage.googleapis.com/v1beta/models?key=secret"),
+            "https://generativelanguage.googleapis.com/v1beta/models"
+        );
+
+        // 3. Validate model_id when interpolated into URL path templates
+        let mut gem = LlmProviderConfig {
+            id: "gem".into(),
+            name: "Gemini".into(),
+            preset: "gemini".into(),
+            protocol: "gemini".into(),
+            base_url: "https://generativelanguage.googleapis.com/v1beta".into(),
+            endpoint_override: String::new(),
+            api_key: String::new(),
+            enabled: true,
+            use_proxy: false,
+            timeout_secs: 30,
+            custom_headers: Vec::new(),
+            models: Vec::new(),
+            source_tag: String::new(),
+            website: String::new(),
+        };
+        assert!(validate_model_id_for_url(&gem, "gemini-2.5-flash").is_ok());
+        assert!(validate_model_id_for_url(&gem, "gemini-[1-5000]").is_err());
+        assert!(validate_model_id_for_url(&gem, "../../v1/admin?foo=bar").is_err());
+        gem.protocol = "openai_chat".into();
+        gem.endpoint_override = "https://relay.example/v1/{model}/chat".into();
+        assert!(validate_model_id_for_url(&gem, "gpt-4o{1,2}").is_err());
+
+        // 4. strip_json_comments preserves CJK UTF-8 inside strings without mojibake
+        let jsonc = r#"{
+            // comment with 中文
+            "name": "智谱 GLM · 测试" /* inline */
+        }"#;
+        let stripped = strip_json_comments(jsonc);
+        let parsed: Value = serde_json::from_str(&stripped).unwrap();
+        assert_eq!(parsed["name"].as_str(), Some("智谱 GLM · 测试"));
+
+        // 5. extract_non_null_error_field ignores `"error": null` but catches real errors
+        let ok_null_err = json!({"code": 0, "message": "success", "error": null, "choices": []});
+        assert!(extract_non_null_error_field(&ok_null_err).is_none());
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "LeakedKey123456789012345678901234");
+        let real_err = json!({"error": {"message": format!("Incorrect key {fake_ant}")}});
+        let msg = extract_non_null_error_field(&real_err).unwrap();
+        assert!(!msg.contains("LeakedKey123456789012345678901234"));
+
+        // 6. resolve_role_target skips enabled provider with empty models and finds next provider
+        let hub = LlmHubConfig {
+            providers: vec![
+                LlmProviderConfig {
+                    id: "empty-local".into(),
+                    name: "LM Studio".into(),
+                    preset: "lmstudio".into(),
+                    protocol: "openai_chat".into(),
+                    base_url: "http://127.0.0.1:1234/v1".into(),
+                    endpoint_override: String::new(),
+                    api_key: String::new(),
+                    enabled: true,
+                    use_proxy: false,
+                    timeout_secs: 60,
+                    custom_headers: Vec::new(),
+                    models: Vec::new(),
+                    source_tag: String::new(),
+                    website: String::new(),
+                },
+                LlmProviderConfig {
+                    id: "deepseek".into(),
+                    name: "DeepSeek".into(),
+                    preset: "deepseek".into(),
+                    protocol: "openai_chat".into(),
+                    base_url: "https://api.deepseek.com/v1".into(),
+                    endpoint_override: String::new(),
+                    api_key: "sk-test".into(),
+                    enabled: true,
+                    use_proxy: false,
+                    timeout_secs: 60,
+                    custom_headers: Vec::new(),
+                    models: vec![make_model_item("deepseek-chat")],
+                    source_tag: String::new(),
+                    website: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        let (picked_p, picked_m) = resolve_role_target(&hub, "default").unwrap();
+        assert_eq!(picked_p.id, "deepseek");
+        assert_eq!(picked_m, "deepseek-chat");
     }
 }

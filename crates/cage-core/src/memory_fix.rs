@@ -152,8 +152,37 @@ pub fn is_writable_memory_doc(path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(ext.as_str(), "md" | "mdc" | "txt")
-        || matches!(fname.as_str(), ".cursorrules" | ".windsurfrules" | ".clinerules")
+    if matches!(
+        fname.as_str(),
+        ".cursorrules" | ".windsurfrules" | ".clinerules"
+    ) {
+        return true;
+    }
+    if matches!(ext.as_str(), "md" | "mdc") {
+        return !fname.starts_with(".env");
+    }
+    if ext == "txt" {
+        if fname.starts_with('.') {
+            return false;
+        }
+        // Reject common build/dependency/manifest `.txt` files so memory tools cannot mutate them.
+        return !matches!(
+            fname.as_str(),
+            "cmakelists.txt"
+                | "requirements.txt"
+                | "requirements-dev.txt"
+                | "constraints.txt"
+                | "robots.txt"
+                | "humans.txt"
+                | "license.txt"
+                | "copying.txt"
+                | "notice.txt"
+                | "version.txt"
+                | "pip.txt"
+                | "packages.txt"
+        );
+    }
+    false
 }
 
 fn validate_writable_doc(path: &Path) -> Result<()> {
@@ -223,9 +252,19 @@ pub(crate) fn ensure_writable_memory_path_confined(
     };
 
     let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    let home_canon = dirs::home_dir().and_then(|h| fs::canonicalize(&h).ok());
     let proj_pb = PathBuf::from(project_path);
     if project_path != "__cage_global_memory__" && proj_pb.is_dir() {
         if let Ok(c) = fs::canonicalize(&proj_pb) {
+            // Refuse overly broad project roots (`/` or `$HOME`) so callers cannot defeat confinement.
+            let is_fs_root = c.parent().is_none();
+            let is_home_root = home_canon.as_ref().is_some_and(|h| h == &c);
+            if is_fs_root || is_home_root {
+                return Err(CageError::SafetyBlocked(format!(
+                    "安全护栏：拒绝使用过宽的项目根目录 {}",
+                    c.display()
+                )));
+            }
             allowed_roots.push(c);
         }
     }
@@ -248,7 +287,10 @@ pub(crate) fn ensure_writable_memory_path_confined(
     }
 
     if allowed_roots.is_empty() {
-        return Ok(());
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：未解析到受信任的写入根目录，拒绝修改 {}",
+            target.display()
+        )));
     }
     if allowed_roots.iter().any(|root| resolved.starts_with(root)) {
         return Ok(());
@@ -3050,6 +3092,40 @@ mod tests {
             matches!(err, CageError::SafetyBlocked(_)),
             "expected SafetyBlocked for out-of-repo write, got: {err:?}"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase5_memory_fix_blocks_root_home_confinement_and_build_txt_manifests() {
+        assert!(!is_writable_memory_doc(Path::new("/repo/CMakeLists.txt")));
+        assert!(!is_writable_memory_doc(Path::new("/repo/requirements.txt")));
+        assert!(!is_writable_memory_doc(Path::new("/repo/.env.md")));
+        assert!(is_writable_memory_doc(Path::new("/repo/AGENTS.md")));
+        assert!(is_writable_memory_doc(Path::new("/repo/.cursorrules")));
+
+        let base = std::env::temp_dir().join(format!(
+            "cage_mfix_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("note.md");
+        fs::write(&target, "# Note\n").unwrap();
+
+        assert!(matches!(
+            ensure_writable_memory_path_confined("/", &target),
+            Err(CageError::SafetyBlocked(_))
+        ));
+        if let Some(home) = dirs::home_dir() {
+            assert!(matches!(
+                ensure_writable_memory_path_confined(&home.display().to_string(), &target),
+                Err(CageError::SafetyBlocked(_))
+            ));
+        }
 
         let _ = fs::remove_dir_all(&base);
     }

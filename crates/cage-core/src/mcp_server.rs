@@ -20,7 +20,7 @@ use crate::memory_qa::query_project_memory;
 use crate::memory_sync::{apply_canonical_rule_sync, preview_canonical_rule_sync};
 use crate::{CageError, Result};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::time::Duration;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -32,7 +32,6 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<Option<String>> {
-    use std::io::Read as _;
     let mut buf: Vec<u8> = Vec::new();
     let cap = max_bytes.saturating_add(1) as u64;
     let n = reader.take(cap).read_until(b'\n', &mut buf)?;
@@ -83,24 +82,88 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
             continue;
         }
 
-        // Support both LSP-style Content-Length framed transport (case-insensitive header)
+        // Support both LSP-style Content-Length framed transport (case-insensitive headers, any order)
         // and standard newline-delimited JSON, echoing responses in the matching framing.
         let mut use_content_length = false;
-        let payload = if trimmed.len() >= 15
-            && trimmed[..15].eq_ignore_ascii_case("content-length:")
-        {
+        let is_cl_header = trimmed
+            .get(..15)
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"));
+        let is_ct_header = trimmed
+            .get(..13)
+            .is_some_and(|p| p.eq_ignore_ascii_case("content-type:"));
+        let payload = if is_cl_header || is_ct_header {
             use_content_length = true;
-            let len: usize = trimmed[15..].trim().parse().unwrap_or(0);
-            loop {
-                match read_bounded_line(reader, 16 * 1024)? {
-                    None => break,
-                    Some(hl) if hl.trim().is_empty() => break,
-                    Some(_) => continue,
+            let mut content_length: Option<usize> = None;
+            let mut invalid_cl = false;
+            if is_cl_header {
+                match trimmed
+                    .get(15..)
+                    .map(str::trim)
+                    .and_then(|s| s.parse::<usize>().ok())
+                {
+                    Some(n) if n > 0 => content_length = Some(n),
+                    _ => invalid_cl = true,
                 }
             }
-            if len == 0 {
-                continue;
+            const MAX_HEADERS: usize = 32;
+            let mut header_count = 1usize;
+            let mut eof_in_headers = false;
+            let mut header_err: Option<String> = None;
+            loop {
+                match read_bounded_line(reader, 16 * 1024) {
+                    Ok(None) => {
+                        eof_in_headers = true;
+                        break;
+                    }
+                    Ok(Some(hl)) => {
+                        let ht = hl.trim();
+                        if ht.is_empty() {
+                            break;
+                        }
+                        header_count += 1;
+                        if header_count > MAX_HEADERS {
+                            header_err = Some("Too many MCP headers".into());
+                            break;
+                        }
+                        if ht
+                            .get(..15)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("content-length:"))
+                        {
+                            match ht
+                                .get(15..)
+                                .map(str::trim)
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                Some(n) if n > 0 => content_length = Some(n),
+                                _ => invalid_cl = true,
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        header_err = Some(err.to_string());
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
             }
+            if let Some(msg) = header_err {
+                let resp = jsonrpc_error(Value::Null, -32600, &msg);
+                write_framed_json(writer, &resp, true)?;
+                break;
+            }
+            if eof_in_headers {
+                break;
+            }
+            if invalid_cl {
+                let resp = jsonrpc_error(Value::Null, -32600, "Invalid Content-Length header");
+                write_framed_json(writer, &resp, true)?;
+                break;
+            }
+            let Some(len) = content_length else {
+                let resp = jsonrpc_error(Value::Null, -32600, "Missing Content-Length header");
+                write_framed_json(writer, &resp, true)?;
+                break;
+            };
             if len > MAX_MCP_FRAME_BYTES {
                 let resp = jsonrpc_error(
                     Value::Null,
@@ -110,8 +173,11 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
                 write_framed_json(writer, &resp, true)?;
                 break;
             }
-            let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf)?;
+            let mut buf = Vec::with_capacity(len.min(64 * 1024));
+            reader.take(len as u64).read_to_end(&mut buf)?;
+            if buf.len() < len {
+                break;
+            }
             String::from_utf8_lossy(&buf).into_owned()
         } else {
             trimmed.to_string()
@@ -209,20 +275,23 @@ pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match execute_tool(name, &args) {
-                Ok(text) => Some(jsonrpc_ok(
-                    id,
-                    json!({
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": text
-                            }
-                        ],
-                        "isError": false
-                    }),
-                )),
+                Ok(text) => {
+                    let safe_text = redact_secrets_in_text(&text);
+                    Some(jsonrpc_ok(
+                        id,
+                        json!({
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": safe_text
+                                }
+                            ],
+                            "isError": false
+                        }),
+                    ))
+                }
                 Err(err) => {
-                    let err_text = match &err {
+                    let raw_err_text = match &err {
                         CageError::Conflict { .. } => {
                             format!(
                                 "Error: {err}\n\n```json\n{}\n```",
@@ -232,13 +301,14 @@ pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
                         }
                         _ => format!("Error: {err}"),
                     };
+                    let safe_err_text = redact_secrets_in_text(&raw_err_text);
                     Some(jsonrpc_ok(
                         id,
                         json!({
                             "content": [
                                 {
                                     "type": "text",
-                                    "text": err_text
+                                    "text": safe_err_text
                                 }
                             ],
                             "isError": true
@@ -2020,6 +2090,82 @@ mod tests {
         .unwrap();
         assert!(undone.contains("OK"));
         assert!(fs::read_to_string(&agents_md).unwrap().contains("src/missing_old.rs"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase5_mcp_utf8_framing_header_order_and_egress_redaction() {
+        // 1. Multibyte UTF-8 at byte offset 15 in NDJSON must NOT panic
+        let cjk_req = "{\"id\":\"中文测试\",\"method\":\"ping\",\"jsonrpc\":\"2.0\"}\n";
+        let mut out = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(cjk_req.as_bytes()), &mut out).unwrap();
+        let reply = String::from_utf8(out).unwrap();
+        assert!(reply.contains("\"id\":\"中文测试\""), "reply={reply}");
+
+        // 2. Content-Type header BEFORE Content-Length must parse as a single valid framed response
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let framed = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let mut out2 = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(framed.as_bytes()), &mut out2).unwrap();
+        let reply2 = String::from_utf8(out2).unwrap();
+        assert!(reply2.starts_with("Content-Length:"), "reply2={reply2}");
+        assert!(reply2.contains("\"id\":7"), "reply2={reply2}");
+        assert!(!reply2.contains("-32700"), "unexpected parse error: {reply2}");
+
+        // 3. Malformed Content-Length returns framed -32600 instead of silently desyncing
+        let bad_cl = "Content-Length: invalid\r\n\r\n{}";
+        let mut out3 = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(bad_cl.as_bytes()), &mut out3).unwrap();
+        let reply3 = String::from_utf8(out3).unwrap();
+        assert!(reply3.contains("-32600"), "reply3={reply3}");
+
+        // 4. Truncated EOF after huge Content-Length exits cleanly without OOM or error
+        let trunc = "Content-Length: 16777216\r\n";
+        let mut out4 = Vec::new();
+        serve_reader_writer(&mut io::Cursor::new(trunc.as_bytes()), &mut out4).unwrap();
+        assert!(out4.is_empty());
+
+        // 5. Egress DLP redaction covers both Ok and CageError::Conflict payloads
+        let root = std::env::temp_dir().join(format!(
+            "cage_mcp_p5_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let fake_ant = format!("{}{}", "sk-ant-api03-", "McpEgressSecret998877665544332211");
+        let agents_md = root.join("AGENTS.md");
+        fs::write(&agents_md, format!("# Rules\n- token is {fake_ant}\n")).unwrap();
+
+        let resp = handle_jsonrpc_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "edit_project_memory_line",
+                "arguments": {
+                    "project_path": root.to_str().unwrap(),
+                    "source_path": agents_md.to_str().unwrap(),
+                    "line_number": 2,
+                    "new_line": "- clean",
+                    "expected_old_line": "- MISMATCH",
+                    "dry_run": false
+                }
+            }
+        }))
+        .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("McpEgressSecret998877665544332211"),
+            "Conflict error leaked raw secret: {text}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

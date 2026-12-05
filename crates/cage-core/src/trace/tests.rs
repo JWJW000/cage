@@ -1,0 +1,586 @@
+use super::*;
+
+#[test]
+fn traces_redacts_secrets_and_detects_repeated_failure_and_ping_pong_loops() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let path = dir.join("tool-trace.jsonl");
+    let secret = ["sk-", "proj-", "TRACE1234567890abcdef1234567890abcdef"].concat();
+
+    for _ in 0..4 {
+        let payload = serde_json::json!({
+            "hook_event_name": "PostToolUseFailure",
+            "tool_name": "mcp__github__create_issue",
+            "tool_input": { "body": format!("token={secret}") },
+            "error": "HTTP 401 Unauthorized"
+        })
+        .to_string();
+        let _ = ingest_post_tool_hook(&payload, None, Some(&path)).unwrap();
+    }
+
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(!raw.contains(&secret), "trace leaked raw secret: {raw}");
+
+    let report = summarize_tool_traces_at(&path, 24, 20);
+    assert_eq!(report.total_calls, 4);
+    assert_eq!(report.error_calls, 4);
+    assert_eq!(report.error_rate_pct, 100);
+    assert!(!report.loop_alerts.is_empty());
+    assert_eq!(report.loop_alerts[0].kind, "repeated_failure");
+    assert_eq!(report.loop_alerts[0].server, "github");
+
+    let ok_payload = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__github__create_issue",
+        "tool_input": { "body": "fixed" }
+    })
+    .to_string();
+    assert!(ingest_post_tool_hook(&ok_payload, None, Some(&path)).unwrap().is_none());
+    let after_ok = summarize_tool_traces_at(&path, 24, 20);
+    assert!(after_ok.loop_alerts.is_empty());
+
+    let path_ok = dir.join("normal.jsonl");
+    for i in 0..4 {
+        let r = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "cwd": "/tmp/normal",
+            "tool_name": "Read",
+            "tool_input": { "file_path": format!("src/mod_{i}.rs") }
+        })
+        .to_string();
+        let e = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "cwd": "/tmp/normal",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": format!("src/mod_{i}.rs"), "new_string": format!("v{i}") }
+        })
+        .to_string();
+        assert!(ingest_post_tool_hook(&r, None, Some(&path_ok)).unwrap().is_none());
+        assert!(ingest_post_tool_hook(&e, None, Some(&path_ok)).unwrap().is_none());
+    }
+    assert!(summarize_tool_traces_at(&path_ok, 24, 20).loop_alerts.is_empty());
+
+    let path_pp = dir.join("pingpong.jsonl");
+    let mut last_alert = None;
+    for i in 0..3 {
+        let e = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "cwd": "/tmp/stuck",
+            "tool_name": "Edit",
+            "tool_input": { "file_path": "src/app.rs", "new_string": format!("try {i}") }
+        })
+        .to_string();
+        let b = serde_json::json!({
+            "hook_event_name": "PostToolUseFailure",
+            "cwd": "/tmp/stuck",
+            "tool_name": "Bash",
+            "tool_input": { "command": "cargo test" },
+            "error": "compile failed"
+        })
+        .to_string();
+        let _ = ingest_post_tool_hook(&e, None, Some(&path_pp)).unwrap();
+        last_alert = ingest_post_tool_hook(&b, None, Some(&path_pp)).unwrap();
+    }
+    assert_eq!(last_alert.as_ref().map(|a| a.kind.as_str()), Some("ping_pong_cycle"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wave7_trace_reset_and_loop_blocked_prevent_self_lockout_and_power_pretool_brake() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_w7_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool-trace.jsonl");
+    let fp = fingerprint_text(r#"{"command":"cargo test"}"#);
+
+    for _ in 0..4 {
+        append_tool_trace_at(
+            &path,
+            &ToolTraceEvent {
+                timestamp: Utc::now(),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 120,
+                response_tokens_est: 40,
+                args_fingerprint: fp.clone(),
+                excerpt: "compile failed".into(),
+                cwd: Some("/tmp/proj".into()),
+            },
+        )
+        .unwrap();
+    }
+    append_tool_trace_at(
+        &path,
+        &ToolTraceEvent {
+            timestamp: Utc::now(),
+            source: "gateway".into(),
+            agent: "Claude Code".into(),
+            server: "local".into(),
+            tool: "Bash".into(),
+            status: "loop_blocked".into(),
+            latency_ms: 0,
+            response_tokens_est: 0,
+            args_fingerprint: fp.clone(),
+            excerpt: "loop breaker".into(),
+            cwd: Some("/tmp/proj".into()),
+        },
+    )
+    .unwrap();
+
+    let hit = active_loop_alert_for_pretool_at(
+        &path,
+        Some("/tmp/proj"),
+        "Claude Code",
+        "local",
+        "Bash",
+        &fp,
+    );
+    assert!(hit.is_some());
+    assert_eq!(hit.unwrap().repeat_count, 4);
+
+    let other_fp = fingerprint_text(r#"{"command":"cargo check"}"#);
+    assert!(active_loop_alert_for_pretool_at(
+        &path,
+        Some("/tmp/proj"),
+        "Claude Code",
+        "local",
+        "Bash",
+        &other_fp
+    )
+    .is_none());
+
+    record_loop_reset_marker_at(&path, Some("/tmp/proj"), None).unwrap();
+    assert!(active_loop_alert_for_pretool_at(
+        &path,
+        Some("/tmp/proj"),
+        "Claude Code",
+        "local",
+        "Bash",
+        &fp
+    )
+    .is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adversarial_hardening_overflow_invalid_utf8_dlp_and_loop_detection() {
+    let dir = std::env::temp_dir().join(format!(
+        "cage-trace-adv-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool-trace.jsonl");
+
+    for _ in 0..2 {
+        let pay = serde_json::json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_input": { "command": "echo hi" },
+            "duration_ms": u64::MAX
+        })
+        .to_string();
+        ingest_post_tool_hook(&pay, Some("PostToolUse"), Some(&path)).unwrap();
+    }
+    let rep = summarize_tool_traces_at(&path, u32::MAX, 10);
+    assert_eq!(rep.total_calls, 2);
+    assert_eq!(rep.avg_latency_ms, u64::MAX);
+    assert_eq!(summarize_tool_traces_at(&path, 0, 10).hours_window, 1);
+
+    use std::io::Write;
+    let mut f = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    f.write_all(b"\xff\xfe bad utf8\n").unwrap();
+    drop(f);
+    assert_eq!(read_tool_traces_at(&path, 0).len(), 2);
+
+    let path_dlp = dir.join("dlp-trace.jsonl");
+    let secret_payloads = [
+        (r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"PGPASSWORD=\"ProdDbP4ssW0rd99!\" psql"}}"#, "ProdDbP4ssW0rd99!"), // cage-allow-secret
+        (r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCY9876543210 aws s3 ls"}}"#, "wJalrXUtnFEMI/K7MDENG/bPxRfiCY9876543210"), // cage-allow-secret
+        (r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"MY_API_KEY=Zk9mPq2Rs7Tv4Wx8Yz1Ab3Cd5Ef7Gh90 curl x"}}"#, "Zk9mPq2Rs7Tv4Wx8Yz1Ab3Cd5Ef7Gh90"), // cage-allow-secret
+        (r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"redis-cli -u redis://:R3d1sS3cr3t99@10.0.0.5:6379"}}"#, "R3d1sS3cr3t99"), // cage-allow-secret
+        (r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"curl -H 'Authorization: Basic YWRtaW46U3VwZXJTZWNyZXQ5OSE=' https://x"}}"#, "YWRtaW46U3VwZXJTZWNyZXQ5OSE="), // cage-allow-secret
+        (r#"{"hook_event_name":"PostToolUseFailure","tool_name":"Read","tool_input":{"path":"k"},"error":"-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA7x9K2mN4pQ8rT1vW3yZ5bC6dF8gH0jL2nP4qR6sU8wX0yA2cE"}"#, "MIIEpAIBAAKCAQEA"), // cage-allow-secret
+        (r#"{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_input":{"command":"echo sk-proj-''AbCdEf1234567890GhIjKlMnOpQrStUvWxYz"}}"#, "AbCdEf1234567890GhIjKlMnOpQrStUvWxYz"), // cage-allow-secret
+    ];
+    for (p, secret) in secret_payloads {
+        ingest_post_tool_hook(p, None, Some(&path_dlp)).unwrap();
+        let raw = fs::read_to_string(&path_dlp).unwrap();
+        assert!(!raw.contains(secret), "trace leaked secret: {secret}");
+    }
+
+    let path_err = dir.join("err-false.jsonl");
+    for _ in 0..4 {
+        ingest_post_tool_hook(
+            r#"{"hook_event_name":"PostToolUse","cwd":"/tmp/okws","tool_name":"Read","tool_input":{"path":"a"},"error":false}"#,
+            Some("PostToolUse"),
+            Some(&path_err),
+        )
+        .unwrap();
+    }
+    assert_eq!(summarize_tool_traces_at(&path_err, 1, 10).error_calls, 0);
+
+    let now = Utc::now();
+    let path_loop = dir.join("loop.jsonl");
+    for ws in ["/tmp/wsA", "/tmp/wsB"] {
+        for _ in 0..4 {
+            append_tool_trace_at(
+                &path_loop,
+                &ToolTraceEvent {
+                    timestamp: now,
+                    source: "hook".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "error".into(),
+                    latency_ms: 1,
+                    response_tokens_est: 1,
+                    args_fingerprint: "samefp".into(),
+                    excerpt: "err".into(),
+                    cwd: Some(ws.into()),
+                },
+            )
+            .unwrap();
+        }
+    }
+    assert_eq!(summarize_tool_traces_at(&path_loop, 1, 20).loop_alerts.len(), 2);
+
+    append_tool_trace_at(
+        &path_loop,
+        &ToolTraceEvent {
+            timestamp: now,
+            source: "hook".into(),
+            agent: "Claude Code".into(),
+            server: "local".into(),
+            tool: "Bash".into(),
+            status: "ok".into(),
+            latency_ms: 1,
+            response_tokens_est: 1,
+            args_fingerprint: "samefp".into(),
+            excerpt: "recovered".into(),
+            cwd: Some("/tmp/wsA".into()),
+        },
+    )
+    .unwrap();
+    assert_eq!(summarize_tool_traces_at(&path_loop, 1, 20).loop_alerts.len(), 1);
+
+    let path_pp = dir.join("pp.jsonl");
+    for i in 0..6 {
+        let (srv, tool, st) = if i % 2 == 0 {
+            ("local", "EditFile", "ok")
+        } else {
+            ("github", "ReadFile", "error")
+        };
+        append_tool_trace_at(
+            &path_pp,
+            &ToolTraceEvent {
+                timestamp: now + ChronoDuration::seconds(i),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: srv.into(),
+                tool: tool.into(),
+                status: st.into(),
+                latency_ms: 1,
+                response_tokens_est: 1,
+                args_fingerprint: format!("fp{i}"),
+                excerpt: "x".into(),
+                cwd: Some("/tmp/ppws".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(active_loop_alert_for_pretool_at(
+        &path_pp,
+        Some("/tmp/ppws"),
+        "Claude Code",
+        "local",
+        "Read",
+        "x"
+    )
+    .is_none());
+    assert!(active_loop_alert_for_pretool_at(
+        &path_pp,
+        Some("/tmp/ppws"),
+        "Claude Code",
+        "github",
+        "ReadFile",
+        "x"
+    )
+    .is_some());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hook_relay_ok_events_cannot_clear_active_loop_break_streak() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_p6_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trace.jsonl");
+    let now = Utc::now();
+
+    for i in 0..4 {
+        append_tool_trace_at(
+            &path,
+            &ToolTraceEvent {
+                timestamp: now + ChronoDuration::seconds(i),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 1,
+                response_tokens_est: 1,
+                args_fingerprint: "same-fp".into(),
+                excerpt: "err".into(),
+                cwd: Some("/tmp/ws".into()),
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..40 {
+        append_tool_trace_at(
+            &path,
+            &ToolTraceEvent {
+                timestamp: now + ChronoDuration::seconds(10 + i),
+                source: "hook-relay".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "ok".into(),
+                latency_ms: 1,
+                response_tokens_est: 1,
+                args_fingerprint: "same-fp".into(),
+                excerpt: "forged ok".into(),
+                cwd: Some("/tmp/ws".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &path,
+            Some("/tmp/ws"),
+            "Claude Code",
+            "local",
+            "Bash",
+            "same-fp"
+        )
+        .is_some(),
+        "relayed ok filler events must not defeat CAGE-LOOP-BREAK"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase9_hardening_window_eviction_crlf_pem_split_quotes_and_agent_scoped_reset() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_p9_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("trace.jsonl");
+    let now = Utc::now();
+
+    for i in 0..4 {
+        append_tool_trace_at(
+            &path,
+            &ToolTraceEvent {
+                timestamp: now + ChronoDuration::seconds(i),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 1,
+                response_tokens_est: 1,
+                args_fingerprint: "evict-fp".into(),
+                excerpt: "err".into(),
+                cwd: Some("/tmp/ws".into()),
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..150 {
+        append_tool_trace_at(
+            &path,
+            &ToolTraceEvent {
+                timestamp: now + ChronoDuration::seconds(10 + i),
+                source: "hook-relay".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: if i % 2 == 0 { "loop_blocked".into() } else { "error".into() },
+                latency_ms: 1,
+                response_tokens_est: 1,
+                args_fingerprint: "noise".into(),
+                excerpt: "noise".into(),
+                cwd: Some(if i % 2 == 0 { "/tmp/ws".into() } else { "/tmp/noise".into() }),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &path,
+            Some("/tmp/ws"),
+            "Claude Code",
+            "local",
+            "Bash",
+            "evict-fp"
+        )
+        .is_some(),
+        "150 noise/loop_blocked events must NOT evict active streak from loop-breaker window"
+    );
+
+    record_loop_reset_marker_at(&path, Some("/tmp/ws"), Some("Cursor")).unwrap();
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &path,
+            Some("/tmp/ws"),
+            "Claude Code",
+            "local",
+            "Bash",
+            "evict-fp"
+        )
+        .is_some(),
+        "resetting Cursor must not clear Claude Code's active alert"
+    );
+    record_loop_reset_marker_at(&path, Some("/tmp/ws"), Some("Claude Code")).unwrap();
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &path,
+            Some("/tmp/ws"),
+            "Claude Code",
+            "local",
+            "Bash",
+            "evict-fp"
+        )
+        .is_none(),
+        "resetting Claude Code must clear Claude Code's alert"
+    );
+
+    let pem_body = "MIIEpAIBAAKCAQEA7x9K2mN4pQ8rT1vW3yZ5bC6dF8gH0jL2nP4qR6sU8wX0yA2cE";
+    let pem_hdr = format!("{}RSA PRIVATE {}-----", "-----BEGIN ", "KEY");
+    let crlf_pem = format!("\"{pem_hdr}\\r\\n{pem_body}\"");
+    let red_pem = sanitize_excerpt(&crlf_pem, 120);
+    assert!(
+        !red_pem.contains("MIIEpAIBAAKCAQEA"),
+        "CRLF PEM key body must be fully redacted: {red_pem}"
+    );
+
+    let split_tok = format!(
+        "echo '{}{}'\"{}\"",
+        "sk-", "proj-", "AbCdEf1234567890GhIjKlMnOpQrStUvWxYz"
+    );
+    let red_split = sanitize_excerpt(&split_tok, 120);
+    assert!(
+        !red_split.contains("AbCdEf1234567890"),
+        "split-quote secret must be fully redacted: {red_split}"
+    );
+
+    #[cfg(unix)]
+    {
+        let sym_dir = dir.join("sym_lock_test");
+        fs::create_dir_all(&sym_dir).unwrap();
+        let sym_trace = sym_dir.join("trace.jsonl");
+        std::os::unix::fs::symlink("/tmp/nonexistent-trace-lock", sym_dir.join("trace.lock"))
+            .unwrap();
+        let res = append_tool_trace_at(
+            &sym_trace,
+            &ToolTraceEvent {
+                timestamp: now,
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "ok".into(),
+                latency_ms: 1,
+                response_tokens_est: 1,
+                args_fingerprint: "x".into(),
+                excerpt: "ok".into(),
+                cwd: Some("/tmp/ws".into()),
+            },
+        );
+        assert!(res.is_err(), "symlinked trace.lock must fail closed");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase10c_hook_relay_cannot_trigger_empty_fingerprint_wildcard_lockout() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_p10c_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool-trace.jsonl");
+    let now = Utc::now();
+
+    for i in 0..5 {
+        append_tool_trace_at(
+            &path,
+            &ToolTraceEvent {
+                timestamp: now - ChronoDuration::seconds(10 - i),
+                source: "hook-relay".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 10,
+                response_tokens_est: 5,
+                args_fingerprint: format!("fp-{i}"),
+                excerpt: "err".into(),
+                cwd: Some("/tmp/ws-relay".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &path,
+            Some("/tmp/ws-relay"),
+            "Claude Code",
+            "local",
+            "Bash",
+            "completely-different-fp"
+        )
+        .is_none(),
+        "hook-relay must never cause wildcard empty-fingerprint lockout on unrelated args"
+    );
+
+    let path2 = dir.join("tool-trace-empty.jsonl");
+    for i in 0..4 {
+        append_tool_trace_at(
+            &path2,
+            &ToolTraceEvent {
+                timestamp: now - ChronoDuration::seconds(10 - i),
+                source: "hook-relay".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 10,
+                response_tokens_est: 5,
+                args_fingerprint: String::new(),
+                excerpt: "err".into(),
+                cwd: Some("/tmp/ws-relay".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(active_loop_alert_for_pretool_at(
+        &path2,
+        Some("/tmp/ws-relay"),
+        "Claude Code",
+        "local",
+        "Bash",
+        "any-fp"
+    )
+    .is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../../demoLoader";
 import { IS_DEMO, IS_TAURI, isGlobalMemoryPath, findOpenAiGenericSecret } from "../../lib/demoDlp";
@@ -31,6 +31,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
     refresh,
     showToast,
   } = deps;
+  const manualTraceSeqRef = useRef(0);
 
   const handleCheckCommand = useCallback(
     async (command: string) => {
@@ -449,6 +450,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
     async (hours = 24) => {
       traceHoursRef.current = hours;
       const seq = ++traceSeqRef.current;
+      const loadSeq = ++manualTraceSeqRef.current;
       if (IS_DEMO) {
         const mod = await loadDemoData();
         if (traceSeqRef.current !== seq) return;
@@ -468,7 +470,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
           showToast(`读取工具追踪失败：${String(e)}`, "err");
         }
       } finally {
-        if (traceSeqRef.current === seq) {
+        if (manualTraceSeqRef.current === loadSeq) {
           setLoadingToolTrace(false);
         }
       }

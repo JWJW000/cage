@@ -67,6 +67,7 @@ export function MenuBarPopover({
 
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
+  const manualRefreshSeqRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -135,6 +136,7 @@ export function MenuBarPopover({
       }
       if (!isTauri) return;
       const seq = ++loadSeqRef.current;
+      const manualSeq = quiet ? 0 : ++manualRefreshSeqRef.current;
       if (!quiet) setRefreshing(true);
       try {
         const pop = await invoke<TrayPopoverState>("get_tray_popover_state");
@@ -153,7 +155,7 @@ export function MenuBarPopover({
           flashNotice(`刷新失败 · ${String(e)}`);
         }
       } finally {
-        if (mountedRef.current && loadSeqRef.current === seq && !quiet) {
+        if (mountedRef.current && !quiet && manualRefreshSeqRef.current === manualSeq) {
           setRefreshing(false);
         }
       }

@@ -106,7 +106,11 @@ export function CheckpointsTab({
   };
 
   useEffect(() => {
-    if (!visible || !ckptRepo.trim() || !onListCheckpoints) return;
+    if (!visible || !ckptRepo.trim() || !onListCheckpoints) {
+      ckptLoadSeqRef.current += 1;
+      setLoadingCkpts(false);
+      return;
+    }
     const targetRepo = ckptRepo.trim();
     let cancelled = false;
     const delayMs = ckptCustomPathMode ? 300 : 0;

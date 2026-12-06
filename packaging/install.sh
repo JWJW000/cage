@@ -7,14 +7,21 @@ REPO="${CAGE_REPO:-JWJW000/cage}"
 VERSION="${CAGE_VERSION:-latest}"
 INSTALL_DIR="${CAGE_INSTALL_DIR:-$HOME/.local/bin}"
 
-if ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s\n' "$REPO" | grep -Fq '..'; then
+if [ "$(printf '%s\n' "$REPO" | wc -l)" -ne 1 ] || ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s\n' "$REPO" | grep -Fq '..'; then
   echo "Invalid CAGE_REPO: $REPO" >&2
   exit 1
 fi
 
-if ! printf '%s\n' "$VERSION" | grep -Eq '^(latest|v?[0-9A-Za-z._-]+)$' || printf '%s\n' "$VERSION" | grep -Fq '..'; then
+if [ "$(printf '%s\n' "$VERSION" | wc -l)" -ne 1 ] || ! printf '%s\n' "$VERSION" | grep -Eq '^(latest|v?[0-9A-Za-z._-]+)$' || printf '%s\n' "$VERSION" | grep -Fq '..'; then
   echo "Invalid CAGE_VERSION: $VERSION" >&2
   exit 1
+fi
+
+if [ "$VERSION" != "latest" ]; then
+  case "$VERSION" in
+    v*) ;;
+    *) VERSION="v${VERSION}" ;;
+  esac
 fi
 
 OS="$(uname -s)"
@@ -55,7 +62,10 @@ cleanup() {
     rm -f "$STAGE_BIN"
   fi
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 129' HUP
 
 echo "Downloading ${URL}..."
 curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --noproxy '*' -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"
@@ -94,6 +104,10 @@ if [ ! -f "${TMP_DIR}/cage" ] || [ -L "${TMP_DIR}/cage" ]; then
 fi
 
 mkdir -p "$INSTALL_DIR"
+if [ -d "${INSTALL_DIR}/cage" ]; then
+  echo "Cannot install: ${INSTALL_DIR}/cage is an existing directory" >&2
+  exit 1
+fi
 STAGE_BIN="$(mktemp "${INSTALL_DIR}/.cage.XXXXXX")"
 cp "${TMP_DIR}/cage" "$STAGE_BIN"
 chmod 755 "$STAGE_BIN"

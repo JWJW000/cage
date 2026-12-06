@@ -124,7 +124,8 @@ export function MemoryFactInspectorDrawer({
 
   const activeFactIdRef = useRef(activeFact.id);
   activeFactIdRef.current = activeFact.id;
-  const aiReqSeqRef = useRef(0);
+  const analyzeSeqRef = useRef(0);
+  const draftSeqRef = useRef(0);
 
   const activeSuggested = activeFact.suggested_fix ?? null;
   const activeOriginalLine = getFactOriginalLine(activeFact);
@@ -221,18 +222,18 @@ export function MemoryFactInspectorDrawer({
       onOpenLlmSettings();
       return;
     }
-    const seq = ++aiReqSeqRef.current;
+    const seq = ++analyzeSeqRef.current;
     const targetFactId = fact.id;
     setAnalyzingAi(true);
     setConfirmDeleteLine(false);
     try {
       const res = await onAnalyzeFact(fact.id);
-      if (activeFactIdRef.current !== targetFactId || aiReqSeqRef.current !== seq) return;
+      if (activeFactIdRef.current !== targetFactId || analyzeSeqRef.current !== seq) return;
       if (res) {
         setAiAnalysis(res);
       }
     } finally {
-      if (activeFactIdRef.current === targetFactId && aiReqSeqRef.current === seq) {
+      if (activeFactIdRef.current === targetFactId && analyzeSeqRef.current === seq) {
         setAnalyzingAi(false);
       }
     }
@@ -245,7 +246,7 @@ export function MemoryFactInspectorDrawer({
     }
     const instr = (instructionOverride ?? feedbackInput).trim();
     if (!instr) return;
-    const seq = ++aiReqSeqRef.current;
+    const seq = ++draftSeqRef.current;
     const targetFactId = fact.id;
     setDraftingAi(true);
     setConfirmDeleteLine(false);
@@ -256,7 +257,7 @@ export function MemoryFactInspectorDrawer({
         aiReviewDraft?.suggested_line ?? null,
         aiAnalysis ? `${aiAnalysis.zh_translation}\n${aiAnalysis.analysis}` : null
       );
-      if (activeFactIdRef.current !== targetFactId || aiReqSeqRef.current !== seq) return;
+      if (activeFactIdRef.current !== targetFactId || draftSeqRef.current !== seq) return;
       if (draft) {
         setAiReviewDraft(draft);
         setReviewRound((r) => r + 1);
@@ -264,7 +265,7 @@ export function MemoryFactInspectorDrawer({
         setEditingLine(false);
       }
     } finally {
-      if (activeFactIdRef.current === targetFactId && aiReqSeqRef.current === seq) {
+      if (activeFactIdRef.current === targetFactId && draftSeqRef.current === seq) {
         setDraftingAi(false);
       }
     }
@@ -310,7 +311,7 @@ export function MemoryFactInspectorDrawer({
       onOpenLlmSettings();
       return;
     }
-    const seq = ++aiReqSeqRef.current;
+    const seq = ++draftSeqRef.current;
     const targetFactId = fact.id;
     setDraftingAi(true);
     try {
@@ -320,7 +321,7 @@ export function MemoryFactInspectorDrawer({
         null,
         aiAnalysis ? `${aiAnalysis.zh_translation}\n${aiAnalysis.analysis}` : null
       );
-      if (activeFactIdRef.current !== targetFactId || aiReqSeqRef.current !== seq) return;
+      if (activeFactIdRef.current !== targetFactId || draftSeqRef.current !== seq) return;
       if (draft) {
         setDraftLine(draft.suggested_line);
         setAiDraftMeta({
@@ -332,7 +333,7 @@ export function MemoryFactInspectorDrawer({
         setConfirmDeleteLine(false);
       }
     } finally {
-      if (activeFactIdRef.current === targetFactId && aiReqSeqRef.current === seq) {
+      if (activeFactIdRef.current === targetFactId && draftSeqRef.current === seq) {
         setDraftingAi(false);
       }
     }
@@ -361,7 +362,8 @@ export function MemoryFactInspectorDrawer({
   };
 
   useEffect(() => {
-    aiReqSeqRef.current += 1;
+    analyzeSeqRef.current += 1;
+    draftSeqRef.current += 1;
     setConfirmDeleteLine(false);
     setDeletingLine(false);
     setEditingLine(false);

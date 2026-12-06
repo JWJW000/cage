@@ -44,11 +44,13 @@ export function GuardGitGatePanel({
 
   const workspaceRef = useRef(selectedWorkspace);
   workspaceRef.current = selectedWorkspace;
-  const scanSeqRef = useRef(0);
+  const gateRunSeqRef = useRef(0);
+  const scopedScanSeqRef = useRef(0);
   const hookSeqRef = useRef(0);
 
   useEffect(() => {
-    scanSeqRef.current += 1;
+    gateRunSeqRef.current += 1;
+    scopedScanSeqRef.current += 1;
     hookSeqRef.current += 1;
     setGateReport(null);
     setScopedSecretsReport(null);
@@ -101,12 +103,12 @@ export function GuardGitGatePanel({
                 setDiffScope(next);
                 if (selectedWorkspace && onScanStagedSecrets) {
                   const targetWs = selectedWorkspace;
-                  const seq = ++scanSeqRef.current;
+                  const seq = ++scopedScanSeqRef.current;
                   const rep = await onScanStagedSecrets(
                     targetWs,
                     next === "staged" ? undefined : next
                   );
-                  if (scanSeqRef.current === seq && workspaceRef.current === targetWs && rep) {
+                  if (scopedScanSeqRef.current === seq && workspaceRef.current === targetWs && rep) {
                     setScopedSecretsReport(rep);
                   }
                 }
@@ -214,7 +216,8 @@ export function GuardGitGatePanel({
               onClick={async () => {
                 if (!selectedWorkspace) return;
                 const targetWs = selectedWorkspace;
-                const seq = ++scanSeqRef.current;
+                const runSeq = ++gateRunSeqRef.current;
+                const scopedSeq = ++scopedScanSeqRef.current;
                 setRunningGate(true);
                 try {
                   const [rep, scoped] = await Promise.all([
@@ -226,11 +229,11 @@ export function GuardGitGatePanel({
                         )
                       : Promise.resolve(null),
                   ]);
-                  if (scanSeqRef.current !== seq || workspaceRef.current !== targetWs) return;
-                  if (rep) setGateReport(rep);
-                  if (scoped) setScopedSecretsReport(scoped);
+                  if (workspaceRef.current !== targetWs) return;
+                  if (gateRunSeqRef.current === runSeq && rep) setGateReport(rep);
+                  if (scopedScanSeqRef.current === scopedSeq && scoped) setScopedSecretsReport(scoped);
                 } finally {
-                  if (scanSeqRef.current === seq) setRunningGate(false);
+                  if (gateRunSeqRef.current === runSeq) setRunningGate(false);
                 }
               }}
             >

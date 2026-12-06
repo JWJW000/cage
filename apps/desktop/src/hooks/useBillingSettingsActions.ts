@@ -186,27 +186,29 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     async (win: string) => {
       const seq = ++allCostSeqRef.current;
       setCostWindow(win);
-      if (win === "all") {
-        if (IS_DEMO) {
-          const mod = await loadDemoData();
+      if (win !== "all") {
+        setLoadingAllCost(false);
+        return;
+      }
+      if (IS_DEMO) {
+        const mod = await loadDemoData();
+        if (allCostSeqRef.current !== seq) return;
+        setAllCostReport(mod.DEMO_COST_ALL);
+        return;
+      }
+      if (IS_TAURI) {
+        setLoadingAllCost(true);
+        try {
+          const allCost = await invoke<CostReport>("get_cost", { days: null });
           if (allCostSeqRef.current !== seq) return;
-          setAllCostReport(mod.DEMO_COST_ALL);
-          return;
-        }
-        if (IS_TAURI) {
-          setLoadingAllCost(true);
-          try {
-            const allCost = await invoke<CostReport>("get_cost", { days: null });
-            if (allCostSeqRef.current !== seq) return;
-            setAllCostReport(allCost);
-          } catch (e) {
-            if (allCostSeqRef.current === seq) {
-              showToast(`读取全部历史失败：${String(e)}`, "err");
-            }
-          } finally {
-            if (allCostSeqRef.current === seq) {
-              setLoadingAllCost(false);
-            }
+          setAllCostReport(allCost);
+        } catch (e) {
+          if (allCostSeqRef.current === seq) {
+            showToast(`读取全部历史失败：${String(e)}`, "err");
+          }
+        } finally {
+          if (allCostSeqRef.current === seq) {
+            setLoadingAllCost(false);
           }
         }
       }

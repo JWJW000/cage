@@ -126,12 +126,20 @@ export function MemorySourcesTab({
   projectRef.current = detail.summary.path;
   const harvestSeqRef = useRef(0);
   const trustSeqRef = useRef(0);
+  const trustLoadSeqRef = useRef(0);
+  const scrubSeqRef = useRef(0);
   const ruleSyncSeqRef = useRef(0);
+  const ruleSyncLoadSeqRef = useRef(0);
+  const ruleSyncApplySeqRef = useRef(0);
 
   useEffect(() => {
     harvestSeqRef.current += 1;
     trustSeqRef.current += 1;
+    trustLoadSeqRef.current += 1;
+    scrubSeqRef.current += 1;
     ruleSyncSeqRef.current += 1;
+    ruleSyncLoadSeqRef.current += 1;
+    ruleSyncApplySeqRef.current += 1;
     setHarvestLoading(false);
     setRepoTrustLoading(false);
     setScrubbingSecrets(false);
@@ -148,10 +156,15 @@ export function MemorySourcesTab({
   useEffect(() => {
     if (detail.summary.is_global) return;
     let cancelled = false;
+    const targetPath = detail.summary.path;
+    const seq = ++ruleSyncSeqRef.current;
+    const loadSeq = ++ruleSyncLoadSeqRef.current;
     setLoadingRuleSync(true);
     onPreviewRuleSync(null)
       .then((plan) => {
-        if (cancelled || !plan) return;
+        if (cancelled || ruleSyncSeqRef.current !== seq || projectRef.current !== targetPath || !plan) {
+          return;
+        }
         setRuleSyncPlan(plan);
         setRuleSyncCanonical(plan.canonical_rel_path);
         setRuleSyncTargets(
@@ -159,7 +172,7 @@ export function MemorySourcesTab({
         );
       })
       .finally(() => {
-        if (!cancelled) setLoadingRuleSync(false);
+        if (!cancelled && ruleSyncLoadSeqRef.current === loadSeq) setLoadingRuleSync(false);
       });
     return () => {
       cancelled = true;
@@ -169,6 +182,7 @@ export function MemorySourcesTab({
   const handleRunRepoTrust = async () => {
     if (!onAuditRepoTrust || repoTrustLoading) return;
     const seq = ++trustSeqRef.current;
+    const loadSeq = ++trustLoadSeqRef.current;
     const targetPath = detail.summary.path;
     setRepoTrustLoading(true);
     try {
@@ -177,13 +191,14 @@ export function MemorySourcesTab({
         setRepoTrust(res);
       }
     } finally {
-      if (trustSeqRef.current === seq) setRepoTrustLoading(false);
+      if (trustLoadSeqRef.current === loadSeq) setRepoTrustLoading(false);
     }
   };
 
   const handleScrubLocal = async () => {
     if (!onScrubLocalSettings || scrubbingSecrets) return;
     const seq = ++trustSeqRef.current;
+    const scrubSeq = ++scrubSeqRef.current;
     const targetPath = detail.summary.path;
     setScrubbingSecrets(true);
     try {
@@ -195,7 +210,7 @@ export function MemorySourcesTab({
         }
       }
     } finally {
-      if (trustSeqRef.current === seq) setScrubbingSecrets(false);
+      if (scrubSeqRef.current === scrubSeq) setScrubbingSecrets(false);
     }
   };
 
@@ -257,6 +272,7 @@ export function MemorySourcesTab({
 
   const handleChangeCanonicalSource = async (nextCanonical: string) => {
     const seq = ++ruleSyncSeqRef.current;
+    const loadSeq = ++ruleSyncLoadSeqRef.current;
     const targetPath = detail.summary.path;
     setRuleSyncCanonical(nextCanonical);
     setLoadingRuleSync(true);
@@ -269,7 +285,7 @@ export function MemorySourcesTab({
         );
       }
     } finally {
-      if (ruleSyncSeqRef.current === seq) setLoadingRuleSync(false);
+      if (ruleSyncLoadSeqRef.current === loadSeq) setLoadingRuleSync(false);
     }
   };
 
@@ -277,6 +293,7 @@ export function MemorySourcesTab({
     const ids = Array.from(ruleSyncTargets);
     if (ids.length === 0 || applyingRuleSync) return;
     const seq = ++ruleSyncSeqRef.current;
+    const applySeq = ++ruleSyncApplySeqRef.current;
     const targetPath = detail.summary.path;
     setApplyingRuleSync(true);
     try {
@@ -291,7 +308,7 @@ export function MemorySourcesTab({
         }
       }
     } finally {
-      if (ruleSyncSeqRef.current === seq) setApplyingRuleSync(false);
+      if (ruleSyncApplySeqRef.current === applySeq) setApplyingRuleSync(false);
     }
   };
 

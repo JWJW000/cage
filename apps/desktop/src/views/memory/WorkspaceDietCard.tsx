@@ -41,10 +41,15 @@ export function WorkspaceDietCard({
   const projectRef = useRef(detail.summary.path);
   projectRef.current = detail.summary.path;
   const dietSeqRef = useRef(0);
+  const dietLoadSeqRef = useRef(0);
+  const ignoreApplySeqRef = useRef(0);
 
   useEffect(() => {
     dietSeqRef.current += 1;
+    dietLoadSeqRef.current += 1;
+    ignoreApplySeqRef.current += 1;
     setDietLoading(false);
+    setApplyingIgnore(false);
     setDietReport(null);
     setDietAgent("all");
   }, [selectedProjectPath]);
@@ -53,6 +58,7 @@ export function WorkspaceDietCard({
     if (detail.summary.is_global) return;
     const targetPath = detail.summary.path;
     const seq = ++dietSeqRef.current;
+    const loadSeq = ++dietLoadSeqRef.current;
     let cancelled = false;
     setDietLoading(true);
     onAnalyzeContextDiet(targetPath)
@@ -62,7 +68,7 @@ export function WorkspaceDietCard({
         }
       })
       .finally(() => {
-        if (!cancelled && dietSeqRef.current === seq) setDietLoading(false);
+        if (!cancelled && dietLoadSeqRef.current === loadSeq) setDietLoading(false);
       });
     return () => {
       cancelled = true;
@@ -102,6 +108,7 @@ export function WorkspaceDietCard({
                   onClick={async () => {
                     const targetPath = detail.summary.path;
                     const seq = ++dietSeqRef.current;
+                    const applySeq = ++ignoreApplySeqRef.current;
                     setApplyingIgnore(true);
                     try {
                       await onApplyClaudeIgnoreDiet(
@@ -120,7 +127,7 @@ export function WorkspaceDietCard({
                         setDietReport(refreshed);
                       }
                     } finally {
-                      setApplyingIgnore(false);
+                      if (ignoreApplySeqRef.current === applySeq) setApplyingIgnore(false);
                     }
                   }}
                 >
@@ -136,6 +143,7 @@ export function WorkspaceDietCard({
               onClick={async () => {
                 const targetPath = detail.summary.path;
                 const seq = ++dietSeqRef.current;
+                const loadSeq = ++dietLoadSeqRef.current;
                 setDietLoading(true);
                 try {
                   const res = await onAnalyzeContextDiet(
@@ -146,7 +154,7 @@ export function WorkspaceDietCard({
                     setDietReport(res);
                   }
                 } finally {
-                  if (dietSeqRef.current === seq) setDietLoading(false);
+                  if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
                 }
               }}
             >
@@ -162,6 +170,7 @@ export function WorkspaceDietCard({
             onChange={async (next) => {
               const targetPath = detail.summary.path;
               const seq = ++dietSeqRef.current;
+              const loadSeq = ++dietLoadSeqRef.current;
               setDietAgent(next);
               setDietLoading(true);
               try {
@@ -173,7 +182,7 @@ export function WorkspaceDietCard({
                   setDietReport(res);
                 }
               } finally {
-                if (dietSeqRef.current === seq) setDietLoading(false);
+                if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
               }
             }}
             options={[
@@ -204,6 +213,7 @@ export function WorkspaceDietCard({
                 onClick={async () => {
                   const targetPath = detail.summary.path;
                   const seq = ++dietSeqRef.current;
+                  const loadSeq = ++dietLoadSeqRef.current;
                   setDietAgent(ag.agent_id);
                   setDietLoading(true);
                   try {
@@ -215,7 +225,7 @@ export function WorkspaceDietCard({
                       setDietReport(res);
                     }
                   } finally {
-                    if (dietSeqRef.current === seq) setDietLoading(false);
+                    if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
                   }
                 }}
               >
@@ -278,6 +288,7 @@ export function WorkspaceDietCard({
                               onClick={async () => {
                                 const targetPath = detail.summary.path;
                                 const seq = ++dietSeqRef.current;
+                                const applySeq = ++ignoreApplySeqRef.current;
                                 setApplyingIgnore(true);
                                 try {
                                   await onApplyClaudeIgnoreDiet(
@@ -296,7 +307,7 @@ export function WorkspaceDietCard({
                                     setDietReport(refreshed);
                                   }
                                 } finally {
-                                  if (dietSeqRef.current === seq) setApplyingIgnore(false);
+                                  if (ignoreApplySeqRef.current === applySeq) setApplyingIgnore(false);
                                 }
                               }}
                             >
@@ -419,6 +430,7 @@ export function WorkspaceDietCard({
                                 if (dietSeqRef.current !== seq || projectRef.current !== targetPath) {
                                   return;
                                 }
+                                const loadSeq = ++dietLoadSeqRef.current;
                                 setDietLoading(true);
                                 try {
                                   const refreshed = await onAnalyzeContextDiet(
@@ -433,7 +445,7 @@ export function WorkspaceDietCard({
                                     setDietReport(refreshed);
                                   }
                                 } finally {
-                                  if (dietSeqRef.current === seq) setDietLoading(false);
+                                  if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
                                 }
                               }}
                             >
@@ -480,6 +492,7 @@ export function WorkspaceDietCard({
                             onClick={async () => {
                               const targetPath = detail.summary.path;
                               const seq = ++dietSeqRef.current;
+                              const applySeq = ++ignoreApplySeqRef.current;
                               setApplyingIgnore(true);
                               try {
                                 await onApplyClaudeIgnoreDiet(targetPath, [
@@ -497,7 +510,7 @@ export function WorkspaceDietCard({
                                   setDietReport(refreshed);
                                 }
                               } finally {
-                                if (dietSeqRef.current === seq) setApplyingIgnore(false);
+                                if (ignoreApplySeqRef.current === applySeq) setApplyingIgnore(false);
                               }
                             }}
                           >

@@ -15,6 +15,7 @@ class Cage < Formula
   end
 
   on_linux do
+    depends_on arch: :x86_64
     if Hardware::CPU.intel?
       url "https://github.com/JWJW000/cage/releases/download/v#{version}/cage-x86_64-unknown-linux-gnu.tar.gz"
       sha256 "ff6aad2f4d9f09c48ccd46e177178b40c5ca5b55ff0c03049a27fc038f9dfcf2"
@@ -33,8 +34,8 @@ class Cage < Formula
         cage mcp scan
         cage orphans --dry-run
 
-      On macOS, you can also install the menubar desktop app (with bundled CLI):
-        brew install --cask JWJW000/tap/cage
+      On macOS, to switch to the menubar desktop app (which bundles the CLI):
+        brew uninstall cage && brew install --cask JWJW000/tap/cage
     EOS
   end
 

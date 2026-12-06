@@ -247,6 +247,7 @@ export function MainApp({
   const configSaveInFlightCountRef = useRef(0);
   const pendingConfigDraftRef = useRef<CageConfig | null>(null);
   const memoryLoadSeqRef = useRef(0);
+  const memoryLoadingSeqRef = useRef(0);
   const traceSeqRef = useRef(0);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const refreshInFlightRef = useRef(false);
@@ -318,6 +319,7 @@ export function MainApp({
     async (projectPath: string, forceRefresh = false) => {
       if (!projectPath) return;
       const seq = ++memoryLoadSeqRef.current;
+      const loadSeq = ++memoryLoadingSeqRef.current;
       if (IS_DEMO) {
         const mod = await loadDemoData();
         if (memoryLoadSeqRef.current !== seq) return;
@@ -338,7 +340,7 @@ export function MainApp({
           showToast(`读取项目记忆失败：${String(e)}`, "err");
         }
       } finally {
-        if (memoryLoadSeqRef.current === seq) {
+        if (memoryLoadingSeqRef.current === loadSeq) {
           setMemoryLoading(false);
         }
       }
@@ -387,7 +389,7 @@ export function MainApp({
         } else if (traceHoursRef.current !== 24 && viewRef.current === "guard") {
           const customHours = traceHoursRef.current;
           const tSeq = ++traceSeqRef.current;
-          invoke<ToolTraceReport>("get_tool_trace_summary", { hours: customHours, limit: 60 })
+          invoke<ToolTraceReport>("get_tool_trace_cmd", { hours: customHours, limit: 40 })
             .then((rep) => {
               if (traceSeqRef.current === tSeq && traceHoursRef.current === customHours) {
                 setToolTrace(rep);

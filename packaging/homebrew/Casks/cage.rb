@@ -9,6 +9,7 @@ cask "cage" do
 
   depends_on macos: ">= :ventura"
   depends_on arch: :arm64
+  conflicts_with formula: "cage"
 
   app "Cage.app"
   binary "#{appdir}/Cage.app/Contents/MacOS/cage"

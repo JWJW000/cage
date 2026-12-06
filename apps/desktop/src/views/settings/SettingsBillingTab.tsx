@@ -313,7 +313,14 @@ export function SettingsBillingTab({
                 </button>
                 <button
                   className="btn primary sm"
-                  disabled={savingPricing || !pricingPattern.trim()}
+                  disabled={
+                    savingPricing ||
+                    !pricingPattern.trim() ||
+                    !Number.isFinite(Number(pricingInput.trim() || "0")) ||
+                    Number(pricingInput.trim() || "0") < 0 ||
+                    !Number.isFinite(Number(pricingOutput.trim() || "0")) ||
+                    Number(pricingOutput.trim() || "0") < 0
+                  }
                   onClick={async () => {
                     if (savingPricing) return;
                     const parseOptionalRate = (raw: string): number | null => {
@@ -322,8 +329,13 @@ export function SettingsBillingTab({
                       const n = Number(trimmed);
                       return Number.isFinite(n) && n >= 0 ? n : null;
                     };
-                    const inRate = Math.max(0, parseFloat(pricingInput) || 0);
-                    const outRate = Math.max(0, parseFloat(pricingOutput) || 0);
+                    const rawIn = Number(pricingInput.trim() || "0");
+                    const rawOut = Number(pricingOutput.trim() || "0");
+                    if (!Number.isFinite(rawIn) || rawIn < 0 || !Number.isFinite(rawOut) || rawOut < 0) {
+                      return;
+                    }
+                    const inRate = rawIn;
+                    const outRate = rawOut;
                     setSavingPricing(true);
                     try {
                       const ok = await onUpsertModelPricing({

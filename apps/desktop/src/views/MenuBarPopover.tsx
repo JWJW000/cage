@@ -207,7 +207,6 @@ export function MenuBarPopover({
         });
       }),
       listen<number>("cage://attention-changed", () => {
-        attentionEventEpochRef.current += 1;
         if (document.visibilityState === "visible") loadPopover(true);
       }),
       listen("cage://guard-event", () => {

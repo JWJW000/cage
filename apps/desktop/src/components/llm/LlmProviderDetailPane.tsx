@@ -157,8 +157,16 @@ export function LlmProviderDetailPane({
   const hasSavedKey = savedKeyHint.length > 0 && !clearSavedKey;
   const originChanged =
     baseUrlDirty && originOfUrl(baseUrlDraft) !== originOfUrl(activeProvider.base_url);
+  const hasUneditedSavedHeaders = headersDraft.some(
+    (h) =>
+      Boolean(h.savedHint) &&
+      !h.dirty &&
+      h.key.toLowerCase() === h.origKey.toLowerCase()
+  );
   const needsKeyForOriginChange =
     originChanged && hasSavedKey && !apiKeyDirty && apiKeyDraft.trim().length === 0;
+  const needsHeadersForOriginChange = originChanged && hasUneditedSavedHeaders;
+  const originChangeBlocked = needsKeyForOriginChange || needsHeadersForOriginChange;
   const hasConnectionDraft = baseUrlDirty || apiKeyDirty || clearSavedKey || headersDirty;
 
   const buildDraftPatch = (): Partial<LlmProviderConfig> => {
@@ -189,7 +197,7 @@ export function LlmProviderDetailPane({
   };
 
   const commitConnectionDraft = () => {
-    if (!hasConnectionDraft || needsKeyForOriginChange) return;
+    if (!hasConnectionDraft || originChangeBlocked) return;
     updateProvider(activeProvider.id, buildDraftPatch());
     setBaseUrlDraftOverride(null);
     setApiKeyDraft("");
@@ -227,7 +235,7 @@ export function LlmProviderDetailPane({
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <button
               className="btn sm"
-              disabled={testingTarget !== null || needsKeyForOriginChange}
+              disabled={testingTarget !== null || originChangeBlocked}
               onClick={() => onTestClick(undefined, effectiveProvider)}
             >
               <Zap
@@ -330,7 +338,7 @@ export function LlmProviderDetailPane({
                 </button>
                 <button
                   className="btn sm primary"
-                  disabled={needsKeyForOriginChange}
+                  disabled={originChangeBlocked}
                   onClick={commitConnectionDraft}
                 >
                   保存变更
@@ -393,8 +401,9 @@ export function LlmProviderDetailPane({
               }
               value={apiKeyDraft}
               onChange={(e) => {
-                setApiKeyDraft(e.target.value);
-                setApiKeyDirty(true);
+                const val = e.target.value;
+                setApiKeyDraft(val);
+                setApiKeyDirty(val.length > 0);
                 setClearSavedKey(false);
               }}
               onKeyDown={(e) => {
@@ -424,7 +433,7 @@ export function LlmProviderDetailPane({
           </span>
           <button
             className="btn sm"
-            disabled={fetchingModels || needsKeyForOriginChange}
+            disabled={fetchingModels || originChangeBlocked}
             onClick={() => onFetchClick(effectiveProvider)}
           >
             <RefreshCw size={11} className={fetchingModels ? "spin" : ""} />
@@ -621,7 +630,7 @@ export function LlmProviderDetailPane({
                   {headersDirty && (
                     <button
                       className="btn sm primary"
-                      disabled={needsKeyForOriginChange}
+                      disabled={originChangeBlocked}
                       onClick={commitConnectionDraft}
                     >
                       保存请求头
@@ -659,7 +668,9 @@ export function LlmProviderDetailPane({
                     style={{ flex: 1 }}
                     placeholder={
                       !h.dirty && h.savedHint && h.key.toLowerCase() === h.origKey.toLowerCase()
-                        ? `已保存 · ${h.savedHint}`
+                        ? originChanged
+                          ? "地址已变更，请重新输入请求头值"
+                          : `已保存 · ${h.savedHint}`
                         : "Value"
                     }
                     value={h.value}

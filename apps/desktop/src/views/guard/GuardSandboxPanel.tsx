@@ -267,9 +267,10 @@ export function GuardSandboxPanel({
               <span className="muted" style={{ fontSize: 12 }}>自动快照策略</span>
               <SegmentedControl<string>
                 value={status.config.auto_checkpoint_mode ?? "risky"}
-                onChange={(mode) =>
-                  onSaveConfig({ ...status.config, auto_checkpoint_mode: mode })
-                }
+                onChange={(mode) => {
+                  setSandboxAutoCheckpoint(mode !== "off");
+                  onSaveConfig({ ...status.config, auto_checkpoint_mode: mode });
+                }}
                 options={[
                   { value: "off", label: "关闭" },
                   { value: "risky", label: "高危前" },

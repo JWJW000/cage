@@ -261,7 +261,7 @@ export function GuardGitGatePanel({
           </div>
         )}
 
-        {scopedSecretsReport && diffScope !== "staged" && scopedSecretsReport.findings.length > 0 && (
+        {scopedSecretsReport && (diffScope !== "staged" || !gateReport) && scopedSecretsReport.findings.length > 0 && (
           <div className="inset-group" style={{ boxShadow: "none", borderColor: "var(--coral-border)" }}>
             {scopedSecretsReport.findings.map((sf, idx) => (
               <div key={`scoped-sf-${sf.file}-${sf.line}-${idx}`} className="list-row" style={{ gap: 10 }}>

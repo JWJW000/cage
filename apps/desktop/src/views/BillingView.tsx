@@ -83,11 +83,14 @@ export function BillingView({
 
   const sessionSources = useMemo(() => {
     const set = new Set<string>();
+    bySource.forEach((s) => {
+      if (s.source) set.add(s.source);
+    });
     activeCost.top_sessions.forEach((s) => {
       if (s.source) set.add(s.source);
     });
     return Array.from(set).sort();
-  }, [activeCost.top_sessions]);
+  }, [activeCost.top_sessions, bySource]);
 
   const effectiveAgentFilter =
     sessionAgentFilter === "all" || sessionSources.includes(sessionAgentFilter)
@@ -477,7 +480,7 @@ export function BillingView({
                 {bySource.map((s) => {
                   const pct = Math.max(3, (s.usage.cost_usd / maxSourceUsd) * 100);
                   const share = Math.round((s.usage.cost_usd / totalCostUsd) * 100);
-                    const activeFilter = sessionAgentFilter === s.source;
+                    const activeFilter = effectiveAgentFilter === s.source;
                     return (
                     <button
                       key={s.source}

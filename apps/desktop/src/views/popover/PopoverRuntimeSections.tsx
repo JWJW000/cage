@@ -175,7 +175,7 @@ export function PopoverRuntimeSections({
                 type="button"
                 className="btn sm"
                 style={{ height: 24, padding: "0 8px", fontSize: 11 }}
-                disabled={launchingPreset === p.name}
+                disabled={launchingPreset !== null}
                 title={`${p.agent} · ${p.sandbox_profile}`}
                 onClick={() => onLaunchPreset(p)}
               >

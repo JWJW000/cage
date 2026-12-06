@@ -66,7 +66,7 @@ export function LlmHubPanel({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const [fetchingModels, setFetchingModels] = useState(false);
+  const [fetchingProviderId, setFetchingProviderId] = useState<string | null>(null);
   const [testingTarget, setTestingTarget] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, LlmTestResult>>({});
 
@@ -106,6 +106,13 @@ export function LlmHubPanel({
       setSelectedId(hub.providers[0].id);
     }
   }, [hub.providers, selectedId]);
+
+  useEffect(() => {
+    setShowKey(false);
+    setModelQuery("");
+    setNewModelInput("");
+    setConfirmDeleteId(null);
+  }, [selectedId]);
 
   useEscapeLayer(presetModalOpen || importModalOpen, ESCAPE_PRIORITY.MODAL, () => {
     setPresetModalOpen(false);
@@ -319,7 +326,7 @@ export function LlmHubPanel({
     if (!target) return;
     const targetId = target.id;
     const seq = ++fetchModelsSeqRef.current;
-    setFetchingModels(true);
+    setFetchingProviderId(targetId);
     try {
       const res = await onFetchModels(target);
       if (fetchModelsSeqRef.current !== seq) return;
@@ -341,7 +348,7 @@ export function LlmHubPanel({
       }
     } finally {
       if (fetchModelsSeqRef.current === seq) {
-        setFetchingModels(false);
+        setFetchingProviderId(null);
       }
     }
   };
@@ -667,7 +674,7 @@ export function LlmHubPanel({
               setNewModelInput={setNewModelInput}
               modelQuery={modelQuery}
               setModelQuery={setModelQuery}
-              fetchingModels={fetchingModels}
+              fetchingModels={fetchingProviderId === activeProvider.id}
               testingTarget={testingTarget}
               mutateHub={mutateHub}
               updateProvider={updateProvider}

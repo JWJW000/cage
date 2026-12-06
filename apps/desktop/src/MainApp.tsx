@@ -370,10 +370,13 @@ export function MainApp({
         setOrphans(bundle.orphans);
         setLiveSessions(bundle.live_sessions);
         setQuotas(bundle.quotas);
-        if (traceHoursRef.current === 24 && traceSeqRef.current === traceSeqBefore) {
-          setToolTrace(bundle.tool_trace);
+        if (traceSeqRef.current === traceSeqBefore) {
           setLoopAlerts(bundle.tool_trace.loop_alerts ?? []);
-        } else if (traceHoursRef.current !== 24 && viewRef.current === "guard") {
+          if (traceHoursRef.current === 24) {
+            setToolTrace(bundle.tool_trace);
+          }
+        }
+        if (traceHoursRef.current !== 24 && viewRef.current === "guard") {
           const customHours = traceHoursRef.current;
           const tSeq = ++traceSeqRef.current;
           invoke<ToolTraceReport>("get_tool_trace_cmd", { hours: customHours, limit: 40 })

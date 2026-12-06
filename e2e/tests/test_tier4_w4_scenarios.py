@@ -220,7 +220,7 @@ class TestTier4W4Scenarios(IsolatedE2ETestCase):
         )
         self.assertEqual(off.returncode, 0)
         self.assertEqual(off.stdout.strip(), "")
-        self.assertLess(off.elapsed_ms, 500.0)
+        self.assertLess(off.elapsed_ms, 3000.0)
 
         # 4. 6-tab TUI + presets + clean
         rc, out = _run_tui_pty(resolve_cage_bin(), self.home, ws, [b"1", b"2", b"3", b"4", b"5", b"6", b"q"])

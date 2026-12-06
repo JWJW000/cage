@@ -580,5 +580,15 @@ use std::process::Command;
         assert_eq!(fs::read_to_string(repo.join("app.rs")).unwrap(), "fn main() {}\n");
         assert!(big.exists(), "selective restore of app.rs must not delete unrelated dump.bin");
 
+        // Full restore MUST also preserve unbacked-up >25 MiB dump.bin while reverting app.rs!
+        fs::write(repo.join("app.rs"), "fn main() { panic!(2); }\n").unwrap();
+        let full_real = restore_checkpoint(&repo_s, &ckpt.checkpoint.id, &[], false).unwrap();
+        assert!(full_real.ok);
+        assert_eq!(fs::read_to_string(repo.join("app.rs")).unwrap(), "fn main() {}\n");
+        assert!(
+            big.exists(),
+            "full restore must never permanently delete unbacked-up >25 MiB dump.bin"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }

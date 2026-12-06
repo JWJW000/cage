@@ -247,7 +247,10 @@ pub fn diff_checkpoint(repo_path: &str, checkpoint_id: &str) -> Result<Checkpoin
     diff_checkpoint_in(&root, checkpoint_id)
 }
 
-fn changed_files_against_tree(root: &Path, tree_sha: &str) -> Result<(String, Vec<String>)> {
+fn changed_files_against_tree(
+    root: &Path,
+    tree_sha: &str,
+) -> Result<(String, Vec<String>, Vec<String>)> {
     let has_head = safe_git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
@@ -276,14 +279,14 @@ fn changed_files_against_tree(root: &Path, tree_sha: &str) -> Result<(String, Ve
     let mut changed_files = parse_diff_tree_raw_non_gitlink_paths(&name_out.stdout);
     if !skipped_oversize.is_empty() {
         let mut seen: HashSet<String> = changed_files.iter().cloned().collect();
-        for p in skipped_oversize {
+        for p in &skipped_oversize {
             if seen.insert(p.clone()) {
-                changed_files.push(p);
+                changed_files.push(p.clone());
             }
         }
         changed_files.sort();
     }
-    Ok((cur_tree_sha, changed_files))
+    Ok((cur_tree_sha, changed_files, skipped_oversize))
 }
 
 fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiffResult> {
@@ -294,7 +297,7 @@ fn diff_checkpoint_in(root: &Path, checkpoint_id: &str) -> Result<CheckpointDiff
         .find(|c| c.id == clean_id)
         .ok_or_else(|| CageError::NotFound(format!("未找到影子快照：`{clean_id}`")))?;
 
-    let (cur_tree_sha, changed_files) = changed_files_against_tree(root, &ckpt.tree_sha)?;
+    let (cur_tree_sha, changed_files, _) = changed_files_against_tree(root, &ckpt.tree_sha)?;
 
     let stream_cap = MAX_DIFF_BYTES.saturating_mul(2);
     let mut cmd = safe_git_cmd(root);
@@ -385,8 +388,9 @@ pub fn restore_checkpoint(
     }
     let tree_set = parse_ls_tree_non_gitlink_paths(&tree_files_out.stdout);
 
-    let (_, changed_files) = changed_files_against_tree(&root, &ckpt.tree_sha)?;
+    let (_, changed_files, skipped_oversize) = changed_files_against_tree(&root, &ckpt.tree_sha)?;
     let changed_set: HashSet<&str> = changed_files.iter().map(String::as_str).collect();
+    let skipped_oversize_set: HashSet<&str> = skipped_oversize.iter().map(String::as_str).collect();
     let mut restored_files = Vec::new();
     let mut removed_files = Vec::new();
 
@@ -398,6 +402,10 @@ pub fn restore_checkpoint(
                 if !restored_files.contains(&probe_clean) {
                     restored_files.push(probe_clean);
                 }
+            } else if skipped_oversize_set.contains(probe_clean.as_str()) {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝删除超过 25 MiB 且未纳入安全快照的文件：`{probe_clean}`"
+                )));
             } else if changed_set.contains(probe_clean.as_str()) {
                 // Only remove files that were genuinely created AFTER this checkpoint (never `.gitignore`d `.env`!)
                 if !removed_files.contains(&probe_clean) {
@@ -421,7 +429,7 @@ pub fn restore_checkpoint(
             let safe = validate_relative_file_path(&root, f, true)?;
             if tree_set.contains(f) {
                 restored_files.push(safe);
-            } else {
+            } else if !skipped_oversize_set.contains(f.as_str()) {
                 removed_files.push(safe);
             }
         }

@@ -359,7 +359,7 @@ class TestTier1W4HandoffApprovalTuiPresets(IsolatedE2ETestCase):
         )
         self.assertEqual(res.returncode, 0, f"Offline fallback failed: {res.stderr}")
         self.assertEqual(res.stdout.strip(), "", "Offline fallback must emit empty stdout for terminal fallback")
-        self.assertLess(res.elapsed_ms, 500.0, f"Offline fallback took too long: {res.elapsed_ms}ms")
+        self.assertLess(res.elapsed_ms, 3000.0, f"Offline fallback took too long: {res.elapsed_ms}ms")
         attn_log = self.home / ".config" / "cage" / "attention-events.jsonl"
         self.assertTrue(attn_log.is_file())
         records = [

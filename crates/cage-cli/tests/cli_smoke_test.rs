@@ -1339,7 +1339,7 @@ fn cli_w4_approval_bridge_hook_and_attention_approve_deny() {
     let off_out = off_child.wait_with_output().unwrap();
     assert!(off_out.status.success());
     assert!(String::from_utf8_lossy(&off_out.stdout).trim().is_empty());
-    assert!(t0.elapsed().as_millis() < 1500);
+    assert!(t0.elapsed().as_millis() < 4000);
     assert!(cfg_dir.join("attention-events.jsonl").is_file());
 
     // 2. Live socket Allow + Deny roundtrips

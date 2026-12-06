@@ -133,12 +133,7 @@ pub(super) fn git_safe_cmd(dir: &Path) -> Command {
 }
 
 pub(super) fn canonical_path_buf(p: &Path) -> PathBuf {
-    fs::canonicalize(p)
-        .or_else(|_| {
-            crate::system::canonicalize_deepest_existing(p)
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
-        })
-        .unwrap_or_else(|_| p.to_path_buf())
+    crate::system::canonicalize_deepest_existing(p).unwrap_or_else(|| p.to_path_buf())
 }
 
 pub(super) fn common_dir_owns_linked_worktree(common_canon: &Path, top_canon: &Path) -> bool {
@@ -189,7 +184,7 @@ fn resolve_verified_commondir(git_dir: &Path) -> Option<PathBuf> {
         }
         let rel = crate::system::read_file_capped_nofollow(&commondir_file, 8192)?;
         let rel_trimmed = rel.lines().next().unwrap_or("").trim();
-        if rel_trimmed.is_empty() || rel_trimmed.contains(['\0', '\r', '\n']) {
+        if rel_trimmed.is_empty() || rel_trimmed.contains(['\0', '\r']) {
             return None;
         }
         let p = PathBuf::from(rel_trimmed);
@@ -223,7 +218,7 @@ pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
             let raw = crate::system::read_file_capped_nofollow(&dot_git, 8192)?;
             let rest = raw.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:"))?;
             let gd_raw = rest.trim();
-            if gd_raw.is_empty() || gd_raw.contains(['\0', '\r', '\n']) {
+            if gd_raw.is_empty() || gd_raw.contains(['\0', '\r']) {
                 return None;
             }
             let gd_p = PathBuf::from(gd_raw);
@@ -242,7 +237,6 @@ pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    // Subdirectory inside a repo: locate toplevel first, verify its `.git` is not a symlink and ownership holds.
     let top_out = git_safe_cmd(&dir_canon)
         .args(["rev-parse", "--show-toplevel"])
         .output()

@@ -1,5 +1,4 @@
 use super::*;
-use super::context::extract_head_session_id;
 use super::search::sqlite_tables;
 use chrono::DateTime;
 
@@ -808,58 +807,13 @@ pub(crate) fn replay_session_transcript_in(
             "会话 ID 不能为空：{trimmed}"
         )));
     }
-    let needle_lc = needle.to_ascii_lowercase();
     let files = collect_transcript_files(home, hint_agent, None);
-    let replay_cand = |cand: &CandidateTranscriptFile| {
-        if cand.agent_id == "codex" {
+    if let Some(cand) = find_matching_transcript_candidate(&files, &allowed_roots, needle) {
+        return if cand.agent_id == "codex" {
             replay_codex_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
         } else {
             replay_claude_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
-        }
-    };
-
-    // Pass 1a: exact file_stem match
-    for cand in &files {
-        let stem = cand
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if stem.eq_ignore_ascii_case(needle) && is_confined_transcript_file(&cand.path, &allowed_roots) {
-            return replay_cand(cand);
-        }
-    }
-
-    // Pass 1b: substring filename match
-    for cand in &files {
-        let fname = cand
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if fname.contains(&needle_lc) && is_confined_transcript_file(&cand.path, &allowed_roots) {
-            return replay_cand(cand);
-        }
-    }
-
-    // Pass 2: header sessionId / payload.id match (handles Codex rollout-*.jsonl)
-    let mut first_substr_match: Option<&CandidateTranscriptFile> = None;
-    for cand in &files {
-        if !is_confined_transcript_file(&cand.path, &allowed_roots) {
-            continue;
-        }
-        if let Some(head_id) = extract_head_session_id(&cand.path, cand.agent_id) {
-            if head_id.eq_ignore_ascii_case(needle) {
-                return replay_cand(cand);
-            }
-            if first_substr_match.is_none() && head_id.to_ascii_lowercase().contains(&needle_lc) {
-                first_substr_match = Some(cand);
-            }
-        }
-    }
-    if let Some(cand) = first_substr_match {
-        return replay_cand(cand);
+        };
     }
 
     Err(CageError::NotFound(format!(

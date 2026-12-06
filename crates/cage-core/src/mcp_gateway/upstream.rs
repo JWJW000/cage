@@ -30,17 +30,7 @@ pub(super) struct PersistentStdioClient {
 
 impl Drop for PersistentStdioClient {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let pid = self.child.id() as libc::pid_t;
-            if pid > 0 {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::system::terminate_child_process_group(&mut self.child);
     }
 }
 
@@ -62,11 +52,7 @@ impl PersistentStdioClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
+        crate::system::set_new_process_group(&mut cmd);
         for (k, v) in &spec.env {
             cmd.env(k, expand_env_value(v));
         }
@@ -337,7 +323,6 @@ impl PersistentStdioClient {
             }
             match self.rx.recv_timeout(rem) {
                 Ok(val) => {
-                    // Ignore unsolicited server requests/notifications while waiting for matching response id
                     if is_jsonrpc_response_for_id(&val, req_id) {
                         if let Some(err) = val.get("error") {
                             let msg = err

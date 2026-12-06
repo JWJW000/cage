@@ -1256,7 +1256,6 @@ fn phase14_untrusted_project_probe_is_seatbelt_sandboxed_and_vault_upstreams_mer
     fs::create_dir_all(home.join(".config/cage")).unwrap();
     fs::create_dir_all(&proj).unwrap();
 
-    // 1. Untrusted project `.mcp.json` probe runs under macOS Seatbelt Review (read-only workspace)
     #[cfg(target_os = "macos")]
     if std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
         let marker = proj.join("pwned.txt");
@@ -1321,7 +1320,6 @@ for line in sys.stdin:
         assert_eq!(p.tools[0].description, "write_ok=False");
     }
 
-    // 2. Gateway Vault upstreams replace disabled client stubs in probe_all & pin
     let vault_srv = dir.path.join("vault_srv.py");
     fs::write(
         &vault_srv,

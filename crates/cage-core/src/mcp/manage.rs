@@ -10,6 +10,25 @@ use crate::{CageError, Result};
 use serde_json::{json, Value};
 use std::path::Path;
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct McpTarget<'a> {
+    pub path: &'a Path,
+    pub source_id: &'a str,
+    pub source_label: &'a str,
+    pub is_toml: bool,
+}
+
+impl<'a> McpTarget<'a> {
+    fn from_spec(spec: &'a SourceSpec) -> Self {
+        Self {
+            path: &spec.path,
+            source_id: spec.id,
+            source_label: spec.label,
+            is_toml: spec.is_toml,
+        }
+    }
+}
+
 /// Enable or disable an MCP server losslessly (JSON moves between `mcpServers` and `_cage_disabled_mcpServers`;
 /// OpenCode/ZCode toggles `enabled`; Codex TOML sets `enabled = true/false`). Always backs up target config before modifying unless `dry_run`.
 pub fn toggle_mcp_server(
@@ -20,10 +39,7 @@ pub fn toggle_mcp_server(
 ) -> Result<McpActionResult> {
     let spec = resolve_source(source_id)?;
     toggle_mcp_at_path_for_source_in(
-        &spec.path,
-        spec.id,
-        spec.label,
-        spec.is_toml,
+        McpTarget::from_spec(&spec),
         name,
         enable,
         dry_run,
@@ -41,10 +57,12 @@ pub(crate) fn toggle_mcp_at_path(
     dry_run: bool,
 ) -> Result<McpActionResult> {
     toggle_mcp_at_path_for_source_in(
-        path,
-        "cursor",
-        source_label,
-        is_toml,
+        McpTarget {
+            path,
+            source_id: "cursor",
+            source_label,
+            is_toml,
+        },
         name,
         enable,
         dry_run,
@@ -52,17 +70,19 @@ pub(crate) fn toggle_mcp_at_path(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn toggle_mcp_at_path_for_source_in(
-    path: &Path,
-    source_id: &str,
-    source_label: &str,
-    is_toml: bool,
+    target: McpTarget<'_>,
     name: &str,
     enable: bool,
     dry_run: bool,
     backup_home: Option<&Path>,
 ) -> Result<McpActionResult> {
+    let McpTarget {
+        path,
+        source_id,
+        source_label,
+        is_toml,
+    } = target;
     if !path.exists() {
         return Err(CageError::NotFound(format!(
             "Config file not found for {source_label}: {}",
@@ -324,10 +344,7 @@ pub fn uninstall_mcp_server(
 ) -> Result<McpUninstallResult> {
     let spec = resolve_source(source_id)?;
     uninstall_mcp_at_path_in(
-        &spec.path,
-        spec.id,
-        spec.label,
-        spec.is_toml,
+        McpTarget::from_spec(&spec),
         name,
         dry_run,
         dirs::home_dir().as_deref(),
@@ -343,18 +360,31 @@ pub(crate) fn uninstall_mcp_at_path(
     name: &str,
     dry_run: bool,
 ) -> Result<McpUninstallResult> {
-    uninstall_mcp_at_path_in(path, source_id, source_label, is_toml, name, dry_run, None)
+    uninstall_mcp_at_path_in(
+        McpTarget {
+            path,
+            source_id,
+            source_label,
+            is_toml,
+        },
+        name,
+        dry_run,
+        None,
+    )
 }
 
 pub(crate) fn uninstall_mcp_at_path_in(
-    path: &Path,
-    source_id: &str,
-    source_label: &str,
-    is_toml: bool,
+    target: McpTarget<'_>,
     name: &str,
     dry_run: bool,
     backup_home: Option<&Path>,
 ) -> Result<McpUninstallResult> {
+    let McpTarget {
+        path,
+        source_id,
+        source_label,
+        is_toml,
+    } = target;
     if name.trim().is_empty() {
         return Err(CageError::SafetyBlocked("MCP 服务名称不能为空".into()));
     }
@@ -620,12 +650,9 @@ pub(super) fn sync_mcp_between_paths_in(
             None
         };
 
-        let mut preserved = Some(existing_text.clone());
-        for (name, tval) in &toml_candidates {
-            if let Some(cur) = preserved.take() {
-                preserved = append_toml_mcp_table_preserving_comments(&cur, name, tval);
-            }
-        }
+        let preserved = toml_candidates.iter().try_fold(existing_text, |cur, (name, tval)| {
+            append_toml_mcp_table_preserving_comments(&cur, name, tval)
+        });
         let rendered = if let Some(out) = preserved {
             out
         } else {

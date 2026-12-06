@@ -1153,7 +1153,6 @@ fn phase14_sqlite_flags_lenient_nulls_cursor_projection_and_cline_sidecar() {
 
     let base = TempDirGuard::new("cage_cost_p14");
 
-    // 1. Explicit JSON `null` in token fields + empty message id must not drop turns or collapse lines.
     let claude_f = base.0.join("claude_nulls.jsonl");
     std::fs::write(
         &claude_f,
@@ -1201,7 +1200,6 @@ fn phase14_sqlite_flags_lenient_nulls_cursor_projection_and_cline_sidecar() {
     assert_eq!(gemini_evs[0].input_tokens, 1000);
     assert_eq!(gemini_evs[0].output_tokens, 200);
 
-    // 2. Cursor SQLite without `cursorDiskKV` returns `true` (cacheable), and with `cursorDiskKV` projects slim columns.
     if parsers_cli::find_sqlite3_bin().is_some() {
         let empty_cur = base.0.join("workspace_state.vscdb");
         exec_sqlite(
@@ -1253,7 +1251,6 @@ fn phase14_sqlite_flags_lenient_nulls_cursor_projection_and_cline_sidecar() {
         assert_eq!(cur_evs[0].cache_read_tokens, 500);
     }
 
-    // 3. Cline task_metadata.json sidecar invalidates cached ui_messages.json project name.
     let tasks_dir = base.0.join("cline_tasks");
     let task_dir = tasks_dir.join("t1");
     std::fs::create_dir_all(&task_dir).unwrap();

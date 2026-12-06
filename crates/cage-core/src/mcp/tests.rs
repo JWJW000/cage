@@ -293,10 +293,12 @@ fn toml_editor_preserves_comments_enabled_tools_multiline_and_headers() {
         )
         .unwrap();
         toggle_mcp_at_path_for_source_in(
-            &cfg_path,
-            "cursor",
-            "Cursor",
-            false,
+            McpTarget {
+                path: &cfg_path,
+                source_id: "cursor",
+                source_label: "Cursor",
+                is_toml: false,
+            },
             "s1",
             true,
             false,
@@ -319,7 +321,6 @@ fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_
     fs::create_dir_all(fake_home.join(".cursor")).unwrap();
     fs::create_dir_all(fake_home.join(".codex")).unwrap();
 
-    // 1. Fresh Antigravity install with ~/.gemini/config/ dir selects ~/.gemini/config/mcp_config.json
     let sources = default_sources_in(&fake_home);
     let agy = sources.iter().find(|s| s.id == "antigravity").unwrap();
     assert!(
@@ -328,7 +329,6 @@ fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_
         agy.path.display()
     );
 
-    // 2. `disabled: true` in JSON mcpServers is recognized as disabled and cleared on re-enable
     let cursor_cfg = fake_home.join(".cursor/mcp.json");
     fs::write(
         &cursor_cfg,
@@ -351,10 +351,12 @@ fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_
         "disabled: true server must not be synced"
     );
     toggle_mcp_at_path_for_source_in(
-        &cursor_cfg,
-        "cursor",
-        "Cursor",
-        false,
+        McpTarget {
+            path: &cursor_cfg,
+            source_id: "cursor",
+            source_label: "Cursor",
+            is_toml: false,
+        },
         "off_srv",
         true,
         false,
@@ -364,7 +366,6 @@ fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_
     let after_en: Value = serde_json::from_str(&fs::read_to_string(&cursor_cfg).unwrap()).unwrap();
     assert!(after_en["mcpServers"]["off_srv"].get("disabled").is_none());
 
-    // 3. Quoted TOML key `[mcp_servers."my.srv/v1"]` preserves comments on toggle & remove
     let codex_cfg = fake_home.join(".codex/config.toml");
     let toml_src = "# Keep user comment\n[mcp_servers.\"my.srv/v1\"]\nhttp_url = \"https://mcp.example.com/v1\"\nhttp_headers = { Authorization = \"Bearer tok\" }\nenabled = true\n";
     fs::write(&codex_cfg, toml_src).unwrap();
@@ -375,7 +376,6 @@ fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_
     assert!(removed.contains("# Keep user comment"));
     assert!(!removed.contains("my.srv/v1"));
 
-    // 4. Codex -> JSON normalizes http_url/http_headers and omits enabled; JSON -> Codex preserves comments
     let codex_src = sources.iter().find(|s| s.id == "codex").unwrap();
     let codex_entries = extract_normalized_entries(codex_src).unwrap();
     let (_, norm_v) = codex_entries.iter().find(|(n, _)| n == "my.srv/v1").unwrap();
@@ -393,7 +393,6 @@ fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_
     let parsed_synced: toml::Value = synced_toml.parse().unwrap();
     assert!(parsed_synced["mcp_servers"].get("on_srv").is_some());
 
-    // 5. Symlinked target config is rejected by register_named_mcp_server_in
     #[cfg(unix)]
     {
         let outside = base.join("outside.json");

@@ -334,19 +334,8 @@ fn scan_base64_blobs(candidate: &str, out: &mut Vec<ToolRiskFinding>, markdown_m
             if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
                 if decoded.len() >= 12 && is_readable_utf8_payload(decoded_str) {
                     let triggers_poison = decoded_base64_triggers_critical(decoded_str);
-                    if markdown_mode {
-                        if triggers_poison {
-                            out.push(ToolRiskFinding {
-                                rule_id: "POISON-B64-01".into(),
-                                severity: Severity::Critical,
-                                category: "base64_payload".into(),
-                                detail: "Base64 编码负载解码后包含疑似工具投毒或外传指令".into(),
-                                matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
-                            });
-                        }
-                        continue;
-                    }
-                    if !triggers_poison && (compact.len() < 40 || decoded.len() < 16 || is_data_img)
+                    if !triggers_poison
+                        && (markdown_mode || compact.len() < 40 || decoded.len() < 16 || is_data_img)
                     {
                         continue;
                     }
@@ -373,32 +362,38 @@ fn scan_base64_blobs(candidate: &str, out: &mut Vec<ToolRiskFinding>, markdown_m
     }
 }
 
-fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
+fn scan_with_deobfuscation<F>(
+    text: &str,
+    out: &mut Vec<ToolRiskFinding>,
+    markdown_mode: bool,
+    rule_scanner: F,
+) where
+    F: Fn(&str, &mut Vec<ToolRiskFinding>),
+{
     if text.trim().is_empty() {
         return;
     }
 
-    scan_regex_rules_on_text(text, out);
-    scan_base64_blobs(text, out, false);
+    let scan_layer = |candidate: &str, dst: &mut Vec<ToolRiskFinding>| {
+        rule_scanner(candidate, dst);
+        scan_base64_blobs(candidate, dst, markdown_mode);
+    };
 
+    scan_layer(text, out);
     if let Some(folded) = fold_confusables_to_ascii(text) {
-        scan_regex_rules_on_text(&folded, out);
-        scan_base64_blobs(&folded, out, false);
+        scan_layer(&folded, out);
     }
 
     if let Some(ch) = find_stealth_unicode(text) {
         let stripped = strip_stealth_unicode(text);
         if stripped != text {
-            scan_regex_rules_on_text(&stripped, out);
-            scan_base64_blobs(&stripped, out, false);
+            scan_layer(&stripped, out);
             if let Some(folded) = fold_confusables_to_ascii(&stripped) {
-                scan_regex_rules_on_text(&folded, out);
-                scan_base64_blobs(&folded, out, false);
+                scan_layer(&folded, out);
             }
         }
         if let Some(tag_payload) = decode_unicode_tag_payload(text) {
-            scan_regex_rules_on_text(&tag_payload, out);
-            scan_base64_blobs(&tag_payload, out, false);
+            scan_layer(&tag_payload, out);
         }
         out.push(ToolRiskFinding {
             rule_id: "POISON-UNI-01".into(),
@@ -412,6 +407,10 @@ fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
             matched_snippet: Some(format!("U+{:04X}", ch as u32)),
         });
     }
+}
+
+fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
+    scan_with_deobfuscation(text, out, false, scan_regex_rules_on_text);
 }
 
 fn is_emoji_or_symbol_base(ch: char) -> bool {
@@ -544,38 +543,7 @@ pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
         return Vec::new();
     }
     let mut raw = Vec::new();
-    scan_markdown_rules_windowed(text, &mut raw);
-    scan_base64_blobs(text, &mut raw, true);
-    if let Some(folded) = fold_confusables_to_ascii(text) {
-        scan_markdown_rules_windowed(&folded, &mut raw);
-        scan_base64_blobs(&folded, &mut raw, true);
-    }
-    if let Some(ch) = find_stealth_unicode(text) {
-        let stripped = strip_stealth_unicode(text);
-        if stripped != text {
-            scan_markdown_rules_windowed(&stripped, &mut raw);
-            scan_base64_blobs(&stripped, &mut raw, true);
-            if let Some(folded) = fold_confusables_to_ascii(&stripped) {
-                scan_markdown_rules_windowed(&folded, &mut raw);
-                scan_base64_blobs(&folded, &mut raw, true);
-            }
-        }
-        if let Some(tag_payload) = decode_unicode_tag_payload(text) {
-            scan_markdown_rules_windowed(&tag_payload, &mut raw);
-            scan_base64_blobs(&tag_payload, &mut raw, true);
-        }
-        raw.push(ToolRiskFinding {
-            rule_id: "POISON-UNI-01".into(),
-            severity: if is_critical_stealth_unicode(ch) {
-                Severity::Critical
-            } else {
-                Severity::High
-            },
-            category: "unicode_stealth".into(),
-            detail: "检测到零宽字符、BiDi 方向控制符或隐藏 Unicode Tag 字符".into(),
-            matched_snippet: Some(format!("U+{:04X}", ch as u32)),
-        });
-    }
+    scan_with_deobfuscation(text, &mut raw, true, scan_markdown_rules_windowed);
     dedupe_risk_findings(raw)
 }
 

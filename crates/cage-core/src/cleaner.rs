@@ -23,23 +23,19 @@ pub fn invalidate_cleaner_cache() {
     CLEANER_CACHE.invalidate();
 }
 
+fn load_cleaner_cache_entry() -> (PathBuf, CleanerReport) {
+    (current_home_cache_key(), scan_caches_uncached())
+}
+
 /// Return cached cache scan if fresher than `max_age` for the current `$HOME`,
 /// otherwise run a coalesced fresh scan.
 pub fn scan_caches_cached(max_age: Duration) -> CleanerReport {
     let home_key = current_home_cache_key();
-    let entry = CLEANER_CACHE.get_or_load(max_age, false, || {
-        let key = current_home_cache_key();
-        (key, scan_caches_uncached())
-    });
+    let entry = CLEANER_CACHE.get_or_load(max_age, false, load_cleaner_cache_entry);
     if entry.0 == home_key {
         return entry.1.clone();
     }
-    CLEANER_CACHE.invalidate();
-    let fresh = CLEANER_CACHE.get_or_load(max_age, true, || {
-        let key = current_home_cache_key();
-        (key, scan_caches_uncached())
-    });
-    fresh.1.clone()
+    scan_caches()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -287,10 +283,7 @@ const BLOCKED_COMPONENTS: &[&str] = &[
 
 /// Scan safe, regenerable AI & developer caches on macOS (read-only, zero side effects).
 pub fn scan_caches() -> CleanerReport {
-    let fresh = CLEANER_CACHE.get_or_load(Duration::ZERO, true, || {
-        let key = current_home_cache_key();
-        (key, scan_caches_uncached())
-    });
+    let fresh = CLEANER_CACHE.get_or_load(Duration::ZERO, true, load_cleaner_cache_entry);
     fresh.1.clone()
 }
 
@@ -328,7 +321,7 @@ fn scan_caches_uncached() -> CleanerReport {
     let running_ref = &running;
     let next_spec_ref = &next_spec;
 
-    let raw_items: Vec<CacheItem> = std::thread::scope(|s| {
+    let mut items: Vec<CacheItem> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 s.spawn(move || {
@@ -391,7 +384,6 @@ fn scan_caches_uncached() -> CleanerReport {
         all
     });
 
-    let mut items = raw_items;
     let mut cat_totals: std::collections::BTreeMap<String, u64> =
         std::collections::BTreeMap::new();
     for it in &items {
@@ -908,29 +900,32 @@ fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
 }
 
 #[cfg(unix)]
-fn clean_directory_contents_fd(dir_fd: libc::c_int, dry_run: bool) -> u64 {
+fn clean_dir_fd_root(dir_fd: libc::c_int, dry_run: bool, min_age: Option<Duration>) -> u64 {
     let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(dir_fd, &mut root_st) } != 0 {
         return 0;
     }
-    let (freed, _, _) = clean_dir_fd_contents(dir_fd, root_st.st_dev, dry_run, None, 0, 0);
+    let now_secs = if min_age.is_some() {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let (freed, _, _) =
+        clean_dir_fd_contents(dir_fd, root_st.st_dev, dry_run, min_age, now_secs, 0);
     freed
 }
 
 #[cfg(unix)]
+fn clean_directory_contents_fd(dir_fd: libc::c_int, dry_run: bool) -> u64 {
+    clean_dir_fd_root(dir_fd, dry_run, None)
+}
+
+#[cfg(unix)]
 fn clean_older_entries_fd(dir_fd: libc::c_int, max_age_days: u64, dry_run: bool) -> u64 {
-    let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(dir_fd, &mut root_st) } != 0 {
-        return 0;
-    }
-    let cutoff = Duration::from_secs(max_age_days * 86_400);
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let (freed, _, _) =
-        clean_dir_fd_contents(dir_fd, root_st.st_dev, dry_run, Some(cutoff), now_secs, 0);
-    freed
+    clean_dir_fd_root(dir_fd, dry_run, Some(Duration::from_secs(max_age_days * 86_400)))
 }
 
 #[cfg(not(unix))]
@@ -1025,7 +1020,7 @@ fn dir_size_with_age_opts(
     #[cfg(unix)]
     let root_dev = root_meta.dev();
     let now = std::time::SystemTime::now();
-    if !root_meta.is_dir() {
+    if !root_meta.is_dir() || !allow_parallel {
         return walk_dir_size_single(path, min_age, now);
     }
 
@@ -1082,7 +1077,7 @@ fn dir_size_with_age_opts(
         subdirs = next_dirs;
     }
 
-    if !allow_parallel || subdirs.len() < 12 {
+    if subdirs.len() < 12 {
         for sub in subdirs {
             let (b, c) = walk_dir_size_single(&sub, min_age, now);
             bytes = bytes.saturating_add(b);

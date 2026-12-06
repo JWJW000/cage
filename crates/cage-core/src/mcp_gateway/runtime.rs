@@ -83,6 +83,14 @@ impl GatewayRuntime {
         rt
     }
 
+    fn current_live_pin_status(&self, skey: &str, client: &UpstreamClient) -> McpPinStatus {
+        if self.pin_store_path.is_some() {
+            self.verify_catalog_server_pin(skey, client.catalog())
+        } else {
+            client.pin_status().clone()
+        }
+    }
+
     pub(crate) fn set_allowed_servers(&mut self, allowed: Vec<String>) {
         self.allowed_servers = allowed;
         self.allowed_servers_enforced = true;
@@ -468,15 +476,9 @@ impl GatewayRuntime {
             self.ensure_upstream_connected(&skey)?;
         }
 
-        // Re-verify live pooled upstreams AND cold catalog hits against the current pin store on disk
-        // so post-connect pin changes or pin-store corruption are detected immediately.
         let mut is_pinned = false;
         let pin_status = if let Some(client) = self.pool.get(&skey) {
-            if self.pin_store_path.is_some() {
-                self.verify_catalog_server_pin(&skey, client.catalog())
-            } else {
-                client.pin_status().clone()
-            }
+            self.current_live_pin_status(&skey, client)
         } else if let Some(srv) = self.catalog.servers.get(&skey) {
             self.verify_catalog_server_pin(&skey, srv)
         } else {
@@ -833,11 +835,7 @@ impl GatewayRuntime {
                 .pool
                 .get(&skey)
                 .ok_or_else(|| format!("上游 `{server}` 未连接"))?;
-            let current_pin_status = if self.pin_store_path.is_some() {
-                self.verify_catalog_server_pin(&skey, client.catalog())
-            } else {
-                client.pin_status().clone()
-            };
+            let current_pin_status = self.current_live_pin_status(&skey, client);
             match current_pin_status {
                 McpPinStatus::Tampered {
                     pinned_sha256,

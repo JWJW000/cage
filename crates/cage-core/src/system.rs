@@ -1781,6 +1781,32 @@ pub(crate) fn canonicalize_deepest_existing(path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(unix)]
+pub(crate) fn set_new_process_group(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_new_process_group(_cmd: &mut std::process::Command) {}
+
+pub(crate) fn terminate_child_process_group(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

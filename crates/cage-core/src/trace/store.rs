@@ -180,64 +180,64 @@ pub(crate) fn append_tool_trace_sanitized_at(
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     drop(file);
 
-    // Bounded hysteresis rotation (trigger at 2 MiB, compact down to 512 KiB) reading from the tail
-    // when oversized so the newest events are always preserved.
     if file_len > ROTATE_TRIGGER_BYTES {
-        let mut r_opts = OpenOptions::new();
-        r_opts.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            r_opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        if let Ok(mut rf) = r_opts.open(path) {
-            let mut skipped_partial = false;
-            if file_len > MAX_SUMMARY_READ_BYTES
-                && rf.seek(SeekFrom::End(-(MAX_SUMMARY_READ_BYTES as i64))).is_ok()
-            {
-                skipped_partial = true;
-            }
-            let mut bytes = Vec::new();
-            if rf.take(MAX_SUMMARY_READ_BYTES.saturating_add(64 * 1024))
-                .read_to_end(&mut bytes)
-                .is_ok()
-            {
-                let raw_lossy = String::from_utf8_lossy(&bytes);
-                let raw = if skipped_partial {
-                    raw_lossy
-                        .find('\n')
-                        .map(|p| &raw_lossy[p + 1..])
-                        .unwrap_or("")
-                } else {
-                    raw_lossy.as_ref()
-                };
-                let valid_lines: Vec<&str> = raw
-                    .lines()
-                    .filter(|l| serde_json::from_str::<ToolTraceEvent>(l).is_ok())
-                    .collect();
-                let mut kept_rev: Vec<&str> = Vec::new();
-                let mut kept_bytes = 0usize;
-                for &l in valid_lines.iter().rev() {
-                    if kept_rev.len() >= KEEP_TRACE_LINES {
-                        break;
-                    }
-                    if !kept_rev.is_empty() && kept_bytes + l.len() + 1 > KEEP_BYTE_BUDGET {
-                        break;
-                    }
-                    kept_bytes += l.len() + 1;
-                    kept_rev.push(l);
+        if let Some(raw) = read_tail_utf8_nofollow(path, MAX_SUMMARY_READ_BYTES) {
+            let valid_lines: Vec<&str> = raw
+                .lines()
+                .filter(|l| serde_json::from_str::<ToolTraceEvent>(l).is_ok())
+                .collect();
+            let mut kept_rev: Vec<&str> = Vec::new();
+            let mut kept_bytes = 0usize;
+            for &l in valid_lines.iter().rev() {
+                if kept_rev.len() >= KEEP_TRACE_LINES {
+                    break;
                 }
-                kept_rev.reverse();
-                let rotated = if kept_rev.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}\n", kept_rev.join("\n"))
-                };
-                let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
+                if !kept_rev.is_empty() && kept_bytes + l.len() + 1 > KEEP_BYTE_BUDGET {
+                    break;
+                }
+                kept_bytes += l.len() + 1;
+                kept_rev.push(l);
             }
+            kept_rev.reverse();
+            let rotated = if kept_rev.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", kept_rev.join("\n"))
+            };
+            let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
         }
     }
     Ok(clean)
+}
+
+fn read_tail_utf8_nofollow(path: &Path, max_read: u64) -> Option<String> {
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = open_opts.open(path).ok()?;
+    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut skipped_partial = false;
+    if file_len > max_read && f.seek(SeekFrom::End(-(max_read as i64))).is_ok() {
+        skipped_partial = true;
+    }
+    let mut buf = Vec::new();
+    f.take(max_read.saturating_add(64 * 1024))
+        .read_to_end(&mut buf)
+        .ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    if skipped_partial {
+        Some(
+            text.find('\n')
+                .map(|pos| text[pos + 1..].to_string())
+                .unwrap_or_default(),
+        )
+    } else {
+        Some(text.into_owned())
+    }
 }
 
 pub fn read_tool_traces_at(path: &Path, limit: usize) -> Vec<ToolTraceEvent> {
@@ -257,42 +257,13 @@ pub fn read_tool_traces_at(path: &Path, limit: usize) -> Vec<ToolTraceEvent> {
     #[cfg(unix)]
     let _lock = acquire_trace_lock(path, false).ok().flatten();
 
-    let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let Ok(mut f) = open_opts.open(path) else {
-        return Vec::new();
-    };
-    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let max_read = if limit > 0 && file_len > ROTATE_CHECK_BYTES {
+    let max_read = if limit > 0 && meta.len() > TAIL_READ_THRESHOLD_BYTES {
         ((limit as u64).saturating_mul(1024)).clamp(64 * 1024, 512 * 1024)
     } else {
         MAX_SUMMARY_READ_BYTES
     };
-    let mut skipped_partial = false;
-    if file_len > max_read && f.seek(SeekFrom::End(-(max_read as i64))).is_ok() {
-        skipped_partial = true;
-    }
-    let mut buf = Vec::new();
-    if f.take(max_read.saturating_add(64 * 1024))
-        .read_to_end(&mut buf)
-        .is_err()
-    {
+    let Some(raw) = read_tail_utf8_nofollow(path, max_read) else {
         return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&buf).into_owned();
-    let raw = if skipped_partial {
-        if let Some(pos) = text.find('\n') {
-            text[pos + 1..].to_string()
-        } else {
-            String::new()
-        }
-    } else {
-        text
     };
 
     // Preserve reverse file order on equal timestamps so newer recoveries always precede older errors
@@ -355,18 +326,16 @@ pub(super) fn read_scoped_traces_for_loop_check(
         return Vec::new();
     }
     let cutoff = Utc::now() - ChronoDuration::seconds(window_secs.max(30));
-    let mut resets: Vec<(usize, ToolTraceEvent)> = Vec::new();
-    let mut trusted: Vec<(usize, ToolTraceEvent)> = Vec::new();
-    let mut relayed: Vec<(usize, ToolTraceEvent)> = Vec::new();
+    let mut kept = Vec::new();
+    let mut trusted_kept = 0usize;
+    let mut relayed_kept = 0usize;
 
-    // Budget trusted host/gateway events, operator reset barriers, and untrusted `hook-relay` events
-    // separately so a sandboxed relay flood can never evict host streaks or reset barriers.
-    for (idx, e) in all.into_iter().enumerate() {
+    for e in all {
         if e.timestamp < cutoff {
             continue;
         }
         if e.status == "reset" && e.source == "operator" {
-            resets.push((idx, e));
+            kept.push(e);
             continue;
         }
         if e.status == "loop_blocked"
@@ -378,20 +347,16 @@ pub(super) fn read_scoped_traces_for_loop_check(
         if e.source == "hook-relay" {
             if (e.status == "error" || e.status == "blocked")
                 && !e.args_fingerprint.trim().is_empty()
-                && (per_partition_limit == 0 || relayed.len() < per_partition_limit)
+                && (per_partition_limit == 0 || relayed_kept < per_partition_limit)
             {
-                relayed.push((idx, e));
+                relayed_kept += 1;
+                kept.push(e);
             }
-        } else if per_partition_limit == 0 || trusted.len() < per_partition_limit {
-            trusted.push((idx, e));
+        } else if per_partition_limit == 0 || trusted_kept < per_partition_limit {
+            trusted_kept += 1;
+            kept.push(e);
         }
     }
-
-    let mut merged = Vec::with_capacity(resets.len() + trusted.len() + relayed.len());
-    merged.extend(resets);
-    merged.extend(trusted);
-    merged.extend(relayed);
-    merged.sort_by_key(|(idx, _)| *idx);
-    merged.into_iter().map(|(_, e)| e).collect()
+    kept
 }
 

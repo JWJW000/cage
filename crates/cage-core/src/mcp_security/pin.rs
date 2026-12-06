@@ -310,7 +310,6 @@ pub fn diff_mcp_pin_in(
         .ok_or_else(|| CageError::NotFound("Home directory unavailable for pin store".into()))?;
     let store = try_load_pin_store_at(&store_path)?;
 
-    // Gather specs from both client configs AND Gateway Vault (replacing disabled client stubs)
     let specs = super::probe::list_effective_mcp_specs_in(home, cwd);
 
     let want_src = source_id
@@ -699,21 +698,18 @@ pub fn unpin_mcp_server_in(
 
             let distinct_scopes: HashSet<Option<String>> =
                 matching_entries.iter().map(|(_, sc)| sc.clone()).collect();
-            if let Some(ref cur_sc) = cur_dir_scope {
-                let cur_keys: Vec<String> = matching_entries
-                    .iter()
-                    .filter(|(_, sc)| sc.as_deref() == Some(cur_sc.as_str()))
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                if !cur_keys.is_empty() {
-                    cur_keys
-                } else if distinct_scopes.len() <= 1 {
-                    matching_entries.into_iter().map(|(k, _)| k).collect()
-                } else {
-                    return Err(CageError::Command(format!(
-                        "Multiple project-scoped pins match '{server_name}'; pass --cwd to select the project"
-                    )));
-                }
+            let cur_keys: Vec<String> = cur_dir_scope
+                .as_deref()
+                .map(|cur_sc| {
+                    matching_entries
+                        .iter()
+                        .filter(|(_, sc)| sc.as_deref() == Some(cur_sc))
+                        .map(|(k, _)| k.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !cur_keys.is_empty() {
+                cur_keys
             } else if distinct_scopes.len() <= 1 {
                 matching_entries.into_iter().map(|(k, _)| k).collect()
             } else {

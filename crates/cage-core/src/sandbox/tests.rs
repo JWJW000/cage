@@ -770,7 +770,6 @@ use std::process::Command;
         let ws_src = ws.join("legit.txt");
         fs::write(&ws_src, b"hello").unwrap();
 
-        // Symlinked `.git` pointing to a fake pointer outside workspace must NOT be followed
         let fake_git_ptr = outside.join("fake_git_pointer");
         fs::write(&fake_git_ptr, "gitdir: /should/not/be/read\n").unwrap();
         #[cfg(unix)]
@@ -822,7 +821,6 @@ use std::process::Command;
             let sb_file = base.join("ws.sb");
             fs::write(&sb_file, &ws_preview.seatbelt_sbpl).unwrap();
 
-            // 1. Hardlinking a write-denied file outside workspace into /tmp must be kernel-denied.
             let ln_escape = base.join("escaped_zshrc");
             let out_ln_write = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args([
@@ -840,7 +838,6 @@ use std::process::Command;
             );
             assert!(!ln_escape.exists());
 
-            // 2. APFS clonefile (`cp -c`) of read-denied ~/.ssh/id_ed25519 must be kernel-denied.
             let clone_escape = base.join("cloned_key");
             let out_clone = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args([
@@ -859,7 +856,6 @@ use std::process::Command;
             );
             assert!(!clone_escape.exists());
 
-            // 3. Hardlinking a read-denied secret into /tmp must also be kernel-denied.
             let ln_secret = base.join("linked_key");
             let out_ln_read = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args([
@@ -877,7 +873,6 @@ use std::process::Command;
             );
             assert!(!ln_secret.exists());
 
-            // 4. Legitimate hardlink inside writable workspace must still succeed.
             let ws_link = ws.join("legit_hardlink.txt");
             let out_ws_ln = std::process::Command::new("/usr/bin/sandbox-exec")
                 .args([

@@ -25,26 +25,8 @@ fn state_rank(state: &str) -> u8 {
 }
 
 fn normalize_match_path(raw: &str) -> PathBuf {
-    let p = Path::new(raw);
-    let mut existing = p;
-    let mut tail = Vec::new();
-    while !existing.exists() {
-        let Some(name) = existing.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = existing.parent() else {
-            break;
-        };
-        if parent == existing {
-            break;
-        }
-        existing = parent;
-    }
-    let mut base = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
-    }
+    let base = crate::system::canonicalize_deepest_existing(Path::new(raw))
+        .unwrap_or_else(|| PathBuf::from(raw));
     if cfg!(target_os = "macos") {
         PathBuf::from(base.to_string_lossy().to_ascii_lowercase())
     } else {

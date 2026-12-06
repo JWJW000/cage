@@ -772,82 +772,87 @@ pub(super) struct SqliteFlags {
     pub(super) batch: bool,
 }
 
-fn run_bounded_command_combined(
+fn run_bounded_command(
     cmd: &mut Command,
     timeout: Duration,
     max_bytes: usize,
+    include_stderr: bool,
+    require_success: bool,
 ) -> Option<Vec<u8>> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(if include_stderr {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
     let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
-    let stderr = child.stderr.take()?;
+    let stderr = if include_stderr {
+        child.stderr.take()
+    } else {
+        None
+    };
     let exceeded = Arc::new(AtomicBool::new(false));
-    let exceeded_out = Arc::clone(&exceeded);
-    let exceeded_err = Arc::clone(&exceeded);
-
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
-        let _ = limited.read_to_end(&mut buf);
-        if buf.len() > max_bytes {
-            exceeded_out.store(true, Ordering::Relaxed);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut limited = stderr.take((max_bytes as u64).saturating_add(1));
-        let _ = limited.read_to_end(&mut buf);
-        if buf.len() > max_bytes {
-            exceeded_err.store(true, Ordering::Relaxed);
-        }
-        buf
-    });
+    let spawn_pipe_reader = |pipe: Box<dyn Read + Send>, flag: Arc<AtomicBool>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut limited = pipe.take((max_bytes as u64).saturating_add(1));
+            let _ = limited.read_to_end(&mut buf);
+            if buf.len() > max_bytes {
+                flag.store(true, Ordering::Relaxed);
+            }
+            buf
+        })
+    };
+    let out_handle = spawn_pipe_reader(Box::new(stdout), Arc::clone(&exceeded));
+    let err_handle = stderr.map(|s| spawn_pipe_reader(Box::new(s), Arc::clone(&exceeded)));
 
     let deadline = Instant::now() + timeout;
     let mut poll_ms = 1u64;
-    loop {
-        if exceeded.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = out_handle.join();
-            let _ = err_handle.join();
-            return None;
-        }
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_handle.join();
-                    let _ = err_handle.join();
-                    return None;
-                }
+    let status = loop {
+        let abort = exceeded.load(Ordering::Relaxed);
+        let wait_res = if abort { None } else { Some(child.try_wait()) };
+        match wait_res {
+            Some(Ok(Some(st))) => break Some(st),
+            Some(Ok(None)) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(poll_ms));
                 poll_ms = (poll_ms * 2).min(10);
             }
-            Err(_) => {
+            _ => {
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = out_handle.join();
-                let _ = err_handle.join();
+                if let Some(eh) = err_handle {
+                    let _ = eh.join();
+                }
                 return None;
             }
         }
-    }
+    };
 
     let mut out = out_handle.join().ok()?;
-    let err = err_handle.join().ok()?;
-    if exceeded.load(Ordering::Relaxed) || out.len().saturating_add(err.len()) > max_bytes * 2 {
+    let err = match err_handle {
+        Some(eh) => eh.join().ok()?,
+        None => Vec::new(),
+    };
+    let max_total = if include_stderr {
+        max_bytes.saturating_mul(2)
+    } else {
+        max_bytes
+    };
+    if exceeded.load(Ordering::Relaxed) || out.len().saturating_add(err.len()) > max_total {
         return None;
     }
-    if !out.is_empty() && !err.is_empty() {
-        out.push(b'\n');
+    if require_success && !status.is_some_and(|s| s.success()) {
+        return None;
     }
-    out.extend_from_slice(&err);
+    if include_stderr && !err.is_empty() {
+        if !out.is_empty() {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(&err);
+    }
     Some(out)
 }
 
@@ -857,7 +862,7 @@ pub(super) fn sqlite_supported_flags(bin: &str) -> SqliteFlags {
         let mut cmd = Command::new(bin);
         cmd.arg("--help");
         // macOS `/usr/bin/sqlite3 --help` prints option documentation to stderr only.
-        let text = run_bounded_command_combined(&mut cmd, Duration::from_secs(2), 64 * 1024)
+        let text = run_bounded_command(&mut cmd, Duration::from_secs(2), 64 * 1024, true, false)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         SqliteFlags {
@@ -874,63 +879,7 @@ fn run_bounded_command_stdout(
     timeout: Duration,
     max_bytes: usize,
 ) -> Option<Vec<u8>> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let exceeded = Arc::new(AtomicBool::new(false));
-    let exceeded_reader = Arc::clone(&exceeded);
-
-    let reader_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
-        let _ = limited.read_to_end(&mut buf);
-        if buf.len() > max_bytes {
-            exceeded_reader.store(true, Ordering::Relaxed);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let mut poll_ms = 1u64;
-    let status = loop {
-        if exceeded.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = reader_handle.join();
-            return None;
-        }
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = reader_handle.join();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(poll_ms));
-                poll_ms = (poll_ms * 2).min(10);
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader_handle.join();
-                return None;
-            }
-        }
-    };
-
-    let bytes = reader_handle.join().ok()?;
-    if exceeded.load(Ordering::Relaxed) || bytes.len() > max_bytes {
-        return None;
-    }
-    if status.is_some_and(|s| s.success()) {
-        Some(bytes)
-    } else {
-        None
-    }
+    run_bounded_command(cmd, timeout, max_bytes, false, true)
 }
 
 pub(crate) fn run_sqlite_json_checked(db_path: &Path, sql: &str) -> Option<Vec<Value>> {

@@ -413,11 +413,7 @@ fn probe_legacy_sse(
         }
     }
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    crate::system::set_new_process_group(&mut cmd);
 
     let mut child = cmd
         .spawn()

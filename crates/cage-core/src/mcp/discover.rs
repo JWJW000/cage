@@ -1,6 +1,6 @@
 use super::{
     atomic_write_text, create_backup_in, default_sources_in, is_json_mcp_entry_enabled,
-    read_regular_config_nofollow, skills::discover_skills_and_rules,
+    is_toml_mcp_entry_enabled, read_regular_config_nofollow, skills::discover_skills_and_rules,
     validate_writable_config_path, ManagedMcpServer, McpOverview, McpServerSpec, SourceSpec,
 };
 use crate::{CageError, Result};
@@ -325,11 +325,7 @@ fn collect_toml_mcp_specs(src: &SourceSpec, out: &mut Vec<McpServerSpec>) {
     };
     if let Some(table) = val.get("mcp_servers").and_then(|v| v.as_table()) {
         for (name, cfg) in table {
-            let enabled = cfg
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-                && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true);
+            let enabled = is_toml_mcp_entry_enabled(cfg);
             let url = cfg
                 .get("url")
                 .or_else(|| cfg.get("http_url"))
@@ -559,11 +555,7 @@ fn collect_toml_mcp(spec: &SourceSpec, probe_health: bool, out: &mut Vec<Managed
     };
     if let Some(table) = val.get("mcp_servers").and_then(|v| v.as_table()) {
         for (name, cfg) in table {
-            let enabled = cfg
-                .get("enabled")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true)
-                && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true);
+            let enabled = is_toml_mcp_entry_enabled(cfg);
             let url = cfg
                 .get("url")
                 .or_else(|| cfg.get("http_url"))

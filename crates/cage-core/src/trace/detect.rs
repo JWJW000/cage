@@ -103,7 +103,6 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                         .entry((ev.server.clone(), ev.tool.clone(), ev.args_fingerprint.clone()))
                         .or_insert(0) += 1;
                 }
-                // Only trusted host/gateway events contribute to wildcard tool-wide failure streaks.
                 if !is_relay {
                     *tool_streaks.entry(tk).or_insert(0) += 1;
                 }
@@ -165,10 +164,6 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
             }
         }
 
-        // 2. Rapid A-B-A-B-A-B ping-pong oscillation evaluated exclusively on trusted host/gateway events.
-        // Error-driven branch requires >= 2 errors with at least one in the trailing pair (prevents false
-        // alerts after recovery); zero-error branch requires BOTH sides to repeat the same args >= 3 times
-        // so normal TDD (`Edit(different_files) ↔ Bash("cargo test")`) never false-fires.
         let chrono_recent: Vec<&ToolTraceEvent> = part
             .iter()
             .rev()
@@ -210,9 +205,9 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                     .any(|e| e.status == "error" || e.status == "blocked");
                 let max_fp_a = fp_counts_a.values().copied().max().unwrap_or(0);
                 let max_fp_b = fp_counts_b.values().copied().max().unwrap_or(0);
-                let is_true_oscillation = (run_len >= 6 && run_errors >= 2 && last_two_has_error)
-                    || (run_len >= 8 && max_fp_a >= 3 && max_fp_b >= 3);
-                if is_true_oscillation
+                let active_error_oscillation = run_len >= 6 && run_errors >= 2 && last_two_has_error;
+                let identical_args_oscillation = run_len >= 8 && max_fp_a >= 3 && max_fp_b >= 3;
+                if active_error_oscillation || identical_args_oscillation
                     && seen_pp.insert((a.0.clone(), a.1.clone(), b.0.clone(), b.1.clone()))
                 {
                     alerts.push(LoopAlert {

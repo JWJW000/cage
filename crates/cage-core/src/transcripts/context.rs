@@ -1,5 +1,4 @@
 use super::*;
-use super::replay::is_confined_transcript_file;
 use super::search::sqlite_tables;
 
 #[derive(Debug, Clone)]
@@ -656,60 +655,18 @@ pub(crate) fn resolve_session_context_in(
     } else {
         (None, trimmed)
     };
-    let needle_lc = needle.to_ascii_lowercase();
-    if needle_lc.is_empty() {
+    let needle = needle.trim();
+    if needle.is_empty() {
         return Err(CageError::NotFound("会话 ID 不能为空".into()));
     }
 
     let files = collect_transcript_files(home, hint_agent, None);
-    let extract_cand = |cand: &CandidateTranscriptFile| match cand.agent_id {
-        "codex" => extract_codex_session_context(&cand.path),
-        "gemini" => extract_gemini_session_context(&cand.path),
-        _ => extract_claude_session_context(&cand.path),
-    };
-
-    // Pass 1a: exact file_stem match
-    for cand in &files {
-        let stem = cand
-            .path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if stem.eq_ignore_ascii_case(needle) && is_confined_transcript_file(&cand.path, &allowed_roots) {
-            return extract_cand(cand);
-        }
-    }
-
-    // Pass 1b: substring filename match
-    for cand in &files {
-        let fname = cand
-            .path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if fname.contains(&needle_lc) && is_confined_transcript_file(&cand.path, &allowed_roots) {
-            return extract_cand(cand);
-        }
-    }
-
-    // Pass 2: header sessionId / payload.id match (handles Codex rollout-*.jsonl)
-    let mut first_substr_match: Option<&CandidateTranscriptFile> = None;
-    for cand in &files {
-        if !is_confined_transcript_file(&cand.path, &allowed_roots) {
-            continue;
-        }
-        if let Some(head_id) = extract_head_session_id(&cand.path, cand.agent_id) {
-            if head_id.eq_ignore_ascii_case(needle) {
-                return extract_cand(cand);
-            }
-            if first_substr_match.is_none() && head_id.to_ascii_lowercase().contains(&needle_lc) {
-                first_substr_match = Some(cand);
-            }
-        }
-    }
-    if let Some(cand) = first_substr_match {
-        return extract_cand(cand);
+    if let Some(cand) = find_matching_transcript_candidate(&files, &allowed_roots, needle) {
+        return match cand.agent_id {
+            "codex" => extract_codex_session_context(&cand.path),
+            "gemini" => extract_gemini_session_context(&cand.path),
+            _ => extract_claude_session_context(&cand.path),
+        };
     }
 
     Err(CageError::NotFound(format!(

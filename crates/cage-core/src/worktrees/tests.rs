@@ -629,7 +629,6 @@ fn phase14_worktrees_reject_forged_gitdir_protect_gitignored_and_detached_and_de
     run(&victim, &["add", "."]);
     run(&victim, &["commit", "-m", "init"]);
 
-    // 1. Forged `.git` pointer pointing at victim's `.git` without bidirectional ownership must fail closed
     fs::write(
         forged.join(".git"),
         format!("gitdir: {}\n", victim.join(".git").display()),
@@ -646,13 +645,11 @@ fn phase14_worktrees_reject_forged_gitdir_protect_gitignored_and_detached_and_de
         assert!(git_common_dir(&sym_repo).is_none(), "symlinked .git must be rejected");
     }
 
-    // 2. Discard refuses gitignored `.env` and file paths inside `.worktrees/*` or nested git repos
     fs::write(victim.join(".env"), "SECRET=keep_me\n").unwrap();
     let ign_err = discard_worktree_changes(&victim.display().to_string(), &[".env".into()], false);
     assert!(ign_err.is_err(), "gitignored .env must never be permanently deleted by discard");
     assert!(victim.join(".env").is_file());
 
-    // 3. Consecutive worktree creates allocate DISTINCT ports (reading existing `.env.cage.local`)
     let wt1 = create_agent_worktree(&WorktreeCreateOptions {
         repo_path: victim.display().to_string(),
         branch: "feat/port-a".into(),
@@ -678,7 +675,6 @@ fn phase14_worktrees_reject_forged_gitdir_protect_gitignored_and_detached_and_de
         "consecutive worktrees must not receive colliding allocated ports"
     );
 
-    // Discarding a file inside `.worktrees/...` from main repo must fail closed
     let wt1_rel = format!(
         ".worktrees/{}/app.rs",
         Path::new(&wt1.worktree_path)
@@ -691,7 +687,6 @@ fn phase14_worktrees_reject_forged_gitdir_protect_gitignored_and_detached_and_de
         "file path inside .worktrees must be blocked from discard"
     );
 
-    // 4. Detached HEAD with unmerged commit must be blocked from non-forced prune_worktree
     let wt1_path = PathBuf::from(&wt1.worktree_path);
     run(&wt1_path, &["checkout", "--detach"]);
     fs::write(wt1_path.join("detached_only.txt"), "unmerged\n").unwrap();

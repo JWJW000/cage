@@ -4,7 +4,7 @@ use crate::{CageError, Result};
 use std::path::Path;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
-fn basename_lower(tok: &str) -> &str {
+fn basename(tok: &str) -> &str {
     Path::new(tok)
         .file_name()
         .and_then(|s| s.to_str())
@@ -40,7 +40,7 @@ fn match_agent_entrypoint(tok: &str) -> Option<(&'static str, &'static str)> {
             return Some(agent);
         }
     }
-    let base = basename_lower(tok);
+    let base = basename(tok);
     let base_no_ver = if !tok.contains('/') && !base.starts_with('@') {
         base.split('@').next().unwrap_or(base)
     } else {
@@ -80,14 +80,14 @@ fn unwrap_env_args(args: &[String]) -> Option<(&str, &str, &[String])> {
         break;
     }
     let raw = args.get(i)?.as_str();
-    Some((basename_lower(raw), raw, &args[i + 1..]))
+    Some((basename(raw), raw, &args[i + 1..]))
 }
 
 fn is_python_aider_args(args: &[String]) -> bool {
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].as_str();
-        if tok == "--" || tok == "-" || tok == "-c" || tok.starts_with("-c") {
+        if tok == "--" || tok == "-" || tok.starts_with("-c") {
             return false;
         }
         if tok == "-m" {
@@ -115,7 +115,7 @@ fn is_python_aider_args(args: &[String]) -> bool {
             i += 1;
             continue;
         }
-        return basename_lower(tok) == "aider";
+        return basename(tok) == "aider";
     }
     false
 }
@@ -162,38 +162,23 @@ fn classify_npx_style(args: &[String]) -> Option<(&'static str, &'static str)> {
     None
 }
 
-fn classify_node_style(args: &[String]) -> Option<(&'static str, &'static str)> {
+fn first_positional_arg<'a>(
+    args: &'a [String],
+    value_flags: &[&str],
+    stop_flags: &[&str],
+    allow_double_dash: bool,
+) -> Option<(&'a str, &'a [String])> {
     let mut i = 0;
     while i < args.len() {
         let tok = args[i].as_str();
-        if tok == "--" {
-            return args.get(i + 1).and_then(|t| match_agent_entrypoint(t));
+        if allow_double_dash && tok == "--" {
+            let next = args.get(i + 1)?.as_str();
+            return Some((next, &args[i + 2..]));
         }
-        if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
+        if stop_flags.contains(&tok) {
             return None;
         }
-        if matches!(
-            tok,
-            "-r" | "--require"
-                | "--import"
-                | "--loader"
-                | "--experimental-loader"
-                | "-c"
-                | "--conditions"
-                | "--env-file"
-                | "--env-file-if-exists"
-                | "--max-old-space-size"
-                | "--title"
-                | "--redirect-warnings"
-                | "--heapsnapshot-signal"
-                | "--diagnostic-dir"
-                | "--cpu-prof-dir"
-                | "--heap-prof-dir"
-                | "--inspect-port"
-                | "--preload"
-                | "--config"
-                | "--import-map"
-        ) {
+        if value_flags.contains(&tok) {
             i += 2;
             continue;
         }
@@ -201,82 +186,76 @@ fn classify_node_style(args: &[String]) -> Option<(&'static str, &'static str)> 
             i += 1;
             continue;
         }
-        return match_agent_entrypoint(tok);
+        return Some((tok, &args[i + 1..]));
     }
     None
+}
+
+fn classify_node_style(args: &[String]) -> Option<(&'static str, &'static str)> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-c",
+        "--conditions",
+        "--env-file",
+        "--env-file-if-exists",
+        "--max-old-space-size",
+        "--title",
+        "--redirect-warnings",
+        "--heapsnapshot-signal",
+        "--diagnostic-dir",
+        "--cpu-prof-dir",
+        "--heap-prof-dir",
+        "--inspect-port",
+        "--preload",
+        "--config",
+        "--import-map",
+    ];
+    let (tok, _) = first_positional_arg(args, VALUE_FLAGS, &["-e", "--eval", "-p", "--print"], true)?;
+    match_agent_entrypoint(tok)
 }
 
 fn classify_pkg_manager(mgr: &str, args: &[String]) -> Option<(&'static str, &'static str)> {
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        if matches!(
-            tok,
-            "--prefix" | "-c" | "--dir" | "--cwd" | "--userconfig" | "--workspace" | "-w"
-        ) {
-            i += 2;
-            continue;
+    const VALUE_FLAGS: &[&str] = &[
+        "--prefix",
+        "-c",
+        "--dir",
+        "--cwd",
+        "--userconfig",
+        "--workspace",
+        "-w",
+    ];
+    let (tok, rest) = first_positional_arg(args, VALUE_FLAGS, &[], false)?;
+    match (mgr, tok) {
+        ("npm", "exec" | "x") | ("pnpm", "dlx" | "exec") | ("yarn", "dlx" | "exec") => {
+            classify_npx_style(rest)
         }
-        if tok.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        let rest = &args[i + 1..];
-        return match (mgr, tok) {
-            ("npm", "exec" | "x") | ("pnpm", "dlx" | "exec") | ("yarn", "dlx" | "exec") => {
-                classify_npx_style(rest)
-            }
-            _ => None,
-        };
+        _ => None,
     }
-    None
 }
 
 fn classify_bun(args: &[String]) -> Option<(&'static str, &'static str)> {
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        if tok == "--" {
-            return args.get(i + 1).and_then(|t| match_agent_entrypoint(t));
-        }
-        if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
-            return None;
-        }
-        if matches!(tok, "-r" | "--preload" | "--cwd" | "--config" | "-c" | "--env-file") {
-            i += 2;
-            continue;
-        }
-        if tok.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        return match tok {
-            "x" => classify_npx_style(&args[i + 1..]),
-            "run" => classify_node_style(&args[i + 1..]),
-            "install" | "i" | "add" | "remove" | "rm" | "update" | "upgrade" | "pm" | "link"
-            | "unlink" | "test" | "build" | "init" | "create" | "outdated" | "audit" | "info" => {
-                None
-            }
-            _ => match_agent_entrypoint(tok),
-        };
+    const VALUE_FLAGS: &[&str] = &["-r", "--preload", "--cwd", "--config", "-c", "--env-file"];
+    let (tok, rest) = first_positional_arg(args, VALUE_FLAGS, &["-e", "--eval", "-p", "--print"], true)?;
+    match tok {
+        "x" => classify_npx_style(rest),
+        "run" => classify_node_style(rest),
+        "install" | "i" | "add" | "remove" | "rm" | "update" | "upgrade" | "pm" | "link"
+        | "unlink" | "test" | "build" | "init" | "create" | "outdated" | "audit" | "info" => None,
+        _ => match_agent_entrypoint(tok),
     }
-    None
 }
 
 fn classify_deno(args: &[String]) -> Option<(&'static str, &'static str)> {
-    let mut i = 0;
-    while i < args.len() {
-        let tok = args[i].as_str();
-        if tok.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        if tok == "run" {
-            return classify_node_style(&args[i + 1..]);
-        }
-        return None;
+    let (tok, rest) = first_positional_arg(args, &[], &[], false)?;
+    if tok == "run" {
+        classify_node_style(rest)
+    } else {
+        None
     }
-    None
 }
 
 fn is_js_or_script_runner(base: &str) -> bool {

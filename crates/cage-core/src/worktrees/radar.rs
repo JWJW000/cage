@@ -546,8 +546,7 @@ pub fn prune_worktree(
     dry_run: bool,
 ) -> Result<WorktreePruneResult> {
     let raw_target = PathBuf::from(worktree_path.trim());
-    let target = crate::system::canonicalize_deepest_existing(&raw_target)
-        .unwrap_or_else(|| canonical_path_buf(&raw_target));
+    let target = canonical_path_buf(&raw_target);
     let target_exists = target.exists();
     let extra_roots: Vec<PathBuf> = if target_exists {
         vec![target.clone()]

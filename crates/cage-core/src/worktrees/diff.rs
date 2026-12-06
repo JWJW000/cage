@@ -331,66 +331,34 @@ pub fn inspect_worktree_diff(
     let mut truncated_total = false;
 
     const MAX_PER_FILE_DIFF_STDOUT: usize = MAX_DIFF_FILE_BYTES * 4;
+    let run_file_diff = |extra_args: &[&str], rel_path: &str, label: &str| -> Result<(String, bool)> {
+        let mut cmd = git_safe_cmd(&wt_canon);
+        cmd.args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+        ]);
+        cmd.args(extra_args);
+        cmd.args(["--", rel_path]);
+        let (bytes, capped) =
+            crate::system::run_cmd_stdout_capped(&mut cmd, MAX_PER_FILE_DIFF_STDOUT, label)?;
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), capped))
+    };
     for (status, rel_path) in tracked_entries.into_iter().take(MAX_DIFF_FILES) {
         if total_bytes >= MAX_DIFF_TOTAL_BYTES {
             truncated_total = true;
             break;
         }
         let (raw_patch, stdout_capped) = if validated_base.is_some() || has_head {
-            let mut cmd = git_safe_cmd(&wt_canon);
-            cmd.args([
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
-                &eff_base,
-                "--",
-                &rel_path,
-            ]);
-            let (bytes, capped) =
-                crate::system::run_cmd_stdout_capped(&mut cmd, MAX_PER_FILE_DIFF_STDOUT, "git diff")?;
-            (String::from_utf8_lossy(&bytes).into_owned(), capped)
+            run_file_diff(&[eff_base.as_str()], &rel_path, "git diff")?
         } else {
-            let mut cmd_cached = git_safe_cmd(&wt_canon);
-            cmd_cached.args([
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--cached",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
-                "--",
-                &rel_path,
-            ]);
-            let (b1, c1) = crate::system::run_cmd_stdout_capped(
-                &mut cmd_cached,
-                MAX_PER_FILE_DIFF_STDOUT,
-                "git diff --cached",
-            )?;
-            let mut cmd_wt = git_safe_cmd(&wt_canon);
-            cmd_wt.args([
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "-M",
-                "--",
-                &rel_path,
-            ]);
-            let (b2, c2) = crate::system::run_cmd_stdout_capped(
-                &mut cmd_wt,
-                MAX_PER_FILE_DIFF_STDOUT,
-                "git diff",
-            )?;
-            let mut combined = String::from_utf8_lossy(&b1).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&b2));
+            let (mut combined, c1) = run_file_diff(&["--cached"], &rel_path, "git diff --cached")?;
+            let (wt_patch, c2) = run_file_diff(&[], &rel_path, "git diff")?;
+            combined.push_str(&wt_patch);
             (combined, c1 || c2)
         };
 

@@ -70,65 +70,84 @@ fn sbpl_path_matcher(p: &str) -> String {
     }
 }
 
-/// Inspect `<workspace>/.git`. If it is a regular pointer file (e.g. Git worktree or submodule),
-/// returns `(true, extra_git_protected_paths)` containing `<gitdir>/{hooks,config,config.worktree}`
-/// and `<commondir>/{hooks,config,config.worktree}`. Symlinks and non-regular files return `(true, [])`
-/// without following them so `.git` itself stays write-protected without reading arbitrary host paths.
-fn resolve_worktree_git_protected_paths(workspace: &Path) -> (bool, Vec<PathBuf>) {
+struct WorktreeGitProtection {
+    protect_dot_git: bool,
+    extra_paths: Vec<PathBuf>,
+}
+
+fn push_git_protected_subpaths(extra: &mut Vec<PathBuf>, dir: &Path) {
+    for rel in ["hooks", "config", "config.worktree"] {
+        extra.push(dir.join(rel));
+    }
+}
+
+fn resolve_git_pointer_path(base: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\r']) {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    Some(if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    })
+}
+
+fn resolve_worktree_git_protected_paths(workspace: &Path) -> WorktreeGitProtection {
     let dot_git = workspace.join(".git");
     let Ok(meta) = fs::symlink_metadata(&dot_git) else {
-        return (false, Vec::new());
+        return WorktreeGitProtection {
+            protect_dot_git: false,
+            extra_paths: Vec::new(),
+        };
     };
     if meta.is_dir() && !meta.file_type().is_symlink() {
-        return (false, Vec::new());
-    }
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return (true, Vec::new());
+        return WorktreeGitProtection {
+            protect_dot_git: false,
+            extra_paths: Vec::new(),
+        };
     }
     let mut extra = Vec::new();
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return WorktreeGitProtection {
+            protect_dot_git: true,
+            extra_paths: extra,
+        };
+    }
     let Some(mut f) = crate::system::open_regular_nofollow(&dot_git) else {
-        return (true, extra);
+        return WorktreeGitProtection {
+            protect_dot_git: true,
+            extra_paths: extra,
+        };
     };
     let mut raw = String::new();
     use std::io::Read;
     let _ = f.by_ref().take(4096).read_to_string(&mut raw);
     for line in raw.lines() {
         if let Some(rest) = line.trim().strip_prefix("gitdir:") {
-            let trimmed = rest.trim();
-            if trimmed.is_empty() || trimmed.contains(['\0', '\r', '\n']) {
+            let Some(resolved_gd) = resolve_git_pointer_path(workspace, rest) else {
                 continue;
-            }
-            let gd = PathBuf::from(trimmed);
-            let resolved_gd = if gd.is_absolute() {
-                gd
-            } else {
-                workspace.join(gd)
             };
-            extra.push(resolved_gd.join("hooks"));
-            extra.push(resolved_gd.join("config"));
-            extra.push(resolved_gd.join("config.worktree"));
+            push_git_protected_subpaths(&mut extra, &resolved_gd);
 
             let commondir_file = resolved_gd.join("commondir");
             if let Some(mut cf) = crate::system::open_regular_nofollow(&commondir_file) {
                 let mut cd_raw = String::new();
                 let _ = cf.by_ref().take(4096).read_to_string(&mut cd_raw);
-                let cd_str = cd_raw.lines().next().unwrap_or("").trim();
-                if !cd_str.is_empty() && !cd_str.contains(['\0', '\r', '\n']) {
-                    let cd_path = PathBuf::from(cd_str);
-                    let resolved_cd = if cd_path.is_absolute() {
-                        cd_path
-                    } else {
-                        resolved_gd.join(cd_path)
-                    };
-                    extra.push(resolved_cd.join("hooks"));
-                    extra.push(resolved_cd.join("config"));
-                    extra.push(resolved_cd.join("config.worktree"));
+                if let Some(resolved_cd) =
+                    resolve_git_pointer_path(&resolved_gd, cd_raw.lines().next().unwrap_or(""))
+                {
+                    push_git_protected_subpaths(&mut extra, &resolved_cd);
                 }
             }
             break;
         }
     }
-    (true, extra)
+    WorktreeGitProtection {
+        protect_dot_git: true,
+        extra_paths: extra,
+    }
 }
 
 fn collect_protected_parent_dirs(
@@ -621,12 +640,10 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             ];
             push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &ws_deny_rels);
 
-            // In Git worktrees/submodules, `<workspace>/.git` is a regular pointer file (`gitdir: ...`).
-            // Deny writing to `.git` itself as well as the resolved `<gitdir>`/`<commondir>` hooks & config.
-            let (git_is_pointer, extra_git_paths) = resolve_worktree_git_protected_paths(workspace);
-            if git_is_pointer {
+            let worktree_git = resolve_worktree_git_protected_paths(workspace);
+            if worktree_git.protect_dot_git {
                 push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &[".git"]);
-                for gp in extra_git_paths {
+                for gp in worktree_git.extra_paths {
                     for s in canonical_pair(&gp) {
                         if !denied_workspace_writes.contains(&s) {
                             denied_workspace_writes.push(s);

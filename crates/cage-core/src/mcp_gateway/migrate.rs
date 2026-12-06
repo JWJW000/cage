@@ -1,13 +1,68 @@
 use super::catalog::{is_self_gateway_spec, source_priority};
 use super::{
     default_gateway_vault_path, save_gateway_vault_at, try_load_gateway_vault_at,
-    GatewayMigrateResult,
+    GatewayMigrateResult, GatewayVaultStore,
 };
 use crate::mcp::{list_mcp_server_specs_in, McpServerSpec};
 use crate::{CageError, Result};
 use chrono::Utc;
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+struct PlannedClientMigration {
+    source_id: String,
+    source_label: String,
+    config_path: PathBuf,
+    is_toml: bool,
+    specs: Vec<McpServerSpec>,
+}
+
+fn referenced_backup_keys(vault: &GatewayVaultStore) -> HashSet<String> {
+    vault
+        .client_backups
+        .values()
+        .flat_map(|v| v.iter().map(|s| s.to_ascii_lowercase()))
+        .collect()
+}
+
+fn persist_planned_upstreams_to_vault(
+    vault_path: &Path,
+    vault: &mut GatewayVaultStore,
+    planned: &[PlannedClientMigration],
+) -> Result<()> {
+    let mut vault_dirty = false;
+    for plan in planned {
+        let mut moved_for_client = vault
+            .client_backups
+            .get(&plan.source_id)
+            .cloned()
+            .unwrap_or_default();
+        for spec in &plan.specs {
+            let key = spec.name.to_ascii_lowercase();
+            let keep_existing = vault.upstreams.get(&key).is_some_and(|existing| {
+                source_priority(&existing.source_id) < source_priority(&spec.source_id)
+            });
+            if !keep_existing {
+                vault.upstreams.insert(key, spec.clone());
+                vault_dirty = true;
+            }
+            if !moved_for_client.iter().any(|n| n == &spec.name) {
+                moved_for_client.push(spec.name.clone());
+                vault_dirty = true;
+            }
+        }
+        if !moved_for_client.is_empty() {
+            vault
+                .client_backups
+                .insert(plan.source_id.clone(), moved_for_client);
+        }
+    }
+    if vault_dirty {
+        vault.updated_at = Some(Utc::now());
+        save_gateway_vault_at(vault_path, vault)?;
+    }
+    Ok(())
+}
 
 /// Migrate enabled direct MCP servers from a client config into Cage's private Gateway Vault
 /// (`~/.config/cage/gateway-upstreams.json`), losslessly disable them in the client config so
@@ -65,10 +120,12 @@ pub(crate) fn migrate_client_to_gateway_in(
             let mut failed_for_client = Vec::new();
             for name in &backed_up {
                 match crate::mcp::toggle_mcp_at_path_for_source_in(
-                    &cfg_path,
-                    &src_id,
-                    &src_label,
-                    is_toml,
+                    crate::mcp::McpTarget {
+                        path: &cfg_path,
+                        source_id: &src_id,
+                        source_label: &src_label,
+                        is_toml,
+                    },
                     name,
                     true,
                     dry_run,
@@ -93,11 +150,7 @@ pub(crate) fn migrate_client_to_gateway_in(
             }
         }
         if !dry_run && !removed_on_rollback.is_empty() {
-            let still_referenced: HashSet<String> = vault
-                .client_backups
-                .values()
-                .flat_map(|v| v.iter().map(|s| s.to_ascii_lowercase()))
-                .collect();
+            let still_referenced = referenced_backup_keys(&vault);
             vault.upstreams.retain(|k, _| {
                 let kl = k.to_ascii_lowercase();
                 !removed_on_rollback.contains(&kl) || still_referenced.contains(&kl)
@@ -126,8 +179,7 @@ pub(crate) fn migrate_client_to_gateway_in(
     }
 
     let all_specs = list_mcp_server_specs_in(Some(home), None);
-    let mut planned: Vec<(String, String, std::path::PathBuf, bool, Vec<McpServerSpec>)> =
-        Vec::new();
+    let mut planned: Vec<PlannedClientMigration> = Vec::new();
     for aid in &target_agents {
         let Some((src_id, src_label, cfg_path, is_toml)) =
             crate::mcp::resolve_source_in(home, aid)
@@ -147,71 +199,49 @@ pub(crate) fn migrate_client_to_gateway_in(
             })
             .cloned()
             .collect();
-        planned.push((src_id, src_label, cfg_path, is_toml, client_specs));
+        planned.push(PlannedClientMigration {
+            source_id: src_id,
+            source_label: src_label,
+            config_path: cfg_path,
+            is_toml,
+            specs: client_specs,
+        });
     }
 
-    // Persist upstream specs into Gateway Vault BEFORE disabling any client config entry so a
-    // mid-migration failure or crash can never orphan disabled servers without a vault copy.
     let mut pre_existing_vault_keys: HashSet<String> = vault.upstreams.keys().cloned().collect();
     if !dry_run {
-        let mut vault_dirty = false;
-        for (src_id, _src_label, _cfg_path, _is_toml, client_specs) in &planned {
-            let mut moved_for_client = vault
-                .client_backups
-                .get(src_id)
-                .cloned()
-                .unwrap_or_default();
-            for spec in client_specs {
-                let key = spec.name.to_ascii_lowercase();
-                let keep_existing = vault.upstreams.get(&key).is_some_and(|existing| {
-                    source_priority(&existing.source_id) < source_priority(&spec.source_id)
-                });
-                if !keep_existing {
-                    vault.upstreams.insert(key, spec.clone());
-                    vault_dirty = true;
-                }
-                if !moved_for_client.iter().any(|n| n == &spec.name) {
-                    moved_for_client.push(spec.name.clone());
-                    vault_dirty = true;
-                }
-            }
-            if !moved_for_client.is_empty() {
-                vault.client_backups.insert(src_id.clone(), moved_for_client);
-            }
-        }
-        if vault_dirty {
-            vault.updated_at = Some(Utc::now());
-            save_gateway_vault_at(vault_path, &vault)?;
-        }
+        persist_planned_upstreams_to_vault(vault_path, &mut vault, &planned)?;
     }
 
     let mut failed_keys_to_reconcile: Vec<(String, String)> = Vec::new();
-    for (src_id, src_label, cfg_path, is_toml, client_specs) in planned {
-        for spec in client_specs {
+    for plan in planned {
+        for spec in plan.specs {
             let name = spec.name.clone();
             match crate::mcp::toggle_mcp_at_path_for_source_in(
-                &cfg_path,
-                &src_id,
-                &src_label,
-                is_toml,
+                crate::mcp::McpTarget {
+                    path: &plan.config_path,
+                    source_id: &plan.source_id,
+                    source_label: &plan.source_label,
+                    is_toml: plan.is_toml,
+                },
                 &name,
                 false,
                 dry_run,
                 Some(home),
             ) {
                 Ok(_) => {
-                    migrated_servers.push(format!("{src_id}::{name}"));
+                    migrated_servers.push(format!("{}::{name}", plan.source_id));
                     pre_existing_vault_keys.insert(name.to_ascii_lowercase());
                 }
                 Err(_) => {
-                    skipped_servers.push(format!("{src_id}::{name}"));
+                    skipped_servers.push(format!("{}::{name}", plan.source_id));
                     if !dry_run {
-                        failed_keys_to_reconcile.push((src_id.clone(), name));
+                        failed_keys_to_reconcile.push((plan.source_id.clone(), name));
                     }
                 }
             }
         }
-        if register_gateway_client_in(home, &src_id, dry_run).is_ok() {
+        if register_gateway_client_in(home, &plan.source_id, dry_run).is_ok() {
             gateway_registered = true;
         }
     }
@@ -225,11 +255,7 @@ pub(crate) fn migrate_client_to_gateway_in(
                 }
             }
         }
-        let still_referenced: HashSet<String> = vault
-            .client_backups
-            .values()
-            .flat_map(|v| v.iter().map(|s| s.to_ascii_lowercase()))
-            .collect();
+        let still_referenced = referenced_backup_keys(&vault);
         for (_, name) in &failed_keys_to_reconcile {
             let kl = name.to_ascii_lowercase();
             if !pre_existing_vault_keys.contains(&kl) && !still_referenced.contains(&kl) {

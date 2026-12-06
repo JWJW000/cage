@@ -600,14 +600,12 @@ use std::process::Command;
     fn phase14_sessions_path_matches_runner_classifier_and_large_codex_head() {
         use super::scan::path_matches;
 
-        // 1. path_matches must reject relative-vs-absolute collisions & distinct roots
         assert!(!path_matches("/Users/dev/work/app", "app"));
         assert!(!path_matches("app", "/Users/dev/work/app"));
         assert!(!path_matches("/Users/dev/work/app", "/Users/dev/personal/app"));
         assert!(!path_matches("/Users/dev/work/app", "unknown"));
         assert!(path_matches("/Users/dev/work/app/", "/Users/dev/work/app"));
 
-        // 2. Runner & package manager classification must not false-positive on install/args
         assert!(classify_running_agent("npm", "npm install -g @anthropic-ai/claude-code").is_none());
         assert!(classify_running_agent("pnpm", "pnpm add @openai/codex").is_none());
         assert!(classify_running_agent("yarn", "yarn add @google/gemini-cli").is_none());
@@ -653,7 +651,6 @@ use std::process::Command;
             Some(("aider", "Aider"))
         );
 
-        // 3. Codex JSONL with >8 KiB session_meta line 1 in a >250 KiB file retains metadata
         let base = std::env::temp_dir().join(format!("cage_sess_p14_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let codex_dir = base.join(".codex/sessions/2026/12/06");
@@ -672,7 +669,6 @@ use std::process::Command;
             }
         })
         .to_string()];
-        // Pad middle > 260 KiB so head+tail mode is exercised
         let pad_line = serde_json::json!({
             "timestamp": t1,
             "type": "response_item",

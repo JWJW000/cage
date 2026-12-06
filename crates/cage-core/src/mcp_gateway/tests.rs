@@ -725,14 +725,12 @@ for line in sys.stdin:
         let home = base.join("home");
         fs::create_dir_all(home.join(".config/cage")).unwrap();
 
-        // 1. Corrupt vault fails closed during migrate and rollback (never overwrites)
         let vault_path = home.join(".config/cage/gateway-upstreams.json");
         fs::write(&vault_path, "{corrupt_vault").unwrap();
         assert!(migrate_client_to_gateway_in(&home, &vault_path, "claude", false, false).is_err());
         assert!(migrate_client_to_gateway_in(&home, &vault_path, "claude", false, true).is_err());
         assert_eq!(fs::read_to_string(&vault_path).unwrap(), "{corrupt_vault");
 
-        // 2. No-op rollback must not wipe unrelated manual upstreams in vault
         let manual_vault = GatewayVaultStore {
             version: 1,
             updated_at: None,
@@ -765,7 +763,6 @@ for line in sys.stdin:
             "no-op rollback must not wipe unreferenced vault upstreams"
         );
 
-        // 3. Live pooled upstream re-verifies pin store on describe_tool & call_tool
         let script = base.join("live_pin_srv.py");
         fs::write(
             &script,
@@ -820,7 +817,6 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(ok_call["result"]["isError"], false);
 
-        // Corrupt pin store AFTER upstream is already pooled -> immediate block on describe_tool & call_tool!
         fs::write(&pin_file, "{corrupt_pins!!").unwrap();
         let blocked_desc = rt
             .handle_message(&json!({

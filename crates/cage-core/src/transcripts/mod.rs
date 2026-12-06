@@ -198,17 +198,20 @@ pub(super) fn anonymize_home_paths(text: &str) -> String {
     re.replace_all(&out, "~").into_owned()
 }
 
-pub(super) fn trim_capped_sql_tail(raw: &str, cap_chars: usize) -> &str {
-    let Some((slice_end, _)) = raw.char_indices().nth(cap_chars) else {
-        return raw;
-    };
-    let capped = &raw[..slice_end];
+fn trim_to_token_boundary(capped: &str) -> &str {
     match capped.rfind(|c: char| {
         c.is_whitespace() || matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | ',' | ';' | '<' | '>')
     }) {
         Some(idx) => &capped[..idx],
         None => "",
     }
+}
+
+pub(super) fn trim_capped_sql_tail(raw: &str, cap_chars: usize) -> &str {
+    let Some((slice_end, _)) = raw.char_indices().nth(cap_chars) else {
+        return raw;
+    };
+    trim_to_token_boundary(&raw[..slice_end])
 }
 
 pub(super) fn truncate_utf8_bytes_safe(s: &str, max_bytes: usize) -> &str {
@@ -219,13 +222,55 @@ pub(super) fn truncate_utf8_bytes_safe(s: &str, max_bytes: usize) -> &str {
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;
     }
-    let capped = &s[..end];
-    match capped.rfind(|c: char| {
-        c.is_whitespace() || matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | ',' | ';' | '<' | '>')
-    }) {
-        Some(idx) => &capped[..idx],
-        None => "",
+    trim_to_token_boundary(&s[..end])
+}
+
+pub(super) fn find_matching_transcript_candidate<'a>(
+    files: &'a [CandidateTranscriptFile],
+    allowed_roots: &[(&'static str, PathBuf, PathBuf)],
+    needle: &str,
+) -> Option<&'a CandidateTranscriptFile> {
+    let needle_lc = needle.to_ascii_lowercase();
+    for cand in files {
+        let stem = cand
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem.eq_ignore_ascii_case(needle)
+            && replay::is_confined_transcript_file(&cand.path, allowed_roots)
+        {
+            return Some(cand);
+        }
     }
+    for cand in files {
+        let fname = cand
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.contains(&needle_lc)
+            && replay::is_confined_transcript_file(&cand.path, allowed_roots)
+        {
+            return Some(cand);
+        }
+    }
+    let mut first_substr_match: Option<&CandidateTranscriptFile> = None;
+    for cand in files {
+        if !replay::is_confined_transcript_file(&cand.path, allowed_roots) {
+            continue;
+        }
+        if let Some(head_id) = context::extract_head_session_id(&cand.path, cand.agent_id) {
+            if head_id.eq_ignore_ascii_case(needle) {
+                return Some(cand);
+            }
+            if first_substr_match.is_none() && head_id.to_ascii_lowercase().contains(&needle_lc) {
+                first_substr_match = Some(cand);
+            }
+        }
+    }
+    first_substr_match
 }
 
 pub(super) fn sanitize_turn_text(raw: &str, redact: bool, anonymize: bool, max_chars: usize) -> String {

@@ -527,7 +527,6 @@ fn phase14_transcripts_exact_lookup_codex_replay_head_meta_and_sql_truncation() 
     fs::create_dir_all(&claude_dir).unwrap();
     fs::create_dir_all(&codex_dir).unwrap();
 
-    // 1. Exact file_stem must win over a newer substring filename match
     let exact_file = claude_dir.join("abc.jsonl");
     fs::write(
         &exact_file,
@@ -552,7 +551,6 @@ fn phase14_transcripts_exact_lookup_codex_replay_head_meta_and_sql_truncation() 
     let ctx_exact = resolve_session_context_in(&home, "claude:abc").unwrap();
     assert_eq!(ctx_exact.raw_id, "abc");
 
-    // 2. Replay resolves Codex rollout-*.jsonl via header payload.id
     let codex_file = codex_dir.join("rollout-2026-12-06.jsonl");
     fs::write(
         &codex_file,
@@ -582,7 +580,6 @@ fn phase14_transcripts_exact_lookup_codex_replay_head_meta_and_sql_truncation() 
     assert_eq!(codex_rep.session_id, "codex:codex-hdr-uuid-77");
     assert_eq!(codex_rep.turns.len(), 1);
 
-    // 3. find_latest_session_id_for_project_in must not stop on line 1 cwd before line 2 sessionId
     let two_line_dir = home.join(".claude/projects/-tmp-p14-two-line");
     fs::create_dir_all(&two_line_dir).unwrap();
     let two_line_file = two_line_dir.join("generic-file.jsonl");
@@ -599,15 +596,13 @@ fn phase14_transcripts_exact_lookup_codex_replay_head_meta_and_sql_truncation() 
     let found_sid = find_latest_session_id_for_project_in(&home, Some("/tmp/p14-two-line"), 7);
     assert_eq!(found_sid.as_deref(), Some("real-line2-sid"));
 
-    // 4. trim_capped_sql_tail strips partial sliced secrets when SQL substr hits cap
-    let secret_prefix = format!("{}{}", "sk-ant-api03-", "AbCdEfGh"); // sliced before regex length
+    let secret_prefix = format!("{}{}", "sk-ant-api03-", "AbCdEfGh");
     let truncated_sql = format!(r#"{{"text":"{} {secret_prefix}"#, "a".repeat(7980));
     assert!(truncated_sql.chars().count() > 8000);
     let trimmed = trim_capped_sql_tail(&truncated_sql, 8000);
     assert!(!trimmed.contains("sk-ant-api03-"));
     assert_eq!(trim_capped_sql_tail(r#"{"text":"short"}"#, 8000), r#"{"text":"short"}"#);
 
-    // 5. OpenCode SQLite search via run_sqlite_json_checked drops boundary-sliced secret prefix
     if Command::new("sqlite3").arg("--version").output().is_ok() {
         let oc_dir = home.join(".local/share/opencode");
         fs::create_dir_all(&oc_dir).unwrap();

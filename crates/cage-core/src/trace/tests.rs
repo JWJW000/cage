@@ -592,7 +592,6 @@ fn phase14_trace_relay_isolation_tdd_no_false_positive_and_tail_rotation() {
     fs::create_dir_all(&dir).unwrap();
     let now = Utc::now();
 
-    // 1. Untrusted `hook-relay` cannot spoof `ping_pong_cycle` alerts
     let path_relay_pp = dir.join("relay-pp.jsonl");
     for i in 0..8 {
         let tool = if i % 2 == 0 { "Edit" } else { "Bash" };
@@ -627,7 +626,6 @@ fn phase14_trace_relay_isolation_tdd_no_false_positive_and_tail_rotation() {
         "hook-relay must never spoof ping_pong_cycle lockouts"
     );
 
-    // 2. 150 dummy `hook-relay` events cannot evict a trusted host streak or operator reset barrier
     let path_flood = dir.join("relay-flood.jsonl");
     for i in 0..4 {
         append_tool_trace_at(
@@ -680,7 +678,6 @@ fn phase14_trace_relay_isolation_tdd_no_false_positive_and_tail_rotation() {
         "hook-relay flood must not evict trusted host streak (and agent matching is case-insensitive)"
     );
 
-    // 3. Productive TDD (Edit different files ↔ Bash("cargo test") all ok, or 1 early error then 5 ok) does NOT false-fire
     let path_tdd = dir.join("tdd.jsonl");
     for i in 0..5 {
         append_tool_trace_at(
@@ -724,6 +721,52 @@ fn phase14_trace_relay_isolation_tdd_no_false_positive_and_tail_rotation() {
             .is_empty(),
         "normal TDD (edit different files + repeat cargo test) must not false-positive as ping-pong"
     );
+
+    let path_rot = dir.join("tail-rotate.jsonl");
+    let old_ev = serde_json::to_string(&ToolTraceEvent {
+        timestamp: now - ChronoDuration::seconds(300),
+        source: "hook".into(),
+        agent: "Claude Code".into(),
+        server: "local".into(),
+        tool: "OldTool".into(),
+        status: "ok".into(),
+        latency_ms: 1,
+        response_tokens_est: 1,
+        args_fingerprint: "old".into(),
+        excerpt: "x".repeat(400),
+        cwd: Some("/tmp/ws-rot".into()),
+    })
+    .unwrap();
+    let mut seed = String::with_capacity(2_200_000);
+    while seed.len() <= ROTATE_TRIGGER_BYTES as usize {
+        seed.push_str(&old_ev);
+        seed.push('\n');
+    }
+    fs::write(&path_rot, seed).unwrap();
+    append_tool_trace_at(
+        &path_rot,
+        &ToolTraceEvent {
+            timestamp: now,
+            source: "hook".into(),
+            agent: "Claude Code".into(),
+            server: "local".into(),
+            tool: "NewestAfterRotate".into(),
+            status: "ok".into(),
+            latency_ms: 1,
+            response_tokens_est: 1,
+            args_fingerprint: "newest".into(),
+            excerpt: "preserved".into(),
+            cwd: Some("/tmp/ws-rot".into()),
+        },
+    )
+    .unwrap();
+    let rotated_len = fs::metadata(&path_rot).unwrap().len();
+    assert!(
+        rotated_len <= KEEP_BYTE_BUDGET as u64 + 4096,
+        "oversized trace must rotate down to KEEP_BYTE_BUDGET, got {rotated_len}"
+    );
+    let kept = read_tool_traces_at(&path_rot, 5);
+    assert_eq!(kept[0].tool, "NewestAfterRotate");
 
     let _ = fs::remove_dir_all(&dir);
 }

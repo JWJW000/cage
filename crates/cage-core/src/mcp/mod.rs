@@ -14,7 +14,7 @@ use discover::list_mcp_servers_in_opts;
 pub use manage::{sync_mcp_servers, toggle_mcp_server, uninstall_mcp_server};
 #[cfg(test)]
 pub(crate) use manage::{toggle_mcp_at_path, uninstall_mcp_at_path};
-pub(crate) use manage::toggle_mcp_at_path_for_source_in;
+pub(crate) use manage::{toggle_mcp_at_path_for_source_in, McpTarget};
 pub use register::{
     get_cage_mcp_status, register_cage_mcp_multi, register_cage_mcp_server, CageMcpStatusOverview,
     CageMcpTargetStatus,
@@ -380,6 +380,11 @@ pub(super) fn is_json_mcp_entry_enabled(cfg: &Value) -> bool {
         && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true)
 }
 
+pub(super) fn is_toml_mcp_entry_enabled(cfg: &toml::Value) -> bool {
+    cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+        && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true)
+}
+
 pub(super) fn read_regular_config_nofollow(path: &Path) -> Result<String> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
@@ -447,9 +452,7 @@ pub(super) fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(Strin
             .map_err(|e| CageError::Command(format!("Invalid source TOML: {e}")))?;
         if let Some(tbl) = doc.get("mcp_servers").and_then(|v| v.as_table()) {
             for (name, cfg) in tbl {
-                let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
-                    && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true);
-                if !enabled {
+                if !is_toml_mcp_entry_enabled(cfg) {
                     continue;
                 }
                 if let Some(jv) = codex_entry_to_normalized_json(cfg) {
@@ -896,13 +899,7 @@ pub(super) fn append_toml_mcp_table_preserving_comments(
 }
 
 pub(super) fn create_backup_in(path: &Path, home_opt: Option<&Path>) -> Result<String> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(CageError::SafetyBlocked(format!(
-            "拒绝备份符号链接或非普通文件：{}",
-            path.display()
-        )));
-    }
+    let raw = read_regular_config_nofollow(path)?.into_bytes();
     static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stamp = Utc::now().format("%Y%m%d%H%M%S%3f");
@@ -926,7 +923,6 @@ pub(super) fn create_backup_in(path: &Path, home_opt: Option<&Path>) -> Result<S
     } else {
         format!("{parent_tag}_{fname}")
     };
-    let raw = read_regular_config_nofollow(path)?.into_bytes();
     if let Some(home) = home_opt {
         let cfg_dir = home.join(".config");
         let cage_dir = cfg_dir.join("cage");

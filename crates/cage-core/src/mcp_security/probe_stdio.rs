@@ -20,20 +20,7 @@ impl Drop for ChildGuard {
             return;
         }
         std::thread::sleep(Duration::from_millis(30));
-        if let Ok(Some(_)) = self.child.try_wait() {
-            return;
-        }
-        #[cfg(unix)]
-        {
-            let pid = self.child.id() as libc::pid_t;
-            if pid > 0 {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        crate::system::terminate_child_process_group(&mut self.child);
     }
 }
 
@@ -166,7 +153,6 @@ pub(crate) fn expand_env_value(val: &str) -> String {
     if !val.contains("${") {
         return val.to_string();
     }
-    // Single non-recursive pass interpolating `${VAR_NAME}` placeholders (e.g. `Bearer ${TOKEN}`).
     let mut out = String::with_capacity(val.len());
     let mut rest = val;
     while let Some(idx) = rest.find("${") {
@@ -198,9 +184,7 @@ pub(crate) fn is_jsonrpc_response(val: &Value) -> bool {
 }
 
 pub(crate) fn is_jsonrpc_response_for_id(val: &Value, expected_id: u64) -> bool {
-    val.get("id").and_then(|v| v.as_u64()) == Some(expected_id)
-        && val.get("method").is_none()
-        && (val.get("result").is_some() || val.get("error").is_some())
+    is_jsonrpc_response(val) && val.get("id").and_then(|v| v.as_u64()) == Some(expected_id)
 }
 
 fn parse_jsonrpc_from_reader<R: Read>(reader: R, tx: mpsc::SyncSender<Value>) {
@@ -392,6 +376,12 @@ pub(super) fn probe_stdio(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing stdio command".to_string())?;
 
+    let untrusted_host_env: Vec<(String, String)> = if untrusted_project {
+        std::env::vars().collect()
+    } else {
+        Vec::new()
+    };
+
     let mut cmd = if untrusted_project {
         #[cfg(target_os = "macos")]
         {
@@ -406,7 +396,6 @@ pub(super) fn probe_stdio(
             let ws = scope_path
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
-            let host_env: Vec<(String, String)> = std::env::vars().collect();
             let preview = crate::sandbox::preview_sandbox_profile_in_with_env_and_denies(
                 &home,
                 crate::sandbox::SandboxProfileKind::Review,
@@ -415,7 +404,7 @@ pub(super) fn probe_stdio(
                     extra_write_paths: &[],
                     env_policy: Some(crate::sandbox::SandboxEnvPolicy::Scrub),
                     pass_env: &[],
-                    host_env: &host_env,
+                    host_env: &untrusted_host_env,
                     extra_denied_write_paths: &[],
                 },
             );
@@ -446,18 +435,13 @@ pub(super) fn probe_stdio(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    crate::system::set_new_process_group(&mut cmd);
 
     if untrusted_project {
         // Scrub inherited host secrets, proxy/cage control vars, and refuse $VAR host env expansion.
         cmd.env_clear();
-        let host_env: Vec<(String, String)> = std::env::vars().collect();
         let (safe_env, _) = crate::sandbox::scrub_environment(
-            &host_env,
+            &untrusted_host_env,
             crate::sandbox::SandboxEnvPolicy::Scrub,
             &[],
         );

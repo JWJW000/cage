@@ -120,6 +120,15 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                     .entry((srv.clone(), tool.clone()))
                     .or_insert(0);
                 *entry = (*entry).max(count);
+                let host_tool_count = tool_streaks
+                    .get(&(srv.clone(), tool.clone()))
+                    .copied()
+                    .unwrap_or(0);
+                let alert_fp = if host_tool_count >= 6 {
+                    String::new()
+                } else {
+                    fp
+                };
                 alerts.push(LoopAlert {
                     kind: "repeated_failure".into(),
                     severity: if count >= 6 { "critical".into() } else { "high".into() },
@@ -132,7 +141,7 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                         (window_secs / 60).max(1)
                     ),
                     recommendation: "建议暂停该会话并检查报错或执行 `/compact`，避免持续重试空耗 Token".into(),
-                    args_fingerprint: fp,
+                    args_fingerprint: alert_fp,
                     secondary_server: None,
                 });
             }

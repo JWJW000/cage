@@ -709,10 +709,22 @@ pub(super) fn sync_mcp_between_paths_in(
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default()
     } else {
-        root.get("mcpServers")
+        let mut names: Vec<String> = root
+            .get("mcpServers")
             .and_then(|v| v.as_object())
             .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(dis) = root
+            .get("_cage_disabled_mcpServers")
+            .and_then(|v| v.as_object())
+        {
+            for k in dis.keys() {
+                if !names.contains(k) {
+                    names.push(k.clone());
+                }
+            }
+        }
+        names
     };
 
     for (name, _) in &source_entries {

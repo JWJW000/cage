@@ -459,3 +459,93 @@ fn phase20_mcp_parent_symlink_check_codex_disabled_reenable_and_inline_table_fal
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase23_mcp_toml_semantic_verification_env_coercion_and_json_sync_preserves_disabled() {
+    let quoted_hdr = "[\"mcp_servers\".\"alpha\"]\ncommand = \"node\"\nenabled = true\n";
+    let disabled = set_toml_mcp_enabled_preserving_comments(quoted_hdr, "alpha", false);
+    let parsed: toml::Value = disabled.parse().unwrap();
+    assert!(!is_toml_mcp_entry_enabled(&parsed["mcp_servers"]["alpha"]));
+
+    let removed = remove_toml_mcp_section_preserving_comments(quoted_hdr, "alpha");
+    let parsed_rm: toml::Value = removed.parse().unwrap();
+    assert!(
+        !parsed_rm
+            .get("mcp_servers")
+            .and_then(|v| v.as_table())
+            .is_some_and(|t| t.contains_key("alpha")),
+        "quoted [\"mcp_servers\".\"alpha\"] section must be removed cleanly"
+    );
+
+    let inline_server = "[mcp_servers]\nalpha = { command = \"node\", enabled = true }\n";
+    let toggled_inline = set_toml_mcp_enabled_preserving_comments(inline_server, "alpha", false);
+    let parsed_inline: toml::Value = toggled_inline.parse().unwrap();
+    assert!(!is_toml_mcp_entry_enabled(&parsed_inline["mcp_servers"]["alpha"]));
+    let removed_inline = remove_toml_mcp_section_preserving_comments(inline_server, "alpha");
+    let parsed_rm_inline: toml::Value = removed_inline.parse().unwrap();
+    assert!(parsed_rm_inline["mcp_servers"].get("alpha").is_none());
+
+    let toml_val = json_server_to_toml(&json!({
+        "command": "npx",
+        "args": ["-y", "demo"],
+        "env": { "PORT": 8080, "DEBUG": true, "MODE": "prod" }
+    }))
+    .unwrap();
+    let env_tbl = toml_val.get("env").and_then(|v| v.as_table()).unwrap();
+    assert_eq!(env_tbl.get("PORT").and_then(|v| v.as_str()), Some("8080"));
+    assert_eq!(env_tbl.get("DEBUG").and_then(|v| v.as_str()), Some("true"));
+    assert_eq!(env_tbl.get("MODE").and_then(|v| v.as_str()), Some("prod"));
+
+    let base = std::env::temp_dir().join(format!("cage_mcp_p23_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "disabled_one": { "command": "npx", "args": ["a"] },
+                "brand_new": { "command": "npx", "args": ["b"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".cursor/mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {},
+            "_cage_disabled_mcpServers": {
+                "disabled_one": { "command": "npx", "args": ["a"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let from_spec = SourceSpec {
+        id: "claude",
+        label: "Claude Code",
+        path: home.join(".claude.json"),
+        is_toml: false,
+    };
+    let to_spec = SourceSpec {
+        id: "cursor",
+        label: "Cursor",
+        path: home.join(".cursor/mcp.json"),
+        is_toml: false,
+    };
+    let sync_res = manage::sync_mcp_between_paths_in(&from_spec, &to_spec, false, Some(&home)).unwrap();
+    assert!(
+        sync_res.skipped_existing.contains(&"disabled_one".to_string()),
+        "sync must skip servers parked in _cage_disabled_mcpServers"
+    );
+    assert_eq!(sync_res.added, vec!["brand_new".to_string()]);
+    let cursor_after: Value =
+        serde_json::from_str(&fs::read_to_string(home.join(".cursor/mcp.json")).unwrap()).unwrap();
+    assert!(cursor_after["mcpServers"].get("disabled_one").is_none());
+    assert!(cursor_after["_cage_disabled_mcpServers"].get("disabled_one").is_some());
+    assert!(cursor_after["mcpServers"].get("brand_new").is_some());
+
+    let _ = fs::remove_dir_all(&base);
+}

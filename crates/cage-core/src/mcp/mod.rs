@@ -387,6 +387,7 @@ pub(super) fn is_toml_mcp_entry_enabled(cfg: &toml::Value) -> bool {
 }
 
 pub(super) fn read_regular_config_nofollow(path: &Path) -> Result<String> {
+    crate::system::verify_no_symlink_ancestors(path)?;
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(CageError::SafetyBlocked(format!(
@@ -642,11 +643,46 @@ fn consume_toml_line_and_was_top_level(line: &str, in_ml_delim: &mut Option<&'st
     started_top_level
 }
 
+fn strip_toml_mcp_servers_prefix(inner: &str) -> Option<&str> {
+    let trimmed = inner.trim();
+    if let Some(rest) = trimmed.strip_prefix("mcp_servers") {
+        let rest = rest.trim_start();
+        return rest.strip_prefix('.').map(str::trim_start);
+    }
+    if let Some(quoted_end) = if let Some(inner_d) = trimmed.strip_prefix('"') {
+        let mut esc = false;
+        inner_d.char_indices().find_map(|(i, c)| {
+            if esc {
+                esc = false;
+                None
+            } else if c == '\\' {
+                esc = true;
+                None
+            } else if c == '"' {
+                Some(i + 2)
+            } else {
+                None
+            }
+        })
+    } else if let Some(inner_s) = trimmed.strip_prefix('\'') {
+        inner_s.find('\'').map(|i| i + 2)
+    } else {
+        None
+    } {
+        let head = &trimmed[..quoted_end];
+        let tail = trimmed[quoted_end..].trim_start();
+        if toml_key_segment_matches(head, "mcp_servers") {
+            return tail.strip_prefix('.').map(str::trim_start);
+        }
+    }
+    None
+}
+
 pub(super) fn toml_section_matches_mcp(header_line: &str, server_name: &str) -> bool {
     let Some(inner) = parse_toml_header_inner(header_line) else {
         return false;
     };
-    let Some(rest) = inner.strip_prefix("mcp_servers.") else {
+    let Some(rest) = strip_toml_mcp_servers_prefix(inner) else {
         return false;
     };
     let rest = rest.trim();
@@ -687,8 +723,7 @@ fn toml_header_is_exact_mcp_server(header_line: &str, server_name: &str) -> bool
     let Some(inner) = parse_toml_header_inner(header_line) else {
         return false;
     };
-    inner
-        .strip_prefix("mcp_servers.")
+    strip_toml_mcp_servers_prefix(inner)
         .is_some_and(|rest| toml_key_segment_matches(rest, server_name))
 }
 
@@ -741,8 +776,15 @@ pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, e
             lines.remove(idx);
         }
         let candidate = format!("{}\n", lines.join("\n"));
-        if candidate.parse::<toml::Value>().is_ok() {
-            return candidate;
+        if let Ok(parsed) = candidate.parse::<toml::Value>() {
+            let semantic_ok = parsed
+                .get("mcp_servers")
+                .and_then(|v| v.as_table())
+                .and_then(|t| t.get(name))
+                .is_some_and(|srv| is_toml_mcp_entry_enabled(srv) == enable);
+            if semantic_ok {
+                return candidate;
+            }
         }
     }
     if let Ok(mut doc) = text.parse::<toml::Value>() {
@@ -791,8 +833,14 @@ pub(super) fn remove_toml_mcp_section_preserving_comments(text: &str, name: &str
         } else {
             format!("{}\n", out.join("\n").trim_end())
         };
-        if candidate.parse::<toml::Value>().is_ok() {
-            return candidate;
+        if let Ok(parsed) = candidate.parse::<toml::Value>() {
+            let still_present = parsed
+                .get("mcp_servers")
+                .and_then(|v| v.as_table())
+                .is_some_and(|t| t.contains_key(name));
+            if !still_present {
+                return candidate;
+            }
         }
     }
     if let Ok(mut doc) = text.parse::<toml::Value>() {
@@ -856,8 +904,14 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
     if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
         let mut env_tbl = toml::map::Map::new();
         for (k, v) in env_obj {
-            if let Some(s) = v.as_str() {
-                env_tbl.insert(k.clone(), toml::Value::String(s.to_string()));
+            let str_val = match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            };
+            if let Some(s) = str_val {
+                env_tbl.insert(k.clone(), toml::Value::String(s));
             }
         }
         if !env_tbl.is_empty() {
@@ -871,8 +925,14 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
     {
         let mut hdr_tbl = toml::map::Map::new();
         for (k, v) in hdr_obj {
-            if let Some(s) = v.as_str() {
-                hdr_tbl.insert(k.clone(), toml::Value::String(s.to_string()));
+            let str_val = match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            };
+            if let Some(s) = str_val {
+                hdr_tbl.insert(k.clone(), toml::Value::String(s));
             }
         }
         if !hdr_tbl.is_empty() {
@@ -968,9 +1028,22 @@ pub(super) fn read_text_bounded_regular(path: &Path, max_bytes: u64) -> String {
     if !meta.is_file() || meta.len() > max_bytes {
         return String::new();
     }
-    let Ok(f) = fs::File::open(path) else {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let Ok(f) = opts.open(path) else {
         return String::new();
     };
+    let Ok(fmeta) = f.metadata() else {
+        return String::new();
+    };
+    if !fmeta.is_file() || fmeta.len() > max_bytes {
+        return String::new();
+    }
     let mut out = String::new();
     if f.take(max_bytes + 1).read_to_string(&mut out).is_ok() && out.len() as u64 <= max_bytes {
         out
@@ -1054,7 +1127,7 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
     let stamp = Utc::now().format("%Y%m%d%H%M%S");
     let mut dest = trash_dir.join(format!("{stamp}-{safe_name}"));
     let mut seq = 1u32;
-    while dest.exists() {
+    while fs::symlink_metadata(&dest).is_ok() {
         dest = trash_dir.join(format!("{stamp}-{seq}-{safe_name}"));
         seq += 1;
     }
@@ -1078,6 +1151,7 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
     if meta.is_dir() {
         #[cfg(target_os = "macos")]
         let status = Command::new("/usr/bin/ditto")
+            .arg("--")
             .arg(path)
             .arg(&dest)
             .status()
@@ -1089,7 +1163,7 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
             .arg(&dest)
             .status()
             .map_err(|e| CageError::Command(format!("调用 cp 迁移失败: {e}")))?;
-        if !status.success() || !dest.exists() {
+        if !status.success() || fs::symlink_metadata(&dest).is_err() {
             return Err(CageError::Command(format!(
                 "无法将 {} 备份迁移到回收站 · 权限不足或文件被占用",
                 path.display()
@@ -1097,10 +1171,22 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
         }
         fs::remove_dir_all(path)?;
     } else {
-        fs::copy(path, &dest)?;
-        if !dest.exists() {
-            return Err(CageError::Command("文件备份到回收站失败".into()));
+        let mut src = crate::system::open_regular_nofollow(path).ok_or_else(|| {
+            CageError::SafetyBlocked(format!(
+                "安全拦截：待移入回收站的源文件不是普通文件或为符号链接 {}",
+                path.display()
+            ))
+        })?;
+        let mut dst_opts = fs::OpenOptions::new();
+        dst_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dst_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
+        let mut dst = dst_opts.open(&dest)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()?;
         fs::remove_file(path)?;
     }
     Ok(dest)

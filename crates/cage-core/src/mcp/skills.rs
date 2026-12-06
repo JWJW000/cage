@@ -37,12 +37,17 @@ fn known_skill_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
     ]
 }
 
+fn is_confined_under_home(path: &Path, canon_home: &Path) -> bool {
+    fs::canonicalize(path).is_ok_and(|c| c.starts_with(canon_home))
+}
+
 /// Discover local Agent Rules (`CLAUDE.md`, `AGENTS.md`, `rules/*.md`) and Skills folders.
 pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => return vec![],
     };
+    let canon_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
     let mut items = Vec::new();
 
     // Global rule files across all detected agents
@@ -54,24 +59,29 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
             } else {
                 None
             };
-            if let Ok(meta) = fs::metadata(&path) {
-                if meta.is_file() {
-                    let text = read_text_bounded_regular(&path, 2 * 1024 * 1024);
-                    let summary = first_meaningful_line(&text);
-                    let sz = meta.len();
-                    let path_str = path.display().to_string();
-                    items.push(SkillRuleItem {
-                        name: name.into(),
-                        source: source.into(),
-                        kind: "rule".into(),
-                        path: path_str.clone(),
-                        size_bytes: sz,
-                        estimated_tokens: crate::mcp_security::estimate_text_tokens(&text).max(1),
-                        summary,
-                        is_symlink,
-                        symlink_target,
-                        uninstall_target: path_str,
-                    });
+            let confined = !is_symlink || is_confined_under_home(&path, &canon_home);
+            if confined {
+                if let Ok(meta) = fs::metadata(&path) {
+                    if meta.is_file() {
+                        let text = read_text_bounded_regular(&path, 2 * 1024 * 1024);
+                        let summary =
+                            crate::guard::redact_secrets_in_text(&first_meaningful_line(&text));
+                        let sz = meta.len();
+                        let path_str = path.display().to_string();
+                        items.push(SkillRuleItem {
+                            name: name.into(),
+                            source: source.into(),
+                            kind: "rule".into(),
+                            path: path_str.clone(),
+                            size_bytes: sz,
+                            estimated_tokens: crate::mcp_security::estimate_text_tokens(&text)
+                                .max(1),
+                            summary,
+                            is_symlink,
+                            symlink_target,
+                            uninstall_target: path_str,
+                        });
+                    }
                 }
             }
         }
@@ -79,6 +89,9 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
 
     // Rule directories
     for (source, dir) in known_rule_dirs(&home) {
+        if !is_confined_under_home(&dir, &canon_home) {
+            continue;
+        }
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
@@ -101,8 +114,15 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                     } else {
                         None
                     };
-                    let sz = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-                    let text = read_text_bounded_regular(&p, 2 * 1024 * 1024);
+                    let confined = is_confined_under_home(&p, &canon_home);
+                    let (sz, text) = if confined {
+                        (
+                            fs::metadata(&p).map(|m| m.len()).unwrap_or(0),
+                            read_text_bounded_regular(&p, 2 * 1024 * 1024),
+                        )
+                    } else {
+                        (0, String::new())
+                    };
                     let path_str = p.display().to_string();
                     items.push(SkillRuleItem {
                         name,
@@ -111,7 +131,9 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                         path: path_str.clone(),
                         size_bytes: sz,
                         estimated_tokens: crate::mcp_security::estimate_text_tokens(&text).max(1),
-                        summary: first_meaningful_line(&text),
+                        summary: crate::guard::redact_secrets_in_text(&first_meaningful_line(
+                            &text,
+                        )),
                         is_symlink,
                         symlink_target,
                         uninstall_target: path_str,
@@ -123,6 +145,9 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
 
     // Skill directories across all detected local agents
     for (source, dir) in known_skill_dirs(&home) {
+        if !is_confined_under_home(&dir, &canon_home) {
+            continue;
+        }
         if let Ok(entries) = fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
@@ -133,7 +158,7 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                 if name.starts_with('.') {
                     continue;
                 }
-                if !p.is_dir() {
+                if !is_confined_under_home(&p, &canon_home) || !p.is_dir() {
                     continue;
                 }
                 let skill_md = p.join("SKILL.md");
@@ -150,8 +175,15 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                 } else {
                     None
                 };
-                let sz = fs::metadata(&skill_md).map(|m| m.len()).unwrap_or(0);
-                let text = read_text_bounded_regular(&skill_md, 2 * 1024 * 1024);
+                let confined_md = is_confined_under_home(&skill_md, &canon_home);
+                let (sz, text) = if confined_md {
+                    (
+                        fs::metadata(&skill_md).map(|m| m.len()).unwrap_or(0),
+                        read_text_bounded_regular(&skill_md, 2 * 1024 * 1024),
+                    )
+                } else {
+                    (0, String::new())
+                };
                 items.push(SkillRuleItem {
                     name,
                     source: source.into(),
@@ -159,7 +191,9 @@ pub fn discover_skills_and_rules() -> Vec<SkillRuleItem> {
                     path: skill_md.display().to_string(),
                     size_bytes: sz,
                     estimated_tokens: crate::mcp_security::estimate_text_tokens(&text).max(1),
-                    summary: extract_skill_description(&text),
+                    summary: crate::guard::redact_secrets_in_text(&extract_skill_description(
+                        &text,
+                    )),
                     is_symlink,
                     symlink_target,
                     uninstall_target: p.display().to_string(),

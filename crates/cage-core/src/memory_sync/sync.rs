@@ -102,12 +102,45 @@ fn pick_canonical_rel(root: &Path, requested: Option<&str>) -> (String, Vec<Stri
     (chosen, available)
 }
 
-/// Strip any existing managed sync wrapper markers from canonical content so nested sync never recurses.
+fn advance_markdown_fence(trimmed: &str, open_fence: &mut Option<(char, usize)>) -> bool {
+    let fence_char = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+    let fence_len = fence_char
+        .map(|fc| trimmed.chars().take_while(|c| *c == fc).count())
+        .unwrap_or(0);
+    if fence_len < 3 {
+        return false;
+    }
+    let fc = fence_char.unwrap();
+    match *open_fence {
+        None => {
+            let rest = &trimmed[fence_len..];
+            if fc != '`' || !rest.contains('`') {
+                *open_fence = Some((fc, fence_len));
+                return true;
+            }
+            false
+        }
+        Some((cur_ch, cur_len)) => {
+            if cur_ch == fc && fence_len >= cur_len && trimmed[fence_len..].trim().is_empty() {
+                *open_fence = None;
+                return true;
+            }
+            false
+        }
+    }
+}
+
+/// Strip any existing managed sync wrapper markers outside Markdown code fences so nested sync never recurses.
 fn strip_existing_sync_markers(raw: &str) -> String {
     let mut out = Vec::new();
+    let mut open_fence: Option<(char, usize)> = None;
     for line in raw.lines() {
         let t = line.trim();
-        if t.starts_with(SYNC_START_PREFIX) || t == SYNC_END_MARKER {
+        let is_fence = advance_markdown_fence(t, &mut open_fence);
+        if !is_fence
+            && open_fence.is_none()
+            && ((t.starts_with(SYNC_START_PREFIX) && t.ends_with("-->")) || t == SYNC_END_MARKER)
+        {
             continue;
         }
         out.push(line);
@@ -116,7 +149,19 @@ fn strip_existing_sync_markers(raw: &str) -> String {
 }
 
 fn build_managed_block(canonical_rel: &str, canonical_body: &str, eol: &str) -> String {
-    let clean_body = strip_existing_sync_markers(canonical_body);
+    let mut clean_body = strip_existing_sync_markers(canonical_body);
+    let mut open_fence: Option<(char, usize)> = None;
+    for line in clean_body.lines() {
+        advance_markdown_fence(line.trim(), &mut open_fence);
+    }
+    if let Some((fc, flen)) = open_fence {
+        if !clean_body.is_empty() {
+            clean_body.push('\n');
+        }
+        for _ in 0..flen {
+            clean_body.push(fc);
+        }
+    }
     let body_with_eol = if eol == "\r\n" {
         clean_body.replace('\n', "\r\n")
     } else {
@@ -137,28 +182,7 @@ fn find_managed_sync_block_span(text: &str) -> Option<(usize, usize)> {
     for segment in text.split_inclusive('\n') {
         let line_no_nl = segment.trim_end_matches(['\r', '\n']);
         let trimmed = line_no_nl.trim();
-        let fence_char = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
-        let fence_len = fence_char
-            .map(|fc| trimmed.chars().take_while(|c| *c == fc).count())
-            .unwrap_or(0);
-        if fence_len >= 3 {
-            let fc = fence_char.unwrap();
-            match open_fence {
-                None => {
-                    // Per CommonMark, backtick fence info strings cannot contain backticks.
-                    let rest = &trimmed[fence_len..];
-                    if fc != '`' || !rest.contains('`') {
-                        open_fence = Some((fc, fence_len));
-                    }
-                }
-                Some((cur_ch, cur_len)) => {
-                    if cur_ch == fc && fence_len >= cur_len && trimmed[fence_len..].trim().is_empty()
-                    {
-                        open_fence = None;
-                    }
-                }
-            }
-        } else if open_fence.is_none() {
+        if !advance_markdown_fence(trimmed, &mut open_fence) && open_fence.is_none() {
             if start_offset.is_none() {
                 if trimmed.starts_with(SYNC_START_PREFIX) && trimmed.ends_with("-->") {
                     start_offset = Some(offset);

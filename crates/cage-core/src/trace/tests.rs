@@ -820,3 +820,108 @@ fn phase19_ping_pong_dedup_precedence_and_bounded_multimb_sanitize_excerpt() {
     assert!(!cleaned.contains("AbCdEfGhIjKlMnOpQrStUvWxYz1234"));
     assert!(cleaned.ends_with('…'));
 }
+
+#[test]
+fn phase23_loop_break_broadens_after_six_identical_host_failures_and_blocks_fifo_trace() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_p23_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool-trace.jsonl");
+    let fp1 = fingerprint_text(r#"{"command":"cargo test"}"#);
+    let fp2 = fingerprint_text(r#"{"command":"cargo test --nocapture"}"#);
+
+    for _ in 0..6 {
+        append_tool_trace_at(
+            &path,
+            &ToolTraceEvent {
+                timestamp: Utc::now(),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 50,
+                response_tokens_est: 20,
+                args_fingerprint: fp1.clone(),
+                excerpt: "failed".into(),
+                cwd: Some("/tmp/p23-loop".into()),
+            },
+        )
+        .unwrap();
+    }
+
+    let hit_mutated = active_loop_alert_for_pretool_at(
+        &path,
+        Some("/tmp/p23-loop"),
+        "Claude Code",
+        "local",
+        "Bash",
+        &fp2,
+    );
+    assert!(
+        hit_mutated.is_some(),
+        "6 identical host failures must broaden to tool-wide brake blocking mutated 7th call"
+    );
+
+    // Relay-only failures still must NOT escalate to tool-wide brake
+    let relay_path = dir.join("relay-trace.jsonl");
+    for _ in 0..6 {
+        append_tool_trace_at(
+            &relay_path,
+            &ToolTraceEvent {
+                timestamp: Utc::now(),
+                source: "hook-relay".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 50,
+                response_tokens_est: 20,
+                args_fingerprint: fp1.clone(),
+                excerpt: "failed".into(),
+                cwd: Some("/tmp/p23-relay".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &relay_path,
+            Some("/tmp/p23-relay"),
+            "Claude Code",
+            "local",
+            "Bash",
+            &fp2,
+        )
+        .is_none(),
+        "untrusted hook-relay must not escalate to tool-wide brake"
+    );
+
+    #[cfg(unix)]
+    {
+        let fifo_path = dir.join("fifo-trace.jsonl");
+        let cpath = std::ffi::CString::new(fifo_path.to_string_lossy().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) };
+        if rc == 0 {
+            let res = append_tool_trace_at(
+                &fifo_path,
+                &ToolTraceEvent {
+                    timestamp: Utc::now(),
+                    source: "hook".into(),
+                    agent: "Claude Code".into(),
+                    server: "local".into(),
+                    tool: "Bash".into(),
+                    status: "ok".into(),
+                    latency_ms: 1,
+                    response_tokens_est: 1,
+                    args_fingerprint: fp1,
+                    excerpt: "ok".into(),
+                    cwd: None,
+                },
+            );
+            assert!(res.is_err(), "FIFO trace file must fail fast without deadlock");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

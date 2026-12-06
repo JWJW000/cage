@@ -13,28 +13,21 @@ fn acquire_trace_lock(trace_path: &Path, exclusive: bool) -> Result<Option<Trace
     if !exclusive && !lock_path.exists() {
         return Ok(None);
     }
-    if let Some(parent) = lock_path.parent() {
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return if exclusive {
-                    Err(CageError::SafetyBlocked(
-                        "拒绝在符号链接或非目录配置路径中创建追踪锁".into(),
-                    ))
-                } else {
-                    Ok(None)
-                };
-            }
-        } else if exclusive {
-            fs::create_dir_all(parent)?;
-        } else {
-            return Ok(None);
-        }
-        if exclusive {
+    if exclusive {
+        crate::system::ensure_non_symlink_parent_dirs(&lock_path)?;
+        if let Some(parent) = lock_path.parent() {
             if let Ok(pmeta) = fs::symlink_metadata(parent) {
                 if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
                     let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                 }
             }
+        }
+    } else {
+        if crate::system::verify_no_symlink_ancestors(&lock_path).is_err() {
+            return Ok(None);
+        }
+        if lock_path.parent().is_some_and(|p| !p.is_dir()) {
+            return Ok(None);
         }
     }
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
@@ -53,7 +46,7 @@ fn acquire_trace_lock(trace_path: &Path, exclusive: bool) -> Result<Option<Trace
     if exclusive {
         opts.write(true).create(true).truncate(false).mode(0o600);
     }
-    opts.custom_flags(libc::O_NOFOLLOW);
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = match opts.open(&lock_path) {
         Ok(f) => f,
         Err(e) if !exclusive => {
@@ -62,6 +55,15 @@ fn acquire_trace_lock(trace_path: &Path, exclusive: bool) -> Result<Option<Trace
         }
         Err(e) => return Err(CageError::Io(e)),
     };
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return if exclusive {
+            Err(CageError::SafetyBlocked(
+                "安全拦截：tool-trace.lock 打开后不是普通文件".into(),
+            ))
+        } else {
+            Ok(None)
+        };
+    }
     if exclusive {
         let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
@@ -127,16 +129,8 @@ pub(crate) fn append_tool_trace_sanitized_at(
     path: &Path,
     ev: &ToolTraceEvent,
 ) -> Result<ToolTraceEvent> {
+    crate::system::ensure_non_symlink_parent_dirs(path)?;
     if let Some(parent) = path.parent() {
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return Err(CageError::SafetyBlocked(
-                    "拒绝向符号链接或非目录形态的配置目录写入工具追踪日志".into(),
-                ));
-            }
-        } else {
-            fs::create_dir_all(parent)?;
-        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -166,9 +160,16 @@ pub(crate) fn append_tool_trace_sanitized_at(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        open_opts
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = open_opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(CageError::SafetyBlocked(
+            "拒绝向非常规文件句柄写入工具追踪日志".into(),
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -234,13 +235,7 @@ fn read_tail_utf8_nofollow_with_flag(path: &Path, max_read: u64) -> Option<(Stri
 }
 
 fn verified_trace_file_len(path: &Path) -> Option<u64> {
-    if let Some(parent) = path.parent() {
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return None;
-            }
-        }
-    }
+    crate::system::verify_no_symlink_ancestors(path).ok()?;
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;

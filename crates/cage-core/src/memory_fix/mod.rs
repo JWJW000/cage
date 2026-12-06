@@ -346,7 +346,7 @@ pub(crate) fn read_confined_text_capped(path: &Path, max_bytes: usize) -> Result
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = match opts.open(path) {
         Ok(f) => f,

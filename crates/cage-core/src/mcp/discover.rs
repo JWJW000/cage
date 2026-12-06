@@ -824,7 +824,7 @@ pub fn claude_tool_search_enabled() -> bool {
         Some(h) => h.join(".claude").join("settings.json"),
         None => return false,
     };
-    let text = match fs::read_to_string(&path) {
+    let text = match read_regular_config_nofollow(&path) {
         Ok(t) => t,
         Err(_) => return false,
     };
@@ -906,10 +906,11 @@ fn scan_recent_mcp_tool_usage_14d() -> Option<std::collections::HashMap<String, 
         .checked_sub(Duration::from_secs(14 * 86_400))
         .unwrap_or(std::time::UNIX_EPOCH);
     let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-    for root in [home.join(".claude/projects"), home.join(".codex/sessions")] {
-        if !root.is_dir() {
+    for rel in [".claude/projects", ".codex/sessions"] {
+        let Some(root) = crate::system::confined_non_symlink_under(&home, &home.join(rel), true)
+        else {
             continue;
-        }
+        };
         let mut stack = vec![(root, 0usize)];
         while let Some((dir, depth)) = stack.pop() {
             let Ok(rd) = fs::read_dir(&dir) else {

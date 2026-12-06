@@ -261,7 +261,7 @@ fn read_hook_file_nofollow(hook_path: &Path) -> Result<Option<String>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(hook_path)?;
     if !file.metadata()?.is_file() {

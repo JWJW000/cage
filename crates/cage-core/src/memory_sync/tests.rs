@@ -439,3 +439,27 @@ fn phase13_blocks_forged_worktree_commondir_and_handles_nested_tilde_fence() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase23_sync_closes_unclosed_fence_idempotently_and_preserves_fenced_marker_examples() {
+    let unclosed = "# Rules\n```bash\necho hi\n";
+    let first = render_synced_target_content(None, "AGENTS.md", unclosed, false);
+    let second = render_synced_target_content(Some(&first), "AGENTS.md", unclosed, false);
+    assert_eq!(
+        first, second,
+        "re-syncing canonical doc with unclosed fence must be strictly idempotent"
+    );
+    assert_eq!(second.matches("CAGE:SYNC:START").count(), 1);
+    assert_eq!(second.matches("CAGE:SYNC:END").count(), 1);
+
+    let fenced_example = "# Guide\n```html\n<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->\n<!-- CAGE:SYNC:END -->\n```\n";
+    let synced_ex = render_synced_target_content(None, "AGENTS.md", fenced_example, false);
+    assert_eq!(
+        synced_ex.matches("CAGE:SYNC:START").count(),
+        2,
+        "fenced example marker inside canonical doc must be preserved"
+    );
+    let synced_ex2 =
+        render_synced_target_content(Some(&synced_ex), "AGENTS.md", fenced_example, false);
+    assert_eq!(synced_ex, synced_ex2);
+}

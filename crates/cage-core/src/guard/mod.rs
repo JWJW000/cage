@@ -30,7 +30,7 @@ pub use rules::{
     add_custom_rule, delete_custom_rule, evaluate_command, evaluate_command_in_cwd,
     list_guard_rules, set_rule_mode,
 };
-pub(crate) use rules::list_guard_rules_with_cfg;
+pub(crate) use rules::{coalesce_shell_continuations_and_quotes, list_guard_rules_with_cfg};
 
 use crate::{CageError, Result};
 use chrono::{DateTime, Utc};

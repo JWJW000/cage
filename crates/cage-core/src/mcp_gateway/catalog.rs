@@ -185,52 +185,83 @@ pub(super) fn builtin_cage_catalog_server() -> GatewayCatalogServer {
     }
 }
 
-fn is_secret_context_key(key: &str) -> bool {
+fn synthetic_secret_context_prefix(key: &str) -> Option<String> {
     let lower = key.trim().to_ascii_lowercase();
-    [
+    if lower.contains("password")
+        || lower.contains("passwd")
+        || lower == "pwd"
+        || lower.ends_with("_pwd")
+        || lower.ends_with("-pwd")
+    {
+        return Some("DB_PASSWORD=".to_string()); // cage-allow-secret
+    }
+    if lower.contains("credential") {
+        return Some("api_key=".to_string());
+    }
+    if [
         "secret",
         "token",
-        "password",
-        "passwd",
-        "pwd",
         "api_key",
         "apikey",
         "authorization",
-        "credential",
         "private_key",
         "access_key",
     ]
     .iter()
     .any(|kw| lower.contains(kw))
+    {
+        return Some(format!("{key}="));
+    }
+    None
 }
 
 pub(super) fn scan_json_value_dlp_hits(val: &Value, serialized: &str) -> Vec<DlpMatch> {
     let mut hits = scan_secret_dlp_hits(serialized);
-    fn walk(v: &Value, parent_key: Option<&str>, out: &mut Vec<DlpMatch>) {
+    let coalesced_ser = crate::guard::coalesce_shell_continuations_and_quotes(serialized);
+    if coalesced_ser != serialized {
+        hits.extend(scan_secret_dlp_hits(&coalesced_ser));
+    }
+    fn walk(v: &Value, parent_key: Option<&str>, depth: usize, out: &mut Vec<DlpMatch>) {
+        if depth > 16 {
+            return;
+        }
         match v {
             Value::String(s) => {
                 out.extend(scan_secret_dlp_hits(s));
-                if let Some(k) = parent_key {
-                    if is_secret_context_key(k) {
-                        out.extend(scan_secret_dlp_hits(&format!("{k}={s}")));
+                let coalesced = crate::guard::coalesce_shell_continuations_and_quotes(s);
+                if coalesced != *s {
+                    out.extend(scan_secret_dlp_hits(&coalesced));
+                }
+                if let Some(prefix) = parent_key.and_then(synthetic_secret_context_prefix) {
+                    out.extend(scan_secret_dlp_hits(&format!("{prefix}{s}")));
+                    if coalesced != *s {
+                        out.extend(scan_secret_dlp_hits(&format!("{prefix}{coalesced}")));
+                    }
+                }
+                if depth < 8 && s.len() <= 256 * 1024 {
+                    let trimmed = s.trim_start();
+                    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                        if let Ok(nested) = serde_json::from_str::<Value>(trimmed) {
+                            walk(&nested, parent_key, depth + 1, out);
+                        }
                     }
                 }
             }
             Value::Array(arr) => {
                 for item in arr {
-                    walk(item, parent_key, out);
+                    walk(item, parent_key, depth + 1, out);
                 }
             }
             Value::Object(map) => {
                 for (k, child) in map {
                     out.extend(scan_secret_dlp_hits(k));
-                    walk(child, Some(k.as_str()), out);
+                    walk(child, Some(k.as_str()), depth + 1, out);
                 }
             }
             _ => {}
         }
     }
-    walk(val, None, &mut hits);
+    walk(val, None, 0, &mut hits);
     let mut seen: HashSet<(String, String)> = HashSet::new();
     hits.retain(|h| seen.insert((h.rule_id.clone(), h.masked_preview.clone())));
     hits
@@ -241,19 +272,14 @@ pub(super) fn redact_json_value_in_place(val: &mut Value) {
         match v {
             Value::String(s) => {
                 let mut redacted = redact_secrets_in_text(s);
-                if redacted == *s {
-                    if let Some(k) = parent_key {
-                        if is_secret_context_key(k) {
-                            let prefix = format!("{k}=");
-                            let ctx = format!("{prefix}{s}");
-                            let red_ctx = redact_secrets_in_text(&ctx);
-                            if red_ctx != ctx {
-                                if let Some(rest) = red_ctx.strip_prefix(&prefix) {
-                                    redacted = rest.to_string();
-                                } else {
-                                    redacted = "[REDACTED]".to_string();
-                                }
-                            }
+                if let Some(prefix) = parent_key.and_then(synthetic_secret_context_prefix) {
+                    let ctx = format!("{prefix}{redacted}");
+                    let red_ctx = redact_secrets_in_text(&ctx);
+                    if red_ctx != ctx {
+                        if let Some(rest) = red_ctx.strip_prefix(&prefix) {
+                            redacted = rest.to_string();
+                        } else {
+                            redacted = "[REDACTED]".to_string();
                         }
                     }
                 }

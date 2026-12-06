@@ -184,8 +184,7 @@ pub fn save_gateway_vault_at(path: &Path, store: &GatewayVaultStore) -> Result<(
 }
 
 pub fn load_gateway_catalog_at(path: &Path) -> GatewayCatalogStore {
-    fs::read_to_string(path)
-        .ok()
+    crate::system::read_file_capped_nofollow(path, 8 * 1024 * 1024)
         .and_then(|raw| serde_json::from_str::<GatewayCatalogStore>(&raw).ok())
         .unwrap_or_default()
 }

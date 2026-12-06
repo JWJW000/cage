@@ -330,57 +330,60 @@ fn has_short_flag_char(flags: &[&str], targets: &[char]) -> bool {
     })
 }
 
+pub(super) fn is_blocked_untrusted_env_key(k: &str) -> bool {
+    let k_upper = k.to_ascii_uppercase();
+    k_upper.starts_with("BASH_FUNC_")
+        || k_upper.starts_with("PYTHON")
+        || k_upper.starts_with("CAGE_")
+        || k_upper.starts_with("XDG_")
+        || k_upper.ends_with("_PROXY")
+        || matches!(
+            k_upper.as_str(),
+            "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "NODE_EXTRA_CA_CERTS"
+                | "DYLD_INSERT_LIBRARIES"
+                | "DYLD_LIBRARY_PATH"
+                | "DYLD_FRAMEWORK_PATH"
+                | "DYLD_FALLBACK_LIBRARY_PATH"
+                | "DYLD_FALLBACK_FRAMEWORK_PATH"
+                | "LD_PRELOAD"
+                | "LD_AUDIT"
+                | "LD_LIBRARY_PATH"
+                | "BASH_ENV"
+                | "ENV"
+                | "ZDOTDIR"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "PERL5DB"
+                | "OPENSSL_CONF"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "GCONV_PATH"
+                | "HOSTALIASES"
+                | "SSLKEYLOGFILE"
+                | "CURL_CA_BUNDLE"
+                | "PIP_INDEX_URL"
+                | "UV_INDEX_URL"
+                | "NPM_CONFIG_REGISTRY"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
+                | "GIT_EXTERNAL_DIFF"
+                | "PATH"
+                | "HOME"
+                | "CARGO_HOME"
+                | "RUSTUP_HOME"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
+                | "RUSTC_WRAPPER"
+        )
+}
+
 pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> Option<&'static str> {
     for k in spec.env.keys() {
-        let k_upper = k.to_ascii_uppercase();
-        if k_upper.starts_with("BASH_FUNC_")
-            || matches!(
-                k_upper.as_str(),
-                "NODE_OPTIONS"
-                    | "NODE_PATH"
-                    | "NODE_EXTRA_CA_CERTS"
-                    | "DYLD_INSERT_LIBRARIES"
-                    | "DYLD_LIBRARY_PATH"
-                    | "DYLD_FRAMEWORK_PATH"
-                    | "DYLD_FALLBACK_LIBRARY_PATH"
-                    | "DYLD_FALLBACK_FRAMEWORK_PATH"
-                    | "LD_PRELOAD"
-                    | "LD_AUDIT"
-                    | "LD_LIBRARY_PATH"
-                    | "PYTHONPATH"
-                    | "PYTHONSTARTUP"
-                    | "PYTHONHOME"
-                    | "PYTHONUSERBASE"
-                    | "BASH_ENV"
-                    | "ENV"
-                    | "ZDOTDIR"
-                    | "RUBYOPT"
-                    | "RUBYLIB"
-                    | "PERL5OPT"
-                    | "PERL5LIB"
-                    | "PERL5DB"
-                    | "OPENSSL_CONF"
-                    | "JAVA_TOOL_OPTIONS"
-                    | "_JAVA_OPTIONS"
-                    | "JDK_JAVA_OPTIONS"
-                    | "GCONV_PATH"
-                    | "HOSTALIASES"
-                    | "SSLKEYLOGFILE"
-                    | "CURL_CA_BUNDLE"
-                    | "PIP_INDEX_URL"
-                    | "UV_INDEX_URL"
-                    | "NPM_CONFIG_REGISTRY"
-                    | "GIT_SSH_COMMAND"
-                    | "GIT_EXEC_PATH"
-                    | "GIT_EXTERNAL_DIFF"
-                    | "PATH"
-                    | "HOME"
-                    | "CARGO_HOME"
-                    | "RUSTUP_HOME"
-                    | "CARGO_BUILD_RUSTC_WRAPPER"
-                    | "RUSTC_WRAPPER"
-            )
-        {
+        if is_blocked_untrusted_env_key(k) {
             return Some("dangerous loader/runtime env override");
         }
     }
@@ -501,12 +504,24 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             || flags.iter().any(|a| {
                 matches!(
                     *a,
-                    "--eval" | "--print" | "--require" | "--import" | "--loader"
+                    "--eval"
+                        | "--print"
+                        | "--require"
+                        | "--import"
+                        | "--loader"
+                        | "--experimental-loader"
+                        | "--run"
+                        | "--env-file"
+                        | "--env-file-if-exists"
                 ) || a.starts_with("--eval=")
                     || a.starts_with("--print=")
                     || a.starts_with("--require=")
                     || a.starts_with("--import=")
                     || a.starts_with("--loader=")
+                    || a.starts_with("--experimental-loader=")
+                    || a.starts_with("--run=")
+                    || a.starts_with("--env-file=")
+                    || a.starts_with("--env-file-if-exists=")
             });
         (inline, pos)
     } else if is_ruby_perl_php {

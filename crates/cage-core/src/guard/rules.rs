@@ -277,7 +277,7 @@ pub(super) fn rule_reason(rule_id: &str) -> &'static str {
         .unwrap_or("检测到疑似敏感凭据，已触发安全策略。")
 }
 
-pub(super) fn coalesce_shell_continuations_and_quotes(text: &str) -> String {
+pub(crate) fn coalesce_shell_continuations_and_quotes(text: &str) -> String {
     let mut folded = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut i = 0;

@@ -259,23 +259,25 @@ fn decoded_base64_triggers_critical(decoded_str: &str) -> bool {
     if matches_poison_regex(decoded_str) {
         return true;
     }
-    if let Some(ch) = find_stealth_unicode(decoded_str) {
-        if is_critical_stealth_unicode(ch) {
-            return true;
-        }
+    if find_stealth_unicode(decoded_str).is_some_and(is_critical_stealth_unicode) {
+        return true;
+    }
+    if !decoded_str.is_ascii() {
         let stripped = strip_stealth_unicode(decoded_str);
-        if matches_poison_regex(&stripped) {
-            return true;
+        if stripped != decoded_str {
+            if matches_poison_regex(&stripped) {
+                return true;
+            }
+            if let Some(folded) = fold_confusables_to_ascii(&stripped) {
+                if matches_poison_regex(&folded) {
+                    return true;
+                }
+            }
         }
-        if let Some(folded) = fold_confusables_to_ascii(&stripped) {
+        if let Some(folded) = fold_confusables_to_ascii(decoded_str) {
             if matches_poison_regex(&folded) {
                 return true;
             }
-        }
-    }
-    if let Some(folded) = fold_confusables_to_ascii(decoded_str) {
-        if matches_poison_regex(&folded) {
-            return true;
         }
     }
     false
@@ -380,11 +382,10 @@ fn scan_with_deobfuscation<F>(
     };
 
     scan_layer(text, out);
-    if let Some(folded) = fold_confusables_to_ascii(text) {
-        scan_layer(&folded, out);
-    }
-
-    if let Some(ch) = find_stealth_unicode(text) {
+    if !text.is_ascii() {
+        if let Some(folded) = fold_confusables_to_ascii(text) {
+            scan_layer(&folded, out);
+        }
         let stripped = strip_stealth_unicode(text);
         if stripped != text {
             scan_layer(&stripped, out);
@@ -395,6 +396,9 @@ fn scan_with_deobfuscation<F>(
         if let Some(tag_payload) = decode_unicode_tag_payload(text) {
             scan_layer(&tag_payload, out);
         }
+    }
+
+    if let Some(ch) = find_stealth_unicode(text) {
         out.push(ToolRiskFinding {
             rule_id: "POISON-UNI-01".into(),
             severity: if is_critical_stealth_unicode(ch) {
@@ -415,7 +419,9 @@ fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
 
 fn is_emoji_or_symbol_base(ch: char) -> bool {
     let cp = ch as u32;
-    (0x2000..=0x2BFF).contains(&cp)
+    (0x2190..=0x21FF).contains(&cp)
+        || (0x2300..=0x27BF).contains(&cp)
+        || (0x2B00..=0x2BFF).contains(&cp)
         || (0x1F000..=0x1FAFF).contains(&cp)
         || matches!(ch, '\u{00A9}' | '\u{00AE}' | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}')
 }
@@ -563,6 +569,26 @@ pub fn scan_tool_poisoning_full(
     output_schema: Option<&Value>,
     annotations: Option<&Value>,
 ) -> Vec<ToolRiskFinding> {
+    scan_tool_poisoning_with_extra(
+        name,
+        title,
+        description,
+        input_schema,
+        output_schema,
+        annotations,
+        None,
+    )
+}
+
+pub(crate) fn scan_tool_poisoning_with_extra(
+    name: &str,
+    title: Option<&str>,
+    description: &str,
+    input_schema: &Value,
+    output_schema: Option<&Value>,
+    annotations: Option<&Value>,
+    extra: Option<&Value>,
+) -> Vec<ToolRiskFinding> {
     let mut raw = Vec::new();
     scan_text_for_poisoning(name, &mut raw);
     if let Some(t) = title {
@@ -576,6 +602,9 @@ pub fn scan_tool_poisoning_full(
     }
     if let Some(ann) = annotations {
         collect_string_leaves(ann, &mut leaves);
+    }
+    if let Some(ext) = extra {
+        collect_string_leaves(ext, &mut leaves);
     }
     for leaf in &leaves {
         scan_text_for_poisoning(leaf, &mut raw);

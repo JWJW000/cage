@@ -228,7 +228,7 @@ pub fn load_measured_mcp_overhead_cache() -> HashMap<String, MeasuredMcpOverhead
 pub(crate) fn load_measured_mcp_overhead_cache_at(
     path: &Path,
 ) -> HashMap<String, MeasuredMcpOverhead> {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Some(raw) = crate::system::read_file_capped_nofollow(path, 8 * 1024 * 1024) else {
         return HashMap::new();
     };
     serde_json::from_str::<HashMap<String, MeasuredMcpOverhead>>(&raw).unwrap_or_default()
@@ -289,6 +289,7 @@ mod probe_stdio;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use hash::compute_tool_schema_sha256_with_extra;
 pub use hash::{
     canonical_json, canonical_json_string, compute_bundle_sha256,
     compute_bundle_sha256_with_instructions, compute_tool_schema_sha256,
@@ -300,6 +301,7 @@ pub use pin::{
     pin_probe_result_at, try_load_pin_store_at, unpin_mcp_server, unpin_mcp_server_at,
     unpin_mcp_server_in, unpin_mcp_server_with_options, verify_mcp_pins, verify_mcp_pins_at,
 };
+pub(crate) use poison::scan_tool_poisoning_with_extra;
 pub use poison::{
     detect_tool_shadowing, scan_markdown_poisoning, scan_text_poisoning, scan_tool_poisoning,
     scan_tool_poisoning_full,

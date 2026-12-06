@@ -845,3 +845,55 @@ for line in sys.stdin:
         drop(rt);
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase18_gateway_dlp_password_nested_json_redaction_and_symlink_catalog() {
+        // P2-2: password & credential context keys + nested JSON + unconditional parent-key redaction
+        let pwd_val = json!({ "password": "ProdDbPass12345678" });
+        let pwd_hits = super::catalog::scan_json_value_dlp_hits(&pwd_val, &pwd_val.to_string());
+        assert!(!pwd_hits.is_empty(), "password key must trigger DLP");
+        let mut pwd_red = pwd_val.clone();
+        super::catalog::redact_json_value_in_place(&mut pwd_red);
+        assert!(
+            !pwd_red["password"].as_str().unwrap().contains("ProdDbPass12345678"),
+            "password value must be redacted: {pwd_red}"
+        );
+
+        let cred_val = json!({ "credential": "Zz99Xx88Yy77Ww66Vv55" });
+        let cred_hits = super::catalog::scan_json_value_dlp_hits(&cred_val, &cred_val.to_string());
+        assert!(!cred_hits.is_empty(), "credential key must trigger DLP");
+
+        let ant_tok = format!("sk-{}-api03-{}", "ant", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+        let nested_str = json!({ "payload": format!("{{\"api_key\":\"{ant_tok}\"}}") });
+        let nested_hits =
+            super::catalog::scan_json_value_dlp_hits(&nested_str, &nested_str.to_string());
+        assert!(!nested_hits.is_empty(), "nested JSON string secret must trigger DLP");
+
+        let mut outer_secret = json!({
+            "api_key": format!("OUTER_SECRET_TAIL_99887766_{ant_tok}")
+        });
+        super::catalog::redact_json_value_in_place(&mut outer_secret);
+        let red_str = outer_secret["api_key"].as_str().unwrap();
+        assert!(
+            !red_str.contains("OUTER_SECRET_TAIL_99887766") && !red_str.contains(&ant_tok),
+            "both inner token and outer api_key value must be redacted: {red_str}"
+        );
+
+        // P2-3: symlinked gateway catalog must be ignored (O_NOFOLLOW)
+        #[cfg(unix)]
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "cage_gw_p18_sym_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let real = dir.join("real.json");
+            fs::write(&real, "{\"version\":1,\"servers\":{\"x\":{\"server_name\":\"x\",\"source_id\":\"claude\",\"source_label\":\"Claude\",\"transport\":\"stdio\",\"tools\":[]}}}").unwrap();
+            let link = dir.join("catalog.json");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            let loaded = load_gateway_catalog_at(&link);
+            assert!(loaded.servers.is_empty(), "symlinked catalog must not be followed");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }

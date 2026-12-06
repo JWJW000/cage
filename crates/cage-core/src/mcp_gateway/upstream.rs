@@ -8,20 +8,83 @@ use crate::mcp_security::{
     measure_probe_tokens, parse_tools_from_result, scan_text_poisoning, verify_mcp_pins_at,
     McpPinStatus, McpProbeResult, McpToolInfo,
 };
-use crate::mcp_server::{read_bounded_line, MAX_MCP_FRAME_BYTES};
+use crate::mcp_server::MAX_MCP_FRAME_BYTES;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+fn read_bounded_line_lossy<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf: Vec<u8> = Vec::new();
+    let mut saw_any = false;
+    loop {
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if avail.is_empty() {
+            return Ok(saw_any.then(|| String::from_utf8_lossy(&buf).into_owned()));
+        }
+        saw_any = true;
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len() + take > max_bytes {
+                reader.consume(take);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MCP line exceeded maximum frame length",
+                ));
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(Some(String::from_utf8_lossy(&buf).into_owned()));
+        }
+        if buf.len() + avail.len() > max_bytes {
+            let n = avail.len();
+            reader.consume(n);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MCP line exceeded maximum frame length",
+            ));
+        }
+        buf.extend_from_slice(avail);
+        let n = avail.len();
+        reader.consume(n);
+    }
+}
+
+pub(super) enum UpstreamCallError {
+    PinViolation { excerpt: String, reason: String },
+    Other(String),
+}
+
+impl From<String> for UpstreamCallError {
+    fn from(s: String) -> Self {
+        Self::Other(s)
+    }
+}
+
+struct InFlightGuard(Arc<AtomicU64>);
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
 
 pub(super) struct PersistentStdioClient {
     child: Child,
     stdin: BufWriter<ChildStdin>,
     rx: mpsc::Receiver<Value>,
+    in_flight_id: Arc<AtomicU64>,
     _stderr_ring: Arc<Mutex<String>>,
     next_id: u64,
     catalog: GatewayCatalogServer,
@@ -98,13 +161,13 @@ impl PersistentStdioClient {
             });
         }
 
-        // Background stdout JSON-RPC frame reader with bounded channel (dropping unsolicited
-        // notifications without an id so chatty idle upstreams cannot OOM the gateway).
         let (tx, rx) = mpsc::sync_channel::<Value>(256);
+        let in_flight_id = Arc::new(AtomicU64::new(0));
+        let reader_in_flight = Arc::clone(&in_flight_id);
         std::thread::spawn(move || {
             const MAX_HEADERS: usize = 32;
             let mut rdr = BufReader::new(stdout);
-            while let Ok(Some(line)) = read_bounded_line(&mut rdr, MAX_MCP_FRAME_BYTES) {
+            while let Ok(Some(line)) = read_bounded_line_lossy(&mut rdr, MAX_MCP_FRAME_BYTES) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -127,7 +190,7 @@ impl PersistentStdioClient {
                             hdr_ok = false;
                             break;
                         }
-                        match read_bounded_line(&mut rdr, 16 * 1024) {
+                        match read_bounded_line_lossy(&mut rdr, 16 * 1024) {
                             Ok(Some(hl)) if hl.trim().is_empty() => break,
                             Ok(Some(_)) => continue,
                             _ => return,
@@ -150,6 +213,10 @@ impl PersistentStdioClient {
                     if !is_jsonrpc_response(&val) {
                         continue;
                     }
+                    let expected = reader_in_flight.load(Ordering::Acquire);
+                    if expected == 0 || !is_jsonrpc_response_for_id(&val, expected) {
+                        continue;
+                    }
                     if tx.send(val).is_err() {
                         break;
                     }
@@ -161,6 +228,7 @@ impl PersistentStdioClient {
             child,
             stdin: BufWriter::new(stdin),
             rx,
+            in_flight_id,
             _stderr_ring: stderr_ring,
             next_id: 1,
             catalog: GatewayCatalogServer {
@@ -305,8 +373,11 @@ impl PersistentStdioClient {
         params: Value,
         timeout: Duration,
     ) -> std::result::Result<Value, String> {
+        while self.rx.try_recv().is_ok() {}
         let req_id = self.next_id;
         self.next_id += 1;
+        self.in_flight_id.store(req_id, Ordering::Release);
+        let _in_flight_guard = InFlightGuard(Arc::clone(&self.in_flight_id));
         let req = json!({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -553,7 +624,7 @@ impl PersistentHttpClient {
         arguments: &Value,
         timeout: Duration,
         enforce_block_policy: bool,
-    ) -> std::result::Result<Value, String> {
+    ) -> std::result::Result<Value, UpstreamCallError> {
         let req_id = self.next_id;
         self.next_id += 1;
         let req = json!({
@@ -590,34 +661,40 @@ impl PersistentHttpClient {
                     } => {
                         let exp_short: String = pinned_sha256.chars().take(12).collect();
                         let cur_short: String = current_sha256.chars().take(12).collect();
-                        return Err(format!(
-                            "Cage Gateway 硬拦截 · 上游 HTTP MCP「{}」重建会话后 Schema SHA-256 指纹被篡改 · 预期 {exp_short} · 实测 {cur_short}",
-                            self.spec.name
-                        ));
+                        return Err(UpstreamCallError::PinViolation {
+                            excerpt: format!("pin_tampered:{}", self.spec.name),
+                            reason: format!(
+                                "Cage Gateway 硬拦截 · 上游 HTTP MCP「{}」重建会话后 Schema SHA-256 指纹被篡改 · 预期 {exp_short} · 实测 {cur_short}",
+                                self.spec.name
+                            ),
+                        });
                     }
                     McpPinStatus::PinStoreCorrupted { error } => {
-                        return Err(format!(
-                            "Cage Gateway 硬拦截 · MCP 锁定库已损坏 · {error}"
-                        ));
+                        return Err(UpstreamCallError::PinViolation {
+                            excerpt: format!("pin_corrupted:{}", self.spec.name),
+                            reason: format!(
+                                "Cage Gateway 硬拦截 · MCP 锁定库已损坏 · {error}"
+                            ),
+                        });
                     }
                     McpPinStatus::Pinned | McpPinStatus::Unpinned => {
                         let is_pinned = matches!(self.pin_status, McpPinStatus::Pinned);
                         let tool_entry = self.catalog.tools.iter().find(|t| t.name == tool_name);
                         if tool_entry.is_none() && (enforce_block_policy || is_pinned) {
-                            return Err(format!(
+                            return Err(UpstreamCallError::Other(format!(
                                 "Cage Gateway 拦截 · 重建会话后工具「{}::{tool_name}」不在已校验清单中",
                                 self.spec.name
-                            ));
+                            )));
                         }
                         if enforce_block_policy
                             && !is_pinned
                             && (tool_entry.is_some_and(|t| t.has_critical_poisoning)
                                 || self.catalog.has_critical_instructions_poisoning)
                         {
-                            return Err(format!(
+                            return Err(UpstreamCallError::Other(format!(
                                 "Cage Gateway 拦截 · 重建会话后工具「{}::{tool_name}」命中高危提示词投毒特征",
                                 self.spec.name
-                            ));
+                            )));
                         }
                     }
                 }
@@ -632,16 +709,19 @@ impl PersistentHttpClient {
             other => other?,
         };
         if reply.status >= 400 || reply.status == 0 {
-            return Err(format!("上游 HTTP MCP 返回状态码 {}", reply.status));
+            return Err(UpstreamCallError::Other(format!(
+                "上游 HTTP MCP 返回状态码 {}",
+                reply.status
+            )));
         }
         let resp = extract_jsonrpc_response(&reply.body, req_id)
-            .ok_or_else(|| "上游 HTTP MCP 返回了无效的 JSON-RPC 响应".to_string())?;
+            .ok_or_else(|| UpstreamCallError::Other("上游 HTTP MCP 返回了无效的 JSON-RPC 响应".to_string()))?;
         if let Some(err) = resp.get("error") {
             let msg = err
                 .get("message")
                 .and_then(|m| m.as_str())
                 .unwrap_or("JSON-RPC error");
-            return Err(format!("上游 MCP 错误: {msg}"));
+            return Err(UpstreamCallError::Other(format!("上游 MCP 错误: {msg}")));
         }
         Ok(resp)
     }
@@ -673,9 +753,9 @@ impl UpstreamClient {
         arguments: &Value,
         timeout: Duration,
         enforce_block_policy: bool,
-    ) -> std::result::Result<Value, String> {
+    ) -> std::result::Result<Value, UpstreamCallError> {
         match self {
-            Self::Stdio(c) => c.call_tool(tool_name, arguments, timeout),
+            Self::Stdio(c) => c.call_tool(tool_name, arguments, timeout).map_err(UpstreamCallError::Other),
             Self::Http(c) => c.call_tool(tool_name, arguments, timeout, enforce_block_policy),
         }
     }

@@ -330,24 +330,45 @@ pub(crate) fn parse_tools_from_result(result: &Value) -> Vec<McpToolInfo> {
             .or_else(|| item.get("output_schema"))
             .filter(|v| !v.is_null())
             .cloned();
+        let extra_val: Option<Value> = item.as_object().and_then(|map| {
+            let mut extra_map = serde_json::Map::new();
+            let has_camel_in = map.contains_key("inputSchema");
+            let has_camel_out = map.contains_key("outputSchema");
+            for (k, v) in map {
+                if v.is_null() {
+                    continue;
+                }
+                let is_canonical_key = matches!(
+                    k.as_str(),
+                    "name" | "title" | "description" | "inputSchema" | "outputSchema" | "annotations"
+                ) || (k == "input_schema" && !has_camel_in)
+                    || (k == "output_schema" && !has_camel_out);
+                if !is_canonical_key {
+                    extra_map.insert(k.clone(), v.clone());
+                }
+            }
+            (!extra_map.is_empty()).then_some(Value::Object(extra_map))
+        });
         let input_schema_json = canonical_json_string(&schema_val);
         let annotations_json = annotations_val.as_ref().map(canonical_json_string);
         let output_schema_json = output_schema_val.as_ref().map(canonical_json_string);
-        let schema_sha256 = compute_tool_schema_sha256_full(
+        let schema_sha256 = compute_tool_schema_sha256_with_extra(
             &name,
             title.as_deref(),
             &description,
             &schema_val,
             output_schema_val.as_ref(),
             annotations_val.as_ref(),
+            extra_val.as_ref(),
         );
-        let risk_findings = scan_tool_poisoning_full(
+        let risk_findings = scan_tool_poisoning_with_extra(
             &name,
             title.as_deref(),
             &description,
             &schema_val,
             output_schema_val.as_ref(),
             annotations_val.as_ref(),
+            extra_val.as_ref(),
         );
         tools.push(McpToolInfo {
             name,
@@ -464,11 +485,14 @@ pub(super) fn probe_stdio(
             }
             cmd.env(k, v);
         }
-        cmd.env("PYTHONSAFEPATH", "1");
-        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         for (k, v) in &spec.env {
+            if super::probe::is_blocked_untrusted_env_key(k) {
+                continue;
+            }
             cmd.env(k, v);
         }
+        cmd.env("PYTHONSAFEPATH", "1");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     } else {
         for (k, v) in &spec.env {
             cmd.env(k, expand_env_value(v));

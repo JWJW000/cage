@@ -947,7 +947,34 @@ impl GatewayRuntime {
         let latency_ms = call_started.elapsed().as_millis() as u64;
         let resp = match call_result {
             Ok(r) => r,
-            Err(err) => {
+            Err(super::upstream::UpstreamCallError::PinViolation { excerpt, reason }) => {
+                let safe_reason = redact_secrets_in_text(&reason);
+                self.pool.remove(&skey);
+                self.evict_tampered_catalog_entry(&skey);
+                let _ = append_guard_event(&GuardEvent {
+                    timestamp: Utc::now(),
+                    tool_name: format!("Gateway:{server}:{tool_name}"),
+                    decision: GuardDecision::Block,
+                    rule_id: Some("CAGE-GW-PIN".into()),
+                    reason: safe_reason.clone(),
+                    excerpt: excerpt.clone(),
+                });
+                self.record_trace_event(crate::trace::ToolTraceEvent {
+                    timestamp: Utc::now(),
+                    source: "gateway".into(),
+                    agent: "MCP Gateway".into(),
+                    server: server.to_string(),
+                    tool: tool_name.to_string(),
+                    status: "blocked".into(),
+                    latency_ms,
+                    response_tokens_est: 0,
+                    args_fingerprint: args_fp,
+                    excerpt,
+                    cwd: self.cwd.clone(),
+                });
+                return Err(safe_reason);
+            }
+            Err(super::upstream::UpstreamCallError::Other(err)) => {
                 let safe_err = redact_secrets_in_text(&err);
                 self.record_trace_event(crate::trace::ToolTraceEvent {
                     timestamp: Utc::now(),

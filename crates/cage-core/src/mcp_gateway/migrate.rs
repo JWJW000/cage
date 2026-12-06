@@ -93,6 +93,13 @@ pub(crate) fn migrate_client_to_gateway_in(
         vec![norm.as_str()]
     };
 
+    let _vault_lock = if !dry_run {
+        let lock_path = vault_path.with_extension("lock");
+        Some(crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?)
+    } else {
+        None
+    };
+
     let mut vault = try_load_gateway_vault_at(vault_path)?;
     if vault.version == 0 {
         vault.version = 1;
@@ -208,7 +215,8 @@ pub(crate) fn migrate_client_to_gateway_in(
         });
     }
 
-    let mut pre_existing_vault_keys: HashSet<String> = vault.upstreams.keys().cloned().collect();
+    let pre_existing_upstreams = vault.upstreams.clone();
+    let mut succeeded_keys: HashSet<String> = HashSet::new();
     if !dry_run {
         persist_planned_upstreams_to_vault(vault_path, &mut vault, &planned)?;
     }
@@ -231,7 +239,7 @@ pub(crate) fn migrate_client_to_gateway_in(
             ) {
                 Ok(_) => {
                     migrated_servers.push(format!("{}::{name}", plan.source_id));
-                    pre_existing_vault_keys.insert(name.to_ascii_lowercase());
+                    succeeded_keys.insert(name.to_ascii_lowercase());
                 }
                 Err(_) => {
                     skipped_servers.push(format!("{}::{name}", plan.source_id));
@@ -258,8 +266,12 @@ pub(crate) fn migrate_client_to_gateway_in(
         let still_referenced = referenced_backup_keys(&vault);
         for (_, name) in &failed_keys_to_reconcile {
             let kl = name.to_ascii_lowercase();
-            if !pre_existing_vault_keys.contains(&kl) && !still_referenced.contains(&kl) {
-                vault.upstreams.remove(&kl);
+            if !succeeded_keys.contains(&kl) {
+                if let Some(prev) = pre_existing_upstreams.get(&kl) {
+                    vault.upstreams.insert(kl, prev.clone());
+                } else if !still_referenced.contains(&kl) {
+                    vault.upstreams.remove(&kl);
+                }
             }
         }
         vault.updated_at = Some(Utc::now());

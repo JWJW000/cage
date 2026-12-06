@@ -174,6 +174,26 @@ pub fn compute_tool_schema_sha256_full(
     output_schema: Option<&Value>,
     annotations: Option<&Value>,
 ) -> String {
+    compute_tool_schema_sha256_with_extra(
+        name,
+        title,
+        description,
+        input_schema,
+        output_schema,
+        annotations,
+        None,
+    )
+}
+
+pub(crate) fn compute_tool_schema_sha256_with_extra(
+    name: &str,
+    title: Option<&str>,
+    description: &str,
+    input_schema: &Value,
+    output_schema: Option<&Value>,
+    annotations: Option<&Value>,
+    extra: Option<&Value>,
+) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("name".into(), Value::String(name.to_string()));
     obj.insert("description".into(), Value::String(description.to_string()));
@@ -186,6 +206,13 @@ pub fn compute_tool_schema_sha256_full(
     }
     if let Some(ann) = annotations.filter(|v| !v.is_null()) {
         obj.insert("annotations".into(), canonical_json(ann));
+    }
+    if let Some(ext) = extra.filter(|v| match v {
+        Value::Null => false,
+        Value::Object(m) => !m.is_empty(),
+        _ => true,
+    }) {
+        obj.insert("extra".into(), canonical_json(ext));
     }
     let payload = canonical_json_string(&Value::Object(obj));
     sha256_hex(payload.as_bytes())

@@ -313,6 +313,69 @@ fn looks_like_unix_path(s: &str) -> bool {
     )
 }
 
+fn is_pure_env_var_ref(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('$') else {
+        return false;
+    };
+    let mut chars = rest.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_pure_template_placeholder(trimmed: &str, is_structured: bool) -> bool {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    let mut matched_span = false;
+    let mut leftover = String::with_capacity(trimmed.len());
+    while i < bytes.len() {
+        if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"${" {
+            if let Some(rel_end) = trimmed[i + 2..].find('}') {
+                matched_span = true;
+                i = i + 2 + rel_end + 1;
+                continue;
+            }
+        } else if i + 2 <= bytes.len() && &bytes[i..i + 2] == b"{{" {
+            if let Some(rel_end) = trimmed[i + 2..].find("}}") {
+                matched_span = true;
+                i = i + 2 + rel_end + 2;
+                continue;
+            }
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        leftover.push(ch);
+        i += ch.len_utf8();
+    }
+    if !matched_span {
+        return false;
+    }
+    let alnum_count = leftover.chars().filter(|c| c.is_ascii_alphanumeric()).count();
+    if alnum_count < 6 {
+        return true;
+    }
+    let has_upper = leftover.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = leftover.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = leftover.chars().any(|c| c.is_ascii_digit());
+    !(has_upper && has_lower && has_digit) && !has_residual_real_secret_material(&leftover, is_structured)
+}
+
+fn is_benign_url_without_creds(trimmed: &str, lower: &str) -> bool {
+    if !lower.contains("://") || trimmed.contains('@') {
+        return false;
+    }
+    if let Some((scheme, rest)) = lower.split_once("://") {
+        !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            && !rest.is_empty()
+    } else {
+        false
+    }
+}
+
 fn is_placeholder_or_benign_min_with_opts(
     token: &str,
     require_complexity: bool,
@@ -351,25 +414,34 @@ fn is_placeholder_or_benign_min_with_opts(
     {
         return true;
     }
-    if (treat_leading_slash_as_path && looks_like_unix_path(trimmed))
-        || trimmed.starts_with("./")
+    let (_, is_structured) = strip_known_secret_prefix(trimmed);
+    let is_closed_angle_placeholder = trimmed.starts_with('<')
+        && trimmed.ends_with('>')
+        && trimmed.len() >= 3
+        && !trimmed[1..trimmed.len() - 1].contains(['<', '>']);
+    let is_clean_rel_path = (trimmed.starts_with("./")
         || trimmed.starts_with("../")
-        || trimmed.starts_with("~/")
-        || lower.contains("://")
-        || lower.contains("process.env")
-        || lower.contains("os.environ")
-        || lower.contains("env::var")
-        || lower.starts_with('$')
-        || lower.contains("${")
-        || lower.contains("{{")
-        || trimmed.starts_with('<')
-        || lower.starts_with("arn:")
+        || trimmed.starts_with("~/"))
+        && !trimmed.contains(['!', '='])
+        && !has_residual_real_secret_material(trimmed, is_structured);
+    let is_env_lookup_expr = lower.starts_with("process.env")
+        || lower.starts_with("os.environ")
+        || lower.starts_with("env::var");
+    let is_aws_arn = lower.starts_with("arn:aws")
+        || (lower.starts_with("arn:") && trimmed.split(':').count() >= 5 && !trimmed.contains(' '));
+    if (treat_leading_slash_as_path && looks_like_unix_path(trimmed))
+        || is_clean_rel_path
+        || is_benign_url_without_creds(trimmed, &lower)
+        || is_env_lookup_expr
+        || is_pure_env_var_ref(trimmed)
+        || is_pure_template_placeholder(trimmed, is_structured)
+        || is_closed_angle_placeholder
+        || is_aws_arn
     {
         return true;
     }
 
     let mut has_residual_secret = false;
-    let (_, is_structured) = strip_known_secret_prefix(trimmed);
     for needle in [
         "your_",
         "your-",
@@ -436,22 +508,22 @@ fn is_placeholder_or_benign_min(token: &str, require_complexity: bool, min_len: 
 }
 
 const DLP_PATTERNS: [&str; 17] = [
-    r"(?:^|[^A-Za-z0-9])(sk-ant-(?:api\d{2}-|admin\d{2}-|sid\d{2}-)?[A-Za-z0-9_-]{16,})(?:$|[^A-Za-z0-9_-])",
-    r"(?:^|[^A-Za-z0-9])(sk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|or-v\d+-[0-9a-fA-F]{24,}))(?:$|[^A-Za-z0-9_-])",
-    r"(?:^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{20,})(?:$|[^A-Za-z0-9_-])",
+    r"sk-ant-(?:api\d{2}-|admin\d{2}-|sid\d{2}-)?[A-Za-z0-9_-]{16,}",
+    r"sk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|or-v\d+-[0-9a-fA-F]{24,})",
+    r"sk-[A-Za-z0-9_-]{20,}",
     r"(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,})\b",
-    r"(?:^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_-]{20,})(?:$|[^A-Za-z0-9_-])",
-    r"(?:^|[^A-Za-z0-9])(npm_[A-Za-z0-9_]{30,})\b",
-    r"(?:^|[^A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})(?:$|[^A-Za-z0-9])",
-    r"(?:^|[^A-Za-z0-9])(AIza[0-9A-Za-z_-]{35})(?:$|[^A-Za-z0-9_-])",
-    r"(?:^|[^A-Za-z0-9])(xox[bpas]-[0-9A-Za-z-]{10,})(?:$|[^A-Za-z0-9_-])",
-    r"(?:^|[^A-Za-z0-9])((?:sk|rk)_live_[0-9A-Za-z_]{16,})\b",
+    r"glpat-[A-Za-z0-9_-]{20,}",
+    r"npm_[A-Za-z0-9_]{30,}\b",
+    r"(?:AKIA|ASIA)[0-9A-Z]{16}",
+    r"AIza[0-9A-Za-z_-]{35}",
+    r"xox[bpas]-[0-9A-Za-z-]{10,}",
+    r"(?:sk|rk)_live_[0-9A-Za-z_]{16,}\b",
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----", // cage-allow-secret
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+(?:Proc-Type:\s*[^\r\n]+|DEK-Info:\s*[^\r\n]+|[A-Za-z0-9+/=]{16,}))*", // cage-allow-secret
-    r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?:$|[^A-Za-z0-9_-])",
+    r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}",
     r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
     r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,
-    r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,}{)\]&()\[\\$]{6,})(?:\\?["'])?"#,
+    r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,)\]&()\[\\]{6,})(?:\\?["'])?"#,
     r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,}{)\]&()\[\\]{16,})((?:\\?["'])?)"#,
 ];
 
@@ -485,6 +557,15 @@ fn dlp_regex(idx: usize) -> &'static Regex {
 
 fn preceded_by_non_alnum(text: &str, start: usize) -> bool {
     start == 0 || !text.as_bytes()[start - 1].is_ascii_alphanumeric()
+}
+
+fn followed_by_non_token_byte(text: &str, end: usize, include_dash_underscore: bool) -> bool {
+    match text.as_bytes().get(end) {
+        None => true,
+        Some(&b) => {
+            !b.is_ascii_alphanumeric() && (!include_dash_underscore || (b != b'_' && b != b'-'))
+        }
+    }
 }
 
 fn assign_window_end(text: &str, sep_end: usize) -> usize {
@@ -569,40 +650,45 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
 
     if has_exact {
         if text.contains("sk-") {
-            for caps in dlp_regex(0).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-010", "Anthropic API Key", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(0).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && followed_by_non_token_byte(text, m.end(), true)
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-010", "Anthropic API Key", m.start(), m.end(), m.as_str());
                 }
             }
-            for caps in dlp_regex(1).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-010", "OpenAI API Key", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(1).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && followed_by_non_token_byte(text, m.end(), true)
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-010", "OpenAI API Key", m.start(), m.end(), m.as_str());
                 }
             }
             let re_openai_explicit = dlp_regex(1);
-            for caps in dlp_regex(2).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    let s = m.as_str();
-                    if s.starts_with("sk-ant-")
-                        || s.starts_with("sk-proj-")
-                        || s.starts_with("sk-svcacct-")
-                        || re_openai_explicit.is_match(s)
-                    {
-                        continue;
-                    }
-                    let hyphen_prefixed = caps.get(0).is_some_and(|full| full.as_str().starts_with('-'));
-                    let rest = s.strip_prefix("sk-").unwrap_or(s);
-                    if hyphen_prefixed && rest.contains('-') && !has_hyphenated_sk_secret_signal(rest) {
-                        continue;
-                    }
-                    let require_cx = rest.contains('-');
-                    if !is_placeholder_or_benign(s, require_cx) {
-                        push_hit("CAGE-010", "OpenAI API Key", m.start(), m.end(), s);
-                    }
+            for m in dlp_regex(2).find_iter(text) {
+                if !preceded_by_non_alnum(text, m.start())
+                    || !followed_by_non_token_byte(text, m.end(), true)
+                {
+                    continue;
+                }
+                let s = m.as_str();
+                if s.starts_with("sk-ant-")
+                    || s.starts_with("sk-proj-")
+                    || s.starts_with("sk-svcacct-")
+                    || re_openai_explicit.is_match(s)
+                {
+                    continue;
+                }
+                let hyphen_prefixed = m.start() > 0 && text.as_bytes()[m.start() - 1] == b'-';
+                let rest = s.strip_prefix("sk-").unwrap_or(s);
+                if hyphen_prefixed && rest.contains('-') && !has_hyphenated_sk_secret_signal(rest) {
+                    continue;
+                }
+                let require_cx = rest.contains('-');
+                if !is_placeholder_or_benign(s, require_cx) {
+                    push_hit("CAGE-010", "OpenAI API Key", m.start(), m.end(), s);
                 }
             }
         }
@@ -612,27 +698,30 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
             }
         }
         if text.contains("glpat-") {
-            for caps in dlp_regex(4).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-010", "GitLab Token", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(4).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && followed_by_non_token_byte(text, m.end(), true)
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-010", "GitLab Token", m.start(), m.end(), m.as_str());
                 }
             }
         }
         if text.contains("npm_") {
-            for caps in dlp_regex(5).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-010", "npm Access Token", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(5).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-010", "npm Access Token", m.start(), m.end(), m.as_str());
                 }
             }
         }
-        for caps in dlp_regex(6).captures_iter(text) {
-            let Some(m) = caps.get(1) else {
+        for m in dlp_regex(6).find_iter(text) {
+            if !preceded_by_non_alnum(text, m.start())
+                || !followed_by_non_token_byte(text, m.end(), false)
+            {
                 continue;
-            };
+            }
             let s = m.as_str();
             if s == "AKIAIOSFODNN7EXAMPLE" || s == "AKIAI44QH8DHBEXAMPLE" {
                 continue;
@@ -642,29 +731,31 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
             }
         }
         if text.contains("AIza") {
-            for caps in dlp_regex(7).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-010", "Google API Key", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(7).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && followed_by_non_token_byte(text, m.end(), true)
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-010", "Google API Key", m.start(), m.end(), m.as_str());
                 }
             }
         }
         if text.contains("xox") {
-            for caps in dlp_regex(8).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-010", "Slack Token", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(8).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && followed_by_non_token_byte(text, m.end(), true)
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-010", "Slack Token", m.start(), m.end(), m.as_str());
                 }
             }
         }
         if text.contains("_live_") {
-            for caps in dlp_regex(9).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-010", "Stripe Live Key", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(9).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-010", "Stripe Live Key", m.start(), m.end(), m.as_str());
                 }
             }
         }
@@ -677,11 +768,12 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
             }
         }
         if text.contains("eyJ") {
-            for caps in dlp_regex(12).captures_iter(text) {
-                if let Some(m) = caps.get(1) {
-                    if !is_placeholder_or_benign(m.as_str(), false) {
-                        push_hit("CAGE-011", "JWT Token", m.start(), m.end(), m.as_str());
-                    }
+            for m in dlp_regex(12).find_iter(text) {
+                if preceded_by_non_alnum(text, m.start())
+                    && followed_by_non_token_byte(text, m.end(), true)
+                    && !is_placeholder_or_benign(m.as_str(), false)
+                {
+                    push_hit("CAGE-011", "JWT Token", m.start(), m.end(), m.as_str());
                 }
             }
         }
@@ -689,7 +781,7 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
             for caps in dlp_regex(14).captures_iter(text) {
                 if let Some(m) = caps.get(1) {
                     let pwd = m.as_str();
-                    if !is_placeholder_or_benign_min(pwd, false, 4) && !pwd.starts_with('$') {
+                    if !is_placeholder_or_benign_min(pwd, false, 4) {
                         push_hit("CAGE-012", "Database URI Credentials", m.start(), m.end(), pwd);
                     }
                 }

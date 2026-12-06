@@ -254,6 +254,8 @@ pub(super) fn evaluate_file_access_single(p: &str, cfg: &CageConfig) -> GuardVer
             ".codex/config.toml",
             ".gemini/settings.json",
             ".git/config",
+            ".git/config.worktree",
+            ".git/commondir",
             ".cage.toml",
         ];
         if guardrail_files
@@ -261,6 +263,8 @@ pub(super) fn evaluate_file_access_single(p: &str, cfg: &CageConfig) -> GuardVer
             .any(|f| matches_sensitive_file_target(&lower, f))
             || matches_sensitive_dir_target(&lower, ".config/cage")
             || matches_sensitive_dir_target(&lower, ".git/hooks")
+            || matches_sensitive_dir_target(&lower, ".git/worktrees")
+            || matches_sensitive_dir_target(&lower, ".git/modules")
         {
             return GuardVerdict {
                 decision: dec,

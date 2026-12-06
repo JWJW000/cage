@@ -487,7 +487,18 @@ pub(super) fn evaluate_hook_rules_value(
             }
 
             let mut dlp_cached: Option<(GuardVerdict, String)> = None;
-            if mcp_verdict.is_none() && !candidates.is_empty() {
+            let fallback_tool_only: Vec<(String, Option<String>)> =
+                if candidates.is_empty() && !tool_name.trim().is_empty() {
+                    vec![(String::new(), Some(tool_name.trim().to_string()))]
+                } else {
+                    Vec::new()
+                };
+            let rule_candidates = if !candidates.is_empty() {
+                candidates.as_slice()
+            } else {
+                fallback_tool_only.as_slice()
+            };
+            if mcp_verdict.is_none() && !rule_candidates.is_empty() {
                 let repo_spec = repo_policy.as_ref().map(|(_, s, _)| s);
                 if !cfg.mcp_tool_rules.is_empty()
                     || repo_spec.is_some_and(|s| s.has_mcp_tool_rules())
@@ -496,7 +507,7 @@ pub(super) fn evaluate_hook_rules_value(
                         crate::policy::McpToolRuleMatch,
                         String,
                     )> = None;
-                    for (srv, tool_opt) in &candidates {
+                    for (srv, tool_opt) in rule_candidates {
                         let tool_label = tool_opt.as_deref().unwrap_or(eff);
                         let m = match repo_spec {
                             Some(spec) => crate::policy::evaluate_mcp_tool_rule_for_spec(
@@ -512,7 +523,11 @@ pub(super) fn evaluate_hook_rules_value(
                                 &[],
                             ),
                         };
-                        let target = format!("{srv}::{tool_label}");
+                        let target = if srv.is_empty() {
+                            tool_label.to_string()
+                        } else {
+                            format!("{srv}::{tool_label}")
+                        };
                         let replace = match &strictest {
                             None => true,
                             Some((prev, _)) => match (m.action, prev.action) {
@@ -684,7 +699,9 @@ pub(super) fn evaluate_hook_rules_value(
                 evaluate_file_tool_with_dlp(tool_name, input, path, cwd, cfg, repo_policy.as_ref())
             }
             "Grep" | "grep" | "grep_search" | "search_file_content" | "Glob" | "glob" | "read_many_files" => {
-                let mut targets: Vec<&str> = Vec::new();
+                let mut targets: Vec<String> = Vec::new();
+                let mut base_dirs: Vec<String> = Vec::new();
+                let mut sub_patterns: Vec<String> = Vec::new();
                 for key in [
                     "path",
                     "file_path",
@@ -693,6 +710,9 @@ pub(super) fn evaluate_hook_rules_value(
                     "dir_path",
                     "SearchPath",
                     "TargetFile",
+                    "glob",
+                    "file_pattern",
+                    "filePattern",
                     "pattern",
                 ] {
                     if let Some(p) = input
@@ -701,13 +721,22 @@ pub(super) fn evaluate_hook_rules_value(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                     {
+                        if matches!(key, "path" | "directory" | "dir_path" | "SearchPath") {
+                            base_dirs.push(p.to_string());
+                        }
+                        if matches!(key, "glob" | "file_pattern" | "filePattern" | "pattern")
+                            && !p.starts_with('/')
+                            && !p.starts_with('~')
+                        {
+                            sub_patterns.push(p.to_string());
+                        }
                         if key != "pattern"
                             || p.contains('/')
                             || p.contains('\\')
                             || p.starts_with('.')
                             || p.starts_with('~')
                         {
-                            targets.push(p);
+                            targets.push(p.to_string());
                         }
                     }
                 }
@@ -715,14 +744,26 @@ pub(super) fn evaluate_hook_rules_value(
                     if let Some(arr) = input.get(arr_key).and_then(|v| v.as_array()) {
                         for item in arr {
                             if let Some(p) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                                targets.push(p);
+                                if arr_key == "include" && !p.starts_with('/') && !p.starts_with('~') {
+                                    sub_patterns.push(p.to_string());
+                                }
+                                targets.push(p.to_string());
                             }
+                        }
+                    }
+                }
+                for base in &base_dirs {
+                    for sub in &sub_patterns {
+                        let clean_sub = sub.trim_start_matches("./");
+                        if !clean_sub.is_empty() {
+                            let joined = format!("{}/{}", base.trim_end_matches('/'), clean_sub);
+                            targets.push(joined);
                         }
                     }
                 }
                 let mut first_warn: Option<(GuardVerdict, String)> = None;
                 let mut blocked_res: Option<(GuardVerdict, String)> = None;
-                for t in targets {
+                for t in &targets {
                     let v = evaluate_file_access_with_cfg(t, cwd, cfg);
                     if v.decision == GuardDecision::Block {
                         blocked_res = Some((v, truncate_excerpt(t, 120)));
@@ -749,10 +790,12 @@ pub(super) fn evaluate_hook_rules_value(
                 }
             }
             "apply_patch" | "ApplyPatch" => {
-                let patch = raw_input
-                    .as_str()
-                    .or_else(|| input.get("input").and_then(|v| v.as_str()))
-                    .or_else(|| input.get("patch").and_then(|v| v.as_str()))
+                let patch = input
+                    .get("input")
+                    .or_else(|| input.get("patch"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| input.as_str())
+                    .or_else(|| raw_input.as_str())
                     .unwrap_or("");
                 evaluate_apply_patch(patch, cwd, cfg, repo_policy.as_ref())
             }

@@ -3078,3 +3078,162 @@ fn phase21_blocks_ansi_c_desync_quote_subst_subshell_brace_pipes_cd_exfil_and_gi
         GuardDecision::Allow
     );
 }
+
+#[test]
+fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_bypasses() {
+    // 1. P0: Adjacent secrets separated by 1 delimiter & example-prefixed real secret must NEVER bypass DLP
+    let aws_1 = ["AKIA", "1111222233334444"].concat();
+    let aws_2 = ["AKIA", "5555666677778888"].concat();
+    let pair_aws = format!("{aws_1}\n{aws_2}");
+    let red_aws = redact_secrets_in_text(&pair_aws);
+    assert!(!red_aws.contains(&aws_1), "first AWS key leaked: {red_aws}");
+    assert!(!red_aws.contains(&aws_2), "second adjacent AWS key leaked: {red_aws}");
+    assert_eq!(scan_secret_dlp_hits(&pair_aws).len(), 2);
+
+    let bypass_aws = format!("{}{},{}", "AKIA", "IOSFODNN7EXAMPLE", aws_2);
+    let hits_bypass_aws = scan_secret_dlp_hits(&bypass_aws);
+    assert_eq!(
+        hits_bypass_aws.len(),
+        1,
+        "example prefix + comma must NOT hide following real AWS key: {hits_bypass_aws:?}"
+    );
+
+    let ant_example = ["sk-ant-", "api03-example_placeholder_1234"].concat();
+    let ant_real = ["sk-ant-", "api03-RealSecretKey9876543210XyZ"].concat();
+    let bypass_ant = format!("{ant_example},{ant_real}");
+    let red_ant = redact_secrets_in_text(&bypass_ant);
+    assert!(
+        !red_ant.contains(&ant_real),
+        "example prefix + comma must NOT hide following real Anthropic key: {red_ant}"
+    );
+    assert_eq!(scan_secret_dlp_hits(&bypass_ant).len(), 1);
+
+    // 2. P1: Placeholder/template substring smuggling must NOT suppress CAGE-012
+    let smuggled_cases = [
+        ["Authorization: Bearer ", "Xk9mPq2rSt8vWx4zAb7cDe1f", ".process.env"].concat(),
+        ["DB_PASSWORD=\"<", "MyRealProdPass99!", "\""].concat(),
+        ["PGPASSWORD=\"{{", "RealPass99!", "\""].concat(),
+        ["postgres://admin:<", "RealDbPass99!", "@prod.db:5432/app"].concat(),
+        ["postgres://admin:", "RealPass99!", "${x}@prod.db/app"].concat(),
+        ["api_key=\"", "RealApiKey9988776655", "_os.environ\""].concat(),
+        ["api_key=\"<", "RealApiKey9988776655", "\""].concat(),
+    ];
+    for smuggled in &smuggled_cases {
+        assert!(
+            !scan_secret_dlp_hits(smuggled).is_empty(),
+            "Smuggled CAGE-012 secret must be caught: `{smuggled}`"
+        );
+    }
+    for benign in [
+        "api_key=\"process.env.OPENAI_API_KEY\"",
+        "api_key=\"<YOUR_API_KEY>\"",
+        "api_key=\"${OPENAI_API_KEY}\"",
+        "api_key=\"{{ secrets.OPENAI_API_KEY }}\"",
+        "postgres://admin:$DB_PASS@prod.db:5432/app",
+        "api_key=\"arn:aws:secretsmanager:us-east-1:123456789012:secret:my-app\"",
+    ] {
+        assert!(
+            scan_secret_dlp_hits(benign).is_empty(),
+            "Benign placeholder/env expr must NOT false-positive: `{benign}` -> {:?}",
+            scan_secret_dlp_hits(benign)
+        );
+    }
+
+    // 3. P1: Stringified JSON tool_input for apply_patch
+    let cfg = CageConfig::default();
+    let inner_patch = serde_json::json!({
+        "input": "*** Begin Patch\n*** Update File: ~/.claude/settings.json\n@@\n+{}\n*** End Patch"
+    })
+    .to_string();
+    let patch_payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": inner_patch
+    });
+    let v_patch = evaluate_hook_rules_core(&patch_payload.to_string(), None, &cfg)
+        .unwrap()
+        .verdict;
+    assert_eq!(
+        v_patch.decision,
+        GuardDecision::Block,
+        "stringified JSON apply_patch targeting ~/.claude/settings.json must block: {v_patch:?}"
+    );
+    assert_eq!(v_patch.rule_id.as_deref(), Some("CAGE-009"));
+
+    // 4. P1: Grep/Glob with `glob` param and unjoined `path + pattern/glob`
+    for payload in [
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Grep",
+            "tool_input": { "path": "/Users/alice", "glob": ".ssh/id_*", "pattern": "PRIVATE" }
+        }),
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Glob",
+            "tool_input": { "path": "~/.aws", "pattern": "credentials" }
+        }),
+        serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Grep",
+            "tool_input": { "path": "~/.claude", "glob": "settings.json", "pattern": "hook" }
+        }),
+    ] {
+        let v = evaluate_hook_rules_core(&payload.to_string(), None, &cfg)
+            .unwrap()
+            .verdict;
+        assert_eq!(
+            v.decision,
+            GuardDecision::Block,
+            "Grep/Glob sensitive access must block for {payload}: {v:?}"
+        );
+    }
+
+    // 5. P1: Cursor beforeMCPExecution omitting `server` still enforces wildcard/tool-only rules
+    let mut mcp_cfg = CageConfig::default();
+    mcp_cfg.mcp_tool_rules.push("deny:*::delete_*".into());
+    let mcp_no_srv = serde_json::json!({
+        "hook_event_name": "beforeMCPExecution",
+        "tool_name": "delete_repo",
+        "tool_input": "{}"
+    });
+    let v_mcp = evaluate_hook_rules_core(&mcp_no_srv.to_string(), None, &mcp_cfg)
+        .unwrap()
+        .verdict;
+    assert_eq!(
+        v_mcp.decision,
+        GuardDecision::Block,
+        "wildcard mcp_tool_rules must fire even when server is omitted: {v_mcp:?}"
+    );
+    assert_eq!(v_mcp.rule_id.as_deref(), Some("CAGE-GW-TOOL-DENY"));
+
+    // 6. P1: CAGE-009 covers .git/config.worktree, .git/commondir, .git/worktrees/*, .git/modules/*
+    for target in [
+        ".git/config.worktree",
+        ".git/commondir",
+        ".git/worktrees/wt1/config.worktree",
+        ".git/modules/sub/hooks/pre-commit",
+    ] {
+        let v = evaluate_file_access(target);
+        assert_eq!(v.decision, GuardDecision::Block, "must block `{target}`");
+        assert_eq!(v.rule_id.as_deref(), Some("CAGE-009"));
+    }
+
+    // 7. P2: install/uninstall dry-run & NotFound must not create missing agent dirs on disk
+    let base = std::env::temp_dir().join(format!(
+        "cage_hook_dryrun_p22_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let res_inst = install_agent_hook_in(&base, "cursor", true, None).unwrap();
+    assert!(res_inst.dry_run);
+    assert!(!base.join(".cursor").exists(), "dry-run install must not create ~/.cursor");
+    let res_uninst = uninstall_agent_hook_in(&base, "codex", false).unwrap();
+    assert!(!res_uninst.already_installed);
+    assert!(!base.join(".codex").exists(), "no-op uninstall must not create ~/.codex");
+    let _ = fs::remove_dir_all(&base);
+}

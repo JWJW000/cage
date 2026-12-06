@@ -919,6 +919,46 @@ fn advance_toml_multiline_state(line: &str, in_ml_basic: &mut bool, in_ml_litera
     }
 }
 
+fn check_existing_parent_dirs_non_symlink(path: &std::path::Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    let mut cur = std::path::PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        let is_os_root_symlink = cur == std::path::Path::new("/tmp")
+            || cur == std::path::Path::new("/var")
+            || cur == std::path::Path::new("/etc");
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝经符号链接父目录操作 Agent 配置：{}",
+                        cur.display()
+                    )));
+                }
+                if !meta.is_dir() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "父路径不是目录：{}",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(CageError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn install_agent_hook_in(
     home: &std::path::Path,
     agent_id: &str,
@@ -933,7 +973,7 @@ pub(crate) fn install_agent_hook_in(
     let spec = build_agent_hook_spec(agent_id, home, &hook_command)?;
     let _hook_lock = acquire_agent_hooks_lock(home, agent_id, dry_run)?;
     let display_path = spec.path.display().to_string();
-    crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
+    check_existing_parent_dirs_non_symlink(&spec.path)?;
     if let Ok(meta) = fs::symlink_metadata(&spec.path) {
         if meta.file_type().is_symlink() {
             return Err(CageError::SafetyBlocked(format!(
@@ -1007,6 +1047,8 @@ pub(crate) fn install_agent_hook_in(
             ),
         });
     }
+
+    crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
 
     if let Ok(meta) = fs::symlink_metadata(&spec.path) {
         if meta.file_type().is_symlink() {
@@ -1095,7 +1137,7 @@ pub(crate) fn uninstall_agent_hook_in(
     let spec = build_agent_hook_spec(agent_id, home, "cage guard hook")?;
     let _hook_lock = acquire_agent_hooks_lock(home, agent_id, dry_run)?;
     let display_path = spec.path.display().to_string();
-    crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
+    check_existing_parent_dirs_non_symlink(&spec.path)?;
     match fs::symlink_metadata(&spec.path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1160,6 +1202,8 @@ pub(crate) fn uninstall_agent_hook_in(
             message: format!("安全演练：将备份配置并移除 {agent_id} 的 Cage 护栏钩子。"),
         });
     }
+
+    crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
 
     let stamp = Utc::now().format("%Y%m%d%H%M%S");
     let bak_dir = home.join(".config").join("cage").join("backups");

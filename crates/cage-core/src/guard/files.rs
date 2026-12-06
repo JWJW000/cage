@@ -412,6 +412,7 @@ pub(super) fn check_repo_protected_write(
 pub(super) fn check_target_repo_protected_write(
     raw_path: &str,
     cwd: Option<&str>,
+    cfg: &CageConfig,
     cwd_policy: Option<&(PathBuf, crate::policy::RepoPolicySpec, String)>,
 ) -> Option<GuardVerdict> {
     if let Some((root, spec, _)) = cwd_policy {
@@ -428,7 +429,15 @@ pub(super) fn check_target_repo_protected_write(
     } else {
         target_path.parent()?
     };
-    let (target_root, target_spec, _) = crate::policy::load_effective_policy_for_cwd(probe_dir)?;
+    if let Some(c) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(cwd_canon) = fs::canonicalize(c) {
+            if probe_dir == cwd_canon {
+                return None;
+            }
+        }
+    }
+    let (target_root, target_spec, _) =
+        crate::policy::load_effective_policy_for_cwd_with_cfg(probe_dir, cfg)?;
     check_repo_protected_write(raw_path, cwd, &target_root, &target_spec.protected_write_paths)
 }
 

@@ -210,7 +210,7 @@ pub(crate) fn append_tool_trace_sanitized_at(
     Ok(clean)
 }
 
-fn read_tail_utf8_nofollow(path: &Path, max_read: u64) -> Option<String> {
+fn read_tail_utf8_nofollow_with_flag(path: &Path, max_read: u64) -> Option<(String, bool)> {
     let mut open_opts = OpenOptions::new();
     open_opts.read(true);
     #[cfg(unix)]
@@ -230,14 +230,18 @@ fn read_tail_utf8_nofollow(path: &Path, max_read: u64) -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&buf);
     if skipped_partial {
-        Some(
-            text.find('\n')
-                .map(|pos| text[pos + 1..].to_string())
-                .unwrap_or_default(),
-        )
+        let trimmed = text
+            .find('\n')
+            .map(|pos| text[pos + 1..].to_string())
+            .unwrap_or_default();
+        Some((trimmed, true))
     } else {
-        Some(text.into_owned())
+        Some((text.into_owned(), false))
     }
+}
+
+fn read_tail_utf8_nofollow(path: &Path, max_read: u64) -> Option<String> {
+    read_tail_utf8_nofollow_with_flag(path, max_read).map(|(s, _)| s)
 }
 
 pub fn read_tool_traces_at(path: &Path, limit: usize) -> Vec<ToolTraceEvent> {
@@ -321,19 +325,65 @@ pub(super) fn read_scoped_traces_for_loop_check(
     window_secs: i64,
     per_partition_limit: usize,
 ) -> Vec<ToolTraceEvent> {
-    let all = read_tool_traces_at(path, 0);
-    if all.is_empty() {
+    if let Some(parent) = path.parent() {
+        if let Ok(pmeta) = fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                return Vec::new();
+            }
+        }
+    }
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
         return Vec::new();
     }
+    #[cfg(unix)]
+    let _lock = acquire_trace_lock(path, false).ok().flatten();
+
     let cutoff = Utc::now() - ChronoDuration::seconds(window_secs.max(30));
+    let mut chunk_bytes = (192 * 1024u64).min(MAX_SUMMARY_READ_BYTES);
+    let mut in_window: Vec<(usize, ToolTraceEvent)> = Vec::new();
+
+    loop {
+        let Some((raw, truncated_head)) = read_tail_utf8_nofollow_with_flag(path, chunk_bytes)
+        else {
+            return Vec::new();
+        };
+        in_window.clear();
+        let mut earliest_ts: Option<DateTime<Utc>> = None;
+        for (idx, line) in raw.lines().enumerate() {
+            let Ok(ev) = serde_json::from_str::<ToolTraceEvent>(line) else {
+                continue;
+            };
+            earliest_ts = Some(match earliest_ts {
+                Some(prev) => prev.min(ev.timestamp),
+                None => ev.timestamp,
+            });
+            if ev.timestamp >= cutoff {
+                in_window.push((idx, ev));
+            }
+        }
+        if truncated_head
+            && chunk_bytes < MAX_SUMMARY_READ_BYTES
+            && earliest_ts.is_some_and(|t| t >= cutoff)
+        {
+            chunk_bytes = chunk_bytes.saturating_mul(4).min(MAX_SUMMARY_READ_BYTES);
+            continue;
+        }
+        break;
+    }
+
+    if in_window.is_empty() {
+        return Vec::new();
+    }
+    in_window.sort_by_key(|(idx, e)| (std::cmp::Reverse(e.timestamp), std::cmp::Reverse(*idx)));
+
     let mut kept = Vec::new();
     let mut trusted_kept = 0usize;
     let mut relayed_kept = 0usize;
 
-    for e in all {
-        if e.timestamp < cutoff {
-            continue;
-        }
+    for (_, e) in in_window {
         if e.status == "reset" && e.source == "operator" {
             kept.push(e);
             continue;

@@ -18,7 +18,7 @@ pub use rules::{
     evaluate_mcp_tool_rule, evaluate_mcp_tool_rule_for_spec, evaluate_mcp_tool_rule_layers,
     parse_mcp_tool_rule, McpToolRuleAction, McpToolRuleMatch,
 };
-pub(crate) use eval::inspect_repo_policy_bytes;
+pub(crate) use eval::{inspect_repo_policy_bytes, load_effective_policy_for_cwd_with_cfg};
 pub(crate) use rules::is_hard_denied_allowed_write_path;
 
 use crate::Result;

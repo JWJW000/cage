@@ -51,6 +51,8 @@ fn scan_capped_blob_for_secrets(
     }
 }
 
+pub(super) type NameStatusEntry = (char, String, Option<String>);
+
 /// Scan staged index diff (or `base_ref...HEAD`) for leaked API keys, tokens, DB URIs,
 /// multi-line PEM private keys, and forbidden credential files.
 /// Respects inline `cage-allow-secret` opt-out comments and `.cageignore` patterns.
@@ -60,11 +62,20 @@ pub fn scan_git_diff_secrets(
     base_ref: Option<&str>,
 ) -> Result<StagedSecretsReport> {
     let root = resolve_gate_repo_root(Path::new(repo_path))?;
+    let (report, _) = scan_git_diff_secrets_resolved(&root, staged_only, base_ref)?;
+    Ok(report)
+}
+
+pub(super) fn scan_git_diff_secrets_resolved(
+    root: &Path,
+    staged_only: bool,
+    base_ref: Option<&str>,
+) -> Result<(StagedSecretsReport, Vec<NameStatusEntry>)> {
     let clean_base = base_ref.map(str::trim).filter(|s| !s.is_empty());
     if let Some(base) = clean_base {
         validate_git_base_ref(base)?;
     }
-    let ignore_patterns = load_cageignore_patterns_for_mode(&root, staged_only, clean_base);
+    let ignore_patterns = load_cageignore_patterns_for_mode(root, staged_only, clean_base);
 
     let (mode, name_status_cmds, diff_cmds): (String, Vec<Vec<String>>, Vec<Vec<String>>) =
         if let Some(base) = clean_base {
@@ -127,7 +138,7 @@ pub fn scan_git_diff_secrets(
                 ]],
             )
         } else {
-            let has_head = safe_git_cmd(&root)
+            let has_head = safe_git_cmd(root)
                 .args(["rev-parse", "--verify", "HEAD"])
                 .output()
                 .map(|o| o.status.success())
@@ -225,13 +236,14 @@ pub fn scan_git_diff_secrets(
     let mut forbidden_reported: HashSet<String> = HashSet::new();
     let mut diff_candidate_files: Vec<String> = Vec::new();
     let mut force_blob_scan: HashSet<String> = HashSet::new();
+    let mut raw_name_status_entries: Vec<NameStatusEntry> = Vec::new();
 
     let uses_worktree = !staged_only && clean_base.is_none();
     for ns_args in &name_status_cmds {
         let mut cmd = if uses_worktree {
-            crate::system::safe_git_worktree_cmd(&root)?
+            crate::system::safe_git_worktree_cmd(root)?
         } else {
-            safe_git_cmd(&root)
+            safe_git_cmd(root)
         };
         let ns_out = cmd.args(ns_args).output()?;
         if !ns_out.status.success() {
@@ -241,6 +253,7 @@ pub fn scan_git_diff_secrets(
             )));
         }
         for (st, path, old_path) in parse_name_status_z(&ns_out.stdout) {
+            raw_name_status_entries.push((st, path.clone(), old_path.clone()));
             if st == 'D' || path.is_empty() {
                 continue;
             }
@@ -282,7 +295,7 @@ pub fn scan_git_diff_secrets(
 
     let mut untracked_secret_files: Vec<String> = Vec::new();
     if uses_worktree {
-        if let Ok(st_out) = crate::system::safe_git_worktree_cmd(&root)?
+        if let Ok(st_out) = crate::system::safe_git_worktree_cmd(root)?
             .args([
                 "-c",
                 "core.quotePath=false",
@@ -332,19 +345,21 @@ pub fn scan_git_diff_secrets(
     let mut seen_file_line: HashSet<(String, usize, String)> = HashSet::new();
     let mut scanned_by_text_diff: HashSet<String> = HashSet::new();
     let mut diff_truncated = false;
-    for diff_args in &diff_cmds {
-        let (diff_bytes, truncated) =
-            run_git_diff_capped(&root, diff_args, MAX_GIT_DIFF_BYTES, uses_worktree)?;
-        if truncated {
-            diff_truncated = true;
+    if !diff_candidate_files.is_empty() {
+        for diff_args in &diff_cmds {
+            let (diff_bytes, truncated) =
+                run_git_diff_capped(root, diff_args, MAX_GIT_DIFF_BYTES, uses_worktree)?;
+            if truncated {
+                diff_truncated = true;
+            }
+            scan_diff_text_secrets_tracking(
+                &String::from_utf8_lossy(&diff_bytes),
+                &ignore_patterns,
+                &mut seen_file_line,
+                &mut findings,
+                Some(&mut scanned_by_text_diff),
+            );
         }
-        scan_diff_text_secrets_tracking(
-            &String::from_utf8_lossy(&diff_bytes),
-            &ignore_patterns,
-            &mut seen_file_line,
-            &mut findings,
-            Some(&mut scanned_by_text_diff),
-        );
     }
 
     for rel in &diff_candidate_files {
@@ -352,11 +367,11 @@ pub fn scan_git_diff_secrets(
             continue;
         }
         let blob_opt = if clean_base.is_some() {
-            read_git_blob_capped(&root, &format!("HEAD:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
+            read_git_blob_capped(root, &format!("HEAD:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
         } else if staged_only {
-            read_git_blob_capped(&root, &format!(":0:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
+            read_git_blob_capped(root, &format!(":0:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
         } else {
-            read_confined_repo_file_bytes_capped(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
+            read_confined_repo_file_bytes_capped(root, rel, MAX_UNTRACKED_SCAN_BYTES)
         };
         if let Some((bytes, truncated)) = blob_opt {
             scan_capped_blob_for_secrets(rel, &bytes, truncated, &mut seen_file_line, &mut findings);
@@ -365,20 +380,23 @@ pub fn scan_git_diff_secrets(
 
     for rel in untracked_secret_files {
         let Some((bytes, truncated)) =
-            read_confined_repo_file_bytes_capped(&root, &rel, MAX_UNTRACKED_SCAN_BYTES)
+            read_confined_repo_file_bytes_capped(root, &rel, MAX_UNTRACKED_SCAN_BYTES)
         else {
             continue;
         };
         scan_capped_blob_for_secrets(&rel, &bytes, truncated, &mut seen_file_line, &mut findings);
     }
 
-    Ok(StagedSecretsReport {
-        repo_path: root.display().to_string(),
-        mode,
-        scanned_files,
-        skipped_ignored_files,
-        findings,
-    })
+    Ok((
+        StagedSecretsReport {
+            repo_path: root.display().to_string(),
+            mode,
+            scanned_files,
+            skipped_ignored_files,
+            findings,
+        },
+        raw_name_status_entries,
+    ))
 }
 
 #[cfg(test)]

@@ -445,6 +445,31 @@ pub fn try_ingest_hook_payload_at(
     } else {
         serde_json::from_str(raw_stdin)?
     };
+    try_ingest_hook_value_at(&payload, explicit_hint, path)
+}
+
+pub(crate) fn try_ingest_hook_value(
+    payload: &Value,
+    event_hint: Option<&str>,
+    path_override: Option<&Path>,
+) -> Result<Option<AttentionEvent>> {
+    match path_override {
+        Some(p) => try_ingest_hook_value_at(payload, event_hint, p),
+        None => {
+            let Some(path) = attention_events_path() else {
+                return Ok(None);
+            };
+            try_ingest_hook_value_at(payload, event_hint, &path)
+        }
+    }
+}
+
+pub(crate) fn try_ingest_hook_value_at(
+    payload: &Value,
+    event_hint: Option<&str>,
+    path: &Path,
+) -> Result<Option<AttentionEvent>> {
+    let explicit_hint = event_hint.map(str::trim).filter(|s| !s.is_empty());
 
     let has_exec_fields = payload.get("command").is_some()
         || payload.get("tool_name").is_some()
@@ -511,8 +536,8 @@ pub fn try_ingest_hook_payload_at(
         _ => return Ok(None),
     };
 
-    let agent = infer_agent(&payload, ev_name);
-    let cwd = extract_cwd(&payload);
+    let agent = infer_agent(payload, ev_name);
+    let cwd = extract_cwd(payload);
     let project = cwd
         .as_deref()
         .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))

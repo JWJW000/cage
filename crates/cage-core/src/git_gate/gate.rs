@@ -1,6 +1,5 @@
-use super::helpers::{is_repo_trust_sensitive_path, parse_name_status_z};
+use super::helpers::is_repo_trust_sensitive_path;
 use super::ignore::{read_confined_repo_file_bytes, read_git_blob_capped};
-use super::scan::scan_git_diff_secrets;
 use super::{
     BrokenMemoryRef, PreCommitGateReport, MAX_MEMORY_DOC_SCAN_BYTES, MAX_STAGED_TRUST_BLOB_BYTES,
 };
@@ -178,7 +177,13 @@ pub(crate) fn audit_staged_repo_trust_report(
     root: &Path,
 ) -> Result<crate::skills_guard::RepoTrustReport> {
     let repo_root = super::resolve_gate_repo_root(root)?;
-    let ls_out = super::safe_git_cmd(&repo_root)
+    audit_staged_repo_trust_report_resolved(&repo_root)
+}
+
+fn audit_staged_repo_trust_report_resolved(
+    repo_root: &Path,
+) -> Result<crate::skills_guard::RepoTrustReport> {
+    let ls_out = super::safe_git_cmd(repo_root)
         .args(["ls-files", "--stage", "-z"])
         .output()?;
     if !ls_out.status.success() {
@@ -272,7 +277,7 @@ pub(crate) fn audit_staged_repo_trust_report(
         }
         let spec = entry.blob_spec();
         let Some((bytes, truncated)) =
-            read_git_blob_capped(&repo_root, &spec, MAX_STAGED_TRUST_BLOB_BYTES)
+            read_git_blob_capped(repo_root, &spec, MAX_STAGED_TRUST_BLOB_BYTES)
         else {
             extra_findings.push(RepoTrustFinding {
                 id: "TRUST-BLOB-ERR".into(),
@@ -368,8 +373,8 @@ pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn audit_staged_repo_trust(root: &Path) -> Result<Vec<RepoTrustFinding>> {
-    let report = audit_staged_repo_trust_report(root)?;
+fn audit_staged_repo_trust_resolved(repo_root: &Path) -> Result<Vec<RepoTrustFinding>> {
+    let report = audit_staged_repo_trust_report_resolved(repo_root)?;
     Ok(report
         .findings
         .into_iter()
@@ -386,28 +391,12 @@ pub fn run_pre_commit_gate(
 ) -> Result<PreCommitGateReport> {
     let t0 = std::time::Instant::now();
     let root = super::resolve_gate_repo_root(Path::new(repo_path))?;
-    let secrets = scan_git_diff_secrets(&root.display().to_string(), true, None)?;
+    let (secrets, name_status_entries) =
+        super::scan::scan_git_diff_secrets_resolved(&root, true, None)?;
 
-    let ns_out = super::safe_git_cmd(&root)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "diff",
-            "--cached",
-            "--name-status",
-            "-M",
-            "-z",
-        ])
-        .output()?;
-    if !ns_out.status.success() {
-        return Err(CageError::Command(format!(
-            "读取暂存区改动状态失败：{}",
-            String::from_utf8_lossy(&ns_out.stderr).trim()
-        )));
-    }
     let mut touches_trust_file = false;
     let mut deleted_or_renamed: Vec<String> = Vec::new();
-    for (st, new_p, old_p) in parse_name_status_z(&ns_out.stdout) {
+    for (st, new_p, old_p) in name_status_entries {
         if st != 'D' && is_repo_trust_sensitive_path(&new_p) {
             touches_trust_file = true;
         }
@@ -421,7 +410,7 @@ pub fn run_pre_commit_gate(
     }
 
     let critical_trust_findings: Vec<RepoTrustFinding> = if touches_trust_file {
-        audit_staged_repo_trust(&root)?
+        audit_staged_repo_trust_resolved(&root)?
     } else {
         Vec::new()
     };

@@ -310,7 +310,8 @@ pub fn inspect_repo_policy_with(
         )));
     }
     let raw_bytes = read_policy_file_safe(&root)?.map(|(_, b)| b);
-    inspect_repo_policy_bytes_with(project_path, raw_bytes, store_path, global_cfg)
+    let store = load_trust_store_at(store_path);
+    inspect_repo_policy_bytes_with_store(&root, raw_bytes, &store, global_cfg)
 }
 
 fn inspect_repo_policy_bytes_with(
@@ -674,9 +675,37 @@ pub(super) fn merge_tightening_only(
 /// nested tightenings so an empty, broken, or symlinked nested `.cage.toml` can never disable repo root.
 pub fn load_effective_policy_for_cwd(cwd: &Path) -> Option<(PathBuf, RepoPolicySpec, String)> {
     let roots = collect_policy_roots_outermost_first(cwd);
+    if roots.is_empty() {
+        return None;
+    }
+    let cfg = load_config();
+    load_effective_policy_from_roots(roots, &cfg)
+}
+
+pub(crate) fn load_effective_policy_for_cwd_with_cfg(
+    cwd: &Path,
+    cfg: &CageConfig,
+) -> Option<(PathBuf, RepoPolicySpec, String)> {
+    let roots = collect_policy_roots_outermost_first(cwd);
+    if roots.is_empty() {
+        return None;
+    }
+    load_effective_policy_from_roots(roots, cfg)
+}
+
+fn load_effective_policy_from_roots(
+    roots: Vec<PathBuf>,
+    cfg: &CageConfig,
+) -> Option<(PathBuf, RepoPolicySpec, String)> {
+    let store = default_trusted_policies_path()
+        .map(|p| load_trust_store_at(&p))
+        .unwrap_or_default();
     let mut primary: Option<(PathBuf, RepoPolicySpec, String)> = None;
     for (idx, r) in roots.into_iter().enumerate() {
-        match inspect_repo_policy(&r.display().to_string()) {
+        let rep = read_policy_file_safe(&r).and_then(|opt| {
+            inspect_repo_policy_bytes_with_store(&r, opt.map(|(_, b)| b), &store, cfg)
+        });
+        match rep {
             Ok(rep) if rep.exists && rep.parse_error.is_none() => match primary {
                 None => primary = Some((r, rep.effective_policy, rep.trust_state)),
                 Some((ref base_root, ref mut base_eff, _)) => {

@@ -252,7 +252,15 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 if buf.trim().is_empty() {
                     process::exit(0);
                 }
-                let ev_name = extract_hook_event_name(&buf, None);
+                let maybe_perm = buf.contains("PermissionRequest")
+                    || buf.contains("permission_request")
+                    || buf.contains("approval_wait")
+                    || buf.contains("permissionrequest");
+                let ev_name = if maybe_perm {
+                    extract_hook_event_name(&buf, None)
+                } else {
+                    None
+                };
                 if let Some(ref ev) = ev_name {
                     if is_permission_request_event(ev) {
                         match evaluate_permission_request_hook(&buf, true) {
@@ -1136,6 +1144,7 @@ fn read_hook_stdin_bounded() -> std::result::Result<String, String> {
     let mut raw = Vec::new();
     let cap = (MAX_HOOK_STDIN_BYTES as u64).saturating_add(1);
     io::stdin()
+        .lock()
         .take(cap)
         .read_to_end(&mut raw)
         .map_err(|e| format!("读取 hook stdin 失败: {e}"))?;

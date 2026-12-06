@@ -270,6 +270,19 @@ pub fn active_loop_alert_for_pretool_at(
     tool: &str,
     args_fp: &str,
 ) -> Option<LoopAlert> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    if meta
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|elapsed| elapsed.as_secs() > 305)
+    {
+        return None;
+    }
+
     let clean_cwd = cwd.map(|c| sanitize_excerpt(c, 160));
     let clean_agent = sanitize_excerpt(agent, 48);
     let clean_srv = sanitize_excerpt(server, 64);

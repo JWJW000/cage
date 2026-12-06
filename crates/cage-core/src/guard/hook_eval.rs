@@ -51,7 +51,7 @@ pub(super) fn evaluate_apply_patch(
             if v.decision == GuardDecision::Block {
                 return (v, truncate_excerpt(path, 120));
             }
-            if let Some(pv) = check_target_repo_protected_write(path, cwd, repo_policy) {
+            if let Some(pv) = check_target_repo_protected_write(path, cwd, cfg, repo_policy) {
                 return (pv, truncate_excerpt(path, 120));
             }
             if v.decision == GuardDecision::Warn && first_warn.is_none() {
@@ -183,7 +183,7 @@ pub(super) fn evaluate_file_tool_with_dlp(
 
     let is_write_tool = !matches!(tool_name, "Read" | "read_file");
     if is_write_tool {
-        if let Some(pv) = check_target_repo_protected_write(path, cwd, repo_policy) {
+        if let Some(pv) = check_target_repo_protected_write(path, cwd, cfg, repo_policy) {
             return (pv, truncate_excerpt(path, 120));
         }
     }
@@ -368,7 +368,6 @@ pub fn evaluate_hook_payload_with_event(
 }
 
 pub(super) struct HookRuleEval {
-    payload: Value,
     effective_tool: String,
     is_cursor_hook: bool,
     effective_event_name: String,
@@ -376,17 +375,31 @@ pub(super) struct HookRuleEval {
     raw_excerpt: String,
 }
 
+fn parse_hook_stdin_value(raw_stdin: &str, event_hint: Option<&str>) -> Result<Value> {
+    if raw_stdin.trim().is_empty() && event_hint.is_some() {
+        Ok(json!({}))
+    } else {
+        Ok(serde_json::from_str(raw_stdin)?)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn evaluate_hook_rules_core(
     raw_stdin: &str,
     event_hint: Option<&str>,
     cfg: &CageConfig,
 ) -> Result<HookRuleEval> {
-    let payload: Value = if raw_stdin.trim().is_empty() && event_hint.is_some() {
-        json!({})
-    } else {
-        serde_json::from_str(raw_stdin)?
-    };
-    let cwd_owned = crate::trace::extract_hook_cwd(&payload);
+    let payload = parse_hook_stdin_value(raw_stdin, event_hint)?;
+    Ok(evaluate_hook_rules_value(&payload, event_hint, cfg, true))
+}
+
+pub(super) fn evaluate_hook_rules_value(
+    payload: &Value,
+    event_hint: Option<&str>,
+    cfg: &CageConfig,
+    need_excerpt_on_allow: bool,
+) -> HookRuleEval {
+    let cwd_owned = crate::trace::extract_hook_cwd(payload);
     let cwd = cwd_owned.as_deref();
     let tool_name = payload
         .get("tool_name")
@@ -406,7 +419,8 @@ pub(super) fn evaluate_hook_rules_core(
             Some("beforeShellExecution" | "beforeMCPExecution" | "stop")
         );
     let effective_event_name = hook_event_name.unwrap_or("PreToolUse").to_string();
-    let repo_policy = cwd.and_then(|c| crate::policy::load_effective_policy_for_cwd(Path::new(c)));
+    let repo_policy =
+        cwd.and_then(|c| crate::policy::load_effective_policy_for_cwd_with_cfg(Path::new(c), cfg));
 
     let (effective_tool, mut verdict, raw_excerpt) = if is_cursor_shell {
         let cmd = payload.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -439,7 +453,7 @@ pub(super) fn evaluate_hook_rules_core(
             } else {
                 tool_name
             };
-            let candidates = mcp_server_tool_candidates(eff, &payload, input);
+            let candidates = mcp_server_tool_candidates(eff, payload, input);
             let mut mcp_verdict: Option<(GuardVerdict, String)> = None;
 
             if let Some((_, ref spec, _)) = repo_policy {
@@ -882,7 +896,7 @@ pub(super) fn evaluate_hook_rules_core(
                 .unwrap_or_default()
         };
         let (trace_srv, trace_tool) =
-            crate::trace::extract_hook_server_and_tool(&payload, &effective_tool, is_cursor_shell);
+            crate::trace::extract_hook_server_and_tool(payload, &effective_tool, is_cursor_shell);
         let args_fp = crate::trace::fingerprint_text(&input_for_fp);
         let trace_override = std::env::var_os("CAGE_TOOL_TRACE_FILE").map(PathBuf::from);
         let loop_hit = match trace_override.as_deref() {
@@ -925,34 +939,37 @@ pub(super) fn evaluate_hook_rules_core(
         }
     }
 
-    let redacted_raw = redact_secrets_in_text(&raw_excerpt);
-    let safe_source = if verdict.decision != GuardDecision::Allow
-        && raw_excerpt.contains(['\'', '"', '\\'])
-    {
-        let norm = normalize_shell_words(&redacted_raw);
-        let red_norm = redact_secrets_in_text(&norm);
-        if red_norm != norm {
-            red_norm
+    let safe_excerpt = if verdict.decision != GuardDecision::Allow || need_excerpt_on_allow {
+        let redacted_raw = redact_secrets_in_text(&raw_excerpt);
+        let safe_source = if verdict.decision != GuardDecision::Allow
+            && raw_excerpt.contains(['\'', '"', '\\'])
+        {
+            let norm = normalize_shell_words(&redacted_raw);
+            let red_norm = redact_secrets_in_text(&norm);
+            if red_norm != norm {
+                red_norm
+            } else {
+                redacted_raw
+            }
         } else {
             redacted_raw
-        }
+        };
+        truncate_excerpt(&safe_source, 120)
     } else {
-        redacted_raw
+        String::new()
     };
-    let safe_excerpt = truncate_excerpt(&safe_source, 120);
     verdict.matched_excerpt = verdict
         .matched_excerpt
         .take()
         .map(|s| redact_secrets_in_text(&s));
 
-    Ok(HookRuleEval {
-        payload,
+    HookRuleEval {
         effective_tool,
         is_cursor_hook,
         effective_event_name,
         verdict,
         raw_excerpt: safe_excerpt,
-    })
+    }
 }
 
 pub(crate) fn evaluate_hook_payload_with_event_in(
@@ -961,19 +978,16 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
     log_events: bool,
     attn_path: Option<&std::path::Path>,
 ) -> Result<(bool, Option<String>, GuardVerdict)> {
-    let has_exec_fields = serde_json::from_str::<serde_json::Value>(raw_stdin)
-        .ok()
-        .is_some_and(|v| {
-            v.get("command").is_some()
-                || v.get("tool_name").is_some()
-                || v.get("tool").is_some()
-                || v.get("tool_input").is_some()
-                || v.get("arguments").is_some()
-        });
+    let payload = parse_hook_stdin_value(raw_stdin, event_hint)?;
+    let has_exec_fields = payload.get("command").is_some()
+        || payload.get("tool_name").is_some()
+        || payload.get("tool").is_some()
+        || payload.get("tool_input").is_some()
+        || payload.get("arguments").is_some();
 
     let cfg = load_config();
     let pre_eval = if has_exec_fields {
-        Some(evaluate_hook_rules_core(raw_stdin, event_hint, &cfg)?)
+        Some(evaluate_hook_rules_value(&payload, event_hint, &cfg, false))
     } else {
         None
     };
@@ -984,12 +998,15 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
         .as_ref()
         .is_some_and(|e| e.verdict.decision == GuardDecision::Block);
 
-    if !force_block {
-        let attn_event = match attn_path {
-            Some(p) => crate::attention::try_ingest_hook_payload_at(raw_stdin, event_hint, p)?,
-            None => crate::attention::try_ingest_hook_payload(raw_stdin, event_hint)?,
-        };
-        if let Some(ev) = attn_event {
+    let skip_attention = pre_eval.as_ref().is_some_and(|e| {
+        matches!(
+            e.effective_event_name.to_ascii_lowercase().as_str(),
+            "pretooluse" | "beforetool" | "beforeshellexecution" | "beforemcpexecution"
+        )
+    });
+
+    if !force_block && !skip_attention {
+        if let Some(ev) = crate::attention::try_ingest_hook_value(&payload, event_hint, attn_path)? {
             return Ok((
                 false,
                 None,
@@ -1005,7 +1022,7 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
 
     let eval = match pre_eval {
         Some(e) => e,
-        None => evaluate_hook_rules_core(raw_stdin, event_hint, &cfg)?,
+        None => evaluate_hook_rules_value(&payload, event_hint, &cfg, false),
     };
     let verdict = eval.verdict;
     let effective_tool = eval.effective_tool;
@@ -1015,12 +1032,11 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
 
     if log_events {
         let auto_mode = cfg.auto_checkpoint_mode.trim().to_ascii_lowercase();
-        let hook_cwd = eval
-            .payload
+        let hook_cwd = payload
             .get("cwd")
             .and_then(|v| v.as_str())
             .or_else(|| {
-                eval.payload
+                payload
                     .get("workspace_roots")
                     .and_then(|v| v.as_array())
                     .and_then(|a| a.first())
@@ -1129,7 +1145,8 @@ pub(crate) fn evaluate_permission_request_hook_in(
     attn_path: Option<&Path>,
     guard_log_path: Option<&Path>,
 ) -> Result<(bool, Option<String>, GuardVerdict)> {
-    let eval = evaluate_hook_rules_core(raw_stdin, Some("PermissionRequest"), cfg)?;
+    let payload = parse_hook_stdin_value(raw_stdin, Some("PermissionRequest"))?;
+    let eval = evaluate_hook_rules_value(&payload, Some("PermissionRequest"), cfg, true);
     let verdict = eval.verdict;
     let effective_tool = eval.effective_tool;
     let safe_excerpt = eval.raw_excerpt;
@@ -1177,13 +1194,11 @@ pub(crate) fn evaluate_permission_request_hook_in(
 
     if cfg.interactive_approval {
         let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
-        let cwd = eval
-            .payload
+        let cwd = payload
             .get("cwd")
             .and_then(|v| v.as_str())
             .map(redact_secrets_in_text);
-        let project = eval
-            .payload
+        let project = payload
             .get("cwd")
             .and_then(|v| v.as_str())
             .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
@@ -1191,8 +1206,7 @@ pub(crate) fn evaluate_permission_request_hook_in(
             .filter(|s| !s.is_empty())
             .map(redact_secrets_in_text)
             .unwrap_or_else(|| "Workspace".to_string());
-        let agent = eval
-            .payload
+        let agent = payload
             .get("agent")
             .and_then(|v| v.as_str())
             .map(str::trim)
@@ -1201,7 +1215,7 @@ pub(crate) fn evaluate_permission_request_hook_in(
             .unwrap_or_else(|| "Claude Code".to_string());
         let tool_name = redact_secrets_in_text(&effective_tool);
         let summary = redact_secrets_in_text(&if safe_excerpt.is_empty() {
-            eval.payload
+            payload
                 .get("message")
                 .and_then(|v| v.as_str())
                 .map(redact_secrets_in_text)
@@ -1309,11 +1323,6 @@ pub(crate) fn evaluate_permission_request_hook_in(
         }
     }
 
-    let _ = match attn_path {
-        Some(p) => {
-            crate::attention::try_ingest_hook_payload_at(raw_stdin, Some("PermissionRequest"), p)
-        }
-        None => crate::attention::try_ingest_hook_payload(raw_stdin, Some("PermissionRequest")),
-    };
+    let _ = crate::attention::try_ingest_hook_value(&payload, Some("PermissionRequest"), attn_path);
     Ok((false, None, verdict))
 }

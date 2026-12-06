@@ -1208,7 +1208,12 @@ pub(super) fn evaluate_command_with_ctx(
         }
     }
 
-    for cand in [trimmed, shell_norm.as_str()] {
+    let dlp_cands: &[&str] = if shell_norm == trimmed {
+        &[trimmed]
+    } else {
+        &[trimmed, shell_norm.as_str()]
+    };
+    for &cand in dlp_cands {
         if let Some(dlp_verdict) = evaluate_secret_dlp_with_cfg(cand, cfg) {
             if dlp_verdict.decision == GuardDecision::Block {
                 return dlp_verdict;
@@ -1229,9 +1234,7 @@ pub(super) fn evaluate_command_with_ctx(
             GuardDecision::Block
         };
         if let Ok(re) = Regex::new(&cr.pattern) {
-            let matched = [trimmed, shell_norm.as_str()]
-                .iter()
-                .find_map(|cand| re.find(cand));
+            let matched = dlp_cands.iter().find_map(|&cand| re.find(cand));
             if let Some(m) = matched {
                 if dec == GuardDecision::Warn && in_trusted {
                     continue;

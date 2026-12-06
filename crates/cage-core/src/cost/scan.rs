@@ -624,11 +624,23 @@ where
 }
 
 pub(super) fn confined_cost_sqlite_db(scan: &CostScanPaths, db_path: &Path) -> Option<PathBuf> {
+    let canon_home = scan
+        .home_dir
+        .as_deref()
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    confined_cost_sqlite_db_with_home(scan, canon_home.as_deref(), db_path)
+}
+
+fn confined_cost_sqlite_db_with_home(
+    scan: &CostScanPaths,
+    canon_home: Option<&Path>,
+    db_path: &Path,
+) -> Option<PathBuf> {
     if let Some(home) = scan.home_dir.as_deref() {
-        let canon_home = std::fs::canonicalize(home).ok()?;
+        let ch = canon_home?;
         let canon_db = crate::system::confined_non_symlink_under(home, db_path, false)
-            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, db_path, false))?;
-        if !crate::system::sqlite_sidecars_safe(&canon_db, &canon_home) {
+            .or_else(|| crate::system::confined_non_symlink_under(ch, db_path, false))?;
+        if !crate::system::sqlite_sidecars_safe(&canon_db, ch) {
             return None;
         }
         Some(canon_db)
@@ -647,10 +659,22 @@ pub(super) fn confined_cost_sqlite_db(scan: &CostScanPaths, db_path: &Path) -> O
 }
 
 pub(super) fn confined_cost_dir(scan: &CostScanPaths, dir: &Path) -> Option<PathBuf> {
+    let canon_home = scan
+        .home_dir
+        .as_deref()
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    confined_cost_dir_with_home(scan, canon_home.as_deref(), dir)
+}
+
+fn confined_cost_dir_with_home(
+    scan: &CostScanPaths,
+    canon_home: Option<&Path>,
+    dir: &Path,
+) -> Option<PathBuf> {
     if let Some(home) = scan.home_dir.as_deref() {
-        let canon_home = std::fs::canonicalize(home).ok()?;
+        let ch = canon_home?;
         crate::system::confined_non_symlink_under(home, dir, true)
-            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, dir, true))
+            .or_else(|| crate::system::confined_non_symlink_under(ch, dir, true))
     } else {
         let meta = std::fs::symlink_metadata(dir).ok()?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -660,11 +684,15 @@ pub(super) fn confined_cost_dir(scan: &CostScanPaths, dir: &Path) -> Option<Path
     }
 }
 
-pub(super) fn confined_cost_file(scan: &CostScanPaths, file_path: &Path) -> Option<PathBuf> {
+fn confined_cost_file_with_home(
+    scan: &CostScanPaths,
+    canon_home: Option<&Path>,
+    file_path: &Path,
+) -> Option<PathBuf> {
     if let Some(home) = scan.home_dir.as_deref() {
-        let canon_home = std::fs::canonicalize(home).ok()?;
+        let ch = canon_home?;
         crate::system::confined_non_symlink_under(home, file_path, false)
-            .or_else(|| crate::system::confined_non_symlink_under(&canon_home, file_path, false))
+            .or_else(|| crate::system::confined_non_symlink_under(ch, file_path, false))
     } else {
         let meta = std::fs::symlink_metadata(file_path).ok()?;
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -679,6 +707,11 @@ pub(crate) fn load_events_from_scan_with_cache(
     use_cache: bool,
 ) -> (Vec<UsageEvent>, usize) {
     let cache = JSONL_EVENT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let canon_home_owned = scan
+        .home_dir
+        .as_deref()
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    let canon_home = canon_home_owned.as_deref();
 
     // Overlap independent agent cost sources in parallel, then assemble in deterministic
     // slot order (1..=17) before the stable timestamp sort so output is bit-for-bit deterministic.
@@ -699,7 +732,7 @@ pub(crate) fn load_events_from_scan_with_cache(
             let mut out = Vec::new();
             let mut n = 0usize;
             if let Some(dir) = scan.claude_dir.as_deref() {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     let mut claude_paths = Vec::new();
                     for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
@@ -722,7 +755,7 @@ pub(crate) fn load_events_from_scan_with_cache(
             let mut out = Vec::new();
             let mut n = 0usize;
             if let Some(dir) = scan.codex_dir.as_deref() {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     let mut codex_paths = Vec::new();
                     for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
@@ -744,7 +777,7 @@ pub(crate) fn load_events_from_scan_with_cache(
         let h_omp = s.spawn(move || {
             let mut omp_paths = Vec::new();
             for dir in &scan.omp_dirs {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
                         if !entry.file_type().is_symlink()
@@ -766,7 +799,7 @@ pub(crate) fn load_events_from_scan_with_cache(
             let mut out = Vec::new();
             let mut n = 0usize;
             for db_path in &scan.alma_dbs {
-                if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
+                if let Some(canon_db) = confined_cost_sqlite_db_with_home(scan, canon_home, db_path) {
                     n += 1;
                     let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
                     out.extend(maybe_cached_parse_file_checked(
@@ -789,7 +822,7 @@ pub(crate) fn load_events_from_scan_with_cache(
                 (scan.cue_dir.as_deref(), "Cue"),
             ] {
                 if let Some(dir) = opt_dir {
-                    if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                    if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                         for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                             let p = entry.path();
                             if !entry.file_type().is_symlink()
@@ -807,7 +840,7 @@ pub(crate) fn load_events_from_scan_with_cache(
                 }
             }
             if let Some(dir) = scan.zcode_dir.as_deref() {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     let mut paths = Vec::new();
                     for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(2).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
@@ -824,7 +857,7 @@ pub(crate) fn load_events_from_scan_with_cache(
                 }
             }
             if let Some(dir) = scan.workbuddy_dir.as_deref() {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     let mut paths = Vec::new();
                     for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
@@ -842,7 +875,7 @@ pub(crate) fn load_events_from_scan_with_cache(
                 }
             }
             if let Some(dir) = scan.openmausbot_dir.as_deref() {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     if let Ok(rd) = std::fs::read_dir(&canon_dir) {
                         let mut paths = Vec::new();
                         for entry in rd.flatten() {
@@ -865,7 +898,7 @@ pub(crate) fn load_events_from_scan_with_cache(
             let mut out = Vec::new();
             let mut n = 0usize;
             if let Some(db_path) = scan.opencode_db.as_deref() {
-                if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
+                if let Some(canon_db) = confined_cost_sqlite_db_with_home(scan, canon_home, db_path) {
                     n += 1;
                     let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
                     out.extend(maybe_cached_parse_file_checked(
@@ -878,7 +911,7 @@ pub(crate) fn load_events_from_scan_with_cache(
                 }
             }
             if let Some(dir) = scan.opencode_legacy_dir.as_deref() {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     let mut paths = Vec::new();
                     for entry in WalkDir::new(&canon_dir).follow_links(false).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
@@ -901,7 +934,7 @@ pub(crate) fn load_events_from_scan_with_cache(
             let mut out = Vec::new();
             let mut n = 0usize;
             if let Some(dir) = scan.gemini_dir.as_deref() {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     let mut gemini_paths = Vec::new();
                     for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(4).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
@@ -923,31 +956,81 @@ pub(crate) fn load_events_from_scan_with_cache(
 
         let h_cursor = s.spawn(move || {
             let mut out = Vec::new();
-            let mut n = 0usize;
-            let mut seen_cursor_bubbles: HashSet<String> = HashSet::new();
-            for db_path in &scan.cursor_dbs {
-                if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
-                    n += 1;
-                    let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
-                    let parsed = maybe_cached_parse_file_checked(
-                        cache,
-                        use_cache,
-                        &canon_db,
-                        Some(&wal),
-                        parse_cursor_sqlite,
-                    );
-                    for ev in parsed {
-                        if let Some(bid) = ev.dedup_id.as_ref() {
-                            if !seen_cursor_bubbles.insert(bid.clone()) {
-                                continue;
+            let valid_dbs: Vec<PathBuf> = scan
+                .cursor_dbs
+                .iter()
+                .filter_map(|p| confined_cost_sqlite_db_with_home(scan, canon_home, p))
+                .collect();
+            let mut n = valid_dbs.len();
+            let per_db_events: Vec<Vec<UsageEvent>> = if valid_dbs.len() >= 2 {
+                let workers = std::thread::available_parallelism()
+                    .map(|w| w.get().clamp(2, 4))
+                    .unwrap_or(2)
+                    .min(valid_dbs.len());
+                let next_idx = AtomicUsize::new(0);
+                let db_slice = valid_dbs.as_slice();
+                let next_ref = &next_idx;
+                let mut results: Vec<Vec<UsageEvent>> = vec![Vec::new(); valid_dbs.len()];
+                let slot_mutexes: Vec<Mutex<Vec<UsageEvent>>> = (0..valid_dbs.len())
+                    .map(|_| Mutex::new(Vec::new()))
+                    .collect();
+                let slots_ref = &slot_mutexes;
+                std::thread::scope(|s2| {
+                    for _ in 0..workers {
+                        s2.spawn(move || loop {
+                            let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if idx >= db_slice.len() {
+                                break;
                             }
-                        }
-                        out.push(ev);
+                            let canon_db = &db_slice[idx];
+                            let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
+                            let parsed = maybe_cached_parse_file_checked(
+                                cache,
+                                use_cache,
+                                canon_db,
+                                Some(&wal),
+                                parse_cursor_sqlite,
+                            );
+                            if let Ok(mut slot) = slots_ref[idx].lock() {
+                                *slot = parsed;
+                            }
+                        });
                     }
+                });
+                for (i, slot) in slot_mutexes.into_iter().enumerate() {
+                    if let Ok(v) = slot.into_inner() {
+                        results[i] = v;
+                    }
+                }
+                results
+            } else {
+                valid_dbs
+                    .iter()
+                    .map(|canon_db| {
+                        let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
+                        maybe_cached_parse_file_checked(
+                            cache,
+                            use_cache,
+                            canon_db,
+                            Some(&wal),
+                            parse_cursor_sqlite,
+                        )
+                    })
+                    .collect()
+            };
+            let mut seen_cursor_bubbles: HashSet<String> = HashSet::new();
+            for parsed in per_db_events {
+                for ev in parsed {
+                    if let Some(bid) = ev.dedup_id.as_ref() {
+                        if !seen_cursor_bubbles.insert(bid.clone()) {
+                            continue;
+                        }
+                    }
+                    out.push(ev);
                 }
             }
             for dir in &scan.cursor_log_dirs {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(3).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
                         if !entry.file_type().is_symlink()
@@ -979,12 +1062,12 @@ pub(crate) fn load_events_from_scan_with_cache(
             let mut out = Vec::new();
             let mut n = 0usize;
             for tasks_dir in &scan.cline_task_dirs {
-                if let Some(canon_tasks_dir) = confined_cost_dir(scan, tasks_dir) {
+                if let Some(canon_tasks_dir) = confined_cost_dir_with_home(scan, canon_home, tasks_dir) {
                     parse_cline_like_tasks_dir(&canon_tasks_dir, "Cline", &mut out, &mut n, cache, use_cache);
                 }
             }
             for tasks_dir in &scan.roo_task_dirs {
-                if let Some(canon_tasks_dir) = confined_cost_dir(scan, tasks_dir) {
+                if let Some(canon_tasks_dir) = confined_cost_dir_with_home(scan, canon_home, tasks_dir) {
                     parse_cline_like_tasks_dir(&canon_tasks_dir, "Roo Code", &mut out, &mut n, cache, use_cache);
                 }
             }
@@ -1006,7 +1089,7 @@ pub(crate) fn load_events_from_scan_with_cache(
                 }
             }
             for dir in &scan.aider_log_dirs {
-                if let Some(canon_dir) = confined_cost_dir(scan, dir) {
+                if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
                     for entry in WalkDir::new(&canon_dir).follow_links(false).max_depth(3).into_iter().filter_map(|e| e.ok()) {
                         let p = entry.path();
                         if !entry.file_type().is_symlink() && entry.file_type().is_file() {
@@ -1036,7 +1119,7 @@ pub(crate) fn load_events_from_scan_with_cache(
 
         let h_magpie = s.spawn(move || -> Option<Vec<UsageEvent>> {
             let mp_path = scan.magpie_usage.as_deref()?;
-            let canon_mp = confined_cost_file(scan, mp_path)?;
+            let canon_mp = confined_cost_file_with_home(scan, canon_home, mp_path)?;
             Some(maybe_cached_parse_file(
                 cache,
                 use_cache,

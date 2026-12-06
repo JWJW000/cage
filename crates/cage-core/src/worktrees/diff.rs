@@ -195,6 +195,63 @@ fn count_patch_add_del(patch: &str) -> (usize, usize) {
     (add, del)
 }
 
+fn split_batched_git_diff(raw_diff: &str) -> (HashMap<String, String>, Option<String>) {
+    let mut sections: HashMap<String, String> = HashMap::new();
+    let mut cur_buf = String::new();
+    let mut cur_path: Option<String> = None;
+    let mut last_path: Option<String> = None;
+    let mut in_hunk = false;
+
+    let flush = |sections: &mut HashMap<String, String>,
+                 cur_buf: &mut String,
+                 cur_path: &mut Option<String>,
+                 last_path: &mut Option<String>| {
+        if let Some(p) = cur_path.take() {
+            let chunk = std::mem::take(cur_buf);
+            *last_path = Some(p.clone());
+            sections.entry(p).or_default().push_str(&chunk);
+        } else {
+            cur_buf.clear();
+        }
+    };
+
+    for line in raw_diff.split_inclusive('\n') {
+        if line.starts_with("diff --git ") {
+            flush(&mut sections, &mut cur_buf, &mut cur_path, &mut last_path);
+            in_hunk = false;
+            cur_buf.push_str(line);
+            continue;
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if !in_hunk {
+            if trimmed.starts_with("@@ ") {
+                in_hunk = true;
+            } else if let Some(rest) = trimmed.strip_prefix("+++ b/") {
+                cur_path = Some(rest.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("rename to ") {
+                cur_path = Some(rest.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("--- a/") {
+                if cur_path.is_none() {
+                    cur_path = Some(rest.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("Binary files ") {
+                if let Some(body) = rest.strip_suffix(" differ") {
+                    if let Some((left, right)) = body.split_once(" and ") {
+                        if let Some(p) = right.strip_prefix("b/") {
+                            cur_path = Some(p.to_string());
+                        } else if let Some(p) = left.strip_prefix("a/") {
+                            cur_path = Some(p.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        cur_buf.push_str(line);
+    }
+    flush(&mut sections, &mut cur_buf, &mut cur_path, &mut last_path);
+    (sections, last_path)
+}
+
 pub fn inspect_worktree_diff(
     worktree_path: &str,
     base_ref: Option<&str>,
@@ -331,11 +388,16 @@ pub fn inspect_worktree_diff(
     let mut truncated_total = false;
 
     const MAX_PER_FILE_DIFF_STDOUT: usize = MAX_DIFF_FILE_BYTES * 4;
+    const MAX_BATCH_DIFF_STDOUT: usize = MAX_DIFF_TOTAL_BYTES * 4;
     let run_file_diff = |extra_args: &[&str], rel_path: &str, label: &str| -> Result<(String, bool)> {
         let mut cmd = git_safe_cmd(&wt_canon);
         cmd.args([
             "-c",
             "core.quotePath=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
+            "-c",
+            "diff.noprefix=false",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -348,12 +410,54 @@ pub fn inspect_worktree_diff(
             crate::system::run_cmd_stdout_capped(&mut cmd, MAX_PER_FILE_DIFF_STDOUT, label)?;
         Ok((String::from_utf8_lossy(&bytes).into_owned(), capped))
     };
-    for (status, rel_path) in tracked_entries.into_iter().take(MAX_DIFF_FILES) {
+
+    let target_tracked: Vec<(String, String)> =
+        tracked_entries.into_iter().take(MAX_DIFF_FILES).collect();
+
+    let (mut batched_patches, batch_truncated, batch_last_path) =
+        if (validated_base.is_some() || has_head) && target_tracked.len() > 1 {
+            let mut cmd = git_safe_cmd(&wt_canon);
+            cmd.args([
+                "-c",
+                "core.quotePath=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "-c",
+                "diff.noprefix=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                eff_base.as_str(),
+                "--",
+            ]);
+            for (_, rp) in &target_tracked {
+                cmd.arg(rp);
+            }
+            match crate::system::run_cmd_stdout_capped(&mut cmd, MAX_BATCH_DIFF_STDOUT, "git diff") {
+                Ok((bytes, capped)) => {
+                    let (map, last_p) = split_batched_git_diff(&String::from_utf8_lossy(&bytes));
+                    (map, capped, last_p)
+                }
+                Err(_) => (HashMap::new(), true, None),
+            }
+        } else {
+            (HashMap::new(), false, None)
+        };
+
+    for (status, rel_path) in target_tracked {
         if total_bytes >= MAX_DIFF_TOTAL_BYTES {
             truncated_total = true;
             break;
         }
-        let (raw_patch, stdout_capped) = if validated_base.is_some() || has_head {
+        let is_truncated_tail =
+            batch_truncated && batch_last_path.as_deref() == Some(rel_path.as_str());
+        let (raw_patch, stdout_capped) = if let Some(chunk) =
+            (!is_truncated_tail).then(|| batched_patches.remove(&rel_path)).flatten()
+        {
+            (chunk, false)
+        } else if validated_base.is_some() || has_head {
             run_file_diff(&[eff_base.as_str()], &rel_path, "git diff")?
         } else {
             let (mut combined, c1) = run_file_diff(&["--cached"], &rel_path, "git diff --cached")?;
@@ -484,12 +588,36 @@ pub fn inspect_worktree_diff(
         truncated_total = true;
     }
 
-    let mut secret_scan = crate::git_gate::scan_working_tree_secrets(
-        &wt_canon,
-        validated_base.as_deref(),
-        &changed_paths,
-        &untracked_files,
-    )?;
+    let (secret_scan_res, mut diff_impact) = std::thread::scope(|s| {
+        let wt_canon_ref = &wt_canon;
+        let base_ref_opt = validated_base.as_deref();
+        let changed_ref = &changed_paths;
+        let untracked_ref = &untracked_files;
+        let wt_str_ref = &wt_str;
+        let h_sec = s.spawn(move || {
+            crate::git_gate::scan_working_tree_secrets(
+                wt_canon_ref,
+                base_ref_opt,
+                changed_ref,
+                untracked_ref,
+            )
+        });
+        let h_imp = s.spawn(move || {
+            crate::memory_graph::analyze_git_diff_impact_with_options(
+                wt_str_ref,
+                base_ref_opt,
+                false,
+            )
+            .ok()
+        });
+        (
+            h_sec
+                .join()
+                .unwrap_or_else(|_| Err(CageError::Command("密钥扫描线程异常".into()))),
+            h_imp.join().unwrap_or(None),
+        )
+    });
+    let mut secret_scan = secret_scan_res?;
     secret_scan.repo_path = crate::guard::redact_secrets_in_text(&secret_scan.repo_path);
     secret_scan.mode = crate::guard::redact_secrets_in_text(&secret_scan.mode);
     for finding in &mut secret_scan.findings {
@@ -497,12 +625,6 @@ pub fn inspect_worktree_diff(
         finding.masked_preview = crate::guard::redact_secrets_in_text(&finding.masked_preview);
     }
 
-    let mut diff_impact = crate::memory_graph::analyze_git_diff_impact_with_options(
-        &wt_str,
-        validated_base.as_deref(),
-        false,
-    )
-    .ok();
     if let Some(ref mut impact) = diff_impact {
         impact.project_path = crate::guard::redact_secrets_in_text(&impact.project_path);
         impact.base_ref = crate::guard::redact_secrets_in_text(&impact.base_ref);

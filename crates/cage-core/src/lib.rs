@@ -254,7 +254,7 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
                 cleaner::scan_caches_cached(std::time::Duration::from_secs(120))
             }
         });
-        let h_rules = s.spawn(guard::list_guard_rules);
+        let h_rules = s.spawn(move || guard::list_guard_rules_with_cfg(cfg_ref));
         let h_events = s.spawn(|| guard::read_guard_events(30));
         let h_apps = s.spawn(system::detect_installed_apps_cached);
         let h_auto = s.spawn(system::autostart_status_cached);
@@ -329,16 +329,50 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
             )
         });
 
-        // Branch B: cost + hooks -> budget cache + MCP overview -> local agents discovery
+        // Branch B: overlap cost windows with hooks + MCP overview + local agent discovery,
+        // then recompute MCP monthly cost estimate from the real 30d turns count in O(N) memory.
         let h_cost_branch = s.spawn(move || {
-            let (cost_tuple, agent_hooks) = std::thread::scope(|s2| {
-                let h_cost = s2.spawn(move || cost::analyze_cost_windows(cfg_ref));
-                let h_hooks = s2.spawn(guard::list_agent_hooks);
-                (
-                    h_cost.join().unwrap_or_else(|_| cost::analyze_cost_windows(cfg_ref)),
-                    h_hooks.join().unwrap_or_default(),
-                )
-            });
+            let (cost_tuple, (agent_hooks, mut mcp_overview, detected_agents)) =
+                std::thread::scope(|s2| {
+                    let h_cost = s2.spawn(move || cost::analyze_cost_windows(cfg_ref));
+                    let h_mcp_agents = s2.spawn(move || {
+                        let (agent_hooks, mcp_overview) = std::thread::scope(|s3| {
+                            let h_hooks = s3.spawn(guard::list_agent_hooks);
+                            let h_mcp = s3.spawn(move || {
+                                mcp::get_mcp_overview_with_turns(Some(400), Some(cfg_ref))
+                            });
+                            (
+                                h_hooks.join().unwrap_or_default(),
+                                h_mcp.join().unwrap_or_else(|_| {
+                                    mcp::get_mcp_overview_with_turns(Some(400), Some(cfg_ref))
+                                }),
+                            )
+                        });
+                        let detected_agents = agents::discover_local_agents_with(
+                            &mcp_overview.servers,
+                            &agent_hooks,
+                        );
+                        (agent_hooks, mcp_overview, detected_agents)
+                    });
+                    (
+                        h_cost
+                            .join()
+                            .unwrap_or_else(|_| cost::analyze_cost_windows(cfg_ref)),
+                        h_mcp_agents.join().unwrap_or_else(|_| {
+                            let hooks = guard::list_agent_hooks();
+                            let mcp_ov =
+                                mcp::get_mcp_overview_with_turns(Some(400), Some(cfg_ref));
+                            let det =
+                                agents::discover_local_agents_with(&mcp_ov.servers, &hooks);
+                            (hooks, mcp_ov, det)
+                        }),
+                    )
+                });
+            mcp::recompute_mcp_overview_monthly_cost(
+                &mut mcp_overview,
+                cost_tuple.2.total.turns,
+                cfg_ref,
+            );
             guard::write_budget_cache_snapshot_full(
                 cost_tuple.0.total.cost_usd,
                 if cost_tuple.3.active {
@@ -348,10 +382,6 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
                 },
                 cost_tuple.2.total.cost_usd,
             );
-            let mcp_overview =
-                mcp::get_mcp_overview_with_turns(Some(cost_tuple.2.total.turns), Some(cfg_ref));
-            let detected_agents =
-                agents::discover_local_agents_with(&mcp_overview.servers, &agent_hooks);
             (cost_tuple, agent_hooks, mcp_overview, detected_agents)
         });
 

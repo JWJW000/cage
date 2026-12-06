@@ -308,23 +308,6 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         .or_else(|| read_regular_file_capped(&cwd.join(".gitignore"), 256 * 1024))
         .unwrap_or_default();
     let in_git_repo = repo_root.is_some();
-    let tracked_files: std::collections::HashSet<String> = repo_root
-        .as_deref()
-        .and_then(|r| {
-            crate::system::safe_git_cmd(r)
-                .args(["ls-files", "-z"])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .map(|o| {
-                    o.stdout
-                        .split(|b| *b == 0)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| String::from_utf8_lossy(s).into_owned())
-                        .collect()
-                })
-        })
-        .unwrap_or_default();
 
     let skip_dirs = [
         ".git",
@@ -357,7 +340,16 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         skip_secret_scan: bool,
     }
 
+    struct PendingGitSensitiveFile {
+        path: PathBuf,
+        file_name: String,
+        rel_path: String,
+        is_env: bool,
+        is_key_file: bool,
+    }
+
     let mut candidates: Vec<ScannableCandidate> = Vec::new();
+    let mut pending_git_sensitive: Vec<PendingGitSensitiveFile> = Vec::new();
     let base_cwd = std::env::current_dir().ok();
     let abs_cwd = resolve_abs_path_with_base(cwd, base_cwd.as_deref());
     let rel_base = repo_root.as_deref().unwrap_or(&abs_cwd);
@@ -367,7 +359,6 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             continue;
         }
         let path = entry.path();
-        let abs_path = resolve_abs_path_with_base(path, base_cwd.as_deref());
         let file_name = entry.file_name().to_string_lossy().into_owned();
         let lower_name = file_name.to_ascii_lowercase();
         let is_env = (lower_name == ".env" || lower_name.starts_with(".env."))
@@ -379,57 +370,18 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             .unwrap_or_default();
         let is_key_file = matches!(ext.as_str(), "pem" | "key");
 
-        let rel_path_opt = in_git_repo.then(|| {
-            normalize_rel_posix_path(&abs_path, rel_base)
-                .unwrap_or_else(|| abs_path.to_string_lossy().replace('\\', "/"))
-        });
-        let is_tracked = rel_path_opt
-            .as_deref()
-            .is_some_and(|r| tracked_files.contains(r));
-
-        let mut env_gitignored = false;
-        if is_env && in_git_repo {
-            let rel_path = rel_path_opt.as_deref().unwrap_or("");
-            if !is_tracked && is_path_gitignored(&gitignore_content, rel_path, &file_name) {
-                env_gitignored = true;
-            } else {
-                findings.push(AuditFinding {
-                    id: "AUD-ENV-01".into(),
-                    category: "代码仓库".into(),
-                    severity: Severity::Critical,
-                    title: if is_tracked {
-                        format!("Git 仓库中的 {file_name} 已被 Git 跟踪")
-                    } else {
-                        format!("Git 仓库中的 {file_name} 未加入 .gitignore")
-                    },
-                    target: path.display().to_string(),
-                    detail: "AI 编程 Agent 执行 `git add .` 时极易将环境变量密钥意外提交到代码仓库。".into(),
-                    remediation: if is_tracked {
-                        "运行 `git rm --cached` 解除跟踪并将 `.env` / `.env.*` 加入 .gitignore，随后轮换密钥。".into()
-                    } else {
-                        "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into()
-                    },
-                });
-            }
-        }
-
-        if is_key_file && in_git_repo {
-            let rel_path = rel_path_opt.as_deref().unwrap_or("");
-            if is_tracked || !is_path_gitignored(&gitignore_content, rel_path, &file_name) {
-                findings.push(AuditFinding {
-                    id: "AUD-KEY-01".into(),
-                    category: "代码仓库".into(),
-                    severity: Severity::High,
-                    title: if is_tracked {
-                        format!("Git 仓库中的密钥文件 {file_name} 已被 Git 跟踪")
-                    } else {
-                        format!("Git 仓库中的密钥文件 {file_name} 未加入 .gitignore")
-                    },
-                    target: path.display().to_string(),
-                    detail: "私钥或证书文件未受 .gitignore 保护，存在意外提交至代码仓库的风险。".into(),
-                    remediation: "将 `*.pem` 与 `*.key` 追加至 .gitignore。".into(),
-                });
-            }
+        if in_git_repo && (is_env || is_key_file) {
+            let abs_path = resolve_abs_path_with_base(path, base_cwd.as_deref());
+            let rel_path = normalize_rel_posix_path(&abs_path, rel_base)
+                .unwrap_or_else(|| abs_path.to_string_lossy().replace('\\', "/"));
+            pending_git_sensitive.push(PendingGitSensitiveFile {
+                path: path.to_path_buf(),
+                file_name,
+                rel_path,
+                is_env,
+                is_key_file,
+            });
+            continue;
         }
 
         let is_scannable = is_env
@@ -445,16 +397,90 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         if !is_scannable {
             continue;
         }
-        if env_gitignored && !is_key_file {
-            continue;
-        }
 
         candidates.push(ScannableCandidate {
             path: path.to_path_buf(),
             file_name,
             is_key_file,
-            skip_secret_scan: env_gitignored,
+            skip_secret_scan: false,
         });
+    }
+
+    if !pending_git_sensitive.is_empty() {
+        let tracked_files: std::collections::HashSet<String> = repo_root
+            .as_deref()
+            .and_then(|r| {
+                let mut cmd = crate::system::safe_git_cmd(r);
+                cmd.args(["ls-files", "-z", "--"]);
+                for item in &pending_git_sensitive {
+                    cmd.arg(&item.rel_path);
+                }
+                cmd.output().ok().filter(|o| o.status.success()).map(|o| {
+                    o.stdout
+                        .split(|b| *b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+
+        for item in pending_git_sensitive {
+            let is_tracked = tracked_files.contains(&item.rel_path);
+            let mut env_gitignored = false;
+            if item.is_env {
+                if !is_tracked
+                    && is_path_gitignored(&gitignore_content, &item.rel_path, &item.file_name)
+                {
+                    env_gitignored = true;
+                } else {
+                    findings.push(AuditFinding {
+                        id: "AUD-ENV-01".into(),
+                        category: "代码仓库".into(),
+                        severity: Severity::Critical,
+                        title: if is_tracked {
+                            format!("Git 仓库中的 {} 已被 Git 跟踪", item.file_name)
+                        } else {
+                            format!("Git 仓库中的 {} 未加入 .gitignore", item.file_name)
+                        },
+                        target: item.path.display().to_string(),
+                        detail: "AI 编程 Agent 执行 `git add .` 时极易将环境变量密钥意外提交到代码仓库。".into(),
+                        remediation: if is_tracked {
+                            "运行 `git rm --cached` 解除跟踪并将 `.env` / `.env.*` 加入 .gitignore，随后轮换密钥。".into()
+                        } else {
+                            "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into()
+                        },
+                    });
+                }
+            }
+            if item.is_key_file
+                && (is_tracked
+                    || !is_path_gitignored(&gitignore_content, &item.rel_path, &item.file_name))
+            {
+                findings.push(AuditFinding {
+                    id: "AUD-KEY-01".into(),
+                    category: "代码仓库".into(),
+                    severity: Severity::High,
+                    title: if is_tracked {
+                        format!("Git 仓库中的密钥文件 {} 已被 Git 跟踪", item.file_name)
+                    } else {
+                        format!("Git 仓库中的密钥文件 {} 未加入 .gitignore", item.file_name)
+                    },
+                    target: item.path.display().to_string(),
+                    detail: "私钥或证书文件未受 .gitignore 保护，存在意外提交至代码仓库的风险。".into(),
+                    remediation: "将 `*.pem` 与 `*.key` 追加至 .gitignore。".into(),
+                });
+            }
+            if env_gitignored && !item.is_key_file {
+                continue;
+            }
+            candidates.push(ScannableCandidate {
+                path: item.path,
+                file_name: item.file_name,
+                is_key_file: item.is_key_file,
+                skip_secret_scan: env_gitignored,
+            });
+        }
     }
 
     let scan_one = |cand: &ScannableCandidate| -> Vec<AuditFinding> {

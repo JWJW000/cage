@@ -1091,3 +1091,26 @@ pub fn get_mcp_overview_with_turns(
     }
 }
 
+pub(crate) fn recompute_mcp_overview_monthly_cost(
+    overview: &mut McpOverview,
+    monthly_turns_raw: u64,
+    cfg: &crate::config::CageConfig,
+) {
+    let monthly_turns = if monthly_turns_raw >= 20 {
+        monthly_turns_raw as f64
+    } else {
+        400.0
+    };
+    let eff_factor = if overview.tool_search_enabled { 0.30 } else { 1.0 };
+    let per_million_usd = if cfg.disable_cache_discount { 3.0 } else { 0.82 };
+    for s in &mut overview.servers {
+        if s.enabled {
+            s.monthly_usd_est =
+                ((s.estimated_tokens as f64 * eff_factor) * monthly_turns / 1_000_000.0)
+                    * per_million_usd;
+        }
+    }
+    overview.monthly_overhead_usd =
+        ((overview.effective_tokens as f64) * monthly_turns / 1_000_000.0) * per_million_usd;
+}
+

@@ -494,16 +494,14 @@ pub(super) fn measure_worktree_bloat_bytes(wt_dir: &Path) -> u64 {
     total
 }
 
-/// Match a session or port path to the LONGEST matching worktree root (handles nested `.claude/worktrees/<wt>`).
-pub(super) fn longest_matching_worktree_idx(target_path: &str, wt_roots: &[PathBuf]) -> Option<usize> {
-    let trimmed = target_path.trim();
-    if trimmed.is_empty() || trimmed == "unknown" {
-        return None;
-    }
-    let canon = canonical_path_buf(Path::new(trimmed));
+/// Match a pre-canonicalized path to the LONGEST matching worktree root (handles nested `.claude/worktrees/<wt>`).
+pub(super) fn longest_matching_worktree_idx_canon(
+    canon: &Path,
+    wt_roots: &[PathBuf],
+) -> Option<usize> {
     let mut best: Option<(usize, usize)> = None;
     for (idx, root) in wt_roots.iter().enumerate() {
-        if canon == *root || canon.starts_with(root) {
+        if canon == root || canon.starts_with(root) {
             let depth = root.as_os_str().len();
             if best.is_none_or(|(_, best_len)| depth > best_len) {
                 best = Some((idx, depth));

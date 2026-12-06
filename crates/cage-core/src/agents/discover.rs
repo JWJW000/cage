@@ -25,12 +25,13 @@ pub fn discover_local_agents_with(
     };
 
     let running_procs = collect_running_processes();
+    let cli_search_dirs = default_cli_search_dirs(&home);
 
     let mut agents = Vec::new();
 
     for spec in AGENT_SPECS {
         let app_path = find_app_bundle(&home, spec.app_names);
-        let bin_path = find_cli_binary(&home, spec.cli_bins);
+        let bin_path = find_cli_binary_in(&cli_search_dirs, spec.cli_bins);
         let config_dir = spec
             .config_rel_dirs
             .iter()
@@ -201,10 +202,9 @@ pub(super) fn default_cli_search_dirs(home: &Path) -> Vec<PathBuf> {
     search_dirs
 }
 
-fn find_cli_binary(home: &Path, bins: &[&str]) -> Option<PathBuf> {
-    let search_dirs = default_cli_search_dirs(home);
+fn find_cli_binary_in(search_dirs: &[PathBuf], bins: &[&str]) -> Option<PathBuf> {
     for bin in bins {
-        for d in &search_dirs {
+        for d in search_dirs {
             let cand = d.join(bin);
             if let Ok(meta) = fs::symlink_metadata(&cand) {
                 if is_cli_binary_entry(&cand, &meta) {

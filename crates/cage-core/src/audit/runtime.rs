@@ -276,7 +276,55 @@ pub(crate) fn detect_telemetry_host(endpoint: &str) -> Option<&'static str> {
     None
 }
 
+fn has_likely_local_docker_daemon() -> bool {
+    if std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("DOCKER_CONTEXT").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    for sock in ["/var/run/docker.sock", "/run/docker.sock"] {
+        if Path::new(sock).exists() {
+            return true;
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".docker/run/docker.sock",
+            ".orbstack/run/docker.sock",
+            ".colima/default/docker.sock",
+            ".rd/docker.sock",
+            ".lima",
+        ] {
+            if home.join(rel).exists() {
+                return true;
+            }
+        }
+        let docker_cfg = home.join(".docker/config.json");
+        if let Some(raw) = super::read_regular_file_capped(&docker_cfg, 64 * 1024) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if val
+                    .get("currentContext")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|c| !c.is_empty() && c != "default")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
+    if !has_likely_local_docker_daemon() {
+        return DockerSummary {
+            available: false,
+            running_containers: 0,
+            stopped_containers: 0,
+            containers: vec![],
+        };
+    }
     let (ok, stdout_bytes, _) = match run_command_bounded_timeout(
         "docker",
         &[

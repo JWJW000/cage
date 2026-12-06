@@ -48,8 +48,8 @@ struct RepoScanOutcome {
 fn inspect_single_repo_worktrees(
     common_dir: PathBuf,
     sample_dir: PathBuf,
-    sessions: &[LiveAgentSession],
-    ports: &[PortEntry],
+    sessions: &[(Option<PathBuf>, &LiveAgentSession)],
+    ports: &[(Option<PathBuf>, &PortEntry)],
     include_bloat: bool,
     now: DateTime<Utc>,
 ) -> Option<RepoScanOutcome> {
@@ -73,8 +73,11 @@ fn inspect_single_repo_worktrees(
     let wt_roots: Vec<PathBuf> = porcelain.iter().map(|w| w.path.clone()).collect();
 
     let mut sessions_by_wt: HashMap<usize, Vec<WorktreeSessionBadge>> = HashMap::new();
-    for s in sessions {
-        if let Some(idx) = longest_matching_worktree_idx(&s.project_path, &wt_roots) {
+    for (canon_opt, s) in sessions {
+        let Some(canon) = canon_opt.as_deref() else {
+            continue;
+        };
+        if let Some(idx) = longest_matching_worktree_idx_canon(canon, &wt_roots) {
             sessions_by_wt
                 .entry(idx)
                 .or_default()
@@ -90,16 +93,17 @@ fn inspect_single_repo_worktrees(
         }
     }
     let mut ports_by_wt: HashMap<usize, Vec<WorktreePortBadge>> = HashMap::new();
-    for p in ports {
-        if let Some(ref c) = p.cwd {
-            if let Some(idx) = longest_matching_worktree_idx(c, &wt_roots) {
-                ports_by_wt.entry(idx).or_default().push(WorktreePortBadge {
-                    port: p.port,
-                    framework: p.framework.clone(),
-                    pid: p.pid,
-                    memory_bytes: p.memory_bytes,
-                });
-            }
+    for (canon_opt, p) in ports {
+        let Some(canon) = canon_opt.as_deref() else {
+            continue;
+        };
+        if let Some(idx) = longest_matching_worktree_idx_canon(canon, &wt_roots) {
+            ports_by_wt.entry(idx).or_default().push(WorktreePortBadge {
+                port: p.port,
+                framework: p.framework.clone(),
+                pid: p.pid,
+                memory_bytes: p.memory_bytes,
+            });
         }
     }
 
@@ -428,6 +432,29 @@ pub(crate) fn scan_worktrees_from_inputs(
         }
     }
 
+    let canon_sessions: Vec<(Option<PathBuf>, &LiveAgentSession)> = sessions
+        .iter()
+        .map(|s| {
+            let trimmed = s.project_path.trim();
+            let canon = (!trimmed.is_empty() && trimmed != "unknown")
+                .then(|| canonical_path_buf(Path::new(trimmed)));
+            (canon, s)
+        })
+        .collect();
+    let canon_ports: Vec<(Option<PathBuf>, &PortEntry)> = ports
+        .iter()
+        .map(|p| {
+            let canon = p.cwd.as_deref().and_then(|c| {
+                let trimmed = c.trim();
+                (!trimmed.is_empty() && trimmed != "unknown")
+                    .then(|| canonical_path_buf(Path::new(trimmed)))
+            });
+            (canon, p)
+        })
+        .collect();
+    let canon_sessions_ref = &canon_sessions;
+    let canon_ports_ref = &canon_ports;
+
     let repo_list: Vec<(PathBuf, PathBuf)> = unique_repos.into_iter().collect();
     let outcomes: Vec<RepoScanOutcome> = if repo_list.len() <= 1 {
         repo_list
@@ -436,8 +463,8 @@ pub(crate) fn scan_worktrees_from_inputs(
                 inspect_single_repo_worktrees(
                     common_dir,
                     sample_dir,
-                    sessions,
-                    ports,
+                    canon_sessions_ref,
+                    canon_ports_ref,
                     include_bloat,
                     now,
                 )
@@ -459,8 +486,8 @@ pub(crate) fn scan_worktrees_from_inputs(
                             if let Some(outcome) = inspect_single_repo_worktrees(
                                 common_dir.clone(),
                                 sample_dir.clone(),
-                                sessions,
-                                ports,
+                                canon_sessions_ref,
+                                canon_ports_ref,
                                 include_bloat,
                                 now,
                             ) {
@@ -557,15 +584,47 @@ pub fn prune_worktree(
             .map(|p| vec![p.to_path_buf()])
             .unwrap_or_default()
     };
-    let report = scan_worktrees(&extra_roots, false);
     let target_str = target.display().to_string();
     let raw_str = raw_target.display().to_string();
+    let find_in_report = |rep: &WorktreeRadarReport| {
+        rep.repos.iter().find_map(|repo| {
+            repo.worktrees
+                .iter()
+                .find(|w| w.path == target_str || w.path == raw_str)
+                .map(|w| (repo.main_worktree_path.clone(), w.clone()))
+        })
+    };
 
-    let found = report.repos.iter().find_map(|repo| {
-        repo.worktrees
-            .iter()
-            .find(|w| w.path == target_str || w.path == raw_str)
-            .map(|w| (repo.main_worktree_path.clone(), w.clone()))
+    // Fast scoped path: when target (or its parent) belongs to a single Git repo, inspect ONLY that repo
+    // instead of scanning every repository across the workstation.
+    let scoped_found = if !extra_roots.is_empty()
+        && extra_roots.iter().any(|r| git_common_dir(r).is_some())
+    {
+        let (sessions_rep, ports) = std::thread::scope(|s| {
+            let h_sess = s.spawn(|| scan_live_sessions_cached(90, Duration::from_secs(10)));
+            let h_ports = s.spawn(|| scan_ports(true).unwrap_or_default());
+            (
+                h_sess
+                    .join()
+                    .unwrap_or_else(|_| scan_live_sessions_cached(90, Duration::from_secs(10))),
+                h_ports.join().unwrap_or_default(),
+            )
+        });
+        let scoped_report = scan_worktrees_from_inputs(
+            &extra_roots,
+            &sessions_rep.sessions,
+            &ports,
+            false,
+            Utc::now(),
+        );
+        find_in_report(&scoped_report)
+    } else {
+        None
+    };
+
+    let found = scoped_found.or_else(|| {
+        let report = scan_worktrees(&extra_roots, false);
+        find_in_report(&report)
     });
 
     let Some((main_path, wt)) = found else {

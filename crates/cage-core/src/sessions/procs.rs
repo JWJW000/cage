@@ -379,20 +379,20 @@ pub(crate) fn classify_running_agent_argv(
 
 pub(super) fn scan_running_agent_procs() -> Vec<RunningAgentProc> {
     let mut sys = System::new();
-    let mut refresh = ProcessRefreshKind::nothing()
+    // Phase 1: enumerate process cmd/exe/user only (avoids per-PID `with_cwd` vnode syscalls on ~500 host procs).
+    let mut phase1 = ProcessRefreshKind::nothing()
         .with_cmd(UpdateKind::Always)
-        .with_cwd(UpdateKind::Always)
-        .with_exe(UpdateKind::Always)
-        .with_memory();
+        .with_exe(UpdateKind::Always);
     #[cfg(unix)]
     {
-        refresh = refresh.with_user(UpdateKind::Always);
+        phase1 = phase1.with_user(UpdateKind::Always);
     }
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, phase1);
     let my_pid = std::process::id();
     #[cfg(unix)]
     let current_uid = unsafe { libc::geteuid() };
-    let mut out = Vec::new();
+
+    let mut matched: Vec<(Pid, &'static str, &'static str)> = Vec::new();
     for (pid, proc_) in sys.processes() {
         let pid_u32 = pid.as_u32();
         if pid_u32 == my_pid {
@@ -412,16 +412,34 @@ pub(super) fn scan_running_agent_procs() -> Vec<RunningAgentProc> {
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        let Some((agent_id, agent_name)) =
+        if let Some((agent_id, agent_name)) =
             classify_running_agent_argv(&name, &argv, proc_.exe())
-        else {
+        {
+            matched.push((*pid, agent_id, agent_name));
+        }
+    }
+
+    if matched.is_empty() {
+        return Vec::new();
+    }
+
+    // Phase 2: fetch cwd & memory ONLY for the handful of matched coding-agent PIDs.
+    let pids: Vec<Pid> = matched.iter().map(|(p, _, _)| *p).collect();
+    let phase2 = ProcessRefreshKind::nothing()
+        .with_cwd(UpdateKind::Always)
+        .with_memory();
+    sys.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), false, phase2);
+
+    let mut out = Vec::with_capacity(matched.len());
+    for (pid, agent_id, agent_name) in matched {
+        let Some(proc_) = sys.process(pid) else {
             continue;
         };
         let cwd = proc_.cwd().map(|p| p.display().to_string());
         out.push(RunningAgentProc {
             agent_id: agent_id.into(),
             agent_name: agent_name.into(),
-            pid: pid_u32,
+            pid: pid.as_u32(),
             cwd,
             memory_bytes: proc_.memory(),
             uptime_secs: proc_.run_time(),

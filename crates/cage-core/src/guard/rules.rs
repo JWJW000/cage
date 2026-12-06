@@ -167,6 +167,10 @@ pub(super) fn effective_decision(rule_id: &str, default: GuardDecision, override
 
 pub fn list_guard_rules() -> Vec<GuardRuleInfo> {
     let cfg = load_config();
+    list_guard_rules_with_cfg(&cfg)
+}
+
+pub(crate) fn list_guard_rules_with_cfg(cfg: &CageConfig) -> Vec<GuardRuleInfo> {
     let mut out = Vec::new();
 
     for r in COMMAND_RULES {

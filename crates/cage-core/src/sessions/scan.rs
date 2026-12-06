@@ -34,35 +34,56 @@ fn normalize_match_path(raw: &str) -> PathBuf {
     }
 }
 
-pub(super) fn path_matches(a: &str, b: &str) -> bool {
-    let na = a.trim().trim_end_matches('/');
-    let nb = b.trim().trim_end_matches('/');
-    if na.is_empty() || nb.is_empty() || na == "unknown" || nb == "unknown" {
-        return false;
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NormalizedPathKey {
+    Absolute(PathBuf),
+    Relative(String),
+}
+
+fn build_match_path_key(raw: &str) -> Option<NormalizedPathKey> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "unknown" {
+        return None;
     }
-    let pa = Path::new(na);
-    let pb = Path::new(nb);
-    if pa.is_absolute() != pb.is_absolute() {
-        return false;
-    }
-    if pa.is_absolute() {
-        normalize_match_path(na) == normalize_match_path(nb)
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        Some(NormalizedPathKey::Absolute(normalize_match_path(trimmed)))
     } else if cfg!(target_os = "macos") {
-        na.eq_ignore_ascii_case(nb)
+        Some(NormalizedPathKey::Relative(trimmed.to_ascii_lowercase()))
     } else {
-        na == nb
+        Some(NormalizedPathKey::Relative(trimmed.to_string()))
     }
+}
+
+#[cfg(test)]
+pub(super) fn path_matches(a: &str, b: &str) -> bool {
+    match (build_match_path_key(a), build_match_path_key(b)) {
+        (Some(ka), Some(kb)) => ka == kb,
+        _ => false,
+    }
+}
+
+fn scan_live_sessions_fresh(clamped: u64) -> LiveSessionsReport {
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    let now = Utc::now();
+    let (procs, attn, file_sessions) = std::thread::scope(|s| {
+        let h_procs = s.spawn(scan_running_agent_procs);
+        let h_attn = s.spawn(|| read_attention_events(50));
+        let h_files = s.spawn(|| collect_file_sessions(&home, now, clamped));
+        (
+            h_procs.join().unwrap_or_default(),
+            h_attn.join().unwrap_or_default(),
+            h_files.join().unwrap_or_default(),
+        )
+    });
+    assemble_live_sessions(now, clamped, file_sessions, &procs, &attn)
 }
 
 /// Scan active, waiting, stalled, and recent local coding-agent sessions across Claude Code,
 /// Codex CLI, OpenCode, Cursor, Gemini CLI, and Aider.
 pub fn scan_live_sessions(max_age_mins: u64) -> LiveSessionsReport {
     let clamped = max_age_mins.clamp(5, 1440);
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    let now = Utc::now();
-    let procs = scan_running_agent_procs();
-    let attn = read_attention_events(50);
-    let report = scan_live_sessions_in(&home, now, clamped, &procs, &attn);
+    let report = scan_live_sessions_fresh(clamped);
     LIVE_SESSIONS_REPORT_CACHE.store((clamped, report.clone()));
     report
 }
@@ -71,11 +92,7 @@ pub fn scan_live_sessions(max_age_mins: u64) -> LiveSessionsReport {
 pub fn scan_live_sessions_cached(max_age_mins: u64, ttl: Duration) -> LiveSessionsReport {
     let clamped = max_age_mins.clamp(5, 1440);
     let cached = LIVE_SESSIONS_REPORT_CACHE.get_or_load(ttl, false, || {
-        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let now = Utc::now();
-        let procs = scan_running_agent_procs();
-        let attn = read_attention_events(50);
-        (clamped, scan_live_sessions_in(&home, now, clamped, &procs, &attn))
+        (clamped, scan_live_sessions_fresh(clamped))
     });
     if cached.0 != clamped {
         return scan_live_sessions(clamped);
@@ -83,6 +100,49 @@ pub fn scan_live_sessions_cached(max_age_mins: u64, ttl: Duration) -> LiveSessio
     cached.1.clone()
 }
 
+fn collect_file_sessions(
+    home: &Path,
+    now: DateTime<Utc>,
+    max_age_mins: u64,
+) -> Vec<LiveAgentSession> {
+    let cutoff = now - chrono::Duration::minutes(max_age_mins as i64);
+    let cfg = load_config();
+    let cfg_ref = &cfg;
+    let (claude_sessions, codex_sessions, opencode_sessions) = std::thread::scope(|s| {
+        let h_claude = s.spawn(move || {
+            let mut out = Vec::new();
+            for (p, mt) in collect_recent_jsonl_files(home, ".claude/projects", cutoff, 2) {
+                if let Some(sess) = parse_claude_session_file(&p, mt, now, cfg_ref) {
+                    out.push(sess);
+                }
+            }
+            out
+        });
+        let h_codex = s.spawn(move || {
+            let mut out = Vec::new();
+            for (p, mt) in collect_recent_jsonl_files(home, ".codex/sessions", cutoff, 4) {
+                if let Some(sess) = parse_codex_session_file(&p, mt, now, cfg_ref) {
+                    out.push(sess);
+                }
+            }
+            out
+        });
+        let h_oc = s.spawn(move || scan_opencode_recent_sessions(home, cutoff, now));
+        (
+            h_claude.join().unwrap_or_default(),
+            h_codex.join().unwrap_or_default(),
+            h_oc.join().unwrap_or_default(),
+        )
+    });
+    let mut sessions =
+        Vec::with_capacity(claude_sessions.len() + codex_sessions.len() + opencode_sessions.len());
+    sessions.extend(claude_sessions);
+    sessions.extend(codex_sessions);
+    sessions.extend(opencode_sessions);
+    sessions
+}
+
+#[cfg(test)]
 pub(crate) fn scan_live_sessions_in(
     home: &Path,
     now: DateTime<Utc>,
@@ -90,34 +150,37 @@ pub(crate) fn scan_live_sessions_in(
     procs: &[RunningAgentProc],
     attn: &[AttentionEvent],
 ) -> LiveSessionsReport {
+    let file_sessions = collect_file_sessions(home, now, max_age_mins);
+    assemble_live_sessions(now, max_age_mins, file_sessions, procs, attn)
+}
+
+fn assemble_live_sessions(
+    now: DateTime<Utc>,
+    max_age_mins: u64,
+    mut sessions: Vec<LiveAgentSession>,
+    procs: &[RunningAgentProc],
+    attn: &[AttentionEvent],
+) -> LiveSessionsReport {
     let cutoff = now - chrono::Duration::minutes(max_age_mins as i64);
-    let cfg = load_config();
-    let mut sessions: Vec<LiveAgentSession> = Vec::new();
 
-    for (p, mt) in collect_recent_jsonl_files(home, ".claude/projects", cutoff, 2) {
-        if let Some(s) = parse_claude_session_file(&p, mt, now, &cfg) {
-            sessions.push(s);
-        }
-    }
-
-    for (p, mt) in collect_recent_jsonl_files(home, ".codex/sessions", cutoff, 4) {
-        if let Some(s) = parse_codex_session_file(&p, mt, now, &cfg) {
-            sessions.push(s);
-        }
-    }
-
-    sessions.extend(scan_opencode_recent_sessions(home, cutoff, now));
+    let proc_keys: Vec<Option<NormalizedPathKey>> = procs
+        .iter()
+        .map(|pr| pr.cwd.as_deref().and_then(build_match_path_key))
+        .collect();
+    let mut session_keys: Vec<Option<NormalizedPathKey>> = sessions
+        .iter()
+        .map(|s| build_match_path_key(&s.project_path))
+        .collect();
 
     let mut matched_proc_pids: HashMap<u32, bool> = HashMap::new();
-    for s in &mut sessions {
-        if let Some(p) = procs.iter().find(|pr| {
+    for (s_idx, s) in sessions.iter_mut().enumerate() {
+        let Some(ref s_key) = session_keys[s_idx] else {
+            continue;
+        };
+        if let Some((_, p)) = procs.iter().enumerate().find(|(p_idx, pr)| {
             !matched_proc_pids.contains_key(&pr.pid)
                 && pr.agent_id == s.agent_id
-                && pr
-                    .cwd
-                    .as_deref()
-                    .map(|c| path_matches(c, &s.project_path))
-                    .unwrap_or(false)
+                && proc_keys[*p_idx].as_ref() == Some(s_key)
         }) {
             s.pid = Some(p.pid);
             s.memory_bytes = p.memory_bytes;
@@ -128,11 +191,12 @@ pub(crate) fn scan_live_sessions_in(
         }
     }
 
-    for pr in procs {
+    for (p_idx, pr) in procs.iter().enumerate() {
         if matched_proc_pids.contains_key(&pr.pid) {
             continue;
         }
         let cwd = pr.cwd.clone().unwrap_or_else(|| "unknown".into());
+        session_keys.push(proc_keys[p_idx].clone());
         sessions.push(LiveAgentSession {
             id: format!("proc:{}:{}", pr.agent_id, pr.pid),
             agent_id: pr.agent_id.clone(),
@@ -172,12 +236,13 @@ pub(crate) fn scan_live_sessions_in(
     for ev in &unacked_approvals {
         let ev_agent = ev.agent.to_ascii_lowercase();
         let ev_cwd = ev.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        let ev_key = ev_cwd.and_then(build_match_path_key);
         let mut matched = false;
         for (idx, s) in sessions.iter_mut().enumerate() {
             let agent_ok = ev_agent.contains(&s.agent_id) || s.agent_id.contains(&ev_agent);
-            let proj_ok = if let Some(c) = ev_cwd {
+            let proj_ok = if ev_cwd.is_some() {
                 if s.project_path != "unknown" {
-                    path_matches(c, &s.project_path)
+                    ev_key.is_some() && session_keys.get(idx).and_then(|k| k.as_ref()) == ev_key.as_ref()
                 } else {
                     s.project_name.eq_ignore_ascii_case(&ev.project)
                 }

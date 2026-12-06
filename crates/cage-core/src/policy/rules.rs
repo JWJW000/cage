@@ -96,6 +96,22 @@ pub(crate) fn is_hard_denied_allowed_write_path(raw: &str) -> Option<String> {
     if !replaced.starts_with('/') && replaced != "~" && !replaced.starts_with("~/") {
         return Some(format!("allowed_write_paths 必须使用绝对路径或 ~/ 路径：{trimmed}"));
     }
+    let is_abs = replaced.starts_with('/');
+    let segs: Vec<&str> = replaced
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    let replaced = if is_abs {
+        if segs.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", segs.join("/"))
+        }
+    } else if segs.len() <= 1 {
+        "~".to_string()
+    } else {
+        segs.join("/")
+    };
 
     let home = dirs::home_dir();
     let expanded = if replaced == "~" {

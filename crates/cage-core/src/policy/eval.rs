@@ -529,7 +529,7 @@ fn collect_policy_roots_outermost_first(cwd: &Path) -> Vec<PathBuf> {
     }
     let home_canon = dirs::home_dir().map(|h| fs::canonicalize(&h).unwrap_or(h));
     let mut visited: Vec<(PathBuf, bool, bool)> = Vec::new();
-    for _ in 0..64 {
+    loop {
         let is_home = home_canon.as_deref() == Some(cur.as_path());
         let is_fs_root = cur.parent().is_none();
         if (is_home || is_fs_root) && !visited.is_empty() {
@@ -552,7 +552,7 @@ fn collect_policy_roots_outermost_first(cwd: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Walk up from `cwd` (canonicalized, up to 64 parent levels) to locate the primary enclosing
+/// Walk up from `cwd` (canonicalized, bounded by home/filesystem root) to locate the primary enclosing
 /// repository directory containing a valid `.cage.toml`.
 pub fn find_repo_policy_root(cwd: &Path) -> Option<PathBuf> {
     collect_policy_roots_outermost_first(cwd)

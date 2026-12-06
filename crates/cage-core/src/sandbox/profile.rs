@@ -429,7 +429,12 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         ".config/gh",
         ".config/cage",
         ".docker/config.json",
-        ".docker/run/docker.sock",
+        ".docker/run",
+        ".orbstack/run",
+        ".colima",
+        ".rd",
+        ".lima",
+        ".local/share/containers",
         ".netrc",
         ".git-credentials",
         ".npmrc",
@@ -487,9 +492,10 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         push_unique_rel_paths(&mut denied_read_paths, home, &home_canon, &agent_auth_rels);
     }
     for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-        let s = sock.to_string();
-        if !denied_read_paths.contains(&s) {
-            denied_read_paths.push(s);
+        for p in canonical_pair(Path::new(sock)) {
+            if !denied_read_paths.contains(&p) {
+                denied_read_paths.push(p);
+            }
         }
     }
 
@@ -513,9 +519,28 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         &global_guardrail_write_rels,
     );
     for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-        let s = sock.to_string();
-        if !denied_global_write_paths.contains(&s) {
-            denied_global_write_paths.push(s);
+        for p in canonical_pair(Path::new(sock)) {
+            if !denied_global_write_paths.contains(&p) {
+                denied_global_write_paths.push(p);
+            }
+        }
+    }
+    let docker_host_sock: Option<String> = host_env
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("DOCKER_HOST"))
+        .and_then(|(_, v)| {
+            let trimmed = v.trim();
+            let raw = trimmed.strip_prefix("unix://").unwrap_or(trimmed);
+            raw.starts_with('/').then(|| raw.to_string())
+        });
+    if let Some(ref sock) = docker_host_sock {
+        for p in canonical_pair(Path::new(sock)) {
+            if !denied_read_paths.contains(&p) {
+                denied_read_paths.push(p.clone());
+            }
+            if !denied_global_write_paths.contains(&p) {
+                denied_global_write_paths.push(p);
+            }
         }
     }
     for (env_k, env_v) in host_env {
@@ -694,16 +719,38 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     // Pre-compute denied Unix sockets so their parent directories inside writable roots (e.g. /tmp, /private/var/folders)
     // are also protected against parent-directory rename swaps.
     let mut denied_unix_sockets: Vec<String> = Vec::new();
+    let mut denied_unix_socket_subpaths: Vec<String> = Vec::new();
     push_unique_rel_paths(
         &mut denied_unix_sockets,
         home,
         &home_canon,
         &[".config/cage/approval-admin.sock", ".docker/run/docker.sock"],
     );
+    push_unique_rel_paths(
+        &mut denied_unix_socket_subpaths,
+        home,
+        &home_canon,
+        &[
+            ".docker/run",
+            ".orbstack/run",
+            ".colima",
+            ".rd",
+            ".lima",
+            ".local/share/containers",
+        ],
+    );
     for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-        let s = sock.to_string();
-        if !denied_unix_sockets.contains(&s) {
-            denied_unix_sockets.push(s);
+        for p in canonical_pair(Path::new(sock)) {
+            if !denied_unix_sockets.contains(&p) {
+                denied_unix_sockets.push(p);
+            }
+        }
+    }
+    if let Some(ref sock) = docker_host_sock {
+        for p in canonical_pair(Path::new(sock)) {
+            if !denied_unix_sockets.contains(&p) {
+                denied_unix_sockets.push(p);
+            }
         }
     }
     if let Some((_, admin_sock)) = host_env.iter().find(|(k, _)| k == "CAGE_APPROVAL_ADMIN_SOCK") {
@@ -764,6 +811,24 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             }
             for p in &denied_workspace_writes {
                 sbpl.push_str(&sbpl_path_matcher(p));
+            }
+            if matches!(
+                profile,
+                SandboxProfileKind::Strict | SandboxProfileKind::Offline
+            ) {
+                for p in &ws_roots {
+                    let mut re = String::with_capacity(p.len() + 32);
+                    for ch in p.chars() {
+                        if matches!(
+                            ch,
+                            '\\' | '"' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
+                        ) {
+                            re.push('\\');
+                        }
+                        re.push(ch);
+                    }
+                    sbpl.push_str(&format!("  (regex #\"^{re}/.+/[.][gG][iI][tT](/|$)\")\n"));
+                }
             }
             sbpl.push_str(")\n");
         }
@@ -858,12 +923,18 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         "allow-outbound".to_string()
     };
 
-    if !denied_unix_sockets.is_empty() {
+    if !denied_unix_sockets.is_empty() || !denied_unix_socket_subpaths.is_empty() {
         sbpl.push_str("(deny network-outbound\n");
         for sock in &denied_unix_sockets {
             sbpl.push_str(&format!(
                 "  (remote unix-socket (path-literal \"{}\"))\n",
                 sbpl_escape(sock)
+            ));
+        }
+        for dir in &denied_unix_socket_subpaths {
+            sbpl.push_str(&format!(
+                "  (remote unix-socket (subpath \"{}\"))\n",
+                sbpl_escape(dir)
             ));
         }
         sbpl.push_str(")\n");

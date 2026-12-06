@@ -235,6 +235,7 @@ pub(super) fn is_repo_trust_sensitive_path(path: &str) -> bool {
                 | ".codex/skills"
                 | ".cursor"
                 | ".cursor/rules"
+                | ".vscode"
                 | ".git/hooks"
         )
         || lower.starts_with(".claude/settings")

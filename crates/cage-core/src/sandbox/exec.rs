@@ -96,6 +96,7 @@ pub fn run_sandboxed_command_with_options(
                     | "CAGE_APPROVAL_ADMIN_TOKEN"
                     | "CAGE_SKIP_HOOK"
                     | "CAGE_TOOL_TRACE_FILE"
+                    | "DOCKER_HOST"
             ) {
                 return false;
             }

@@ -54,6 +54,7 @@ pub(crate) fn is_secret_env_key_name(key: &str) -> bool {
                 | "SSH_AUTH_SOCK"
                 | "NPM_TOKEN"
                 | "DOCKER_AUTH_CONFIG"
+                | "DOCKER_HOST"
                 | "GITHUB_TOKEN"
                 | "GH_TOKEN"
                 | "ANTHROPIC_API_KEY"

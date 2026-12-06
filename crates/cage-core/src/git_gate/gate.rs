@@ -358,7 +358,7 @@ fn audit_staged_repo_trust_report_resolved(
 pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
     let repo_root = super::resolve_gate_repo_root(root)?;
     let ls_out = super::safe_git_cmd(&repo_root)
-        .args(["ls-files", "--stage", "-z", "--", ".cage.toml"])
+        .args(["ls-files", "--stage", "-z", "--", ":(icase).cage.toml"])
         .output()?;
     if !ls_out.status.success() {
         return Err(CageError::Command(format!(

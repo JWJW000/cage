@@ -1,5 +1,4 @@
 use super::MAX_CAGEIGNORE_BYTES;
-use std::fs::OpenOptions;
 use std::io::Read;
 use std::path::{Component, Path};
 use std::process::Stdio;
@@ -159,17 +158,7 @@ pub(super) fn read_confined_repo_file_bytes_capped(
     }
     let full = root.join(rel_path);
     let confined = crate::system::confined_non_symlink_under(root, &full, false)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let f = opts.open(&confined).ok()?;
-    if !f.metadata().ok()?.is_file() {
-        return None;
-    }
+    let f = crate::system::open_regular_nofollow(&confined)?;
     let mut buf = Vec::new();
     f.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut buf)

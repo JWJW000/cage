@@ -622,3 +622,41 @@ monthly_usd = 9999.0
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase21_policy_enforces_past_64_levels_and_strips_dot_in_allowed_write_paths() {
+        assert!(
+            is_hard_denied_allowed_write_path("~/.local/./bin").is_some(),
+            "~/.local/./bin must be hard-denied"
+        );
+        assert!(
+            is_hard_denied_allowed_write_path("~/.config/./cage").is_some(),
+            "~/.config/./cage must be hard-denied"
+        );
+
+        let base = std::env::temp_dir().join(format!(
+            "cage_pol_p21_depth_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join(".git/objects")).unwrap();
+        fs::write(base.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            base.join(".cage.toml"),
+            "[sandbox]\nprotected_write_paths = [\"secrets/\"]\n",
+        )
+        .unwrap();
+        let mut deep = base.clone();
+        for _ in 0..70 {
+            deep = deep.join("a");
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let found = find_repo_policy_root(&deep);
+        assert_eq!(
+            found.as_deref(),
+            Some(fs::canonicalize(&base).unwrap().as_path()),
+            "find_repo_policy_root must walk past 64 nested directories to reach repo .cage.toml"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }

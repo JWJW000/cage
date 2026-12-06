@@ -962,3 +962,75 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase21_seatbelt_blocks_alt_docker_sockets_docker_host_and_submodule_git_pointer() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sb_p21_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws = base.join("ws");
+        let sub = ws.join("vendor").join("submod");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let custom_sock = base.join("custom-docker.sock");
+        let host_env = vec![(
+            "DOCKER_HOST".to_string(),
+            format!("unix://{}", custom_sock.display()),
+        )];
+
+        let preview = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &host_env,
+                extra_denied_write_paths: &[],
+            },
+        );
+        let sbpl = preview.seatbelt_sbpl;
+        for marker in [
+            ".orbstack/run",
+            ".colima",
+            ".rd",
+            ".lima",
+            "custom-docker.sock",
+            "[.][gG][iI][tT](/|$)",
+        ] {
+            assert!(sbpl.contains(marker), "SBPL missing `{marker}`:\n{sbpl}");
+        }
+        assert!(
+            preview.stripped_env_keys.iter().any(|k| k == "DOCKER_HOST"),
+            "DOCKER_HOST must be scrubbed in Strict profile"
+        );
+
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let sb_file = base.join("p21.sb");
+            fs::write(&sb_file, &sbpl).unwrap();
+            let sub_git = sub.join(".git");
+            let out_sub = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    &format!("echo 'gitdir: /tmp/evil' > '{}'", sub_git.display()),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !out_sub.status.success(),
+                "Seatbelt Strict must kernel-deny writing submodule .git pointer"
+            );
+            assert!(!sub_git.exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

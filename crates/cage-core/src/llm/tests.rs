@@ -450,6 +450,11 @@ fn phase22_masks_invalid_dollar_keys_redacts_env_err_preserves_query_urls_and_xm
         !err_msg.contains("p4ss") && !err_msg.contains("superSecret"),
         "error message must never echo non-identifier $-prefixed secret: {err_msg}"
     );
+    let mixed_err = validate_api_key_env_reference(&bogus_dollar).unwrap_err();
+    assert!(
+        !mixed_err.contains("MySuperSecretPass"),
+        "error message must never echo mixed-case $-prefixed secret: {mixed_err}"
+    );
 
     let azure_provider = LlmProviderConfig {
         id: "azure".into(),

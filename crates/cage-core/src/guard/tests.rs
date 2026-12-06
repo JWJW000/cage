@@ -3081,7 +3081,6 @@ fn phase21_blocks_ansi_c_desync_quote_subst_subshell_brace_pipes_cd_exfil_and_gi
 
 #[test]
 fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_bypasses() {
-    // 1. P0: Adjacent secrets separated by 1 delimiter & example-prefixed real secret must NEVER bypass DLP
     let aws_1 = ["AKIA", "1111222233334444"].concat();
     let aws_2 = ["AKIA", "5555666677778888"].concat();
     let pair_aws = format!("{aws_1}\n{aws_2}");
@@ -3108,7 +3107,6 @@ fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_b
     );
     assert_eq!(scan_secret_dlp_hits(&bypass_ant).len(), 1);
 
-    // 2. P1: Placeholder/template substring smuggling must NOT suppress CAGE-012
     let smuggled_cases = [
         ["Authorization: Bearer ", "Xk9mPq2rSt8vWx4zAb7cDe1f", ".process.env"].concat(),
         ["DB_PASSWORD=\"<", "MyRealProdPass99!", "\""].concat(),
@@ -3139,7 +3137,6 @@ fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_b
         );
     }
 
-    // 3. P1: Stringified JSON tool_input for apply_patch
     let cfg = CageConfig::default();
     let inner_patch = serde_json::json!({
         "input": "*** Begin Patch\n*** Update File: ~/.claude/settings.json\n@@\n+{}\n*** End Patch"
@@ -3160,7 +3157,6 @@ fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_b
     );
     assert_eq!(v_patch.rule_id.as_deref(), Some("CAGE-009"));
 
-    // 4. P1: Grep/Glob with `glob` param and unjoined `path + pattern/glob`
     for payload in [
         serde_json::json!({
             "hook_event_name": "PreToolUse",
@@ -3188,7 +3184,6 @@ fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_b
         );
     }
 
-    // 5. P1: Cursor beforeMCPExecution omitting `server` still enforces wildcard/tool-only rules
     let mut mcp_cfg = CageConfig::default();
     mcp_cfg.mcp_tool_rules.push("deny:*::delete_*".into());
     let mcp_no_srv = serde_json::json!({
@@ -3206,7 +3201,6 @@ fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_b
     );
     assert_eq!(v_mcp.rule_id.as_deref(), Some("CAGE-GW-TOOL-DENY"));
 
-    // 6. P1: CAGE-009 covers .git/config.worktree, .git/commondir, .git/worktrees/*, .git/modules/*
     for target in [
         ".git/config.worktree",
         ".git/commondir",
@@ -3218,7 +3212,6 @@ fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_b
         assert_eq!(v.rule_id.as_deref(), Some("CAGE-009"));
     }
 
-    // 7. P2: install/uninstall dry-run & NotFound must not create missing agent dirs on disk
     let base = std::env::temp_dir().join(format!(
         "cage_hook_dryrun_p22_{}_{}",
         std::process::id(),
@@ -3236,4 +3229,36 @@ fn phase22_closes_dlp_adjacent_placeholder_apply_patch_grep_mcp_git_and_dryrun_b
     assert!(!res_uninst.already_installed);
     assert!(!base.join(".codex").exists(), "no-op uninstall must not create ~/.codex");
     let _ = fs::remove_dir_all(&base);
+
+    let null_input_patch = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "tool_input": {
+            "input": serde_json::Value::Null,
+            "patch": "*** Begin Patch\n*** Update File: .git/config\n+[core]\n*** End Patch"
+        }
+    });
+    let v_null_patch = evaluate_hook_rules_core(&null_input_patch.to_string(), None, &cfg)
+        .unwrap()
+        .verdict;
+    assert_eq!(v_null_patch.decision, GuardDecision::Block);
+
+    for bypass in [
+        ["api_", "key=\"{{", "RealApiKey9988776655\""].concat(),
+        ["api_", "key=\"${x}", "RealApiKey9988776655\""].concat(),
+        ["api_", "key=\"RealApiKey99887766", "${x}\""].concat(),
+        ["PG", "PASSWORD=\"RealProdPass99://x\" psql"].concat(),
+        ["PG", "PASSWORD=\"myprodpass99${x}\" psql"].concat(),
+        ["PG", "PASSWORD=\"arn:awsRealProdPass99!\" psql"].concat(),
+        ["PG", "PASSWORD=\"process.envRealPass99!\" psql"].concat(),
+    ] {
+        let hits = scan_secret_dlp_hits(&bypass);
+        assert!(
+            !hits.is_empty(),
+            "hardened DLP must catch bypass `{bypass}`"
+        );
+    }
+    assert!(scan_secret_dlp_hits("api_key=\"${OPENAI_API_KEY}\"").is_empty());
+    assert!(scan_secret_dlp_hits("api_key=\"process.env.OPENAI_API_KEY\"").is_empty());
+    assert!(scan_secret_dlp_hits("api_key=\"arn:aws:iam::123456789012:role/demo\"").is_empty());
 }

@@ -62,14 +62,8 @@ pub fn generate_weekly_report(
     format: &str,
     out_path: Option<&Path>,
 ) -> Result<WeeklyReportResult> {
-    let trimmed_fmt = format.trim();
-    let is_html =
-        trimmed_fmt.eq_ignore_ascii_case("html") || trimmed_fmt.eq_ignore_ascii_case("htm");
-    let allowed_exts: &[&str] = if is_html {
-        &["html", "htm"]
-    } else {
-        &["md", "markdown"]
-    };
+    let (norm_fmt, _ext, allowed_exts) =
+        crate::system::resolve_markdown_or_html_export_format(format);
     let safe_out = if let Some(path) = out_path {
         Some(crate::system::validate_safe_cli_export_path(
             path,
@@ -139,7 +133,6 @@ pub fn generate_weekly_report(
     let audit_fs = run_audit_fs_part(dirs::home_dir().as_deref(), &project_paths);
     let audit = assemble_audit_report(audit_fs, audit_rt);
 
-    let norm_fmt = if is_html { "html" } else { "markdown" };
     let generated_at = Utc::now().to_rfc3339();
     let blocked_count = guard_events
         .iter()

@@ -116,16 +116,7 @@ impl PersistentStdioClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::system::set_new_process_group(&mut cmd);
-        for key in [
-            "CAGE_APPROVAL_SOCK",
-            "CAGE_APPROVAL_ADMIN_SOCK",
-            "CAGE_APPROVAL_ADMIN_TOKEN_FILE",
-            "CAGE_APPROVAL_ADMIN_TOKEN",
-            "CAGE_SKIP_HOOK",
-            "CAGE_TOOL_TRACE_FILE",
-        ] {
-            cmd.env_remove(key);
-        }
+        crate::system::scrub_inherited_cage_env(&mut cmd);
         for (k, v) in &spec.env {
             if k.to_ascii_uppercase().starts_with("CAGE_") {
                 continue;
@@ -259,7 +250,6 @@ impl PersistentStdioClient {
             pin_status: McpPinStatus::Unpinned,
         };
 
-        // Handshake: initialize -> notifications/initialized -> tools/list + SHA-256 pin check
         let init_resp = client.rpc_call(
             "initialize",
             json!({

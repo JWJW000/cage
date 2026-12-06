@@ -65,6 +65,12 @@ pub(crate) fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
                         cur.display()
                     )));
                 }
+                if !meta.is_dir() && !is_os_root_symlink {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "父路径不是目录：{}",
+                        cur.display()
+                    )));
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
             Err(e) => return Err(CageError::Io(e)),
@@ -73,15 +79,12 @@ pub(crate) fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
+pub fn ensure_non_symlink_dir(dir: &Path) -> Result<()> {
+    if dir.as_os_str().is_empty() {
         return Ok(());
     }
     let mut cur = PathBuf::new();
-    for comp in parent.components() {
+    for comp in dir.components() {
         cur.push(comp);
         if matches!(
             comp,
@@ -123,6 +126,32 @@ pub fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    ensure_non_symlink_dir(parent)
+}
+
+pub fn resolve_markdown_or_html_export_format(
+    format: &str,
+) -> (&'static str, &'static str, &'static [&'static str]) {
+    let trimmed = format.trim();
+    if trimmed.eq_ignore_ascii_case("html") || trimmed.eq_ignore_ascii_case("htm") {
+        ("html", "html", &["html", "htm"])
+    } else {
+        ("markdown", "md", &["md", "markdown"])
+    }
+}
+
+pub(crate) fn scrub_inherited_cage_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().to_ascii_uppercase().starts_with("CAGE_") {
+            cmd.env_remove(k);
+        }
+    }
 }
 
 pub(crate) fn sanitize_xml_tag_delimiters(text: &str, tag: &str) -> String {
@@ -215,10 +244,10 @@ pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
     resolve_git_toplevel_checked(dir).ok().flatten()
 }
 
-/// Discover all active `filter.*.{clean,smudge,process}` keys across all Git config scopes
+/// Discover all active `filter.*.{clean,smudge,process,required}` keys across all Git config scopes
 /// (including `[include]` / `[includeIf]` and worktree config) so worktree-touching Git commands
-/// can disable them via `-c <key>=`. Fails closed if any filter key contains `=` because `git -c`
-/// cannot override subsection names containing `=`.
+/// can disable them via `-c <key>=` (or `=false` for `.required`). Fails closed if any filter key
+/// contains `=` because `git -c` cannot override subsection names containing `=`.
 pub(crate) fn collect_git_filter_disable_args(root: &Path) -> Result<Vec<String>> {
     let out = safe_git_cmd(root)
         .args([
@@ -1828,8 +1857,14 @@ impl AdvisoryFileLock {
                 .read(true)
                 .write(true)
                 .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW);
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
             let file = opts.open(lock_path)?;
+            if !file.metadata()?.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝使用符号链接或非常规锁文件：{}",
+                    lock_path.display()
+                )));
+            }
             loop {
                 let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
                 if rc == 0 {

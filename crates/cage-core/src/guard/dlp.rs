@@ -325,7 +325,7 @@ fn is_pure_env_var_ref(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn is_pure_template_placeholder(trimmed: &str, is_structured: bool) -> bool {
+fn is_pure_template_placeholder(trimmed: &str, is_structured: bool, min_len: usize) -> bool {
     let bytes = trimmed.as_bytes();
     let mut i = 0usize;
     let mut matched_span = false;
@@ -352,13 +352,18 @@ fn is_pure_template_placeholder(trimmed: &str, is_structured: bool) -> bool {
         return false;
     }
     let alnum_count = leftover.chars().filter(|c| c.is_ascii_alphanumeric()).count();
-    if alnum_count < 6 {
+    let min_secret_alnum = min_len.min(6);
+    if alnum_count < min_secret_alnum {
         return true;
     }
     let has_upper = leftover.chars().any(|c| c.is_ascii_uppercase());
     let has_lower = leftover.chars().any(|c| c.is_ascii_lowercase());
+    let has_alpha = has_upper || has_lower;
     let has_digit = leftover.chars().any(|c| c.is_ascii_digit());
-    !(has_upper && has_lower && has_digit) && !has_residual_real_secret_material(&leftover, is_structured)
+    let looks_like_secret_leftover = (has_alpha && has_digit)
+        || (has_upper && has_lower && alnum_count >= 8)
+        || is_high_entropy_alpha_token(&leftover);
+    !looks_like_secret_leftover && !has_residual_real_secret_material(&leftover, is_structured)
 }
 
 fn is_benign_url_without_creds(trimmed: &str, lower: &str) -> bool {
@@ -366,11 +371,37 @@ fn is_benign_url_without_creds(trimmed: &str, lower: &str) -> bool {
         return false;
     }
     if let Some((scheme, rest)) = lower.split_once("://") {
-        !scheme.is_empty()
-            && scheme
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-            && !rest.is_empty()
+        let known_scheme = matches!(
+            scheme,
+            "http"
+                | "https"
+                | "ws"
+                | "wss"
+                | "ftp"
+                | "ftps"
+                | "file"
+                | "git"
+                | "ssh"
+                | "postgres"
+                | "postgresql"
+                | "mysql"
+                | "mariadb"
+                | "redis"
+                | "rediss"
+                | "mongodb"
+                | "mongodb+srv"
+                | "amqp"
+                | "amqps"
+                | "ldap"
+                | "ldaps"
+                | "s3"
+                | "gs"
+                | "az"
+                | "tcp"
+                | "udp"
+                | "unix"
+        );
+        known_scheme && !rest.is_empty()
     } else {
         false
     }
@@ -424,17 +455,22 @@ fn is_placeholder_or_benign_min_with_opts(
         || trimmed.starts_with("~/"))
         && !trimmed.contains(['!', '='])
         && !has_residual_real_secret_material(trimmed, is_structured);
-    let is_env_lookup_expr = lower.starts_with("process.env")
-        || lower.starts_with("os.environ")
-        || lower.starts_with("env::var");
-    let is_aws_arn = lower.starts_with("arn:aws")
-        || (lower.starts_with("arn:") && trimmed.split(':').count() >= 5 && !trimmed.contains(' '));
+    let is_env_lookup_expr = lower.starts_with("process.env.")
+        || lower.starts_with("process.env[")
+        || lower.starts_with("os.environ.")
+        || lower.starts_with("os.environ[")
+        || lower.starts_with("os.getenv(")
+        || lower.starts_with("env::var(")
+        || lower.starts_with("std::env::var(");
+    let is_aws_arn = lower.starts_with("arn:")
+        && trimmed.split(':').count() >= 5
+        && !trimmed.contains(' ');
     if (treat_leading_slash_as_path && looks_like_unix_path(trimmed))
         || is_clean_rel_path
         || is_benign_url_without_creds(trimmed, &lower)
         || is_env_lookup_expr
         || is_pure_env_var_ref(trimmed)
-        || is_pure_template_placeholder(trimmed, is_structured)
+        || is_pure_template_placeholder(trimmed, is_structured, min_len)
         || is_closed_angle_placeholder
         || is_aws_arn
     {
@@ -524,7 +560,7 @@ const DLP_PATTERNS: [&str; 17] = [
     r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
     r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,
     r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,)\]&()\[\\]{6,})(?:\\?["'])?"#,
-    r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,}{)\]&()\[\\]{16,})((?:\\?["'])?)"#,
+    r#"(?i)(?:^|[^A-Za-z0-9])(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?access[_-]?keys?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|github[_-]?tokens?|gitlab[_-]?tokens?|npm[_-]?tokens?|refresh[_-]?tokens?|session[_-]?tokens?|\btokens?)\b(?:\\?["'])?\s*[:=]\s*((?:\\?["'])?)(?:\s*(?:Bearer|Basic)\s+)?([^\s"';,)\]&()\[\\]{16,})((?:\\?["'])?)"#,
 ];
 
 fn dlp_exact_prefilter() -> &'static Regex {
@@ -577,10 +613,12 @@ fn assign_window_end(text: &str, sep_end: usize) -> usize {
     while i < len && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
+    let mut in_quote = false;
     if i < len && bytes[i] == b'\\' {
         i += 1;
     }
     if i < len && (bytes[i] == b'"' || bytes[i] == b'\'') {
+        in_quote = true;
         i += 1;
     }
     while i < len && bytes[i].is_ascii_whitespace() {
@@ -597,12 +635,28 @@ fn assign_window_end(text: &str, sep_end: usize) -> usize {
             i += 1;
         }
     }
+    let mut brace_depth = 0usize;
     while i < len {
         let b = bytes[i];
+        if !in_quote {
+            if b == b'{' {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                if brace_depth > 0 {
+                    brace_depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+        }
         if b.is_ascii_whitespace()
             || matches!(
                 b,
-                b'"' | b'\'' | b';' | b',' | b'}' | b'{' | b')' | b']' | b'&' | b'(' | b'[' | b'\\'
+                b'"' | b'\'' | b';' | b',' | b')' | b']' | b'&' | b'(' | b'[' | b'\\'
             )
         {
             break;

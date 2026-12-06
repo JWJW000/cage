@@ -551,14 +551,16 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
     } else if is_ruby_perl_php {
         let is_php = cmd_lower.starts_with("php");
         let is_ruby = cmd_lower.starts_with("ruby");
-        let value_flags: &[&str] = if is_php || is_ruby { &["-I", "-d"] } else { &["-I"] };
-        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(
-            &spec.args,
-            value_flags,
-            &['w', 'v', 'n', 'p', 'l', 'a', 's', 'q', 'h'],
-        );
+        let value_flags: &[&str] = if is_php { &["-I", "-d"] } else { &["-I"] };
+        let bool_flags: &[char] = if is_ruby {
+            &['w', 'v', 'n', 'p', 'l', 'a', 's', 'q', 'h', 'd']
+        } else {
+            &['w', 'v', 'n', 'p', 'l', 'a', 's', 'q', 'h']
+        };
+        let (flags, pos, saw_unknown_flag) =
+            collect_interpreter_args(&spec.args, value_flags, bool_flags);
         let chars: &[char] = if is_php {
-            &['r', 'B', 'R', 'E']
+            &['r', 'B', 'R', 'E', 'd']
         } else if is_ruby {
             &['e', 'E', 'r']
         } else {

@@ -1,9 +1,5 @@
 use super::*;
 
-// ============================================================================
-// Live MCP `tools/list` Probing (Stdio)
-// ============================================================================
-
 pub(super) struct ChildGuard {
     child: Child,
 }
@@ -456,7 +452,6 @@ pub(super) fn probe_stdio(
     crate::system::set_new_process_group(&mut cmd);
 
     if untrusted_project {
-        // Scrub inherited host secrets, proxy/cage control vars, and refuse $VAR host env expansion.
         cmd.env_clear();
         let (safe_env, _) = crate::sandbox::scrub_environment(
             &untrusted_host_env,
@@ -491,16 +486,7 @@ pub(super) fn probe_stdio(
         cmd.env("PYTHONSAFEPATH", "1");
         cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     } else {
-        for key in [
-            "CAGE_APPROVAL_SOCK",
-            "CAGE_APPROVAL_ADMIN_SOCK",
-            "CAGE_APPROVAL_ADMIN_TOKEN_FILE",
-            "CAGE_APPROVAL_ADMIN_TOKEN",
-            "CAGE_SKIP_HOOK",
-            "CAGE_TOOL_TRACE_FILE",
-        ] {
-            cmd.env_remove(key);
-        }
+        crate::system::scrub_inherited_cage_env(&mut cmd);
         for (k, v) in &spec.env {
             if k.to_ascii_uppercase().starts_with("CAGE_") {
                 continue;

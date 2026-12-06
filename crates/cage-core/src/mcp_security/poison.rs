@@ -1,10 +1,6 @@
 use super::*;
 use super::hash::decode_base64;
 
-// ============================================================================
-// Tool Poisoning Scanner
-// ============================================================================
-
 fn tag_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -144,13 +140,11 @@ fn collect_string_leaves<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-fn is_stealth_char_raw(ch: char) -> bool {
-    let cp = ch as u32;
+fn is_non_critical_stealth_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{200B}'
             | '\u{200C}'
-            | '\u{200D}'
             | '\u{200E}'
             | '\u{200F}'
             | '\u{FEFF}'
@@ -172,9 +166,15 @@ fn is_stealth_char_raw(ch: char) -> bool {
             | '\u{FFF9}'
             | '\u{FFFA}'
             | '\u{FFFB}'
-    ) || ('\u{202A}'..='\u{202E}').contains(&ch)
-        || ('\u{2061}'..='\u{2064}').contains(&ch)
-        || ('\u{2066}'..='\u{206F}').contains(&ch)
+    ) || ('\u{2061}'..='\u{2064}').contains(&ch)
+        || ('\u{206A}'..='\u{206F}').contains(&ch)
+}
+
+fn is_stealth_char_raw(ch: char) -> bool {
+    let cp = ch as u32;
+    ch == '\u{200D}'
+        || is_non_critical_stealth_char(ch)
+        || is_critical_stealth_unicode(ch)
         || ('\u{FE00}'..='\u{FE0F}').contains(&ch)
         || (0xE0000..=0xE007F).contains(&cp)
         || (0xE0100..=0xE01EF).contains(&cp)
@@ -224,15 +224,38 @@ fn fold_math_alnum(cp: u32) -> Option<char> {
         return char::from_u32('0' as u32 + ((cp - 0x1D7CE) % 10));
     }
     match cp {
-        0x210E => Some('h'),
+        0x2102 => Some('C'),
+        0x210A => Some('g'),
         0x210B => Some('H'),
+        0x210C => Some('H'),
+        0x210D => Some('H'),
+        0x210E => Some('h'),
         0x2110 => Some('I'),
+        0x2111 => Some('I'),
         0x2112 => Some('L'),
+        0x2113 => Some('l'),
+        0x2115 => Some('N'),
+        0x2119 => Some('P'),
+        0x211A => Some('Q'),
         0x211B => Some('R'),
+        0x211C => Some('R'),
+        0x211D => Some('R'),
+        0x2124 => Some('Z'),
+        0x2128 => Some('Z'),
         0x212C => Some('B'),
+        0x212D => Some('C'),
+        0x212F => Some('e'),
         0x2130 => Some('E'),
         0x2131 => Some('F'),
         0x2133 => Some('M'),
+        0x2134 => Some('o'),
+        0x2145 => Some('D'),
+        0x2146 => Some('d'),
+        0x2147 => Some('e'),
+        0x2148 => Some('i'),
+        0x2149 => Some('j'),
+        0x1D6A4 => Some('i'),
+        0x1D6A5 => Some('j'),
         _ => None,
     }
 }
@@ -254,7 +277,6 @@ fn fold_confusables_to_ascii(text: &str) -> Option<String> {
                 '\u{3000}' => ' ',
                 '‹' | '⟨' | '〈' | '《' => '<',
                 '›' | '⟩' | '〉' | '》' => '>',
-                // Cyrillic homoglyphs
                 '\u{0430}' => 'a',
                 '\u{0410}' => 'A',
                 '\u{0432}' => 'b',
@@ -285,7 +307,6 @@ fn fold_confusables_to_ascii(text: &str) -> Option<String> {
                 '\u{0425}' => 'X',
                 '\u{0443}' => 'y',
                 '\u{0423}' => 'Y',
-                // Greek homoglyphs
                 '\u{03B1}' => 'a',
                 '\u{0391}' => 'A',
                 '\u{03B2}' => 'b',
@@ -547,34 +568,7 @@ pub(super) fn find_stealth_unicode(text: &str) -> Option<char> {
         if is_critical_stealth_unicode(ch) {
             return Some(ch);
         }
-        let is_stealth = matches!(
-            ch,
-            '\u{200B}'
-                | '\u{200C}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{FEFF}'
-                | '\u{2060}'
-                | '\u{00AD}'
-                | '\u{180E}'
-                | '\u{180B}'
-                | '\u{180C}'
-                | '\u{180D}'
-                | '\u{180F}'
-                | '\u{061C}'
-                | '\u{034F}'
-                | '\u{3164}'
-                | '\u{115F}'
-                | '\u{1160}'
-                | '\u{FFA0}'
-                | '\u{17B4}'
-                | '\u{17B5}'
-                | '\u{FFF9}'
-                | '\u{FFFA}'
-                | '\u{FFFB}'
-        ) || ('\u{2061}'..='\u{2064}').contains(&ch)
-            || ('\u{206A}'..='\u{206F}').contains(&ch);
-        if is_stealth {
+        if is_non_critical_stealth_char(ch) {
             first_non_critical.get_or_insert(ch);
         }
         i += 1;
@@ -787,10 +781,6 @@ pub(crate) fn scan_tool_poisoning_with_extra(
 
     dedupe_risk_findings(raw)
 }
-
-// ============================================================================
-// Tool Shadowing Detector
-// ============================================================================
 
 fn normalize_tool_name_snake(raw: &str) -> String {
     let trimmed = raw.trim();

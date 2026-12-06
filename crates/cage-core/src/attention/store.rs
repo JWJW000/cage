@@ -239,7 +239,7 @@ fn read_all_chronological(path: &Path) -> Vec<AttentionEvent> {
 
 fn rewrite_atomic(path: &Path, events: &[AttentionEvent]) -> Result<()> {
     ensure_private_parent_dir(path)?;
-    reject_symlink_path(path, "事件日志")?;
+    reject_non_regular_or_symlink(path, "事件日志")?;
     let mut buf = String::new();
     for ev in events {
         let line = serde_json::to_string(ev)?;

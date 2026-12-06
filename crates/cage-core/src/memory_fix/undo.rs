@@ -136,7 +136,7 @@ pub(crate) fn create_file_backup_from_content(
     seq: usize,
     pre_raw: Option<&str>,
 ) -> Result<MemoryUndoFileRecord> {
-    crate::system::ensure_non_symlink_parent_dirs(&bak_dir.join(".dir_guard"))?;
+    crate::system::ensure_non_symlink_dir(bak_dir)?;
     let Some(pre_raw) = pre_raw else {
         return Ok(MemoryUndoFileRecord {
             target_path: target.display().to_string(),

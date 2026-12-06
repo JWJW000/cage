@@ -236,14 +236,28 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         .collect();
 
     let msg = if terminated.is_empty() {
-        format!(
-            "Sent SIGTERM to port {port}, process is still shutting down (re-run with --force to SIGKILL)."
-        )
+        if force {
+            format!(
+                "Sent {signal_used} to port {port}, but PID(s) {:?} are still running.",
+                remaining
+            )
+        } else {
+            format!(
+                "Sent SIGTERM to port {port}, process is still shutting down (re-run with --force to SIGKILL)."
+            )
+        }
     } else if !remaining.is_empty() {
-        format!(
-            "Partially freed port {port}: terminated PID(s) {:?} via {signal_used}, but PID(s) {:?} are still running (re-run with --force to SIGKILL).",
-            terminated, remaining
-        )
+        if force {
+            format!(
+                "Partially freed port {port}: terminated PID(s) {:?} via {signal_used}, but PID(s) {:?} are still running.",
+                terminated, remaining
+            )
+        } else {
+            format!(
+                "Partially freed port {port}: terminated PID(s) {:?} via {signal_used}, but PID(s) {:?} are still running (re-run with --force to SIGKILL).",
+                terminated, remaining
+            )
+        }
     } else {
         format!(
             "Freed port {port} (terminated PID(s) {:?} via {signal_used}).",

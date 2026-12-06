@@ -31,15 +31,8 @@ pub(crate) fn export_session_transcript_in(
     anonymize_paths: bool,
     out_path: Option<&Path>,
 ) -> Result<SessionExportResult> {
-    let trimmed_fmt = format.trim();
-    let is_html =
-        trimmed_fmt.eq_ignore_ascii_case("html") || trimmed_fmt.eq_ignore_ascii_case("htm");
-    let norm_fmt = if is_html { "html" } else { "markdown" };
-    let allowed_exts: &[&str] = if is_html {
-        &["html", "htm"]
-    } else {
-        &["md", "markdown"]
-    };
+    let (norm_fmt, _ext, allowed_exts) =
+        crate::system::resolve_markdown_or_html_export_format(format);
     let safe_out = if let Some(path) = out_path {
         Some(crate::system::validate_safe_cli_export_path_in(
             path,

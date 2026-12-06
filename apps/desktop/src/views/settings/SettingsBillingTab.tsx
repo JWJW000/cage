@@ -313,25 +313,45 @@ export function SettingsBillingTab({
                 </button>
                 <button
                   className="btn primary sm"
-                  disabled={
-                    savingPricing ||
-                    !pricingPattern.trim() ||
-                    !Number.isFinite(Number(pricingInput.trim() || "0")) ||
-                    Number(pricingInput.trim() || "0") < 0 ||
-                    !Number.isFinite(Number(pricingOutput.trim() || "0")) ||
-                    Number(pricingOutput.trim() || "0") < 0
-                  }
+                  disabled={(() => {
+                    if (savingPricing || !pricingPattern.trim()) return true;
+                    const validReq = (raw: string) => {
+                      const n = Number(raw.trim() || "0");
+                      return Number.isFinite(n) && n >= 0;
+                    };
+                    const validOpt = (raw: string) => {
+                      const t = raw.trim();
+                      if (!t) return true;
+                      const n = Number(t);
+                      return Number.isFinite(n) && n >= 0;
+                    };
+                    return (
+                      !validReq(pricingInput) ||
+                      !validReq(pricingOutput) ||
+                      !validOpt(pricingCacheRead) ||
+                      !validOpt(pricingCacheWrite)
+                    );
+                  })()}
                   onClick={async () => {
                     if (savingPricing) return;
-                    const parseOptionalRate = (raw: string): number | null => {
+                    const parseOptionalRate = (raw: string): { ok: boolean; value: number | null } => {
                       const trimmed = raw.trim();
-                      if (!trimmed) return null;
+                      if (!trimmed) return { ok: true, value: null };
                       const n = Number(trimmed);
-                      return Number.isFinite(n) && n >= 0 ? n : null;
+                      return Number.isFinite(n) && n >= 0 ? { ok: true, value: n } : { ok: false, value: null };
                     };
                     const rawIn = Number(pricingInput.trim() || "0");
                     const rawOut = Number(pricingOutput.trim() || "0");
-                    if (!Number.isFinite(rawIn) || rawIn < 0 || !Number.isFinite(rawOut) || rawOut < 0) {
+                    const optRead = parseOptionalRate(pricingCacheRead);
+                    const optWrite = parseOptionalRate(pricingCacheWrite);
+                    if (
+                      !Number.isFinite(rawIn) ||
+                      rawIn < 0 ||
+                      !Number.isFinite(rawOut) ||
+                      rawOut < 0 ||
+                      !optRead.ok ||
+                      !optWrite.ok
+                    ) {
                       return;
                     }
                     const inRate = rawIn;
@@ -342,8 +362,8 @@ export function SettingsBillingTab({
                         model_pattern: pricingPattern.trim(),
                         input_per_m: inRate,
                         output_per_m: outRate,
-                        cache_read_per_m: parseOptionalRate(pricingCacheRead),
-                        cache_write_per_m: parseOptionalRate(pricingCacheWrite),
+                        cache_read_per_m: optRead.value,
+                        cache_write_per_m: optWrite.value,
                       });
                       if (ok !== false) {
                         setShowPricingForm(false);

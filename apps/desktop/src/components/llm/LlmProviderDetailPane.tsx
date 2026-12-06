@@ -164,7 +164,7 @@ export function LlmProviderDetailPane({
       h.key.toLowerCase() === h.origKey.toLowerCase()
   );
   const needsKeyForOriginChange =
-    originChanged && hasSavedKey && !apiKeyDirty && apiKeyDraft.trim().length === 0;
+    originChanged && hasSavedKey && apiKeyDraft.trim().length === 0;
   const needsHeadersForOriginChange = originChanged && hasUneditedSavedHeaders;
   const originChangeBlocked = needsKeyForOriginChange || needsHeadersForOriginChange;
   const hasConnectionDraft = baseUrlDirty || apiKeyDirty || clearSavedKey || headersDirty;
@@ -403,7 +403,7 @@ export function LlmProviderDetailPane({
               onChange={(e) => {
                 const val = e.target.value;
                 setApiKeyDraft(val);
-                setApiKeyDirty(val.length > 0);
+                setApiKeyDirty(val.trim().length > 0);
                 setClearSavedKey(false);
               }}
               onKeyDown={(e) => {
@@ -514,7 +514,7 @@ export function LlmProviderDetailPane({
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                       <button
                         className="btn ghost sm"
-                        disabled={testingTarget !== null || needsKeyForOriginChange}
+                        disabled={testingTarget !== null || originChangeBlocked}
                         onClick={() => onTestClick(m.id, effectiveProvider)}
                         title="测试此模型连通与延迟"
                       >
@@ -678,7 +678,13 @@ export function LlmProviderDetailPane({
                       const val = e.target.value;
                       mutateHeadersDraft((prev) =>
                         prev.map((item, i) =>
-                          i === idx ? { ...item, value: val, dirty: true } : item
+                          i === idx
+                            ? {
+                                ...item,
+                                value: val,
+                                dirty: !(item.savedHint && val.trim().length === 0),
+                              }
+                            : item
                         )
                       );
                     }}

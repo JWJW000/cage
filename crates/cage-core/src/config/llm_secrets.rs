@@ -186,7 +186,7 @@ impl CageConfig {
             let base = self.llm.base_url.trim();
             let model = self.llm.model.trim();
             let key = self.llm.api_key.trim();
-            let is_local = base.contains("127.0.0.1") || base.contains("localhost");
+            let is_local = crate::llm::is_local_endpoint(base);
             if (self.llm.enabled || !key.is_empty() || is_local) && !base.is_empty() {
                 let is_ollama_port = is_local
                     && crate::llm::canonical_url_origin(base)

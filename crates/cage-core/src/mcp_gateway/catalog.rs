@@ -263,7 +263,7 @@ pub(super) fn scan_json_value_dlp_hits(val: &Value, serialized: &str) -> Vec<Dlp
 }
 
 pub(super) fn redact_json_value_in_place(val: &mut Value) {
-    const MAX_STRUCT_DEPTH: usize = 16;
+    const MAX_STRUCT_DEPTH: usize = 128;
     const MAX_JSON_PARSE_DEPTH: usize = 4;
     fn redact_inner(
         v: &mut Value,
@@ -272,6 +272,7 @@ pub(super) fn redact_json_value_in_place(val: &mut Value) {
         json_parse_depth: usize,
     ) {
         if struct_depth > MAX_STRUCT_DEPTH {
+            *v = Value::String("[REDACTED:MAX_DEPTH]".into());
             return;
         }
         match v {

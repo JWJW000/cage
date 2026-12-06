@@ -792,8 +792,8 @@ pub(super) fn evaluate_hook_rules_value(
             "apply_patch" | "ApplyPatch" => {
                 let patch = input
                     .get("input")
-                    .or_else(|| input.get("patch"))
                     .and_then(|v| v.as_str())
+                    .or_else(|| input.get("patch").and_then(|v| v.as_str()))
                     .or_else(|| input.as_str())
                     .or_else(|| raw_input.as_str())
                     .unwrap_or("");

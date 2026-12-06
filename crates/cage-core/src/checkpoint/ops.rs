@@ -486,26 +486,39 @@ pub fn restore_checkpoint(
                 .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".gitignore"))
         });
 
+    let path_is_ancestor_of = |ancestor: &str, descendant_parent: &Path| -> bool {
+        let a_parts: Vec<String> = Path::new(ancestor)
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        let d_parts: Vec<String> = descendant_parent
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if a_parts.is_empty() || a_parts.len() > d_parts.len() {
+            return false;
+        }
+        a_parts.iter().zip(d_parts.iter()).all(|(a, d)| {
+            if cfg!(target_os = "macos") {
+                a.eq_ignore_ascii_case(d)
+            } else {
+                a == d
+            }
+        })
+    };
+
     let mut actually_removed = Vec::new();
     let mut pre_removed_ancestors: HashSet<String> = HashSet::new();
     for rel in &removed_files {
         let is_blocking_ancestor = gitignore_restores.iter().any(|g| {
             Path::new(g)
                 .parent()
-                .is_some_and(|gp| gp.starts_with(Path::new(rel)))
+                .is_some_and(|gp| path_is_ancestor_of(rel, gp))
         });
         if !is_blocking_ancestor {
             continue;
         }
         let safe_rel = validate_relative_file_path(&root, rel, true).map_err(&attach_safety_id)?;
-        let ignored_now = safe_git_cmd(&root)
-            .args(["check-ignore", "-q", "--", &safe_rel])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ignored_now {
-            continue;
-        }
         let full = root.join(&safe_rel);
         if let Ok(meta) = fs::symlink_metadata(&full) {
             if meta.file_type().is_symlink() || meta.is_file() {
@@ -569,7 +582,6 @@ pub fn restore_checkpoint(
     }
     removed_files = actually_removed;
 
-    // Phase 3: Restore remaining checkpoint files cleanly without clobbering real `.git/index`.
     run_git_restore_worktree(&root, &ckpt.commit_sha, &remaining_restores)
         .map_err(&attach_safety_id)?;
 

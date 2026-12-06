@@ -237,10 +237,6 @@ pub(super) fn find_preset(id: &str) -> Option<LlmPresetDef> {
     builtin_presets().into_iter().find(|p| p.id == id)
 }
 
-// ---------------------------------------------------------------------------
-// Model Metadata & Capability Tag Inference
-// ---------------------------------------------------------------------------
-
 pub fn make_model_item(id: &str) -> LlmModelItem {
     let clean = id.trim();
     let lc = clean.to_ascii_lowercase();
@@ -321,14 +317,9 @@ pub fn make_model_item(id: &str) -> LlmModelItem {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Endpoint Resolution (Shared between Live Execution & Frontend Preview)
-// ---------------------------------------------------------------------------
-
 fn has_version_segment(base: &str) -> bool {
     let trimmed = base.trim_end_matches('/');
     let last = trimmed.rsplit('/').next().unwrap_or("");
-    // Matches /v1, /v2, /v3, /v4, /v1beta, /openai, /compatible-mode/v1, /api/paas/v4
     if last.starts_with('v')
         && last.len() >= 2
         && last.as_bytes()[1].is_ascii_digit()
@@ -514,6 +505,17 @@ fn is_valid_env_var_identifier(var: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
+fn is_safe_env_var_echo_name(var: &str) -> bool {
+    let bytes = var.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    (bytes[0].is_ascii_uppercase() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+}
+
 pub fn validate_api_key_env_reference(raw: &str) -> std::result::Result<Option<String>, String> {
     let trimmed = raw.trim();
     if !trimmed.starts_with('$') {
@@ -535,7 +537,10 @@ pub fn validate_api_key_env_reference(raw: &str) -> std::result::Result<Option<S
         return Err("无效的环境变量引用".into());
     }
     if !is_allowed_llm_api_key_env_var(var) {
-        return Err(format!("不允许引用非模型服务商环境变量 ${var}"));
+        if is_safe_env_var_echo_name(var) {
+            return Err(format!("不允许引用非模型服务商环境变量 ${var}"));
+        }
+        return Err("无效的环境变量引用".into());
     }
     Ok(Some(var.to_string()))
 }

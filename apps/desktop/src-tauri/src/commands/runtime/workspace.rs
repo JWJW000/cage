@@ -139,14 +139,8 @@ pub(crate) async fn export_session_transcript_cmd(
     out_path: Option<String>,
 ) -> Result<SessionExportResult, String> {
     spawn_blocking_res("导出会话回放线程异常", move || -> Result<SessionExportResult, String> {
-        let trimmed_fmt = format.trim();
-        let is_html = trimmed_fmt.eq_ignore_ascii_case("html")
-            || trimmed_fmt.eq_ignore_ascii_case("htm");
-        let (ext, allowed_exts): (&str, &[&str]) = if is_html {
-            ("html", &["html", "htm"])
-        } else {
-            ("md", &["md", "markdown"])
-        };
+        let (_norm_fmt, ext, allowed_exts) =
+            cage_core::system::resolve_markdown_or_html_export_format(&format);
         let pb = crate::commands::resolve_default_export_path(out_path, "session-replay", ext);
         let safe_pb = crate::commands::billing::validate_safe_export_path(&pb, allowed_exts)?;
         core_export_session_transcript(&session_ref, &format, redact, anonymize_paths, Some(&safe_pb))

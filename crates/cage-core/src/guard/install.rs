@@ -920,43 +920,7 @@ fn advance_toml_multiline_state(line: &str, in_ml_basic: &mut bool, in_ml_litera
 }
 
 fn check_existing_parent_dirs_non_symlink(path: &std::path::Path) -> Result<()> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    let mut cur = std::path::PathBuf::new();
-    for comp in parent.components() {
-        cur.push(comp);
-        if matches!(
-            comp,
-            std::path::Component::RootDir
-                | std::path::Component::Prefix(_)
-                | std::path::Component::CurDir
-        ) {
-            continue;
-        }
-        let is_os_root_symlink = cur == std::path::Path::new("/tmp")
-            || cur == std::path::Path::new("/var")
-            || cur == std::path::Path::new("/etc");
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() && !is_os_root_symlink {
-                    return Err(CageError::SafetyBlocked(format!(
-                        "拒绝经符号链接父目录操作 Agent 配置：{}",
-                        cur.display()
-                    )));
-                }
-                if !meta.is_dir() && !is_os_root_symlink {
-                    return Err(CageError::SafetyBlocked(format!(
-                        "父路径不是目录：{}",
-                        cur.display()
-                    )));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(CageError::Io(e)),
-        }
-    }
-    Ok(())
+    crate::system::verify_no_symlink_ancestors(path)
 }
 
 pub(crate) fn install_agent_hook_in(

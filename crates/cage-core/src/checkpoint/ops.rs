@@ -461,6 +461,20 @@ pub fn restore_checkpoint(
     )
     .map_err(|e| CageError::Command(format!("创建回滚前安全快照失败，已中止回滚：{e}")))?;
     let safety_id = Some(safety_ckpt.checkpoint.id);
+    let attach_safety_id = |err: CageError| -> CageError {
+        let Some(sid) = safety_id.as_deref() else {
+            return err;
+        };
+        match err {
+            CageError::Command(m) => {
+                CageError::Command(format!("{m}（已保留回滚前安全快照：{sid}）"))
+            }
+            CageError::SafetyBlocked(m) => {
+                CageError::SafetyBlocked(format!("{m}（已保留回滚前安全快照：{sid}）"))
+            }
+            other => CageError::Command(format!("{other}（已保留回滚前安全快照：{sid}）")),
+        }
+    };
 
     // Phase 1: Restore `.gitignore` files first so post-restore `check-ignore` reflects checkpoint ignore rules.
     let (gitignore_restores, remaining_restores): (Vec<String>, Vec<String>) = restored_files
@@ -471,20 +485,62 @@ pub fn restore_checkpoint(
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".gitignore"))
         });
-    run_git_restore_worktree(&root, &ckpt.commit_sha, &gitignore_restores)?;
+
+    let mut actually_removed = Vec::new();
+    let mut pre_removed_ancestors: HashSet<String> = HashSet::new();
+    for rel in &removed_files {
+        let is_blocking_ancestor = gitignore_restores.iter().any(|g| {
+            Path::new(g)
+                .parent()
+                .is_some_and(|gp| gp.starts_with(Path::new(rel)))
+        });
+        if !is_blocking_ancestor {
+            continue;
+        }
+        let safe_rel = validate_relative_file_path(&root, rel, true).map_err(&attach_safety_id)?;
+        let ignored_now = safe_git_cmd(&root)
+            .args(["check-ignore", "-q", "--", &safe_rel])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ignored_now {
+            continue;
+        }
+        let full = root.join(&safe_rel);
+        if let Ok(meta) = fs::symlink_metadata(&full) {
+            if meta.file_type().is_symlink() || meta.is_file() {
+                match fs::remove_file(&full) {
+                    Ok(()) => {
+                        prune_empty_parent_dirs(&root, &full);
+                        actually_removed.push(safe_rel.clone());
+                        pre_removed_ancestors.insert(rel.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(attach_safety_id(CageError::Command(format!(
+                            "移除阻挡 .gitignore 恢复的新增文件 `{safe_rel}` 失败：{e}"
+                        ))));
+                    }
+                }
+            }
+        }
+    }
+
+    run_git_restore_worktree(&root, &ckpt.commit_sha, &gitignore_restores)
+        .map_err(&attach_safety_id)?;
 
     // Phase 2: Remove post-checkpoint additions and prune empty dirs BEFORE restoring remaining files.
     // This prevents case-only rename data loss on macOS case-insensitive APFS (e.g. App.tsx -> app.tsx)
     // and resolves file <-> directory replacements cleanly without partial restore failure.
-    let mut actually_removed = Vec::new();
     for rel in &removed_files {
-        if gitignore_restores
-            .iter()
-            .any(|g| g.eq_ignore_ascii_case(rel))
+        if pre_removed_ancestors.contains(rel)
+            || gitignore_restores
+                .iter()
+                .any(|g| g.eq_ignore_ascii_case(rel))
         {
             continue;
         }
-        let safe_rel = validate_relative_file_path(&root, rel, true)?;
+        let safe_rel = validate_relative_file_path(&root, rel, true).map_err(&attach_safety_id)?;
         let ignored_after_restore = safe_git_cmd(&root)
             .args(["check-ignore", "-q", "--", &safe_rel])
             .status()
@@ -503,9 +559,9 @@ pub fn restore_checkpoint(
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                     Err(e) => {
-                        return Err(CageError::Command(format!(
+                        return Err(attach_safety_id(CageError::Command(format!(
                             "移除快照后新增文件 `{safe_rel}` 失败：{e}"
-                        )));
+                        ))));
                     }
                 }
             }
@@ -514,7 +570,8 @@ pub fn restore_checkpoint(
     removed_files = actually_removed;
 
     // Phase 3: Restore remaining checkpoint files cleanly without clobbering real `.git/index`.
-    run_git_restore_worktree(&root, &ckpt.commit_sha, &remaining_restores)?;
+    run_git_restore_worktree(&root, &ckpt.commit_sha, &remaining_restores)
+        .map_err(&attach_safety_id)?;
 
     Ok(CheckpointRestoreResult {
         ok: true,

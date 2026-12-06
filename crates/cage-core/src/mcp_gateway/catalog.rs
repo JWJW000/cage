@@ -263,19 +263,37 @@ pub(super) fn scan_json_value_dlp_hits(val: &Value, serialized: &str) -> Vec<Dlp
 }
 
 pub(super) fn redact_json_value_in_place(val: &mut Value) {
-    const MAX_JSON_REDACT_DEPTH: usize = 4;
-    fn redact_inner(v: &mut Value, parent_key: Option<&str>, depth: usize) {
+    const MAX_STRUCT_DEPTH: usize = 16;
+    const MAX_JSON_PARSE_DEPTH: usize = 4;
+    fn redact_inner(
+        v: &mut Value,
+        parent_key: Option<&str>,
+        struct_depth: usize,
+        json_parse_depth: usize,
+    ) {
+        if struct_depth > MAX_STRUCT_DEPTH {
+            return;
+        }
         match v {
             Value::String(s) => {
                 let mut redacted = redact_secrets_in_text(s);
-                if depth < MAX_JSON_REDACT_DEPTH && redacted.len() <= 256 * 1024 {
+                let coalesced = crate::guard::coalesce_shell_continuations_and_quotes(&redacted);
+                if coalesced != redacted && !scan_secret_dlp_hits(&coalesced).is_empty() {
+                    redacted = redact_secrets_in_text(&coalesced);
+                }
+                if json_parse_depth < MAX_JSON_PARSE_DEPTH && redacted.len() <= 256 * 1024 {
                     let trimmed = redacted.trim();
                     if (trimmed.starts_with('{') && trimmed.ends_with('}'))
                         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
                     {
                         if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
                             let before = parsed.clone();
-                            redact_inner(&mut parsed, parent_key, depth + 1);
+                            redact_inner(
+                                &mut parsed,
+                                parent_key,
+                                struct_depth + 1,
+                                json_parse_depth + 1,
+                            );
                             if parsed != before {
                                 if let Ok(serialized) = serde_json::to_string(&parsed) {
                                     redacted = serialized;
@@ -293,13 +311,26 @@ pub(super) fn redact_json_value_in_place(val: &mut Value) {
                         } else {
                             redacted = "[REDACTED]".to_string();
                         }
+                    } else {
+                        let coalesced_val =
+                            crate::guard::coalesce_shell_continuations_and_quotes(&redacted);
+                        if coalesced_val != redacted {
+                            let c_ctx = format!("{prefix}{coalesced_val}");
+                            let c_red = redact_secrets_in_text(&c_ctx);
+                            if c_red != c_ctx {
+                                redacted = c_red
+                                    .strip_prefix(&prefix)
+                                    .map(|r| r.to_string())
+                                    .unwrap_or_else(|| "[REDACTED]".to_string());
+                            }
+                        }
                     }
                 }
                 *s = redacted;
             }
             Value::Array(arr) => {
                 for item in arr {
-                    redact_inner(item, parent_key, depth + 1);
+                    redact_inner(item, parent_key, struct_depth + 1, json_parse_depth);
                 }
             }
             Value::Object(map) => {
@@ -310,19 +341,19 @@ pub(super) fn redact_json_value_in_place(val: &mut Value) {
                     let old = std::mem::take(map);
                     for (k, mut child) in old {
                         let red_k = redact_secrets_in_text(&k);
-                        redact_inner(&mut child, Some(&k), depth + 1);
+                        redact_inner(&mut child, Some(&k), struct_depth + 1, json_parse_depth);
                         map.insert(red_k, child);
                     }
                 } else {
                     for (k, child) in map.iter_mut() {
-                        redact_inner(child, Some(k.as_str()), depth + 1);
+                        redact_inner(child, Some(k.as_str()), struct_depth + 1, json_parse_depth);
                     }
                 }
             }
             _ => {}
         }
     }
-    redact_inner(val, None, 0);
+    redact_inner(val, None, 0, 0);
 }
 
 pub(super) fn catalog_server_from_probe(probe: &McpProbeResult) -> GatewayCatalogServer {

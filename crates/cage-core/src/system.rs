@@ -214,7 +214,7 @@ pub(crate) fn collect_git_filter_disable_args(root: &Path) -> Result<Vec<String>
             "--includes",
             "--name-only",
             "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process)$",
+            r"^filter\..*\.(clean|smudge|process|required)$",
         ])
         .output()?;
     if !out.status.success() {
@@ -239,7 +239,11 @@ pub(crate) fn collect_git_filter_disable_args(root: &Path) -> Result<Vec<String>
             )));
         }
         if seen.insert(k.to_string()) {
-            args.push(format!("{k}="));
+            if k.ends_with(".required") {
+                args.push(format!("{k}=false"));
+            } else {
+                args.push(format!("{k}="));
+            }
         }
     }
     Ok(args)
@@ -1982,9 +1986,8 @@ pub(crate) fn set_new_process_group(cmd: &mut std::process::Command) {
 pub(crate) fn set_new_process_group(_cmd: &mut std::process::Command) {}
 
 pub(crate) fn terminate_child_process_group(child: &mut std::process::Child) {
-    if matches!(child.try_wait(), Ok(Some(_))) {
-        return;
-    }
+    // Signal `-pid` BEFORE `wait()` because POSIX keeps a zombie's PID/PGID reserved until reaped;
+    // skipping kill when `try_wait()` sees an exited leader would orphan background grandchildren.
     #[cfg(unix)]
     {
         let pid = child.id() as libc::pid_t;

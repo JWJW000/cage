@@ -116,7 +116,20 @@ impl PersistentStdioClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::system::set_new_process_group(&mut cmd);
+        for key in [
+            "CAGE_APPROVAL_SOCK",
+            "CAGE_APPROVAL_ADMIN_SOCK",
+            "CAGE_APPROVAL_ADMIN_TOKEN_FILE",
+            "CAGE_APPROVAL_ADMIN_TOKEN",
+            "CAGE_SKIP_HOOK",
+            "CAGE_TOOL_TRACE_FILE",
+        ] {
+            cmd.env_remove(key);
+        }
         for (k, v) in &spec.env {
+            if k.to_ascii_uppercase().starts_with("CAGE_") {
+                continue;
+            }
             cmd.env(k, expand_env_value(v));
         }
         let mut child = cmd
@@ -679,8 +692,13 @@ impl PersistentHttpClient {
                     }
                     McpPinStatus::Pinned | McpPinStatus::Unpinned => {
                         let is_pinned = matches!(self.pin_status, McpPinStatus::Pinned);
-                        let tool_entry = self.catalog.tools.iter().find(|t| t.name == tool_name);
-                        if tool_entry.is_none() && (enforce_block_policy || is_pinned) {
+                        let tool_exists = self.catalog.tools.iter().any(|t| t.name == tool_name);
+                        let tool_poisoned = self
+                            .catalog
+                            .tools
+                            .iter()
+                            .any(|t| t.name == tool_name && t.has_critical_poisoning);
+                        if !tool_exists && (enforce_block_policy || is_pinned) {
                             return Err(UpstreamCallError::Other(format!(
                                 "Cage Gateway 拦截 · 重建会话后工具「{}::{tool_name}」不在已校验清单中",
                                 self.spec.name
@@ -688,8 +706,7 @@ impl PersistentHttpClient {
                         }
                         if enforce_block_policy
                             && !is_pinned
-                            && (tool_entry.is_some_and(|t| t.has_critical_poisoning)
-                                || self.catalog.has_critical_instructions_poisoning)
+                            && (tool_poisoned || self.catalog.has_critical_instructions_poisoning)
                         {
                             return Err(UpstreamCallError::Other(format!(
                                 "Cage Gateway 拦截 · 重建会话后工具「{}::{tool_name}」命中高危提示词投毒特征",

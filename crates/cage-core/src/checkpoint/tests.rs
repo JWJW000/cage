@@ -630,3 +630,67 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase22_checkpoint_handles_git_lfs_required_filter_and_subdir_gitignore_file_swap() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_ckpt_p22_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git").current_dir(&repo).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@cage.local"]);
+        git(&["config", "user.name", "Test"]);
+
+        let lfs_marker = base.join("lfs_ran.txt");
+        git(&[
+            "config",
+            "--local",
+            "filter.lfs.clean",
+            &format!("sh -c 'echo LFS > \"{}\"; cat'", lfs_marker.display()),
+        ]);
+        git(&["config", "--local", "filter.lfs.required", "true"]);
+        fs::write(repo.join(".gitattributes"), "*.bin filter=lfs diff=lfs merge=lfs -text\n").unwrap();
+        fs::write(repo.join("asset.bin"), b"binary-v1").unwrap();
+        fs::write(repo.join("sub/.gitignore"), "local.secret\n").unwrap();
+        fs::write(repo.join("sub/code.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+        git(&["add", ".gitattributes", "sub/.gitignore", "sub/code.rs"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let repo_s = repo.display().to_string();
+        let ckpt = create_checkpoint(&repo_s, Some("lfs-and-sub"), Some("user"), false).unwrap();
+        assert!(!lfs_marker.exists(), "filter.lfs.clean must never execute");
+
+        fs::write(repo.join("asset.bin"), b"binary-v2").unwrap();
+        fs::remove_dir_all(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub"), "regular file replacing sub directory\n").unwrap();
+
+        let diff = diff_checkpoint(&repo_s, &ckpt.checkpoint.id).unwrap();
+        assert!(diff.changed_files.contains(&"asset.bin".to_string()));
+        assert!(!lfs_marker.exists(), "filter.lfs.clean must not run on diff");
+
+        let restored = restore_checkpoint(&repo_s, &ckpt.checkpoint.id, &[], false).unwrap();
+        assert!(restored.ok);
+        assert_eq!(fs::read(repo.join("asset.bin")).unwrap(), b"binary-v1");
+        assert!(repo.join("sub").is_dir());
+        assert_eq!(fs::read_to_string(repo.join("sub/.gitignore")).unwrap(), "local.secret\n");
+        assert_eq!(fs::read_to_string(repo.join("sub/code.rs")).unwrap(), "pub fn v() -> u32 { 1 }\n");
+        assert!(!lfs_marker.exists(), "filter.lfs.clean must not run on restore");
+
+        let _ = fs::remove_dir_all(&base);
+    }

@@ -16,9 +16,6 @@ impl ChildGuard {
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Ok(Some(_)) = self.child.try_wait() {
-            return;
-        }
         std::thread::sleep(Duration::from_millis(30));
         crate::system::terminate_child_process_group(&mut self.child);
     }
@@ -494,7 +491,20 @@ pub(super) fn probe_stdio(
         cmd.env("PYTHONSAFEPATH", "1");
         cmd.env("PYTHONDONTWRITEBYTECODE", "1");
     } else {
+        for key in [
+            "CAGE_APPROVAL_SOCK",
+            "CAGE_APPROVAL_ADMIN_SOCK",
+            "CAGE_APPROVAL_ADMIN_TOKEN_FILE",
+            "CAGE_APPROVAL_ADMIN_TOKEN",
+            "CAGE_SKIP_HOOK",
+            "CAGE_TOOL_TRACE_FILE",
+        ] {
+            cmd.env_remove(key);
+        }
         for (k, v) in &spec.env {
+            if k.to_ascii_uppercase().starts_with("CAGE_") {
+                continue;
+            }
             cmd.env(k, expand_env_value(v));
         }
     }

@@ -518,10 +518,14 @@ impl GatewayRuntime {
             .iter()
             .find(|t| t.name == tool_name)
             .ok_or_else(|| format!("上游 `{server}` 中未找到工具 `{tool_name}`"))?;
+        let any_poisoned = srv
+            .tools
+            .iter()
+            .any(|t| t.name == tool_name && t.has_critical_poisoning);
 
         if self.policy == GatewaySecurityPolicy::Block
             && !is_pinned
-            && (tool.has_critical_poisoning || srv.has_critical_instructions_poisoning)
+            && (any_poisoned || srv.has_critical_instructions_poisoning)
         {
             return Err(format!(
                 "Cage Gateway 拦截 · 工具「{server}::{tool_name}」的定义命中高危提示词投毒特征，拒绝透传给模型"
@@ -533,7 +537,7 @@ impl GatewayRuntime {
             "tool": tool.name,
             "description": tool.description,
             "inputSchema": tool.input_schema,
-            "has_critical_poisoning": tool.has_critical_poisoning,
+            "has_critical_poisoning": any_poisoned,
             "schema_bundle_sha256": srv.schema_bundle_sha256,
         });
         serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
@@ -873,8 +877,12 @@ impl GatewayRuntime {
                 McpPinStatus::Pinned | McpPinStatus::Unpinned => {
                     let is_pinned = matches!(current_pin_status, McpPinStatus::Pinned);
                     let cat = client.catalog();
-                    let tool_entry = cat.tools.iter().find(|t| t.name == tool_name);
-                    if tool_entry.is_none()
+                    let tool_exists = cat.tools.iter().any(|t| t.name == tool_name);
+                    let tool_poisoned = cat
+                        .tools
+                        .iter()
+                        .any(|t| t.name == tool_name && t.has_critical_poisoning);
+                    if !tool_exists
                         && (self.policy == GatewaySecurityPolicy::Block || is_pinned)
                     {
                         Some((
@@ -884,8 +892,7 @@ impl GatewayRuntime {
                             "CAGE-GW-UNLISTED",
                             format!("unlisted_tool:{server}::{tool_name}"),
                         ))
-                    } else if (tool_entry.is_some_and(|t| t.has_critical_poisoning)
-                        || cat.has_critical_instructions_poisoning)
+                    } else if (tool_poisoned || cat.has_critical_instructions_poisoning)
                         && !is_pinned
                         && self.policy == GatewaySecurityPolicy::Block
                     {

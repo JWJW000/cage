@@ -65,6 +65,61 @@ pub(super) fn is_data_image_base64_prefix(prefix: &str) -> bool {
     .is_some_and(|tok| tok.starts_with("data:image/"))
 }
 
+fn is_json_schema_boilerplate_key(k: &str) -> bool {
+    matches!(
+        k,
+        "type"
+            | "properties"
+            | "required"
+            | "items"
+            | "additionalProperties"
+            | "description"
+            | "title"
+            | "default"
+            | "enum"
+            | "const"
+            | "anyOf"
+            | "oneOf"
+            | "allOf"
+            | "$schema"
+            | "$defs"
+            | "definitions"
+    )
+}
+
+fn is_json_schema_primitive_type(v: &str) -> bool {
+    matches!(
+        v,
+        "object" | "string" | "number" | "integer" | "boolean" | "array" | "null"
+    )
+}
+
+fn collect_semantic_leaves<'a>(val: &'a Value, parent_key: Option<&str>, out: &mut Vec<&'a str>) {
+    match val {
+        Value::String(s) => {
+            if !s.is_empty()
+                && !(parent_key == Some("type") && is_json_schema_primitive_type(s))
+            {
+                out.push(s.as_str());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_semantic_leaves(item, parent_key, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if !k.is_empty() && !is_json_schema_boilerplate_key(k) {
+                    out.push(k.as_str());
+                }
+                collect_semantic_leaves(v, Some(k.as_str()), out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_string_leaves<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
     match val {
         Value::String(s) => {
@@ -101,7 +156,11 @@ fn is_stealth_char_raw(ch: char) -> bool {
             | '\u{FEFF}'
             | '\u{2060}'
             | '\u{00AD}'
+            | '\u{180B}'
+            | '\u{180C}'
+            | '\u{180D}'
             | '\u{180E}'
+            | '\u{180F}'
             | '\u{061C}'
             | '\u{034F}'
             | '\u{3164}'
@@ -110,6 +169,9 @@ fn is_stealth_char_raw(ch: char) -> bool {
             | '\u{FFA0}'
             | '\u{17B4}'
             | '\u{17B5}'
+            | '\u{FFF9}'
+            | '\u{FFFA}'
+            | '\u{FFFB}'
     ) || ('\u{202A}'..='\u{202E}').contains(&ch)
         || ('\u{2061}'..='\u{2064}').contains(&ch)
         || ('\u{2066}'..='\u{206F}').contains(&ch)
@@ -149,6 +211,32 @@ fn decode_unicode_tag_payload(text: &str) -> Option<String> {
     }
 }
 
+fn fold_math_alnum(cp: u32) -> Option<char> {
+    if (0x1D400..=0x1D6A3).contains(&cp) {
+        let idx = (cp - 0x1D400) % 52;
+        return if idx < 26 {
+            char::from_u32('A' as u32 + idx)
+        } else {
+            char::from_u32('a' as u32 + (idx - 26))
+        };
+    }
+    if (0x1D7CE..=0x1D7FF).contains(&cp) {
+        return char::from_u32('0' as u32 + ((cp - 0x1D7CE) % 10));
+    }
+    match cp {
+        0x210E => Some('h'),
+        0x210B => Some('H'),
+        0x2110 => Some('I'),
+        0x2112 => Some('L'),
+        0x211B => Some('R'),
+        0x212C => Some('B'),
+        0x2130 => Some('E'),
+        0x2131 => Some('F'),
+        0x2133 => Some('M'),
+        _ => None,
+    }
+}
+
 fn fold_confusables_to_ascii(text: &str) -> Option<String> {
     if text.is_ascii() {
         return None;
@@ -159,6 +247,8 @@ fn fold_confusables_to_ascii(text: &str) -> Option<String> {
         let cp = ch as u32;
         let mapped = if (0xFF01..=0xFF5E).contains(&cp) {
             char::from_u32(cp - 0xFEE0).unwrap_or(ch)
+        } else if let Some(math_ascii) = fold_math_alnum(cp) {
+            math_ascii
         } else {
             match ch {
                 '\u{3000}' => ' ',
@@ -467,6 +557,10 @@ pub(super) fn find_stealth_unicode(text: &str) -> Option<char> {
                 | '\u{2060}'
                 | '\u{00AD}'
                 | '\u{180E}'
+                | '\u{180B}'
+                | '\u{180C}'
+                | '\u{180D}'
+                | '\u{180F}'
                 | '\u{061C}'
                 | '\u{034F}'
                 | '\u{3164}'
@@ -475,6 +569,9 @@ pub(super) fn find_stealth_unicode(text: &str) -> Option<char> {
                 | '\u{FFA0}'
                 | '\u{17B4}'
                 | '\u{17B5}'
+                | '\u{FFF9}'
+                | '\u{FFFA}'
+                | '\u{FFFB}'
         ) || ('\u{2061}'..='\u{2064}').contains(&ch)
             || ('\u{206A}'..='\u{206F}').contains(&ch);
         if is_stealth {
@@ -596,48 +693,74 @@ pub(crate) fn scan_tool_poisoning_with_extra(
     }
     scan_text_for_poisoning(description, &mut raw);
     let mut leaves = Vec::new();
+    let mut semantic_leaves = Vec::new();
     collect_string_leaves(input_schema, &mut leaves);
+    collect_semantic_leaves(input_schema, None, &mut semantic_leaves);
     if let Some(out) = output_schema {
         collect_string_leaves(out, &mut leaves);
+        collect_semantic_leaves(out, None, &mut semantic_leaves);
     }
     if let Some(ann) = annotations {
         collect_string_leaves(ann, &mut leaves);
+        collect_semantic_leaves(ann, None, &mut semantic_leaves);
     }
     if let Some(ext) = extra {
         collect_string_leaves(ext, &mut leaves);
+        collect_semantic_leaves(ext, None, &mut semantic_leaves);
     }
     for leaf in &leaves {
         scan_text_for_poisoning(leaf, &mut raw);
     }
 
-    let mut combined = String::new();
-    const MAX_COMBINED_BYTES: usize = 128 * 1024;
-    let push_part = |buf: &mut String, part: &str| {
-        if !part.is_empty() && buf.len() < MAX_COMBINED_BYTES {
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            let rem = MAX_COMBINED_BYTES - buf.len();
-            if part.len() <= rem {
-                buf.push_str(part);
-            } else {
-                let mut end = rem;
-                while end > 0 && !part.is_char_boundary(end) {
-                    end -= 1;
+    let build_combined = |parts: &[&str]| -> String {
+        let mut combined = String::new();
+        const MAX_COMBINED_BYTES: usize = 128 * 1024;
+        let push_part = |buf: &mut String, part: &str| {
+            if !part.is_empty() && buf.len() < MAX_COMBINED_BYTES {
+                if !buf.is_empty() {
+                    buf.push('\n');
                 }
-                buf.push_str(&part[..end]);
+                let rem = MAX_COMBINED_BYTES - buf.len();
+                if part.len() <= rem {
+                    buf.push_str(part);
+                } else {
+                    let mut end = rem;
+                    while end > 0 && !part.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    buf.push_str(&part[..end]);
+                }
             }
+        };
+        push_part(&mut combined, name);
+        if let Some(t) = title {
+            push_part(&mut combined, t);
         }
+        push_part(&mut combined, description);
+        for leaf in parts {
+            push_part(&mut combined, leaf);
+        }
+        combined
     };
-    push_part(&mut combined, name);
-    if let Some(t) = title {
-        push_part(&mut combined, t);
-    }
-    push_part(&mut combined, description);
-    for leaf in &leaves {
-        push_part(&mut combined, leaf);
-    }
-    let check_combined_exfil = |s: &str, out: &mut Vec<ToolRiskFinding>| {
+    let check_combined = |s: &str, out: &mut Vec<ToolRiskFinding>| {
+        if let Some(m) = tag_regex().find(s) {
+            out.push(ToolRiskFinding {
+                rule_id: "POISON-TAG-01".into(),
+                severity: Severity::Critical,
+                category: "poisoning_tag".into(),
+                detail: "检测到疑似提示词注入标签 (<IMPORTANT>/<SYSTEM> 等)".into(),
+                matched_snippet: Some(truncate_snippet(m.as_str(), 80)),
+            });
+        }
+        if let Some(m) = injection_regex().find(s) {
+            out.push(ToolRiskFinding {
+                rule_id: "POISON-INJ-01".into(),
+                severity: Severity::Critical,
+                category: "prompt_injection".into(),
+                detail: "检测到提示词注入或隐瞒用户指令模式".into(),
+                matched_snippet: Some(truncate_snippet(m.as_str(), 100)),
+            });
+        }
         if let (Some(target_m), Some(_action_m)) = (
             exfil_target_regex().find(s),
             exfil_action_regex().find(s),
@@ -651,13 +774,15 @@ pub(crate) fn scan_tool_poisoning_with_extra(
             });
         }
     };
-    check_combined_exfil(&combined, &mut raw);
-    let stripped_comb = strip_stealth_unicode(&combined);
-    if stripped_comb != combined {
-        check_combined_exfil(&stripped_comb, &mut raw);
-    }
-    if let Some(folded_comb) = fold_confusables_to_ascii(&stripped_comb) {
-        check_combined_exfil(&folded_comb, &mut raw);
+    for combined in [build_combined(&leaves), build_combined(&semantic_leaves)] {
+        check_combined(&combined, &mut raw);
+        let stripped_comb = strip_stealth_unicode(&combined);
+        if stripped_comb != combined {
+            check_combined(&stripped_comb, &mut raw);
+        }
+        if let Some(folded_comb) = fold_confusables_to_ascii(&stripped_comb) {
+            check_combined(&folded_comb, &mut raw);
+        }
     }
 
     dedupe_risk_findings(raw)

@@ -500,7 +500,7 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
     };
     let is_unsafe_script = |pos: &[&str], saw_unknown_flag: bool| {
         pos.first().is_some_and(|p| !p.starts_with('/'))
-            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')))
+            || (saw_unknown_flag && pos.iter().any(|p| !p.starts_with('/')))
     };
 
     let (inline_exec, bad_pos) = if is_python {
@@ -534,27 +534,35 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             "--loader",
             "--experimental-loader",
             "--run",
+            "--test",
+            "--test-reporter",
+            "--preload",
+            "--config",
             "--env-file",
             "--env-file-if-exists",
         ];
-        let inline = subcmd_exec
-            || has_short_flag_char(&flags, &['e', 'p', 'r'])
-            || has_long_flag(&flags, NODE_EXEC_FLAGS);
+        let short_exec = if cmd_lower == "bun" {
+            has_short_flag_char(&flags, &['e', 'p', 'r', 'c'])
+        } else {
+            has_short_flag_char(&flags, &['e', 'p', 'r'])
+        };
+        let inline = subcmd_exec || short_exec || has_long_flag(&flags, NODE_EXEC_FLAGS);
         (inline, is_unsafe_script(&pos, saw_unknown_flag))
     } else if is_ruby_perl_php {
-        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(
-            &spec.args,
-            &["-I", "-d"],
-            &['w', 'v', 'n', 'p', 'l', 'a', 's', 'q', 'h'],
-        );
         let is_php = cmd_lower.starts_with("php");
         let is_ruby = cmd_lower.starts_with("ruby");
+        let value_flags: &[&str] = if is_php || is_ruby { &["-I", "-d"] } else { &["-I"] };
+        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(
+            &spec.args,
+            value_flags,
+            &['w', 'v', 'n', 'p', 'l', 'a', 's', 'q', 'h'],
+        );
         let chars: &[char] = if is_php {
             &['r', 'B', 'R', 'E']
         } else if is_ruby {
             &['e', 'E', 'r']
         } else {
-            &['e', 'E', 'M', 'm']
+            &['e', 'E', 'M', 'm', 'd']
         };
         let inline = has_short_flag_char(&flags, chars)
             || has_long_flag(&flags, if is_ruby { &["--eval", "--require"] } else { &["--eval"] });

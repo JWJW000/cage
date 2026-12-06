@@ -11,7 +11,6 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 pub(super) const MAX_TURN_TEXT_CHARS: usize = 3_500;
 pub(super) const MAX_LINE_BYTES: usize = 2 * 1024 * 1024; // 2 MB cap against giant screenshot tool_result lines
@@ -197,6 +196,36 @@ pub(super) fn anonymize_home_paths(text: &str) -> String {
     let re = RE_USER_PATH
         .get_or_init(|| regex::Regex::new(r"/(?:Users|home)/[A-Za-z0-9._-]+").unwrap());
     re.replace_all(&out, "~").into_owned()
+}
+
+pub(super) fn trim_capped_sql_tail(raw: &str, cap_chars: usize) -> &str {
+    let Some((slice_end, _)) = raw.char_indices().nth(cap_chars) else {
+        return raw;
+    };
+    let capped = &raw[..slice_end];
+    match capped.rfind(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | ',' | ';' | '<' | '>')
+    }) {
+        Some(idx) => &capped[..idx],
+        None => "",
+    }
+}
+
+pub(super) fn truncate_utf8_bytes_safe(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let capped = &s[..end];
+    match capped.rfind(|c: char| {
+        c.is_whitespace() || matches!(c, '"' | '\'' | '{' | '}' | '[' | ']' | ',' | ';' | '<' | '>')
+    }) {
+        Some(idx) => &capped[..idx],
+        None => "",
+    }
 }
 
 pub(super) fn sanitize_turn_text(raw: &str, redact: bool, anonymize: bool, max_chars: usize) -> String {

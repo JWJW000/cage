@@ -12,7 +12,8 @@ use std::time::UNIX_EPOCH;
 
 const MAX_SESSION_STREAM_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SESSION_LINE_BYTES: usize = 2 * 1024 * 1024;
-const SESSION_HEAD_BYTES: u64 = 8_192;
+const SESSION_HEAD_LINES: usize = 8;
+const SESSION_HEAD_MAX_BYTES: usize = 2 * 1024 * 1024;
 const SESSION_TAIL_BYTES: u64 = 160_000;
 
 pub(super) fn unwrap_opencode_model_name(v: &Value) -> Option<String> {
@@ -122,41 +123,75 @@ pub(super) fn collect_recent_jsonl_files(
     found
 }
 
-fn read_head_and_tail_utf8(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<String> {
+fn read_head_lines_and_tail_utf8(
+    path: &Path,
+    max_head_lines: usize,
+    max_head_bytes: usize,
+    tail_bytes: u64,
+) -> Option<(String, bool)> {
     let mut f = crate::system::open_regular_nofollow(path)?;
     let len = f.metadata().ok()?.len();
-    let combined = head_bytes.saturating_add(tail_bytes);
-    if len <= combined {
+    let small_threshold = tail_bytes.saturating_add(64 * 1024);
+    if len <= small_threshold {
         let mut buf = Vec::new();
-        f.take(combined.saturating_add(4096))
+        f.take(small_threshold.saturating_add(4096))
             .read_to_end(&mut buf)
             .ok()?;
-        return Some(String::from_utf8_lossy(&buf).into_owned());
+        return Some((String::from_utf8_lossy(&buf).into_owned(), false));
     }
-    let mut head_buf = Vec::new();
-    f.by_ref()
-        .take(head_bytes)
-        .read_to_end(&mut head_buf)
-        .ok()?;
+
+    let mut head_lines: Vec<String> = Vec::new();
+    let mut head_bytes_used = 0usize;
+    let mut saw_eof = false;
+    let mut skipped_head_line = false;
+    {
+        let mut reader = BufReader::new(f.by_ref());
+        let mut line_buf = Vec::new();
+        while head_lines.len() < max_head_lines && head_bytes_used < max_head_bytes {
+            match crate::transcripts::read_bounded_line(
+                &mut reader,
+                &mut line_buf,
+                MAX_SESSION_LINE_BYTES,
+            ) {
+                Ok(Some(true)) => {
+                    let line_len = line_buf.len().saturating_add(1);
+                    if !head_lines.is_empty()
+                        && head_bytes_used.saturating_add(line_len) > max_head_bytes
+                    {
+                        break;
+                    }
+                    head_bytes_used = head_bytes_used.saturating_add(line_len);
+                    head_lines.push(String::from_utf8_lossy(&line_buf).into_owned());
+                }
+                Ok(Some(false)) => {
+                    skipped_head_line = true;
+                    break;
+                }
+                Ok(None) => {
+                    saw_eof = true;
+                    break;
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    if saw_eof && !skipped_head_line {
+        return Some((head_lines.join("\n"), false));
+    }
 
     f.seek(SeekFrom::End(-(tail_bytes as i64))).ok()?;
     let mut tail_buf = Vec::new();
     f.take(tail_bytes.saturating_add(4096))
         .read_to_end(&mut tail_buf)
         .ok()?;
-
-    let head_str = String::from_utf8_lossy(&head_buf);
     let tail_str = String::from_utf8_lossy(&tail_buf);
-    // Trim partial last line of head and partial first line of tail to avoid broken JSON lines.
-    let head_clean = head_str
-        .rfind('\n')
-        .map(|i| &head_str[..i])
-        .unwrap_or(&head_str);
     let tail_clean = tail_str
         .find('\n')
         .map(|i| &tail_str[i + 1..])
         .unwrap_or(&tail_str);
-    Some(format!("{head_clean}\n{tail_clean}"))
+    let head_str = head_lines.join("\n");
+    Some((format!("{head_str}\n{tail_clean}"), true))
 }
 
 #[derive(Clone)]
@@ -380,7 +415,12 @@ pub(super) fn parse_claude_session_file(
     } else {
         had_skipped_line = true;
         drop(file);
-        let text = read_head_and_tail_utf8(path, SESSION_HEAD_BYTES, SESSION_TAIL_BYTES)?;
+        let (text, _) = read_head_lines_and_tail_utf8(
+            path,
+            SESSION_HEAD_LINES,
+            SESSION_HEAD_MAX_BYTES,
+            SESSION_TAIL_BYTES,
+        )?;
         for line in text.lines() {
             process_line(line);
         }
@@ -504,7 +544,12 @@ pub(super) fn parse_codex_session_file(
         }
     }
 
-    let text = read_head_and_tail_utf8(path, SESSION_HEAD_BYTES, SESSION_TAIL_BYTES)?;
+    let (text, was_truncated) = read_head_lines_and_tail_utf8(
+        path,
+        SESSION_HEAD_LINES,
+        SESSION_HEAD_MAX_BYTES,
+        SESSION_TAIL_BYTES,
+    )?;
     let mut session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -664,7 +709,7 @@ pub(super) fn parse_codex_session_file(
         cwd = "unknown".into();
     }
 
-    let effective_last = if file_len > SESSION_HEAD_BYTES + SESSION_TAIL_BYTES {
+    let effective_last = if was_truncated {
         last_ts.map(|ts| ts.max(mtime)).unwrap_or(mtime)
     } else {
         last_ts.unwrap_or(mtime)

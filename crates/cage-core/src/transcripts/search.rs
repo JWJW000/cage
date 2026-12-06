@@ -294,22 +294,14 @@ fn search_gemini_json_file(
 }
 
 pub(super) fn sqlite_tables(db_path: &Path) -> HashSet<String> {
-    let Ok(out) = Command::new("sqlite3")
-        .args(["-readonly", "-json", "-cmd", ".timeout 1500"])
-        .arg(db_path)
-        .arg("SELECT name FROM sqlite_master WHERE type='table';")
-        .output()
-    else {
-        return HashSet::new();
-    };
-    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-        return HashSet::new();
-    }
-    serde_json::from_slice::<Vec<Value>>(&out.stdout)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(|s| s.to_string()))
-        .collect()
+    crate::cost::run_sqlite_json_checked(
+        db_path,
+        "SELECT name FROM sqlite_master WHERE type='table';",
+    )
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|v| v.get("name").and_then(|s| s.as_str()).map(|s| s.to_string()))
+    .collect()
 }
 
 fn search_opencode_db(
@@ -352,21 +344,10 @@ fn search_opencode_db(
         .map(|c| format!(" AND s.time_updated >= {}", c.timestamp_millis()))
         .unwrap_or_default();
     let sql = format!(
-        "SELECT s.id AS sid, s.directory AS dir, s.time_updated AS tu, substr(CAST(m.data AS TEXT), 1, 8000) AS data FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE lower(CAST(m.data AS TEXT)) LIKE '%{primary}%' ESCAPE '\\'{cutoff_clause} ORDER BY s.time_updated DESC LIMIT 60;"
+        "SELECT s.id AS sid, s.directory AS dir, s.time_updated AS tu, substr(CAST(m.data AS TEXT), 1, 8001) AS data FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE lower(CAST(m.data AS TEXT)) LIKE '%{primary}%' ESCAPE '\\'{cutoff_clause} ORDER BY s.time_updated DESC LIMIT 60;"
     );
 
-    let Ok(out) = Command::new("sqlite3")
-        .args(["-readonly", "-json", "-cmd", ".timeout 2000"])
-        .arg(&db_path)
-        .arg(&sql)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-        return Vec::new();
-    }
-    let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+    let Some(rows) = crate::cost::run_sqlite_json_checked(&db_path, &sql) else {
         return Vec::new();
     };
 
@@ -381,7 +362,10 @@ fn search_opencode_db(
                 continue;
             }
         }
-        let raw_data = row.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_data = trim_capped_sql_tail(
+            row.get("data").and_then(|v| v.as_str()).unwrap_or(""),
+            8000,
+        );
         let visible_text = serde_json::from_str::<Value>(raw_data)
             .ok()
             .and_then(|dv| {
@@ -446,20 +430,9 @@ fn search_cursor_db(
         .replace('_', "\\_");
     // Bounded metadata-first query so >1GB state.vscdb never OOMs stdout.
     let sql = format!(
-        "SELECT key, substr(CAST(value AS TEXT), 1, 16000) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%' AND lower(substr(CAST(value AS TEXT), 1, 16000)) LIKE '%{primary}%' ESCAPE '\\' LIMIT 25;"
+        "SELECT key, substr(CAST(value AS TEXT), 1, 16001) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%' AND lower(substr(CAST(value AS TEXT), 1, 16000)) LIKE '%{primary}%' ESCAPE '\\' LIMIT 25;"
     );
-    let Ok(out) = Command::new("sqlite3")
-        .args(["-readonly", "-json", "-cmd", ".timeout 1500"])
-        .arg(&db_path)
-        .arg(&sql)
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() || out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-        return Vec::new();
-    }
-    let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+    let Some(rows) = crate::cost::run_sqlite_json_checked(&db_path, &sql) else {
         return Vec::new();
     };
     let mut hits = Vec::new();
@@ -468,7 +441,10 @@ fn search_cursor_db(
             continue;
         };
         let sid = key.strip_prefix("composerData:").unwrap_or(key);
-        let val_str = row.get("val").and_then(|v| v.as_str()).unwrap_or("");
+        let val_str = trim_capped_sql_tail(
+            row.get("val").and_then(|v| v.as_str()).unwrap_or(""),
+            16000,
+        );
         let parsed = serde_json::from_str::<Value>(val_str).ok();
         let name = parsed
             .as_ref()
@@ -691,19 +667,9 @@ fn extract_transcript_head_meta(cand: &CandidateTranscriptFile) -> Option<(Strin
             .to_string();
         return (!sid.is_empty()).then_some((sid, proj));
     }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let f = opts.open(&cand.path).ok()?;
-    if !f.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut reader = BufReader::new(f);
+    let mut reader = open_transcript_reader(&cand.path).ok()?;
     let mut sid = default_sid;
+    let mut found_sid = false;
     let mut proj = String::new();
     let mut line_buf = Vec::new();
     let mut lines_seen = 0usize;
@@ -731,15 +697,18 @@ fn extract_transcript_head_meta(cand: &CandidateTranscriptFile) -> Option<(Strin
                             proj = c.to_string();
                         }
                     }
-                    if let Some(s) = v
-                        .get("sessionId")
-                        .or_else(|| v.get("payload").and_then(|p| p.get("id")))
-                        .and_then(|x| x.as_str())
-                        .filter(|s| !s.is_empty())
-                    {
-                        sid = s.to_string();
+                    if !found_sid {
+                        if let Some(s) = v
+                            .get("sessionId")
+                            .or_else(|| v.get("payload").and_then(|p| p.get("id")))
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            sid = s.to_string();
+                            found_sid = true;
+                        }
                     }
-                    if !proj.is_empty() && !sid.is_empty() {
+                    if !proj.is_empty() && found_sid {
                         break;
                     }
                 }

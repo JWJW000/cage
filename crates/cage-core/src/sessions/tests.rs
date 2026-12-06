@@ -595,3 +595,121 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase14_sessions_path_matches_runner_classifier_and_large_codex_head() {
+        use super::scan::path_matches;
+
+        // 1. path_matches must reject relative-vs-absolute collisions & distinct roots
+        assert!(!path_matches("/Users/dev/work/app", "app"));
+        assert!(!path_matches("app", "/Users/dev/work/app"));
+        assert!(!path_matches("/Users/dev/work/app", "/Users/dev/personal/app"));
+        assert!(!path_matches("/Users/dev/work/app", "unknown"));
+        assert!(path_matches("/Users/dev/work/app/", "/Users/dev/work/app"));
+
+        // 2. Runner & package manager classification must not false-positive on install/args
+        assert!(classify_running_agent("npm", "npm install -g @anthropic-ai/claude-code").is_none());
+        assert!(classify_running_agent("pnpm", "pnpm add @openai/codex").is_none());
+        assert!(classify_running_agent("yarn", "yarn add @google/gemini-cli").is_none());
+        assert!(classify_running_agent("bun", "bun add @anthropic-ai/claude-code").is_none());
+        assert!(classify_running_agent("deno", "deno info @openai/codex").is_none());
+        assert!(classify_running_agent("node", "node my-tool.js --mention @anthropic-ai/claude-code").is_none());
+        assert!(classify_running_agent("node", "node -e console.log('@openai/codex')").is_none());
+        assert!(classify_running_agent("python3", "python3 my_script.py -m aider").is_none());
+        assert!(classify_running_agent("python3", "python3 -m pytest -m aider").is_none());
+        assert!(classify_running_agent("python3", "python3 -c import_aider").is_none());
+        assert!(classify_running_agent_argv(
+            "aider",
+            &[],
+            Some(Path::new("/usr/local/bin/unrelated-tool")),
+        )
+        .is_none());
+
+        assert_eq!(
+            classify_running_agent("npx", "npx -y @anthropic-ai/claude-code@latest"),
+            Some(("claude", "Claude Code"))
+        );
+        assert_eq!(
+            classify_running_agent("npm", "npm exec -- @openai/codex"),
+            Some(("codex", "Codex CLI"))
+        );
+        assert_eq!(
+            classify_running_agent("pnpm", "pnpm dlx @google/gemini-cli"),
+            Some(("gemini", "Gemini CLI"))
+        );
+        assert_eq!(
+            classify_running_agent(
+                "env",
+                "env FOO=1 node --max-old-space-size 4096 /opt/homebrew/bin/claude --resume s1"
+            ),
+            Some(("claude", "Claude Code"))
+        );
+        assert_eq!(
+            classify_running_agent("python3", "python3 -u -m aider --model sonnet"),
+            Some(("aider", "Aider"))
+        );
+        assert_eq!(
+            classify_running_agent("python3", "python3 -X dev /venv/bin/aider"),
+            Some(("aider", "Aider"))
+        );
+
+        // 3. Codex JSONL with >8 KiB session_meta line 1 in a >250 KiB file retains metadata
+        let base = std::env::temp_dir().join(format!("cage_sess_p14_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let codex_dir = base.join(".codex/sessions/2026/12/06");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let now = Utc::now();
+        let t1 = (now - Duration::seconds(15)).to_rfc3339();
+        let huge_prompt = "P".repeat(16_384);
+        let mut lines = vec![serde_json::json!({
+            "timestamp": t1,
+            "type": "session_meta",
+            "payload": {
+                "id": "codex-big-meta-42",
+                "cwd": "/Users/dev/big-repo",
+                "git": { "branch": "feat/big-head" },
+                "instructions": huge_prompt
+            }
+        })
+        .to_string()];
+        // Pad middle > 260 KiB so head+tail mode is exercised
+        let pad_line = serde_json::json!({
+            "timestamp": t1,
+            "type": "response_item",
+            "payload": { "type": "message", "role": "assistant", "content": [{ "text": "x".repeat(4000) }] }
+        })
+        .to_string();
+        for _ in 0..70 {
+            lines.push(pad_line.clone());
+        }
+        lines.push(
+            serde_json::json!({
+                "timestamp": t1,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 20_000,
+                            "cached_input_tokens": 10_000,
+                            "output_tokens": 500
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        );
+        fs::write(codex_dir.join("rollout-big.jsonl"), lines.join("\n") + "\n").unwrap();
+
+        let report = scan_live_sessions_in(&base, now, 60, &[], &[]);
+        let sess = report
+            .sessions
+            .iter()
+            .find(|s| s.id == "codex:codex-big-meta-42")
+            .expect("codex session with >8 KiB session_meta must preserve session id");
+        assert_eq!(sess.project_path, "/Users/dev/big-repo");
+        assert_eq!(sess.git_branch.as_deref(), Some("feat/big-head"));
+        assert!(sess.session_cost_usd > 0.0);
+
+        let _ = fs::remove_dir_all(&base);
+    }

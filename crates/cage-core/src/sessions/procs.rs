@@ -4,10 +4,285 @@ use crate::{CageError, Result};
 use std::path::Path;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
 
+fn basename_lower(tok: &str) -> &str {
+    Path::new(tok)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(tok)
+}
+
+fn direct_agent_from_name(base: &str) -> Option<(&'static str, &'static str)> {
+    match base {
+        "claude" => Some(("claude", "Claude Code")),
+        "codex" => Some(("codex", "Codex CLI")),
+        "opencode" => Some(("opencode", "OpenCode")),
+        "aider" => Some(("aider", "Aider")),
+        "gemini" => Some(("gemini", "Gemini CLI")),
+        _ => None,
+    }
+}
+
+fn match_agent_entrypoint(tok: &str) -> Option<(&'static str, &'static str)> {
+    if tok.is_empty() {
+        return None;
+    }
+    for (pkg, agent) in [
+        ("@anthropic-ai/claude-code", ("claude", "Claude Code")),
+        ("@openai/codex", ("codex", "Codex CLI")),
+        ("@google/gemini-cli", ("gemini", "Gemini CLI")),
+    ] {
+        let bare = tok.strip_prefix("npm:").unwrap_or(tok);
+        if bare == pkg
+            || bare.starts_with(&format!("{pkg}@"))
+            || bare.contains(&format!("/{pkg}/"))
+            || bare.ends_with(&format!("/{pkg}"))
+        {
+            return Some(agent);
+        }
+    }
+    let base = basename_lower(tok);
+    let base_no_ver = if !tok.contains('/') && !base.starts_with('@') {
+        base.split('@').next().unwrap_or(base)
+    } else {
+        base
+    };
+    match base_no_ver {
+        "claude" | "claude.js" | "claude.mjs" | "claude.cjs" => Some(("claude", "Claude Code")),
+        "codex" | "codex.js" | "codex.mjs" | "codex.cjs" => Some(("codex", "Codex CLI")),
+        "opencode" | "opencode.js" | "opencode.mjs" | "opencode.cjs" => {
+            Some(("opencode", "OpenCode"))
+        }
+        "gemini" | "gemini.js" | "gemini.mjs" | "gemini.cjs" => Some(("gemini", "Gemini CLI")),
+        _ => None,
+    }
+}
+
+fn unwrap_env_args(args: &[String]) -> Option<(&str, &str, &[String])> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            i += 1;
+            break;
+        }
+        if matches!(tok, "-u" | "--unset" | "-p" | "-c" | "--chdir" | "-a" | "--argv0") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if tok.contains('=') && !tok.starts_with('=') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    let raw = args.get(i)?.as_str();
+    Some((basename_lower(raw), raw, &args[i + 1..]))
+}
+
+fn is_python_aider_args(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" || tok == "-" || tok == "-c" || tok.starts_with("-c") {
+            return false;
+        }
+        if tok == "-m" {
+            return args
+                .get(i + 1)
+                .is_some_and(|m| m == "aider" || m.starts_with("aider."));
+        }
+        if let Some(mod_name) = tok.strip_prefix("-m") {
+            return mod_name == "aider" || mod_name.starts_with("aider.");
+        }
+        if matches!(tok, "-w" | "-x" | "-q" | "--check-hash-based-pycs") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            if !tok.starts_with("--")
+                && !tok.starts_with("-w")
+                && !tok.starts_with("-x")
+                && tok.ends_with('m')
+            {
+                return args
+                    .get(i + 1)
+                    .is_some_and(|m| m == "aider" || m.starts_with("aider."));
+            }
+            i += 1;
+            continue;
+        }
+        return basename_lower(tok) == "aider";
+    }
+    false
+}
+
+fn classify_npx_style(args: &[String]) -> Option<(&'static str, &'static str)> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            return args.get(i + 1).and_then(|t| match_agent_entrypoint(t));
+        }
+        if matches!(tok, "-p" | "--package") {
+            if let Some(pkg) = args.get(i + 1) {
+                if let Some(agent) = match_agent_entrypoint(pkg) {
+                    return Some(agent);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(pkg) = tok.strip_prefix("--package=") {
+            if let Some(agent) = match_agent_entrypoint(pkg) {
+                return Some(agent);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(tok, "-c" | "--call") {
+            return None;
+        }
+        if matches!(
+            tok,
+            "--prefix" | "--cache" | "--userconfig" | "--workspace" | "-w" | "--shell"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match_agent_entrypoint(tok);
+    }
+    None
+}
+
+fn classify_node_style(args: &[String]) -> Option<(&'static str, &'static str)> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            return args.get(i + 1).and_then(|t| match_agent_entrypoint(t));
+        }
+        if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
+            return None;
+        }
+        if matches!(
+            tok,
+            "-r" | "--require"
+                | "--import"
+                | "--loader"
+                | "--experimental-loader"
+                | "-c"
+                | "--conditions"
+                | "--env-file"
+                | "--env-file-if-exists"
+                | "--max-old-space-size"
+                | "--title"
+                | "--redirect-warnings"
+                | "--heapsnapshot-signal"
+                | "--diagnostic-dir"
+                | "--cpu-prof-dir"
+                | "--heap-prof-dir"
+                | "--inspect-port"
+                | "--preload"
+                | "--config"
+                | "--import-map"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match_agent_entrypoint(tok);
+    }
+    None
+}
+
+fn classify_pkg_manager(mgr: &str, args: &[String]) -> Option<(&'static str, &'static str)> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if matches!(
+            tok,
+            "--prefix" | "-c" | "--dir" | "--cwd" | "--userconfig" | "--workspace" | "-w"
+        ) {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let rest = &args[i + 1..];
+        return match (mgr, tok) {
+            ("npm", "exec" | "x") | ("pnpm", "dlx" | "exec") | ("yarn", "dlx" | "exec") => {
+                classify_npx_style(rest)
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+fn classify_bun(args: &[String]) -> Option<(&'static str, &'static str)> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok == "--" {
+            return args.get(i + 1).and_then(|t| match_agent_entrypoint(t));
+        }
+        if matches!(tok, "-e" | "--eval" | "-p" | "--print") {
+            return None;
+        }
+        if matches!(tok, "-r" | "--preload" | "--cwd" | "--config" | "-c" | "--env-file") {
+            i += 2;
+            continue;
+        }
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return match tok {
+            "x" => classify_npx_style(&args[i + 1..]),
+            "run" => classify_node_style(&args[i + 1..]),
+            "install" | "i" | "add" | "remove" | "rm" | "update" | "upgrade" | "pm" | "link"
+            | "unlink" | "test" | "build" | "init" | "create" | "outdated" | "audit" | "info" => {
+                None
+            }
+            _ => match_agent_entrypoint(tok),
+        };
+    }
+    None
+}
+
+fn classify_deno(args: &[String]) -> Option<(&'static str, &'static str)> {
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if tok.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if tok == "run" {
+            return classify_node_style(&args[i + 1..]);
+        }
+        return None;
+    }
+    None
+}
+
 fn is_js_or_script_runner(base: &str) -> bool {
     matches!(
         base,
-        "node" | "nodejs" | "bun" | "deno" | "npx" | "npm" | "pnpm" | "yarn" | "env"
+        "node" | "nodejs" | "bun" | "deno" | "npx" | "pnpx" | "bunx" | "npm" | "pnpm" | "yarn" | "env"
     )
 }
 
@@ -64,7 +339,7 @@ pub(crate) fn classify_running_agent_argv(
         .file_name()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(&n);
+        .unwrap_or("");
     let exe_base = Path::new(&exe_lower)
         .file_name()
         .and_then(|s| s.to_str())
@@ -77,66 +352,50 @@ pub(crate) fn classify_running_agent_argv(
         return None;
     }
 
-    let runner = is_js_or_script_runner(arg0_base) || is_js_or_script_runner(exe_base);
-    let is_direct_or_runner_exec = |target: &str| -> bool {
-        arg0_base == target
-            || exe_base == target
-            || (n == target && arg0_lower.is_empty() && exe_lower.is_empty())
-            || (runner
-                && tokens.get(1).is_some_and(|t| {
-                    let b = Path::new(t)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(t);
-                    b == target
-                }))
-    };
+    if let Some(agent) = direct_agent_from_name(arg0_base).or_else(|| direct_agent_from_name(exe_base)) {
+        return Some(agent);
+    }
+    if tokens.is_empty() {
+        if arg0_lower.is_empty() && exe_lower.is_empty() {
+            return direct_agent_from_name(&n);
+        }
+        return None;
+    }
 
-    if is_direct_or_runner_exec("claude")
-        || (runner
-            && tokens
-                .iter()
-                .skip(1)
-                .take(4)
-                .any(|t| t.contains("@anthropic-ai/claude-code")))
-    {
-        return Some(("claude", "Claude Code"));
+    let mut runner_base = if is_js_or_script_runner(arg0_base) || arg0_base.starts_with("python") {
+        arg0_base
+    } else if is_js_or_script_runner(exe_base) || exe_base.starts_with("python") {
+        exe_base
+    } else {
+        arg0_base
+    };
+    let mut raw_cmd = tokens[0].as_str();
+    let mut args = &tokens[1..];
+
+    for _ in 0..2 {
+        if runner_base != "env" {
+            break;
+        }
+        let (next_base, next_raw, next_args) = unwrap_env_args(args)?;
+        runner_base = next_base;
+        raw_cmd = next_raw;
+        args = next_args;
     }
-    if is_direct_or_runner_exec("codex")
-        || (runner
-            && tokens
-                .iter()
-                .skip(1)
-                .take(4)
-                .any(|t| t.contains("@openai/codex")))
-    {
-        return Some(("codex", "Codex CLI"));
+
+    if let Some(agent) = direct_agent_from_name(runner_base).or_else(|| match_agent_entrypoint(raw_cmd)) {
+        return Some(agent);
     }
-    if is_direct_or_runner_exec("opencode") {
-        return Some(("opencode", "OpenCode"));
+    if runner_base.starts_with("python") {
+        return is_python_aider_args(args).then_some(("aider", "Aider"));
     }
-    let is_python_aider = (arg0_base.starts_with("python") || exe_base.starts_with("python"))
-        && (tokens.windows(2).any(|w| w[0] == "-m" && w[1] == "aider")
-            || tokens.get(1).is_some_and(|t| {
-                Path::new(t)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    == Some("aider")
-            }));
-    if arg0_base == "aider" || exe_base == "aider" || (n == "aider" && arg0_lower.is_empty()) || is_python_aider {
-        return Some(("aider", "Aider"));
+    match runner_base {
+        "node" | "nodejs" => classify_node_style(args),
+        "npx" | "pnpx" | "bunx" => classify_npx_style(args),
+        "npm" | "pnpm" | "yarn" => classify_pkg_manager(runner_base, args),
+        "bun" => classify_bun(args),
+        "deno" => classify_deno(args),
+        _ => None,
     }
-    if is_direct_or_runner_exec("gemini")
-        || (runner
-            && tokens
-                .iter()
-                .skip(1)
-                .take(4)
-                .any(|t| t.contains("@google/gemini-cli")))
-    {
-        return Some(("gemini", "Gemini CLI"));
-    }
-    None
 }
 
 pub(super) fn scan_running_agent_procs() -> Vec<RunningAgentProc> {

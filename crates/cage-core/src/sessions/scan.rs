@@ -24,10 +24,52 @@ fn state_rank(state: &str) -> u8 {
     }
 }
 
-fn path_matches(a: &str, b: &str) -> bool {
-    let na = a.trim_end_matches('/');
-    let nb = b.trim_end_matches('/');
-    !na.is_empty() && !nb.is_empty() && (na == nb || na.ends_with(&format!("/{nb}")) || nb.ends_with(&format!("/{na}")))
+fn normalize_match_path(raw: &str) -> PathBuf {
+    let p = Path::new(raw);
+    let mut existing = p;
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break;
+        };
+        if parent == existing {
+            break;
+        }
+        existing = parent;
+    }
+    let mut base = std::fs::canonicalize(existing).unwrap_or_else(|_| existing.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    if cfg!(target_os = "macos") {
+        PathBuf::from(base.to_string_lossy().to_ascii_lowercase())
+    } else {
+        base
+    }
+}
+
+pub(super) fn path_matches(a: &str, b: &str) -> bool {
+    let na = a.trim().trim_end_matches('/');
+    let nb = b.trim().trim_end_matches('/');
+    if na.is_empty() || nb.is_empty() || na == "unknown" || nb == "unknown" {
+        return false;
+    }
+    let pa = Path::new(na);
+    let pb = Path::new(nb);
+    if pa.is_absolute() != pb.is_absolute() {
+        return false;
+    }
+    if pa.is_absolute() {
+        normalize_match_path(na) == normalize_match_path(nb)
+    } else if cfg!(target_os = "macos") {
+        na.eq_ignore_ascii_case(nb)
+    } else {
+        na == nb
+    }
 }
 
 /// Scan active, waiting, stalled, and recent local coding-agent sessions across Claude Code,

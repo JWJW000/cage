@@ -57,7 +57,7 @@ fn collect_file_paths_from_json(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<String> {
+pub(super) fn extract_head_session_id(path: &Path, agent_id: &str) -> Option<String> {
     let f = crate::system::open_regular_nofollow(path)?;
     if agent_id == "gemini" {
         let mut raw = Vec::new();
@@ -506,19 +506,12 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
 
     let escaped = raw_sid.trim().replace('\'', "''");
     let sql = format!(
-        "SELECT s.id AS sid, s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 16000) AS data \
+        "SELECT s.id AS sid, s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 16001) AS data \
          FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id \
          WHERE s.id = '{escaped}' ORDER BY m.id ASC LIMIT 120;"
     );
-    let out = Command::new("sqlite3")
-        .args(["-readonly", "-json", "-cmd", ".timeout 2000"])
-        .arg(&db_path)
-        .arg(&sql)
-        .output()?;
-    if !out.status.success() {
-        return Err(CageError::Command("查询 OpenCode 数据库失败".into()));
-    }
-    let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+        .ok_or_else(|| CageError::Command("查询 OpenCode 数据库失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!(
             "未找到 OpenCode 会话：{raw_sid}"
@@ -534,7 +527,10 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
     let mut recent_errors = Vec::new();
 
     for row in rows {
-        let raw_data = row.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let raw_data = trim_capped_sql_tail(
+            row.get("data").and_then(|v| v.as_str()).unwrap_or(""),
+            16000,
+        );
         let Ok(dv) = serde_json::from_str::<Value>(raw_data) else {
             continue;
         };
@@ -666,7 +662,25 @@ pub(crate) fn resolve_session_context_in(
     }
 
     let files = collect_transcript_files(home, hint_agent, None);
-    // Pass 1: filename match
+    let extract_cand = |cand: &CandidateTranscriptFile| match cand.agent_id {
+        "codex" => extract_codex_session_context(&cand.path),
+        "gemini" => extract_gemini_session_context(&cand.path),
+        _ => extract_claude_session_context(&cand.path),
+    };
+
+    // Pass 1a: exact file_stem match
+    for cand in &files {
+        let stem = cand
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem.eq_ignore_ascii_case(needle) && is_confined_transcript_file(&cand.path, &allowed_roots) {
+            return extract_cand(cand);
+        }
+    }
+
+    // Pass 1b: substring filename match
     for cand in &files {
         let fname = cand
             .path
@@ -674,34 +688,28 @@ pub(crate) fn resolve_session_context_in(
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if fname.contains(&needle_lc) {
-            if !is_confined_transcript_file(&cand.path, &allowed_roots) {
-                continue;
-            }
-            return match cand.agent_id {
-                "codex" => extract_codex_session_context(&cand.path),
-                "gemini" => extract_gemini_session_context(&cand.path),
-                _ => extract_claude_session_context(&cand.path),
-            };
+        if fname.contains(&needle_lc) && is_confined_transcript_file(&cand.path, &allowed_roots) {
+            return extract_cand(cand);
         }
     }
 
     // Pass 2: header sessionId / payload.id match (handles Codex rollout-*.jsonl)
+    let mut first_substr_match: Option<&CandidateTranscriptFile> = None;
     for cand in &files {
         if !is_confined_transcript_file(&cand.path, &allowed_roots) {
             continue;
         }
         if let Some(head_id) = extract_head_session_id(&cand.path, cand.agent_id) {
-            if head_id.eq_ignore_ascii_case(needle)
-                || head_id.to_ascii_lowercase().contains(&needle_lc)
-            {
-                return match cand.agent_id {
-                    "codex" => extract_codex_session_context(&cand.path),
-                    "gemini" => extract_gemini_session_context(&cand.path),
-                    _ => extract_claude_session_context(&cand.path),
-                };
+            if head_id.eq_ignore_ascii_case(needle) {
+                return extract_cand(cand);
+            }
+            if first_substr_match.is_none() && head_id.to_ascii_lowercase().contains(&needle_lc) {
+                first_substr_match = Some(cand);
             }
         }
+    }
+    if let Some(cand) = first_substr_match {
+        return extract_cand(cand);
     }
 
     Err(CageError::NotFound(format!(

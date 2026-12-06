@@ -1,5 +1,6 @@
 use super::*;
 use super::search::build_focused_snippet;
+use std::process::Command;
 
 
 #[test]
@@ -512,6 +513,128 @@ fn transcripts_and_handoff_hardening() {
     assert!(!cleaned.contains("hidden 79"));
     assert!(cleaned.contains("keep0"));
     assert!(cleaned.contains("keep79"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn phase14_transcripts_exact_lookup_codex_replay_head_meta_and_sql_truncation() {
+    let base = std::env::temp_dir().join(format!("cage_tr_p14_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let claude_dir = home.join(".claude/projects/-tmp-p14");
+    let codex_dir = home.join(".codex/sessions/2026/12/06");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    // 1. Exact file_stem must win over a newer substring filename match
+    let exact_file = claude_dir.join("abc.jsonl");
+    fs::write(
+        &exact_file,
+        r#"{"type":"user","sessionId":"abc","cwd":"/tmp/p14","message":{"role":"user","content":"EXACT_SESSION_BODY"}}
+"#,
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let substr_file = claude_dir.join("prefix-abc-suffix.jsonl");
+    fs::write(
+        &substr_file,
+        r#"{"type":"user","sessionId":"prefix-abc-suffix","cwd":"/tmp/p14","message":{"role":"user","content":"SUBSTR_SESSION_BODY"}}
+"#,
+    )
+    .unwrap();
+
+    let cfg = CageConfig::default();
+    let rep_exact = replay_session_transcript_in(&home, &cfg, "claude:abc", true, false, 50).unwrap();
+    assert_eq!(rep_exact.session_id, "claude:abc");
+    assert!(rep_exact.turns[0].text.contains("EXACT_SESSION_BODY"));
+
+    let ctx_exact = resolve_session_context_in(&home, "claude:abc").unwrap();
+    assert_eq!(ctx_exact.raw_id, "abc");
+
+    // 2. Replay resolves Codex rollout-*.jsonl via header payload.id
+    let codex_file = codex_dir.join("rollout-2026-12-06.jsonl");
+    fs::write(
+        &codex_file,
+        [
+            serde_json::json!({
+                "type": "session_meta",
+                "payload": { "id": "codex-hdr-uuid-77", "cwd": "/tmp/p14-codex" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "text": "Replay Codex by header UUID" }]
+                }
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let codex_rep =
+        replay_session_transcript_in(&home, &cfg, "codex:codex-hdr-uuid-77", true, false, 50)
+            .unwrap();
+    assert_eq!(codex_rep.session_id, "codex:codex-hdr-uuid-77");
+    assert_eq!(codex_rep.turns.len(), 1);
+
+    // 3. find_latest_session_id_for_project_in must not stop on line 1 cwd before line 2 sessionId
+    let two_line_dir = home.join(".claude/projects/-tmp-p14-two-line");
+    fs::create_dir_all(&two_line_dir).unwrap();
+    let two_line_file = two_line_dir.join("generic-file.jsonl");
+    fs::write(
+        &two_line_file,
+        [
+            serde_json::json!({ "type": "meta", "cwd": "/tmp/p14-two-line" }).to_string(),
+            serde_json::json!({ "type": "user", "sessionId": "real-line2-sid", "message": { "content": "hi" } }).to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let found_sid = find_latest_session_id_for_project_in(&home, Some("/tmp/p14-two-line"), 7);
+    assert_eq!(found_sid.as_deref(), Some("real-line2-sid"));
+
+    // 4. trim_capped_sql_tail strips partial sliced secrets when SQL substr hits cap
+    let secret_prefix = format!("{}{}", "sk-ant-api03-", "AbCdEfGh"); // sliced before regex length
+    let truncated_sql = format!(r#"{{"text":"{} {secret_prefix}"#, "a".repeat(7980));
+    assert!(truncated_sql.chars().count() > 8000);
+    let trimmed = trim_capped_sql_tail(&truncated_sql, 8000);
+    assert!(!trimmed.contains("sk-ant-api03-"));
+    assert_eq!(trim_capped_sql_tail(r#"{"text":"short"}"#, 8000), r#"{"text":"short"}"#);
+
+    // 5. OpenCode SQLite search via run_sqlite_json_checked drops boundary-sliced secret prefix
+    if Command::new("sqlite3").arg("--version").output().is_ok() {
+        let oc_dir = home.join(".local/share/opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let db = oc_dir.join("opencode.db");
+        let needle_msg = format!(
+            r#"{{"role":"user","text":"boundary_needle {} {secret_prefix}TailRest1234567890"}}"#,
+            "b".repeat(7950)
+        );
+        let escaped = needle_msg.replace('\'', "''");
+        let now_ms = Utc::now().timestamp_millis();
+        let sql = format!(
+            "CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER); \
+             CREATE TABLE message (id INTEGER, session_id TEXT, data TEXT, time_created INTEGER); \
+             INSERT INTO session VALUES ('oc-p14', '/tmp/p14-oc', {now_ms}, {now_ms}); \
+             INSERT INTO message VALUES (1, 'oc-p14', '{escaped}', {now_ms});"
+        );
+        let st = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+        assert!(st.success());
+
+        let rep = search_session_transcripts_in(&home, "boundary_needle", Some("opencode"), None, Some(7), 10);
+        assert_eq!(rep.hits.len(), 1);
+        assert!(!rep.hits[0].snippet.contains("sk-ant-api03-"));
+
+        let oc_replay = replay_session_transcript_in(&home, &cfg, "opencode:oc-p14", true, false, 50).unwrap();
+        assert_eq!(oc_replay.session_id, "opencode:oc-p14");
+        assert!(!oc_replay.turns[0].text.contains("sk-ant-api03-"));
+    }
 
     let _ = fs::remove_dir_all(&base);
 }

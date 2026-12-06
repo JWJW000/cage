@@ -1,6 +1,9 @@
 use super::*;
+use super::context::extract_head_session_id;
 use super::search::sqlite_tables;
 use chrono::DateTime;
+
+const MAX_RAW_ASSISTANT_SLOT_BYTES: usize = 256 * 1024;
 
 pub(super) fn annotate_turn_cache_waste(turns: &mut [ReplayTurn], cfg: &CageConfig) -> (f64, u8) {
     let mut prev_ts: Option<DateTime<Utc>> = None;
@@ -233,18 +236,10 @@ fn replay_claude_jsonl(
                 if let Some(&idx) = msg_id_to_turn_idx.get(msg_id) {
                     let existing = &mut turns[idx];
                     if !raw_trimmed.is_empty() {
-                        const MAX_RAW_ASSISTANT_SLOT_BYTES: usize = 256 * 1024;
                         let slot = raw_assistant_texts[idx].get_or_insert_with(String::new);
                         if slot.is_empty() {
-                            if raw_trimmed.len() <= MAX_RAW_ASSISTANT_SLOT_BYTES {
-                                *slot = raw_trimmed.to_string();
-                            } else {
-                                let mut end = MAX_RAW_ASSISTANT_SLOT_BYTES;
-                                while end > 0 && !raw_trimmed.is_char_boundary(end) {
-                                    end -= 1;
-                                }
-                                *slot = raw_trimmed[..end].to_string();
-                            }
+                            *slot = truncate_utf8_bytes_safe(raw_trimmed, MAX_RAW_ASSISTANT_SLOT_BYTES)
+                                .to_string();
                         } else if slot.len() < MAX_RAW_ASSISTANT_SLOT_BYTES {
                             let is_dup = if slot.len() <= 32 * 1024 {
                                 slot.contains(raw_trimmed)
@@ -254,15 +249,7 @@ fn replay_claude_jsonl(
                             if !is_dup {
                                 slot.push('\n');
                                 let rem = MAX_RAW_ASSISTANT_SLOT_BYTES.saturating_sub(slot.len());
-                                if raw_trimmed.len() <= rem {
-                                    slot.push_str(raw_trimmed);
-                                } else {
-                                    let mut end = rem;
-                                    while end > 0 && !raw_trimmed.is_char_boundary(end) {
-                                        end -= 1;
-                                    }
-                                    slot.push_str(&raw_trimmed[..end]);
-                                }
+                                slot.push_str(truncate_utf8_bytes_safe(raw_trimmed, rem));
                             }
                         }
                     }
@@ -308,7 +295,9 @@ fn replay_claude_jsonl(
                 cache_waste_usd: 0.0,
                 cache_waste_hint: None,
             });
-            raw_assistant_texts.push(Some(raw_trimmed.to_string()));
+            raw_assistant_texts.push(Some(
+                truncate_utf8_bytes_safe(raw_trimmed, MAX_RAW_ASSISTANT_SLOT_BYTES).to_string(),
+            ));
         }
     }
 
@@ -617,22 +606,11 @@ fn replay_opencode_session(
     };
     let esc_sid = raw_sid.replace('\'', "''");
     let sql = format!(
-        "SELECT s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 32000) AS data, m.time_created AS tc FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE s.id = '{esc_sid}' ORDER BY m.time_created ASC LIMIT {};",
+        "SELECT s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 32001) AS data, m.time_created AS tc FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE s.id = '{esc_sid}' ORDER BY m.time_created ASC LIMIT {};",
         max_turns.clamp(1, 300)
     );
-    let out = Command::new("sqlite3")
-        .args(["-readonly", "-json", "-cmd", ".timeout 2000"])
-        .arg(&db_path)
-        .arg(&sql)
-        .output()?;
-    if !out.status.success() {
-        return Err(CageError::Command("读取 OpenCode 会话失败".into()));
-    }
-    let rows: Vec<Value> = if out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-        Vec::new()
-    } else {
-        serde_json::from_slice(&out.stdout).unwrap_or_default()
-    };
+    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+        .ok_or_else(|| CageError::Command("读取 OpenCode 会话失败".into()))?;
     if rows.is_empty() {
         return Err(CageError::NotFound(format!(
             "未找到 OpenCode 会话：{raw_sid}"
@@ -648,7 +626,10 @@ fn replay_opencode_session(
     }
     let mut turns = Vec::new();
     for row in rows {
-        let data_str = row.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let data_str = trim_capped_sql_tail(
+            row.get("data").and_then(|v| v.as_str()).unwrap_or(""),
+            32000,
+        );
         let dv = serde_json::from_str::<Value>(data_str).ok();
         let role = dv
             .as_ref()
@@ -829,23 +810,56 @@ pub(crate) fn replay_session_transcript_in(
     }
     let needle_lc = needle.to_ascii_lowercase();
     let files = collect_transcript_files(home, hint_agent, None);
-    for cand in files {
+    let replay_cand = |cand: &CandidateTranscriptFile| {
+        if cand.agent_id == "codex" {
+            replay_codex_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
+        } else {
+            replay_claude_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
+        }
+    };
+
+    // Pass 1a: exact file_stem match
+    for cand in &files {
+        let stem = cand
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if stem.eq_ignore_ascii_case(needle) && is_confined_transcript_file(&cand.path, &allowed_roots) {
+            return replay_cand(cand);
+        }
+    }
+
+    // Pass 1b: substring filename match
+    for cand in &files {
         let fname = cand
             .path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        if fname.contains(&needle_lc) {
-            if !is_confined_transcript_file(&cand.path, &allowed_roots) {
-                continue;
-            }
-            return if cand.agent_id == "codex" {
-                replay_codex_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
-            } else {
-                replay_claude_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
-            };
+        if fname.contains(&needle_lc) && is_confined_transcript_file(&cand.path, &allowed_roots) {
+            return replay_cand(cand);
         }
+    }
+
+    // Pass 2: header sessionId / payload.id match (handles Codex rollout-*.jsonl)
+    let mut first_substr_match: Option<&CandidateTranscriptFile> = None;
+    for cand in &files {
+        if !is_confined_transcript_file(&cand.path, &allowed_roots) {
+            continue;
+        }
+        if let Some(head_id) = extract_head_session_id(&cand.path, cand.agent_id) {
+            if head_id.eq_ignore_ascii_case(needle) {
+                return replay_cand(cand);
+            }
+            if first_substr_match.is_none() && head_id.to_ascii_lowercase().contains(&needle_lc) {
+                first_substr_match = Some(cand);
+            }
+        }
+    }
+    if let Some(cand) = first_substr_match {
+        return replay_cand(cand);
     }
 
     Err(CageError::NotFound(format!(

@@ -837,3 +837,68 @@ fn phase21_rename_diff_multi_star_include_and_bare_repo_worktree_prune() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase24_discard_preserves_force_staged_env_diff_ignores_deleted_env_and_force_prunes_locked_wt() {
+    let base = std::env::temp_dir().join(format!("cage_wt_p24_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let st = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {:?} failed", args);
+    };
+
+    run_git(&repo, &["init", "-q"]);
+    fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    fs::write(repo.join("app.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    run_git(&repo, &["add", ".gitignore", "app.rs"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+    fs::write(repo.join(".env"), "DB_SECRET=keep_me_forever\n").unwrap();
+    run_git(&repo, &["add", "-f", ".env"]);
+    fs::write(repo.join("app.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+
+    let disc = discard_worktree_changes(&repo.display().to_string(), &[], false).unwrap();
+    assert!(disc.ok);
+    assert!(disc.safety_checkpoint_id.is_some());
+    assert_eq!(
+        fs::read_to_string(repo.join(".env")).unwrap(),
+        "DB_SECRET=keep_me_forever\n",
+        "force-staged ignored .env must be unstaged, NEVER deleted from disk"
+    );
+    assert_eq!(fs::read_to_string(repo.join("app.rs")).unwrap(), "pub fn v() -> u32 { 1 }\n");
+
+    fs::write(repo.join("cert.key"), "dummy\n").unwrap();
+    run_git(&repo, &["add", "cert.key"]);
+    run_git(&repo, &["commit", "-q", "-m", "track cert"]);
+    run_git(&repo, &["rm", "-q", "cert.key"]);
+    let diff = inspect_worktree_diff(&repo.display().to_string(), None, true).unwrap();
+    assert!(
+        !diff.secret_scan.findings.iter().any(|f| f.file == "cert.key"),
+        "git rm cert.key must not trigger false secret finding: {:?}",
+        diff.secret_scan.findings
+    );
+
+    let wt_locked = base.join("wt-locked");
+    run_git(
+        &repo,
+        &["worktree", "add", "-q", wt_locked.to_str().unwrap(), "-b", "feat/locked"],
+    );
+    run_git(&repo, &["worktree", "lock", wt_locked.to_str().unwrap()]);
+    let wt_locked_canon = fs::canonicalize(&wt_locked).unwrap();
+    let pruned = prune_worktree(&wt_locked_canon.display().to_string(), true, false).unwrap();
+    assert!(pruned.ok);
+    assert!(!wt_locked_canon.exists(), "force prune must remove locked linked worktree");
+
+    let _ = fs::remove_dir_all(&base);
+}

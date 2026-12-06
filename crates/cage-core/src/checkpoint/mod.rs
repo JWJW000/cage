@@ -13,6 +13,7 @@ pub(super) const MAX_DIFF_BYTES: usize = 128 * 1024;
 pub(super) const MAX_SNAPSHOT_FILE_BYTES: u64 = 25 * 1024 * 1024;
 pub(super) static CHECKPOINT_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) use ops::create_safety_checkpoint_skip_oversize;
 pub use ops::{
     create_checkpoint, diff_checkpoint, list_checkpoints, maybe_auto_checkpoint, prune_checkpoints,
     restore_checkpoint,

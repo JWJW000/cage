@@ -694,3 +694,69 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase24_checkpoint_blocks_forged_commondir_and_preserves_oversize_tracked_edits() {
+        let base = std::env::temp_dir().join(format!("cage_ckpt_p24_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let victim = base.join("victim");
+        let evil = base.join("evil");
+        fs::create_dir_all(&victim).unwrap();
+        fs::create_dir_all(&evil).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let st = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        run_git(&victim, &["init", "-q"]);
+        run_git(&evil, &["init", "-q"]);
+        fs::write(
+            evil.join(".git/commondir"),
+            format!("{}\n", victim.join(".git").display()),
+        )
+        .unwrap();
+
+        let forged_err = create_checkpoint(&evil.display().to_string(), Some("x"), Some("u"), false);
+        assert!(
+            matches!(forged_err, Err(crate::CageError::SafetyBlocked(_))),
+            "forged .git/commondir must fail closed, got {forged_err:?}"
+        );
+        assert!(!victim.join(".git/cage-checkpoint.lock").exists());
+
+        fs::write(victim.join("big.bin"), b"small-v1").unwrap();
+        run_git(&victim, &["add", "big.bin"]);
+        run_git(&victim, &["commit", "-q", "-m", "init"]);
+        let ckpt = create_checkpoint(&victim.display().to_string(), Some("base"), Some("u"), false).unwrap();
+
+        {
+            let f = fs::File::create(victim.join("big.bin")).unwrap();
+            f.set_len(MAX_SNAPSHOT_FILE_BYTES + 4096).unwrap();
+        }
+        let explicit_err = restore_checkpoint(
+            &victim.display().to_string(),
+            &ckpt.checkpoint.id,
+            &["big.bin".into()],
+            false,
+        );
+        assert!(
+            matches!(explicit_err, Err(crate::CageError::SafetyBlocked(_))),
+            "explicit restore over unsnapshotted >25MiB tracked file must block: {explicit_err:?}"
+        );
+        let full_res = restore_checkpoint(&victim.display().to_string(), &ckpt.checkpoint.id, &[], false).unwrap();
+        assert!(!full_res.restored_files.contains(&"big.bin".to_string()));
+        assert_eq!(
+            fs::metadata(victim.join("big.bin")).unwrap().len(),
+            MAX_SNAPSHOT_FILE_BYTES + 4096,
+            "bulk restore must not overwrite unsnapshotted >25MiB tracked file"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

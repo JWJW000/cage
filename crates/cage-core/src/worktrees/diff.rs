@@ -379,7 +379,11 @@ pub fn inspect_worktree_diff(
         }
     }
 
-    let changed_paths: Vec<String> = tracked_entries.iter().map(|(_, p, _)| p.clone()).collect();
+    let changed_paths: Vec<String> = tracked_entries
+        .iter()
+        .filter(|(st, _, _)| st != "D")
+        .map(|(_, p, _)| p.clone())
+        .collect();
     let total_files = tracked_entries.len() + untracked_files.len();
 
     let mut files: Vec<WorktreeDiffFile> = Vec::new();

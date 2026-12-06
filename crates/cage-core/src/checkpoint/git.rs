@@ -71,7 +71,15 @@ pub(super) fn resolve_git_root(path: &str) -> Result<PathBuf> {
     }
     let canon_raw = fs::canonicalize(&raw).map_err(CageError::Io)?;
     match crate::system::resolve_git_toplevel_checked(&canon_raw)? {
-        Some(canon_root) => Ok(canon_root),
+        Some(canon_root) => {
+            if crate::worktrees::git_common_dir(&canon_root).is_none() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝执行：仓库 `{}` 的 .git/commondir 或 worktree 指针异常，已按 fail-closed 拦截",
+                    canon_root.display()
+                )));
+            }
+            Ok(canon_root)
+        }
         None => Err(CageError::Command(format!(
             "目录 `{}` 不是有效的 Git 仓库，无法使用影子快照",
             raw.display()
@@ -98,17 +106,12 @@ pub(super) fn validate_checkpoint_id(id: &str) -> Result<String> {
 
 #[cfg(unix)]
 pub(super) fn acquire_repo_lock(root: &Path) -> Result<crate::system::AdvisoryFileLock> {
-    let git_dir = safe_git_cmd(root)
-        .args(["rev-parse", "--git-common-dir"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            let p = PathBuf::from(s);
-            if p.is_absolute() { p } else { root.join(p) }
-        })
-        .unwrap_or_else(|| root.join(".git"));
+    let git_dir = crate::worktrees::git_common_dir(root).ok_or_else(|| {
+        CageError::SafetyBlocked(format!(
+            "拒绝加锁：仓库 `{}` 的 .git/commondir 未通过边界验证",
+            root.display()
+        ))
+    })?;
     let lock_path = git_dir.join("cage-checkpoint.lock");
     crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)
 }

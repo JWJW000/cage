@@ -302,14 +302,16 @@ pub fn discard_worktree_changes(
         });
     }
 
-    let safety_checkpoint_id = crate::checkpoint::create_checkpoint(
-        &wt_str,
-        Some("pre-discard"),
-        Some("cage"),
-        true,
-    )
-    .ok()
-    .map(|r| r.checkpoint.id);
+    let safety_checkpoint_id = Some(
+        crate::checkpoint::create_safety_checkpoint_skip_oversize(
+            &wt_str,
+            Some("pre-discard"),
+            Some("cage"),
+        )
+        .map_err(|e| CageError::Command(format!("创建丢弃前安全快照失败，已中止丢弃：{e}")))?
+        .checkpoint
+        .id,
+    );
 
     let has_head = git_safe_cmd(&wt_canon)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -317,6 +319,7 @@ pub fn discard_worktree_changes(
         .map(|o| o.status.success())
         .unwrap_or(false);
 
+    let mut actually_discarded: Vec<String> = Vec::new();
     for rel in &validated {
         let in_head = has_head
             && git_safe_cmd(&wt_canon)
@@ -343,6 +346,7 @@ pub fn discard_worktree_changes(
                     )));
                 }
             }
+            actually_discarded.push(rel.clone());
         } else {
             let in_index = git_safe_cmd(&wt_canon)
                 .args(["ls-files", "--error-unmatch", "--", rel])
@@ -360,18 +364,26 @@ pub fn discard_worktree_changes(
                         .output();
                 }
             }
-            if !in_index {
-                let is_ignored = git_safe_cmd(&wt_canon)
-                    .env_remove("GIT_LITERAL_PATHSPECS")
-                    .args(["check-ignore", "-q", "--", rel])
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false);
-                if is_ignored {
-                    return Err(CageError::SafetyBlocked(format!(
-                        "拒绝永久删除被 .gitignore 忽略的本地文件：`{rel}`"
-                    )));
+            let is_ignored = git_safe_cmd(&wt_canon)
+                .env_remove("GIT_LITERAL_PATHSPECS")
+                .args(["check-ignore", "-q", "--", rel])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if is_ignored {
+                if in_index {
+                    actually_discarded.push(rel.clone());
+                    continue;
                 }
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝永久删除被 .gitignore 忽略的本地文件：`{rel}`"
+                )));
+            }
+            if files.is_empty() && crate::git_gate::is_forbidden_credential_file(rel).is_some() {
+                if in_index {
+                    actually_discarded.push(rel.clone());
+                }
+                continue;
             }
             let full = wt_canon.join(rel);
             if let Ok(meta) = fs::symlink_metadata(&full) {
@@ -399,6 +411,7 @@ pub fn discard_worktree_changes(
                     fs::remove_file(&full)?;
                 }
             }
+            actually_discarded.push(rel.clone());
         }
     }
 
@@ -406,15 +419,15 @@ pub fn discard_worktree_changes(
         ok: true,
         worktree_path: wt_str,
         dry_run: false,
-        discarded_files: validated.clone(),
         message: format!(
             "已丢弃 {} 个文件的变更{}",
-            validated.len(),
+            actually_discarded.len(),
             safety_checkpoint_id
                 .as_deref()
                 .map(|id| format!(" · 已保留安全快照 {id}"))
                 .unwrap_or_default()
         ),
+        discarded_files: actually_discarded,
         safety_checkpoint_id,
     })
 }

@@ -41,6 +41,23 @@ pub fn create_checkpoint(
     create_checkpoint_locked(&root, label, agent, policy, OversizePolicy::Reject)
 }
 
+pub(crate) fn create_safety_checkpoint_skip_oversize(
+    repo_path: &str,
+    label: Option<&str>,
+    agent: Option<&str>,
+) -> Result<CheckpointCreateResult> {
+    let root = resolve_git_root(repo_path)?;
+    #[cfg(unix)]
+    let _repo_lock = acquire_repo_lock(&root)?;
+    create_checkpoint_locked(
+        &root,
+        label,
+        agent,
+        DedupPolicy::ReuseUnchanged,
+        OversizePolicy::SkipAndTrack,
+    )
+}
+
 fn create_checkpoint_locked(
     root: &Path,
     label: Option<&str>,
@@ -398,14 +415,15 @@ pub fn restore_checkpoint(
         for raw in files {
             // Reject symlink ancestors while allowing leaf symlinks (git restore unlinks leaves safely).
             let probe_clean = validate_relative_file_path(&root, raw, true)?;
+            if skipped_oversize_set.contains(probe_clean.as_str()) {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝覆盖或删除超过 25 MiB 且未纳入安全快照的文件：`{probe_clean}`"
+                )));
+            }
             if tree_set.contains(&probe_clean) {
                 if !restored_files.contains(&probe_clean) {
                     restored_files.push(probe_clean);
                 }
-            } else if skipped_oversize_set.contains(probe_clean.as_str()) {
-                return Err(CageError::SafetyBlocked(format!(
-                    "拒绝删除超过 25 MiB 且未纳入安全快照的文件：`{probe_clean}`"
-                )));
             } else if changed_set.contains(probe_clean.as_str()) {
                 // Only remove files that were genuinely created AFTER this checkpoint (never `.gitignore`d `.env`!)
                 if !removed_files.contains(&probe_clean) {
@@ -426,10 +444,13 @@ pub fn restore_checkpoint(
         }
     } else {
         for f in &changed_files {
+            if skipped_oversize_set.contains(f.as_str()) {
+                continue;
+            }
             let safe = validate_relative_file_path(&root, f, true)?;
             if tree_set.contains(f) {
                 restored_files.push(safe);
-            } else if !skipped_oversize_set.contains(f.as_str()) {
+            } else {
                 removed_files.push(safe);
             }
         }

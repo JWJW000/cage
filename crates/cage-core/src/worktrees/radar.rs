@@ -703,6 +703,9 @@ pub fn prune_worktree(
     let mut args = vec!["worktree", "remove"];
     if force {
         args.push("--force");
+        if wt.is_locked {
+            args.push("--force");
+        }
     }
     args.push("--");
     args.push(&target_str);

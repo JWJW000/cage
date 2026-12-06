@@ -205,7 +205,7 @@ fn resolve_verified_commondir(git_dir: &Path) -> Option<PathBuf> {
     fs::canonicalize(git_dir).ok()
 }
 
-pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+pub(crate) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
     let dir_canon = fs::canonicalize(dir).ok()?;
     let dot_git = dir_canon.join(".git");
     if let Ok(meta) = fs::symlink_metadata(&dot_git) {

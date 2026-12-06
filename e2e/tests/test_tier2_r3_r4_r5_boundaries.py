@@ -319,7 +319,9 @@ class TestTier2R3R4R5Boundaries(IsolatedE2ETestCase):
                 self.assertEqual(len(row), col_count, f"Malformed CSV escaping broke column count: {row}")
 
     def test_t2_f12_03_export_unwritable_output_path_exits_nonzero(self):
-        bad_path = self._sandbox / "missing_dir" / "nested" / "out.csv"
+        blocker = self._sandbox / "not_a_dir"
+        blocker.write_text("file-blocker\n", encoding="utf-8")
+        bad_path = blocker / "nested" / "out.csv"
         res = self.cage(["cost", "--export", "csv", "--output", str(bad_path)])
         self.assertNotIn("unrecognized subcommand", res.stderr.lower())
         self.assertNotIn("unexpected argument", res.stderr.lower())

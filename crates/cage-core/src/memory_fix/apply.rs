@@ -119,6 +119,7 @@ pub(super) fn apply_line_replacements_in(
     items: &[BatchFixItem],
     dry_run: bool,
 ) -> Result<MemoryMutationResult> {
+    validate_writable_project_root(project_path)?;
     if items.is_empty() {
         return Err(CageError::Command("未选择需要应用的修改项".into()));
     }

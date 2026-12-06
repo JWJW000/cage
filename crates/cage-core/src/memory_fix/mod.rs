@@ -255,6 +255,18 @@ fn is_forbidden_project_root(canon: &Path, home_canon: Option<&Path>) -> bool {
     canon == tmp || canon == canon_tmp
 }
 
+pub fn validate_writable_project_root(project_path: &str) -> Result<PathBuf> {
+    let root_canon = fs::canonicalize(project_path)?;
+    let home_canon = dirs::home_dir().and_then(|h| fs::canonicalize(&h).ok());
+    if is_forbidden_project_root(&root_canon, home_canon.as_deref()) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：拒绝使用过宽的项目根目录 {}",
+            root_canon.display()
+        )));
+    }
+    Ok(root_canon)
+}
+
 /// Reject symlinks at every intermediate component under `root` and guarantee the target path
 /// remains strictly inside `root` (never permitting escapes into `~/.claude`, `~/.gemini`, etc.).
 pub(crate) fn ensure_repo_relative_memory_path_confined(
@@ -289,14 +301,7 @@ pub(crate) fn ensure_repo_relative_memory_path_confined(
             }
         }
     }
-    let root_canon = fs::canonicalize(root)?;
-    let home_canon = dirs::home_dir().and_then(|h| fs::canonicalize(&h).ok());
-    if is_forbidden_project_root(&root_canon, home_canon.as_deref()) {
-        return Err(CageError::SafetyBlocked(format!(
-            "安全护栏：拒绝使用过宽的项目根目录 {}",
-            root_canon.display()
-        )));
-    }
+    let root_canon = validate_writable_project_root(&root.display().to_string())?;
     let mut cur = root_canon.clone();
     for comp in rel_path.components() {
         if let Component::Normal(seg) = comp {

@@ -575,6 +575,9 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         .map(|d| d.display().to_string())
                         .unwrap_or_else(|| ".".into())
                 });
+                if let Err(err) = cage_core::memory_fix::validate_writable_project_root(&target) {
+                    emit_mem_err(err);
+                }
                 match inspect_project_memory_fresh(&target) {
                     Ok(detail) => {
                         let items: Vec<BatchFixItem> = detail

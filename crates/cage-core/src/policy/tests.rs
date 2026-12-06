@@ -527,3 +527,117 @@ monthly_usd = 9999.0
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase19_nested_fake_git_and_deep_submodule_cannot_bypass_outer_policy() {
+        let base = std::env::temp_dir().join(format!(
+            "cage-policy-p19-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            repo.join(".cage.toml"),
+            "[guard]\nblocked_command_patterns = [\"outer_secret_block\"]\n",
+        )
+        .unwrap();
+
+        let a = repo.join("a");
+        let b = a.join("b");
+        for fake in [&a, &b] {
+            fs::create_dir_all(fake.join(".git/objects")).unwrap();
+            fs::write(fake.join(".git/HEAD"), "ref: refs/heads/fake\n").unwrap();
+        }
+        let eff_nested = load_effective_policy_for_cwd(&b)
+            .expect("nested fake .git dirs must not bypass outer .cage.toml");
+        assert!(eff_nested
+            .1
+            .blocked_command_patterns
+            .contains(&"outer_secret_block".to_string()));
+
+        let deep_sub = repo.join("p1/p2/p3/p4/p5/sub");
+        fs::create_dir_all(deep_sub.join(".git/objects")).unwrap();
+        fs::write(deep_sub.join(".git/HEAD"), "ref: refs/heads/sub\n").unwrap();
+        let eff_deep = load_effective_policy_for_cwd(&deep_sub)
+            .expect("deep submodule >=5 levels must inherit outer .cage.toml");
+        assert!(eff_deep
+            .1
+            .blocked_command_patterns
+            .contains(&"outer_secret_block".to_string()));
+
+        for bad in [
+            "~/Library/Application Support/Claude",
+            "~/Library/Application Support/Code",
+            "~/Library/Application Support/Cursor",
+            "~/Library/Application Support/Windsurf",
+            "~/.config/opencode",
+        ] {
+            assert!(
+                is_hard_denied_allowed_write_path(bad).is_some(),
+                "{bad} must be hard-denied in allowed_write_paths"
+            );
+        }
+
+        let sbpl = crate::sandbox::preview_sandbox_profile(
+            crate::sandbox::SandboxProfileKind::Workspace,
+            &repo,
+            &[],
+        );
+        assert!(
+            sbpl.seatbelt_sbpl
+                .contains("(allow file-read-metadata\n  (literal \"")
+                && sbpl.seatbelt_sbpl.contains(".config/cage"),
+            "Seatbelt profile must permit metadata-only lstat on .config/cage"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = base.join("ro_cage");
+            fs::create_dir_all(&ro_dir).unwrap();
+            let store_path = ro_dir.join("trusted-policies.json");
+            let cfg = CageConfig::default();
+            trust_repo_policy_with(repo.to_str().unwrap(), false, &store_path, &cfg).unwrap();
+            let _ = fs::remove_file(store_path.with_extension("lock"));
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            let loaded = load_trust_store_at(&store_path);
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                !loaded.entries.is_empty(),
+                "read-only load_trust_store_at must succeed when lock file cannot be created"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let sym_repo = base.join("sym_repo");
+            let sym_sub = sym_repo.join("sub");
+            fs::create_dir_all(sym_repo.join(".git/objects")).unwrap();
+            fs::write(sym_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            fs::create_dir_all(&sym_sub).unwrap();
+            let ext_policy = base.join("ext.toml");
+            fs::write(&ext_policy, "[guard]\nblocked_command_patterns = [\"x\"]\n").unwrap();
+            std::os::unix::fs::symlink(&ext_policy, sym_repo.join(".cage.toml")).unwrap();
+            fs::write(
+                sym_sub.join(".cage.toml"),
+                "[sandbox]\nprotected_write_paths = [\"secret/\"]\n",
+            )
+            .unwrap();
+            let chk = evaluate_policy_check(
+                sym_sub.to_str().unwrap(),
+                None,
+                Some("secret/a.txt"),
+                None,
+            )
+            .unwrap();
+            assert!(
+                !chk.policy_exists,
+                "evaluate_policy_check must agree with runtime when root .cage.toml is a blocked symlink"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

@@ -455,6 +455,11 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         ".codex/config.toml",
         ".cursor/hooks.json",
         ".gemini/settings.json",
+        ".config/opencode",
+        "Library/Application Support/Claude",
+        "Library/Application Support/Code",
+        "Library/Application Support/Cursor",
+        "Library/Application Support/Windsurf",
         ".local/bin",
         "Library/LaunchAgents",
         ".gitconfig",
@@ -782,6 +787,19 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     // snapshots (including `file-read-metadata` so lstat/metadata works inside Seatbelt) while keeping
     // `config.json`, `approval-admin.sock`, and `approval-admin.token` strictly kernel-denied.
     {
+        let mut cage_dir_meta_paths = Vec::new();
+        push_unique_rel_paths(
+            &mut cage_dir_meta_paths,
+            home,
+            &home_canon,
+            &[".config/cage"],
+        );
+        sbpl.push_str("\n(allow file-read-metadata\n");
+        for p in &cage_dir_meta_paths {
+            sbpl.push_str(&format!("  (literal \"{}\")\n", sbpl_escape(p)));
+        }
+        sbpl.push_str(")\n");
+
         let mut ro_snapshot_paths = Vec::new();
         push_unique_rel_paths(
             &mut ro_snapshot_paths,

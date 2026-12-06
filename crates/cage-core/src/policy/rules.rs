@@ -195,6 +195,7 @@ pub(crate) fn is_hard_denied_allowed_write_path(raw: &str) -> Option<String> {
             ".config/gh",
             ".config/git",
             ".config/fish",
+            ".config/opencode",
             ".gitconfig",
             ".claude",
             ".claude.json",
@@ -222,6 +223,10 @@ pub(crate) fn is_hard_denied_allowed_write_path(raw: &str) -> Option<String> {
             "Library/LaunchAgents",
             "Library/Safari",
             "Library/Application Support/Google/Chrome",
+            "Library/Application Support/Claude",
+            "Library/Application Support/Code",
+            "Library/Application Support/Cursor",
+            "Library/Application Support/Windsurf",
         ];
         for c in &candidates {
             for hb in &homes {

@@ -260,17 +260,24 @@ fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Result<Option
                     )));
                 }
             }
+            Err(e) if !exclusive
+                && matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(None);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if !exclusive {
-                    return Ok(None);
-                }
                 fs::create_dir_all(parent)?;
             }
             Err(e) => return Err(crate::CageError::Io(e)),
         }
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        if exclusive {
+            if let Ok(pmeta) = fs::symlink_metadata(parent) {
+                if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
             }
         }
     }
@@ -282,15 +289,35 @@ fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Result<Option
             )));
         }
     }
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)?;
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    let file = if exclusive {
+        let f = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)?;
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        f
+    } else {
+        match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(crate::CageError::Io(e)),
+        }
+    };
     let op = if exclusive {
         libc::LOCK_EX
     } else {

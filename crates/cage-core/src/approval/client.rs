@@ -176,6 +176,16 @@ pub fn send_approval_resolution_with_token_at(
         Ok(ack) if !ack.trim().is_empty() => {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(ack.trim()) {
                 if let Some(ok) = v.get("ok").and_then(|b| b.as_bool()) {
+                    if !ok {
+                        if let Some(err) = v
+                            .get("error")
+                            .and_then(|e| e.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            return Err(CageError::SafetyBlocked(err.to_string()));
+                        }
+                    }
                     return Ok(ok);
                 }
             }
@@ -320,4 +330,48 @@ pub fn relay_trace_event(event: &serde_json::Value) -> bool {
             event: event.clone(),
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::BufRead;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn resolve_with_server_error_propagates_safety_blocked() {
+        let dir = std::env::temp_dir().join(format!("cage_appr_err_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sock = dir.join("admin.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line);
+                let _ = stream.write_all(b"{\"ok\":false,\"error\":\"invalid admin token\"}\n");
+                let _ = stream.flush();
+            }
+        });
+        let err = send_approval_resolution_with_token_at(
+            &sock,
+            "req1234567890",
+            ApprovalDecision::Allow,
+            None,
+            Some("wrong-token"),
+        )
+        .unwrap_err();
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(err, CageError::SafetyBlocked(ref msg) if msg.contains("invalid admin token")),
+            "expected SafetyBlocked on server error, got {err:?}"
+        );
+    }
 }

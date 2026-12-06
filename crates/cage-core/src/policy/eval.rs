@@ -139,9 +139,12 @@ fn compute_effective_policy(
     if let Some(daily) = raw.daily_budget_usd {
         if daily.is_finite() && daily > 0.0 {
             let month_cap = global_cfg.monthly_budget_usd;
-            if trusted || month_cap <= 0.0 || daily <= month_cap {
+            let is_tightening = month_cap <= 0.0 || daily <= month_cap;
+            if trusted || is_tightening {
                 eff.daily_budget_usd = Some(daily);
-                tightenings.push(format!("日预算上限收紧至 ${daily:.2}"));
+                if is_tightening {
+                    tightenings.push(format!("日预算上限收紧至 ${daily:.2}"));
+                }
             } else {
                 relaxations.push(format!(
                     "未信任仓库试图设置高于月预算的日预算 ${daily:.2}，已忽略"
@@ -152,9 +155,12 @@ fn compute_effective_policy(
     if let Some(monthly) = raw.monthly_budget_usd {
         if monthly.is_finite() && monthly > 0.0 {
             let cap = global_cfg.monthly_budget_usd;
-            if trusted || cap <= 0.0 || monthly <= cap {
+            let is_tightening = cap <= 0.0 || monthly <= cap;
+            if trusted || is_tightening {
                 eff.monthly_budget_usd = Some(monthly);
-                tightenings.push(format!("月预算上限收紧至 ${monthly:.2}"));
+                if is_tightening {
+                    tightenings.push(format!("月预算上限收紧至 ${monthly:.2}"));
+                }
             } else {
                 relaxations.push(format!(
                     "未信任仓库试图放宽月预算至 ${monthly:.2}，已忽略"
@@ -525,25 +531,18 @@ fn collect_policy_roots_outermost_first(cwd: &Path) -> Vec<PathBuf> {
     if cur.is_file() {
         cur.pop();
     }
+    let home_canon = dirs::home_dir().map(|h| fs::canonicalize(&h).unwrap_or(h));
     let mut visited: Vec<(PathBuf, bool, bool)> = Vec::new();
-    let mut saw_git_root = false;
-    let mut extra_levels_after_git = 0usize;
     for _ in 0..64 {
+        let is_home = home_canon.as_deref() == Some(cur.as_path());
+        let is_fs_root = cur.parent().is_none();
+        if (is_home || is_fs_root) && !visited.is_empty() {
+            break;
+        }
         let has_policy = dir_has_policy_entry(&cur);
         let is_git = is_genuine_git_root(&cur);
         visited.push((cur.clone(), has_policy, is_git));
-        if is_git {
-            if saw_git_root {
-                break;
-            }
-            saw_git_root = true;
-        } else if saw_git_root {
-            extra_levels_after_git += 1;
-            if extra_levels_after_git >= 4 {
-                break;
-            }
-        }
-        if !cur.pop() {
+        if is_home || !cur.pop() {
             break;
         }
     }
@@ -766,13 +765,17 @@ pub fn evaluate_policy_check(
             input_root.display()
         )));
     }
-    let resolved_root = find_repo_policy_root(&input_root).unwrap_or_else(|| input_root.clone());
-    let mut report = inspect_repo_policy(&resolved_root.display().to_string())?;
-    if let Some((_, merged_eff, _)) = load_effective_policy_for_cwd(&input_root) {
-        report.effective_policy = merged_eff;
-    }
+    let (policy_root, effective_policy, trust_state, policy_exists) =
+        match load_effective_policy_for_cwd(&input_root) {
+            Some((root, eff, ts)) => (root, eff, ts, true),
+            None => (
+                input_root.clone(),
+                RepoPolicySpec::default(),
+                "none".into(),
+                false,
+            ),
+        };
     let cfg = load_config();
-    let policy_root = PathBuf::from(&report.project_path);
     let eval_cwd = input_root.display().to_string();
     let mut checks: Vec<PolicyCheckItem> = Vec::new();
 
@@ -800,7 +803,7 @@ pub fn evaluate_policy_check(
             wp,
             Some(&eval_cwd),
             &policy_root,
-            &report.effective_policy.protected_write_paths,
+            &effective_policy.protected_write_paths,
         ) {
             pv
         } else {
@@ -828,7 +831,7 @@ pub fn evaluate_policy_check(
         } else {
             (raw_mcp, "*")
         };
-        let server_allowed = report.effective_policy.is_mcp_server_allowed(server);
+        let server_allowed = effective_policy.is_mcp_server_allowed(server);
         if !server_allowed {
             checks.push(PolicyCheckItem {
                 kind: "mcp".into(),
@@ -842,7 +845,7 @@ pub fn evaluate_policy_check(
                 server,
                 tool,
                 &cfg.mcp_tool_rules,
-                &report.effective_policy,
+                &effective_policy,
             );
             let (dec, rule_id, reason) = match m.action {
                 McpToolRuleAction::Deny => (
@@ -894,9 +897,9 @@ pub fn evaluate_policy_check(
     .to_string();
 
     Ok(PolicyCheckReport {
-        project_path: report.project_path,
-        trust_state: report.trust_state,
-        policy_exists: report.exists,
+        project_path: policy_root.display().to_string(),
+        trust_state,
+        policy_exists,
         overall_decision,
         checks,
     })

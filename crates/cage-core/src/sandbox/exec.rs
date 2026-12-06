@@ -53,6 +53,8 @@ pub fn run_sandboxed_command_with_options(
             ));
         }
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let host_cfg = crate::config::load_config();
+        let _ = crate::config::write_runtime_policy_snapshot(&host_cfg);
         let policy_ctx = crate::policy::load_effective_policy_for_cwd(workspace);
         let (eff_profile, eff_writes, eff_env, eff_pass_env, eff_denies) =
             merge_repo_policy_into_sandbox(

@@ -211,13 +211,28 @@ fn synthetic_secret_context_prefix(key: &str) -> Option<String> {
 }
 
 pub(super) fn scan_json_value_dlp_hits(val: &Value, serialized: &str) -> Vec<DlpMatch> {
+    const MAX_STRUCT_DEPTH: usize = 128;
+    const MAX_JSON_PARSE_DEPTH: usize = 4;
     let mut hits = scan_secret_dlp_hits(serialized);
     let coalesced_ser = crate::guard::coalesce_shell_continuations_and_quotes(serialized);
     if coalesced_ser != serialized {
         hits.extend(scan_secret_dlp_hits(&coalesced_ser));
     }
-    fn walk(v: &Value, parent_key: Option<&str>, depth: usize, out: &mut Vec<DlpMatch>) {
-        if depth > 16 {
+    fn walk(
+        v: &Value,
+        parent_key: Option<&str>,
+        struct_depth: usize,
+        json_parse_depth: usize,
+        out: &mut Vec<DlpMatch>,
+    ) {
+        if struct_depth > MAX_STRUCT_DEPTH {
+            out.push(DlpMatch {
+                rule_id: "CAGE-012".into(),
+                label: "Deeply Nested Payload".into(),
+                masked_preview: "[REDACTED:MAX_DEPTH]".into(),
+                start: 0,
+                end: 0,
+            });
             return;
         }
         match v {
@@ -233,30 +248,54 @@ pub(super) fn scan_json_value_dlp_hits(val: &Value, serialized: &str) -> Vec<Dlp
                         out.extend(scan_secret_dlp_hits(&format!("{prefix}{coalesced}")));
                     }
                 }
-                if depth < 8 && s.len() <= 256 * 1024 {
-                    let trimmed = s.trim_start();
-                    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                if s.len() <= 256 * 1024 {
+                    let trimmed = s.trim();
+                    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    {
                         if let Ok(nested) = serde_json::from_str::<Value>(trimmed) {
-                            walk(&nested, parent_key, depth + 1, out);
+                            if json_parse_depth < MAX_JSON_PARSE_DEPTH {
+                                walk(
+                                    &nested,
+                                    parent_key,
+                                    struct_depth + 1,
+                                    json_parse_depth + 1,
+                                    out,
+                                );
+                            } else {
+                                out.push(DlpMatch {
+                                    rule_id: "CAGE-012".into(),
+                                    label: "Deeply Nested JSON String".into(),
+                                    masked_preview: "[REDACTED:MAX_DEPTH]".into(),
+                                    start: 0,
+                                    end: 0,
+                                });
+                            }
                         }
                     }
                 }
             }
             Value::Array(arr) => {
                 for item in arr {
-                    walk(item, parent_key, depth + 1, out);
+                    walk(item, parent_key, struct_depth + 1, json_parse_depth, out);
                 }
             }
             Value::Object(map) => {
                 for (k, child) in map {
                     out.extend(scan_secret_dlp_hits(k));
-                    walk(child, Some(k.as_str()), depth + 1, out);
+                    walk(
+                        child,
+                        Some(k.as_str()),
+                        struct_depth + 1,
+                        json_parse_depth,
+                        out,
+                    );
                 }
             }
             _ => {}
         }
     }
-    walk(val, None, 0, &mut hits);
+    walk(val, None, 0, 0, &mut hits);
     let mut seen: HashSet<(String, String)> = HashSet::new();
     hits.retain(|h| seen.insert((h.rule_id.clone(), h.masked_preview.clone())));
     hits
@@ -282,23 +321,27 @@ pub(super) fn redact_json_value_in_place(val: &mut Value) {
                 if coalesced != redacted && !scan_secret_dlp_hits(&coalesced).is_empty() {
                     redacted = redact_secrets_in_text(&coalesced);
                 }
-                if json_parse_depth < MAX_JSON_PARSE_DEPTH && redacted.len() <= 256 * 1024 {
+                if redacted.len() <= 256 * 1024 {
                     let trimmed = redacted.trim();
                     if (trimmed.starts_with('{') && trimmed.ends_with('}'))
                         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
                     {
                         if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
-                            let before = parsed.clone();
-                            redact_inner(
-                                &mut parsed,
-                                parent_key,
-                                struct_depth + 1,
-                                json_parse_depth + 1,
-                            );
-                            if parsed != before {
-                                if let Ok(serialized) = serde_json::to_string(&parsed) {
-                                    redacted = serialized;
+                            if json_parse_depth < MAX_JSON_PARSE_DEPTH {
+                                let before = parsed.clone();
+                                redact_inner(
+                                    &mut parsed,
+                                    parent_key,
+                                    struct_depth + 1,
+                                    json_parse_depth + 1,
+                                );
+                                if parsed != before {
+                                    if let Ok(serialized) = serde_json::to_string(&parsed) {
+                                        redacted = serialized;
+                                    }
                                 }
+                            } else {
+                                redacted = "[REDACTED:MAX_DEPTH]".into();
                             }
                         }
                     }

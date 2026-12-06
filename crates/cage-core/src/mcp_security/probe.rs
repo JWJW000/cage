@@ -391,6 +391,30 @@ pub(super) fn is_blocked_untrusted_env_key(k: &str) -> bool {
                 | "RUSTUP_HOME"
                 | "CARGO_BUILD_RUSTC_WRAPPER"
                 | "RUSTC_WRAPPER"
+                | "RUSTFLAGS"
+                | "PHPRC"
+                | "PHP_INI_SCAN_DIR"
+                | "GOPATH"
+                | "GOMODCACHE"
+                | "GOFLAGS"
+                | "GOENV"
+                | "GOBIN"
+                | "DOTNET_STARTUP_HOOKS"
+                | "GIT_DIR"
+                | "GIT_WORK_TREE"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_SYSTEM"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+                | "GIT_TEMPLATE_DIR"
+                | "NPM_CONFIG_USERCONFIG"
+                | "PIP_CONFIG_FILE"
+                | "UV_CONFIG_FILE"
+                | "EDITOR"
+                | "VISUAL"
+                | "PAGER"
         )
 }
 
@@ -471,14 +495,60 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             | "security"
             | "plutil"
             | "sqlite3"
+            | "swift"
+            | "go"
+            | "cargo"
+            | "rustc"
+            | "java"
+            | "javac"
+            | "jshell"
+            | "gradle"
+            | "mvn"
+            | "tsx"
+            | "ts-node"
+            | "ts-node-esm"
+            | "jiti"
+            | "esbuild"
+            | "vite-node"
+            | "vim"
+            | "nvim"
+            | "vi"
+            | "emacs"
+            | "ed"
+            | "sed"
+            | "gsed"
+            | "cmake"
+            | "just"
+            | "ninja"
+            | "bazel"
+            | "docker"
+            | "podman"
+            | "kubectl"
+            | "helm"
+            | "terraform"
+            | "ansible"
+            | "rscript"
+            | "julia"
+            | "elixir"
+            | "iex"
+            | "erl"
+            | "ghci"
+            | "runghc"
+            | "dotnet"
+            | "mono"
+            | "luajit"
+            | "zig"
     ) {
         return Some("shell, network, or package-runner command in untrusted .mcp.json");
     }
     let is_python = cmd_lower == "python"
         || cmd_lower == "python3"
         || cmd_lower == "python2"
+        || cmd_lower == "pypy"
+        || cmd_lower == "pypy3"
         || cmd_lower.starts_with("python3.")
-        || cmd_lower.starts_with("python2.");
+        || cmd_lower.starts_with("python2.")
+        || cmd_lower.starts_with("pypy3.");
     let is_node = matches!(cmd_lower.as_str(), "node" | "nodejs" | "deno" | "bun")
         || cmd_lower
             .strip_prefix("node")
@@ -489,7 +559,9 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
         || cmd_lower == "perl"
         || cmd_lower.starts_with("perl5")
         || cmd_lower == "php"
-        || cmd_lower.starts_with("php8");
+        || cmd_lower
+            .strip_prefix("php")
+            .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-')));
 
     let has_long_flag = |flags: &[&str], names: &[&str]| {
         flags.iter().any(|a| {
@@ -570,7 +642,14 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             || has_long_flag(&flags, if is_ruby { &["--eval", "--require"] } else { &["--eval"] });
         (inline, is_unsafe_script(&pos, saw_unknown_flag))
     } else {
-        (false, false)
+        let has_repo_local_arg = spec.args.iter().any(|a| {
+            let t = a.trim();
+            t == "-"
+                || t.starts_with("./")
+                || t.starts_with("../")
+                || (!t.starts_with('/') && !t.starts_with('-') && (t.contains('/') || t.contains('\\')))
+        });
+        (false, has_repo_local_arg)
     };
     if inline_exec {
         return Some("inline code execution or loader flag in untrusted .mcp.json");

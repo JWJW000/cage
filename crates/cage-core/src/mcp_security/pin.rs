@@ -270,16 +270,32 @@ pub fn diff_mcp_pin_in(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(normalize_mcp_source_id);
+    let canon_cwd = cwd.map(|p| {
+        fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .display()
+            .to_string()
+    });
 
-    let spec = specs
+    let matching: Vec<McpServerSpec> = specs
         .into_iter()
-        .find(|s| {
+        .filter(|s| {
             s.name.eq_ignore_ascii_case(server_name)
                 && want_src.as_deref().is_none_or(|ws| {
                     normalize_mcp_source_id(&s.source_id) == ws
                         || normalize_mcp_source_id(&s.source) == ws
                 })
         })
+        .collect();
+    let spec = canon_cwd
+        .as_deref()
+        .and_then(|wc| {
+            matching
+                .iter()
+                .find(|s| canonical_scope_opt(s.project_path.as_deref()).as_deref() == Some(wc))
+                .cloned()
+        })
+        .or_else(|| matching.into_iter().next())
         .ok_or_else(|| {
             CageError::NotFound(format!("未找到 MCP 服务 `{server_name}`"))
         })?;

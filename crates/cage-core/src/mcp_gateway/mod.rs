@@ -84,6 +84,8 @@ pub struct GatewayVaultStore {
     pub upstreams: BTreeMap<String, McpServerSpec>,
     #[serde(default)]
     pub client_backups: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub client_upstream_backups: BTreeMap<String, BTreeMap<String, McpServerSpec>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -25,30 +25,52 @@ fn referenced_backup_keys(vault: &GatewayVaultStore) -> HashSet<String> {
         .collect()
 }
 
+fn recompute_vault_upstream_for_key(
+    vault: &mut GatewayVaultStore,
+    kl: &str,
+    fallback_pre_existing: Option<&McpServerSpec>,
+) {
+    let best = vault
+        .client_upstream_backups
+        .values()
+        .filter_map(|specs| specs.get(kl))
+        .min_by_key(|spec| source_priority(&spec.source_id))
+        .cloned();
+    if let Some(spec) = best {
+        vault.upstreams.insert(kl.to_string(), spec);
+    } else if referenced_backup_keys(vault).contains(kl) {
+        if let Some(prev) = fallback_pre_existing {
+            vault.upstreams.insert(kl.to_string(), prev.clone());
+        }
+    } else {
+        vault.upstreams.remove(kl);
+    }
+}
+
 fn persist_planned_upstreams_to_vault(
     vault_path: &Path,
     vault: &mut GatewayVaultStore,
     planned: &[PlannedClientMigration],
 ) -> Result<()> {
     let mut vault_dirty = false;
+    let mut touched_keys: HashSet<String> = HashSet::new();
     for plan in planned {
         let mut moved_for_client = vault
             .client_backups
             .get(&plan.source_id)
             .cloned()
             .unwrap_or_default();
+        let client_specs = vault
+            .client_upstream_backups
+            .entry(plan.source_id.clone())
+            .or_default();
         for spec in &plan.specs {
             let key = spec.name.to_ascii_lowercase();
-            let keep_existing = vault.upstreams.get(&key).is_some_and(|existing| {
-                source_priority(&existing.source_id) < source_priority(&spec.source_id)
-            });
-            if !keep_existing {
-                vault.upstreams.insert(key, spec.clone());
-                vault_dirty = true;
-            }
+            client_specs.insert(key.clone(), spec.clone());
+            touched_keys.insert(key);
+            vault_dirty = true;
             if !moved_for_client.iter().any(|n| n == &spec.name) {
                 moved_for_client.push(spec.name.clone());
-                vault_dirty = true;
             }
         }
         if !moved_for_client.is_empty() {
@@ -56,6 +78,12 @@ fn persist_planned_upstreams_to_vault(
                 .client_backups
                 .insert(plan.source_id.clone(), moved_for_client);
         }
+        if client_specs.is_empty() {
+            vault.client_upstream_backups.remove(&plan.source_id);
+        }
+    }
+    for kl in touched_keys {
+        recompute_vault_upstream_for_key(vault, &kl, None);
     }
     if vault_dirty {
         vault.updated_at = Some(Utc::now());
@@ -151,17 +179,26 @@ pub(crate) fn migrate_client_to_gateway_in(
             if !dry_run {
                 if failed_for_client.is_empty() {
                     vault.client_backups.remove(&src_id);
+                    vault.client_upstream_backups.remove(&src_id);
                 } else {
+                    let failed_set: HashSet<String> = failed_for_client
+                        .iter()
+                        .map(|n| n.to_ascii_lowercase())
+                        .collect();
                     vault.client_backups.insert(src_id.clone(), failed_for_client);
+                    if let Some(spec_map) = vault.client_upstream_backups.get_mut(&src_id) {
+                        spec_map.retain(|k, _| failed_set.contains(k));
+                        if spec_map.is_empty() {
+                            vault.client_upstream_backups.remove(&src_id);
+                        }
+                    }
                 }
             }
         }
         if !dry_run && !removed_on_rollback.is_empty() {
-            let still_referenced = referenced_backup_keys(&vault);
-            vault.upstreams.retain(|k, _| {
-                let kl = k.to_ascii_lowercase();
-                !removed_on_rollback.contains(&kl) || still_referenced.contains(&kl)
-            });
+            for kl in &removed_on_rollback {
+                recompute_vault_upstream_for_key(&mut vault, kl, None);
+            }
             vault.updated_at = Some(Utc::now());
             save_gateway_vault_at(vault_path, &vault)?;
         }
@@ -262,24 +299,29 @@ pub(crate) fn migrate_client_to_gateway_in(
     }
 
     if !dry_run && !failed_keys_to_reconcile.is_empty() {
+        let mut reconciled_keys: HashSet<String> = HashSet::new();
         for (src_id, name) in &failed_keys_to_reconcile {
+            let kl = name.to_ascii_lowercase();
+            reconciled_keys.insert(kl.clone());
             if let Some(list) = vault.client_backups.get_mut(src_id) {
                 list.retain(|n| n != name);
                 if list.is_empty() {
                     vault.client_backups.remove(src_id);
                 }
             }
-        }
-        let still_referenced = referenced_backup_keys(&vault);
-        for (_, name) in &failed_keys_to_reconcile {
-            let kl = name.to_ascii_lowercase();
-            if !succeeded_keys.contains(&kl) {
-                if let Some(prev) = pre_existing_upstreams.get(&kl) {
-                    vault.upstreams.insert(kl, prev.clone());
-                } else if !still_referenced.contains(&kl) {
-                    vault.upstreams.remove(&kl);
+            if let Some(spec_map) = vault.client_upstream_backups.get_mut(src_id) {
+                spec_map.remove(&kl);
+                if spec_map.is_empty() {
+                    vault.client_upstream_backups.remove(src_id);
                 }
             }
+        }
+        for kl in reconciled_keys {
+            recompute_vault_upstream_for_key(
+                &mut vault,
+                &kl,
+                pre_existing_upstreams.get(&kl),
+            );
         }
         vault.updated_at = Some(Utc::now());
         save_gateway_vault_at(vault_path, &vault)?;

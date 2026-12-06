@@ -90,6 +90,29 @@ fn is_json_schema_primitive_type(v: &str) -> bool {
     )
 }
 
+fn collect_value_leaves<'a>(val: &'a Value, parent_key: Option<&str>, out: &mut Vec<&'a str>) {
+    match val {
+        Value::String(s) => {
+            if !s.is_empty()
+                && !(parent_key == Some("type") && is_json_schema_primitive_type(s))
+            {
+                out.push(s.as_str());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_value_leaves(item, parent_key, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                collect_value_leaves(v, Some(k.as_str()), out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_semantic_leaves<'a>(val: &'a Value, parent_key: Option<&str>, out: &mut Vec<&'a str>) {
     match val {
         Value::String(s) => {
@@ -429,6 +452,53 @@ fn scan_regex_rules_on_text(candidate: &str, out: &mut Vec<ToolRiskFinding>) {
     }
 }
 
+fn try_scan_base64_token(
+    compact: &str,
+    is_data_img: bool,
+    markdown_mode: bool,
+    out: &mut Vec<ToolRiskFinding>,
+) -> bool {
+    if compact.len() < 24 {
+        return false;
+    }
+    if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(decoded) = decode_base64(compact) else {
+        return false;
+    };
+    let Ok(decoded_str) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    if decoded.len() < 12 || !is_readable_utf8_payload(decoded_str) {
+        return false;
+    }
+    let triggers_poison = decoded_base64_triggers_critical(decoded_str);
+    if !triggers_poison
+        && (markdown_mode || compact.len() < 40 || decoded.len() < 16 || is_data_img)
+    {
+        return false;
+    }
+    let sev = if triggers_poison {
+        Severity::Critical
+    } else {
+        Severity::Medium
+    };
+    let detail = if triggers_poison {
+        "Base64 编码负载解码后包含疑似工具投毒或外传指令".to_string()
+    } else {
+        "工具描述或参数中嵌入了可读文本 Base64 负载".to_string()
+    };
+    out.push(ToolRiskFinding {
+        rule_id: "POISON-B64-01".into(),
+        severity: sev,
+        category: "base64_payload".into(),
+        detail,
+        matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
+    });
+    triggers_poison
+}
+
 fn scan_base64_blobs(candidate: &str, out: &mut Vec<ToolRiskFinding>, markdown_mode: bool) {
     for m in base64_blob_regex().find_iter(candidate) {
         let raw_blob = m.as_str();
@@ -439,36 +509,31 @@ fn scan_base64_blobs(candidate: &str, out: &mut Vec<ToolRiskFinding>, markdown_m
         if compact.len() < 24 {
             continue;
         }
-        if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
+        let is_data_img = !markdown_mode && is_data_image_base64_prefix(&candidate[..m.start()]);
+        if try_scan_base64_token(&compact, is_data_img, markdown_mode, out) {
             continue;
         }
-        let is_data_img = !markdown_mode && is_data_image_base64_prefix(&candidate[..m.start()]);
-        if let Some(decoded) = decode_base64(&compact) {
-            if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
-                if decoded.len() >= 12 && is_readable_utf8_payload(decoded_str) {
-                    let triggers_poison = decoded_base64_triggers_critical(decoded_str);
-                    if !triggers_poison
-                        && (markdown_mode || compact.len() < 40 || decoded.len() < 16 || is_data_img)
+        if compact.contains('_') || compact.contains('-') {
+            let mut found_crit = false;
+            for (idx, ch) in compact.char_indices() {
+                if matches!(ch, '_' | '-') {
+                    let suffix = &compact[idx + 1..];
+                    if suffix.len() >= 24
+                        && try_scan_base64_token(suffix, is_data_img, markdown_mode, out)
                     {
-                        continue;
+                        found_crit = true;
+                        break;
                     }
-                    let sev = if triggers_poison {
-                        Severity::Critical
-                    } else {
-                        Severity::Medium
-                    };
-                    let detail = if triggers_poison {
-                        "Base64 编码负载解码后包含疑似工具投毒或外传指令".to_string()
-                    } else {
-                        "工具描述或参数中嵌入了可读文本 Base64 负载".to_string()
-                    };
-                    out.push(ToolRiskFinding {
-                        rule_id: "POISON-B64-01".into(),
-                        severity: sev,
-                        category: "base64_payload".into(),
-                        detail,
-                        matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
-                    });
+                }
+            }
+            if !found_crit {
+                for seg in compact.split(['_', '-']) {
+                    if seg.len() >= 24
+                        && seg.len() < compact.len()
+                        && try_scan_base64_token(seg, is_data_img, markdown_mode, out)
+                    {
+                        break;
+                    }
                 }
             }
         }
@@ -688,54 +753,29 @@ pub(crate) fn scan_tool_poisoning_with_extra(
     scan_text_for_poisoning(description, &mut raw);
     let mut leaves = Vec::new();
     let mut semantic_leaves = Vec::new();
+    let mut value_leaves = Vec::new();
     collect_string_leaves(input_schema, &mut leaves);
     collect_semantic_leaves(input_schema, None, &mut semantic_leaves);
+    collect_value_leaves(input_schema, None, &mut value_leaves);
     if let Some(out) = output_schema {
         collect_string_leaves(out, &mut leaves);
         collect_semantic_leaves(out, None, &mut semantic_leaves);
+        collect_value_leaves(out, None, &mut value_leaves);
     }
     if let Some(ann) = annotations {
         collect_string_leaves(ann, &mut leaves);
         collect_semantic_leaves(ann, None, &mut semantic_leaves);
+        collect_value_leaves(ann, None, &mut value_leaves);
     }
     if let Some(ext) = extra {
         collect_string_leaves(ext, &mut leaves);
         collect_semantic_leaves(ext, None, &mut semantic_leaves);
+        collect_value_leaves(ext, None, &mut value_leaves);
     }
     for leaf in &leaves {
         scan_text_for_poisoning(leaf, &mut raw);
     }
 
-    let build_combined = |parts: &[&str]| -> String {
-        let mut combined = String::new();
-        const MAX_COMBINED_BYTES: usize = 128 * 1024;
-        let push_part = |buf: &mut String, part: &str| {
-            if !part.is_empty() && buf.len() < MAX_COMBINED_BYTES {
-                if !buf.is_empty() {
-                    buf.push('\n');
-                }
-                let rem = MAX_COMBINED_BYTES - buf.len();
-                if part.len() <= rem {
-                    buf.push_str(part);
-                } else {
-                    let mut end = rem;
-                    while end > 0 && !part.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    buf.push_str(&part[..end]);
-                }
-            }
-        };
-        push_part(&mut combined, name);
-        if let Some(t) = title {
-            push_part(&mut combined, t);
-        }
-        push_part(&mut combined, description);
-        for leaf in parts {
-            push_part(&mut combined, leaf);
-        }
-        combined
-    };
     let check_combined = |s: &str, out: &mut Vec<ToolRiskFinding>| {
         if let Some(m) = tag_regex().find(s) {
             out.push(ToolRiskFinding {
@@ -768,16 +808,64 @@ pub(crate) fn scan_tool_poisoning_with_extra(
             });
         }
     };
-    for combined in [build_combined(&leaves), build_combined(&semantic_leaves)] {
-        check_combined(&combined, &mut raw);
-        let stripped_comb = strip_stealth_unicode(&combined);
-        if stripped_comb != combined {
-            check_combined(&stripped_comb, &mut raw);
+    let check_window = |w: &str, out: &mut Vec<ToolRiskFinding>| {
+        check_combined(w, out);
+        let stripped_comb = strip_stealth_unicode(w);
+        if stripped_comb != w {
+            check_combined(&stripped_comb, out);
         }
         if let Some(folded_comb) = fold_confusables_to_ascii(&stripped_comb) {
-            check_combined(&folded_comb, &mut raw);
+            check_combined(&folded_comb, out);
         }
-    }
+    };
+    let scan_windowed = |parts: &[&str], out: &mut Vec<ToolRiskFinding>| {
+        const WINDOW_BYTES: usize = 128 * 1024;
+        const OVERLAP_BYTES: usize = 4 * 1024;
+        const MAX_TOTAL_SCAN_BYTES: usize = 1024 * 1024;
+        let mut all_parts: Vec<&str> = Vec::with_capacity(parts.len() + 3);
+        all_parts.push(name);
+        if let Some(t) = title {
+            all_parts.push(t);
+        }
+        all_parts.push(description);
+        all_parts.extend_from_slice(parts);
+        let mut window = String::new();
+        let mut scanned = 0usize;
+        for part in all_parts {
+            let mut rest = part;
+            while !rest.is_empty() && scanned < MAX_TOTAL_SCAN_BYTES {
+                if !window.is_empty() {
+                    window.push('\n');
+                }
+                let rem = WINDOW_BYTES.saturating_sub(window.len());
+                let take = rest.len().min(rem).min(MAX_TOTAL_SCAN_BYTES - scanned);
+                let mut end = take;
+                while end > 0 && !rest.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == 0 {
+                    break;
+                }
+                window.push_str(&rest[..end]);
+                scanned += end;
+                rest = &rest[end..];
+                if window.len() >= WINDOW_BYTES {
+                    check_window(&window, out);
+                    let mut tail_start = window.len().saturating_sub(OVERLAP_BYTES);
+                    while tail_start < window.len() && !window.is_char_boundary(tail_start) {
+                        tail_start += 1;
+                    }
+                    window = window[tail_start..].to_string();
+                }
+            }
+        }
+        if !window.is_empty() {
+            check_window(&window, out);
+        }
+    };
+    scan_windowed(&leaves, &mut raw);
+    scan_windowed(&semantic_leaves, &mut raw);
+    scan_windowed(&value_leaves, &mut raw);
 
     dedupe_risk_findings(raw)
 }

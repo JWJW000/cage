@@ -727,6 +727,7 @@ for line in sys.stdin:
                 },
             )]),
             client_backups: BTreeMap::new(),
+            client_upstream_backups: BTreeMap::new(),
         };
         save_gateway_vault_at(&vault_path, &manual_vault).unwrap();
         let noop_rb =
@@ -990,5 +991,82 @@ for line in sys.stdin:
         );
 
         drop(rt);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase24_gateway_deep_json_dlp_and_multi_client_vault_rollback_isolation() {
+        let pw1 = ["ProdDb", "99!SecretVal"].concat();
+        let mut deep = json!({ "password": pw1 });
+        for _ in 0..20 {
+            deep = json!([deep]);
+        }
+        let ser = serde_json::to_string(&deep).unwrap();
+        let hits = super::catalog::scan_json_value_dlp_hits(&deep, &ser);
+        assert!(
+            !hits.is_empty(),
+            "depth-20 nested password must trigger outbound DLP"
+        );
+
+        let pw2 = ["NestedStr", "Pass99!Secret"].concat();
+        let mut deep_json_str = Value::String(json!({ "password": pw2 }).to_string());
+        for _ in 0..10 {
+            deep_json_str = json!([deep_json_str]);
+        }
+        let ser2 = serde_json::to_string(&deep_json_str).unwrap();
+        assert!(
+            !super::catalog::scan_json_value_dlp_hits(&deep_json_str, &ser2).is_empty(),
+            "depth-10 nested JSON string secret must trigger outbound DLP"
+        );
+
+        let mut max_depth = json!("benign");
+        for _ in 0..132 {
+            max_depth = json!([max_depth]);
+        }
+        let ser3 = serde_json::to_string(&max_depth).unwrap();
+        assert!(
+            !super::catalog::scan_json_value_dlp_hits(&max_depth, &ser3).is_empty(),
+            "payload exceeding MAX_STRUCT_DEPTH must fail closed"
+        );
+
+        let base = std::env::temp_dir().join(format!("cage_gw_p24_mig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let vault_path = home.join(".config/cage/gateway-upstreams.json");
+
+        fs::write(
+            home.join(".claude.json"),
+            json!({
+                "mcpServers": {
+                    "github": { "command": "echo", "args": ["from-claude"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            "[mcp_servers.github]\ncommand = \"echo\"\nargs = [\"from-codex\"]\n",
+        )
+        .unwrap();
+
+        let mig = migrate_client_to_gateway_in(&home, &vault_path, "all", false, false).unwrap();
+        assert!(mig.migrated_servers.len() >= 2);
+        let vault_before = super::try_load_gateway_vault_at(&vault_path).unwrap();
+        assert_eq!(
+            vault_before.upstreams["github"].args,
+            vec!["from-claude".to_string()]
+        );
+
+        let rb = migrate_client_to_gateway_in(&home, &vault_path, "claude", false, true).unwrap();
+        assert!(rb.restored_servers.iter().any(|s| s == "claude::github"));
+        let vault_after = super::try_load_gateway_vault_at(&vault_path).unwrap();
+        assert_eq!(
+            vault_after.upstreams["github"].args,
+            vec!["from-codex".to_string()],
+            "rolling back claude must replace vault entry with codex's spec instead of retaining claude's"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }

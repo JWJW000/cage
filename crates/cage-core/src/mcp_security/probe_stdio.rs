@@ -422,10 +422,64 @@ pub(super) fn probe_stdio(
                     extra_denied_write_paths: &[],
                 },
             );
+            let mut probe_sbpl = preview.seatbelt_sbpl;
+            probe_sbpl.push_str("\n(deny network-outbound)\n(deny network-inbound)\n");
+            let escape_sbpl = |s: &str| {
+                s.chars()
+                    .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
+                    .map(|c| match c {
+                        '\\' => "\\\\".to_string(),
+                        '"' => "\\\"".to_string(),
+                        _ => c.to_string(),
+                    })
+                    .collect::<String>()
+            };
+            let home_canon = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
+            let ws_canon = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
+            let mut denied_probe_reads: Vec<String> = Vec::new();
+            for base in [&home, &home_canon] {
+                for rel in [
+                    "Documents",
+                    "Desktop",
+                    "Downloads",
+                    ".config",
+                    ".zsh_history",
+                    ".bash_history",
+                    ".history",
+                    ".python_history",
+                    ".node_repl_history",
+                    ".env",
+                    "Library/Keychains",
+                    "Library/Application Support",
+                    "Library/Mail",
+                    "Library/Messages",
+                ] {
+                    let p = base.join(rel);
+                    let ps = p.display().to_string();
+                    if !denied_probe_reads.contains(&ps) {
+                        denied_probe_reads.push(ps);
+                    }
+                }
+            }
+            if !denied_probe_reads.is_empty() {
+                probe_sbpl.push_str("(deny file-read-data\n");
+                for p in &denied_probe_reads {
+                    probe_sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(p)));
+                }
+                probe_sbpl.push_str(")\n");
+                probe_sbpl.push_str("(allow file-read-data\n");
+                for w in [&ws, &ws_canon] {
+                    probe_sbpl.push_str(&format!(
+                        "  (subpath \"{}\")\n",
+                        escape_sbpl(&w.display().to_string())
+                    ));
+                }
+                probe_sbpl.push_str(")\n");
+            }
             let mut sb_cmd = Command::new(sb_bin);
             sb_cmd
                 .arg("-p")
-                .arg(&preview.seatbelt_sbpl)
+                .arg(&probe_sbpl)
                 .arg("--")
                 .arg(cmd_str)
                 .args(&spec.args);

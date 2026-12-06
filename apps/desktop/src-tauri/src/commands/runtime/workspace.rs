@@ -1,6 +1,6 @@
 use super::sandbox::build_sandbox_cli_command;
 use crate::commands::spawn_blocking_res;
-use crate::tray::{expand_tilde_path, LAST_STALLED_COUNT};
+use crate::tray::LAST_STALLED_COUNT;
 use cage_core::checkpoint::{
     create_checkpoint as core_create_checkpoint, diff_checkpoint as core_diff_checkpoint,
     list_checkpoints as core_list_checkpoints, prune_checkpoints as core_prune_checkpoints,
@@ -55,7 +55,8 @@ pub(crate) async fn focus_live_session_cmd(
     project_path: String,
 ) -> Result<String, String> {
     spawn_blocking_res("聚焦会话窗口异常", move || {
-        core_focus_live_session(&agent_name, &project_path)
+        let proj = crate::commands::expand_trimmed_path(&project_path);
+        core_focus_live_session(&agent_name, &proj)
     })
     .await
 }
@@ -80,9 +81,7 @@ pub(crate) async fn scan_worktrees_radar_cmd(
         .map_err(|e| format!("扫描 Worktree 雷达线程异常: {e}"))
 }
 
-fn expand_trimmed_path(raw: &str) -> String {
-    expand_tilde_path(raw.trim()).display().to_string()
-}
+use crate::commands::expand_trimmed_path;
 
 #[tauri::command]
 pub(crate) async fn prune_worktree_cmd(
@@ -140,16 +139,16 @@ pub(crate) async fn export_session_transcript_cmd(
     out_path: Option<String>,
 ) -> Result<SessionExportResult, String> {
     spawn_blocking_res("导出会话回放线程异常", move || -> Result<SessionExportResult, String> {
-        let ext = if format.eq_ignore_ascii_case("html") {
-            "html"
+        let trimmed_fmt = format.trim();
+        let is_html = trimmed_fmt.eq_ignore_ascii_case("html")
+            || trimmed_fmt.eq_ignore_ascii_case("htm");
+        let (ext, allowed_exts): (&str, &[&str]) = if is_html {
+            ("html", &["html", "htm"])
         } else {
-            "md"
+            ("md", &["md", "markdown"])
         };
         let pb = crate::commands::resolve_default_export_path(out_path, "session-replay", ext);
-        let safe_pb = crate::commands::billing::validate_safe_export_path(
-            &pb,
-            &["md", "markdown", "html", "htm"],
-        )?;
+        let safe_pb = crate::commands::billing::validate_safe_export_path(&pb, allowed_exts)?;
         core_export_session_transcript(&session_ref, &format, redact, anonymize_paths, Some(&safe_pb))
             .map_err(|e| e.to_string())
     })

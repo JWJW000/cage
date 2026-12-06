@@ -313,7 +313,7 @@ pub(crate) struct RawSourceDoc {
     pub(crate) is_historical_archive: bool,
 }
 
-pub(crate) const GLOBAL_PROJECT_PATH: &str = "__cage_global_memory__";
+pub const GLOBAL_PROJECT_PATH: &str = "__cage_global_memory__";
 
 fn state_file_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config").join("cage").join("memory-state.json"))

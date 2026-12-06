@@ -379,6 +379,7 @@ pub(super) struct AppState {
     pub(super) attention_ack_rx: AttentionAckRx,
     pub(super) ack_in_flight: Option<String>,
     pub(super) checkpoint_creating: bool,
+    pub(super) checkpoint_mutating: bool,
     pub(super) recently_resolved_approvals: std::collections::HashMap<String, Instant>,
     pub(super) refreshing: bool,
     pub(super) refresh_is_manual: bool,
@@ -453,6 +454,7 @@ impl AppState {
             attention_ack_rx,
             ack_in_flight: None,
             checkpoint_creating: false,
+            checkpoint_mutating: false,
             recently_resolved_approvals: std::collections::HashMap::new(),
             refreshing: false,
             refresh_is_manual: false,
@@ -789,12 +791,14 @@ impl AppState {
                     toast,
                     trigger_refresh,
                 } => {
+                    self.checkpoint_mutating = false;
                     self.toast = toast;
                     if trigger_refresh {
                         self.trigger_async_refresh(true, false);
                     }
                 }
                 CheckpointActionResult::Pruned { toast, checkpoints } => {
+                    self.checkpoint_mutating = false;
                     self.toast = toast;
                     if let Some(list) = checkpoints {
                         self.checkpoints = list;
@@ -930,8 +934,8 @@ impl AppState {
     }
 
     pub(super) fn spawn_create_checkpoint(&mut self) {
-        if self.checkpoint_creating {
-            self.toast = "Checkpoint creation already in progress.".into();
+        if self.checkpoint_creating || self.checkpoint_mutating {
+            self.toast = "Checkpoint operation already in progress.".into();
             return;
         }
         let Some(ref cwd) = self.cwd else {
@@ -1012,10 +1016,15 @@ impl AppState {
     }
 
     pub(super) fn spawn_restore_checkpoint(&mut self, ckpt: CheckpointItem) {
+        if self.checkpoint_mutating || self.checkpoint_creating {
+            self.toast = "Checkpoint operation already in progress.".into();
+            return;
+        }
         let Some(ref cwd) = self.cwd else {
             self.toast = "No repository directory available.".into();
             return;
         };
+        self.checkpoint_mutating = true;
         let dir = cwd.display().to_string();
         self.toast = format!("Restoring checkpoint {}...", ckpt.id);
         if let Err(err) = spawn_guarded_worker(
@@ -1043,15 +1052,21 @@ impl AppState {
                 },
             },
         ) {
+            self.checkpoint_mutating = false;
             self.toast = format!("Restore worker spawn failed: {err}");
         }
     }
 
     pub(super) fn spawn_prune_checkpoints(&mut self, keep: usize) {
+        if self.checkpoint_mutating || self.checkpoint_creating {
+            self.toast = "Checkpoint operation already in progress.".into();
+            return;
+        }
         let Some(ref cwd) = self.cwd else {
             self.toast = "No repository directory available.".into();
             return;
         };
+        self.checkpoint_mutating = true;
         let dir = cwd.display().to_string();
         self.toast = format!("Pruning checkpoints keeping newest {keep}...");
         if let Err(err) = spawn_guarded_worker(
@@ -1078,6 +1093,7 @@ impl AppState {
                 },
             },
         ) {
+            self.checkpoint_mutating = false;
             self.toast = format!("Prune worker spawn failed: {err}");
         }
     }

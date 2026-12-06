@@ -47,13 +47,16 @@ pub(crate) async fn export_weekly_report(
     out_path: Option<String>,
 ) -> Result<WeeklyReportResult, String> {
     spawn_blocking_res("生成周报线程异常", move || -> Result<WeeklyReportResult, String> {
-        let ext = if format.eq_ignore_ascii_case("html") {
-            "html"
+        let trimmed_fmt = format.trim();
+        let is_html = trimmed_fmt.eq_ignore_ascii_case("html")
+            || trimmed_fmt.eq_ignore_ascii_case("htm");
+        let (ext, allowed_exts): (&str, &[&str]) = if is_html {
+            ("html", &["html", "htm"])
         } else {
-            "md"
+            ("md", &["md", "markdown"])
         };
         let pb = resolve_default_export_path(out_path, "weekly-report", ext);
-        let safe_pb = validate_safe_export_path(&pb, &["md", "markdown", "html", "htm"])?;
+        let safe_pb = validate_safe_export_path(&pb, allowed_exts)?;
         generate_weekly_report(days, &format, Some(&safe_pb)).map_err(|e| e.to_string())
     })
     .await

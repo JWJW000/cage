@@ -413,12 +413,31 @@ fn cli_quota_pricing_and_export_end_to_end() {
             "--export",
             "csv",
             "--output",
-            &home.path.join("missing/nested/out.csv").display().to_string(),
+            &home.path.join("wrong_ext.txt").display().to_string(),
         ])
         .env("HOME", &home.path)
         .output()
         .unwrap();
     assert!(!bad_out.status.success());
+
+    let nested_csv = home.path.join("exports/nested/out.csv");
+    let ok_nested = Command::new(bin)
+        .args([
+            "cost",
+            "--export",
+            "csv",
+            "--output",
+            &nested_csv.display().to_string(),
+        ])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(
+        ok_nested.status.success(),
+        "nested csv export should create non-symlink parents: {}",
+        String::from_utf8_lossy(&ok_nested.stderr)
+    );
+    assert!(nested_csv.is_file());
 
     // 2. Write Claude + Codex usage with rate_limits
     let now = chrono::Utc::now() - chrono::Duration::minutes(10);

@@ -505,8 +505,8 @@ pub(crate) fn generate_session_handoff_in(
 
     let mut written_path = None;
     if let Some(dest) = safe_write_path {
+        crate::system::ensure_non_symlink_parent_dirs(&dest)?;
         if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
             #[cfg(unix)]
             {
                 let raw_cage_cfg_dir = home.join(".config").join("cage");

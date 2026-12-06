@@ -1,5 +1,6 @@
 use super::{
-    active_dev_port_cwds, spawn_blocking_invalidating_doctor, spawn_blocking_ok, spawn_blocking_res,
+    active_dev_port_cwds, expand_trimmed_path, spawn_blocking_invalidating_doctor,
+    spawn_blocking_ok, spawn_blocking_res,
 };
 use crate::approval_bridge::APPROVAL_LISTENER_ONLINE;
 use crate::tray::expand_tilde_path;
@@ -279,7 +280,8 @@ pub(crate) async fn fix_audit_permissions(target: String) -> Result<String, Stri
 #[tauri::command]
 pub(crate) async fn fix_audit_gitignore(repo_dir: String) -> Result<String, String> {
     spawn_blocking_res("修复 .gitignore 线程异常", move || {
-        fix_gitignore_env(&repo_dir)
+        let dir = expand_trimmed_path(&repo_dir);
+        fix_gitignore_env(&dir)
     })
     .await
 }
@@ -308,7 +310,8 @@ pub(crate) async fn register_cage_mcp(
 #[tauri::command]
 pub(crate) async fn audit_repo_trust_cmd(project_path: String) -> Result<RepoTrustReport, String> {
     spawn_blocking_res("仓库信任前体检异常", move || {
-        core_audit_repo_trust(&project_path)
+        let proj = expand_trimmed_path(&project_path);
+        core_audit_repo_trust(&proj)
     })
     .await
 }
@@ -319,7 +322,8 @@ pub(crate) async fn scrub_repo_local_settings_cmd(
     dry_run: Option<bool>,
 ) -> Result<ScrubLocalSettingsResult, String> {
     spawn_blocking_res("清洗本地权限白名单异常", move || {
-        core_scrub_repo_local_settings(&project_path, dry_run.unwrap_or(false))
+        let proj = expand_trimmed_path(&project_path);
+        core_scrub_repo_local_settings(&proj, dry_run.unwrap_or(false))
     })
     .await
 }
@@ -533,7 +537,8 @@ pub(crate) async fn scan_staged_secrets_cmd(
     base_ref: Option<String>,
 ) -> Result<StagedSecretsReport, String> {
     spawn_blocking_res("扫描暂存区密钥线程异常", move || {
-        core_scan_git_diff_secrets(&project_path, true, base_ref.as_deref())
+        let proj = expand_trimmed_path(&project_path);
+        core_scan_git_diff_secrets(&proj, true, base_ref.as_deref())
     })
     .await
 }
@@ -544,7 +549,8 @@ pub(crate) async fn run_pre_commit_gate_cmd(
     fail_on_broken_memory: bool,
 ) -> Result<PreCommitGateReport, String> {
     spawn_blocking_res("执行提交门禁线程异常", move || {
-        core_run_pre_commit_gate(&project_path, fail_on_broken_memory)
+        let proj = expand_trimmed_path(&project_path);
+        core_run_pre_commit_gate(&proj, fail_on_broken_memory)
     })
     .await
 }
@@ -554,7 +560,8 @@ pub(crate) async fn get_pre_commit_hook_status_cmd(
     project_path: String,
 ) -> Result<MemoryGitHookStatus, String> {
     spawn_blocking_res("读取提交门禁状态异常", move || {
-        core_get_pre_commit_git_hook_status(&project_path)
+        let proj = expand_trimmed_path(&project_path);
+        core_get_pre_commit_git_hook_status(&proj)
     })
     .await
 }
@@ -566,7 +573,8 @@ pub(crate) async fn install_pre_commit_hook_cmd(
     dry_run: bool,
 ) -> Result<MemoryGitHookResult, String> {
     spawn_blocking_res("安装提交门禁钩子异常", move || {
-        core_install_pre_commit_git_hook(&project_path, fail_on_broken_memory, dry_run)
+        let proj = expand_trimmed_path(&project_path);
+        core_install_pre_commit_git_hook(&proj, fail_on_broken_memory, dry_run)
     })
     .await
 }
@@ -576,7 +584,8 @@ pub(crate) async fn uninstall_pre_commit_hook_cmd(
     project_path: String,
 ) -> Result<MemoryGitHookResult, String> {
     spawn_blocking_res("卸载提交门禁钩子异常", move || {
-        core_uninstall_pre_commit_git_hook(&project_path)
+        let proj = expand_trimmed_path(&project_path);
+        core_uninstall_pre_commit_git_hook(&proj)
     })
     .await
 }
@@ -631,7 +640,8 @@ pub(crate) async fn analyze_context_diet_cmd(
     agent: Option<String>,
 ) -> Result<ContextDietReport, String> {
     spawn_blocking_res("分析上下文瘦身异常", move || {
-        core_analyze_context_diet_for_agent(&project_path, agent.as_deref())
+        let proj = expand_trimmed_path(&project_path);
+        core_analyze_context_diet_for_agent(&proj, agent.as_deref())
     })
     .await
 }
@@ -643,7 +653,8 @@ pub(crate) async fn apply_claudeignore_diet_cmd(
     dry_run: bool,
 ) -> Result<ClaudeIgnoreApplyResult, String> {
     spawn_blocking_res("更新 .claudeignore 异常", move || {
-        core_apply_claudeignore_diet(&project_path, &patterns, dry_run)
+        let proj = expand_trimmed_path(&project_path);
+        core_apply_claudeignore_diet(&proj, &patterns, dry_run)
     })
     .await
 }
@@ -651,7 +662,8 @@ pub(crate) async fn apply_claudeignore_diet_cmd(
 #[tauri::command]
 pub(crate) async fn inspect_repo_policy_cmd(project_path: String) -> Result<RepoPolicyReport, String> {
     spawn_blocking_res("检查仓级策略异常", move || {
-        core_inspect_repo_policy(&project_path)
+        let proj = expand_trimmed_path(&project_path);
+        core_inspect_repo_policy(&proj)
     })
     .await
 }
@@ -664,7 +676,8 @@ pub(crate) async fn init_repo_policy_cmd(
     auto_trust: bool,
 ) -> Result<RepoPolicyReport, String> {
     spawn_blocking_invalidating_doctor("初始化仓级策略异常", true, move || {
-        core_init_repo_policy(&project_path, &preset, force, auto_trust)
+        let proj = expand_trimmed_path(&project_path);
+        core_init_repo_policy(&proj, &preset, force, auto_trust)
     })
     .await
 }
@@ -677,7 +690,8 @@ pub(crate) async fn write_repo_policy_cmd(
     auto_trust: bool,
 ) -> Result<RepoPolicyReport, String> {
     spawn_blocking_invalidating_doctor("保存仓级策略异常", true, move || {
-        core_write_repo_policy_spec(&project_path, &spec, force, auto_trust)
+        let proj = expand_trimmed_path(&project_path);
+        core_write_repo_policy_spec(&proj, &spec, force, auto_trust)
     })
     .await
 }
@@ -688,7 +702,8 @@ pub(crate) async fn trust_repo_policy_cmd(
     force: bool,
 ) -> Result<RepoPolicyReport, String> {
     spawn_blocking_invalidating_doctor("信任仓级策略异常", true, move || {
-        core_trust_repo_policy(&project_path, force)
+        let proj = expand_trimmed_path(&project_path);
+        core_trust_repo_policy(&proj, force)
     })
     .await
 }
@@ -696,7 +711,8 @@ pub(crate) async fn trust_repo_policy_cmd(
 #[tauri::command]
 pub(crate) async fn revoke_repo_policy_cmd(project_path: String) -> Result<RepoPolicyReport, String> {
     spawn_blocking_invalidating_doctor("撤销仓级策略信任异常", true, move || {
-        core_revoke_repo_policy(&project_path)
+        let proj = expand_trimmed_path(&project_path);
+        core_revoke_repo_policy(&proj)
     })
     .await
 }
@@ -709,10 +725,16 @@ pub(crate) async fn check_repo_policy_cmd(
     mcp_call: Option<String>,
 ) -> Result<cage_core::policy::PolicyCheckReport, String> {
     spawn_blocking_res("模拟仓级策略检查异常", move || {
+        let proj = expand_trimmed_path(&project_path);
+        let expanded_write = write_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_trimmed_path);
         cage_core::policy::evaluate_policy_check(
-            &project_path,
+            &proj,
             cmd.as_deref(),
-            write_path.as_deref(),
+            expanded_write.as_deref(),
             mcp_call.as_deref(),
         )
     })
@@ -722,7 +744,12 @@ pub(crate) async fn check_repo_policy_cmd(
 #[tauri::command]
 pub(crate) async fn reset_tool_trace_loop_cmd(cwd: Option<String>) -> Result<bool, String> {
     spawn_blocking_invalidating_doctor("重置死循环熔断异常", true, move || {
-        cage_core::trace::record_loop_reset_marker(cwd.as_deref(), None)?;
+        let expanded_cwd = cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(expand_trimmed_path);
+        cage_core::trace::record_loop_reset_marker(expanded_cwd.as_deref(), None)?;
         Ok::<bool, cage_core::CageError>(true)
     })
     .await

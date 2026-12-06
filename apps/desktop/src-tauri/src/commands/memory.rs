@@ -1,4 +1,7 @@
-use super::{active_dev_port_cwds, spawn_blocking_ok, spawn_blocking_res};
+use super::{
+    active_dev_port_cwds, expand_memory_project_path, expand_trimmed_path, spawn_blocking_ok,
+    spawn_blocking_res,
+};
 use cage_core::memory::{
     distill_project_memory_with_llm, export_project_graph_report as core_export_project_graph_report,
     get_memory_overview, inspect_project_memory, inspect_project_memory_fresh,
@@ -44,10 +47,11 @@ pub(crate) async fn get_project_memory(
 ) -> Result<ProjectMemoryDetail, String> {
     let force = force_refresh.unwrap_or(false);
     spawn_blocking_res("项目记忆扫描失败", move || {
+        let proj = expand_memory_project_path(&project_path);
         if force {
-            inspect_project_memory_fresh(&project_path)
+            inspect_project_memory_fresh(&proj)
         } else {
-            inspect_project_memory(&project_path)
+            inspect_project_memory(&proj)
         }
     })
     .await
@@ -82,7 +86,8 @@ pub(crate) async fn dismiss_memory_fact(fact_id: String, dismissed: bool) -> Res
 #[tauri::command]
 pub(crate) async fn distill_project_memory(project_path: String) -> Result<ProjectMemoryDetail, String> {
     spawn_blocking_res("AI 提炼任务异常", move || {
-        distill_project_memory_with_llm(&project_path)
+        let proj = expand_memory_project_path(&project_path);
+        distill_project_memory_with_llm(&proj)
     })
     .await
 }
@@ -97,9 +102,11 @@ pub(crate) async fn remove_memory_fact_line(
     expected_file_sha256: Option<String>,
 ) -> Result<MemoryLineEditResult, String> {
     spawn_blocking_res("移除记忆行线程异常", move || {
+        let proj = project_path.as_deref().map(expand_memory_project_path);
+        let src = expand_trimmed_path(&source_path);
         remove_memory_line_checked(
-            project_path.as_deref(),
-            &source_path,
+            proj.as_deref(),
+            &src,
             line_number,
             expected_old_line.as_deref(),
             expected_file_sha256.as_deref(),
@@ -116,16 +123,21 @@ pub(crate) async fn replace_memory_fact_line(
     source_path: String,
     line_number: usize,
     new_line: String,
-    sync_items: Vec<CrossFileSyncItem>,
+    mut sync_items: Vec<CrossFileSyncItem>,
     dry_run: bool,
     expected_old_line: Option<String>,
     expected_file_sha256: Option<String>,
 ) -> Result<MemoryMutationResult, String> {
     spawn_blocking_res("改写记忆线程异常", move || {
+        let proj = expand_memory_project_path(&project_path);
+        let src = expand_trimmed_path(&source_path);
+        for item in &mut sync_items {
+            item.path = expand_trimmed_path(&item.path);
+        }
         replace_memory_line_checked(
-            &project_path,
+            &proj,
             BatchFixItem {
-                source_path,
+                source_path: src,
                 line_number,
                 new_line,
                 expected_old_line,
@@ -146,7 +158,9 @@ pub(crate) async fn find_memory_cross_file_sync(
     new_token: String,
 ) -> Result<Vec<CrossFileSyncCandidate>, String> {
     spawn_blocking_ok("扫描跨文件引用异常", move || {
-        find_cross_file_occurrences(&project_path, &exclude_path, &old_token, &new_token)
+        let proj = expand_memory_project_path(&project_path);
+        let excl = expand_trimmed_path(&exclude_path);
+        find_cross_file_occurrences(&proj, &excl, &old_token, &new_token)
     })
     .await
 }
@@ -160,8 +174,9 @@ pub(crate) async fn resolve_memory_conflict_cmd(
     dry_run: bool,
 ) -> Result<MemoryMutationResult, String> {
     spawn_blocking_res("裁决冲突线程异常", move || {
+        let proj = expand_memory_project_path(&project_path);
         resolve_memory_conflict(
-            &project_path,
+            &proj,
             &winner_fact_id,
             &loser_fact_id,
             custom_replacement.as_deref(),
@@ -174,11 +189,15 @@ pub(crate) async fn resolve_memory_conflict_cmd(
 #[tauri::command]
 pub(crate) async fn batch_fix_memory_facts(
     project_path: String,
-    items: Vec<BatchFixItem>,
+    mut items: Vec<BatchFixItem>,
     dry_run: bool,
 ) -> Result<MemoryMutationResult, String> {
     spawn_blocking_res("批量修复线程异常", move || {
-        batch_apply_memory_fixes(&project_path, &items, dry_run)
+        let proj = expand_memory_project_path(&project_path);
+        for item in &mut items {
+            item.source_path = expand_trimmed_path(&item.source_path);
+        }
+        batch_apply_memory_fixes(&proj, &items, dry_run)
     })
     .await
 }
@@ -189,7 +208,8 @@ pub(crate) async fn analyze_memory_fact(
     fact_id: String,
 ) -> Result<MemoryFactAnalysis, String> {
     spawn_blocking_res("AI 解析记忆线程异常", move || {
-        analyze_memory_fact_with_llm(&project_path, &fact_id)
+        let proj = expand_memory_project_path(&project_path);
+        analyze_memory_fact_with_llm(&proj, &fact_id)
     })
     .await
 }
@@ -203,8 +223,9 @@ pub(crate) async fn draft_memory_rewrite(
     previous_analysis: Option<String>,
 ) -> Result<MemoryRewriteDraft, String> {
     spawn_blocking_res("AI 改写线程异常", move || {
+        let proj = expand_memory_project_path(&project_path);
         draft_memory_rewrite_with_llm(
-            &project_path,
+            &proj,
             &fact_id,
             user_instruction.as_deref(),
             current_draft.as_deref(),
@@ -223,8 +244,9 @@ pub(crate) async fn promote_memory_fact_to_doc(
     dry_run: bool,
 ) -> Result<MemoryMutationResult, String> {
     spawn_blocking_res("沉淀记忆线程异常", move || {
+        let proj = expand_memory_project_path(&project_path);
         promote_memory_to_doc(
-            &project_path,
+            &proj,
             &target_rel_path,
             &content_line,
             dismiss_fact_id.as_deref(),
@@ -253,7 +275,8 @@ pub(crate) async fn query_project_memory(
     use_ai: bool,
 ) -> Result<MemoryQueryAnswer, String> {
     spawn_blocking_res("记忆检索线程异常", move || {
-        core_query_project_memory(&project_path, &query, use_ai)
+        let proj = expand_memory_project_path(&project_path);
+        core_query_project_memory(&proj, &query, use_ai)
     })
     .await
 }
@@ -264,7 +287,8 @@ pub(crate) async fn export_project_graph_report(
     write_to_repo: bool,
 ) -> Result<GraphReportExportResult, String> {
     spawn_blocking_res("导出图谱报告线程异常", move || {
-        core_export_project_graph_report(&project_path, write_to_repo)
+        let proj = expand_memory_project_path(&project_path);
+        core_export_project_graph_report(&proj, write_to_repo)
     })
     .await
 }
@@ -275,7 +299,8 @@ pub(crate) async fn trace_project_impact(
     target: String,
 ) -> Result<ImpactReport, String> {
     spawn_blocking_res("影响半径分析线程异常", move || {
-        trace_code_impact(&project_path, &target)
+        let proj = expand_trimmed_path(&project_path);
+        trace_code_impact(&proj, &target)
     })
     .await
 }
@@ -286,7 +311,8 @@ pub(crate) async fn preview_rule_sync(
     canonical_rel_path: Option<String>,
 ) -> Result<RuleSyncPlan, String> {
     spawn_blocking_res("预览规则同步线程异常", move || {
-        preview_canonical_rule_sync(&project_path, canonical_rel_path.as_deref())
+        let proj = expand_trimmed_path(&project_path);
+        preview_canonical_rule_sync(&proj, canonical_rel_path.as_deref())
     })
     .await
 }
@@ -299,12 +325,8 @@ pub(crate) async fn apply_rule_sync(
     dry_run: bool,
 ) -> Result<MemoryMutationResult, String> {
     spawn_blocking_res("应用规则同步线程异常", move || {
-        apply_canonical_rule_sync(
-            &project_path,
-            canonical_rel_path.as_deref(),
-            &target_ids,
-            dry_run,
-        )
+        let proj = expand_trimmed_path(&project_path);
+        apply_canonical_rule_sync(&proj, canonical_rel_path.as_deref(), &target_ids, dry_run)
     })
     .await
 }
@@ -312,7 +334,8 @@ pub(crate) async fn apply_rule_sync(
 #[tauri::command]
 pub(crate) async fn get_memory_git_hook_status(project_path: String) -> Result<MemoryGitHookStatus, String> {
     spawn_blocking_res("读取 Git 钩子状态异常", move || {
-        core_get_memory_git_hook_status(&project_path)
+        let proj = expand_trimmed_path(&project_path);
+        core_get_memory_git_hook_status(&proj)
     })
     .await
 }
@@ -323,7 +346,8 @@ pub(crate) async fn install_memory_git_hook(
     dry_run: bool,
 ) -> Result<MemoryGitHookResult, String> {
     spawn_blocking_res("安装 Git 钩子异常", move || {
-        core_install_memory_git_hook(&project_path, dry_run)
+        let proj = expand_trimmed_path(&project_path);
+        core_install_memory_git_hook(&proj, dry_run)
     })
     .await
 }
@@ -331,7 +355,8 @@ pub(crate) async fn install_memory_git_hook(
 #[tauri::command]
 pub(crate) async fn uninstall_memory_git_hook(project_path: String) -> Result<MemoryGitHookResult, String> {
     spawn_blocking_res("卸载 Git 钩子异常", move || {
-        core_uninstall_memory_git_hook(&project_path)
+        let proj = expand_trimmed_path(&project_path);
+        core_uninstall_memory_git_hook(&proj)
     })
     .await
 }
@@ -343,11 +368,8 @@ pub(crate) async fn analyze_project_diff_impact(
     staged_only: Option<bool>,
 ) -> Result<GitDiffImpactReport, String> {
     spawn_blocking_res("改动影响体检线程异常", move || {
-        analyze_git_diff_impact_with_options(
-            &project_path,
-            base_ref.as_deref(),
-            staged_only.unwrap_or(false),
-        )
+        let proj = expand_trimmed_path(&project_path);
+        analyze_git_diff_impact_with_options(&proj, base_ref.as_deref(), staged_only.unwrap_or(false))
     })
     .await
 }
@@ -358,7 +380,8 @@ pub(crate) async fn harvest_project_memory_candidates(
     use_ai: bool,
 ) -> Result<CandidateHarvestResult, String> {
     spawn_blocking_res("会话沉淀扫描线程异常", move || {
-        harvest_session_memory_candidates(&project_path, use_ai)
+        let proj = expand_memory_project_path(&project_path);
+        harvest_session_memory_candidates(&proj, use_ai)
     })
     .await
 }
@@ -372,8 +395,9 @@ pub(crate) async fn approve_project_memory_candidate(
     also_sync_all: bool,
 ) -> Result<CandidateApproveResult, String> {
     spawn_blocking_res("批准候选记忆异常", move || {
+        let proj = expand_memory_project_path(&project_path);
         core_approve_memory_candidate(
-            &project_path,
+            &proj,
             &candidate_id,
             &target_rel_path,
             &content_line,

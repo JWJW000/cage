@@ -169,6 +169,9 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         Ok(p) => p,
                         Err(err) => emit_cli_err(err, json),
                     };
+                    if let Err(err) = cage_core::system::ensure_non_symlink_parent_dirs(&safe_out) {
+                        emit_cli_err(err, json);
+                    }
                     if let Err(err) = cage_core::system::write_private_export_file(
                         &safe_out,
                         payload.as_bytes(),

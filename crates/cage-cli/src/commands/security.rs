@@ -1031,12 +1031,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 Ok(p) => p,
                                 Err(err) => emit_cli_err(err, eff_json),
                             };
-                            if let Some(parent) = safe_out.parent() {
-                                if !parent.as_os_str().is_empty() {
-                                    if let Err(err) = std::fs::create_dir_all(parent) {
-                                        emit_cli_err(cage_core::CageError::Io(err), eff_json);
-                                    }
-                                }
+                            if let Err(err) =
+                                cage_core::system::ensure_non_symlink_parent_dirs(&safe_out)
+                            {
+                                emit_cli_err(err, eff_json);
                             }
                             if let Err(err) = cage_core::system::write_private_export_file(
                                 &safe_out,

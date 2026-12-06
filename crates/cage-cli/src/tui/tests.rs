@@ -801,3 +801,42 @@ fn phase21_alt_key_cancels_destructive_and_approval_modals() {
     );
     assert!(app.recently_resolved_approvals.is_empty());
 }
+
+#[test]
+fn phase22_tui_checkpoint_mutating_prevents_concurrent_restore_prune_and_create() {
+    let mut app = AppState::from_parts(Some(std::env::temp_dir()), empty_collected_state());
+    app.checkpoint_mutating = true;
+
+    app.spawn_create_checkpoint();
+    assert!(!app.checkpoint_creating);
+    assert!(app.toast.contains("already in progress"));
+
+    app.toast.clear();
+    app.spawn_prune_checkpoints(5);
+    assert!(app.toast.contains("already in progress"));
+
+    app.toast.clear();
+    let ckpt = CheckpointItem {
+        id: "ckpt-dup".into(),
+        ref_name: "refs/cage/checkpoints/ckpt-dup".into(),
+        commit_sha: "1111111".into(),
+        tree_sha: "0000000".into(),
+        head_sha: "abcdef1".into(),
+        branch: "main".into(),
+        label: "dup".into(),
+        agent: "tui".into(),
+        created_at: chrono::Utc::now(),
+        changed_files: 1,
+    };
+    app.spawn_restore_checkpoint(ckpt);
+    assert!(app.toast.contains("already in progress"));
+
+    app.ckpt_action_tx
+        .send(CheckpointActionResult::Pruned {
+            toast: "done".into(),
+            checkpoints: None,
+        })
+        .unwrap();
+    assert!(app.poll_ckpt_action_rx());
+    assert!(!app.checkpoint_mutating);
+}

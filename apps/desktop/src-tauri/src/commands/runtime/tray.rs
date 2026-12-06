@@ -318,7 +318,12 @@ pub(crate) async fn focus_attention_target(
         "聚焦目标窗口异常",
         move || -> Result<(String, Option<usize>), String> {
             let agent_name = agent.unwrap_or_else(|| "Claude Code".to_string());
-            let msg = core_focus_attention_target(&agent_name, cwd.as_deref())
+            let expanded_cwd = cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::commands::expand_trimmed_path);
+            let msg = core_focus_attention_target(&agent_name, expanded_cwd.as_deref())
                 .map_err(|e| e.to_string())?;
             let unacked = if let Some(ref eid) = event_id {
                 let _ = core_acknowledge_attention_event(eid);

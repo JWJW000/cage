@@ -1585,4 +1585,26 @@ mod tests {
             let _ = fs::remove_dir_all(&base);
         }
     }
+
+    #[test]
+    fn phase22_tauri_path_helpers_preserve_global_memory_sentinels_and_expand_tilde() {
+        assert_eq!(
+            commands::expand_memory_project_path(cage_core::memory::GLOBAL_PROJECT_PATH),
+            cage_core::memory::GLOBAL_PROJECT_PATH
+        );
+        assert_eq!(
+            commands::expand_memory_project_path("  __global__  "),
+            "__global__"
+        );
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(
+                commands::expand_trimmed_path("  ~/work/demo  "),
+                home.join("work/demo").display().to_string()
+            );
+            assert_eq!(
+                commands::expand_memory_project_path("~/work/demo"),
+                home.join("work/demo").display().to_string()
+            );
+        }
+    }
 }

@@ -31,10 +31,19 @@ pub(crate) fn export_session_transcript_in(
     anonymize_paths: bool,
     out_path: Option<&Path>,
 ) -> Result<SessionExportResult> {
+    let trimmed_fmt = format.trim();
+    let is_html =
+        trimmed_fmt.eq_ignore_ascii_case("html") || trimmed_fmt.eq_ignore_ascii_case("htm");
+    let norm_fmt = if is_html { "html" } else { "markdown" };
+    let allowed_exts: &[&str] = if is_html {
+        &["html", "htm"]
+    } else {
+        &["md", "markdown"]
+    };
     let safe_out = if let Some(path) = out_path {
         Some(crate::system::validate_safe_cli_export_path_in(
             path,
-            &["md", "markdown", "html", "htm"],
+            allowed_exts,
             Some(home),
             &std::env::temp_dir(),
             false,
@@ -44,11 +53,6 @@ pub(crate) fn export_session_transcript_in(
     };
 
     let replay = replay_session_transcript_in(home, cfg, session_ref, redact, anonymize_paths, 400)?;
-    let norm_fmt = if format.eq_ignore_ascii_case("html") {
-        "html"
-    } else {
-        "markdown"
-    };
 
     let content = if norm_fmt == "html" {
         render_replay_html(&replay)
@@ -57,11 +61,7 @@ pub(crate) fn export_session_transcript_in(
     };
 
     let written_path = if let Some(path) = safe_out {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
+        crate::system::ensure_non_symlink_parent_dirs(&path)?;
         crate::system::write_private_export_file(&path, content.as_bytes())?;
         Some(path.display().to_string())
     } else {

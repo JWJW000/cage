@@ -81,6 +81,19 @@ pub(crate) fn refresh_budget_cache_snapshot(cfg: &CageConfig) {
     );
 }
 
+pub(crate) fn expand_trimmed_path(raw: &str) -> String {
+    expand_tilde_path(raw.trim()).display().to_string()
+}
+
+pub(crate) fn expand_memory_project_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == cage_core::memory::GLOBAL_PROJECT_PATH || trimmed == "__global__" {
+        trimmed.to_string()
+    } else {
+        expand_tilde_path(trimmed).display().to_string()
+    }
+}
+
 pub(crate) fn resolve_default_export_path(
     out_path: Option<String>,
     prefix: &str,

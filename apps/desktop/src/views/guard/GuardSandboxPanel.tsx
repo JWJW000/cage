@@ -13,13 +13,7 @@ import type {
   StatusSnapshot,
 } from "../../types";
 
-const SANDBOX_AGENT_OPTIONS = [
-  { value: "claude", label: "Claude Code" },
-  { value: "codex", label: "Codex CLI" },
-  { value: "opencode", label: "OpenCode" },
-  { value: "gemini", label: "Gemini CLI" },
-  { value: "zsh", label: "Zsh 终端" },
-];
+import { WORKTREE_AGENT_OPTIONS as SANDBOX_AGENT_OPTIONS } from "../runtime/types";
 
 interface GuardSandboxPanelProps {
   status: StatusSnapshot;
@@ -111,9 +105,11 @@ export function GuardSandboxPanel({
       envPolicy,
       sandboxProfile === "review" ? [] : parsedAllowWrite,
       activePassEnv
-    ).then((p) => {
-      if (!cancelled) setSandboxPreview(p);
-    });
+    )
+      .then((p) => {
+        if (!cancelled) setSandboxPreview(p);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -123,9 +119,11 @@ export function GuardSandboxPanel({
     setRepoTrust(null);
     if (!selectedWorkspace || !onAuditRepoTrust) return;
     let cancelled = false;
-    onAuditRepoTrust(selectedWorkspace).then((rep) => {
-      if (!cancelled) setRepoTrust(rep);
-    });
+    onAuditRepoTrust(selectedWorkspace)
+      .then((rep) => {
+        if (!cancelled) setRepoTrust(rep);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -358,7 +356,8 @@ export function GuardSandboxPanel({
                             envPol,
                             prof === "review" ? [] : (p.allow_write ?? []),
                             p.terminal_id || "auto",
-                            p.pass_env ?? []
+                            p.pass_env ?? [],
+                            sandboxAutoCheckpoint && prof !== "review"
                           );
                         } finally {
                           setLaunchingSandbox(false);

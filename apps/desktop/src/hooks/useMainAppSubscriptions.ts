@@ -32,6 +32,7 @@ export interface UseMainAppSubscriptionsDeps {
   viewRef: MutableRefObject<ViewId>;
   traceHoursRef: MutableRefObject<number>;
   traceSeqRef: MutableRefObject<number>;
+  gatewayRefreshSeqRef: MutableRefObject<number>;
   approvalEventEpochRef: MutableRefObject<number>;
   attentionEventEpochRef: MutableRefObject<number>;
   notifyFilterRef: MutableRefObject<string | undefined>;
@@ -73,6 +74,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     viewRef,
     traceHoursRef,
     traceSeqRef,
+    gatewayRefreshSeqRef,
     approvalEventEpochRef,
     attentionEventEpochRef,
     notifyFilterRef,
@@ -249,6 +251,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     showToast,
     traceHoursRef,
     traceSeqRef,
+    gatewayRefreshSeqRef,
     viewRef,
   ]);
 
@@ -347,14 +350,15 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
         .catch(() => {});
     }
     if (view === "mcp") {
+      const seq = ++gatewayRefreshSeqRef.current;
       invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", { sourceFilter: null })
         .then((gw) => {
-          if (cancelled) return;
+          if (cancelled || gatewayRefreshSeqRef.current !== seq) return;
           setMcpGateway(gw);
           setGatewayError(null);
         })
         .catch((e) => {
-          if (!cancelled) setGatewayError(String(e));
+          if (!cancelled && gatewayRefreshSeqRef.current === seq) setGatewayError(String(e));
         });
     }
     if (view === "settings") {
@@ -373,6 +377,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     doctorLoadedRef,
     traceHoursRef,
     traceSeqRef,
+    gatewayRefreshSeqRef,
     setDoctorReport,
     setToolTrace,
     setLoopAlerts,

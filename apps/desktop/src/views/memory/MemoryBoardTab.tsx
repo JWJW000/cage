@@ -1,4 +1,5 @@
 import { ChevronRight, Pencil, Pin, Sparkles } from "lucide-react";
+import { clickableRowProps } from "../../lib/a11y";
 import type { MemoryFact, ProjectMemoryDetail } from "../../types";
 import { CAT_META, STATUS_META, looksEnglish, type CatFilter, type StatusFilter } from "./shared";
 
@@ -95,6 +96,7 @@ export function MemoryBoardTab({
                 className={`list-row clickable ${isSel ? "selected" : ""}`}
                 style={{ alignItems: "flex-start", padding: "10px 14px" }}
                 onClick={() => setSelectedFact(f)}
+                {...clickableRowProps(() => setSelectedFact(f))}
               >
                 <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>

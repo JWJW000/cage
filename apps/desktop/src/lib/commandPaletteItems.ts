@@ -326,6 +326,8 @@ export function buildCommandPaletteItems(deps: CommandPaletteBuilderDeps): Palet
             ? preset.sandbox_profile
             : "strict") as SandboxProfile;
           const envPol: SandboxEnvPolicy = preset.env_policy === "inherit" ? "inherit" : "scrub";
+          const shouldCheckpoint =
+            (status.config.auto_checkpoint_mode ?? "risky") !== "off" && prof !== "review";
           void handleLaunchSandboxTerminal(
             prof,
             ws,
@@ -333,7 +335,8 @@ export function buildCommandPaletteItems(deps: CommandPaletteBuilderDeps): Palet
             envPol,
             prof === "review" ? [] : (preset.allow_write ?? []),
             preset.terminal_id || status.config.preferred_terminal || "auto",
-            preset.pass_env ?? []
+            preset.pass_env ?? [],
+            shouldCheckpoint
           );
         },
       });

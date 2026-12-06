@@ -1,3 +1,5 @@
+import { clickableRowProps } from "../../lib/a11y";
+
 export interface BarSegment {
   id: string;
   label: string;
@@ -48,6 +50,7 @@ export function SegmentedBar({
             title={seg.label}
             onMouseEnter={() => onHover?.(seg.id)}
             onClick={() => onSelect?.(seg.id)}
+            {...(onSelect ? clickableRowProps(() => onSelect(seg.id), seg.label) : {})}
             style={{
               width: `${pct}%`,
               height: "100%",

@@ -1,9 +1,10 @@
-import { useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { ArrowRight, ShieldCheck, Wrench } from "lucide-react";
 import { InlineMeter } from "../components/charts/InlineMeter";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
+import { clickableRowProps } from "../lib/a11y";
 import { OverviewAlertsSection } from "./overview/OverviewAlertsSection";
 import { OverviewDoctorCard } from "./overview/OverviewDoctorCard";
 import {
@@ -86,6 +87,15 @@ export function OverviewView({
   const [handoffTarget, setHandoffTarget] = useState("codex");
   const [loadingHandoff, setLoadingHandoff] = useState(false);
   const handoffSeqRef = useRef(0);
+
+  const recent14Days = useMemo(
+    () => status.cost_30d.by_day.slice(-14),
+    [status.cost_30d.by_day]
+  );
+  const formatChartMoney = useCallback(
+    (u: number) => fmtMoney(u, status.config),
+    [status.config]
+  );
 
   const openHandoffDrawer = async (sessionRef: string, preferredTarget = handoffTarget) => {
     if (!onGenerateHandoff) return;
@@ -348,8 +358,8 @@ export function OverviewView({
               </button>
             </div>
             <SmoothAreaChart
-              rows={status.cost_30d.by_day.slice(-14)}
-              formatMoney={(u) => fmtMoney(u, status.config)}
+              rows={recent14Days}
+              formatMoney={formatChartMoney}
               height={156}
             />
           </div>
@@ -430,7 +440,11 @@ export function OverviewView({
           />
         )}
 
-        <div className="pulse-bar" onClick={() => onNavigate("runtime")}>
+        <div
+          className="pulse-bar"
+          onClick={() => onNavigate("runtime")}
+          {...clickableRowProps(() => onNavigate("runtime"), "查看运行时详情")}
+        >
           <div
             style={{
               display: "flex",

@@ -72,7 +72,10 @@ interface Props {
   ) => Promise<PolicyCheckReport | null>;
   onOpenMcpGateway?: () => void;
   onDisableMcpByName?: (serverName: string, sourceId?: string) => void;
-  onPreviewRuleSync: (canonicalRelPath: string | null) => Promise<RuleSyncPlan | null>;
+  onPreviewRuleSync: (
+    canonicalRelPath: string | null,
+    projectPathOverride?: string
+  ) => Promise<RuleSyncPlan | null>;
   onApplyRuleSync: (
     canonicalRelPath: string | null,
     targetIds: string[],
@@ -160,7 +163,7 @@ export function MemorySourcesTab({
     const seq = ++ruleSyncSeqRef.current;
     const loadSeq = ++ruleSyncLoadSeqRef.current;
     setLoadingRuleSync(true);
-    onPreviewRuleSync(null)
+    onPreviewRuleSync(null, targetPath)
       .then((plan) => {
         if (cancelled || ruleSyncSeqRef.current !== seq || projectRef.current !== targetPath || !plan) {
           return;
@@ -171,6 +174,7 @@ export function MemorySourcesTab({
           new Set(plan.targets.filter((t) => !t.in_sync).map((t) => t.id))
         );
       })
+      .catch(() => {})
       .finally(() => {
         if (!cancelled && ruleSyncLoadSeqRef.current === loadSeq) setLoadingRuleSync(false);
       });
@@ -277,7 +281,7 @@ export function MemorySourcesTab({
     setRuleSyncCanonical(nextCanonical);
     setLoadingRuleSync(true);
     try {
-      const plan = await onPreviewRuleSync(nextCanonical);
+      const plan = await onPreviewRuleSync(nextCanonical, targetPath);
       if (ruleSyncSeqRef.current === seq && projectRef.current === targetPath && plan) {
         setRuleSyncPlan(plan);
         setRuleSyncTargets(
@@ -299,7 +303,7 @@ export function MemorySourcesTab({
     try {
       const ok = await onApplyRuleSync(ruleSyncCanonical, ids, false);
       if (ok && projectRef.current === targetPath) {
-        const refreshed = await onPreviewRuleSync(ruleSyncCanonical);
+        const refreshed = await onPreviewRuleSync(ruleSyncCanonical, targetPath);
         if (ruleSyncSeqRef.current === seq && projectRef.current === targetPath && refreshed) {
           setRuleSyncPlan(refreshed);
           setRuleSyncTargets(

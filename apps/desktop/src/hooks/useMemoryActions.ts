@@ -1138,12 +1138,16 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
 
 
   const handlePreviewRuleSync = useCallback(
-    async (canonicalRelPath: string | null): Promise<RuleSyncPlan | null> => {
-      if (!selectedProjectPath || isGlobalMemoryPath(selectedProjectPath)) return null;
+    async (
+      canonicalRelPath: string | null,
+      projectPathOverride?: string
+    ): Promise<RuleSyncPlan | null> => {
+      const targetProj = projectPathOverride ?? selectedProjectPathRef.current;
+      if (!targetProj || isGlobalMemoryPath(targetProj)) return null;
       if (IS_DEMO) {
         const canon = canonicalRelPath ?? "AGENTS.md";
         return {
-          project_path: selectedProjectPath,
+          project_path: targetProj,
           canonical_rel_path: canon,
           canonical_exists: true,
           canonical_line_count: 68,
@@ -1194,7 +1198,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       }
       try {
         return await invoke<RuleSyncPlan>("preview_rule_sync", {
-          projectPath: selectedProjectPath,
+          projectPath: targetProj,
           canonicalRelPath,
         });
       } catch (e) {
@@ -1202,7 +1206,7 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return null;
       }
     },
-    [selectedProjectPath, showToast]
+    [showToast]
   );
 
 

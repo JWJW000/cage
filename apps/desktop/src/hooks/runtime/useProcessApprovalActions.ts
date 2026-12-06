@@ -1,7 +1,7 @@
 import { useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../../demoLoader";
-import { IS_DEMO, IS_TAURI, isGlobalMemoryPath, findOpenAiGenericSecret } from "../../lib/demoDlp";
+import { containsDemoSecret, IS_DEMO, IS_TAURI, isGlobalMemoryPath } from "../../lib/demoDlp";
 import type {
   AttentionEvent,
   CageConfig,
@@ -595,23 +595,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast("预设名称不能为空", "err");
         return false;
       }
-      const secretPatterns = [
-        /(?:^|[^A-Za-z0-9])sk-(?:ant|proj|svcacct|or-v\d+)-[A-Za-z0-9_-]{6,}\b/i,
-        /(?:^|[^A-Za-z0-9])(?:gh[pous]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,})\b/i,
-        /(?:^|[^A-Za-z0-9])(?:AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,})\b/i,
-        /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/, // cage-allow-secret
-        /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i,
-        /\b(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|secret|token|password)\s*[:=]\s*\S{8,}/i,
-        /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/@"']+:[^@\s"']{4,}@/i,
-        /\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*["']?[^\s"';,}{)\]&()\\$]{6,}["']?/i,
-      ];
-      if (
-        secretPatterns.some(
-          (re) => re.test(cleanName) || re.test(preset.prompt_prefix)
-        ) ||
-        findOpenAiGenericSecret(cleanName) !== null ||
-        findOpenAiGenericSecret(preset.prompt_prefix) !== null
-      ) {
+      if (containsDemoSecret(cleanName) || containsDemoSecret(preset.prompt_prefix)) {
         showToast("预设不能包含敏感密钥", "err");
         return false;
       }

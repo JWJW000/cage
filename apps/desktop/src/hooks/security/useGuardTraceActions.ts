@@ -1,7 +1,7 @@
 import { useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../../demoLoader";
-import { IS_DEMO, IS_TAURI, isGlobalMemoryPath, findOpenAiGenericSecret } from "../../lib/demoDlp";
+import { IS_DEMO, IS_TAURI, isGlobalMemoryPath, matchDemoSecretDlp } from "../../lib/demoDlp";
 import type {
   CageConfig,
   DoctorReport,
@@ -39,65 +39,9 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
     async (command: string) => {
       const seq = ++checkCmdSeqRef.current;
       if (IS_DEMO) {
-        const maskToken = (raw: string) =>
-          raw.length <= 8 ? "••••" : `${raw.slice(0, 4)}••••${raw.slice(-4)}`;
-        const keyMatch = command.match(
-          /(?:^|[^A-Za-z0-9])(sk-(?:ant|proj|svcacct|or-v\d+)-[A-Za-z0-9_-]{6,}|gh[pous]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,})\b/
-        );
-        const genericSk = keyMatch ? keyMatch[1] : findOpenAiGenericSecret(command);
-        if (genericSk) {
-          setGuardVerdict({
-            decision: "block",
-            rule_id: "CAGE-010",
-            reason: "检测到 AI 或云服务密钥，已触发密钥防泄露阻断。",
-            matched_excerpt: maskToken(genericSk),
-          });
-          return;
-        }
-        if (
-          /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(command) || // cage-allow-secret
-          /(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}/.test(command)
-        ) {
-          setGuardVerdict({
-            decision: "block",
-            rule_id: "CAGE-011",
-            reason: "检测到私钥块或完整令牌，已触发密钥防泄露阻断。",
-            matched_excerpt: "-----BEGIN … PRIVATE KEY-----", // cage-allow-secret
-          });
-          return;
-        }
-        const dbUriMatch = command.match(
-          /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/@"']+:([^@\s"']{4,})@/i
-        );
-        if (dbUriMatch) {
-          setGuardVerdict({
-            decision: "block",
-            rule_id: "CAGE-012",
-            reason: "检测到含明文密码的数据库连接串，已触发密钥防泄露阻断。",
-            matched_excerpt: maskToken(dbUriMatch[1]),
-          });
-          return;
-        }
-        const envPwdMatch = command.match(
-          /\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*["']?([^\s"';,}{)\]&()\\$]{6,})["']?/i
-        );
-        if (envPwdMatch) {
-          setGuardVerdict({
-            decision: "block",
-            rule_id: "CAGE-012",
-            reason: "检测到环境变量明文密码赋值，已触发密钥防泄露阻断。",
-            matched_excerpt: maskToken(envPwdMatch[1]),
-          });
-          return;
-        }
-        const bearerMatch = command.match(/(Authorization:\s*Bearer\s+|(?:api_key|token|secret)\s*=\s*)([^\s'"]{6,})/i);
-        if (bearerMatch) {
-          setGuardVerdict({
-            decision: "block",
-            rule_id: "CAGE-012",
-            reason: "检测到内联凭据赋值，已触发密钥防泄露阻断。",
-            matched_excerpt: `${bearerMatch[1]}${maskToken(bearerMatch[2])}`,
-          });
+        const dlpHit = matchDemoSecretDlp(command);
+        if (dlpHit) {
+          setGuardVerdict({ decision: "block", ...dlpHit });
           return;
         }
         const customMatch = (status?.guard_rules ?? []).find((r) => {

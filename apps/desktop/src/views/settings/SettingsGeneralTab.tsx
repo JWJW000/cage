@@ -12,6 +12,7 @@ import {
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import { MacToggle } from "../../components/ui/MacToggle";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { clickableRowProps } from "../../lib/a11y";
 import type {
   AppUpdateInfo,
   CageConfig,
@@ -118,7 +119,7 @@ export function SettingsGeneralTab({
 
           <div className="list-row">
             <div style={{ fontWeight: 500 }}>开机自启</div>
-            <MacToggle checked={autostart} onChange={onToggleAutostart} />
+            <MacToggle checked={autostart} onChange={onToggleAutostart} ariaLabel="开机自启" />
           </div>
         </div>
       </div>
@@ -126,7 +127,11 @@ export function SettingsGeneralTab({
       <div>
         <div className="group-caption">模型与扫描目录</div>
         <div className="inset-group">
-          <div className="list-row clickable" onClick={() => onTabChange("llm")}>
+          <div
+            className="list-row clickable"
+            onClick={() => onTabChange("llm")}
+            {...clickableRowProps(() => onTabChange("llm"))}
+          >
             <div>
               <div style={{ fontWeight: 500, display: "flex", alignItems: "center", gap: 7 }}>
                 <Sparkles size={13} style={{ color: "var(--accent)" }} />
@@ -188,6 +193,7 @@ export function SettingsGeneralTab({
             <MacToggle
               checked={config.interactive_approval ?? true}
               onChange={(v) => onSaveConfig({ ...config, interactive_approval: v })}
+              ariaLabel="桌面端实时审批"
             />
           </div>
           <div className="list-row">
@@ -207,6 +213,7 @@ export function SettingsGeneralTab({
             <MacToggle
               checked={config.notify_sound ?? true}
               onChange={(v) => onSaveConfig({ ...config, notify_sound: v })}
+              ariaLabel="提示音"
             />
           </div>
           <div className="list-row">
@@ -214,6 +221,7 @@ export function SettingsGeneralTab({
             <MacToggle
               checked={config.notify_on_guard_block}
               onChange={(v) => onSaveConfig({ ...config, notify_on_guard_block: v })}
+              ariaLabel="高危命令拦截通知"
             />
           </div>
           <div className="list-row">
@@ -221,6 +229,7 @@ export function SettingsGeneralTab({
             <MacToggle
               checked={config.notify_on_budget_alert}
               onChange={(v) => onSaveConfig({ ...config, notify_on_budget_alert: v })}
+              ariaLabel="预算超限预警通知"
             />
           </div>
           <div className="list-row">

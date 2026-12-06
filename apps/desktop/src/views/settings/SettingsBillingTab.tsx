@@ -160,6 +160,7 @@ export function SettingsBillingTab({
             <MacToggle
               checked={config.disable_cache_discount}
               onChange={(v) => onSaveConfig({ ...config, disable_cache_discount: v })}
+              ariaLabel="忽略缓存折扣"
             />
           </div>
 

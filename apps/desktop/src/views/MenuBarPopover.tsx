@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { Sparkline } from "../components/charts/Sparkline";
 import { loadDemoData } from "../demoLoader";
+import { clickableRowProps } from "../lib/a11y";
 import type {
   AttentionEvent,
   LaunchPreset,
@@ -88,12 +89,14 @@ export function MenuBarPopover({
   useEffect(() => {
     if (!isDemo) return;
     let active = true;
-    loadDemoData().then((mod) => {
-      if (!active) return;
-      setState(mod.DEMO_TRAY_POPOVER_STATE);
-      setQuotas(mod.DEMO_SUBSCRIPTION_QUOTAS);
-      setLiveSessions(mod.DEMO_LIVE_SESSIONS);
-    });
+    loadDemoData()
+      .then((mod) => {
+        if (!active) return;
+        setState(mod.DEMO_TRAY_POPOVER_STATE);
+        setQuotas(mod.DEMO_SUBSCRIPTION_QUOTAS);
+        setLiveSessions(mod.DEMO_LIVE_SESSIONS);
+      })
+      .catch(() => {});
     return () => {
       active = false;
     };
@@ -101,6 +104,7 @@ export function MenuBarPopover({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         if (confirmOrphans) {
           setConfirmOrphans(false);
@@ -441,6 +445,7 @@ export function MenuBarPopover({
   };
 
   const handleCleanupOrphans = async () => {
+    if (cleaningOrphans) return;
     if (isDemo) {
       setState((prev) =>
         prev
@@ -482,22 +487,26 @@ export function MenuBarPopover({
         ?.project_path ??
       state?.dev_ports.find((p) => p.cwd && p.cwd !== "/")?.cwd ??
       "~";
+    const prof = preset.sandbox_profile || "strict";
+    const shouldCheckpoint =
+      (cfg?.auto_checkpoint_mode ?? "risky") !== "off" && prof !== "review";
     setLaunchingPreset(preset.name);
     try {
       const msg = await invoke<string>("launch_sandbox_terminal", {
-        profile: preset.sandbox_profile || "strict",
+        profile: prof,
         workspace: ws,
         agent: preset.agent || "claude",
         envPolicy: preset.env_policy || "scrub",
-        allowWrite: preset.allow_write ?? [],
+        allowWrite: prof === "review" ? [] : (preset.allow_write ?? []),
         terminal: preset.terminal_id || cfg?.preferred_terminal || "auto",
         passEnv: preset.pass_env ?? [],
+        checkpoint: shouldCheckpoint,
       });
-      flashNotice(msg);
+      if (mountedRef.current) flashNotice(msg);
     } catch (e) {
-      flashNotice(`启动预设失败 · ${String(e)}`);
+      if (mountedRef.current) flashNotice(`启动预设失败 · ${String(e)}`);
     } finally {
-      setLaunchingPreset(null);
+      if (mountedRef.current) setLaunchingPreset(null);
     }
   };
 
@@ -614,6 +623,7 @@ export function MenuBarPopover({
             padding: "7px 10px",
           }}
           onClick={() => handleOpenMainWindow("guard:trace")}
+          {...clickableRowProps(() => handleOpenMainWindow("guard:trace"), "查看死循环告警")}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, fontWeight: 600, minWidth: 0 }}>
@@ -635,6 +645,7 @@ export function MenuBarPopover({
           style={{ cursor: "pointer" }}
           title="打开账单与额度"
           onClick={() => handleOpenMainWindow("billing")}
+          {...clickableRowProps(() => handleOpenMainWindow("billing"), "打开账单与额度")}
         >
           <div style={{ minWidth: 0 }}>
             <div className="muted" style={{ fontSize: 11 }}>

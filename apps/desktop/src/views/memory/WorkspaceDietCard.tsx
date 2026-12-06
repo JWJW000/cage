@@ -75,6 +75,41 @@ export function WorkspaceDietCard({
     };
   }, [detail.summary.path, detail.summary.is_global, onAnalyzeContextDiet]);
 
+  const refreshDiet = async (agentId: string) => {
+    const targetPath = detail.summary.path;
+    const seq = ++dietSeqRef.current;
+    const loadSeq = ++dietLoadSeqRef.current;
+    setDietLoading(true);
+    try {
+      const res = await onAnalyzeContextDiet(targetPath, agentId === "all" ? null : agentId);
+      if (dietSeqRef.current === seq && projectRef.current === targetPath && res) {
+        setDietReport(res);
+      }
+    } finally {
+      if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
+    }
+  };
+
+  const applyClaudeIgnoreAndRefresh = async (patterns: string[]) => {
+    if (!onApplyClaudeIgnoreDiet) return;
+    const targetPath = detail.summary.path;
+    const seq = ++dietSeqRef.current;
+    const applySeq = ++ignoreApplySeqRef.current;
+    setApplyingIgnore(true);
+    try {
+      await onApplyClaudeIgnoreDiet(targetPath, patterns);
+      const refreshed = await onAnalyzeContextDiet(
+        targetPath,
+        dietAgent === "all" ? null : dietAgent
+      );
+      if (dietSeqRef.current === seq && projectRef.current === targetPath && refreshed) {
+        setDietReport(refreshed);
+      }
+    } finally {
+      if (ignoreApplySeqRef.current === applySeq) setApplyingIgnore(false);
+    }
+  };
+
   return (
     <div>
       <div className="group-caption">上下文瘦身</div>
@@ -105,31 +140,9 @@ export function WorkspaceDietCard({
                   type="button"
                   className="btn primary sm"
                   disabled={applyingIgnore}
-                  onClick={async () => {
-                    const targetPath = detail.summary.path;
-                    const seq = ++dietSeqRef.current;
-                    const applySeq = ++ignoreApplySeqRef.current;
-                    setApplyingIgnore(true);
-                    try {
-                      await onApplyClaudeIgnoreDiet(
-                        targetPath,
-                        dietReport.suggested_claudeignore_patterns
-                      );
-                      const refreshed = await onAnalyzeContextDiet(
-                        targetPath,
-                        dietAgent === "all" ? null : dietAgent
-                      );
-                      if (
-                        dietSeqRef.current === seq &&
-                        projectRef.current === targetPath &&
-                        refreshed
-                      ) {
-                        setDietReport(refreshed);
-                      }
-                    } finally {
-                      if (ignoreApplySeqRef.current === applySeq) setApplyingIgnore(false);
-                    }
-                  }}
+                  onClick={() =>
+                    void applyClaudeIgnoreAndRefresh(dietReport.suggested_claudeignore_patterns)
+                  }
                 >
                   {applyingIgnore
                     ? "写入中"
@@ -140,23 +153,7 @@ export function WorkspaceDietCard({
               type="button"
               className="btn sm"
               disabled={dietLoading}
-              onClick={async () => {
-                const targetPath = detail.summary.path;
-                const seq = ++dietSeqRef.current;
-                const loadSeq = ++dietLoadSeqRef.current;
-                setDietLoading(true);
-                try {
-                  const res = await onAnalyzeContextDiet(
-                    targetPath,
-                    dietAgent === "all" ? null : dietAgent
-                  );
-                  if (dietSeqRef.current === seq && projectRef.current === targetPath && res) {
-                    setDietReport(res);
-                  }
-                } finally {
-                  if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
-                }
-              }}
+              onClick={() => void refreshDiet(dietAgent)}
             >
               <RefreshCw size={12} className={dietLoading ? "spin" : ""} />
               <span>{dietLoading ? "分析中" : "重新分析"}</span>
@@ -167,23 +164,9 @@ export function WorkspaceDietCard({
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <SegmentedControl<string>
             value={dietAgent}
-            onChange={async (next) => {
-              const targetPath = detail.summary.path;
-              const seq = ++dietSeqRef.current;
-              const loadSeq = ++dietLoadSeqRef.current;
+            onChange={(next) => {
               setDietAgent(next);
-              setDietLoading(true);
-              try {
-                const res = await onAnalyzeContextDiet(
-                  targetPath,
-                  next === "all" ? null : next
-                );
-                if (dietSeqRef.current === seq && projectRef.current === targetPath && res) {
-                  setDietReport(res);
-                }
-              } finally {
-                if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
-              }
+              void refreshDiet(next);
             }}
             options={[
               { value: "all", label: "全部" },
@@ -210,23 +193,9 @@ export function WorkspaceDietCard({
                 type="button"
                 className="btn ghost sm"
                 style={{ border: "1px solid var(--border-subtle)" }}
-                onClick={async () => {
-                  const targetPath = detail.summary.path;
-                  const seq = ++dietSeqRef.current;
-                  const loadSeq = ++dietLoadSeqRef.current;
+                onClick={() => {
                   setDietAgent(ag.agent_id);
-                  setDietLoading(true);
-                  try {
-                    const res = await onAnalyzeContextDiet(
-                      targetPath,
-                      ag.agent_id
-                    );
-                    if (dietSeqRef.current === seq && projectRef.current === targetPath && res) {
-                      setDietReport(res);
-                    }
-                  } finally {
-                    if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
-                  }
+                  void refreshDiet(ag.agent_id);
                 }}
               >
                 <span>{ag.agent_name}</span>
@@ -285,31 +254,11 @@ export function WorkspaceDietCard({
                               type="button"
                               className="btn sm"
                               disabled={applyingIgnore}
-                              onClick={async () => {
-                                const targetPath = detail.summary.path;
-                                const seq = ++dietSeqRef.current;
-                                const applySeq = ++ignoreApplySeqRef.current;
-                                setApplyingIgnore(true);
-                                try {
-                                  await onApplyClaudeIgnoreDiet(
-                                    targetPath,
-                                    dietReport.suggested_claudeignore_patterns
-                                  );
-                                  const refreshed = await onAnalyzeContextDiet(
-                                    targetPath,
-                                    dietAgent === "all" ? null : dietAgent
-                                  );
-                                  if (
-                                    dietSeqRef.current === seq &&
-                                    projectRef.current === targetPath &&
-                                    refreshed
-                                  ) {
-                                    setDietReport(refreshed);
-                                  }
-                                } finally {
-                                  if (ignoreApplySeqRef.current === applySeq) setApplyingIgnore(false);
-                                }
-                              }}
+                              onClick={() =>
+                                void applyClaudeIgnoreAndRefresh(
+                                  dietReport.suggested_claudeignore_patterns
+                                )
+                              }
                             >
                               写入规则
                             </button>
@@ -430,23 +379,7 @@ export function WorkspaceDietCard({
                                 if (dietSeqRef.current !== seq || projectRef.current !== targetPath) {
                                   return;
                                 }
-                                const loadSeq = ++dietLoadSeqRef.current;
-                                setDietLoading(true);
-                                try {
-                                  const refreshed = await onAnalyzeContextDiet(
-                                    targetPath,
-                                    dietAgent === "all" ? null : dietAgent
-                                  );
-                                  if (
-                                    dietSeqRef.current === seq &&
-                                    projectRef.current === targetPath &&
-                                    refreshed
-                                  ) {
-                                    setDietReport(refreshed);
-                                  }
-                                } finally {
-                                  if (dietLoadSeqRef.current === loadSeq) setDietLoading(false);
-                                }
+                                await refreshDiet(dietAgent);
                               }}
                             >
                               停用
@@ -489,30 +422,9 @@ export function WorkspaceDietCard({
                             type="button"
                             className="btn ghost sm"
                             disabled={applyingIgnore}
-                            onClick={async () => {
-                              const targetPath = detail.summary.path;
-                              const seq = ++dietSeqRef.current;
-                              const applySeq = ++ignoreApplySeqRef.current;
-                              setApplyingIgnore(true);
-                              try {
-                                await onApplyClaudeIgnoreDiet(targetPath, [
-                                  lf.suggested_pattern,
-                                ]);
-                                const refreshed = await onAnalyzeContextDiet(
-                                  targetPath,
-                                  dietAgent === "all" ? null : dietAgent
-                                );
-                                if (
-                                  dietSeqRef.current === seq &&
-                                  projectRef.current === targetPath &&
-                                  refreshed
-                                ) {
-                                  setDietReport(refreshed);
-                                }
-                              } finally {
-                                if (ignoreApplySeqRef.current === applySeq) setApplyingIgnore(false);
-                              }
-                            }}
+                            onClick={() =>
+                              void applyClaudeIgnoreAndRefresh([lf.suggested_pattern])
+                            }
                           >
                             加入忽略
                           </button>

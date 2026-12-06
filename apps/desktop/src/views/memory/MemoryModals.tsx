@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, History, RotateCcw, Wand2, X } from "lucide-react";
 import { ESCAPE_PRIORITY, useEscapeLayer } from "../../components/ui/escapeStack";
+import { useDialogFocusTrap } from "../../lib/a11y";
 import type { BatchFixItem, MemoryFact, MemoryUndoEntry } from "../../types";
 import { fmtLocalDateTime } from "../../utils";
 import { UNDO_KIND_LABEL } from "./shared";
@@ -30,6 +31,11 @@ export function MemoryModals({
   const [applyingBatch, setApplyingBatch] = useState(false);
   const [undoingId, setUndoingId] = useState<string | null>(null);
   const prevBatchOpenRef = useRef(false);
+  const batchDialogRef = useRef<HTMLDivElement | null>(null);
+  const undoDialogRef = useRef<HTMLDivElement | null>(null);
+
+  useDialogFocusTrap(batchModalOpen, batchDialogRef);
+  useDialogFocusTrap(undoModalOpen, undoDialogRef);
 
   useEffect(() => {
     const wasOpen = prevBatchOpenRef.current;
@@ -86,13 +92,25 @@ export function MemoryModals({
             if (e.target === e.currentTarget) onCloseBatch();
           }}
         >
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="批量修复">
+          <div
+            ref={batchDialogRef}
+            tabIndex={-1}
+            className="modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="批量修复"
+          >
             <div className="modal-header">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <Wand2 size={15} style={{ color: "var(--accent)" }} />
                 <strong>批量修复 · {autoFixableFacts.length}</strong>
               </div>
-              <button className="icon-btn" onClick={() => onCloseBatch()}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭弹窗"
+                onClick={() => onCloseBatch()}
+              >
                 <X size={14} />
               </button>
             </div>
@@ -168,13 +186,25 @@ export function MemoryModals({
             if (e.target === e.currentTarget) onCloseUndo();
           }}
         >
-          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="撤销记录">
+          <div
+            ref={undoDialogRef}
+            tabIndex={-1}
+            className="modal-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="撤销记录"
+          >
             <div className="modal-header">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <History size={15} style={{ color: "var(--accent)" }} />
                 <strong>撤销记录 · {undoHistory.length}</strong>
               </div>
-              <button className="icon-btn" onClick={() => onCloseUndo()}>
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="关闭弹窗"
+                onClick={() => onCloseUndo()}
+              >
                 <X size={14} />
               </button>
             </div>

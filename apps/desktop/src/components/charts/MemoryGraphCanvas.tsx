@@ -123,83 +123,94 @@ function resolveVerticalCollisions(
   return out;
 }
 
-/**
- * Traverse both upstream (ancestors back to project root) and downstream (facts -> code anchors -> rename targets),
- * plus cross-document conflict peers, so hovering/focusing any node illuminates its entire architectural story.
- */
-function computeMultiHopLineage(startId: string, edges: GraphEdge[]): {
+interface EdgeAdjacency {
+  incoming: Map<string, { from: string; idx: number }[]>;
+  outgoing: Map<string, { to: string; idx: number }[]>;
+  conflicts: Map<string, { peer: string; idx: number }[]>;
+}
+
+function buildEdgeAdjacency(edges: GraphEdge[]): EdgeAdjacency {
+  const incoming = new Map<string, { from: string; idx: number }[]>();
+  const outgoing = new Map<string, { to: string; idx: number }[]>();
+  const conflicts = new Map<string, { peer: string; idx: number }[]>();
+  const push = <T,>(map: Map<string, T[]>, key: string, item: T) => {
+    const arr = map.get(key);
+    if (arr) arr.push(item);
+    else map.set(key, [item]);
+  };
+  edges.forEach((e, idx) => {
+    if (e.kind === "conflict") {
+      push(conflicts, e.from, { peer: e.to, idx });
+      push(conflicts, e.to, { peer: e.from, idx });
+    } else {
+      push(incoming, e.to, { from: e.from, idx });
+      push(outgoing, e.from, { to: e.to, idx });
+    }
+  });
+  return { incoming, outgoing, conflicts };
+}
+
+function computeMultiHopLineage(startId: string, adj: EdgeAdjacency): {
   nodeIds: Set<string>;
   edgeIndices: Set<number>;
 } {
   const nodeIds = new Set<string>([startId]);
   const edgeIndices = new Set<number>();
 
-  // Upstream BFS (follow incoming non-conflict edges)
   const upQueue = [startId];
   const upVisited = new Set<string>([startId]);
-  while (upQueue.length > 0) {
-    const cur = upQueue.shift()!;
-    edges.forEach((e, idx) => {
-      if (e.kind === "conflict") return;
-      if (e.to === cur) {
-        edgeIndices.add(idx);
-        nodeIds.add(e.from);
-        if (!upVisited.has(e.from)) {
-          upVisited.add(e.from);
-          upQueue.push(e.from);
-        }
+  let upHead = 0;
+  while (upHead < upQueue.length) {
+    const cur = upQueue[upHead++];
+    for (const { from, idx } of adj.incoming.get(cur) ?? []) {
+      edgeIndices.add(idx);
+      nodeIds.add(from);
+      if (!upVisited.has(from)) {
+        upVisited.add(from);
+        upQueue.push(from);
       }
-    });
+    }
   }
 
-  // Downstream BFS (follow outgoing edges + bidirectional conflict edges)
   const downQueue = [startId];
   const downVisited = new Set<string>([startId]);
   const conflictPeers: string[] = [];
-  while (downQueue.length > 0) {
-    const cur = downQueue.shift()!;
-    edges.forEach((e, idx) => {
-      if (e.kind === "conflict") {
-        if (e.from === cur || e.to === cur) {
-          edgeIndices.add(idx);
-          const peer = e.from === cur ? e.to : e.from;
-          nodeIds.add(peer);
-          if (!downVisited.has(peer)) {
-            downVisited.add(peer);
-            downQueue.push(peer);
-            conflictPeers.push(peer);
-          }
-        }
-        return;
+  let downHead = 0;
+  while (downHead < downQueue.length) {
+    const cur = downQueue[downHead++];
+    for (const { peer, idx } of adj.conflicts.get(cur) ?? []) {
+      edgeIndices.add(idx);
+      nodeIds.add(peer);
+      if (!downVisited.has(peer)) {
+        downVisited.add(peer);
+        downQueue.push(peer);
+        conflictPeers.push(peer);
       }
-      if (e.from === cur) {
-        edgeIndices.add(idx);
-        nodeIds.add(e.to);
-        if (!downVisited.has(e.to)) {
-          downVisited.add(e.to);
-          downQueue.push(e.to);
-        }
+    }
+    for (const { to, idx } of adj.outgoing.get(cur) ?? []) {
+      edgeIndices.add(idx);
+      nodeIds.add(to);
+      if (!downVisited.has(to)) {
+        downVisited.add(to);
+        downQueue.push(to);
       }
-    });
+    }
   }
 
-  // Also trace upstream from any discovered conflict peer so the conflicting source doc is highlighted too
   for (const peer of conflictPeers) {
     const q = [peer];
     const vis = new Set<string>([peer]);
-    while (q.length > 0) {
-      const cur = q.shift()!;
-      edges.forEach((e, idx) => {
-        if (e.kind === "conflict") return;
-        if (e.to === cur) {
-          edgeIndices.add(idx);
-          nodeIds.add(e.from);
-          if (!vis.has(e.from)) {
-            vis.add(e.from);
-            q.push(e.from);
-          }
+    let head = 0;
+    while (head < q.length) {
+      const cur = q[head++];
+      for (const { from, idx } of adj.incoming.get(cur) ?? []) {
+        edgeIndices.add(idx);
+        nodeIds.add(from);
+        if (!vis.has(from)) {
+          vis.add(from);
+          q.push(from);
         }
-      });
+      }
     }
   }
 
@@ -333,9 +344,10 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       }
     }
 
+    const liveAdj = buildEdgeAdjacency(edges);
     const keepIds = new Set<string>();
     for (const sid of seedIds) {
-      const lin = computeMultiHopLineage(sid, edges);
+      const lin = computeMultiHopLineage(sid, liveAdj);
       for (const id of lin.nodeIds) keepIds.add(id);
     }
 
@@ -704,6 +716,18 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     setCam({ scale: clamped, tx, ty });
   }, [geometry.bounds, layout, stageSize.h, stageSize.w]);
 
+  useEffect(() => {
+    setHoverId(null);
+    setFocusNodeId(null);
+    setSearch("");
+  }, [detail.summary.id]);
+
+  useEffect(() => {
+    if (scope === "fixable" && scopeCounts.fixable === 0) {
+      setScope("all");
+    }
+  }, [scope, scopeCounts.fixable]);
+
   // Auto-fit when layout, scope, project, or fullscreen changes
   useEffect(() => {
     fitToView();
@@ -783,12 +807,17 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     setPanning(false);
   };
 
+  const edgeAdjacency = useMemo(
+    () => buildEdgeAdjacency(filteredGraph.edges),
+    [filteredGraph.edges]
+  );
+
   // Active multi-hop lineage (hover overrides focus/selected)
   const activeId = hoverId ?? focusNodeId ?? selectedFactId;
   const lineage = useMemo(() => {
     if (!activeId) return null;
-    return computeMultiHopLineage(activeId, filteredGraph.edges);
-  }, [activeId, filteredGraph.edges]);
+    return computeMultiHopLineage(activeId, edgeAdjacency);
+  }, [activeId, edgeAdjacency]);
 
   const hoveredNode = useMemo(
     () => (hoverId ? filteredGraph.nodes.find((n) => n.id === hoverId) ?? null : null),

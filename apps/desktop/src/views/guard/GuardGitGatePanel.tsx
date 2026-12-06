@@ -61,9 +61,11 @@ export function GuardGitGatePanel({
     if (!selectedWorkspace || !onGetPreCommitHookStatus) return;
     let cancelled = false;
     const seq = ++hookSeqRef.current;
-    onGetPreCommitHookStatus(selectedWorkspace).then((st) => {
-      if (!cancelled && hookSeqRef.current === seq) setGateHookStatus(st);
-    });
+    onGetPreCommitHookStatus(selectedWorkspace)
+      .then((st) => {
+        if (!cancelled && hookSeqRef.current === seq) setGateHookStatus(st);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };

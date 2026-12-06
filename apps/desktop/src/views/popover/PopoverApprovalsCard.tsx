@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Bell, Check } from "lucide-react";
 import { ApprovalCountdown } from "../../components/ui/ApprovalCountdown";
+import { clickableRowProps } from "../../lib/a11y";
 import type { AttentionEvent, PendingApprovalRequest } from "../../types";
 
 interface Props {
@@ -97,11 +98,17 @@ export function PopoverApprovalsCard({
                     wordBreak: expandedApprovalId === req.request_id ? "break-all" : undefined,
                   }}
                   title="点击展开或收起完整命令"
+                  aria-expanded={expandedApprovalId === req.request_id}
                   onClick={() =>
                     setExpandedApprovalId((prev) =>
                       prev === req.request_id ? null : req.request_id
                     )
                   }
+                  {...clickableRowProps(() =>
+                    setExpandedApprovalId((prev) =>
+                      prev === req.request_id ? null : req.request_id
+                    )
+                  )}
                 >
                   {req.tool_name} · {req.summary}
                 </div>

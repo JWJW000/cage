@@ -274,7 +274,9 @@ export function LlmProviderDetailPane({
                   : `✕ 连通失败${activeTest.http_status ? ` · HTTP ${activeTest.http_status}` : ""} · ${activeTest.error ?? "未知错误"}`}
               </span>
               <button
+                type="button"
                 className="icon-btn"
+                aria-label="关闭连通测试结果"
                 onClick={() => onDismissTestResult(activeProvider.id)}
               >
                 <X size={11} />
@@ -645,7 +647,9 @@ export function LlmProviderDetailPane({
                     }}
                   />
                   <button
+                    type="button"
                     className="icon-btn"
+                    aria-label="删除请求头"
                     onClick={() => {
                       mutateHeadersDraft((prev) => prev.filter((_, i) => i !== idx));
                     }}

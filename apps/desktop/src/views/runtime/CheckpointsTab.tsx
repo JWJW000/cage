@@ -148,7 +148,9 @@ export function CheckpointsTab({
     setSelectedCkptFiles([]);
     setConfirmRestoreFile(null);
     setConfirmRestoreId(null);
+    setPreviewingRestoreId(null);
     setRestorePreview(null);
+    setConfirmBatchRestore(false);
     setConfirmPruneCkpts(false);
   };
 
@@ -359,6 +361,7 @@ export function CheckpointsTab({
                         disabled={restoringCkptId !== null}
                         onClick={() => {
                           restorePreviewSeqRef.current += 1;
+                          setPreviewingRestoreId(null);
                           setConfirmRestoreId(null);
                           setRestorePreview(null);
                         }}

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { ChevronRight, Copy, Download, Flame } from "lucide-react";
 import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
@@ -6,6 +6,7 @@ import { SmoothAreaChart } from "../components/charts/SmoothAreaChart";
 import { Sparkline } from "../components/charts/Sparkline";
 import { InspectorDrawer } from "../components/ui/InspectorDrawer";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
+import { clickableRowProps } from "../lib/a11y";
 import { downloadTextFile } from "../lib/demoDlp";
 import type {
   CacheWasteReport,
@@ -108,6 +109,16 @@ export function BillingView({
   );
 
   const cfg = status.config;
+  const formatChartMoney = useCallback((u: number) => fmtMoney(u, cfg), [cfg]);
+  const totalCostUsd = Math.max(0.0001, activeCost.total.cost_usd);
+  const maxSourceUsd = useMemo(
+    () => Math.max(0.0001, ...bySource.map((x) => x.usage.cost_usd)),
+    [bySource]
+  );
+  const maxProjectUsd = useMemo(
+    () => Math.max(0.0001, ...activeCost.by_project.map((x) => x.usage.cost_usd)),
+    [activeCost.by_project]
+  );
   const budgetUsd = Math.max(1, cfg.monthly_budget_usd);
   const budgetRatio = status.cost_30d.total.cost_usd / budgetUsd;
   const budgetPct = Math.min(999, Math.round(budgetRatio * 100));
@@ -291,7 +302,7 @@ export function BillingView({
             </div>
             <SmoothAreaChart
               rows={activeCost.by_day}
-              formatMoney={(u) => fmtMoney(u, cfg)}
+              formatMoney={formatChartMoney}
               height={196}
             />
           </div>
@@ -464,10 +475,8 @@ export function BillingView({
             {groupTab === "agent" ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
                 {bySource.map((s) => {
-                  const totalUsd = Math.max(0.0001, activeCost.total.cost_usd);
-                  const maxUsd = Math.max(0.0001, ...bySource.map((x) => x.usage.cost_usd));
-                  const pct = Math.max(3, (s.usage.cost_usd / maxUsd) * 100);
-                  const share = Math.round((s.usage.cost_usd / totalUsd) * 100);
+                  const pct = Math.max(3, (s.usage.cost_usd / maxSourceUsd) * 100);
+                  const share = Math.round((s.usage.cost_usd / totalCostUsd) * 100);
                     const activeFilter = sessionAgentFilter === s.source;
                     return (
                     <button
@@ -510,10 +519,8 @@ export function BillingView({
             ) : groupTab === "project" ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 11 }}>
                 {activeCost.by_project.map((p) => {
-                  const totalUsd = Math.max(0.0001, activeCost.total.cost_usd);
-                  const maxUsd = Math.max(0.0001, ...activeCost.by_project.map((x) => x.usage.cost_usd));
-                  const pct = Math.max(3, (p.usage.cost_usd / maxUsd) * 100);
-                  const share = Math.round((p.usage.cost_usd / totalUsd) * 100);
+                  const pct = Math.max(3, (p.usage.cost_usd / maxProjectUsd) * 100);
+                  const share = Math.round((p.usage.cost_usd / totalCostUsd) * 100);
                   return (
                     <button
                       key={p.project}
@@ -621,6 +628,7 @@ export function BillingView({
                       className={`list-row clickable ${isSel ? "selected" : ""}`}
                       style={{ flexDirection: "column", alignItems: "stretch", gap: 6, padding: "10px 12px" }}
                       onClick={() => setSelectedSessionId(s.session_id)}
+                      {...clickableRowProps(() => setSelectedSessionId(s.session_id))}
                     >
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>

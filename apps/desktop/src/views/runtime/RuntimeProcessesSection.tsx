@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { InlineMeter } from "../../components/charts/InlineMeter";
+import { clickableRowProps } from "../../lib/a11y";
 import type { InstalledApp, OrphanProcess, StatusSnapshot } from "../../types";
 import { fmtBytes } from "../../utils";
 import type { RuntimeTab, SelectedRuntimeItem } from "./types";
@@ -134,20 +135,34 @@ export function RuntimeProcessesSection({
                     key={`${p.port}-${p.pid}`}
                     className={`list-row clickable ${isSel ? "selected" : ""}`}
                     onClick={() => onSelect({ kind: "port", data: p })}
+                    {...clickableRowProps(() => onSelect({ kind: "port", data: p }))}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1, overflow: "hidden" }}>
                       <span className={`dot ${p.is_dev ? "emerald" : "muted"}`} />
-                      <span
+                      <button
+                        type="button"
                         className="mono"
-                        style={{ width: 56, fontWeight: 700, color: "var(--accent)", flexShrink: 0 }}
+                        style={{
+                          width: 56,
+                          fontWeight: 700,
+                          color: "var(--accent)",
+                          flexShrink: 0,
+                          background: "none",
+                          border: "none",
+                          padding: 0,
+                          textAlign: "left",
+                          cursor: "pointer",
+                          fontSize: "inherit",
+                        }}
                         onClick={(e) => {
                           e.stopPropagation();
                           onCopy(`http://localhost:${p.port}`, "端口地址");
                         }}
                         title="点击复制 localhost 地址"
+                        aria-label={`复制端口 ${p.port} 地址`}
                       >
                         :{p.port}
-                      </span>
+                      </button>
                       <span className={`tag ${p.is_dev ? "accent" : "muted"}`} style={{ flexShrink: 0 }}>
                         {p.framework}
                       </span>
@@ -291,6 +306,7 @@ export function RuntimeProcessesSection({
                     key={c.id}
                     className={`list-row clickable ${isSel ? "selected" : ""}`}
                     onClick={() => onSelect({ kind: "docker", data: c })}
+                    {...clickableRowProps(() => onSelect({ kind: "docker", data: c }))}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
                       <span className={`dot ${running ? "emerald" : "hollow"}`} />
@@ -456,6 +472,7 @@ export function RuntimeProcessesSection({
                     key={p.pid}
                     className={`list-row clickable ${isSel ? "selected" : ""}`}
                     onClick={() => onSelect({ kind: "ai", data: p })}
+                    {...clickableRowProps(() => onSelect({ kind: "ai", data: p }))}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
                       <span className={`dot ${p.telemetry_flags.length > 0 ? "coral" : p.is_orphan ? "amber" : "indigo"}`} />

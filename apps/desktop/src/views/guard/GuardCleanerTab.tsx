@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, FolderOpen, HardDrive } from "lucide-react";
 import { SegmentedBar } from "../../components/charts/SegmentedBar";
+import { checkboxRowProps } from "../../lib/a11y";
 import type { StatusSnapshot } from "../../types";
 import { cacheCategoryLabel, fmtBytes } from "../../utils";
 
@@ -209,6 +210,7 @@ export function GuardCleanerTab({
                 key={item.id}
                 className={`list-row clickable ${highlighted ? "selected" : ""}`}
                 onClick={() => toggleCacheId(item.id)}
+                {...checkboxRowProps(checked, () => toggleCacheId(item.id), `选择清理 ${item.name}`)}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
                   <span className={`mac-check ${checked ? "checked" : ""}`}>

@@ -3,6 +3,7 @@ import { InspectorDrawer } from "../../components/ui/InspectorDrawer";
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import { MacToggle } from "../../components/ui/MacToggle";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { clickableRowProps } from "../../lib/a11y";
 import type {
   RepoTrustReport,
   SandboxProfile,
@@ -132,16 +133,18 @@ export function WorktreeDiffDrawer({
           {activeDiff.files.map((file) => {
             const isOpen = Boolean(expandedDiffFiles[file.path]);
             const isConfirmFile = confirmDiscardTarget === file.path;
+            const toggleDiff = () =>
+              setExpandedDiffFiles((prev) => ({
+                ...prev,
+                [file.path]: !prev[file.path],
+              }));
             return (
               <div key={file.path} className="diff-file-card">
                 <div
                   className="diff-file-head"
-                  onClick={() =>
-                    setExpandedDiffFiles((prev) => ({
-                      ...prev,
-                      [file.path]: !prev[file.path],
-                    }))
-                  }
+                  aria-expanded={isOpen}
+                  onClick={toggleDiff}
+                  {...clickableRowProps(toggleDiff)}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                     <span className="tag muted mono">{file.status}</span>
@@ -361,9 +364,11 @@ export function CreateWorktreeDrawer({
     if (!open || !createRepoPath || !onAuditRepoTrust) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      onAuditRepoTrust(createRepoPath).then((rep) => {
-        if (!cancelled) setCreateRepoTrust(rep);
-      });
+      onAuditRepoTrust(createRepoPath)
+        .then((rep) => {
+          if (!cancelled) setCreateRepoTrust(rep);
+        })
+        .catch(() => {});
     }, 300);
     return () => {
       cancelled = true;
@@ -407,11 +412,19 @@ export function CreateWorktreeDrawer({
       <div className="inset-group" style={{ boxShadow: "none" }}>
         <div className="list-row">
           <span style={{ fontSize: 12.5, fontWeight: 500 }}>同步环境变量</span>
-          <MacToggle checked={createCopyEnv} onChange={setCreateCopyEnv} />
+          <MacToggle
+            checked={createCopyEnv}
+            onChange={setCreateCopyEnv}
+            ariaLabel="同步环境变量"
+          />
         </div>
         <div className="list-row">
           <span style={{ fontSize: 12.5, fontWeight: 500 }}>分配独立端口</span>
-          <MacToggle checked={createAllocatePort} onChange={setCreateAllocatePort} />
+          <MacToggle
+            checked={createAllocatePort}
+            onChange={setCreateAllocatePort}
+            ariaLabel="分配独立端口"
+          />
         </div>
       </div>
 

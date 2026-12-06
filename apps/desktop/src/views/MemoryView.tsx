@@ -148,7 +148,10 @@ interface Props {
   onDisableMcpByName?: (serverName: string, sourceId?: string) => void;
   requestedSubTab?: MemorySubTab | null;
   onSubTabConsumed?: () => void;
-  onPreviewRuleSync: (canonicalRelPath: string | null) => Promise<RuleSyncPlan | null>;
+  onPreviewRuleSync: (
+    canonicalRelPath: string | null,
+    projectPathOverride?: string
+  ) => Promise<RuleSyncPlan | null>;
   onApplyRuleSync: (
     canonicalRelPath: string | null,
     targetIds: string[],
@@ -229,6 +232,16 @@ export function MemoryView({
   const [undoModalOpen, setUndoModalOpen] = useState(false);
 
   useEffect(() => {
+    setSelectedFact(null);
+    setDrawerAction(null);
+    setBatchModalOpen(false);
+    setUndoModalOpen(false);
+    setQuery("");
+    setStatusFilter("all");
+    setCatFilter("all");
+  }, [selectedProjectPath]);
+
+  useEffect(() => {
     if (requestedSubTab) {
       setSubTab(requestedSubTab);
       onSubTabConsumed?.();
@@ -280,6 +293,12 @@ export function MemoryView({
     if (!detail) return 0;
     return detail.facts.filter((f) => f.dismissed).length;
   }, [detail]);
+
+  useEffect(() => {
+    if (statusFilter === "dismissed" && dismissedFactsCount === 0) {
+      setStatusFilter("all");
+    }
+  }, [statusFilter, dismissedFactsCount]);
 
   const filteredFacts = useMemo(() => {
     if (!detail) return [];
@@ -340,11 +359,16 @@ export function MemoryView({
     });
   };
 
-  const handleSelectFactById = (factId: string) => {
-    if (!detail) return;
-    const found = detail.facts.find((f) => f.id === factId);
-    if (found) setSelectedFact(found);
-  };
+  const handleSelectFactById = useCallback(
+    (factId: string) => {
+      if (!detail) return;
+      const found = detail.facts.find((f) => f.id === factId);
+      if (found) setSelectedFact(found);
+    },
+    [detail]
+  );
+
+  const handleJumpConflicts = useCallback(() => setSubTab("drift"), []);
 
   const handleConsumeDrawerAction = useCallback(() => setDrawerAction(null), []);
 
@@ -704,7 +728,7 @@ export function MemoryView({
                 togglingGitHook={togglingGitHook}
                 onSelectFactById={handleSelectFactById}
                 onOpenPath={onOpenPath}
-                onJumpConflicts={() => setSubTab("drift")}
+                onJumpConflicts={handleJumpConflicts}
                 onExportGraphReport={onExportGraphReport}
                 onRegisterCageMcp={onRegisterCageMcp}
                 onToggleGitHook={onToggleGitHook}

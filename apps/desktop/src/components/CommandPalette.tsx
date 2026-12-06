@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Search } from "lucide-react";
 import { ESCAPE_PRIORITY, useEscapeLayer } from "./ui/escapeStack";
+import { useDialogFocusTrap } from "../lib/a11y";
 
 export interface PaletteAction {
   id: string;
@@ -44,6 +45,7 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
     return () => window.clearTimeout(t);
   }, [open]);
 
+  useDialogFocusTrap(open, boxRef);
   useEscapeLayer(open, ESCAPE_PRIORITY.PALETTE, onClose);
 
   useEffect(() => {

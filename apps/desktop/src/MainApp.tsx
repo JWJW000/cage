@@ -235,7 +235,7 @@ export function MainApp({
         cli_bin: "/usr/local/bin/cage",
         graph_report_tracked: true,
       });
-    });
+    }).catch(() => {});
     return () => {
       active = false;
     };
@@ -247,6 +247,7 @@ export function MainApp({
   const memoryLoadSeqRef = useRef(0);
   const memoryLoadingSeqRef = useRef(0);
   const traceSeqRef = useRef(0);
+  const gatewayRefreshSeqRef = useRef(0);
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const refreshInFlightRef = useRef(false);
   const queuedRefreshRef = useRef<{ silent: boolean; forceRefresh: boolean } | null>(null);
@@ -499,6 +500,7 @@ export function MainApp({
     selectedProjectPath,
     traceHoursRef,
     traceSeqRef,
+    gatewayRefreshSeqRef,
     flushPendingConfigSave,
     setStatus,
     setCageMcpStatus,
@@ -639,6 +641,7 @@ export function MainApp({
     viewRef,
     traceHoursRef,
     traceSeqRef,
+    gatewayRefreshSeqRef,
     approvalEventEpochRef,
     attentionEventEpochRef,
     notifyFilterRef,

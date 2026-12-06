@@ -226,8 +226,10 @@ export function AppTopbar({
       </h1>
       <div className="topbar-right">
         <button
+          type="button"
           className="icon-btn"
           title={effectiveTheme === "dark" ? "切换浅色主题" : "切换深色主题"}
+          aria-label={effectiveTheme === "dark" ? "切换浅色主题" : "切换深色主题"}
           onClick={() => onThemeChange(effectiveTheme === "dark" ? "light" : "dark")}
         >
           {effectiveTheme === "dark" ? <Sun size={14} /> : <Moon size={14} />}

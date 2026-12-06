@@ -1,4 +1,5 @@
 import { Activity, ExternalLink, Terminal, Trash2 } from "lucide-react";
+import { clickableRowProps } from "../../lib/a11y";
 import type {
   LaunchPreset,
   LiveAgentSession,
@@ -47,6 +48,7 @@ export function PopoverRuntimeSections({
               className="popover-section-title"
               style={{ cursor: "pointer" }}
               onClick={() => onOpenMainWindow("overview")}
+              {...clickableRowProps(() => onOpenMainWindow("overview"))}
             >
               <Activity size={11} style={{ color: "var(--accent)" }} />
               <span>实时会话 · {liveSessions.total_count}</span>
@@ -114,6 +116,7 @@ export function PopoverRuntimeSections({
             className="popover-section-title"
             style={{ cursor: "pointer" }}
             onClick={() => onOpenMainWindow("runtime")}
+            {...clickableRowProps(() => onOpenMainWindow("runtime"))}
           >
             开发端口 · {state.dev_port_count ?? 0}
           </span>
@@ -159,6 +162,7 @@ export function PopoverRuntimeSections({
               className="popover-section-title"
               style={{ cursor: "pointer" }}
               onClick={() => onOpenMainWindow("guard")}
+              {...clickableRowProps(() => onOpenMainWindow("guard"))}
             >
               <Terminal size={11} style={{ color: "var(--accent)" }} />
               <span>沙箱快捷启动 · {launchPresets.length}</span>

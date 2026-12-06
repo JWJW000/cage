@@ -120,3 +120,72 @@ export function findOpenAiGenericSecret(text: string): string | null {
   }
   return null;
 }
+
+const DEMO_SECRET_KEY_RE =
+  /(?:^|[^A-Za-z0-9])(sk-(?:ant|proj|svcacct|or-v\d+)-[A-Za-z0-9_-]{6,}|gh[pous]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9_]{16,}|AIza[0-9A-Za-z_-]{20,}|xox[bpas]-[0-9A-Za-z-]{10,}|(?:sk|rk)_live_[0-9A-Za-z_]{16,}|(?:AKIA|ASIA)[0-9A-Z]{12,})(?:$|[^A-Za-z0-9_-])/i;
+const DEMO_PEM_RE = /-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----/; // cage-allow-secret
+const DEMO_JWT_RE = /(?:^|[^A-Za-z0-9])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}/;
+const DEMO_DB_URI_RE =
+  /\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/@"']+:([^@\s"']{4,})@/i;
+const DEMO_ENV_PWD_RE =
+  /\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*["']?([^\s"';,}{)\]&()\\$]{6,})["']?/i;
+const DEMO_INLINE_BEARER_RE =
+  /(Authorization:\s*Bearer\s+|(?:api[_-]?keys?|access[_-]?tokens?|auth[_-]?tokens?|secret[_-]?keys?|client[_-]?secrets?|private[_-]?keys?|bearer[_-]?tokens?|secret|token|password)\s*[:=]\s*)([^\s'"]{6,})/i;
+
+export function maskDemoSecret(raw: string): string {
+  return raw.length <= 8 ? "••••" : `${raw.slice(0, 4)}••••${raw.slice(-4)}`;
+}
+
+export interface DemoDlpHit {
+  rule_id: "CAGE-010" | "CAGE-011" | "CAGE-012";
+  reason: string;
+  matched_excerpt: string;
+}
+
+export function matchDemoSecretDlp(text: string): DemoDlpHit | null {
+  const keyMatch = text.match(DEMO_SECRET_KEY_RE);
+  const genericSk = keyMatch ? keyMatch[1] : findOpenAiGenericSecret(text);
+  if (genericSk) {
+    return {
+      rule_id: "CAGE-010",
+      reason: "检测到 AI 或云服务密钥，已触发密钥防泄露阻断。",
+      matched_excerpt: maskDemoSecret(genericSk),
+    };
+  }
+  if (DEMO_PEM_RE.test(text) || DEMO_JWT_RE.test(text)) {
+    return {
+      rule_id: "CAGE-011",
+      reason: "检测到私钥块或完整令牌，已触发密钥防泄露阻断。",
+      matched_excerpt: "-----BEGIN … PRIVATE KEY-----", // cage-allow-secret
+    };
+  }
+  const dbUriMatch = text.match(DEMO_DB_URI_RE);
+  if (dbUriMatch) {
+    return {
+      rule_id: "CAGE-012",
+      reason: "检测到含明文密码的数据库连接串，已触发密钥防泄露阻断。",
+      matched_excerpt: maskDemoSecret(dbUriMatch[1]),
+    };
+  }
+  const envPwdMatch = text.match(DEMO_ENV_PWD_RE);
+  if (envPwdMatch) {
+    return {
+      rule_id: "CAGE-012",
+      reason: "检测到环境变量明文密码赋值，已触发密钥防泄露阻断。",
+      matched_excerpt: maskDemoSecret(envPwdMatch[1]),
+    };
+  }
+  const bearerMatch = text.match(DEMO_INLINE_BEARER_RE);
+  if (bearerMatch) {
+    return {
+      rule_id: "CAGE-012",
+      reason: "检测到内联凭据赋值，已触发密钥防泄露阻断。",
+      matched_excerpt: `${bearerMatch[1]}${maskDemoSecret(bearerMatch[2])}`,
+    };
+  }
+  return null;
+}
+
+export function containsDemoSecret(text: string): boolean {
+  return matchDemoSecretDlp(text) !== null || /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i.test(text);
+}

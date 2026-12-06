@@ -27,6 +27,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
   const {
     status,
     mcpSecurity,
+    gatewayRefreshSeqRef,
     setStatus,
     setCageMcpStatus,
     setRegisteringCageMcp,
@@ -48,7 +49,6 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
   const probeSeqRef = useRef(0);
   const inFlightPinKeysRef = useRef<Set<string>>(new Set());
   const gatewayOpInFlightRef = useRef(false);
-  const gatewayRefreshSeqRef = useRef(0);
   const skillsScanSeqRef = useRef(0);
 
   const handleRegisterCageMcp = useCallback(

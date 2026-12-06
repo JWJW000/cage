@@ -5,6 +5,7 @@ import { MacToggle } from "./ui/MacToggle";
 import { ESCAPE_PRIORITY, useEscapeLayer } from "./ui/escapeStack";
 import { LlmLocalImportModal, LlmPresetPickerModal } from "./llm/LlmModals";
 import { LlmProviderDetailPane } from "./llm/LlmProviderDetailPane";
+import { clickableRowProps } from "../lib/a11y";
 import {
   PROTOCOL_SHORT,
   SOURCE_LABELS,
@@ -422,13 +423,16 @@ export function LlmHubPanel({
     setImportingLocal(true);
     try {
       const res = await onImportLocal(picks);
+      if (!importModalOpenRef.current) return;
       if (res && res.imported_count > 0) {
         setImportModalOpen(false);
         const firstAdded = res.config.llm_hub.providers[res.config.llm_hub.providers.length - 1];
         if (firstAdded) setSelectedId(firstAdded.id);
       }
     } finally {
-      setImportingLocal(false);
+      if (importModalOpenRef.current) {
+        setImportingLocal(false);
+      }
     }
   };
 
@@ -581,16 +585,19 @@ export function LlmHubPanel({
                 const originBadge = SOURCE_LABELS[p.source_tag];
                 const isLocal = p.base_url.includes("127.0.0.1") || p.base_url.includes("localhost");
                 const ready = p.enabled && Boolean(p.base_url.trim()) && (isLocal || Boolean(p.api_key.trim()));
+                const selectProvider = () => {
+                  setSelectedId(p.id);
+                  setShowKey(false);
+                  setModelQuery("");
+                  setNewModelInput("");
+                  setConfirmDeleteId(null);
+                };
                 return (
                   <div
                     key={p.id}
                     className={`llm-provider-item ${isSelected ? "active" : ""}`}
-                    onClick={() => {
-                      setSelectedId(p.id);
-                      setShowKey(false);
-                      setModelQuery("");
-                      setConfirmDeleteId(null);
-                    }}
+                    onClick={selectProvider}
+                    {...clickableRowProps(selectProvider)}
                   >
                     <div style={{ minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -624,6 +631,7 @@ export function LlmHubPanel({
                       <MacToggle
                         checked={p.enabled}
                         onChange={(v) => updateProvider(p.id, { enabled: v })}
+                        ariaLabel={`启用 ${p.name}`}
                       />
                     </div>
                   </div>

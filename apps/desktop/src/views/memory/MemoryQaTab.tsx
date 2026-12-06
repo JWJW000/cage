@@ -91,7 +91,10 @@ export function MemoryQaTab({
         {qaResult && (
           <button
             className="btn ghost sm"
+            disabled={qaLoading}
             onClick={() => {
+              qaSeqRef.current += 1;
+              setQaLoading(false);
               setQaResult(null);
               setQaInput("");
             }}

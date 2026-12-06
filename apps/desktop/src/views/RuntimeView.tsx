@@ -79,11 +79,12 @@ export function RuntimeView({
       handoffSeqRef.current += 1;
       setActiveHandoff(null);
       setLoadingHandoff(false);
+      onCloseReplay?.();
     }
     if (tab !== "checkpoints") {
       setClearCkptDiffToken((n) => n + 1);
     }
-  }, [tab]);
+  }, [tab, onCloseReplay]);
 
   const [devOnly, setDevOnly] = useState(true);
   const [query, setQuery] = useState("");
@@ -351,7 +352,7 @@ export function RuntimeView({
       </div>
 
       <SessionReplayDrawer
-        open={!selected && !activeDiff && !createWorktreeOpen && !activeHandoff}
+        open={tab === "sessions" && !selected && !activeDiff && !createWorktreeOpen && !activeHandoff}
         activeReplay={activeReplay}
         loadingReplay={loadingReplay}
         loadingHandoff={loadingHandoff}

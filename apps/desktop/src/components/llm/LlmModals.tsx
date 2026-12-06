@@ -1,5 +1,6 @@
-import type { Dispatch, SetStateAction } from "react";
+import { useRef, type Dispatch, type SetStateAction } from "react";
 import { Download, RefreshCw, X } from "lucide-react";
+import { useDialogFocusTrap } from "../../lib/a11y";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import type { LlmPresetDef, LocalImportSource } from "../../types";
 import { PRESET_GROUPS, PROTOCOL_SHORT } from "./llmMeta";
@@ -15,10 +16,15 @@ export function LlmPresetPickerModal({
   onClose,
   onSelectPreset,
 }: PresetPickerModalProps) {
+  const sheetRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(true, sheetRef);
+
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={sheetRef}
         className="modal-sheet"
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="添加服务商"
@@ -92,13 +98,17 @@ export function LlmLocalImportModal({
   onConfirmImport,
   onClose,
 }: LocalImportModalProps) {
+  const sheetRef = useRef<HTMLDivElement>(null);
+  useDialogFocusTrap(true, sheetRef);
   const selectedPickCount = Object.keys(selectedPicks).length;
   const foundSourceCount = localSources.filter((s) => s.found).length;
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
       <div
+        ref={sheetRef}
         className="modal-sheet"
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label="从本机导入"
@@ -194,6 +204,7 @@ export function LlmLocalImportModal({
                             >
                               <input
                                 type="checkbox"
+                                aria-label={`选择导入 ${it.name}`}
                                 disabled={disabled}
                                 checked={checked}
                                 style={{

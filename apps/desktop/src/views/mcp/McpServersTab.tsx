@@ -12,6 +12,7 @@ import {
 import { SegmentedBar } from "../../components/charts/SegmentedBar";
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import { MacToggle } from "../../components/ui/MacToggle";
+import { clickableRowProps } from "../../lib/a11y";
 import type {
   CageMcpStatusOverview,
   ManagedMcpServer,
@@ -382,6 +383,9 @@ export function McpServersTab({
                       onSelectMcp(`${firstSrv.source_id}::${firstSrv.name}`);
                     }
                   }}
+                  {...(firstSrv
+                    ? clickableRowProps(() => onSelectMcp(`${firstSrv.source_id}::${firstSrv.name}`))
+                    : {})}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                     <span className={`tag ${sevTone(sc.severity)}`}>{sevLabel(sc.severity)}</span>
@@ -422,6 +426,11 @@ export function McpServersTab({
                       onSelectMcp(`${matchedSrv.source_id}::${matchedSrv.name}`);
                     }
                   }}
+                  {...(matchedSrv
+                    ? clickableRowProps(() =>
+                        onSelectMcp(`${matchedSrv.source_id}::${matchedSrv.name}`)
+                      )
+                    : {})}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                     <span className={`tag ${sevTone(pf.finding.severity)}`}>{sevLabel(pf.finding.severity)}</span>
@@ -504,6 +513,7 @@ export function McpServersTab({
                   onMouseEnter={() => setHoverMcp(nameKey)}
                   onMouseLeave={() => setHoverMcp(null)}
                   onClick={() => onSelectMcp(rowKey)}
+                  {...clickableRowProps(() => onSelectMcp(rowKey))}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 11, minWidth: 0, flex: 1 }}>
                     <span className={`dot ${dotClass}`} title={`健康状态：${healthText}`} />

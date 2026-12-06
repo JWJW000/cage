@@ -9,6 +9,7 @@ import {
   Radar,
 } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
+import { clickableRowProps } from "../../lib/a11y";
 import type {
   CageMcpStatusOverview,
   GitDiffImpactReport,
@@ -497,7 +498,9 @@ export function MemoryGraphTab({
                             </div>
                           </div>
                           <button
+                            type="button"
                             className="btn ghost sm"
+                            aria-label="打开文件"
                             onClick={() => onOpenPath(`${detail.summary.path}/${n.path}`)}
                           >
                             <FolderOpen size={11} />
@@ -535,6 +538,7 @@ export function MemoryGraphTab({
                           key={rf.id}
                           className="list-row clickable"
                           onClick={() => handleSelectFactById(rf.id)}
+                          {...clickableRowProps(() => handleSelectFactById(rf.id))}
                         >
                           <div style={{ minWidth: 0, flex: 1 }}>
                             <div className="truncate" style={{ fontSize: 11.5, fontWeight: 500 }}>
@@ -596,15 +600,19 @@ export function MemoryGraphTab({
                     <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
                       {!detail.summary.is_global && (
                         <button
+                          type="button"
                           className="btn ghost sm"
                           title="追踪改动影响半径"
+                          aria-label="追踪改动影响半径"
                           onClick={() => handleRunImpact(g.path)}
                         >
                           <Radar size={11} />
                         </button>
                       )}
                       <button
+                        type="button"
                         className="btn ghost sm"
+                        aria-label="打开文件"
                         onClick={() => onOpenPath(`${detail.summary.path}/${g.path}`)}
                       >
                         <FolderOpen size={11} />
@@ -674,8 +682,10 @@ export function MemoryGraphTab({
                       </div>
                     </div>
                     <button
+                      type="button"
                       className="btn ghost sm"
                       style={{ flexShrink: 0 }}
+                      aria-label="打开文件"
                       onClick={() => onOpenPath(`${detail.summary.path}/${r.path}`)}
                     >
                       <FolderOpen size={11} />

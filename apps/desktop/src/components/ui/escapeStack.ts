@@ -19,7 +19,7 @@ const stack: EscapeEntry[] = [];
 let listenerAttached = false;
 
 function handleGlobalKeyDown(e: KeyboardEvent) {
-  if (e.key !== "Escape" || stack.length === 0) return;
+  if (e.isComposing || e.keyCode === 229 || e.key !== "Escape" || stack.length === 0) return;
   let bestIdx = -1;
   let bestPriority = -Infinity;
   for (let i = 0; i < stack.length; i++) {

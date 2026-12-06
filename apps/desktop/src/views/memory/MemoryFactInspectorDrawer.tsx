@@ -412,11 +412,13 @@ export function MemoryFactInspectorDrawer({
       activeFact.source_path,
       activeSuggested.old_token,
       effectiveNewToken
-    ).then((cands) => {
-      if (cancelled) return;
-      setSyncCandidates(cands);
-      setSelectedSyncKeys(new Set(cands.map((c) => `${c.path}:${c.line_number}`)));
-    });
+    )
+      .then((cands) => {
+        if (cancelled) return;
+        setSyncCandidates(cands);
+        setSelectedSyncKeys(new Set(cands.map((c) => `${c.path}:${c.line_number}`)));
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -482,6 +484,10 @@ export function MemoryFactInspectorDrawer({
                 className="icon-btn"
                 title="收起"
                 onClick={() => {
+                  analyzeSeqRef.current += 1;
+                  draftSeqRef.current += 1;
+                  setAnalyzingAi(false);
+                  setDraftingAi(false);
                   setAiAnalysis(null);
                   setAiReviewDraft(null);
                   setReviewRound(0);

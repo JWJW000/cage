@@ -863,7 +863,6 @@ fn phase23_loop_break_broadens_after_six_identical_host_failures_and_blocks_fifo
         "6 identical host failures must broaden to tool-wide brake blocking mutated 7th call"
     );
 
-    // Relay-only failures still must NOT escalate to tool-wide brake
     let relay_path = dir.join("relay-trace.jsonl");
     for _ in 0..6 {
         append_tool_trace_at(

@@ -436,12 +436,6 @@ pub struct BoundApprovalListener {
     _lock: Option<fs::File>,
 }
 
-impl BoundApprovalListener {
-    pub fn listener(&self) -> &UnixListener {
-        &self.listener
-    }
-}
-
 impl std::ops::Deref for BoundApprovalListener {
     type Target = UnixListener;
 

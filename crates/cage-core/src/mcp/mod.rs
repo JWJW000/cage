@@ -643,13 +643,8 @@ fn consume_toml_line_and_was_top_level(line: &str, in_ml_delim: &mut Option<&'st
     started_top_level
 }
 
-fn strip_toml_mcp_servers_prefix(inner: &str) -> Option<&str> {
-    let trimmed = inner.trim();
-    if let Some(rest) = trimmed.strip_prefix("mcp_servers") {
-        let rest = rest.trim_start();
-        return rest.strip_prefix('.').map(str::trim_start);
-    }
-    if let Some(quoted_end) = if let Some(inner_d) = trimmed.strip_prefix('"') {
+fn split_toml_quoted_head(s: &str) -> Option<(&str, &str)> {
+    let quoted_end = if let Some(inner_d) = s.strip_prefix('"') {
         let mut esc = false;
         inner_d.char_indices().find_map(|(i, c)| {
             if esc {
@@ -664,13 +659,21 @@ fn strip_toml_mcp_servers_prefix(inner: &str) -> Option<&str> {
                 None
             }
         })
-    } else if let Some(inner_s) = trimmed.strip_prefix('\'') {
+    } else if let Some(inner_s) = s.strip_prefix('\'') {
         inner_s.find('\'').map(|i| i + 2)
     } else {
         None
-    } {
-        let head = &trimmed[..quoted_end];
-        let tail = trimmed[quoted_end..].trim_start();
+    }?;
+    Some((&s[..quoted_end], s[quoted_end..].trim_start()))
+}
+
+fn strip_toml_mcp_servers_prefix(inner: &str) -> Option<&str> {
+    let trimmed = inner.trim();
+    if let Some(rest) = trimmed.strip_prefix("mcp_servers") {
+        let rest = rest.trim_start();
+        return rest.strip_prefix('.').map(str::trim_start);
+    }
+    if let Some((head, tail)) = split_toml_quoted_head(trimmed) {
         if toml_key_segment_matches(head, "mcp_servers") {
             return tail.strip_prefix('.').map(str::trim_start);
         }
@@ -689,28 +692,7 @@ pub(super) fn toml_section_matches_mcp(header_line: &str, server_name: &str) -> 
     if toml_key_segment_matches(rest, server_name) {
         return true;
     }
-    if let Some(quoted_end) = if let Some(inner_d) = rest.strip_prefix('"') {
-        let mut esc = false;
-        inner_d.char_indices().find_map(|(i, c)| {
-            if esc {
-                esc = false;
-                None
-            } else if c == '\\' {
-                esc = true;
-                None
-            } else if c == '"' {
-                Some(i + 2)
-            } else {
-                None
-            }
-        })
-    } else if let Some(inner_s) = rest.strip_prefix('\'') {
-        inner_s.find('\'').map(|i| i + 2)
-    } else {
-        None
-    } {
-        let head = &rest[..quoted_end];
-        let tail = rest[quoted_end..].trim_start();
+    if let Some((head, tail)) = split_toml_quoted_head(rest) {
         return tail.starts_with('.') && toml_key_segment_matches(head, server_name);
     }
     if let Some((head, _)) = rest.split_once('.') {
@@ -901,19 +883,23 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
     {
         tbl.insert("url".into(), toml::Value::String(url.to_string()));
     }
-    if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
-        let mut env_tbl = toml::map::Map::new();
-        for (k, v) in env_obj {
-            let str_val = match v {
+    let collect_string_map = |map: &serde_json::Map<String, Value>| -> toml::map::Map<String, toml::Value> {
+        let mut out = toml::map::Map::new();
+        for (k, v) in map {
+            let s = match v {
                 Value::String(s) => Some(s.clone()),
                 Value::Number(n) => Some(n.to_string()),
                 Value::Bool(b) => Some(b.to_string()),
                 _ => None,
             };
-            if let Some(s) = str_val {
-                env_tbl.insert(k.clone(), toml::Value::String(s));
+            if let Some(s) = s {
+                out.insert(k.clone(), toml::Value::String(s));
             }
         }
+        out
+    };
+    if let Some(env_obj) = obj.get("env").and_then(|v| v.as_object()) {
+        let env_tbl = collect_string_map(env_obj);
         if !env_tbl.is_empty() {
             tbl.insert("env".into(), toml::Value::Table(env_tbl));
         }
@@ -923,18 +909,7 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
         .or_else(|| obj.get("http_headers"))
         .and_then(|v| v.as_object())
     {
-        let mut hdr_tbl = toml::map::Map::new();
-        for (k, v) in hdr_obj {
-            let str_val = match v {
-                Value::String(s) => Some(s.clone()),
-                Value::Number(n) => Some(n.to_string()),
-                Value::Bool(b) => Some(b.to_string()),
-                _ => None,
-            };
-            if let Some(s) = str_val {
-                hdr_tbl.insert(k.clone(), toml::Value::String(s));
-            }
-        }
+        let hdr_tbl = collect_string_map(hdr_obj);
         if !hdr_tbl.is_empty() {
             tbl.insert("http_headers".into(), toml::Value::Table(hdr_tbl));
         }

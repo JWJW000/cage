@@ -449,7 +449,7 @@ fn is_trusted_executable_file(path: &Path) -> bool {
     true
 }
 
-pub(crate) fn resolve_trusted_pnpm_bin(canon_home: &Path) -> Option<PathBuf> {
+fn resolve_trusted_pnpm_bin(canon_home: &Path) -> Option<PathBuf> {
     let fixed_candidates = [
         PathBuf::from("/opt/homebrew/bin/pnpm"),
         PathBuf::from("/usr/local/bin/pnpm"),

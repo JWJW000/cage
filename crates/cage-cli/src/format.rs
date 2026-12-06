@@ -66,7 +66,7 @@ fn char_display_width(ch: char) -> usize {
 }
 
 fn str_display_width(s: &str) -> usize {
-    s.chars().map(char_display_width).sum()
+    ratatui::text::Span::raw(s).width()
 }
 
 fn truncate(s: &str, max_width: usize) -> String {

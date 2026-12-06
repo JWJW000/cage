@@ -245,7 +245,16 @@ struct GitignoreTargetCtx {
 }
 
 fn prepare_gitignore_target(raw_path: &str, default_fname: &str) -> Result<GitignoreTargetCtx> {
-    let p = PathBuf::from(raw_path);
+    let trimmed = raw_path.trim();
+    let p = if let Some(rest) = trimmed.strip_prefix("~/") {
+        dirs::home_dir()
+            .map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(trimmed))
+    } else if trimmed == "~" {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from(trimmed))
+    } else {
+        PathBuf::from(trimmed)
+    };
     let repo_dir = find_git_repo_root(&p).ok_or_else(|| {
         CageError::SafetyBlocked(format!(
             "Target directory is not a Git repository: {}",

@@ -36,7 +36,7 @@ pub(crate) static ACTIVE_ADMIN_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) const MAX_HOOK_WORKERS: usize = 48;
-pub(crate) const MAX_HOOK_CONNS_PER_PID: usize = 12;
+const MAX_HOOK_CONNS_PER_PID: usize = 12;
 pub(crate) const MAX_PENDING_REQUEST_WORKERS: usize = MAX_HOOK_WORKERS - 16;
 pub(crate) const MAX_REQUESTS_PER_PEER_PID: usize = 8;
 pub(crate) const MAX_ADMIN_WORKERS: usize = 16;
@@ -448,20 +448,40 @@ pub(crate) struct ApprovalWorkerGuard {
     hook_pid_bucket: Option<u32>,
 }
 
+fn release_pid_slot(map_cell: &OnceLock<Mutex<HashMap<u32, usize>>>, pid_bucket: u32) {
+    if let Some(map) = map_cell.get() {
+        if let Ok(mut guard) = map.lock() {
+            if let Some(c) = guard.get_mut(&pid_bucket) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    guard.remove(&pid_bucket);
+                }
+            }
+        }
+    }
+}
+
 impl ApprovalWorkerGuard {
     fn try_acquire(role: ApprovalSocketRole, peer_pid: Option<u32>) -> Option<Self> {
         let (counter, max_workers) = match role {
             ApprovalSocketRole::HookRequestOnly => (&ACTIVE_HOOK_WORKERS, MAX_HOOK_WORKERS),
             ApprovalSocketRole::OperatorAdmin => (&ACTIVE_ADMIN_WORKERS, MAX_ADMIN_WORKERS),
         };
+        let prev = counter.fetch_add(1, Ordering::SeqCst);
+        if prev >= max_workers {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
         let hook_pid_bucket = if role == ApprovalSocketRole::HookRequestOnly {
             let pid_bucket = peer_pid.unwrap_or(0);
             let map = ACTIVE_HOOK_CONNS_BY_PID.get_or_init(|| Mutex::new(HashMap::new()));
             let Ok(mut guard) = map.lock() else {
+                counter.fetch_sub(1, Ordering::SeqCst);
                 return None;
             };
             let count = guard.entry(pid_bucket).or_insert(0);
             if *count >= MAX_HOOK_CONNS_PER_PID {
+                counter.fetch_sub(1, Ordering::SeqCst);
                 return None;
             }
             *count += 1;
@@ -469,24 +489,6 @@ impl ApprovalWorkerGuard {
         } else {
             None
         };
-
-        let prev = counter.fetch_add(1, Ordering::SeqCst);
-        if prev >= max_workers {
-            counter.fetch_sub(1, Ordering::SeqCst);
-            if let Some(pid_bucket) = hook_pid_bucket {
-                if let Some(map) = ACTIVE_HOOK_CONNS_BY_PID.get() {
-                    if let Ok(mut guard) = map.lock() {
-                        if let Some(c) = guard.get_mut(&pid_bucket) {
-                            *c = c.saturating_sub(1);
-                            if *c == 0 {
-                                guard.remove(&pid_bucket);
-                            }
-                        }
-                    }
-                }
-            }
-            return None;
-        }
         Some(Self {
             role,
             hook_pid_bucket,
@@ -497,16 +499,7 @@ impl ApprovalWorkerGuard {
 impl Drop for ApprovalWorkerGuard {
     fn drop(&mut self) {
         if let Some(pid_bucket) = self.hook_pid_bucket {
-            if let Some(map) = ACTIVE_HOOK_CONNS_BY_PID.get() {
-                if let Ok(mut guard) = map.lock() {
-                    if let Some(c) = guard.get_mut(&pid_bucket) {
-                        *c = c.saturating_sub(1);
-                        if *c == 0 {
-                            guard.remove(&pid_bucket);
-                        }
-                    }
-                }
-            }
+            release_pid_slot(&ACTIVE_HOOK_CONNS_BY_PID, pid_bucket);
         }
         match self.role {
             ApprovalSocketRole::HookRequestOnly => {
@@ -548,16 +541,7 @@ impl RequestSlotGuard {
 
 impl Drop for RequestSlotGuard {
     fn drop(&mut self) {
-        if let Some(map) = ACTIVE_REQUESTS_BY_PID.get() {
-            if let Ok(mut guard) = map.lock() {
-                if let Some(c) = guard.get_mut(&self.pid_bucket) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 {
-                        guard.remove(&self.pid_bucket);
-                    }
-                }
-            }
-        }
+        release_pid_slot(&ACTIVE_REQUESTS_BY_PID, self.pid_bucket);
         ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -947,15 +931,10 @@ fn spawn_listener_loop(
                     let b = Arc::clone(&broker);
                     let h = app.clone();
                     let tok = admin_token.clone();
-                    if thread::Builder::new()
-                        .spawn(move || {
-                            let _guard = worker_guard;
-                            handle_approval_stream(stream, b, h, role, tok);
-                        })
-                        .is_err()
-                    {
-                        // `_guard` was moved into closure only on spawn; drop happens on closure drop
-                    }
+                    let _ = thread::Builder::new().spawn(move || {
+                        let _guard = worker_guard;
+                        handle_approval_stream(stream, b, h, role, tok);
+                    });
                 }
                 Err(_) => {
                     thread::sleep(Duration::from_millis(25));

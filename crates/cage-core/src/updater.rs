@@ -1042,7 +1042,6 @@ fn resolve_tar_components_through_symlinks(
     base: &[String],
     rel: &str,
     symlinks: &HashMap<Vec<String>, String>,
-    follow_final: bool,
     hops: &mut usize,
 ) -> Result<Vec<String>> {
     if rel.starts_with('/')
@@ -1054,9 +1053,7 @@ fn resolve_tar_components_through_symlinks(
         )));
     }
     let mut cur = base.to_vec();
-    let comps: Vec<Component<'_>> = Path::new(rel).components().collect();
-    let last_idx = comps.len().saturating_sub(1);
-    for (idx, comp) in comps.into_iter().enumerate() {
+    for comp in Path::new(rel).components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
@@ -1068,8 +1065,7 @@ fn resolve_tar_components_through_symlinks(
             }
             Component::Normal(seg) => {
                 cur.push(seg.to_string_lossy().into_owned());
-                let is_last = idx == last_idx;
-                if (!is_last || follow_final) && symlinks.contains_key(&cur) {
+                if symlinks.contains_key(&cur) {
                     *hops += 1;
                     if *hops > 32 {
                         return Err(CageError::SafetyBlocked(format!(
@@ -1082,7 +1078,6 @@ fn resolve_tar_components_through_symlinks(
                         &link_parent,
                         &target,
                         symlinks,
-                        true,
                         hops,
                     )?;
                 }
@@ -1106,7 +1101,7 @@ fn resolve_tar_member_parent(
     }
     let parent_rel = parts[..parts.len() - 1].join("/");
     let mut hops = 0usize;
-    resolve_tar_components_through_symlinks(&[], &parent_rel, symlinks, true, &mut hops)
+    resolve_tar_components_through_symlinks(&[], &parent_rel, symlinks, &mut hops)
 }
 
 fn audit_tar_listing_inner(
@@ -1184,7 +1179,6 @@ fn audit_tar_listing_inner(
                     &resolved_parent,
                     target,
                     &symlinks,
-                    true,
                     &mut hops,
                 )?;
                 symlinks.insert(resolved_link, target.to_string());
@@ -1200,7 +1194,7 @@ fn audit_tar_listing_inner(
     for (link_parts, target) in &symlinks {
         let parent = &link_parts[..link_parts.len().saturating_sub(1)];
         let mut hops = 0usize;
-        resolve_tar_components_through_symlinks(parent, target, &symlinks, true, &mut hops)?;
+        resolve_tar_components_through_symlinks(parent, target, &symlinks, &mut hops)?;
     }
 
     if entry_count == 0 {

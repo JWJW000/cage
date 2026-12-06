@@ -252,7 +252,6 @@ class TestTier5Phase23Hardening(IsolatedE2ETestCase):
             "init",
         )
 
-        # (a) 6 identical host failures broaden repeated_failure to tool-wide (catches mutated 7th call)
         cfg_dir = self.home / ".config/cage"
         cfg_dir.mkdir(parents=True, exist_ok=True)
         (cfg_dir / "config.json").write_text(
@@ -288,7 +287,6 @@ class TestTier5Phase23Hardening(IsolatedE2ETestCase):
         )
         self.assertIn("CAGE-LOOP-BREAK", rg.stdout + rg.stderr)
 
-        # (b) Memory sync with unclosed Markdown code fence is strictly idempotent
         s1 = self.cage(["memory", str(repo), "--sync-rules", "--json"])
         self.assertEqual(s1.returncode, 0, f"memory --sync-rules #1 failed: {s1.stdout} {s1.stderr}")
         claude_after_1 = (repo / "CLAUDE.md").read_text(encoding="utf-8")
@@ -300,7 +298,6 @@ class TestTier5Phase23Hardening(IsolatedE2ETestCase):
         claude_after_2 = (repo / "CLAUDE.md").read_text(encoding="utf-8")
         self.assertEqual(claude_after_1, claude_after_2, "Repeated sync with unclosed fence must be idempotent")
 
-        # (c) Codex TOML quoted [mcp_servers] disable + JSON sync respects _cage_disabled_mcpServers
         codex_dir = self.home / ".codex"
         codex_dir.mkdir(parents=True, exist_ok=True)
         codex_toml = codex_dir / "config.toml"
@@ -365,7 +362,6 @@ class TestTier5Phase23Hardening(IsolatedE2ETestCase):
             "mcp sync must not re-enable servers already disabled in _cage_disabled_mcpServers",
         )
 
-        # (d) Custom pricing scales builtin cache ratios proportionally when cache rates are omitted
         pr = self.cage(
             ["cost", "pricing", "set", "claude-sonnet-4-5", "--input", "0.6", "--output", "3.0", "--json"]
         )
@@ -382,7 +378,6 @@ class TestTier5Phase23Hardening(IsolatedE2ETestCase):
         with PreviewBrowserSession() as session:
             ctx, page = session.open_page("?demo=1", viewport={"width": 1280, "height": 820})
             try:
-                # 1. Memory Graph SVG <clipPath> IDs must be strictly unique
                 page.locator("button.nav-item", has_text="记忆").click()
                 graph_tab = page.locator("button", has_text="记忆图谱").first
                 graph_tab.wait_for(state="visible", timeout=5000)
@@ -398,7 +393,6 @@ class TestTier5Phase23Hardening(IsolatedE2ETestCase):
                     f"Duplicate SVG clipPath IDs found: {clip_ids}",
                 )
 
-                # 2. Guard sandbox pass_env visibility, profile reset, clear button & MacPopUpButton keyboard nav
                 page.locator("button.nav-item", has_text="护栏").click()
                 preset_btn = page.locator("button", has_text="日常开发").first
                 preset_btn.wait_for(state="visible", timeout=5000)

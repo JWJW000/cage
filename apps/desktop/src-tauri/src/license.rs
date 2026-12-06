@@ -573,7 +573,6 @@ mod tests {
         let loaded = load_license_from(&path);
         assert!(!loaded.active, "expired pro_eval license must become inactive");
 
-        // Missing grace window or active=true with plan="free" must deactivate
         eval.offline_grace_until = None;
         save_license_to(&path, &eval).unwrap();
         assert!(!load_license_from(&path).active, "missing offline_grace_until must deactivate");
@@ -583,11 +582,9 @@ mod tests {
         save_license_to(&path, &eval).unwrap();
         assert!(!load_license_from(&path).active, "active=true with plan=free must deactivate");
 
-        // Key length boundaries (chars, max 256)
         assert!(activate_license_at(Some(&path), "你好世界").is_err());
         assert!(activate_license_at(Some(&path), &"A".repeat(257)).is_err());
 
-        // Deactivate rejects symlink target instead of silently succeeding
         #[cfg(unix)]
         {
             let sym = dir.join("sym_license.json");

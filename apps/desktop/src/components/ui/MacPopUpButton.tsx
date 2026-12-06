@@ -20,9 +20,19 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
   const [alignRight, setAlignRight] = useState(false);
   const [maxMenuHeight, setMaxMenuHeight] = useState(260);
   const [highlightedIdx, setHighlightedIdx] = useState<number>(-1);
+  const highlightedIdxRef = useRef<number>(-1);
   const wrapRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  const selectedIdx = Math.max(
+    0,
+    options.findIndex((o) => o.value === value)
+  );
+  const updateHighlighted = (next: number) => {
+    highlightedIdxRef.current = next;
+    setHighlightedIdx(next);
+  };
 
   useLayoutEffect(() => {
     if (!open || !wrapRef.current) return;
@@ -34,12 +44,8 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
     const avail = shouldFlip ? spaceAbove : spaceBelow;
     setMaxMenuHeight(Math.max(110, Math.min(260, Math.floor(avail))));
     setAlignRight(rect.left + 260 > window.innerWidth - 12);
-    const initIdx = Math.max(
-      0,
-      options.findIndex((o) => o.value === value)
-    );
-    setHighlightedIdx(initIdx);
-  }, [open, options, value]);
+    updateHighlighted(selectedIdx);
+  }, [open, selectedIdx]);
 
   useEscapeLayer(open, ESCAPE_PRIORITY.POPUP, () => setOpen(false));
 
@@ -59,22 +65,18 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
       if (e.isComposing || e.keyCode === 229 || options.length === 0) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setHighlightedIdx((prev) => {
-          const base = prev >= 0 ? prev : Math.max(0, options.findIndex((o) => o.value === value));
-          return (base + 1) % options.length;
-        });
+        const base = highlightedIdxRef.current >= 0 ? highlightedIdxRef.current : selectedIdx;
+        updateHighlighted((base + 1) % options.length);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setHighlightedIdx((prev) => {
-          const base = prev >= 0 ? prev : Math.max(0, options.findIndex((o) => o.value === value));
-          return (base - 1 + options.length) % options.length;
-        });
+        const base = highlightedIdxRef.current >= 0 ? highlightedIdxRef.current : selectedIdx;
+        updateHighlighted((base - 1 + options.length) % options.length);
       } else if (e.key === "Home") {
         e.preventDefault();
-        setHighlightedIdx(0);
+        updateHighlighted(0);
       } else if (e.key === "End") {
         e.preventDefault();
-        setHighlightedIdx(options.length - 1);
+        updateHighlighted(options.length - 1);
       } else if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
         const activeEl = document.activeElement as HTMLElement | null;
@@ -86,9 +88,10 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
           activeEl.click();
           return;
         }
+        const curIdx = highlightedIdxRef.current;
         const picked =
-          highlightedIdx >= 0 && highlightedIdx < options.length
-            ? options[highlightedIdx]
+          curIdx >= 0 && curIdx < options.length
+            ? options[curIdx]
             : options.find((o) => o.value === value);
         if (picked && picked.value !== value) {
           onChange(picked.value);
@@ -105,7 +108,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
       window.removeEventListener("keydown", onNav);
       window.removeEventListener("resize", onResize);
     };
-  }, [highlightedIdx, open, onChange, options, value]);
+  }, [open, onChange, options, selectedIdx, value]);
 
   const current = options.find((o) => o.value === value)?.label ?? value;
 
@@ -144,7 +147,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
                   itemRefs.current[idx] = el;
                 }}
                 className={`popup-item${highlighted ? " highlighted" : ""}`}
-                onMouseEnter={() => setHighlightedIdx(idx)}
+                onMouseEnter={() => updateHighlighted(idx)}
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);

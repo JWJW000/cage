@@ -1700,7 +1700,6 @@ mod tests {
             client.flush().unwrap();
             thread::sleep(Duration::from_millis(80));
             assert_eq!(broker.list_pending().len(), 1);
-            // Send unexpected junk bytes while request is pending
             client.write_all(b"UNEXPECTED\n").unwrap();
             client.flush().unwrap();
             h.join().unwrap();

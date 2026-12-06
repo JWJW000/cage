@@ -1500,7 +1500,6 @@ fn phase21_opencode_legacy_session_message_sqlite_fallback() {
 #[test]
 fn phase23_cost_lenient_parsers_codex_cached_reset_proportional_cache_rates_and_future_waste_filter()
 {
-    // Proportional cache scaling when user overrides a known model's input price
     let (cr_scaled, cw_scaled) = default_cache_rates_for_pattern("claude-sonnet-4-5", 0.6);
     assert!(
         (cr_scaled - 0.06).abs() < 1e-6 && (cw_scaled - 0.75).abs() < 1e-6,
@@ -1511,7 +1510,6 @@ fn phase23_cost_lenient_parsers_codex_cached_reset_proportional_cache_rates_and_
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    // Codex cached_input_tokens reset + numeric timestamp + non-string cwd
     let codex_file = base.join("codex.jsonl");
     let now_ts = Utc::now().timestamp();
     let codex_lines = format!(
@@ -1537,11 +1535,9 @@ fn phase23_cost_lenient_parsers_codex_cached_reset_proportional_cache_rates_and_
     let mut codex_evs = Vec::new();
     parsers_cli::parse_codex_jsonl(&codex_file, &mut codex_evs);
     assert_eq!(codex_evs.len(), 2);
-    // Second event had tot_cached (300) < prev_total_cached (800) => cumulative reset => full 1200 (900 non-cached + 300 cached)
     assert_eq!(codex_evs[1].input_tokens, 900);
     assert_eq!(codex_evs[1].cache_read_tokens, 300);
 
-    // Claude JSONL with numeric timestamp and non-string sessionId must still parse usage
     let claude_file = base.join("claude.jsonl");
     let claude_line = serde_json::json!({
         "cwd": 12345,
@@ -1559,7 +1555,6 @@ fn phase23_cost_lenient_parsers_codex_cached_reset_proportional_cache_rates_and_
     assert_eq!(claude_evs.len(), 1);
     assert_eq!(claude_evs[0].input_tokens, 500);
 
-    // Future-dated event must be excluded from cache waste analysis
     let tomorrow = Local::now().date_naive() + Duration::days(2);
     let future_ev = UsageEvent {
         session_id: "s-future".into(),

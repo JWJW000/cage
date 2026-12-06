@@ -503,7 +503,6 @@
             "mcp_tool_rules deny:cage::get_god_nodes must block tool call, got {rule_err:?}"
         );
 
-        // Typed non-negative integer argument validation
         assert!(execute_tool(
             "get_god_nodes",
             &json!({ "project_path": root.display().to_string(), "limit": "ten" })

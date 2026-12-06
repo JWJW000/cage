@@ -625,42 +625,7 @@ pub(super) fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
-    let is_known = matches!(
-        name,
-        "list_projects"
-            | "get_architecture_map"
-            | "get_god_nodes"
-            | "trace_impact"
-            | "query_project_memory"
-            | "verify_project_memory"
-            | "analyze_git_diff_impact"
-            | "get_worktree_collisions"
-            | "search_past_sessions"
-            | "list_checkpoints"
-            | "get_tool_trace_summary"
-            | "analyze_context_diet"
-            | "get_repo_policy"
-            | "create_checkpoint"
-            | "diff_checkpoint"
-            | "run_pre_commit_gate"
-            | "get_session_handoff"
-            | "refresh_project_memory"
-            | "edit_project_memory_line"
-            | "remove_project_memory_line"
-            | "batch_fix_project_memory"
-            | "resolve_memory_conflict"
-            | "promote_project_memory"
-            | "curate_memory_candidates"
-            | "sync_project_rules"
-            | "manage_memory_state_and_undo"
-    );
-    if !is_known {
-        return None;
-    }
-    if let Err(err) = enforce_mcp_server_policy(name, args) {
-        return Some(Err(err));
-    }
-    match name {
+    let handler: fn(&str, &Value) -> Result<String> = match name {
         "list_projects"
         | "get_architecture_map"
         | "get_god_nodes"
@@ -669,7 +634,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
         | "verify_project_memory"
         | "analyze_git_diff_impact"
         | "get_worktree_collisions"
-        | "search_past_sessions" => Some(dispatch_read::execute(name, args)),
+        | "search_past_sessions" => dispatch_read::execute,
         "list_checkpoints"
         | "get_tool_trace_summary"
         | "analyze_context_diet"
@@ -677,7 +642,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
         | "create_checkpoint"
         | "diff_checkpoint"
         | "run_pre_commit_gate"
-        | "get_session_handoff" => Some(dispatch_ops::execute(name, args)),
+        | "get_session_handoff" => dispatch_ops::execute,
         "refresh_project_memory"
         | "edit_project_memory_line"
         | "remove_project_memory_line"
@@ -686,9 +651,13 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
         | "promote_project_memory"
         | "curate_memory_candidates"
         | "sync_project_rules"
-        | "manage_memory_state_and_undo" => Some(dispatch_memory::execute(name, args)),
-        _ => None,
+        | "manage_memory_state_and_undo" => dispatch_memory::execute,
+        _ => return None,
+    };
+    if let Err(err) = enforce_mcp_server_policy(name, args) {
+        return Some(Err(err));
     }
+    Some(handler(name, args))
 }
 
 pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {

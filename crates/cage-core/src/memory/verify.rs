@@ -467,38 +467,53 @@ pub(super) fn evaluate_fact_grounding(
 }
 
 pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
-    // Strip EXACT "./" prefix only (never strip leading "." from `.github/` or `.cursor/`!)
     let norm = candidate
         .strip_prefix("./")
         .unwrap_or(candidate)
         .trim_end_matches('/');
+    if norm.is_empty()
+        || Path::new(norm)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return false;
+    }
     if truth.rel_paths.contains(norm) || truth.basenames.contains(norm) {
         return true;
     }
+    let slash_norm = format!("/{norm}");
     if truth
         .rel_paths
         .iter()
-        .any(|p| p.ends_with(&format!("/{norm}")) || p == norm)
+        .any(|p| p.ends_with(&slash_norm) || p == norm)
     {
         return true;
     }
-    // Direct filesystem check prevents ANY walker depth/cap/hidden-folder false positive!
-    // Also check common extensionless module targets (e.g. `db/schema` -> `db/schema.ts` / `db/schema/index.ts`)
     let suffixes = ["", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".vue", "/index.ts", "/index.js"];
     for sfx in suffixes {
         let cand_rel = format!("{norm}{sfx}");
-        if truth.rel_paths.contains(&cand_rel)
-            || truth.rel_paths.iter().any(|p| p.ends_with(&format!("/{cand_rel}")))
-        {
-            return true;
-        }
-        if let Some(ref root) = truth.root {
-            if root.join(&cand_rel).exists() {
+        if !sfx.is_empty() {
+            let slash_cand = format!("/{cand_rel}");
+            if truth.rel_paths.contains(&cand_rel)
+                || truth.rel_paths.iter().any(|p| p.ends_with(&slash_cand))
+            {
                 return true;
             }
-            for sub in ["frontend", "backend", "apps/desktop", "apps/web", "apps/admin", "apps/site", "src-tauri", "core"] {
-                if root.join(sub).join(&cand_rel).exists() {
+        }
+        if let Some(ref root) = truth.root {
+            if let Ok(canon_root) = std::fs::canonicalize(root) {
+                let check_confined = |p: std::path::PathBuf| {
+                    std::fs::canonicalize(&p)
+                        .map(|c| c.starts_with(&canon_root))
+                        .unwrap_or(false)
+                };
+                if check_confined(root.join(&cand_rel)) {
                     return true;
+                }
+                for sub in ["frontend", "backend", "apps/desktop", "apps/web", "apps/admin", "apps/site", "src-tauri", "core"] {
+                    if check_confined(root.join(sub).join(&cand_rel)) {
+                        return true;
+                    }
                 }
             }
         }
@@ -508,7 +523,6 @@ pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
 
 pub(super) fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_like: bool) -> bool {
     let t = s.trim();
-    // Only verify concrete repo-relative paths containing `/` (bare filenames are usually runtime data, endpoints, or remote scripts)
     if !t.contains('/')
         || t.is_empty()
         || t.len() > 120
@@ -529,6 +543,9 @@ pub(super) fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_lik
         || t.contains("example")
         || t.contains("foo/")
         || t.contains("path/to")
+        || Path::new(t)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return false;
     }
@@ -642,13 +659,14 @@ pub(super) fn contains_keyword_bounded(haystack_lc: &str, kw: &str) -> bool {
     while let Some(rel) = haystack_lc[start..].find(kw) {
         let pos = start + rel;
         let end = pos + kw_bytes.len();
+        let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/');
         let left_ok = if kw_bytes[0].is_ascii_alphanumeric() {
-            pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric()
+            pos == 0 || !is_word_byte(bytes[pos - 1])
         } else {
             true
         };
         let right_ok = if kw_bytes[kw_bytes.len() - 1].is_ascii_alphanumeric() {
-            end >= bytes.len() || !bytes[end].is_ascii_alphanumeric()
+            end >= bytes.len() || !is_word_byte(bytes[end])
         } else {
             true
         };
@@ -686,7 +704,7 @@ pub(super) fn detect_cross_doc_conflicts(
     let is_hybrid_pm = package_managers.len() > 1;
     let topic_pairs: &[(&str, &[&str], &[&str], &str)] = &[
         ("包管理器约定", &["pnpm"], &["npm install", "npm run", "yarn "], "一份记忆指定 pnpm，另一份提及 npm/yarn"),
-        ("数据库选型", &["postgresql", "postgres"], &["sqlite", "mongodb"], "不同记忆文档对主数据库选型描述不一致"),
+        ("数据库选型", &["postgresql", "postgres"], &["sqlite", "sqlite3", "mongodb"], "不同记忆文档对主数据库选型描述不一致"),
         ("代理网络策略", &["直连优先", "不使用代理", "noproxy"], &["全局代理", "强制走代理", "开启 tun"], "不同文档对直连与代理策略存在冲突"),
     ];
 

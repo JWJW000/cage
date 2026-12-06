@@ -288,7 +288,8 @@ fn read_hook_file_nofollow(hook_path: &Path) -> Result<Option<String>> {
 /// Ensure an existing hook file uses a POSIX shell shebang (or has no shebang) before splicing
 /// shell snippets into it, so Python `pre-commit`, Node, or Ruby hooks are never corrupted.
 fn ensure_posix_shell_hook(existing: &str, hook_path: &Path) -> Result<()> {
-    let Some(first_line) = existing.lines().next() else {
+    let cleaned_bom = existing.trim_start_matches('\u{FEFF}');
+    let Some(first_line) = cleaned_bom.lines().next() else {
         return Ok(());
     };
     let Some(shebang_body) = first_line.strip_prefix("#!") else {
@@ -417,9 +418,21 @@ pub(super) fn strip_marker_block(raw: &str, start_marker: &str, end_marker: &str
     out.join("\n")
 }
 
-/// Insert `block` immediately after a leading `#!...` shebang line (or create `#!/bin/sh` if absent)
-/// so Cage's `pre-commit` gate always executes BEFORE user hooks that end with `exec` or `exit`.
+fn has_unclosed_marker(raw: &str, start_marker: &str, end_marker: &str) -> bool {
+    let mut inside = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if !inside && t == start_marker {
+            inside = true;
+        } else if inside && t == end_marker {
+            inside = false;
+        }
+    }
+    inside
+}
+
 fn prepend_block_after_shebang(cleaned: &str, block: &str) -> String {
+    let cleaned = cleaned.trim_start_matches('\u{FEFF}');
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return format!("#!/bin/sh\n\n{block}\n");
@@ -527,21 +540,20 @@ pub fn install_memory_git_hook(
         });
     }
 
-    fs::create_dir_all(&hooks_dir)?;
+    if has_unclosed_marker(&existing, HOOK_START_MARKER, HOOK_END_MARKER) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：现有 post-commit 钩子包含未闭合的 Cage 标记，拒绝修改以防误删用户脚本：{}",
+            hook_path.display()
+        )));
+    }
+    crate::system::ensure_non_symlink_parent_dirs(&hook_path)?;
     let cleaned = strip_cage_hook_block(&existing);
-    let base = if cleaned.trim().is_empty() {
-        "#!/bin/sh".to_string()
-    } else {
-        cleaned.trim_end().to_string()
-    };
 
     let q_bin = shell_quote_single(&cli_bin);
-    // Resolve REPO_ROOT dynamically at hook runtime so shared hooks across linked Git worktrees
-    // always target the active worktree rather than hardcoding the main repo path.
     let block = format!(
-        "{HOOK_START_MARKER}\nREPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\nif [ -x {q_bin} ]; then\n  {q_bin} memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nelif command -v cage >/dev/null 2>&1; then\n  cage memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nfi\n{HOOK_END_MARKER}"
+        "{HOOK_START_MARKER}\n_CAGE_REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\nif [ -x {q_bin} ]; then\n  {q_bin} memory \"$_CAGE_REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nelif command -v cage >/dev/null 2>&1; then\n  cage memory \"$_CAGE_REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &\nfi\nunset _CAGE_REPO_ROOT\n{HOOK_END_MARKER}"
     );
-    let next = format!("{base}\n\n{block}\n");
+    let next = prepend_block_after_shebang(&cleaned, &block);
     atomic_write_executable_hook(&hook_path, &next)?;
 
     Ok(MemoryGitHookResult {
@@ -680,7 +692,13 @@ pub fn install_pre_commit_git_hook(
         });
     }
 
-    fs::create_dir_all(&hooks_dir)?;
+    if has_unclosed_marker(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：现有 pre-commit 钩子包含未闭合的 Cage 标记，拒绝修改以防误删用户脚本：{}",
+            hook_path.display()
+        )));
+    }
+    crate::system::ensure_non_symlink_parent_dirs(&hook_path)?;
     let cleaned = strip_marker_block(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER);
 
     let q_bin = shell_quote_single(&cli_bin);
@@ -690,7 +708,7 @@ pub fn install_pre_commit_git_hook(
         ""
     };
     let block = format!(
-        "{PRE_COMMIT_START_MARKER}\nif [ \"${{CAGE_SKIP_HOOK:-0}}\" != \"1\" ]; then\n  REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n  if [ -x {q_bin} ]; then\n    {q_bin} gate pre-commit --path \"$REPO_ROOT\"{mem_flag} || exit $?\n  elif command -v cage >/dev/null 2>&1; then\n    cage gate pre-commit --path \"$REPO_ROOT\"{mem_flag} || exit $?\n  fi\nfi\n{PRE_COMMIT_END_MARKER}"
+        "{PRE_COMMIT_START_MARKER}\nif [ \"${{CAGE_SKIP_HOOK:-0}}\" != \"1\" ]; then\n  _CAGE_REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\"\n  if [ -x {q_bin} ]; then\n    {q_bin} gate pre-commit --path \"$_CAGE_REPO_ROOT\"{mem_flag} || exit $?\n  elif command -v cage >/dev/null 2>&1; then\n    cage gate pre-commit --path \"$_CAGE_REPO_ROOT\"{mem_flag} || exit $?\n  fi\n  unset _CAGE_REPO_ROOT\nfi\n{PRE_COMMIT_END_MARKER}"
     );
     let next = prepend_block_after_shebang(&cleaned, &block);
     atomic_write_executable_hook(&hook_path, &next)?;

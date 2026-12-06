@@ -16,7 +16,6 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use walkdir::WalkDir;
 
 pub(crate) fn discover_project_roots(extra_dirs: &[PathBuf]) -> Vec<PathBuf> {
@@ -450,7 +449,7 @@ pub(crate) fn collect_repo_rel_paths(root: &Path) -> HashSet<String> {
     build_repo_truth_with_options(root, root.join(".git").exists(), false).rel_paths
 }
 
-fn build_repo_truth_with_options(
+pub(super) fn build_repo_truth_with_options(
     root: &Path,
     is_git: bool,
     include_detail_git: bool,
@@ -486,12 +485,8 @@ fn build_repo_truth_with_options(
     let (ls_files_out, git_activity, renamed_paths) = if is_git {
         std::thread::scope(|s| {
             let h_ls = s.spawn(|| {
-                Command::new("git")
-                    .current_dir(root)
+                crate::system::safe_git_cmd(root)
                     .args([
-                        "--no-optional-locks",
-                        "-c",
-                        "core.fsmonitor=false",
                         "ls-files",
                         "--cached",
                         "--others",
@@ -754,16 +749,8 @@ fn sample_git_activity(
                     }
                 }
             }
-            Command::new("git")
-                .current_dir(root)
-                .args([
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
-                    "rev-parse",
-                    "--abbrev-ref",
-                    "HEAD",
-                ])
+            crate::system::safe_git_cmd(root)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
                 .output()
                 .ok()
                 .filter(|o| o.status.success())
@@ -771,12 +758,8 @@ fn sample_git_activity(
                 .filter(|s| !s.is_empty())
         });
         let h_log = s.spawn(|| {
-            Command::new("git")
-                .current_dir(root)
+            crate::system::safe_git_cmd(root)
                 .args([
-                    "--no-optional-locks",
-                    "-c",
-                    "core.fsmonitor=false",
                     "log",
                     "-n",
                     "12",

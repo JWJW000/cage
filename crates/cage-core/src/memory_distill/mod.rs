@@ -25,6 +25,8 @@ pub struct MemoryCandidate {
     pub evidence_excerpt: String,
     /// "high" | "medium"
     pub confidence: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +60,9 @@ pub(super) struct CandidateStateStore {
     /// Recently harvested candidate_id -> suggested_line (allows CLI `--approve <id>` on AI candidates)
     #[serde(default)]
     cached_lines: HashMap<String, String>,
+    /// AI-synthesized candidate_id -> underlying deterministic source candidate IDs (prevents resurrection)
+    #[serde(default)]
+    source_links: HashMap<String, Vec<String>>,
 }
 
 pub(super) fn state_store_path() -> Option<PathBuf> {
@@ -65,10 +70,30 @@ pub(super) fn state_store_path() -> Option<PathBuf> {
 }
 
 pub(super) fn load_state_in(path: &Path) -> CandidateStateStore {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str::<CandidateStateStore>(&t).ok())
-        .unwrap_or_default()
+    load_state_strict_in(path).unwrap_or_default()
+}
+
+pub(super) fn load_state_strict_in(path: &Path) -> Result<CandidateStateStore> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝读取符号链接或非常规候选状态文件：{}",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(CandidateStateStore::default());
+        }
+        Err(e) => return Err(CageError::Io(e)),
+    }
+    let raw = crate::system::read_file_capped_nofollow(path, 4 * 1024 * 1024).ok_or_else(|| {
+        CageError::Command(format!("无法读取候选状态文件或超出上限：{}", path.display()))
+    })?;
+    serde_json::from_str::<CandidateStateStore>(&raw).map_err(|e| {
+        CageError::Command(format!("候选状态文件 JSON 损坏，已中止写入以防覆盖：{e}"))
+    })
 }
 
 pub(super) fn save_state_in(path: &Path, store: &CandidateStateStore) -> Result<()> {
@@ -92,23 +117,25 @@ pub(super) fn persist_harvested_candidates_in(path: &Path, candidates: &[MemoryC
         return;
     }
     let _ = with_state_file_lock(path, || {
-        let mut store = load_state_in(path);
+        let mut store = load_state_strict_in(path)?;
         let mut keep_keys: HashSet<String> = HashSet::new();
         for c in candidates {
-            // Respect decisions made concurrently (e.g. while an AI harvest was in-flight).
             if store.decisions.contains_key(&c.id) {
                 continue;
             }
             store
                 .cached_lines
                 .insert(c.id.clone(), c.suggested_line.clone());
+            if !c.source_ids.is_empty() {
+                store
+                    .source_links
+                    .insert(c.id.clone(), c.source_ids.clone());
+            }
             keep_keys.insert(c.id.clone());
         }
-        // Remove any cached entries that already have a final decision.
         store
             .cached_lines
-            .retain(|k, _| !store.decisions.contains_key(k));
-        // Bounded eviction: trim only excess oldest-ordered non-current entries instead of wiping all other projects!
+            .retain(|k, _| store.decisions.get(k).map(String::as_str) != Some("approved"));
         if store.cached_lines.len() > 256 {
             let excess = store.cached_lines.len() - 256;
             let mut evictable: Vec<String> = store
@@ -120,6 +147,19 @@ pub(super) fn persist_harvested_candidates_in(path: &Path, candidates: &[MemoryC
             evictable.sort();
             for k in evictable.into_iter().take(excess) {
                 store.cached_lines.remove(&k);
+            }
+        }
+        if store.source_links.len() > 512 {
+            let excess = store.source_links.len() - 512;
+            let mut evictable: Vec<String> = store
+                .source_links
+                .keys()
+                .filter(|k| !keep_keys.contains(*k) && !store.decisions.contains_key(*k))
+                .cloned()
+                .collect();
+            evictable.sort();
+            for k in evictable.into_iter().take(excess) {
+                store.source_links.remove(&k);
             }
         }
         save_state_in(path, &store)

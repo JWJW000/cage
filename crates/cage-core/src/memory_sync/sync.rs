@@ -115,10 +115,15 @@ fn strip_existing_sync_markers(raw: &str) -> String {
     out.join("\n").trim().to_string()
 }
 
-fn build_managed_block(canonical_rel: &str, canonical_body: &str) -> String {
+fn build_managed_block(canonical_rel: &str, canonical_body: &str, eol: &str) -> String {
     let clean_body = strip_existing_sync_markers(canonical_body);
+    let body_with_eol = if eol == "\r\n" {
+        clean_body.replace('\n', "\r\n")
+    } else {
+        clean_body
+    };
     format!(
-        "<!-- CAGE:SYNC:START source=\"{canonical_rel}\" -->\n{clean_body}\n{SYNC_END_MARKER}"
+        "<!-- CAGE:SYNC:START source=\"{canonical_rel}\" -->{eol}{body_with_eol}{eol}{SYNC_END_MARKER}"
     )
 }
 
@@ -173,14 +178,17 @@ pub(super) fn render_synced_target_content(
     canonical_body: &str,
     is_cursor_mdc: bool,
 ) -> String {
-    let block = build_managed_block(canonical_rel, canonical_body);
+    let eol = existing
+        .map(crate::memory_fix::detect_line_ending)
+        .unwrap_or("\n");
+    let block = build_managed_block(canonical_rel, canonical_body, eol);
     let render_fresh = || {
         if is_cursor_mdc {
             format!(
-                "---\ndescription: Synced project rules from {canonical_rel}\nalwaysApply: true\n---\n\n{block}\n"
+                "---{eol}description: Synced project rules from {canonical_rel}{eol}alwaysApply: true{eol}---{eol}{eol}{block}{eol}"
             )
         } else {
-            format!("{block}\n")
+            format!("{block}{eol}")
         }
     };
     match existing {
@@ -192,7 +200,7 @@ pub(super) fn render_synced_target_content(
                 out.push_str(&block);
                 out.push_str(&old[end_idx..]);
                 if !out.ends_with('\n') {
-                    out.push('\n');
+                    out.push_str(eol);
                 }
                 return out;
             }
@@ -200,9 +208,10 @@ pub(super) fn render_synced_target_content(
                 render_fresh()
             } else {
                 let mut out = old.trim_end().to_string();
-                out.push_str("\n\n");
+                out.push_str(eol);
+                out.push_str(eol);
                 out.push_str(&block);
-                out.push('\n');
+                out.push_str(eol);
                 out
             }
         }
@@ -378,8 +387,18 @@ pub(super) fn apply_canonical_rule_sync_in(
 
         let mut backups: Vec<crate::memory_fix::MemoryUndoFileRecord> = Vec::new();
         for (seq, (full, orig_raw, next, _)) in staged.iter().enumerate() {
-            let mut bak =
-                create_file_backup_from_content(bak_dir, full, seq, orig_raw.as_deref())?;
+            let mut bak = match create_file_backup_from_content(
+                bak_dir,
+                full,
+                seq,
+                orig_raw.as_deref(),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    rollback_staged_writes_and_cleanup(&backups, None);
+                    return Err(err);
+                }
+            };
             if let Err(err) = atomic_write_text(full, next) {
                 rollback_staged_writes_and_cleanup(&backups, Some(&bak));
                 return Err(err);
@@ -393,14 +412,20 @@ pub(super) fn apply_canonical_rule_sync_in(
             "从 {canonical_rel} 同步规则至 {}",
             target_labels.join(" · ")
         );
-        let undo_id = record_undo_entry_unlocked_in(
+        let undo_id = match record_undo_entry_unlocked_in(
             bak_dir,
             project_path,
             "sync_rules",
             summary,
-            backups,
+            backups.clone(),
             None,
-        )?;
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                rollback_staged_writes_and_cleanup(&backups, None);
+                return Err(err);
+            }
+        };
 
         Ok(MemoryMutationResult {
             ok: true,

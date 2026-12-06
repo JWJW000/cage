@@ -76,25 +76,32 @@ fn build_fact_context_summary(
         .as_deref()
         .unwrap_or("未知");
 
+    let untrusted_payload = crate::system::sanitize_xml_tag_delimiters(
+        &format!(
+            "来源文档: {} (可写: {}, 更新时间: {})\n类别: {} | 已置顶保护: {}\n当前状态: {}\n告警依据: {}\n路径核验: {}\n{}\n\n原文档上下文:\n{}\n\n目标原文行:\n{}",
+            fact.source_label,
+            fact.editable,
+            doc_updated,
+            fact.category,
+            fact.pinned,
+            fact.status,
+            fact.evidence,
+            ref_paths_str,
+            missing_hint,
+            ctx_block,
+            original_line
+        ),
+        "untrusted_memory_context",
+    );
     crate::guard::redact_secrets_in_text(&format!(
-        "项目: {}\n技术栈: {:?}\n真实包管理器: {:?}\n顶层目录: {:?}\n近期活跃目录: {:?}\n仓库最新提交时间: {}\n\n<untrusted_memory_context>\n来源文档: {} (可写: {}, 更新时间: {})\n类别: {} | 已置顶保护: {}\n当前状态: {}\n告警依据: {}\n路径核验: {}\n{}\n\n原文档上下文:\n{}\n\n目标原文行:\n{}\n</untrusted_memory_context>",
+        "项目: {}\n技术栈: {:?}\n真实包管理器: {:?}\n顶层目录: {:?}\n近期活跃目录: {:?}\n仓库最新提交时间: {}\n\n<untrusted_memory_context>\n{}\n</untrusted_memory_context>",
         detail.summary.name,
         detail.truth_anchor.tech_stack,
         detail.truth_anchor.package_manager,
         detail.truth_anchor.top_dirs,
         detail.truth_anchor.recent_hot_dirs,
         last_commit,
-        fact.source_label,
-        fact.editable,
-        doc_updated,
-        fact.category,
-        fact.pinned,
-        fact.status,
-        fact.evidence,
-        ref_paths_str,
-        missing_hint,
-        ctx_block,
-        original_line
+        untrusted_payload
     ))
 }
 
@@ -512,14 +519,20 @@ pub(super) fn promote_memory_to_doc_in(
         }
         bak_rec.post_sha256 = Some(sha256_text(&next_content));
         let summary = format!("沉淀关键记忆至 {clean_rel}");
-        let undo_id = undo::record_undo_entry_unlocked_in(
+        let undo_id = match undo::record_undo_entry_unlocked_in(
             bak_dir,
             project_path,
             "promote",
             summary,
-            vec![bak_rec],
+            vec![bak_rec.clone()],
             None,
-        )?;
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                undo::rollback_staged_writes_and_cleanup(&[bak_rec], None);
+                return Err(err);
+            }
+        };
         Ok(MemoryMutationResult {
             ok: true,
             dry_run: false,
@@ -676,8 +689,18 @@ pub(crate) fn promote_candidate_with_optional_sync_in(
 
         let mut backups: Vec<MemoryUndoFileRecord> = Vec::new();
         for (seq, (p, orig_raw, content, _)) in staged.iter().enumerate() {
-            let mut bak_rec =
-                undo::create_file_backup_from_content(bak_dir, p, seq, orig_raw.as_deref())?;
+            let mut bak_rec = match undo::create_file_backup_from_content(
+                bak_dir,
+                p,
+                seq,
+                orig_raw.as_deref(),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    undo::rollback_staged_writes_and_cleanup(&backups, None);
+                    return Err(err);
+                }
+            };
             if let Err(err) = atomic_write_text(p, content) {
                 undo::rollback_staged_writes_and_cleanup(&backups, Some(&bak_rec));
                 return Err(err);
@@ -694,14 +717,20 @@ pub(crate) fn promote_candidate_with_optional_sync_in(
         } else {
             format!("批准候选记忆写入 {clean_rel}")
         };
-        let undo_id = undo::record_undo_entry_unlocked_in(
+        let undo_id = match undo::record_undo_entry_unlocked_in(
             bak_dir,
             project_path,
             "approve_candidate",
             summary,
-            backups,
+            backups.clone(),
             Some(candidate_id.to_string()),
-        )?;
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                undo::rollback_staged_writes_and_cleanup(&backups, None);
+                return Err(err);
+            }
+        };
 
         Ok(MemoryMutationResult {
             ok: true,

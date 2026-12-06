@@ -5,14 +5,29 @@ pub(crate) fn history_file_in(bak_dir: &Path) -> PathBuf {
 }
 
 fn load_all_history_in(bak_dir: &Path) -> Vec<MemoryUndoEntry> {
+    load_all_history_strict_in(bak_dir).unwrap_or_default()
+}
+
+fn load_all_history_strict_in(bak_dir: &Path) -> Result<Vec<MemoryUndoEntry>> {
     let p = history_file_in(bak_dir);
-    if !p.exists() {
-        return Vec::new();
+    match fs::symlink_metadata(&p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝读取符号链接或非常规撤销账本：{}",
+                    p.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(CageError::Io(e)),
     }
-    fs::read_to_string(&p)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Vec<MemoryUndoEntry>>(&t).ok())
-        .unwrap_or_default()
+    let raw = crate::system::read_file_capped_nofollow(&p, 8 * 1024 * 1024).ok_or_else(|| {
+        CageError::Command(format!("无法读取撤销账本或超出上限：{}", p.display()))
+    })?;
+    serde_json::from_str::<Vec<MemoryUndoEntry>>(&raw).map_err(|e| {
+        CageError::Command(format!("撤销账本 history.json 损坏，已中止写入以防覆盖：{e}"))
+    })
 }
 
 fn retain_bounded_history(entries: &[MemoryUndoEntry]) -> (Vec<MemoryUndoEntry>, Vec<String>) {
@@ -112,7 +127,7 @@ pub(crate) fn record_undo_entry_unlocked_in(
         "undo-{:016x}",
         fnv1a(&format!("{norm_proj}:{action_kind}:{stamp}:{seq}"))
     );
-    let mut history = load_all_history_in(bak_dir);
+    let mut history = load_all_history_strict_in(bak_dir)?;
     history.push(MemoryUndoEntry {
         id: id.clone(),
         project_path: norm_proj,
@@ -280,7 +295,7 @@ pub fn preview_undo_memory_edit_checked(undo_id: &str, force: bool) -> Result<Me
     let bak_dir = backup_base_dir()?;
     let hist_path = history_file_in(&bak_dir);
     with_state_file_lock(&hist_path, || {
-        let history = load_all_history_in(&bak_dir);
+        let history = load_all_history_strict_in(&bak_dir)?;
         let Some(entry) = history.iter().find(|e| e.id == undo_id) else {
             return Err(CageError::NotFound("未找到对应的撤销记录".into()));
         };
@@ -305,7 +320,7 @@ pub(crate) fn undo_memory_edit_checked_in(
 ) -> Result<MemoryMutationResult> {
     let hist_path = history_file_in(bak_dir);
     let (entry, restored_files, pre_undo_snapshots) = with_state_file_lock(&hist_path, || {
-        let mut history = load_all_history_in(bak_dir);
+        let mut history = load_all_history_strict_in(bak_dir)?;
         let Some(pos) = history.iter().position(|e| e.id == undo_id) else {
             return Err(CageError::NotFound("未找到对应的撤销记录".into()));
         };
@@ -362,7 +377,16 @@ pub(crate) fn undo_memory_edit_checked_in(
         }
 
         history[pos].undone = true;
-        save_all_history_in(bak_dir, &history)?;
+        if let Err(err) = save_all_history_in(bak_dir, &history) {
+            for (prev_target, prev_body) in rollback_log.into_iter().rev() {
+                if let Some(body) = prev_body {
+                    let _ = atomic_write_text(&prev_target, &body);
+                } else {
+                    let _ = fs::remove_file(&prev_target);
+                }
+            }
+            return Err(err);
+        }
         Ok((entry, restored_files, pre_snapshots))
     })?;
 
@@ -511,21 +535,30 @@ pub(crate) fn remove_memory_line_checked_in(
 
         lines.remove(line_number - 1);
         let mut next_content = lines.join(eol);
-        if raw.ends_with('\n') && !next_content.is_empty() {
+        if raw.ends_with('\n') && !lines.is_empty() {
             next_content.push_str(eol);
         }
-        atomic_write_text(&path, &next_content)?;
+        if let Err(err) = atomic_write_text(&path, &next_content) {
+            rollback_staged_writes_and_cleanup(&[], Some(&bak_rec));
+            return Err(err);
+        }
         bak_rec.post_sha256 = Some(sha256_text(&next_content));
         let backup_path_str = bak_rec.backup_path.clone();
 
-        let undo_id = record_undo_entry_unlocked_in(
+        let undo_id = match record_undo_entry_unlocked_in(
             bak_dir,
             &proj_root,
             "delete",
             format!("删除 {orig_fname} 第 {line_number} 行"),
-            vec![bak_rec],
+            vec![bak_rec.clone()],
             None,
-        )?;
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                rollback_staged_writes_and_cleanup(&[bak_rec], None);
+                return Err(err);
+            }
+        };
         Ok(crate::memory::MemoryLineEditResult {
             path: source_path.into(),
             line_number,

@@ -379,5 +379,50 @@ fn phase13_blocks_forged_worktree_commondir_and_handles_nested_tilde_fence() {
     );
     assert_eq!(rendered.matches("CAGE:SYNC:START").count(), 1);
 
+    let crlf_existing =
+        "# Header\r\n<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->\r\nold\r\n<!-- CAGE:SYNC:END -->\r\nFooter\r\n";
+    let crlf_rendered =
+        render_synced_target_content(Some(crlf_existing), "AGENTS.md", "line1\nline2", false);
+    assert!(
+        !crlf_rendered.replace("\r\n", "").contains('\n'),
+        "CRLF sync output must not contain stray bare LF:\n{crlf_rendered:?}"
+    );
+
+    let bom_py_repo = base.join("bom_py_repo");
+    fs::create_dir_all(&bom_py_repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&bom_py_repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        bom_py_repo.join(".git/hooks/pre-commit"),
+        "\u{FEFF}#!/usr/bin/env python3\nprint('hi')\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        install_pre_commit_git_hook(bom_py_repo.to_str().unwrap(), false, false),
+        Err(CageError::SafetyBlocked(_))
+    ));
+
+    let unclosed_repo = base.join("unclosed_hook_repo");
+    fs::create_dir_all(&unclosed_repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .current_dir(&unclosed_repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(
+        unclosed_repo.join(".git/hooks/post-commit"),
+        "#!/bin/sh\n# CAGE-MEMORY-HOOK-START\necho custom\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        install_memory_git_hook(unclosed_repo.to_str().unwrap(), false),
+        Err(CageError::SafetyBlocked(_))
+    ));
+
     let _ = fs::remove_dir_all(&base);
 }

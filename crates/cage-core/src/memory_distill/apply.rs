@@ -91,7 +91,7 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
     } = *req;
     // Delete-resurrection fence (FM-5): refuse silently approving an already-dismissed candidate.
     let prior_decision = with_state_file_lock(state_path, || {
-        let store = load_state_in(state_path);
+        let store = load_state_strict_in(state_path)?;
         Ok(store.decisions.get(candidate_id).cloned())
     })?;
     if prior_decision.as_deref() == Some("dismissed") {
@@ -111,18 +111,32 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
     )?;
 
     if !dry_run {
-        let concurrently_dismissed = with_state_file_lock(state_path, || {
-            let mut store = load_state_in(state_path);
+        let persist_res = with_state_file_lock(state_path, || {
+            let mut store = load_state_strict_in(state_path)?;
             if store.decisions.get(candidate_id).map(String::as_str) == Some("dismissed") {
                 return Ok(true);
             }
             store
                 .decisions
                 .insert(candidate_id.to_string(), "approved".into());
+            if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
+                for sid in src_ids {
+                    store.decisions.insert(sid, "approved".into());
+                }
+            }
             store.cached_lines.remove(candidate_id);
             save_state_in(state_path, &store)?;
             Ok(false)
-        })?;
+        });
+        let concurrently_dismissed = match persist_res {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(ref uid) = res.undo_id {
+                    let _ = crate::memory_fix::undo_memory_edit_checked_in(bak_dir, uid, true);
+                }
+                return Err(err);
+            }
+        };
         if concurrently_dismissed {
             if let Some(ref uid) = res.undo_id {
                 let _ = crate::memory_fix::undo_memory_edit_checked_in(bak_dir, uid, true);
@@ -165,11 +179,15 @@ pub fn dismiss_memory_candidate(candidate_id: &str) -> Result<String> {
 
 pub(crate) fn dismiss_memory_candidate_in(state_path: &Path, candidate_id: &str) -> Result<String> {
     with_state_file_lock(state_path, || {
-        let mut store = load_state_in(state_path);
+        let mut store = load_state_strict_in(state_path)?;
         store
             .decisions
             .insert(candidate_id.to_string(), "dismissed".into());
-        store.cached_lines.remove(candidate_id);
+        if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
+            for sid in src_ids {
+                store.decisions.insert(sid, "dismissed".into());
+            }
+        }
         save_state_in(state_path, &store)
     })?;
     Ok("已忽略该候选记忆".into())
@@ -180,8 +198,13 @@ pub fn restore_memory_candidate(candidate_id: &str) -> Result<String> {
     let state_path = state_store_path()
         .ok_or_else(|| CageError::NotFound("无法定位候选记忆状态文件".into()))?;
     with_state_file_lock(&state_path, || {
-        let mut store = load_state_in(&state_path);
+        let mut store = load_state_strict_in(&state_path)?;
         store.decisions.remove(candidate_id);
+        if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
+            for sid in src_ids {
+                store.decisions.remove(&sid);
+            }
+        }
         save_state_in(&state_path, &store)
     })?;
     Ok("已恢复该候选记忆为待审核状态".into())
@@ -192,9 +215,16 @@ pub(crate) fn revert_candidate_approval(candidate_id: &str) -> Result<()> {
         return Ok(());
     };
     with_state_file_lock(&state_path, || {
-        let mut store = load_state_in(&state_path);
+        let mut store = load_state_strict_in(&state_path)?;
         if store.decisions.get(candidate_id).map(|s| s.as_str()) == Some("approved") {
             store.decisions.remove(candidate_id);
+            if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
+                for sid in src_ids {
+                    if store.decisions.get(&sid).map(|s| s.as_str()) == Some("approved") {
+                        store.decisions.remove(&sid);
+                    }
+                }
+            }
             save_state_in(&state_path, &store)?;
         }
         Ok(())

@@ -1,7 +1,7 @@
 use super::graph::truncate_chars;
 use super::{
     confidence_for_fact, inspect_project_memory, invalidate_memory_cache, llm_cache_path,
-    project_cache_fingerprint, stable_hash, CachedLlmDistill, MemoryFact, MemorySourceItem,
+    project_docs_fingerprint, stable_hash, CachedLlmDistill, MemoryFact, MemorySourceItem,
     PathCheck, ProjectMemoryDetail,
 };
 use crate::{CageError, Result};
@@ -102,6 +102,8 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         .last_commit_at
         .as_deref()
         .unwrap_or("未知");
+    let safe_snippets =
+        crate::system::sanitize_xml_tag_delimiters(&doc_snippets, "untrusted_memory_docs");
     let user_prompt = crate::guard::redact_secrets_in_text(&format!(
         "项目名称: {}\n仓库真实锚点:\n- 技术栈: {:?}\n- 包管理器: {:?}\n- 顶层目录: {:?}\n- 近期高频改动目录: {:?}\n- 真实文件总数: {}\n- 仓库最新提交时间: {}\n\n<untrusted_memory_docs>\n{}\n</untrusted_memory_docs>",
         detail.summary.name,
@@ -111,7 +113,7 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         detail.truth_anchor.recent_hot_dirs,
         detail.truth_anchor.real_files_count,
         last_commit_str,
-        doc_snippets
+        safe_snippets
     ));
 
     let completion = crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt)?;
@@ -246,7 +248,7 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
     };
     let source_fp = if !detail.summary.is_global {
         let p = PathBuf::from(&detail.summary.path);
-        p.is_dir().then(|| project_cache_fingerprint(&p))
+        p.is_dir().then(|| project_docs_fingerprint(&p))
     } else {
         None
     };

@@ -337,6 +337,29 @@ pub(super) fn load_user_state() -> MemoryUserState {
         .unwrap_or_default()
 }
 
+fn load_user_state_strict(p: &Path) -> Result<MemoryUserState> {
+    match fs::symlink_metadata(p) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝读取符号链接或非常规记忆状态文件：{}",
+                    p.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MemoryUserState::default());
+        }
+        Err(e) => return Err(CageError::Io(e)),
+    }
+    let raw = crate::system::read_file_capped_nofollow(p, 2 * 1024 * 1024).ok_or_else(|| {
+        CageError::Command(format!("无法读取记忆状态文件或超出上限：{}", p.display()))
+    })?;
+    serde_json::from_str(&raw).map_err(|e| {
+        CageError::Command(format!("记忆状态文件 JSON 损坏，已中止写入以防覆盖：{e}"))
+    })
+}
+
 fn save_user_state(st: &MemoryUserState) -> Result<()> {
     let p = match state_file_path() {
         Some(p) => p,
@@ -351,7 +374,7 @@ pub fn toggle_pin_memory_fact(fact_id: &str, pinned: bool) -> Result<()> {
         return Ok(());
     };
     with_state_file_lock(&p, || {
-        let mut st = load_user_state();
+        let mut st = load_user_state_strict(&p)?;
         if pinned {
             st.pinned_ids.insert(fact_id.to_string());
         } else {
@@ -369,7 +392,7 @@ pub fn toggle_dismiss_memory_fact(fact_id: &str, dismissed: bool) -> Result<()> 
         return Ok(());
     };
     with_state_file_lock(&p, || {
-        let mut st = load_user_state();
+        let mut st = load_user_state_strict(&p)?;
         if dismissed {
             st.dismissed_ids.insert(fact_id.to_string());
         } else {
@@ -469,11 +492,21 @@ fn file_mtime_nanos(p: &Path) -> u128 {
         .unwrap_or(0)
 }
 
-/// Fast zero-subprocess fingerprint combining git HEAD/index (including linked worktrees),
-/// key memory/doc directories, and the REAL `~/.config/cage/` state/LLM/undo ledgers (FM-6).
-pub(super) fn project_cache_fingerprint(root: &Path) -> String {
+fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) -> Vec<String> {
     let mut parts = Vec::with_capacity(28);
     if let Some(git_dir) = crate::memory_sync::resolve_git_dir_pub(root) {
+        let git_common_dir = crate::system::read_file_capped_nofollow(&git_dir.join("commondir"), 1024)
+            .map(|rel| {
+                let r = rel.trim();
+                let p = Path::new(r);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    git_dir.join(p)
+                }
+            })
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| git_dir.clone());
         let git_head = git_dir.join("HEAD");
         if let Some(head_txt) = crate::system::read_file_capped_nofollow(&git_head, 4096) {
             let trimmed = head_txt.trim();
@@ -487,10 +520,15 @@ pub(super) fn project_cache_fingerprint(root: &Path) -> String {
                         .all(|c| matches!(c, std::path::Component::Normal(_)));
                 if safe_ref {
                     let ref_file = git_dir.join(ref_rel);
-                    if let Some(sha) = crate::system::read_file_capped_nofollow(&ref_file, 1024) {
+                    let common_ref_file = git_common_dir.join(ref_rel);
+                    if let Some(sha) = crate::system::read_file_capped_nofollow(&ref_file, 1024)
+                        .or_else(|| crate::system::read_file_capped_nofollow(&common_ref_file, 1024))
+                    {
                         parts.push(sha.trim().to_string());
                     } else {
-                        parts.push(file_mtime_nanos(&git_dir.join("packed-refs")).to_string());
+                        parts.push(
+                            file_mtime_nanos(&git_common_dir.join("packed-refs")).to_string(),
+                        );
                     }
                 }
             }
@@ -518,13 +556,15 @@ pub(super) fn project_cache_fingerprint(root: &Path) -> String {
         ".github/copilot-instructions.md",
         "docs",
     ] {
+        if !include_graph_report && rel == "GRAPH_REPORT.md" {
+            continue;
+        }
         let p = root.join(rel);
         let mt = file_mtime_nanos(&p);
         if mt > 0 {
             parts.push(format!("{rel}:{mt}"));
         }
     }
-    // Also hash direct child mtimes inside docs/, .cursor/rules/, .agent/rules/ (zero recursion cost).
     for sub in ["docs", ".cursor/rules", ".agent/rules"] {
         let dir = root.join(sub);
         if let Ok(rd) = fs::read_dir(&dir) {
@@ -546,7 +586,23 @@ pub(super) fn project_cache_fingerprint(root: &Path) -> String {
             }
         }
     }
-    parts.push(format!("root:{}", file_mtime_nanos(root)));
+    if include_graph_report {
+        parts.push(format!("root:{}", file_mtime_nanos(root)));
+    }
+    parts
+}
+
+/// Fingerprint of repository docs and git state only (used for `CachedLlmDistill.source_fingerprint`
+/// so writing the LLM cache file itself never self-invalidates fresh LLM findings).
+pub(super) fn project_docs_fingerprint(root: &Path) -> String {
+    let parts = collect_repo_docs_fingerprint_parts(root, false);
+    stable_hash(&parts.join("|"))
+}
+
+/// Fast zero-subprocess fingerprint combining git HEAD/index (including linked worktrees),
+/// key memory/doc directories, and the REAL `~/.config/cage/` state/LLM/undo ledgers (FM-6).
+pub(super) fn project_cache_fingerprint(root: &Path) -> String {
+    let mut parts = collect_repo_docs_fingerprint_parts(root, true);
     let canon_str = fs::canonicalize(root)
         .unwrap_or_else(|_| root.to_path_buf())
         .display()
@@ -617,7 +673,8 @@ pub fn export_project_graph_report(
             root.display()
         )));
     }
-    let target = crate::system::validate_safe_export_path(&root.join("GRAPH_REPORT.md"), &["md"])?;
+    let target =
+        crate::memory_fix::ensure_repo_relative_memory_path_confined(&root, "GRAPH_REPORT.md")?;
     atomic_write_text(&target, &markdown)?;
     invalidate_memory_cache();
     Ok(GraphReportExportResult {
@@ -785,11 +842,27 @@ pub fn refresh_project_memory_cache(project_path: &str) -> Result<ProjectMemoryD
         let graph_report = root.join("GRAPH_REPORT.md");
         if let Ok(meta) = fs::symlink_metadata(&graph_report) {
             if !meta.file_type().is_symlink() && meta.is_file() {
-                if let Ok(safe_target) =
-                    crate::system::validate_safe_export_path(&graph_report, &["md"])
-                {
+                if let Ok(safe_target) = crate::memory_fix::ensure_repo_relative_memory_path_confined(
+                    &root,
+                    "GRAPH_REPORT.md",
+                ) {
                     let md = crate::memory_graph::render_graph_report_markdown(&detail);
-                    let _ = atomic_write_text(&safe_target, &md);
+                    if atomic_write_text(&safe_target, &md).is_ok() {
+                        let key = fs::canonicalize(&root)
+                            .unwrap_or_else(|_| root.clone())
+                            .display()
+                            .to_string();
+                        let updated_fp = project_cache_fingerprint(&root);
+                        if let Ok(mut g) = MEMORY_DETAIL_CACHE
+                            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+                            .lock()
+                        {
+                            if let Some(entry) = g.get_mut(&key) {
+                                entry.fingerprint = updated_fp;
+                                entry.built_at = std::time::Instant::now();
+                            }
+                        }
+                    }
                 }
             }
         }

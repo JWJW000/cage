@@ -125,6 +125,33 @@ pub fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn sanitize_xml_tag_delimiters(text: &str, tag: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let tag_lower = tag.to_ascii_lowercase();
+    let open_needle = format!("<{tag_lower}");
+    let close_needle = format!("</{tag_lower}");
+    if !lower.contains(&open_needle) && !lower.contains(&close_needle) {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if lower_bytes[i..].starts_with(open_needle.as_bytes())
+            || lower_bytes[i..].starts_with(close_needle.as_bytes())
+        {
+            out.push_str("&lt;");
+            i += 1;
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
 pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).args([
@@ -133,6 +160,8 @@ pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
         "core.fsmonitor=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "core.quotePath=false",
     ]);
     cmd
 }

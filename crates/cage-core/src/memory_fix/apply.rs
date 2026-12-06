@@ -119,7 +119,9 @@ pub(super) fn apply_line_replacements_in(
     items: &[BatchFixItem],
     dry_run: bool,
 ) -> Result<MemoryMutationResult> {
-    validate_writable_project_root(project_path)?;
+    if project_path != crate::memory::GLOBAL_PROJECT_PATH {
+        validate_writable_project_root(project_path)?;
+    }
     if items.is_empty() {
         return Err(CageError::Command("未选择需要应用的修改项".into()));
     }
@@ -269,8 +271,18 @@ pub(super) fn apply_line_replacements_in(
         let mut undo_files: Vec<MemoryUndoFileRecord> = Vec::new();
         let mut changed_files = Vec::new();
         for (idx, (path, pre_raw, next_content)) in staged_writes.iter().enumerate() {
-            let mut bak_rec =
-                undo::create_file_backup_from_content(bak_dir, path, idx, Some(pre_raw))?;
+            let mut bak_rec = match undo::create_file_backup_from_content(
+                bak_dir,
+                path,
+                idx,
+                Some(pre_raw),
+            ) {
+                Ok(b) => b,
+                Err(err) => {
+                    undo::rollback_staged_writes_and_cleanup(&undo_files, None);
+                    return Err(err);
+                }
+            };
             if let Err(err) = atomic_write_text(path, next_content) {
                 undo::rollback_staged_writes_and_cleanup(&undo_files, Some(&bak_rec));
                 return Err(err);
@@ -280,14 +292,20 @@ pub(super) fn apply_line_replacements_in(
             changed_files.push(path.display().to_string());
         }
 
-        let undo_id = undo::record_undo_entry_unlocked_in(
+        let undo_id = match undo::record_undo_entry_unlocked_in(
             bak_dir,
             project_path,
             action_kind,
             summary.into(),
-            undo_files,
+            undo_files.clone(),
             None,
-        )?;
+        ) {
+            Ok(id) => id,
+            Err(err) => {
+                undo::rollback_staged_writes_and_cleanup(&undo_files, None);
+                return Err(err);
+            }
+        };
         Ok(MemoryMutationResult {
             ok: true,
             dry_run: false,

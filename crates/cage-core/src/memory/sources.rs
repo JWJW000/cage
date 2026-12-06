@@ -547,15 +547,14 @@ pub(super) fn collect_codex_memories_and_threads(
             home,
             Path::new(".codex/memories_1.sqlite"),
         ) {
-            if let Ok(out) = Command::new("/usr/bin/sqlite3")
-                .arg("-readonly")
-                .arg("-json")
+            let mut cmd = Command::new("/usr/bin/sqlite3");
+            cmd.args(["-readonly", "-cmd", ".timeout 1500", "-json"])
                 .arg(&mem_db)
-                .arg("SELECT thread_id, rollout_slug, rollout_summary, raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 200;")
-                .output()
+                .arg("SELECT thread_id, rollout_slug, SUBSTR(rollout_summary, 1, 8192) AS rollout_summary, SUBSTR(raw_memory, 1, 65536) AS raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 200;");
+            if let Ok((stdout, false)) =
+                crate::system::run_cmd_stdout_capped(&mut cmd, 2 * 1024 * 1024, "sqlite3")
             {
-                if out.status.success() {
-                    if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
+                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&stdout) {
                         let nn = project_name.to_ascii_lowercase();
                         let np = project_path.to_ascii_lowercase();
                         let mut matched = 0usize;
@@ -597,7 +596,6 @@ pub(super) fn collect_codex_memories_and_threads(
                             });
                         }
                     }
-                }
             }
         }
     }
@@ -615,15 +613,14 @@ pub(super) fn collect_codex_memories_and_threads(
         let sql = format!(
             "SELECT id, title, updated_at FROM threads WHERE (cwd = '{escaped_path}' OR cwd LIKE '{like_path}/%' ESCAPE '\\') AND title != '' AND title NOT LIKE '[Orca:%' AND title != 'Guardian review' ORDER BY updated_at DESC LIMIT 8;"
         );
-        if let Ok(out) = Command::new("/usr/bin/sqlite3")
-            .arg("-readonly")
-            .arg("-json")
+        let mut cmd = Command::new("/usr/bin/sqlite3");
+        cmd.args(["-readonly", "-cmd", ".timeout 1500", "-json"])
             .arg(&state_db)
-            .arg(&sql)
-            .output()
+            .arg(&sql);
+        if let Ok((stdout, false)) =
+            crate::system::run_cmd_stdout_capped(&mut cmd, 2 * 1024 * 1024, "sqlite3")
         {
-            if out.status.success() {
-                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
+            if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&stdout) {
                     if !rows.is_empty() {
                         let mut lines_md = Vec::new();
                         let mut latest_ts = None;
@@ -677,7 +674,6 @@ pub(super) fn collect_codex_memories_and_threads(
                     }
                 }
             }
-        }
     }
 }
 
@@ -880,12 +876,13 @@ pub(super) fn read_markdown_doc(
         raw
     };
     let updated_at = meta.modified().ok().map(DateTime::<Utc>::from);
+    let canon_display = canon_path.display().to_string();
     Some(RawSourceDoc {
-        id: format!("src-{}", stable_hash(&path.display().to_string())),
+        id: format!("src-{}", stable_hash(&canon_display)),
         kind: kind.into(),
         agent_label: agent_label.into(),
         title: title.into(),
-        path: path.display().to_string(),
+        path: canon_display,
         content,
         full_sha256,
         size_bytes: meta.len(),

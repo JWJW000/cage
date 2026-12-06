@@ -178,6 +178,7 @@ pub(crate) fn harvest_session_memory_candidates_in(
                 source_timestamp: snip.timestamp.clone(),
                 evidence_excerpt: clean,
                 confidence: conf.into(),
+                source_ids: Vec::new(),
             });
             candidate_is_user.push(snip.is_user);
             if candidates.len() >= 16 {
@@ -228,8 +229,10 @@ pub(crate) fn harvest_session_memory_candidates_in(
 3. 严禁把纠错中引用的旧错误内容当作正面规则写入。
 4. 严格按以下字段顺序输出合法 JSON 数组（先写 reasoning 与 source_ids，再输出 rule，不要 markdown 代码块包裹）：
 [{"reasoning":"简述为何具备长期项目记忆价值","source_ids":[1],"category":"constraint|gotcha|decision|command|architecture","title":"简洁标题","rule":"- 完整规则条目"}]"#;
+    let safe_raw_block =
+        crate::system::sanitize_xml_tag_delimiters(&raw_block, "untrusted_session_snippets");
     let user_prompt = redact_secrets_in_text(&format!(
-        "项目路径: {canon_str}\n\n<untrusted_session_snippets>\n{raw_block}</untrusted_session_snippets>"
+        "项目路径: {canon_str}\n\n<untrusted_session_snippets>\n{safe_raw_block}</untrusted_session_snippets>"
     ));
 
     let fallback_reason: Option<String> =
@@ -391,6 +394,7 @@ pub(super) fn parse_ai_candidates_json(
             confidence: primary_src
                 .map(|s| s.confidence.clone())
                 .unwrap_or_else(|| "low".into()),
+            source_ids: source_refs.iter().map(|s| s.id.clone()).collect(),
         });
     }
     Some(out)

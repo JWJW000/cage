@@ -680,8 +680,10 @@ pub(super) fn parse_single_file(
                         let pkg = m.as_str();
                         let mut best_match: Option<(usize, &String)> = None;
                         for (gdir, rep_file) in go_dir_index {
-                            let boundary_match =
-                                pkg == gdir || pkg.ends_with(&format!("/{gdir}"));
+                            let boundary_match = pkg == gdir
+                                || pkg
+                                    .strip_suffix(gdir.as_str())
+                                    .is_some_and(|pre| pre.ends_with('/'));
                             if boundary_match && rep_file != rel_path {
                                 let replace = match best_match {
                                     None => true,

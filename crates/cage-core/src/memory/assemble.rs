@@ -5,7 +5,7 @@ use super::verify::{
     extract_facts_from_doc, FactExtractCtx,
 };
 use super::{
-    confidence_for_fact, llm_cache_path, load_user_state, project_cache_fingerprint, stable_hash,
+    confidence_for_fact, llm_cache_path, load_user_state, project_docs_fingerprint, stable_hash,
     CachedLlmDistill, MemoryFact, MemoryGraph, MemorySourceItem, MemoryTimelineEvent,
     ProjectMemoryDetail, ProjectMemorySummary, ProjectTruthAnchor, RawSourceDoc, RepoTruth,
     SourceBucketCount,
@@ -165,7 +165,7 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
     // Merge cached LLM distilled facts if present (with source fingerprint & source-existence guard — FM-6)
     let mut llm_distilled_at = None;
     let mut llm_summary = None;
-    let current_fp = truth.root.as_deref().map(project_cache_fingerprint);
+    let current_fp = truth.root.as_deref().map(project_docs_fingerprint);
     if let Some(cache_path) = llm_cache_path(&project_id) {
         if let Some(txt) = crate::system::read_file_capped_nofollow(&cache_path, 4 * 1024 * 1024) {
             if let Ok(cached) = serde_json::from_str::<CachedLlmDistill>(&txt) {
@@ -235,7 +235,7 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         None
     };
 
-    if !is_global {
+    if !summary_only && !is_global {
         if let Some(root) = truth.root.as_deref() {
             verify_fact_code_symbols(&mut facts, root);
         }
@@ -450,7 +450,7 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
         .values()
         .flat_map(|v| v.iter().map(|s| s.as_str()))
         .collect();
-    let mut file_text_cache: HashMap<String, String> = HashMap::new();
+    let mut file_text_cache: HashMap<String, Option<String>> = HashMap::new();
 
     for fact in facts.iter_mut() {
         if fact.dismissed || fact.status != "verified" || fact.origin == "llm" {
@@ -470,10 +470,16 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
                 let matched_rel = if file_symbols.contains_key(norm) {
                     Some(norm.to_string())
                 } else {
-                    file_symbols
+                    let slash_norm = format!("/{norm}");
+                    let mut suffix_matches: Vec<&String> = file_symbols
                         .keys()
-                        .find(|k| k.ends_with(&format!("/{norm}")))
-                        .cloned()
+                        .filter(|k| k.ends_with(&slash_norm))
+                        .collect();
+                    if suffix_matches.len() == 1 {
+                        Some(suffix_matches.remove(0).clone())
+                    } else {
+                        None
+                    }
                 }?;
                 // Require the file to have at least 1 parsed symbol so non-code/unparsed files are skipped.
                 file_symbols
@@ -520,12 +526,14 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
             }
             // 2. Confirm against actual raw text of every cited code file (zero false positives on private fns/fields!)
             let found_in_cited_files = code_files.iter().any(|rel| {
-                let text = file_text_cache.entry(rel.clone()).or_insert_with(|| {
+                let text_opt = file_text_cache.entry(rel.clone()).or_insert_with(|| {
                     crate::system::confined_non_symlink_under(root, &root.join(rel), false)
                         .and_then(|safe| crate::system::read_file_capped_nofollow(&safe, 512 * 1024))
-                        .unwrap_or_default()
                 });
-                text.contains(sym)
+                match text_opt {
+                    Some(text) => text.contains(sym),
+                    None => true,
+                }
             });
             if !found_in_cited_files && !missing_syms.iter().any(|s| s == sym) {
                 missing_syms.push(sym.to_string());

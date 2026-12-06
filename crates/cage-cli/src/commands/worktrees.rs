@@ -207,6 +207,24 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                             return;
                         }
+                        let resolved_term_id = if eff_agent.is_some() {
+                            let term_id = eff_terminal
+                                .unwrap_or_else(|| load_config().preferred_terminal);
+                            if resolve_preferred_terminal(&term_id).is_none() {
+                                let label = if term_id.trim().is_empty() {
+                                    "auto"
+                                } else {
+                                    term_id.trim()
+                                };
+                                eprintln!(
+                                    "Error: 未检测到可用的终端应用（{label}），已中止创建 worktree"
+                                );
+                                process::exit(1);
+                            }
+                            Some(term_id)
+                        } else {
+                            None
+                        };
                         match create_agent_worktree(&opts) {
                             Ok(mut res) => {
                                 if let Some(ref quoted_agent_cmd) = eff_agent {
@@ -224,7 +242,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     } else {
                                         quoted_agent_cmd.clone()
                                     };
-                                    let term_id = eff_terminal
+                                    let term_id = resolved_term_id
                                         .unwrap_or_else(|| load_config().preferred_terminal);
                                     match launch_command_in_terminal(
                                         &term_id,
@@ -235,7 +253,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                             res.launched_terminal = Some(launch_res.terminal_name);
                                         }
                                         Err(err) => {
-                                            eprintln!("Error launching terminal: {err}");
+                                            eprintln!(
+                                                "Error launching terminal for created worktree `{}`: {err}",
+                                                res.worktree_path
+                                            );
                                             process::exit(1);
                                         }
                                     }

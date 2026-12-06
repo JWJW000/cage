@@ -46,6 +46,8 @@ pub fn run_tui(cwd: Option<PathBuf>) -> io::Result<()> {
         prev_hook(info);
     }));
 
+    let mut app = AppState::new(cwd);
+
     enable_raw_mode()?;
     let _guard = TuiTerminalGuard;
     let mut stdout = io::stdout();
@@ -53,7 +55,6 @@ pub fn run_tui(cwd: Option<PathBuf>) -> io::Result<()> {
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let mut app = AppState::new(cwd);
     let run_result = event_loop(&mut terminal, &mut app);
     let _ = terminal.show_cursor();
 
@@ -82,6 +83,9 @@ fn event_loop(
             dirty = true;
         }
         if app.poll_ckpt_action_rx() {
+            dirty = true;
+        }
+        if app.poll_attention_ack_rx() {
             dirty = true;
         }
         if !app.pending_approvals.is_empty()

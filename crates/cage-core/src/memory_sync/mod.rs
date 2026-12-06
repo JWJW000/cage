@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub use hooks::{
     get_memory_git_hook_status, get_pre_commit_git_hook_status, install_memory_git_hook,
     install_pre_commit_git_hook, uninstall_memory_git_hook, uninstall_pre_commit_git_hook,
+    uninstall_pre_commit_git_hook_with_dry_run,
 };
 pub(crate) use hooks::resolve_git_dir_pub;
 pub use sync::{apply_canonical_rule_sync, preview_canonical_rule_sync};

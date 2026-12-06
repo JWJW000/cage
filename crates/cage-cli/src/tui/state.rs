@@ -291,6 +291,9 @@ pub(super) type KillActionTx = std::sync::mpsc::Sender<Result<String, String>>;
 pub(super) type KillActionRx = std::sync::mpsc::Receiver<Result<String, String>>;
 pub(super) type CheckpointActionTx = std::sync::mpsc::Sender<CheckpointActionResult>;
 pub(super) type CheckpointActionRx = std::sync::mpsc::Receiver<CheckpointActionResult>;
+pub(super) type AttentionAckResult = (String, Result<bool, String>, Option<Vec<AttentionEvent>>);
+pub(super) type AttentionAckTx = std::sync::mpsc::Sender<AttentionAckResult>;
+pub(super) type AttentionAckRx = std::sync::mpsc::Receiver<AttentionAckResult>;
 
 const RESOLVED_SUPPRESS_TTL: Duration = Duration::from_secs(5);
 
@@ -336,6 +339,8 @@ pub(super) struct AppState {
     pub(super) kill_action_rx: KillActionRx,
     pub(super) ckpt_action_tx: CheckpointActionTx,
     pub(super) ckpt_action_rx: CheckpointActionRx,
+    pub(super) attention_ack_tx: AttentionAckTx,
+    pub(super) attention_ack_rx: AttentionAckRx,
     pub(super) recently_resolved_approvals: std::collections::HashMap<String, Instant>,
     pub(super) refreshing: bool,
     pub(super) pending_refresh_dirty: bool,
@@ -367,6 +372,7 @@ impl AppState {
         let (approval_resolve_tx, approval_resolve_rx) = std::sync::mpsc::channel();
         let (kill_action_tx, kill_action_rx) = std::sync::mpsc::channel();
         let (ckpt_action_tx, ckpt_action_rx) = std::sync::mpsc::channel();
+        let (attention_ack_tx, attention_ack_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             tab: Tab::Overview,
             snapshot: collected.snapshot,
@@ -404,6 +410,8 @@ impl AppState {
             kill_action_rx,
             ckpt_action_tx,
             ckpt_action_rx,
+            attention_ack_tx,
+            attention_ack_rx,
             recently_resolved_approvals: std::collections::HashMap::new(),
             refreshing: false,
             pending_refresh_dirty: false,
@@ -733,7 +741,7 @@ impl AppState {
                 } => {
                     self.toast = toast;
                     if trigger_refresh {
-                        self.trigger_fast_refresh();
+                        self.trigger_async_refresh(true, false);
                     }
                 }
                 CheckpointActionResult::Pruned { toast, checkpoints } => {
@@ -742,6 +750,43 @@ impl AppState {
                         self.checkpoints = list;
                         self.clamp_selections();
                     }
+                }
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn trigger_attention_ack(&mut self, event_id: String) {
+        let tx = self.attention_ack_tx.clone();
+        self.toast = format!("Acknowledging attention event {event_id}...");
+        std::thread::spawn(move || {
+            let res = cage_core::attention::acknowledge_attention_event(&event_id)
+                .map_err(|e| e.to_string());
+            let refreshed = if matches!(res, Ok(true)) {
+                Some(cage_core::attention::read_attention_events(50))
+            } else {
+                None
+            };
+            let _ = tx.send((event_id, res, refreshed));
+        });
+    }
+
+    pub(super) fn poll_attention_ack_rx(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok((event_id, res, refreshed)) = self.attention_ack_rx.try_recv() {
+            match res {
+                Ok(true) => {
+                    if let Some(events) = refreshed {
+                        self.attention_events = events;
+                    }
+                    self.toast = format!("Acknowledged attention event {event_id}");
+                }
+                Ok(false) => {
+                    self.toast = format!("Attention event {event_id} not found.");
+                }
+                Err(err) => {
+                    self.toast = format!("Ack failed: {err}");
                 }
             }
             changed = true;

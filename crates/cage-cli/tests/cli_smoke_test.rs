@@ -2034,4 +2034,75 @@ fn cli_guard_hook_blocks_post_tool_event_spoof_and_cli_dry_run_export_parity() {
         .output()
         .unwrap();
     assert_eq!(bad_undo.status.code(), Some(1));
+
+    // Phase 15 CLI contract fixes:
+    // 1) Unknown --agent on guard status exits non-zero
+    let bad_agent = Command::new(bin)
+        .args(["guard", "status", "--agent", "nonexistent-agent", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_agent.status.code(), Some(1));
+
+    // 2) Unknown explicit server filter on mcp probe exits non-zero
+    let bad_probe = Command::new(bin)
+        .args(["mcp", "probe", "nonexistent-server-xyz", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_probe.status.code(), Some(1));
+
+    // 3) Unknown --source on llm import exits non-zero; --dry-run succeeds cleanly
+    let bad_src = Command::new(bin)
+        .args(["llm", "import", "--source", "nonexistent-src", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_src.status.code(), Some(1));
+    let dry_imp = Command::new(bin)
+        .args(["llm", "import", "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(dry_imp.status.success());
+    let dry_imp_val: serde_json::Value = serde_json::from_slice(&dry_imp.stdout).unwrap();
+    assert_eq!(dry_imp_val["dry_run"], serde_json::json!(true));
+
+    // 4) Invalid ci check --format fails fast before running engines
+    let bad_fmt = Command::new(bin)
+        .args(["ci", "check", "--format", "xml"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert_eq!(bad_fmt.status.code(), Some(1));
+
+    // 5) cost --cache-audit pricing list dispatches Pricing subcommand first
+    let pricing_list = Command::new(bin)
+        .args(["cost", "--cache-audit", "pricing", "list", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(pricing_list.status.success());
+    let pricing_val: serde_json::Value = serde_json::from_slice(&pricing_list.stdout).unwrap();
+    assert!(pricing_val.is_array(), "pricing list must dispatch ahead of --cache-audit");
+
+    // 6) gate uninstall --dry-run preserves installed hook
+    let repo = home.path.join("gate_dry_repo");
+    fs::create_dir_all(&repo).unwrap();
+    assert!(Command::new("git").current_dir(&repo).args(["init", "-q"]).status().unwrap().success());
+    assert!(Command::new(bin)
+        .args(["gate", "install", "--path", &repo.display().to_string(), "--json"])
+        .env("HOME", &home.path)
+        .status()
+        .unwrap()
+        .success());
+    let dry_uninst = Command::new(bin)
+        .args(["gate", "uninstall", "--path", &repo.display().to_string(), "--dry-run", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(dry_uninst.status.success());
+    let dry_u_val: serde_json::Value = serde_json::from_slice(&dry_uninst.stdout).unwrap();
+    assert_eq!(dry_u_val["dry_run"], serde_json::json!(true));
+    assert!(repo.join(".git/hooks/pre-commit").is_file(), "dry-run must not delete hook");
 }

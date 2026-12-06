@@ -178,6 +178,13 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         name_ok && src_ok && enabled_ok
                     })
                     .collect();
+                if (name.is_some() || source.is_some()) && specs.is_empty() {
+                    eprintln!(
+                        "No MCP server matched filter (name={:?}, source={:?}).",
+                        name, source
+                    );
+                    process::exit(1);
+                }
                 let probes: Vec<_> = std::thread::scope(|sc| {
                     let handles: Vec<_> = specs
                         .iter()
@@ -641,13 +648,31 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     }
                 }
             }
-            LlmCommands::Import { source, json } => {
+            LlmCommands::Import {
+                source,
+                dry_run,
+                json,
+            } => {
                 let cfg = load_config();
                 let sources = discover_local_sources(&cfg);
+                if let Some(ref filter) = source {
+                    let matched_source = sources
+                        .iter()
+                        .any(|s| s.id.eq_ignore_ascii_case(filter));
+                    if !matched_source {
+                        let valid: Vec<&str> = sources.iter().map(|s| s.id.as_str()).collect();
+                        eprintln!(
+                            "Unknown LLM import source `{filter}` (available: {})",
+                            valid.join(", ")
+                        );
+                        process::exit(1);
+                    }
+                }
                 let mut picks = Vec::new();
+                let mut preview_names = Vec::new();
                 for s in &sources {
                     if let Some(ref filter) = source {
-                        if s.id != *filter {
+                        if !s.id.eq_ignore_ascii_case(filter) {
                             continue;
                         }
                     }
@@ -656,6 +681,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             && it.off_reason.is_none()
                             && it.status == "new"
                         {
+                            preview_names.push(it.name.clone());
                             picks.push(LocalImportPick {
                                 source_id: s.id.clone(),
                                 ref_id: it.ref_id.clone(),
@@ -663,6 +689,26 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             });
                         }
                     }
+                }
+                if dry_run {
+                    if json {
+                        print_json(&serde_json::json!({
+                            "dry_run": true,
+                            "imported_count": 0,
+                            "would_import_count": picks.len(),
+                            "added_names": preview_names,
+                            "picks": picks,
+                        }));
+                    } else if preview_names.is_empty() {
+                        println!("Dry-run: no new LLM providers to import.");
+                    } else {
+                        println!(
+                            "Dry-run: would import {} provider(s): {}",
+                            preview_names.len(),
+                            preview_names.join(", ")
+                        );
+                    }
+                    return;
                 }
                 match import_local_sources(&picks) {
                     Ok(mut res) => {

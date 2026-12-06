@@ -599,10 +599,18 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             })
                             .collect();
                         if items.is_empty() {
+                            let res = cage_core::memory_fix::MemoryMutationResult {
+                                ok: true,
+                                dry_run,
+                                undo_id: None,
+                                changed_files: Vec::new(),
+                                diffs: Vec::new(),
+                                message: "没有可自动修复的高置信度漂移项".into(),
+                            };
                             if json {
-                                println!("{{\"ok\":true,\"changed_files\":[],\"diffs\":[],\"message\":\"没有可自动修复的高置信度漂移项\"}}");
+                                print_json(&res);
                             } else {
-                                println!("没有可自动修复的高置信度漂移项。");
+                                println!("{}。", res.message);
                             }
                             return;
                         }

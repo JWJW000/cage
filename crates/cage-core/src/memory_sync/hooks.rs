@@ -705,6 +705,13 @@ pub fn install_pre_commit_git_hook(
 }
 
 pub fn uninstall_pre_commit_git_hook(project_path: &str) -> Result<MemoryGitHookResult> {
+    uninstall_pre_commit_git_hook_with_dry_run(project_path, false)
+}
+
+pub fn uninstall_pre_commit_git_hook_with_dry_run(
+    project_path: &str,
+    dry_run: bool,
+) -> Result<MemoryGitHookResult> {
     let root = PathBuf::from(project_path);
     let hooks_dir = resolve_confined_git_hooks_dir(&root)?.ok_or_else(|| {
         CageError::SafetyBlocked("当前项目不是 Git 仓库".into())
@@ -714,7 +721,7 @@ pub fn uninstall_pre_commit_git_hook(project_path: &str) -> Result<MemoryGitHook
         return Ok(MemoryGitHookResult {
             ok: true,
             installed: false,
-            dry_run: false,
+            dry_run,
             hook_path: hook_path.display().to_string(),
             message: "未检测到已安装的 pre-commit 门禁钩子".into(),
         });
@@ -723,7 +730,7 @@ pub fn uninstall_pre_commit_git_hook(project_path: &str) -> Result<MemoryGitHook
         return Ok(MemoryGitHookResult {
             ok: true,
             installed: false,
-            dry_run: false,
+            dry_run,
             hook_path: hook_path.display().to_string(),
             message: "当前 pre-commit 钩子不包含完整 Cage 托管区块，未做改动".into(),
         });
@@ -733,6 +740,19 @@ pub fn uninstall_pre_commit_git_hook(project_path: &str) -> Result<MemoryGitHook
         let t = l.trim();
         !t.is_empty() && !t.starts_with('#')
     });
+    if dry_run {
+        return Ok(MemoryGitHookResult {
+            ok: true,
+            installed: true,
+            dry_run: true,
+            hook_path: hook_path.display().to_string(),
+            message: if has_remaining_code {
+                "演练预览：将仅移除 Cage 托管区块并保留原有 pre-commit 钩子".into()
+            } else {
+                "演练预览：将移除 Cage pre-commit 门禁钩子文件".into()
+            },
+        });
+    }
     if !has_remaining_code {
         fs::remove_file(&hook_path)?;
     } else {

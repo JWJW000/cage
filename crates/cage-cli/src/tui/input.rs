@@ -1,6 +1,5 @@
 use super::state::{AppState, KillTarget, Tab, DEFAULT_PRUNE_KEEP};
 use cage_core::approval::ApprovalDecision;
-use cage_core::attention::{acknowledge_attention_event, read_attention_events};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
 use ratatui::widgets::TableState;
@@ -46,6 +45,11 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                 && app.approval_inspect_modal.is_none()
                 && !app.help_modal =>
         {
+            let mut exited_filter = false;
+            if app.filter_mode {
+                app.filter_mode = false;
+                exited_filter = true;
+            }
             // 0. Global Live Approval Strip action hitboxes
             if !app.pending_approvals.is_empty() {
                 if rect_contains(app.approval_allow_rect, mouse.column, mouse.row) {
@@ -71,10 +75,10 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                             app.tab = tab;
                             return true;
                         }
-                        return false;
+                        return exited_filter;
                     }
                 }
-                return false;
+                return exited_filter;
             }
 
             // 2. Dynamic table row click selection inside active tab's primary table
@@ -97,7 +101,7 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                     }
                     false
                 };
-                return match app.tab {
+                let picked = match app.tab {
                     Tab::Sessions => {
                         let len = app.filtered_sessions().len();
                         pick(&mut app.session_table, len)
@@ -124,8 +128,9 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                     }
                     Tab::Overview | Tab::Cost => false,
                 };
+                return picked || exited_filter;
             }
-            false
+            exited_filter
         }
         _ => false,
     }
@@ -426,18 +431,7 @@ pub(super) fn handle_key_event_with_mods(
             }
             Tab::Sessions => {
                 if let Some(ev) = app.attention_events.iter().find(|e| !e.acknowledged).cloned() {
-                    match acknowledge_attention_event(&ev.id) {
-                        Ok(true) => {
-                            app.attention_events = read_attention_events(50);
-                            app.toast = format!("Acknowledged attention event {}", ev.id);
-                        }
-                        Ok(false) => {
-                            app.toast = format!("Attention event {} not found.", ev.id);
-                        }
-                        Err(err) => {
-                            app.toast = format!("Ack failed: {err}");
-                        }
-                    }
+                    app.trigger_attention_ack(ev.id);
                 } else {
                     app.toast = "No unacknowledged attention events.".into();
                 }

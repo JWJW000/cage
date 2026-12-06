@@ -707,4 +707,35 @@ fn tui_phase8_approval_modal_targets_exact_id_handles_disconnects_and_cjk_width(
 
     let cjk_lines = vec![ratatui::text::Line::from("中文测试一行")];
     assert_eq!(super::modals::wrapped_line_count(&cjk_lines, 6), 2);
+
+    // Phase 15: word-wrap line count matches ratatui Wrap { trim: false }
+    let word_lines = vec![ratatui::text::Line::from("abcd efghij kl")];
+    // At width 8: "abcd " (5) + "efghij" wraps onto next line -> "efghij " + "kl" -> 3 lines (not ceil(14/8)=2!)
+    assert!(
+        super::modals::wrapped_line_count(&word_lines, 8) >= 3,
+        "word-wrapped line count must account for word boundaries"
+    );
+
+    // Phase 15: mouse click exits filter_mode cleanly
+    app.filter_mode = true;
+    let click = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 1,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(handle_mouse_event(&mut app, click));
+    assert!(!app.filter_mode, "mouse click must exit filter_mode");
+
+    // Phase 15: footer redacts secrets in app.toast
+    let secret_tok = format!("{}{}", "sk-ant-api03-", "TuiToastLeakTest1234567890abcdef");
+    app.toast = format!("failed with {secret_tok}");
+    let backend = TestBackend::new(100, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+    let rendered = buffer_to_string(&terminal);
+    assert!(
+        !rendered.contains("TuiToastLeakTest1234567890abcdef"),
+        "TUI toast footer must redact secret tokens"
+    );
 }

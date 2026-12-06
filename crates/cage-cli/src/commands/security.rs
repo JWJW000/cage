@@ -16,7 +16,8 @@ use cage_core::guard::{
     uninstall_agent_hook, uninstall_claude_hook, GuardDecision,
 };
 use cage_core::memory_sync::{
-    get_pre_commit_git_hook_status, install_pre_commit_git_hook, uninstall_pre_commit_git_hook,
+    get_pre_commit_git_hook_status, install_pre_commit_git_hook,
+    uninstall_pre_commit_git_hook_with_dry_run,
 };
 use cage_core::policy::{
     init_repo_policy, inspect_repo_policy, revoke_repo_policy, trust_repo_policy,
@@ -293,10 +294,21 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             }
             GuardCommands::Status { agent, json } => {
                 if let Some(a) = agent {
-                    let hooks: Vec<_> = list_agent_hooks()
-                        .into_iter()
+                    let all_hooks = list_agent_hooks();
+                    let hooks: Vec<_> = all_hooks
+                        .iter()
                         .filter(|h| a == "all" || h.agent_id == a)
+                        .cloned()
                         .collect();
+                    if a != "all" && hooks.is_empty() {
+                        let valid: Vec<&str> =
+                            all_hooks.iter().map(|h| h.agent_id.as_str()).collect();
+                        eprintln!(
+                            "Unknown agent `{a}` (expected `all` or one of: {})",
+                            valid.join(", ")
+                        );
+                        process::exit(1);
+                    }
                     if json {
                         print_json(&hooks);
                     } else {
@@ -581,9 +593,13 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                 }
-                GateCommands::Uninstall { path, json } => {
+                GateCommands::Uninstall {
+                    path,
+                    dry_run,
+                    json,
+                } => {
                     let repo = resolve_repo(path);
-                    match uninstall_pre_commit_git_hook(&repo) {
+                    match uninstall_pre_commit_git_hook_with_dry_run(&repo, dry_run) {
                         Ok(res) => {
                             if json {
                                 print_json(&res);
@@ -959,6 +975,15 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 } else {
                     fmt.trim().to_ascii_lowercase()
                 };
+                if !matches!(
+                    eff_fmt.as_str(),
+                    "json" | "sarif" | "markdown" | "md" | "github-annotations" | "annotations" | "text"
+                ) {
+                    eprintln!(
+                        "Unsupported CI format: {eff_fmt} (expected: text | json | sarif | markdown | github-annotations)"
+                    );
+                    process::exit(1);
+                }
                 match run_ci_check(&CiCheckOptions {
                     repo_path: dir.display().to_string(),
                     base_ref: base,

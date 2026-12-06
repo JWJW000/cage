@@ -25,36 +25,6 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
             json,
             action,
         } => {
-            if cache_audit {
-                let rpt = analyze_cache_waste(days);
-                if json {
-                    print_json(&rpt);
-                } else {
-                    println!(
-                        "Prompt Cache Waste ({}d) | Total=${:.2} | Wasted=${:.2} | Hit={}%",
-                        rpt.days_window,
-                        rpt.total_cost_usd,
-                        rpt.total_wasted_usd,
-                        rpt.overall_cache_hit_pct
-                    );
-                    println!(
-                        "  5m TTL expiry: ${:.2} ({} events) | Thrash: ${:.2} ({} events) | Uncompacted (>120k): ${:.2} ({} turns)",
-                        rpt.ttl_expiry_waste_usd,
-                        rpt.ttl_expiry_events,
-                        rpt.cache_thrash_waste_usd,
-                        rpt.thrash_events,
-                        rpt.uncompacted_tail_waste_usd,
-                        rpt.uncompacted_turns
-                    );
-                    for s in rpt.top_waste_sessions.iter().take(8) {
-                        println!(
-                            "  - {} [{}] wasted=${:.2} (hit={}%): {}",
-                            s.project, s.source, s.wasted_usd, s.cache_hit_pct, s.recommendation
-                        );
-                    }
-                }
-                return;
-            }
             if let Some(CostCommands::Pricing { action }) = action {
                 match action {
                     PricingCommands::List { json: sub_json } => {
@@ -123,6 +93,36 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                                 process::exit(1);
                             }
                         }
+                    }
+                }
+                return;
+            }
+            if cache_audit {
+                let rpt = analyze_cache_waste(days);
+                if json {
+                    print_json(&rpt);
+                } else {
+                    println!(
+                        "Prompt Cache Waste ({}d) | Total=${:.2} | Wasted=${:.2} | Hit={}%",
+                        rpt.days_window,
+                        rpt.total_cost_usd,
+                        rpt.total_wasted_usd,
+                        rpt.overall_cache_hit_pct
+                    );
+                    println!(
+                        "  5m TTL expiry: ${:.2} ({} events) | Thrash: ${:.2} ({} events) | Uncompacted (>120k): ${:.2} ({} turns)",
+                        rpt.ttl_expiry_waste_usd,
+                        rpt.ttl_expiry_events,
+                        rpt.cache_thrash_waste_usd,
+                        rpt.thrash_events,
+                        rpt.uncompacted_tail_waste_usd,
+                        rpt.uncompacted_turns
+                    );
+                    for s in rpt.top_waste_sessions.iter().take(8) {
+                        println!(
+                            "  - {} [{}] wasted=${:.2} (hit={}%): {}",
+                            s.project, s.source, s.wasted_usd, s.cache_hit_pct, s.recommendation
+                        );
                     }
                 }
                 return;

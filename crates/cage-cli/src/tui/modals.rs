@@ -200,12 +200,66 @@ pub(super) fn draw_restore_modal(f: &mut Frame, ckpt: &CheckpointItem) {
     f.render_widget(modal, popup);
 }
 
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
 pub(super) fn wrapped_line_count(lines: &[Line], inner_width: u16) -> usize {
-    let w = (inner_width.max(1)) as usize;
-    lines
-        .iter()
-        .map(|l| l.width().max(1).div_ceil(w))
-        .sum()
+    let max_w = (inner_width.max(1)) as usize;
+    let mut total = 0usize;
+    for line in lines {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if text.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut rows = 1usize;
+        let mut col = 0usize;
+        let mut chars = text.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                chars.next();
+                let cw = char_display_width(ch).max(1);
+                if col + cw > max_w {
+                    rows += 1;
+                    col = cw.min(max_w);
+                } else {
+                    col += cw;
+                }
+                continue;
+            }
+            let mut word = String::new();
+            let mut word_w = 0usize;
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                chars.next();
+                word.push(c);
+                word_w += char_display_width(c);
+            }
+            if col > 0 && col + word_w > max_w {
+                rows += 1;
+                col = 0;
+            }
+            if word_w <= max_w {
+                col += word_w;
+            } else {
+                for wc in word.chars() {
+                    let cw = char_display_width(wc);
+                    if col > 0 && col + cw > max_w {
+                        rows += 1;
+                        col = cw;
+                    } else {
+                        col += cw;
+                    }
+                }
+            }
+        }
+        total += rows;
+    }
+    total
 }
 
 pub(super) fn draw_checkpoint_diff_modal(f: &mut Frame, modal: &mut CheckpointDiffModalState) {

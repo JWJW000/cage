@@ -146,17 +146,18 @@ pub(super) fn draw_ui(f: &mut Frame, app: &mut AppState) {
         Tab::Checkpoints => draw_checkpoints(f, body_rect, app),
     }
 
+    let safe_toast = redact_secrets_in_text(&app.toast);
     let footer_text = if app.filter_mode {
         format!("Filter: {}_   │   {}", app.filter_query, app.context_keybar())
     } else if !app.filter_query.is_empty() {
         format!(
             "Filter: [{}]   │   {}   │   {}",
             app.filter_query,
-            app.toast,
+            safe_toast,
             app.context_keybar()
         )
     } else {
-        format!("{}   │   {}", app.context_keybar(), app.toast)
+        format!("{}   │   {}", app.context_keybar(), safe_toast)
     };
     let footer = Paragraph::new(footer_text)
         .style(Style::default().fg(if app.filter_mode {

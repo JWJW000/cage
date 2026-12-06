@@ -1043,6 +1043,9 @@ pub(crate) enum GateCommands {
         /// Repository path (default: current directory)
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Preview hook removal without modifying files
+        #[arg(long)]
+        dry_run: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -1345,6 +1348,9 @@ pub(crate) enum LlmCommands {
         /// Optional source filter (e.g. magpie, alma, cc-switch, claude-code, codex, opencode, local-engines, env)
         #[arg(long)]
         source: Option<String>,
+        /// Preview providers that would be imported without modifying config
+        #[arg(long)]
+        dry_run: bool,
         /// Output machine-readable JSON
         #[arg(long)]
         json: bool,

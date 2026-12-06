@@ -126,28 +126,40 @@ pub fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
 }
 
 pub(crate) fn sanitize_xml_tag_delimiters(text: &str, tag: &str) -> String {
-    let lower = text.to_ascii_lowercase();
     let tag_lower = tag.to_ascii_lowercase();
-    let open_needle = format!("<{tag_lower}");
-    let close_needle = format!("</{tag_lower}");
-    if !lower.contains(&open_needle) && !lower.contains(&close_needle) {
+    if tag_lower.is_empty() {
+        return text.to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains(&tag_lower) {
         return text.to_string();
     }
     let bytes = text.as_bytes();
     let lower_bytes = lower.as_bytes();
+    let needle = tag_lower.as_bytes();
     let mut out = String::with_capacity(text.len() + 16);
     let mut i = 0usize;
     while i < bytes.len() {
-        if lower_bytes[i..].starts_with(open_needle.as_bytes())
-            || lower_bytes[i..].starts_with(close_needle.as_bytes())
-        {
-            out.push_str("&lt;");
-            i += 1;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if lower_bytes[j..].starts_with(needle) {
+                out.push_str("&lt;");
+                i += 1;
+                continue;
+            }
         }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }

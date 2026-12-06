@@ -9,7 +9,7 @@ use cage_core::checkpoint::create_checkpoint;
 use cage_core::cleaner::{clean_caches, scan_caches};
 use cage_core::collect_status;
 use cage_core::config::{
-    delete_launch_preset, load_config, save_config, upsert_launch_preset, LaunchPreset,
+    delete_launch_preset, load_config, upsert_launch_preset, LaunchPreset,
 };
 use cage_core::orphans::{cleanup_orphan_processes, scan_orphan_processes};
 use cage_core::ports::{kill_port, scan_ports};
@@ -843,13 +843,12 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     pass_env,
                     prompt_prefix,
                 };
-                let mut cfg = load_config();
-                if let Err(err) = upsert_launch_preset(&mut cfg, preset.clone()) {
-                    emit_cli_err(err, json);
-                }
-                if let Err(err) = save_config(&cfg) {
-                    emit_cli_err(err, json);
-                }
+                let cfg = match cage_core::config::update_config_atomic(|cfg| {
+                    upsert_launch_preset(cfg, preset.clone())
+                }) {
+                    Ok(c) => c,
+                    Err(err) => emit_cli_err(err, json),
+                };
                 if json {
                     let saved = cfg
                         .launch_presets
@@ -862,12 +861,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }
             }
             PresetCommands::Remove { name, json } => {
-                let mut cfg = load_config();
-                let removed = delete_launch_preset(&mut cfg, &name);
+                let removed = match cage_core::config::update_config_atomic_with(|cfg| {
+                    let removed = delete_launch_preset(cfg, &name);
+                    Ok((removed, removed))
+                }) {
+                    Ok(r) => r,
+                    Err(err) => emit_cli_err(err, json),
+                };
                 if removed {
-                    if let Err(err) = save_config(&cfg) {
-                        emit_cli_err(err, json);
-                    }
                     if json {
                         print_json(&serde_json::json!({
                             "name": name,

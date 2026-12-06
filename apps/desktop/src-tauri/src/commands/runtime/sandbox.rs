@@ -1,7 +1,7 @@
 use crate::commands::spawn_blocking_res;
 use crate::tray::expand_tilde_path;
 use cage_core::config::{
-    delete_launch_preset as core_delete_launch_preset, load_config, save_config,
+    delete_launch_preset as core_delete_launch_preset, load_config,
     upsert_launch_preset as core_upsert_launch_preset, CageConfig, LaunchPreset,
 };
 use cage_core::guard::resolve_cage_cli_bin;
@@ -133,9 +133,10 @@ pub(crate) async fn get_available_terminals_cmd() -> Result<Vec<InstalledApp>, S
 #[tauri::command]
 pub(crate) async fn upsert_launch_preset_cmd(preset: LaunchPreset) -> Result<CageConfig, String> {
     spawn_blocking_res("保存启动预设失败", move || -> Result<CageConfig, String> {
-        let mut cfg = load_config();
-        core_upsert_launch_preset(&mut cfg, preset).map_err(|e| e.to_string())?;
-        save_config(&cfg).map_err(|e| e.to_string())?;
+        let cfg = cage_core::config::update_config_atomic(|cfg| {
+            core_upsert_launch_preset(cfg, preset)
+        })
+        .map_err(|e| e.to_string())?;
         Ok(cfg.masked_for_output())
     })
     .await
@@ -144,11 +145,15 @@ pub(crate) async fn upsert_launch_preset_cmd(preset: LaunchPreset) -> Result<Cag
 #[tauri::command]
 pub(crate) async fn delete_launch_preset_cmd(name: String) -> Result<CageConfig, String> {
     spawn_blocking_res("删除启动预设失败", move || -> Result<CageConfig, String> {
-        let mut cfg = load_config();
-        if !core_delete_launch_preset(&mut cfg, &name) {
-            return Err(format!("未找到启动预设：{name}"));
-        }
-        save_config(&cfg).map_err(|e| e.to_string())?;
+        let cfg = cage_core::config::update_config_atomic(|cfg| {
+            if !core_delete_launch_preset(cfg, &name) {
+                return Err(cage_core::CageError::SafetyBlocked(format!(
+                    "未找到启动预设：{name}"
+                )));
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())?;
         Ok(cfg.masked_for_output())
     })
     .await

@@ -367,18 +367,13 @@ pub fn delete_model_pricing_override_in_config(cfg: &mut CageConfig, pattern: &s
 }
 
 pub fn upsert_model_pricing_override(entry: ModelPricingOverride) -> Result<CageConfig> {
-    let mut cfg = load_config();
-    upsert_model_pricing_override_in_config(&mut cfg, entry)?;
-    save_config(&cfg)?;
-    Ok(cfg)
+    update_config_atomic(|cfg| upsert_model_pricing_override_in_config(cfg, entry))
 }
 
 pub fn delete_model_pricing_override(pattern: &str) -> Result<bool> {
-    let mut cfg = load_config();
-    let removed = delete_model_pricing_override_in_config(&mut cfg, pattern);
-    if removed {
-        save_config(&cfg)?;
-    }
-    Ok(removed)
+    update_config_atomic_with(|cfg| {
+        let removed = delete_model_pricing_override_in_config(cfg, pattern);
+        Ok((removed, removed))
+    })
 }
 

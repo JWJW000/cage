@@ -383,7 +383,8 @@ mod validate;
 mod tests;
 
 pub use io::{
-    config_path, load_config, runtime_policy_snapshot_path, save_config, write_private_atomic_file,
+    config_path, load_config, load_config_strict, runtime_policy_snapshot_path, save_config,
+    update_config_atomic, update_config_atomic_with, write_private_atomic_file,
     write_runtime_policy_snapshot,
 };
 pub use validate::{

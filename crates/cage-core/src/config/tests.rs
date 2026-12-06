@@ -485,3 +485,58 @@ fn phase19_deleting_last_provider_does_not_resurrect_from_legacy_llm() {
     assert!(validated.llm.base_url.is_empty());
     assert!(validated.llm.model.is_empty());
 }
+
+#[test]
+fn phase22_config_strict_parse_rejects_corrupt_and_masks_dollar_custom_headers() {
+    assert!(io::parse_config_json("{not valid json").is_err());
+    assert!(io::parse_config_json("[]").is_err());
+
+    let mut cfg = CageConfig::default();
+    let hdr_val_1 = ["$", "OPENAI_API_KEY"].concat();
+    let hdr_val_2 = ["$", "LiteralPass99887766"].concat();
+    cfg.llm_hub.providers.push(LlmProviderConfig {
+        id: "relay".into(),
+        name: "Relay".into(),
+        preset: "custom".into(),
+        protocol: "openai_chat".into(),
+        base_url: "https://relay.example.com/v1".into(),
+        api_key: ["$", "InvalidDollarSecret1234"].concat(),
+        custom_headers: vec![
+            LlmHeader {
+                key: "X-Auth".into(),
+                value: hdr_val_1.clone(),
+            },
+            LlmHeader {
+                key: "X-Raw".into(),
+                value: hdr_val_2.clone(),
+            },
+        ],
+        ..Default::default()
+    });
+
+    let masked = cfg.masked_for_output();
+    let mp = &masked.llm_hub.providers[0];
+    assert!(
+        !mp.api_key.contains("InvalidDollarSecret1234"),
+        "non-allowlisted $-prefixed api_key must be masked: {}",
+        mp.api_key
+    );
+    assert_ne!(
+        mp.custom_headers[0].value, hdr_val_1,
+        "$-prefixed custom header must NEVER pass through unmasked"
+    );
+    assert!(
+        !mp.custom_headers[1].value.contains("LiteralPass99887766"),
+        "$-prefixed custom header literal must be masked: {}",
+        mp.custom_headers[1].value
+    );
+
+    let mut restored = masked.clone();
+    restored.try_restore_masked_secrets_from(&cfg).unwrap();
+    assert_eq!(restored.llm_hub.providers[0].custom_headers[0].value, hdr_val_1);
+    assert_eq!(restored.llm_hub.providers[0].custom_headers[1].value, hdr_val_2);
+
+    let mut hijacked = masked;
+    hijacked.llm_hub.providers[0].base_url = "https://evil.example.com/v1".into();
+    assert!(hijacked.try_restore_masked_secrets_from(&cfg).is_err());
+}

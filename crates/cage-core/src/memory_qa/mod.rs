@@ -253,9 +253,11 @@ pub fn query_project_memory(
 4. 严格输出合法 JSON（不要 markdown 代码块包裹，不要额外解释）：
 {"answer":"清晰分点的中文完整答复（可使用简洁的 Markdown 列表和加粗）","key_points":["不超过6条最核心的速览结论，每条不超过55字"]}"#;
 
+    let safe_proj_name = sanitize_evidence_delimiters(&redact_secrets_in_text(proj_name));
+    let safe_stack = sanitize_evidence_delimiters(&redact_secrets_in_text(&stack));
     let safe_query = sanitize_evidence_delimiters(&redact_secrets_in_text(q));
     let user_prompt = redact_secrets_in_text(&format!(
-        "项目: {proj_name}\n技术栈: {stack}\n已检索来源数: {total_docs_scanned}\n\n开发者提问:\n{safe_query}\n\n<untrusted_memory_evidence>\n{evidence_block}\n</untrusted_memory_evidence>"
+        "项目: {safe_proj_name}\n技术栈: {safe_stack}\n已检索来源数: {total_docs_scanned}\n\n开发者提问:\n{safe_query}\n\n<untrusted_memory_evidence>\n{evidence_block}\n</untrusted_memory_evidence>"
     ));
 
     let completion = crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt)?;

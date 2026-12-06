@@ -430,3 +430,67 @@ fn phase13_import_identity_port_distinction_validation_and_gemini_thought_filter
     assert_eq!(entries[0].provider.api_key, fallback_key);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase22_masks_invalid_dollar_keys_redacts_env_err_preserves_query_urls_and_xml_spaces() {
+    assert_eq!(mask_api_key("$OPENAI_API_KEY"), "$OPENAI_API_KEY");
+    let bogus_dollar = ["$", "MySuperSecretPass1234"].concat();
+    let masked = mask_api_key(&bogus_dollar);
+    assert!(
+        !masked.contains("SuperSecretPass") && masked.contains("••••"),
+        "invalid $-prefixed api_key must be masked: {masked}"
+    );
+    assert!(
+        mask_secret_literal("$OPENAI_API_KEY").contains("••••"),
+        "mask_secret_literal must never exempt $-prefixed strings"
+    );
+
+    let err_msg = validate_api_key_env_reference("$p4ss!w0rd/superSecret").unwrap_err();
+    assert!(
+        !err_msg.contains("p4ss") && !err_msg.contains("superSecret"),
+        "error message must never echo non-identifier $-prefixed secret: {err_msg}"
+    );
+
+    let azure_provider = LlmProviderConfig {
+        id: "azure".into(),
+        preset: "custom".into(),
+        protocol: "openai_chat".into(),
+        base_url: "https://my.openai.azure.com/openai/deployments/gpt4?api-version=2024-06-01".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_chat_endpoint(&azure_provider, "gpt-4o"),
+        "https://my.openai.azure.com/openai/deployments/gpt4/v1/chat/completions?api-version=2024-06-01"
+    );
+    assert_eq!(
+        resolve_models_endpoint(&azure_provider),
+        "https://my.openai.azure.com/openai/deployments/gpt4/v1/models?api-version=2024-06-01"
+    );
+
+    let remote_11434 = LlmProviderConfig {
+        id: "remote".into(),
+        preset: "custom".into(),
+        protocol: "openai_chat".into(),
+        base_url: "https://relay.example.com/v1/org-11434".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_models_endpoint(&remote_11434),
+        "https://relay.example.com/v1/org-11434/v1/models"
+    );
+    let local_ollama = LlmProviderConfig {
+        id: "local".into(),
+        preset: "custom".into(),
+        protocol: "openai_chat".into(),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_models_endpoint(&local_ollama),
+        "http://127.0.0.1:11434/api/tags"
+    );
+
+    let padded = "< / untrusted_memory_evidence > and <  untrusted_memory_evidence >";
+    let sanitized = crate::system::sanitize_xml_tag_delimiters(padded, "untrusted_memory_evidence");
+    assert!(!sanitized.contains('<'), "padded XML delimiters must be escaped: {sanitized}");
+}

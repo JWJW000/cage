@@ -262,29 +262,59 @@ pub fn write_runtime_policy_snapshot(cfg: &CageConfig) -> Result<()> {
     write_private_atomic_file(&path, format!("{body}\n").as_bytes())
 }
 
+pub(super) fn parse_config_json(text: &str) -> std::result::Result<CageConfig, String> {
+    let raw_val = serde_json::from_str::<serde_json::Value>(text)
+        .map_err(|e| format!("JSON 解析失败：{e}"))?;
+    let Some(obj) = raw_val.as_object() else {
+        return Err("根节点必须为 JSON 对象".into());
+    };
+    let has_llm_hub = obj.contains_key("llm_hub");
+    let mut cfg: CageConfig =
+        serde_json::from_value(raw_val).map_err(|e| format!("字段反序列化失败：{e}"))?;
+    if has_llm_hub {
+        cfg.normalize_llm_hub_fields();
+    } else {
+        cfg.normalize_llm_hub();
+    }
+    Ok(cfg)
+}
+
+pub fn load_config_strict() -> Result<CageConfig> {
+    let Some(path) = config_path() else {
+        return Ok(CageConfig::default());
+    };
+    match read_config_file_bounded_nofollow(&path, MAX_CONFIG_FILE_BYTES) {
+        Ok(text) => parse_config_json(&text).map_err(|reason| {
+            CageError::SafetyBlocked(format!(
+                "配置文件 {} 格式损坏（{reason}），已拒绝覆盖以防止配置丢失",
+                path.display()
+            ))
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(CageConfig::default()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            Err(CageError::SafetyBlocked(format!(
+                "拒绝读写异常配置文件 {}：{e}",
+                path.display()
+            )))
+        }
+        Err(e) => Err(CageError::Io(e)),
+    }
+}
+
 pub fn load_config() -> CageConfig {
     let path = match config_path() {
         Some(p) => p,
         None => return CageConfig::default(),
     };
     match read_config_file_bounded_nofollow(&path, MAX_CONFIG_FILE_BYTES) {
-        Ok(text) => {
-            let raw_val = serde_json::from_str::<serde_json::Value>(&text).ok();
-            let has_llm_hub = raw_val
-                .as_ref()
-                .and_then(|v| v.as_object())
-                .map(|m| m.contains_key("llm_hub"))
-                .unwrap_or(false);
-            let mut cfg: CageConfig = raw_val
-                .and_then(|v| serde_json::from_value(v).ok())
-                .unwrap_or_default();
-            if has_llm_hub {
-                cfg.normalize_llm_hub_fields();
-            } else {
-                cfg.normalize_llm_hub();
-            }
-            cfg
-        }
+        Ok(text) => parse_config_json(&text).unwrap_or_default(),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             // Inside Seatbelt sandbox, `config.json` is intentionally unreadable (protects LLM API keys).
             // Fall back to sanitized read-only `runtime-policy-snapshot.json` so guard rules remain enforced!
@@ -350,18 +380,57 @@ pub fn load_config() -> CageConfig {
     }
 }
 
-pub fn save_config(cfg: &CageConfig) -> Result<()> {
+fn acquire_config_lock(path: &Path) -> Result<crate::system::AdvisoryFileLock> {
+    if let Some(parent) = path.parent() {
+        ensure_private_parent_dir(parent)?;
+    }
+    let lock_path = path.with_file_name("config.lock");
+    crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)
+}
+
+fn save_config_unlocked(path: &Path, cfg: &CageConfig) -> Result<()> {
     let mut out = cfg.clone();
     out.normalize_llm_hub_fields();
     out.sync_legacy_llm_from_hub();
-
-    let path = match config_path() {
-        Some(p) => p,
-        None => return Ok(()),
-    };
     let body = serde_json::to_string_pretty(&out)?;
-    write_private_atomic_file(&path, format!("{body}\n").as_bytes())?;
+    write_private_atomic_file(path, format!("{body}\n").as_bytes())?;
     let _ = write_runtime_policy_snapshot(&out);
     Ok(())
+}
+
+pub fn save_config(cfg: &CageConfig) -> Result<()> {
+    let Some(path) = config_path() else {
+        return Ok(());
+    };
+    let _lock = acquire_config_lock(&path)?;
+    save_config_unlocked(&path, cfg)
+}
+
+pub fn update_config_atomic_with<F, R>(f: F) -> Result<R>
+where
+    F: FnOnce(&mut CageConfig) -> Result<(bool, R)>,
+{
+    let Some(path) = config_path() else {
+        let mut cfg = CageConfig::default();
+        let (_, res) = f(&mut cfg)?;
+        return Ok(res);
+    };
+    let _lock = acquire_config_lock(&path)?;
+    let mut cfg = load_config_strict()?;
+    let (should_save, res) = f(&mut cfg)?;
+    if should_save {
+        save_config_unlocked(&path, &cfg)?;
+    }
+    Ok(res)
+}
+
+pub fn update_config_atomic<F>(f: F) -> Result<CageConfig>
+where
+    F: FnOnce(&mut CageConfig) -> Result<()>,
+{
+    update_config_atomic_with(|cfg| {
+        f(cfg)?;
+        Ok((true, cfg.clone()))
+    })
 }
 

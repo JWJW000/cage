@@ -338,6 +338,20 @@ fn has_version_segment(base: &str) -> bool {
     trimmed.ends_with("/v1beta/openai") || trimmed.ends_with("/api/v3")
 }
 
+fn split_url_path_and_query(raw: &str) -> (&str, Option<&str>) {
+    match raw.split_once('?') {
+        Some((p, q)) => (p.trim_end_matches('/'), Some(q)),
+        None => (raw.trim_end_matches('/'), None),
+    }
+}
+
+fn attach_optional_query(path: String, query: Option<&str>) -> String {
+    match query {
+        Some(q) if !q.is_empty() => format!("{path}?{q}"),
+        _ => path,
+    }
+}
+
 pub fn resolve_chat_endpoint(provider: &LlmProviderConfig, model_id: &str) -> String {
     let ov = provider.endpoint_override.trim();
     if !ov.is_empty() {
@@ -347,12 +361,12 @@ pub fn resolve_chat_endpoint(provider: &LlmProviderConfig, model_id: &str) -> St
     if let Some(exact) = raw.strip_suffix('#') {
         return exact.trim().replace("{model}", model_id);
     }
-    let base = raw.trim_end_matches('/');
+    let (base, query_opt) = split_url_path_and_query(raw);
     if base.is_empty() {
         return String::new();
     }
 
-    match provider.protocol.as_str() {
+    let resolved = match provider.protocol.as_str() {
         "anthropic" => {
             if base.ends_with("/messages") {
                 base.to_string()
@@ -390,24 +404,26 @@ pub fn resolve_chat_endpoint(provider: &LlmProviderConfig, model_id: &str) -> St
                 format!("{base}/v1/chat/completions")
             }
         }
-    }
+    };
+    attach_optional_query(resolved, query_opt)
 }
 
 pub fn resolve_models_endpoint(provider: &LlmProviderConfig) -> String {
     let raw = provider.base_url.trim().trim_end_matches('#');
-    let base = raw.trim_end_matches('/');
+    let (base, query_opt) = split_url_path_and_query(raw);
     if base.is_empty() {
         return String::new();
     }
-    if provider.preset == "ollama" || base.contains("11434") {
-        // Native Ollama tag list gives every pulled local model reliably
+    let is_ollama_port = is_local_endpoint(base)
+        && canonical_url_origin(base).is_some_and(|(_, _, port)| port == 11434);
+    if provider.preset == "ollama" || is_ollama_port {
         let origin = base
             .strip_suffix("/v1")
             .unwrap_or(base)
             .trim_end_matches('/');
-        return format!("{origin}/api/tags");
+        return attach_optional_query(format!("{origin}/api/tags"), query_opt);
     }
-    match provider.protocol.as_str() {
+    let resolved = match provider.protocol.as_str() {
         "gemini" => {
             if base.ends_with("/v1beta") || base.ends_with("/v1") {
                 format!("{base}/models")
@@ -435,7 +451,8 @@ pub fn resolve_models_endpoint(provider: &LlmProviderConfig) -> String {
                 format!("{b}/v1/models")
             }
         }
-    }
+    };
+    attach_optional_query(resolved, query_opt)
 }
 
 pub fn is_allowed_llm_api_key_env_var(name: &str) -> bool {
@@ -486,6 +503,17 @@ pub fn is_allowed_llm_api_key_env_var(name: &str) -> bool {
     ALLOWED.contains(&name)
 }
 
+fn is_valid_env_var_identifier(var: &str) -> bool {
+    let bytes = var.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 pub fn validate_api_key_env_reference(raw: &str) -> std::result::Result<Option<String>, String> {
     let trimmed = raw.trim();
     if !trimmed.starts_with('$') {
@@ -503,7 +531,7 @@ pub fn validate_api_key_env_reference(raw: &str) -> std::result::Result<Option<S
         }
         rest
     };
-    if var.is_empty() {
+    if !is_valid_env_var_identifier(var) {
         return Err("无效的环境变量引用".into());
     }
     if !is_allowed_llm_api_key_env_var(var) {
@@ -527,21 +555,36 @@ pub fn resolve_api_key(raw: &str) -> std::result::Result<String, String> {
     }
 }
 
-pub fn mask_api_key(raw: &str) -> String {
+pub fn mask_secret_literal(raw: &str) -> String {
     let t = raw.trim();
     if t.is_empty() {
         return "无密钥".into();
-    }
-    if t.starts_with('$') {
-        return t.to_string();
     }
     let chars: Vec<char> = t.chars().collect();
     if chars.len() <= 8 {
         return "••••".into();
     }
     let prefix: String = chars.iter().take(4).collect();
-    let suffix: String = chars.iter().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+    let suffix: String = chars
+        .iter()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
     format!("{prefix}••••{suffix}")
+}
+
+pub fn mask_api_key(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "无密钥".into();
+    }
+    if t.starts_with('$') && validate_api_key_env_reference(t).ok().flatten().is_some() {
+        return t.to_string();
+    }
+    mask_secret_literal(t)
 }
 
 fn is_ipv4_loopback(host: &str) -> bool {

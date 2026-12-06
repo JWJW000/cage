@@ -7,7 +7,7 @@ use super::{
     canonical_url_origin, host_of, mask_api_key, redact_url_credentials,
     validate_api_key_env_reference,
 };
-use crate::config::{load_config, save_config, CageConfig, LlmHeader, LlmProviderConfig};
+use crate::config::{CageConfig, LlmHeader, LlmProviderConfig};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -132,7 +132,6 @@ pub fn discover_local_sources(cfg: &CageConfig) -> Vec<LocalImportSource> {
 /// Safely import user-selected local provider refs by re-reading local sources inside Rust
 /// (raw API keys never transit through WebView IPC) and saving atomically to 0600 `config.json`.
 pub fn import_local_sources(picks: &[LocalImportPick]) -> Result<LocalImportResult> {
-    let mut cfg = load_config();
     let raw_sources = scan_all_local_sources_raw();
     let mut by_key: HashMap<(String, String), RawImportEntry> = HashMap::new();
     for src in raw_sources {
@@ -141,69 +140,70 @@ pub fn import_local_sources(picks: &[LocalImportPick]) -> Result<LocalImportResu
         }
     }
 
-    let mut imported_count = 0usize;
-    let mut skipped_count = 0usize;
-    let mut added_names = Vec::new();
+    crate::config::update_config_atomic_with(|cfg| {
+        let mut imported_count = 0usize;
+        let mut skipped_count = 0usize;
+        let mut added_names = Vec::new();
 
-    for pk in picks {
-        let Some(entry) = by_key.get(&(pk.source_id.clone(), pk.ref_id.clone())) else {
-            skipped_count += 1;
-            continue;
-        };
-        if entry.skip_reason.is_some() {
-            skipped_count += 1;
-            continue;
-        }
-        if validate_api_key_env_reference(&entry.provider.api_key).is_err()
-            || sanitize_http_url(&entry.provider.base_url).is_err()
-        {
-            skipped_count += 1;
-            continue;
-        }
-        let mut p = entry.provider.clone();
-        p.source_tag = format!("import:{}", pk.source_id);
+        for pk in picks {
+            let Some(entry) = by_key.get(&(pk.source_id.clone(), pk.ref_id.clone())) else {
+                skipped_count += 1;
+                continue;
+            };
+            if entry.skip_reason.is_some() {
+                skipped_count += 1;
+                continue;
+            }
+            if validate_api_key_env_reference(&entry.provider.api_key).is_err()
+                || sanitize_http_url(&entry.provider.base_url).is_err()
+            {
+                skipped_count += 1;
+                continue;
+            }
+            let mut p = entry.provider.clone();
+            p.source_tag = format!("import:{}", pk.source_id);
 
-        if cfg
-            .llm_hub
-            .providers
-            .iter()
-            .any(|h| same_provider_identity(h, &p))
-        {
-            skipped_count += 1;
-            continue;
-        }
-
-        if pk.mode == "replace" {
-            if let Some(pos) = cfg
+            if cfg
                 .llm_hub
                 .providers
                 .iter()
-                .position(|h| h.id == p.id || h.name.eq_ignore_ascii_case(&p.name))
+                .any(|h| same_provider_identity(h, &p))
             {
-                let keep_id = cfg.llm_hub.providers[pos].id.clone();
-                p.id = keep_id;
-                added_names.push(p.name.clone());
-                cfg.llm_hub.providers[pos] = p;
-                imported_count += 1;
+                skipped_count += 1;
                 continue;
             }
+
+            if pk.mode == "replace" {
+                if let Some(pos) = cfg
+                    .llm_hub
+                    .providers
+                    .iter()
+                    .position(|h| h.id == p.id || h.name.eq_ignore_ascii_case(&p.name))
+                {
+                    let keep_id = cfg.llm_hub.providers[pos].id.clone();
+                    p.id = keep_id;
+                    added_names.push(p.name.clone());
+                    cfg.llm_hub.providers[pos] = p;
+                    imported_count += 1;
+                    continue;
+                }
+            }
+
+            p.id = unique_provider_id(&p.id, &cfg.llm_hub.providers);
+            p.name = unique_provider_name(&p.name, &cfg.llm_hub.providers);
+            added_names.push(p.name.clone());
+            cfg.llm_hub.providers.push(p);
+            imported_count += 1;
         }
 
-        p.id = unique_provider_id(&p.id, &cfg.llm_hub.providers);
-        p.name = unique_provider_name(&p.name, &cfg.llm_hub.providers);
-        added_names.push(p.name.clone());
-        cfg.llm_hub.providers.push(p);
-        imported_count += 1;
-    }
-
-    cfg.normalize_llm_hub_fields();
-    save_config(&cfg)?;
-
-    Ok(LocalImportResult {
-        imported_count,
-        skipped_count,
-        added_names,
-        config: cfg.masked_for_output(),
+        cfg.normalize_llm_hub_fields();
+        let res = LocalImportResult {
+            imported_count,
+            skipped_count,
+            added_names,
+            config: cfg.masked_for_output(),
+        };
+        Ok((imported_count > 0, res))
     })
 }
 

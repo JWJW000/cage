@@ -63,7 +63,7 @@ impl LlmProviderConfig {
                 .find(|dh| dh.key.eq_ignore_ascii_case(&h.key))
             {
                 if !orig.value.trim().is_empty()
-                    && h.value == crate::llm::mask_api_key(&orig.value)
+                    && h.value == crate::llm::mask_secret_literal(&orig.value)
                 {
                     if same_origin {
                         h.value = orig.value.clone();
@@ -108,7 +108,7 @@ impl LlmHubConfig {
             p.endpoint_override = crate::llm::redact_url_credentials(&p.endpoint_override);
             for h in &mut p.custom_headers {
                 if !h.value.trim().is_empty() {
-                    h.value = crate::llm::mask_api_key(&h.value);
+                    h.value = crate::llm::mask_secret_literal(&h.value);
                 }
             }
         }
@@ -188,9 +188,15 @@ impl CageConfig {
             let key = self.llm.api_key.trim();
             let is_local = base.contains("127.0.0.1") || base.contains("localhost");
             if (self.llm.enabled || !key.is_empty() || is_local) && !base.is_empty() {
-                let (id, name, preset) = if base.contains("11434") {
+                let is_ollama_port = is_local
+                    && crate::llm::canonical_url_origin(base)
+                        .is_some_and(|(_, _, port)| port == 11434);
+                let is_lmstudio_port = is_local
+                    && crate::llm::canonical_url_origin(base)
+                        .is_some_and(|(_, _, port)| port == 1234);
+                let (id, name, preset) = if is_ollama_port {
                     ("ollama", "Ollama 本地", "ollama")
-                } else if base.contains("1234") {
+                } else if is_lmstudio_port {
                     ("lmstudio", "LM Studio 本地", "lmstudio")
                 } else if base.contains("deepseek.com") {
                     ("deepseek", "DeepSeek", "deepseek")

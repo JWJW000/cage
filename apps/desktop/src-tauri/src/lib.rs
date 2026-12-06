@@ -9,7 +9,7 @@ use cage_core::approval::{
     default_approval_admin_socket_path, default_approval_admin_token_path,
     default_approval_socket_path, generate_admin_token,
 };
-use cage_core::config::{load_config, write_runtime_policy_snapshot};
+use cage_core::config::write_runtime_policy_snapshot;
 use cage_core::sessions::scan_live_sessions_cached;
 use cage_core::collect_tray_summary;
 use std::collections::HashSet;
@@ -81,7 +81,9 @@ pub fn run() {
 
             let _tray = builder.build(app)?;
 
-            let _ = write_runtime_policy_snapshot(&load_config());
+            if let Ok(cfg) = cage_core::config::load_config_strict() {
+                let _ = write_runtime_policy_snapshot(&cfg);
+            }
 
             let approval_broker = Arc::new(ApprovalBroker::new());
             app.manage(Arc::clone(&approval_broker));

@@ -546,38 +546,7 @@ fn count_term_occurrences(haystack_lc: &str, term: &QueryTerm) -> usize {
 }
 
 pub(super) fn sanitize_evidence_delimiters(text: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    let needle = "untrusted_memory_evidence";
-    if !lower.contains(needle) {
-        return text.to_string();
-    }
-    let bytes = text.as_bytes();
-    let lower_bytes = lower.as_bytes();
-    let mut out = String::with_capacity(text.len() + 16);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            let mut j = i + 1;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'/' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-            }
-            if lower_bytes[j..].starts_with(needle.as_bytes()) {
-                out.push_str("&lt;");
-                i += 1;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    crate::system::sanitize_xml_tag_delimiters(text, "untrusted_memory_evidence")
 }
 
 pub(super) fn focus_snippet_around_matches(text: &str, matched: &[String], max_chars: usize) -> String {

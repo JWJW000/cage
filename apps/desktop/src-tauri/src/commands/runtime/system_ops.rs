@@ -3,7 +3,7 @@ use crate::commands::{spawn_blocking_invalidating_doctor, spawn_blocking_res};
 use crate::tray::{expand_tilde_path, update_tray_from_summary};
 use cage_core::audit::{docker_container_action, docker_prune_stopped};
 use cage_core::cleaner::{clean_caches, scan_caches, CleanResult, CleanerReport};
-use cage_core::config::{load_config, save_config, CageConfig};
+use cage_core::config::{load_config, CageConfig};
 use cage_core::guard::{
     install_cage_cli_to_path as core_install_cage_cli_to_path, resolve_cage_cli_bin,
 };
@@ -256,22 +256,23 @@ pub(crate) async fn update_config(
     let (masked_validated, summary) = spawn_blocking_res(
         "保存配置失败",
         move || -> Result<(CageConfig, TraySummary), String> {
-            let prev = load_config();
-            if !prev.llm_hub.providers.is_empty() && config.llm_hub.providers.is_empty() {
-                config.llm.enabled = false;
-                config.llm.api_key.clear();
-                config.llm.base_url.clear();
-                config.llm.model.clear();
-                config.llm_hub.default_model = None;
-                config.llm_hub.audit_model = None;
-                config.llm_hub.fallback_model = None;
-            }
-            config
-                .try_restore_masked_secrets_from(&prev)
-                .map_err(|e| e.to_string())?;
-            let validated = cage_core::config::validate_and_normalize_config(&config)
-                .map_err(|e| e.to_string())?;
-            save_config(&validated).map_err(|e| e.to_string())?;
+            let (prev, validated) = cage_core::config::update_config_atomic_with(|disk_cfg| {
+                let prev = disk_cfg.clone();
+                if !prev.llm_hub.providers.is_empty() && config.llm_hub.providers.is_empty() {
+                    config.llm.enabled = false;
+                    config.llm.api_key.clear();
+                    config.llm.base_url.clear();
+                    config.llm.model.clear();
+                    config.llm_hub.default_model = None;
+                    config.llm_hub.audit_model = None;
+                    config.llm_hub.fallback_model = None;
+                }
+                config.try_restore_masked_secrets_from(&prev)?;
+                let validated = cage_core::config::validate_and_normalize_config(&config)?;
+                *disk_cfg = validated.clone();
+                Ok((true, (prev, validated)))
+            })
+            .map_err(|e| e.to_string())?;
             if prev.memory_watch_roots != validated.memory_watch_roots {
                 invalidate_memory_cache();
             }

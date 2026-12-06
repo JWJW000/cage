@@ -574,43 +574,26 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
             ),
         ];
         for sql in &queries {
-            let mut cmd = std::process::Command::new("/usr/bin/sqlite3");
-            cmd.arg("-readonly")
-                .arg("-json")
-                .arg("-cmd")
-                .arg(".timeout 1500")
-                .arg(&oc_db)
-                .arg(sql);
-            if let Ok((stdout, truncated)) =
-                crate::system::run_cmd_stdout_capped(&mut cmd, 2 * 1024 * 1024, "opencode sqlite3: ")
-            {
-                if stdout.iter().all(|b| b.is_ascii_whitespace()) {
-                    break;
-                }
-                if truncated {
-                    break;
-                }
-                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&stdout) {
-                    let mut oc_sids: HashSet<String> = HashSet::new();
-                    for row in rows {
-                        let sid = row.get("sid").and_then(|v| v.as_str()).unwrap_or("opencode");
-                        let is_user = row.get("role").and_then(|v| v.as_str()) == Some("user");
-                        let text = row.get("body").and_then(|v| v.as_str()).unwrap_or("");
-                        let cleaned = strip_injected_xml_blocks(text);
-                        if !cleaned.trim().is_empty() {
-                            oc_sids.insert(sid.to_string());
-                            snippets.push(RawSessionSnippet {
-                                agent: "OpenCode".into(),
-                                session_label: sid.chars().take(12).collect(),
-                                timestamp: None,
-                                text: cleaned,
-                                is_user,
-                            });
-                        }
+            if let Some(rows) = crate::cost::run_sqlite_json_checked(&oc_db, sql) {
+                let mut oc_sids: HashSet<String> = HashSet::new();
+                for row in rows {
+                    let sid = row.get("sid").and_then(|v| v.as_str()).unwrap_or("opencode");
+                    let is_user = row.get("role").and_then(|v| v.as_str()) == Some("user");
+                    let text = row.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                    let cleaned = strip_injected_xml_blocks(text);
+                    if !cleaned.trim().is_empty() {
+                        oc_sids.insert(sid.to_string());
+                        snippets.push(RawSessionSnippet {
+                            agent: "OpenCode".into(),
+                            session_label: sid.chars().take(12).collect(),
+                            timestamp: None,
+                            text: cleaned,
+                            is_user,
+                        });
                     }
-                    sessions_scanned += oc_sids.len();
-                    break;
                 }
+                sessions_scanned += oc_sids.len();
+                break;
             }
         }
     }

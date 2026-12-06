@@ -1,7 +1,7 @@
 use super::dlp::{redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
 use super::files::normalize_lexical_path;
 use super::{GuardDecision, GuardRuleInfo, GuardVerdict};
-use crate::config::{load_config, save_config, CageConfig, CustomGuardRule};
+use crate::config::{load_config, CageConfig, CustomGuardRule};
 use crate::{CageError, Result};
 use regex::Regex;
 use std::path::{Path, PathBuf};
@@ -219,18 +219,20 @@ pub fn set_rule_mode(rule_id: &str, mode: &str) -> Result<Vec<GuardRuleInfo>> {
     if !matches!(clean_mode.as_str(), "block" | "warn" | "off") {
         return Err(CageError::SafetyBlocked(format!("不支持的规则模式: {mode}")));
     }
-    let mut cfg = load_config();
-    if let Some(cr) = cfg.custom_rules.iter_mut().find(|r| r.id == rule_id) {
-        if clean_mode == "off" {
-            cr.enabled = false;
+    crate::config::update_config_atomic(|cfg| {
+        if let Some(cr) = cfg.custom_rules.iter_mut().find(|r| r.id == rule_id) {
+            if clean_mode == "off" {
+                cr.enabled = false;
+            } else {
+                cr.enabled = true;
+                cr.decision = clean_mode.clone();
+            }
         } else {
-            cr.enabled = true;
-            cr.decision = clean_mode;
+            cfg.rule_overrides
+                .insert(rule_id.to_string(), clean_mode.clone());
         }
-    } else {
-        cfg.rule_overrides.insert(rule_id.to_string(), clean_mode);
-    }
-    save_config(&cfg)?;
+        Ok(())
+    })?;
     Ok(list_guard_rules())
 }
 
@@ -246,31 +248,33 @@ pub fn add_custom_rule(name: &str, pattern: &str, decision: &str, reason: &str) 
     } else {
         "block"
     };
-    let mut cfg = load_config();
-    let max_num = cfg
-        .custom_rules
-        .iter()
-        .filter_map(|r| r.id.strip_prefix("CUSTOM-")?.parse::<usize>().ok())
-        .max()
-        .unwrap_or(0);
-    let next_num = max_num.max(cfg.custom_rules.len()) + 1;
-    let id = format!("CUSTOM-{next_num:03}");
-    cfg.custom_rules.push(CustomGuardRule {
-        id,
-        name: if name.trim().is_empty() { "自定义拦截规则".into() } else { name.trim().into() },
-        pattern: p.into(),
-        decision: dec.into(),
-        reason: if reason.trim().is_empty() { "命中用户自定义安全规则。".into() } else { reason.trim().into() },
-        enabled: true,
-    });
-    save_config(&cfg)?;
+    crate::config::update_config_atomic(|cfg| {
+        let max_num = cfg
+            .custom_rules
+            .iter()
+            .filter_map(|r| r.id.strip_prefix("CUSTOM-")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0);
+        let next_num = max_num.max(cfg.custom_rules.len()) + 1;
+        let id = format!("CUSTOM-{next_num:03}");
+        cfg.custom_rules.push(CustomGuardRule {
+            id,
+            name: if name.trim().is_empty() { "自定义拦截规则".into() } else { name.trim().into() },
+            pattern: p.into(),
+            decision: dec.into(),
+            reason: if reason.trim().is_empty() { "命中用户自定义安全规则。".into() } else { reason.trim().into() },
+            enabled: true,
+        });
+        Ok(())
+    })?;
     Ok(list_guard_rules())
 }
 
 pub fn delete_custom_rule(rule_id: &str) -> Result<Vec<GuardRuleInfo>> {
-    let mut cfg = load_config();
-    cfg.custom_rules.retain(|r| r.id != rule_id);
-    save_config(&cfg)?;
+    crate::config::update_config_atomic(|cfg| {
+        cfg.custom_rules.retain(|r| r.id != rule_id);
+        Ok(())
+    })?;
     Ok(list_guard_rules())
 }
 

@@ -49,8 +49,13 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         "refresh_project_memory" => {
             let project_path = require_str(args, "project_path")?;
             let write_graph = super::optional_bool(args, "write_graph_report", false)?;
-            if write_graph {
-                enforce_repo_write_policy(project_path, &[".cage-memory-graph.md"])?;
+            let touches_graph_report = write_graph
+                || std::fs::symlink_metadata(
+                    std::path::Path::new(project_path).join("GRAPH_REPORT.md"),
+                )
+                .is_ok();
+            if touches_graph_report {
+                enforce_repo_write_policy(project_path, &["GRAPH_REPORT.md"])?;
             }
             let detail = refresh_project_memory_cache(project_path)?;
             let graph_note = if write_graph {

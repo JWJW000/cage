@@ -263,7 +263,6 @@ pub(crate) fn invalidate_code_graph_cache_for_key(key: &str) {
     }
 }
 
-/// Returns the cached `file_symbols` map (`rel_path -> Vec<symbol>`) for symbol-level memory grounding (FM-8).
 pub(crate) fn lookup_cached_file_symbols(root: &Path) -> Option<HashMap<String, Vec<String>>> {
     let key = cache_key_for_root(root);
     get_cached_code_graph(&key).map(|idx| idx.file_symbols.clone())

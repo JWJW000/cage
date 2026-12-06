@@ -320,6 +320,24 @@ impl<T, F: FnOnce() -> T> Drop for ChannelPanicGuard<T, F> {
     }
 }
 
+fn spawn_guarded_worker<T, P, W>(
+    tx: std::sync::mpsc::Sender<T>,
+    on_panic: P,
+    work: W,
+) -> std::io::Result<()>
+where
+    T: Send + 'static,
+    P: FnOnce() -> T + Send + 'static,
+    W: FnOnce() -> T + Send + 'static,
+{
+    std::thread::Builder::new()
+        .spawn(move || {
+            let guard = ChannelPanicGuard::new(tx, on_panic);
+            guard.finish(work());
+        })
+        .map(|_| ())
+}
+
 pub(super) struct AppState {
     pub(super) tab: Tab,
     pub(super) snapshot: StatusSnapshot,
@@ -877,31 +895,33 @@ impl AppState {
         let req_id = req.request_id.clone();
         let tool_name = req.tool_name.clone();
         let agent = req.agent.clone();
-        let tx = self.approval_resolve_tx.clone();
-        if let Err(err) = std::thread::Builder::new().spawn(move || {
-            let panic_id = req_id.clone();
-            let guard = ChannelPanicGuard::new(tx, move || {
-                (panic_id, false, "Approval worker panicked".into())
-            });
-            let reason = match decision {
-                ApprovalDecision::Allow => None,
-                ApprovalDecision::Deny | ApprovalDecision::Timeout => Some("Denied from cage tui"),
-            };
-            let (succeeded, msg) = match send_approval_resolution(&req_id, decision, reason) {
-                Ok(true) => (
-                    true,
-                    match decision {
-                        ApprovalDecision::Allow => format!("Allowed {tool_name} · {agent}"),
-                        ApprovalDecision::Deny | ApprovalDecision::Timeout => {
-                            format!("Denied {tool_name} · {agent}")
-                        }
-                    },
-                ),
-                Ok(false) => (true, format!("Approval {req_id} already resolved or expired.")),
-                Err(err) => (false, format!("Approval resolution failed: {err}")),
-            };
-            guard.finish((req_id, succeeded, msg));
-        }) {
+        let panic_id = req_id.clone();
+        if let Err(err) = spawn_guarded_worker(
+            self.approval_resolve_tx.clone(),
+            move || (panic_id, false, "Approval worker panicked".into()),
+            move || {
+                let reason = match decision {
+                    ApprovalDecision::Allow => None,
+                    ApprovalDecision::Deny | ApprovalDecision::Timeout => {
+                        Some("Denied from cage tui")
+                    }
+                };
+                let (succeeded, msg) = match send_approval_resolution(&req_id, decision, reason) {
+                    Ok(true) => (
+                        true,
+                        match decision {
+                            ApprovalDecision::Allow => format!("Allowed {tool_name} · {agent}"),
+                            ApprovalDecision::Deny | ApprovalDecision::Timeout => {
+                                format!("Denied {tool_name} · {agent}")
+                            }
+                        },
+                    ),
+                    Ok(false) => (true, format!("Approval {req_id} already resolved or expired.")),
+                    Err(err) => (false, format!("Approval resolution failed: {err}")),
+                };
+                (req_id, succeeded, msg)
+            },
+        ) {
             self.recently_resolved_approvals.remove(&req.request_id);
             self.pending_approvals
                 .insert(pos.min(self.pending_approvals.len()), req);
@@ -920,14 +940,14 @@ impl AppState {
         };
         self.checkpoint_creating = true;
         let dir = cwd.display().to_string();
-        let tx = self.ckpt_action_tx.clone();
         self.toast = "Creating shadow checkpoint...".into();
-        if let Err(err) = std::thread::Builder::new().spawn(move || {
-            let guard = ChannelPanicGuard::new(tx, || CheckpointActionResult::Created {
+        if let Err(err) = spawn_guarded_worker(
+            self.ckpt_action_tx.clone(),
+            || CheckpointActionResult::Created {
                 toast: "Create checkpoint worker panicked".into(),
                 checkpoints: None,
-            });
-            let res = match create_checkpoint(&dir, Some("tui-manual"), Some("tui"), true) {
+            },
+            move || match create_checkpoint(&dir, Some("tui-manual"), Some("tui"), true) {
                 Ok(out) => {
                     let toast = if out.deduplicated {
                         format!("Reused unchanged checkpoint {}", out.checkpoint.id)
@@ -944,9 +964,8 @@ impl AppState {
                     toast: format!("Create checkpoint failed: {err}"),
                     checkpoints: None,
                 },
-            };
-            guard.finish(res);
-        }) {
+            },
+        ) {
             self.checkpoint_creating = false;
             self.toast = format!("Create checkpoint worker spawn failed: {err}");
         }
@@ -961,7 +980,6 @@ impl AppState {
         };
         let ckpt_id = ckpt.id.clone();
         let dir = cwd.display().to_string();
-        let tx = self.ckpt_action_tx.clone();
         self.checkpoint_diff_modal = Some(CheckpointDiffModalState {
             checkpoint_id: ckpt_id.clone(),
             report: None,
@@ -970,18 +988,21 @@ impl AppState {
             scroll: 0,
         });
         let id_for_thread = ckpt_id.clone();
-        if let Err(err) = std::thread::Builder::new().spawn(move || {
-            let panic_id = id_for_thread.clone();
-            let guard = ChannelPanicGuard::new(tx, move || CheckpointActionResult::Diff {
+        let panic_id = ckpt_id;
+        if let Err(err) = spawn_guarded_worker(
+            self.ckpt_action_tx.clone(),
+            move || CheckpointActionResult::Diff {
                 checkpoint_id: panic_id,
                 result: Err("Checkpoint diff worker panicked".into()),
-            });
-            let result = diff_checkpoint(&dir, &id_for_thread).map_err(|e| e.to_string());
-            guard.finish(CheckpointActionResult::Diff {
-                checkpoint_id: id_for_thread,
-                result,
-            });
-        }) {
+            },
+            move || {
+                let result = diff_checkpoint(&dir, &id_for_thread).map_err(|e| e.to_string());
+                CheckpointActionResult::Diff {
+                    checkpoint_id: id_for_thread,
+                    result,
+                }
+            },
+        ) {
             if let Some(ref mut modal) = self.checkpoint_diff_modal {
                 modal.loading = false;
                 modal.error = Some(format!("Diff worker spawn failed: {err}"));
@@ -996,14 +1017,14 @@ impl AppState {
             return;
         };
         let dir = cwd.display().to_string();
-        let tx = self.ckpt_action_tx.clone();
         self.toast = format!("Restoring checkpoint {}...", ckpt.id);
-        if let Err(err) = std::thread::Builder::new().spawn(move || {
-            let guard = ChannelPanicGuard::new(tx, || CheckpointActionResult::Restored {
+        if let Err(err) = spawn_guarded_worker(
+            self.ckpt_action_tx.clone(),
+            || CheckpointActionResult::Restored {
                 toast: "Restore checkpoint worker panicked".into(),
                 trigger_refresh: false,
-            });
-            let res = match restore_checkpoint(&dir, &ckpt.id, &[], false) {
+            },
+            move || match restore_checkpoint(&dir, &ckpt.id, &[], false) {
                 Ok(out) => CheckpointActionResult::Restored {
                     toast: format!(
                         "Restored {} · {} files{}",
@@ -1020,9 +1041,8 @@ impl AppState {
                     toast: format!("Restore failed: {err}"),
                     trigger_refresh: false,
                 },
-            };
-            guard.finish(res);
-        }) {
+            },
+        ) {
             self.toast = format!("Restore worker spawn failed: {err}");
         }
     }
@@ -1033,14 +1053,14 @@ impl AppState {
             return;
         };
         let dir = cwd.display().to_string();
-        let tx = self.ckpt_action_tx.clone();
         self.toast = format!("Pruning checkpoints keeping newest {keep}...");
-        if let Err(err) = std::thread::Builder::new().spawn(move || {
-            let guard = ChannelPanicGuard::new(tx, || CheckpointActionResult::Pruned {
+        if let Err(err) = spawn_guarded_worker(
+            self.ckpt_action_tx.clone(),
+            || CheckpointActionResult::Pruned {
                 toast: "Prune checkpoints worker panicked".into(),
                 checkpoints: None,
-            });
-            let res = match prune_checkpoints(&dir, keep, false) {
+            },
+            move || match prune_checkpoints(&dir, keep, false) {
                 Ok(out) => {
                     let list = list_checkpoints(&dir).ok();
                     CheckpointActionResult::Pruned {
@@ -1056,9 +1076,8 @@ impl AppState {
                     toast: format!("Prune failed: {err}"),
                     checkpoints: None,
                 },
-            };
-            guard.finish(res);
-        }) {
+            },
+        ) {
             self.toast = format!("Prune worker spawn failed: {err}");
         }
     }
@@ -1070,15 +1089,16 @@ impl AppState {
                 let wt_path = wt.path.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let spawn_path = wt_path.clone();
-                if let Err(err) = std::thread::Builder::new().spawn(move || {
-                    let panic_path = spawn_path.clone();
-                    let guard = ChannelPanicGuard::new(tx, move || {
-                        (panic_path, Err("Worktree diff worker panicked".into()))
-                    });
-                    let res =
-                        inspect_worktree_diff(&spawn_path, None, true).map_err(|e| e.to_string());
-                    guard.finish((spawn_path, res));
-                }) {
+                let panic_path = wt_path.clone();
+                if let Err(err) = spawn_guarded_worker(
+                    tx,
+                    move || (panic_path, Err("Worktree diff worker panicked".into())),
+                    move || {
+                        let res = inspect_worktree_diff(&spawn_path, None, true)
+                            .map_err(|e| e.to_string());
+                        (spawn_path, res)
+                    },
+                ) {
                     self.toast = format!("Diff worker spawn failed: {err}");
                     return;
                 }

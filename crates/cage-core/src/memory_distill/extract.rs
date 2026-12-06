@@ -166,7 +166,6 @@ pub(super) fn classify_candidate_line(line: &str, is_user: bool) -> Option<(&'st
     if !(14..=240).contains(&chars) {
         return None;
     }
-    // Filter out code/log/JSON/system-tag noise
     if trimmed.starts_with('{')
         || trimmed.starts_with('[')
         || trimmed.starts_with('<')
@@ -209,7 +208,6 @@ pub(super) fn classify_candidate_line(line: &str, is_user: bool) -> Option<(&'st
         || lc.contains("must ")
         || lc.contains("invariant:")
     {
-        // Only explicit user messages receive "high" confidence; assistant prose is demoted to "medium" (FM-3).
         return Some(("constraint", if is_user { "high" } else { "medium" }));
     }
     if trimmed.contains("踩坑")
@@ -265,7 +263,6 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
         .ok()
         .map(|p| p.display().to_string().trim_end_matches('/').to_string());
 
-    // 1. Claude Code sessions (`~/.claude/projects/<encoded>/*.jsonl`)
     let claude_projects = home.join(".claude/projects");
     if let Some(canon_claude_root) =
         crate::system::confined_non_symlink_under(home, &claude_projects, true)
@@ -406,7 +403,6 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
         }
     }
 
-    // 2. Codex CLI sessions (`~/.codex/sessions/YYYY/MM/DD/*.jsonl`)
     let codex_root = home.join(".codex/sessions");
     if let Some(canon_codex_root) =
         crate::system::confined_non_symlink_under(home, &codex_root, true)
@@ -444,7 +440,6 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
         }
         codex_files.sort_by_key(|a| std::cmp::Reverse(a.1));
         let mut codex_matched_count = 0usize;
-        // Scan up to 120 recent sessions globally and stop once 24 sessions match this repo (FM-1).
         for (fp, _) in codex_files.into_iter().take(120) {
             if codex_matched_count >= 24 {
                 break;
@@ -561,7 +556,6 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
         }
     }
 
-    // 3. OpenCode sessions (`~/.local/share/opencode/opencode.db`)
     if let Some(oc_db) = crate::system::resolve_confined_home_sqlite_db(
         home,
         Path::new(".local/share/opencode/opencode.db"),
@@ -621,7 +615,6 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
         }
     }
 
-    // Prioritize developer user messages (newest first across all agents) before assistant turns (FM-1).
     snippets.sort_by(|a, b| {
         b.is_user
             .cmp(&a.is_user)

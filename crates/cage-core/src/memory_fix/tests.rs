@@ -23,7 +23,6 @@ fn suggests_git_rename_fuzzy_path_and_pm_replacements() {
     let mut scripts = HashSet::new();
     scripts.insert("build".to_string());
 
-    // 1. Git rename -> high confidence exact proposal
     let fix_rename = compute_suggested_fix(
         "- 路由入口位于 `src/old_router.tsx`，禁止随意改动。",
         &[PathCheck {
@@ -41,7 +40,6 @@ fn suggests_git_rename_fuzzy_path_and_pm_replacements() {
     assert_eq!(fix_rename.confidence, "high");
     assert!(fix_rename.replacement_line.contains("src/app/router.tsx"));
 
-    // 2. Fuzzy basename match -> suggests real moved path
     let fix_fuzzy = compute_suggested_fix(
         "- 记忆面板在 `src/views/memory_panel.tsx`。",
         &[PathCheck {
@@ -58,7 +56,6 @@ fn suggests_git_rename_fuzzy_path_and_pm_replacements() {
     assert_eq!(fix_fuzzy.kind, "path_fuzzy");
     assert_eq!(fix_fuzzy.new_token, "src/components/memory_panel.tsx");
 
-    // 3. Package manager drift -> replaces npm run build with pnpm run build
     let fix_pm = compute_suggested_fix(
         "- 打包请运行 `npm run build`。",
         &[],
@@ -73,7 +70,6 @@ fn suggests_git_rename_fuzzy_path_and_pm_replacements() {
     assert_eq!(fix_pm.confidence, "high");
     assert_eq!(fix_pm.replacement_line, "- 打包请运行 `pnpm run build`。");
 
-    // 4. Generic basename (`src`) must NOT suggest unrelated platform subtree
     let mut generic_paths = rel_paths.clone();
     generic_paths.insert("flutter/android/app/src".to_string());
     let no_bad_fix = compute_suggested_fix(
@@ -163,7 +159,6 @@ fn promotes_readonly_fact_to_agents_md_and_undoes_cleanly() {
         .unwrap()
         .contains("- 默认使用 pnpm 管理前端依赖"));
 
-    // Undo deletes the newly created file because existed_before == false!
     undo_memory_edit_in(&bak, &res.undo_id.unwrap()).unwrap();
     assert!(!target.exists());
 
@@ -191,7 +186,6 @@ fn resolves_cross_doc_conflict_and_undoes() {
         (&conf.right_fact_id, &conf.left_fact_id)
     };
 
-    // Dry run shows diff without changing file
     let preview = resolve_memory_conflict_in(
         &bak,
         root.to_str().unwrap(),
@@ -206,7 +200,6 @@ fn resolves_cross_doc_conflict_and_undoes() {
     assert!(preview.diffs[0].new_line.contains("PostgreSQL"));
     assert!(fs::read_to_string(&old_notes).unwrap().contains("SQLite"));
 
-    // Real apply rewrites losing doc and creates Undo entry
     let applied = resolve_memory_conflict_in(
         &bak,
         root.to_str().unwrap(),
@@ -218,7 +211,6 @@ fn resolves_cross_doc_conflict_and_undoes() {
     .unwrap();
     assert!(fs::read_to_string(&old_notes).unwrap().contains("PostgreSQL"));
 
-    // Undo restores SQLite cleanly
     undo_memory_edit_in(&bak, &applied.undo_id.unwrap()).unwrap();
     assert!(fs::read_to_string(&old_notes).unwrap().contains("SQLite"));
 
@@ -276,7 +268,6 @@ fn batch_applies_multi_file_fixes_and_undoes_atomically() {
     assert!(fs::read_to_string(&f1).unwrap().contains("src/new.rs"));
     assert!(fs::read_to_string(&f2).unwrap().contains("pnpm run test"));
 
-    // Single undo restores both files atomically
     undo_memory_edit_in(&bak, &res.undo_id.unwrap()).unwrap();
     assert!(fs::read_to_string(&f1).unwrap().contains("npm run build"));
     assert!(fs::read_to_string(&f1).unwrap().contains("src/old.rs"));
@@ -356,7 +347,6 @@ fn promote_memory_to_doc_inserts_under_existing_section_before_next_heading() {
     );
     assert_eq!(res.diffs[0].line_number, 6);
 
-    // FM-9: promoting an identical rule a second time must be an idempotent no-op (no duplicate bullet!)
     let dup = promote_memory_to_doc_in(
         &bak,
         root.to_str().unwrap(),
@@ -381,7 +371,6 @@ fn fm2_negation_guard_prevents_inverting_rules_and_corrupting_lockfiles() {
     let mut scripts = HashSet::new();
     scripts.insert("build".to_string());
 
-    // Negated prohibition must NOT propose replacing npm with pnpm (which would invert the rule!)
     let fix = compute_suggested_fix(
         "- 禁止运行 `npm run build`，请统一使用 `pnpm run build`。",
         &[],
@@ -396,7 +385,6 @@ fn fm2_negation_guard_prevents_inverting_rules_and_corrupting_lockfiles() {
         "negated command must not trigger inverted fix, got: {fix:?}"
     );
 
-    // Word-bounded PM conflict replacement must NEVER corrupt `pnpm-lock.yaml` into `npm-lock.yaml`
     let replaced = synthesize_conflict_replacement(
         "- 依赖锁文件是 `pnpm-lock.yaml`，构建请执行 `pnpm run build`。",
         "- 构建使用 `npm run build`。",
@@ -410,7 +398,6 @@ fn fm2_negation_guard_prevents_inverting_rules_and_corrupting_lockfiles() {
         "command invocation should update to npm run build, got: {replaced}"
     );
 
-    // Cross-file occurrence search must respect token boundaries, skip code fences, and skip negated lines
     let root = std::env::temp_dir().join(format!("cage_mfix_bounds_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
@@ -452,10 +439,8 @@ fn fm5_cas_guards_reject_stale_edits_and_protect_undo_from_silent_clobber() {
     fs::write(&doc, "# 规范\n- 旧规则 A\n").unwrap();
     let old_sha = sha256_text(&fs::read_to_string(&doc).unwrap());
 
-    // Simulate external concurrent edit shifting line 2 before Cage writes
     fs::write(&doc, "# 规范\n- 外部刚插入的新行\n- 旧规则 A\n").unwrap();
 
-    // CAS with stale expected_old_line or expected_file_sha256 MUST fail with CageError::Conflict
     let err = replace_memory_line_checked_in(
         &bak,
         root.to_str().unwrap(),
@@ -474,10 +459,8 @@ fn fm5_cas_guards_reject_stale_edits_and_protect_undo_from_silent_clobber() {
         matches!(err, CageError::Conflict { line_number: 2, .. }),
         "expected CageError::Conflict, got: {err:?}"
     );
-    // Disk must remain untouched
     assert!(fs::read_to_string(&doc).unwrap().contains("外部刚插入的新行"));
 
-    // Now apply with fresh SHA + matching line
     let fresh_sha = sha256_text(&fs::read_to_string(&doc).unwrap());
     let applied = replace_memory_line_checked_in(
         &bak,
@@ -495,7 +478,6 @@ fn fm5_cas_guards_reject_stale_edits_and_protect_undo_from_silent_clobber() {
     .unwrap();
     let undo_id = applied.undo_id.unwrap();
 
-    // External edit happens AFTER Cage mutation -> non-forced Undo must return Conflict!
     fs::write(&doc, "# 规范\n- 外部刚插入的新行\n- 新规则 B\n- 人工追加的重要备注\n").unwrap();
     let undo_err = undo_memory_edit_checked_in(&bak, &undo_id, false).unwrap_err();
     assert!(
@@ -503,7 +485,6 @@ fn fm5_cas_guards_reject_stale_edits_and_protect_undo_from_silent_clobber() {
         "non-forced undo after external modification must return Conflict, got: {undo_err:?}"
     );
 
-    // Forced Undo restores backup AND writes a pre-undo safety snapshot in bak_dir
     let bak_count_before = fs::read_dir(&bak).unwrap().count();
     let forced = undo_memory_edit_checked_in(&bak, &undo_id, true).unwrap();
     assert!(forced.message.contains("撤销前已自动保留当前版本快照"));

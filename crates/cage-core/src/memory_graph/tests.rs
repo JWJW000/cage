@@ -199,7 +199,6 @@ use std::collections::HashSet;
         assert!(!diff_rep.related_facts.is_empty());
         assert!(diff_rep.stale_doc_hints.iter().any(|h| h.doc_path == "AGENTS.md"));
 
-        // Staged rename of `src/core.rs` -> `src/engine.rs`: AGENTS.md still cites `src/core.rs`, so broken-ref hint MUST mention `src/core.rs` (old_path), not `src/engine.rs`!
         git(&["mv", "src/core.rs", "src/engine.rs"]);
         let staged_rep =
             analyze_git_diff_impact_with_options(&root.display().to_string(), None, true).unwrap();
@@ -211,7 +210,6 @@ use std::collections::HashSet;
             "expected broken-ref hint for renamed old_path src/core.rs, got: {:?}",
             staged_rep.stale_doc_hints
         );
-        // Finding 7: renamed src/core.rs -> src/engine.rs must STILL surface surviving importers src/svc.rs & src/cli.rs!
         assert!(
             staged_rep.direct_dependents.iter().any(|n| n.path == "src/svc.rs"),
             "renamed old_path src/core.rs must preserve direct dependent src/svc.rs: {:?}",
@@ -254,7 +252,6 @@ use std::collections::HashSet;
         )
         .unwrap();
 
-        // Finding 4: symlinked source/config file outside repo MUST be ignored without reading
         #[cfg(unix)]
         {
             let ext_secret = outside.join("secret.py");
@@ -276,7 +273,6 @@ use std::collections::HashSet;
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "init"]);
 
-        // Findings 4 & 6: symlinked external file excluded & GRAPH_REPORT.md redacts secrets from comments + local docs
         let detail = crate::memory::inspect_project_memory(&root.display().to_string()).unwrap();
         let md = render_graph_report_markdown(&detail);
         assert!(
@@ -288,7 +284,6 @@ use std::collections::HashSet;
             "raw secret leaked into GRAPH_REPORT.md:\n{md}"
         );
 
-        // Finding 7: deleting a God Node (`git rm src/types.ts`) MUST still report all 5 direct dependents & god_nodes_touched >= 1!
         git(&["rm", "-q", "src/types.ts"]);
         let del_rep = analyze_git_diff_impact_with_options(&root.display().to_string(), None, true).unwrap();
         assert_eq!(del_rep.direct_dependents.len(), 5, "deleted God Node lost dependents: {del_rep:?}");

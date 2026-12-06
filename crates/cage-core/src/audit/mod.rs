@@ -299,7 +299,6 @@ pub(crate) fn assemble_audit_report(
 
 pub(super) use crate::system::read_file_prefix_lossy_nofollow as read_regular_file_capped;
 
-/// Execute an external audit/container command with a strict wall-clock timeout and bounded output.
 pub(super) fn run_command_bounded_timeout(
     program: &str,
     args: &[&str],

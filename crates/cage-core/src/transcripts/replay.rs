@@ -392,6 +392,41 @@ fn replay_claude_jsonl(
     })
 }
 
+fn push_codex_text_turn(
+    turns: &mut Vec<ReplayTurn>,
+    role: &str,
+    timestamp: Option<String>,
+    cur_model: &Option<String>,
+    text: String,
+) {
+    let is_adj_dup = turns
+        .last()
+        .is_some_and(|last| last.role == role && last.text == text);
+    if text.is_empty() || is_adj_dup {
+        return;
+    }
+    turns.push(ReplayTurn {
+        turn_index: turns.len() + 1,
+        role: role.into(),
+        timestamp,
+        model: if role == "user" {
+            None
+        } else {
+            cur_model.clone()
+        },
+        text,
+        tools_called: Vec::new(),
+        input_tokens: 0,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        output_tokens: 0,
+        turn_cost_usd: 0.0,
+        cache_waste_tag: None,
+        cache_waste_usd: 0.0,
+        cache_waste_hint: None,
+    });
+}
+
 fn replay_codex_jsonl(
     path: &Path,
     cfg: &CageConfig,
@@ -477,31 +512,7 @@ fn replay_codex_jsonl(
                     let text =
                         sanitize_turn_text(&parts.join("\n"), redact, anonymize, MAX_TURN_TEXT_CHARS);
                     let turn_role = if role == "user" { "user" } else { "assistant" };
-                    let is_adj_dup = turns
-                        .last()
-                        .is_some_and(|last| last.role == turn_role && last.text == text);
-                    if !text.is_empty() && !is_adj_dup {
-                        turns.push(ReplayTurn {
-                            turn_index: turns.len() + 1,
-                            role: turn_role.into(),
-                            timestamp: ts,
-                            model: if role == "user" {
-                                None
-                            } else {
-                                cur_model.clone()
-                            },
-                            text,
-                            tools_called: Vec::new(),
-                            input_tokens: 0,
-                            cache_read_tokens: 0,
-                            cache_write_tokens: 0,
-                            output_tokens: 0,
-                            turn_cost_usd: 0.0,
-                            cache_waste_tag: None,
-                            cache_waste_usd: 0.0,
-                            cache_waste_hint: None,
-                        });
-                    }
+                    push_codex_text_turn(&mut turns, turn_role, ts, &cur_model, text);
                 } else if ptype == "function_call" || ptype == "custom_tool_call" {
                     if let Some(name) = payload.get("name").and_then(|x| x.as_str()) {
                         if let Some(last) = turns.last_mut().filter(|t| t.role == "assistant") {
@@ -547,31 +558,7 @@ fn replay_codex_jsonl(
                     .and_then(|x| x.as_str())
                 {
                     let text = sanitize_turn_text(raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
-                    let is_adj_dup = turns
-                        .last()
-                        .is_some_and(|last| last.role == role && last.text == text);
-                    if !text.is_empty() && !is_adj_dup {
-                        turns.push(ReplayTurn {
-                            turn_index: turns.len() + 1,
-                            role: role.into(),
-                            timestamp: ts,
-                            model: if role == "user" {
-                                None
-                            } else {
-                                cur_model.clone()
-                            },
-                            text,
-                            tools_called: Vec::new(),
-                            input_tokens: 0,
-                            cache_read_tokens: 0,
-                            cache_write_tokens: 0,
-                            output_tokens: 0,
-                            turn_cost_usd: 0.0,
-                            cache_waste_tag: None,
-                            cache_waste_usd: 0.0,
-                            cache_waste_hint: None,
-                        });
-                    }
+                    push_codex_text_turn(&mut turns, role, ts, &cur_model, text);
                 }
             }
             "event_msg"

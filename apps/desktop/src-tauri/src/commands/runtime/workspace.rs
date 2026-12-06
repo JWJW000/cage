@@ -80,6 +80,10 @@ pub(crate) async fn scan_worktrees_radar_cmd(
         .map_err(|e| format!("扫描 Worktree 雷达线程异常: {e}"))
 }
 
+fn expand_trimmed_path(raw: &str) -> String {
+    expand_tilde_path(raw.trim()).display().to_string()
+}
+
 #[tauri::command]
 pub(crate) async fn prune_worktree_cmd(
     worktree_path: String,
@@ -87,9 +91,7 @@ pub(crate) async fn prune_worktree_cmd(
     dry_run: bool,
 ) -> Result<WorktreePruneResult, String> {
     spawn_blocking_res("清理 Worktree 线程异常", move || {
-        let wt = expand_tilde_path(worktree_path.trim())
-            .display()
-            .to_string();
+        let wt = expand_trimmed_path(&worktree_path);
         core_prune_worktree(&wt, force, dry_run)
     })
     .await
@@ -157,7 +159,7 @@ pub(crate) async fn export_session_transcript_cmd(
 #[tauri::command]
 pub(crate) async fn list_checkpoints_cmd(repo_path: String) -> Result<Vec<CheckpointItem>, String> {
     spawn_blocking_res("读取影子快照列表异常", move || {
-        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        let repo = expand_trimmed_path(&repo_path);
         core_list_checkpoints(&repo)
     })
     .await
@@ -170,7 +172,7 @@ pub(crate) async fn create_checkpoint_cmd(
     agent: Option<String>,
 ) -> Result<CheckpointCreateResult, String> {
     spawn_blocking_res("创建影子快照异常", move || {
-        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        let repo = expand_trimmed_path(&repo_path);
         core_create_checkpoint(&repo, label.as_deref(), agent.as_deref(), false)
     })
     .await
@@ -182,7 +184,7 @@ pub(crate) async fn diff_checkpoint_cmd(
     checkpoint_id: String,
 ) -> Result<CheckpointDiffResult, String> {
     spawn_blocking_res("比对影子快照异常", move || {
-        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        let repo = expand_trimmed_path(&repo_path);
         core_diff_checkpoint(&repo, &checkpoint_id)
     })
     .await
@@ -196,7 +198,7 @@ pub(crate) async fn restore_checkpoint_cmd(
     dry_run: bool,
 ) -> Result<CheckpointRestoreResult, String> {
     spawn_blocking_res("回滚影子快照异常", move || {
-        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        let repo = expand_trimmed_path(&repo_path);
         core_restore_checkpoint(&repo, &checkpoint_id, &files, dry_run)
     })
     .await
@@ -209,7 +211,7 @@ pub(crate) async fn prune_checkpoints_cmd(
     dry_run: bool,
 ) -> Result<CheckpointPruneResult, String> {
     spawn_blocking_res("清理影子快照异常", move || {
-        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        let repo = expand_trimmed_path(&repo_path);
         core_prune_checkpoints(&repo, keep, dry_run)
     })
     .await
@@ -222,9 +224,7 @@ pub(crate) async fn inspect_worktree_diff_cmd(
     include_untracked: Option<bool>,
 ) -> Result<WorktreeDiffReport, String> {
     spawn_blocking_res("检查 Worktree 变更线程异常", move || {
-        let wt = expand_tilde_path(worktree_path.trim())
-            .display()
-            .to_string();
+        let wt = expand_trimmed_path(&worktree_path);
         core_inspect_worktree_diff(&wt, base_ref.as_deref(), include_untracked.unwrap_or(true))
     })
     .await
@@ -238,9 +238,7 @@ pub(crate) async fn commit_worktree_cmd(
     bypass_gate: Option<bool>,
 ) -> Result<WorktreeCommitResult, String> {
     spawn_blocking_res("提交 Worktree 变更线程异常", move || {
-        let wt = expand_tilde_path(worktree_path.trim())
-            .display()
-            .to_string();
+        let wt = expand_trimmed_path(&worktree_path);
         core_commit_worktree(&wt, &message, stage_all, bypass_gate.unwrap_or(false))
     })
     .await
@@ -253,9 +251,7 @@ pub(crate) async fn discard_worktree_changes_cmd(
     dry_run: bool,
 ) -> Result<WorktreeDiscardResult, String> {
     spawn_blocking_res("丢弃 Worktree 变更线程异常", move || {
-        let wt = expand_tilde_path(worktree_path.trim())
-            .display()
-            .to_string();
+        let wt = expand_trimmed_path(&worktree_path);
         core_discard_worktree_changes(&wt, &files, dry_run)
     })
     .await
@@ -301,7 +297,7 @@ pub(crate) async fn create_agent_worktree_cmd(
             None
         };
 
-        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        let repo = expand_trimmed_path(&repo_path);
         let mut res = core_create_agent_worktree(&WorktreeCreateOptions {
             repo_path: repo,
             branch,

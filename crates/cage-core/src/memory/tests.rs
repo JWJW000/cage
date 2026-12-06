@@ -617,7 +617,6 @@ fn phase21_claude_suffix_fallback_fails_closed_without_verified_cwd() {
     fs::create_dir_all(&repo_a).unwrap();
     fs::create_dir_all(&repo_b).unwrap();
 
-    // Another project with the same leaf directory name (`webapp`) but NO matching jsonl cwd
     let other_pdir = fake_home.join(".claude/projects/-unrelated-client-b-webapp");
     fs::create_dir_all(other_pdir.join("memory")).unwrap();
     fs::write(
@@ -625,7 +624,6 @@ fn phase21_claude_suffix_fallback_fails_closed_without_verified_cwd() {
         "# Private\n- SECRET_CLIENT_B_NOTE\n",
     )
     .unwrap();
-    // Add 10 non-jsonl files plus a jsonl belonging to repo_b (NOT repo_a)
     for i in 0..10 {
         fs::write(other_pdir.join(format!("00_meta_{i}.txt")), "noise").unwrap();
     }
@@ -644,7 +642,6 @@ fn phase21_claude_suffix_fallback_fails_closed_without_verified_cwd() {
         docs.iter().map(|d| &d.path).collect::<Vec<_>>()
     );
 
-    // Also test a suffix dir with zero jsonl files at all -> must fail closed
     let _ = fs::remove_file(other_pdir.join("zz_session.jsonl"));
     sources::collect_claude_project_memory(&fake_home, &repo_a, &mut docs, &mut tl, false);
     assert!(

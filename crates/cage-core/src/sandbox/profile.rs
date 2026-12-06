@@ -421,6 +421,22 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     let ws_str = normalize_sbpl_path(&ws_canon);
     let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
 
+    const CONTAINER_SOCKET_RELS: &[&str] = &[
+        ".docker/run",
+        ".orbstack/run",
+        ".colima",
+        ".rd",
+        ".lima",
+        ".local/share/containers",
+    ];
+    let push_unique_canonical_pair = |out: &mut Vec<String>, path: &Path| {
+        for p in canonical_pair(path) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    };
+
     let always_denied_read_rels = [
         ".ssh",
         ".aws",
@@ -429,12 +445,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         ".config/gh",
         ".config/cage",
         ".docker/config.json",
-        ".docker/run",
-        ".orbstack/run",
-        ".colima",
-        ".rd",
-        ".lima",
-        ".local/share/containers",
         ".netrc",
         ".git-credentials",
         ".npmrc",
@@ -488,15 +498,17 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         &home_canon,
         &always_denied_read_rels,
     );
+    push_unique_rel_paths(
+        &mut denied_read_paths,
+        home,
+        &home_canon,
+        CONTAINER_SOCKET_RELS,
+    );
     if profile != SandboxProfileKind::Workspace {
         push_unique_rel_paths(&mut denied_read_paths, home, &home_canon, &agent_auth_rels);
     }
     for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-        for p in canonical_pair(Path::new(sock)) {
-            if !denied_read_paths.contains(&p) {
-                denied_read_paths.push(p);
-            }
-        }
+        push_unique_canonical_pair(&mut denied_read_paths, Path::new(sock));
     }
 
     let mut denied_global_write_paths: Vec<String> = Vec::new();
@@ -505,6 +517,12 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         home,
         &home_canon,
         &always_denied_read_rels,
+    );
+    push_unique_rel_paths(
+        &mut denied_global_write_paths,
+        home,
+        &home_canon,
+        CONTAINER_SOCKET_RELS,
     );
     push_unique_rel_paths(
         &mut denied_global_write_paths,
@@ -519,11 +537,7 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         &global_guardrail_write_rels,
     );
     for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-        for p in canonical_pair(Path::new(sock)) {
-            if !denied_global_write_paths.contains(&p) {
-                denied_global_write_paths.push(p);
-            }
-        }
+        push_unique_canonical_pair(&mut denied_global_write_paths, Path::new(sock));
     }
     let docker_host_sock: Option<String> = host_env
         .iter()
@@ -534,14 +548,8 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             raw.starts_with('/').then(|| raw.to_string())
         });
     if let Some(ref sock) = docker_host_sock {
-        for p in canonical_pair(Path::new(sock)) {
-            if !denied_read_paths.contains(&p) {
-                denied_read_paths.push(p.clone());
-            }
-            if !denied_global_write_paths.contains(&p) {
-                denied_global_write_paths.push(p);
-            }
-        }
+        push_unique_canonical_pair(&mut denied_read_paths, Path::new(sock));
+        push_unique_canonical_pair(&mut denied_global_write_paths, Path::new(sock));
     }
     for (env_k, env_v) in host_env {
         if matches!(
@@ -730,37 +738,18 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         &mut denied_unix_socket_subpaths,
         home,
         &home_canon,
-        &[
-            ".docker/run",
-            ".orbstack/run",
-            ".colima",
-            ".rd",
-            ".lima",
-            ".local/share/containers",
-        ],
+        CONTAINER_SOCKET_RELS,
     );
     for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
-        for p in canonical_pair(Path::new(sock)) {
-            if !denied_unix_sockets.contains(&p) {
-                denied_unix_sockets.push(p);
-            }
-        }
+        push_unique_canonical_pair(&mut denied_unix_sockets, Path::new(sock));
     }
     if let Some(ref sock) = docker_host_sock {
-        for p in canonical_pair(Path::new(sock)) {
-            if !denied_unix_sockets.contains(&p) {
-                denied_unix_sockets.push(p);
-            }
-        }
+        push_unique_canonical_pair(&mut denied_unix_sockets, Path::new(sock));
     }
     if let Some((_, admin_sock)) = host_env.iter().find(|(k, _)| k == "CAGE_APPROVAL_ADMIN_SOCK") {
         let s = admin_sock.trim();
         if s.starts_with('/') {
-            for p in canonical_pair(Path::new(s)) {
-                if !denied_unix_sockets.contains(&p) {
-                    denied_unix_sockets.push(p);
-                }
-            }
+            push_unique_canonical_pair(&mut denied_unix_sockets, Path::new(s));
         }
     }
     if matches!(
@@ -778,11 +767,7 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         if let Some((_, ssh_sock)) = host_env.iter().find(|(k, _)| k == "SSH_AUTH_SOCK") {
             let s = ssh_sock.trim();
             if s.starts_with('/') {
-                for p in canonical_pair(Path::new(s)) {
-                    if !denied_unix_sockets.contains(&p) {
-                        denied_unix_sockets.push(p);
-                    }
-                }
+                push_unique_canonical_pair(&mut denied_unix_sockets, Path::new(s));
             }
         }
     }

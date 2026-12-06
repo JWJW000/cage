@@ -53,7 +53,6 @@ fn trace_impact_from_index(
         .trim_start_matches('/')
         .to_ascii_lowercase();
 
-    // Rank matching files: exact path > exact symbol > suffix/basename > substring path > substring symbol
     let mut ranked: Vec<(u8, String)> = Vec::new();
     for f in &index.parsed_files {
         let flc = f.to_ascii_lowercase();
@@ -222,7 +221,6 @@ fn trace_impact_from_index(
         )
     };
 
-    // Match related verified / drifted / pinned memory facts mentioning matched files, symbols, or direct dependents
     let mut match_needles: Vec<String> = Vec::new();
     for f in &matched_files {
         match_needles.push(f.to_ascii_lowercase());
@@ -419,7 +417,6 @@ pub(crate) fn collect_git_changed_files(
         return Ok((base.to_string(), entries));
     }
 
-    // Working tree (staged + unstaged + untracked)
     let out = crate::system::safe_git_worktree_cmd(root)?
         .args(["-c", "core.quotePath=false", "status", "--porcelain=v1", "-unormal"])
         .output()?;
@@ -740,7 +737,6 @@ pub(crate) fn analyze_git_diff_impact_with_detail(
         )
     };
 
-    // Match related memory facts
     let mut related_facts: Vec<(u8, ImpactFactRef)> = Vec::new();
     let mut changed_lower: Vec<String> = Vec::with_capacity(changed_files.len());
     for c in &changed_files {
@@ -838,7 +834,6 @@ pub(crate) fn analyze_git_diff_impact_with_detail(
         }
     }
 
-    // Detect potentially stale memory/doc files when high-impact code changed without doc updates
     let docs_changed = changed_files.iter().any(|c| {
         let p = c.path.as_str();
         p.ends_with(".md") || p.ends_with(".mdc")

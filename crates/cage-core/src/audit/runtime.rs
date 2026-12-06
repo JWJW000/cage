@@ -17,7 +17,6 @@ pub(super) fn inspect_live_ai_processes(
         .with_cmd(UpdateKind::Always);
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
 
-    // First filter down to ONLY active AI/MCP processes so lsof never inspects 400 unrelated processes
     struct MatchedProc {
         pid: u32,
         name: String,

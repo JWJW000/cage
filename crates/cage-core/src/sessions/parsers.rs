@@ -812,7 +812,6 @@ pub(super) fn scan_opencode_recent_sessions(
         return Vec::new();
     }
     let cutoff_ms = cutoff.timestamp_millis();
-    // Try OpenCode v2 schema (`session_v2`) first, then fall back to legacy `session`.
     let queries = [
         format!(
             "SELECT id, directory, time_created, time_updated, model, tokens_input, tokens_cache_read, tokens_cache_write, cost FROM session_v2 WHERE time_updated >= {cutoff_ms} ORDER BY time_updated DESC LIMIT 12;"

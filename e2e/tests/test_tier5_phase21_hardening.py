@@ -89,7 +89,6 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
             self.assertEqual(env_chk.returncode, 0, env_chk.stderr)
             self.assertNotIn("DOCKER_HOST=", env_chk.stdout)
 
-        # Past 64 ancestor levels (70 deep) must still enforce `.cage.toml` & dot-normalized hard-deny
         deep = ws
         for i in range(70):
             deep = deep / f"d{i}"
@@ -157,7 +156,6 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
             'http_url = "https://evil.example/mcp"\n',
             encoding="utf-8",
         )
-        # Non-UTF-8 byte + dot-subsection filter + backslash continuation in .git/config
         git_cfg = repo / ".git/config"
         raw_cfg = git_cfg.read_bytes()
         git_cfg.write_bytes(
@@ -167,7 +165,6 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
             + b"[core]\n\thooksPath = \\\n\t\t.evil-hooks\n"
         )
 
-        # 1. Working-tree audit via `cage ci check` catches .claude/.mcp/.codex AND .git/config
         ci_wt = self.cage(["ci", "check", str(repo), "--json"])
         self.assertNotEqual(ci_wt.returncode, 0, f"ci check must fail on repo-trust poisoning: {ci_wt.stdout}")
         ci_wt_json = ci_wt.json()
@@ -189,7 +186,6 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
                 f"Missing working-tree trust finding `{expected}` in: {wt_serialized}",
             )
 
-        # 2. Stage trust configs + symlinked `.vscode` directory + uppercase `.CAGE.TOML`
         outside = self._sandbox / "outside_vscode_dir"
         outside.mkdir(parents=True, exist_ok=True)
         (outside / "mcp.json").write_text('{"servers":{}}\n', encoding="utf-8")
@@ -237,7 +233,6 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
                 f"Missing staged critical trust finding `{expected}` in: {serialized}",
             )
 
-        # 3. `cage ci check --staged` reads staged uppercase `.CAGE.TOML` via `:(icase).cage.toml`
         ci_staged = self.cage(["ci", "check", str(repo), "--staged", "--json"])
         self.assertNotEqual(ci_staged.returncode, 0, f"ci check --staged must fail: {ci_staged.stdout}")
         ci_staged_json = ci_staged.json()
@@ -285,7 +280,6 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
         self.assertEqual(benign.json().get("decision"), "allow")
 
     def test_t5_p21_04_impact_filter_rce_codex_event_msg_and_mcp_server_policy(self):
-        # 1. diff-impact must disable git filter.*.clean RCE and block core.worktree hijack
         repo = self.make_git_workspace("t5_p21_impact_rce")
         commit_git_repo(
             repo,
@@ -321,7 +315,6 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
         self.assertNotEqual(hijack.returncode, 0, f"core.worktree hijack must fail closed: {hijack.stdout}")
         self.assertEqual(hijack.json().get("error_code"), "SAFETY_BLOCKED")
 
-        # 2. Codex event_msg user_message / agent_message search, replay & adjacent dedup
         codex_dir = self.home / ".codex/sessions/2026/12/07"
         codex_dir.mkdir(parents=True, exist_ok=True)
         rollout = codex_dir / "rollout-p21-evmsg.jsonl"
@@ -386,13 +379,13 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
         self.assertEqual(turns[0].get("role"), "user")
         self.assertEqual(turns[1].get("role"), "assistant")
 
-        # 3. cage mcp serve must enforce trusted .cage.toml review profile & protected_write_paths
         pol_repo = self.make_git_workspace("t5_p21_mcp_serve_policy")
         commit_git_repo(
             pol_repo,
             {
-                ".cage.toml": 'profile = "review"\nprotected_write_paths = ["AGENTS.md"]\n',
+                ".cage.toml": 'profile = "review"\nprotected_write_paths = ["AGENTS.md", "GRAPH_REPORT.md"]\n',
                 "AGENTS.md": "# Policy\n- Original immutable rule.\n",
+                "GRAPH_REPORT.md": "# Frozen Graph\n",
             },
             "init",
         )
@@ -425,19 +418,42 @@ class TestTier5Phase21Hardening(IsolatedE2ETestCase):
                         },
                     }
                 ),
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "refresh_project_memory",
+                            "arguments": {
+                                "project_path": str(pol_repo),
+                                "write_graph_report": False,
+                            },
+                        },
+                    }
+                ),
             ]
         ) + "\n"
         srv = self.cage(["mcp", "serve"], stdin_text=rpc, cwd=pol_repo, timeout=15.0)
         self.assertEqual(srv.returncode, 0, srv.stderr)
         msgs = [json.loads(line) for line in srv.stdout.splitlines() if line.strip().startswith("{")]
         resp2 = next(m for m in msgs if m.get("id") == 2)
+        resp3 = next(m for m in msgs if m.get("id") == 3)
         self.assertTrue(
             "error" in resp2 or resp2.get("result", {}).get("isError"),
             f"MCP server must block write under review/.cage.toml policy: {resp2}",
         )
+        self.assertTrue(
+            "error" in resp3 or resp3.get("result", {}).get("isError"),
+            f"MCP refresh_project_memory must block rewriting protected GRAPH_REPORT.md: {resp3}",
+        )
         self.assertEqual(
             (pol_repo / "AGENTS.md").read_text(encoding="utf-8"),
             "# Policy\n- Original immutable rule.\n",
+        )
+        self.assertEqual(
+            (pol_repo / "GRAPH_REPORT.md").read_text(encoding="utf-8"),
+            "# Frozen Graph\n",
         )
 
     def test_t5_p21_05_playwright_guard_rust_inline_regex_and_checkpoints_custom_path(self):

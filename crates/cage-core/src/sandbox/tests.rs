@@ -16,7 +16,6 @@ use std::process::Command;
         assert!(p_ws.seatbelt_sbpl.contains("(deny file-write* file-link)"));
         assert!(p_ws.seatbelt_sbpl.contains("/Users/tester/.ssh"));
         assert!(p_ws.seatbelt_sbpl.contains("/Users/tester/.config/cage"));
-        // Workspace mode preserves read access to OAuth credentials while still denying writes to them.
         assert!(!p_ws
             .denied_read_paths
             .iter()
@@ -66,7 +65,6 @@ use std::process::Command;
 
         let preview = preview_sandbox_profile_in(&fake_home, SandboxProfileKind::Strict, &ws, &[]);
 
-        // 1. Writing inside workspace (with space in path) MUST succeed
         let ok_target = ws.join("allowed.txt");
         let out_ok = Command::new("/usr/bin/sandbox-exec")
             .args([
@@ -86,7 +84,6 @@ use std::process::Command;
         );
         assert!(ok_target.is_file());
 
-        // 2. Reading denied ~/.ssh secret MUST be blocked by macOS kernel
         let out_read = Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
@@ -103,7 +100,6 @@ use std::process::Command;
         );
         assert!(!String::from_utf8_lossy(&out_read.stdout).contains("SECRET_KEY_MATERIAL"));
 
-        // 3. Writing to .git/hooks AND .git/config inside workspace under Strict MUST be blocked
         let hook_target = ws.join(".git/hooks/post-checkout");
         let out_hook = Command::new("/usr/bin/sandbox-exec")
             .args([
@@ -135,7 +131,6 @@ use std::process::Command;
             "writing .git/config under strict Seatbelt profile must be kernel-denied"
         );
 
-        // 4. Offline profile MUST compile & execute cleanly on macOS (no exit-65 SBPL syntax error!)
         let off_preview =
             preview_sandbox_profile_in(&fake_home, SandboxProfileKind::Offline, &ws, &[]);
         let out_off = Command::new("/usr/bin/sandbox-exec")
@@ -150,7 +145,6 @@ use std::process::Command;
         );
         assert_eq!(String::from_utf8_lossy(&out_off.stdout).trim(), "offline-ok");
 
-        // 5. Workspace == $HOME MUST still deny writes to ~/.ssh & ~/.config/cage while allowing OAuth read
         let home_ws_preview =
             preview_sandbox_profile_in(&fake_home, SandboxProfileKind::Workspace, &fake_home, &[]);
         let ssh_auth = fake_home.join(".ssh/authorized_keys");
@@ -225,7 +219,6 @@ use std::process::Command;
         assert!(stripped.contains(&"GITHUB_TOKEN".to_string()));
         assert!(stripped.contains(&"MY_CUSTOM_PLAIN_VAR".to_string()));
         assert!(!stripped.contains(&"OPENAI_API_KEY".to_string()));
-        // Never leak secret values into stripped_env_keys
         for s in &stripped {
             assert!(!s.contains("sk-ant"));
             assert!(!s.contains("sk-proj"));
@@ -237,7 +230,6 @@ use std::process::Command;
         assert_eq!(kept_inherit.len(), host_env.len());
         assert!(stripped_inherit.is_empty());
 
-        // Legacy SandboxProfilePreview JSON without env_policy / stripped_env_keys deserializes cleanly
         let legacy_preview_json = r#"{
             "profile":"strict","workspace":"/tmp/ws","supported_on_os":true,
             "denied_read_paths":[],"allowed_write_paths":[],"denied_workspace_writes":[],
@@ -352,7 +344,6 @@ use std::process::Command;
             ..Default::default()
         };
 
-        // Untrusted: strict + scrub + protected_write_paths apply; allowed_write_paths & pass_env do NOT
         let (p1, w1, e1, pe1, d1) = merge_repo_policy_into_sandbox(
             &home,
             SandboxProfileKind::Workspace,
@@ -368,7 +359,6 @@ use std::process::Command;
         assert!(pe1.is_empty());
         assert!(d1.iter().any(|p| p.ends_with("infra")));
 
-        // Trusted: unlocks safe allowed_write_paths & pass_env while still protecting infra & .cage.toml
         let (p2, w2, e2, pe2, d2) = merge_repo_policy_into_sandbox(
             &home,
             SandboxProfileKind::Workspace,
@@ -384,7 +374,6 @@ use std::process::Command;
         assert_eq!(pe2, vec!["BUILD_TAG"]);
         assert!(d2.iter().any(|p| p.ends_with("infra")));
 
-        // Workspace profile ALWAYS denies writes to .cage.toml
         let prev_ws = preview_sandbox_profile_in_with_env_and_denies(
             &home,
             SandboxProfileKind::Workspace,
@@ -454,7 +443,6 @@ use std::process::Command;
             "expected ~/ expansion on extra_write_paths"
         );
 
-        // 1. Parent-directory rename attack `mv .git .git_tmp` MUST be kernel-denied!
         let out_mv = Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
@@ -472,7 +460,6 @@ use std::process::Command;
         );
         assert!(ws.join(".git/config").is_file());
 
-        // 2. Normal git index writes inside .git/ STILL succeed
         let out_git_ok = Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
@@ -490,7 +477,6 @@ use std::process::Command;
             String::from_utf8_lossy(&out_git_ok.stderr)
         );
 
-        // 3. Carve-out metadata + read on runtime-policy-snapshot.json & budget-cache.json SUCCEED
         let snap_path = fake_home.join(".config/cage/runtime-policy-snapshot.json");
         let out_snap = Command::new("/usr/bin/sandbox-exec")
             .args([
@@ -510,7 +496,6 @@ use std::process::Command;
             String::from_utf8_lossy(&out_snap.stderr)
         );
 
-        // 4. config.json and approval-admin.token remain strictly kernel-denied
         for secret in ["config.json", "approval-admin.token"] {
             let sp = fake_home.join(".config/cage").join(secret);
             let out_sec = Command::new("/usr/bin/sandbox-exec")
@@ -553,9 +538,7 @@ use std::process::Command;
         fs::write(fake_home.join(".config/cage/approval-admin.token"), "tok").unwrap();
         fs::write(real_git_common.join("config"), "[core]\n").unwrap();
         fs::write(real_gitdir.join("commondir"), "../..\n").unwrap();
-        // Worktree `.git` pointer file
         fs::write(ws.join(".git"), format!("gitdir: {}\n", real_gitdir.display())).unwrap();
-        // S-3: `.claude` is a symlink to `config/claude` while `settings.local.json` does NOT exist yet
         std::os::unix::fs::symlink(ws.join("config/claude"), ws.join(".claude")).unwrap();
 
         let preview = preview_sandbox_profile_in(
@@ -565,7 +548,6 @@ use std::process::Command;
             &[],
         );
 
-        // S-1: Overwriting `.git` pointer file in Strict Seatbelt MUST be kernel-denied
         let out_ptr = Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
@@ -582,7 +564,6 @@ use std::process::Command;
             "overwriting worktree .git pointer file must be kernel-denied"
         );
 
-        // S-3: Creating non-existent `.claude/settings.local.json` through symlinked `.claude` MUST be kernel-denied
         let out_sym = Command::new("/usr/bin/sandbox-exec")
             .args([
                 "-p",
@@ -600,7 +581,6 @@ use std::process::Command;
         );
         assert!(!ws.join("config/claude/settings.local.json").exists());
 
-        // S-2a: When workspace == $HOME, renaming `$HOME/.config` MUST be kernel-denied and LaunchAgents blocked
         let home_preview = preview_sandbox_profile_in(
             &fake_home,
             SandboxProfileKind::Strict,
@@ -630,7 +610,6 @@ use std::process::Command;
         assert!(home_preview.seatbelt_sbpl.contains(".local/bin"));
         assert!(home_preview.seatbelt_sbpl.contains(".claude.json"));
 
-        // S-2b: In Review profile with workspace nested under /tmp, renaming workspace's parent MUST be kernel-denied
         let review_preview = preview_sandbox_profile_in(
             &fake_home,
             SandboxProfileKind::Review,

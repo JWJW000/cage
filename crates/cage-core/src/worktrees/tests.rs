@@ -805,7 +805,6 @@ fn phase21_rename_diff_multi_star_include_and_bare_repo_worktree_prune() {
         renamed.patch
     );
 
-    // Multi-star `.worktreeinclude` (`*.env.*`) copies `app.env.staging`
     let created = create_agent_worktree(&WorktreeCreateOptions {
         repo_path: repo.display().to_string(),
         branch: "feat/p21-multistar".into(),
@@ -818,7 +817,6 @@ fn phase21_rename_diff_multi_star_include_and_bare_repo_worktree_prune() {
         "multi-star glob *.env.* must copy app.env.staging"
     );
 
-    // Bare repo linked worktree: merged status + prune must work without CWD inside target
     let bare = base.join("bare.git");
     run_git(&base, &["clone", "--bare", "-q", repo.to_str().unwrap(), bare.to_str().unwrap()]);
     let wt1 = base.join("bare-wt1");

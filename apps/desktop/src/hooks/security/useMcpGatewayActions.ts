@@ -55,6 +55,19 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
   const manualGatewayRefreshSeqRef = useRef(0);
   const skillsScanSeqRef = useRef(0);
 
+  const runDedupedTauriOp = useCallback(
+    async <T,>(opKey: string, fallback: T, fn: () => Promise<T>): Promise<T> => {
+      if (!IS_TAURI || inFlightOpsRef.current.has(opKey)) return fallback;
+      inFlightOpsRef.current.add(opKey);
+      try {
+        return await fn();
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
+      }
+    },
+    []
+  );
+
   const handleRegisterCageMcp = useCallback(
     async (agentId: string) => {
       if (IS_DEMO) {
@@ -77,32 +90,29 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         );
         return;
       }
-      if (!IS_TAURI) return;
-      const opKey = `register-cage-mcp:${agentId}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      setRegisteringCageMcp(true);
-      try {
-        const results = await invoke<McpActionResult[]>("register_cage_mcp", {
-          agentId,
-          dryRun: false,
-        });
-        showToast(
-          results.length === 1
-            ? results[0].message
-            : `已向 ${results.length} 个 Agent 注册 Cage 本地记忆 MCP`
-        );
-        const st = await invoke<CageMcpStatusOverview>("get_cage_mcp_status");
-        setCageMcpStatus(st);
-        await refresh(true);
-      } catch (e) {
-        showToast(`注册 Cage MCP 失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-        setRegisteringCageMcp(false);
-      }
+      await runDedupedTauriOp(`register-cage-mcp:${agentId}`, undefined, async () => {
+        setRegisteringCageMcp(true);
+        try {
+          const results = await invoke<McpActionResult[]>("register_cage_mcp", {
+            agentId,
+            dryRun: false,
+          });
+          showToast(
+            results.length === 1
+              ? results[0].message
+              : `已向 ${results.length} 个 Agent 注册 Cage 本地记忆 MCP`
+          );
+          const st = await invoke<CageMcpStatusOverview>("get_cage_mcp_status");
+          setCageMcpStatus(st);
+          await refresh(true);
+        } catch (e) {
+          showToast(`注册 Cage MCP 失败：${String(e)}`, "err");
+        } finally {
+          setRegisteringCageMcp(false);
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, showToast]
   );
 
   const handleToggleMcp = useCallback(
@@ -127,26 +137,22 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`${srv.enabled ? "已停用" : "已启用"} MCP 服务 ${srv.name}`);
         return;
       }
-      if (!IS_TAURI) return;
-      const opKey = `toggle-mcp:${srv.source_id}:${srv.name}:${dryRun}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const res = await invoke<McpActionResult>("set_mcp_enabled", {
-          sourceId: srv.source_id,
-          name: srv.name,
-          enabled: !srv.enabled,
-          dryRun,
-        });
-        showToast(res.message);
-        if (!dryRun) await refresh(true);
-      } catch (e) {
-        showToast(`切换 MCP 状态失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runDedupedTauriOp(`toggle-mcp:${srv.source_id}:${srv.name}:${dryRun}`, undefined, async () => {
+        try {
+          const res = await invoke<McpActionResult>("set_mcp_enabled", {
+            sourceId: srv.source_id,
+            name: srv.name,
+            enabled: !srv.enabled,
+            dryRun,
+          });
+          showToast(res.message);
+          if (!dryRun) await refresh(true);
+        } catch (e) {
+          showToast(`切换 MCP 状态失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, showToast]
   );
 
   const handleSyncMcp = useCallback(
@@ -159,21 +165,17 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         );
         return;
       }
-      if (!IS_TAURI) return;
-      const opKey = `sync-mcp:${fromId}:${toId}:${dryRun}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const res = await invoke<McpSyncResult>("sync_mcp", { fromId, toId, dryRun });
-        showToast(res.message);
-        if (!dryRun) await refresh(true);
-      } catch (e) {
-        showToast(`同步失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runDedupedTauriOp(`sync-mcp:${fromId}:${toId}:${dryRun}`, undefined, async () => {
+        try {
+          const res = await invoke<McpSyncResult>("sync_mcp", { fromId, toId, dryRun });
+          showToast(res.message);
+          if (!dryRun) await refresh(true);
+        } catch (e) {
+          showToast(`同步失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, showToast]
   );
 
   const handleOptimizeToolSearch = useCallback(
@@ -194,21 +196,17 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast("已开启 Claude Code 按需加载");
         return;
       }
-      if (!IS_TAURI) return;
-      const opKey = `optimize-tool-search:${dryRun}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const msg = await invoke<string>("optimize_tool_search", { dryRun });
-        showToast(msg);
-        if (!dryRun) await refresh(true);
-      } catch (e) {
-        showToast(`优化配置失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runDedupedTauriOp(`optimize-tool-search:${dryRun}`, undefined, async () => {
+        try {
+          const msg = await invoke<string>("optimize_tool_search", { dryRun });
+          showToast(msg);
+          if (!dryRun) await refresh(true);
+        } catch (e) {
+          showToast(`优化配置失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, showToast]
   );
 
   const handleProbeMcpServers = useCallback(async () => {
@@ -372,27 +370,23 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`已从 ${srv.source} 卸载 MCP「${srv.name}」`);
         return true;
       }
-      if (!IS_TAURI) return false;
-      const opKey = `uninstall-mcp:${srv.source_id}:${srv.name}:${dryRun}`;
-      if (inFlightOpsRef.current.has(opKey)) return false;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const res = await invoke<McpUninstallResult>("uninstall_mcp", {
-          sourceId: srv.source_id,
-          name: srv.name,
-          dryRun,
-        });
-        showToast(res.message, dryRun ? "info" : "ok");
-        if (!dryRun) await refresh(true);
-        return true;
-      } catch (e) {
-        showToast(`卸载 MCP 失败：${String(e)}`, "err");
-        return false;
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      return runDedupedTauriOp(`uninstall-mcp:${srv.source_id}:${srv.name}:${dryRun}`, false, async () => {
+        try {
+          const res = await invoke<McpUninstallResult>("uninstall_mcp", {
+            sourceId: srv.source_id,
+            name: srv.name,
+            dryRun,
+          });
+          showToast(res.message, dryRun ? "info" : "ok");
+          if (!dryRun) await refresh(true);
+          return true;
+        } catch (e) {
+          showToast(`卸载 MCP 失败：${String(e)}`, "err");
+          return false;
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, showToast]
   );
 
   const handleUninstallSkill = useCallback(
@@ -425,26 +419,22 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         );
         return true;
       }
-      if (!IS_TAURI) return false;
-      const opKey = `uninstall-skill:${targetPath}:${dryRun}`;
-      if (inFlightOpsRef.current.has(opKey)) return false;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const res = await invoke<SkillUninstallResult>("uninstall_skill", {
-          path: targetPath,
-          dryRun,
-        });
-        showToast(res.message, dryRun ? "info" : "ok");
-        if (!dryRun) await refresh(true);
-        return true;
-      } catch (e) {
-        showToast(`卸载失败：${String(e)}`, "err");
-        return false;
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      return runDedupedTauriOp(`uninstall-skill:${targetPath}:${dryRun}`, false, async () => {
+        try {
+          const res = await invoke<SkillUninstallResult>("uninstall_skill", {
+            path: targetPath,
+            dryRun,
+          });
+          showToast(res.message, dryRun ? "info" : "ok");
+          if (!dryRun) await refresh(true);
+          return true;
+        } catch (e) {
+          showToast(`卸载失败：${String(e)}`, "err");
+          return false;
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, showToast]
   );
 
   const handleLoadAgentUninstallPlan = useCallback(
@@ -544,25 +534,21 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`已将技能「${skillName}」同步至 ${targetList.length} 个目标`);
         return;
       }
-      if (!IS_TAURI) return;
-      const opKey = `sync-skill:${skillName}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const res = await invoke<SkillSyncResult>("sync_skill_cross_agent", {
-          skillName,
-          targets: targetList,
-          dryRun: false,
-        });
-        showToast(res.message);
-        await refresh(true);
-      } catch (e) {
-        showToast(`技能同步失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runDedupedTauriOp(`sync-skill:${skillName}`, undefined, async () => {
+        try {
+          const res = await invoke<SkillSyncResult>("sync_skill_cross_agent", {
+            skillName,
+            targets: targetList,
+            dryRun: false,
+          });
+          showToast(res.message);
+          await refresh(true);
+        } catch (e) {
+          showToast(`技能同步失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, showToast]
   );
 
   const handleMigrateMcpGateway = useCallback(

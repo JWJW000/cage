@@ -1,9 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Git Rename Tracking & Deterministic Zero-Token Fix Proposals
-// ---------------------------------------------------------------------------
-
 /// Scan recent Git history for file renames (`old -> new`) and resolve transitive chains.
 pub fn sample_git_renames(root: &Path) -> HashMap<String, String> {
     let mut direct: Vec<(String, String)> = Vec::new();
@@ -58,12 +54,10 @@ pub fn compute_suggested_fix(
     scripts: &HashSet<String>,
     script_re: &Regex,
 ) -> Option<MemorySuggestedFix> {
-    // 1. Missing path -> Git rename first, then fuzzy filename/path similarity
     if let Some(missing) = ref_paths.iter().find(|p| !p.exists) {
         let old_raw = missing.path.as_str();
         let norm = old_raw.strip_prefix("./").unwrap_or(old_raw).trim_end_matches('/');
 
-        // 1a. Git rename exact or suffix match
         if let Some(dest) = find_git_rename_target(norm, renamed_paths, rel_paths) {
             let new_tok = preserve_dot_slash(old_raw, &dest);
             if let Some(repl) = replace_token_bounded(raw_line, old_raw, &new_tok) {
@@ -80,7 +74,6 @@ pub fn compute_suggested_fix(
             }
         }
 
-        // 1b. Fuzzy match against real file tree
         let candidates = find_fuzzy_path_candidates(norm, rel_paths);
         if let Some((best, score)) = candidates.first() {
             let new_tok = preserve_dot_slash(old_raw, best);
@@ -108,7 +101,6 @@ pub fn compute_suggested_fix(
         }
     }
 
-    // 2. Package manager / script drift (skip negated/prohibition commands like "禁止运行 npm run build")
     for cap in script_re.captures_iter(raw_line) {
         let Some(m0) = cap.get(0) else { continue };
         if is_command_negated_in_line(raw_line, m0.start(), m0.end()) {
@@ -326,7 +318,6 @@ fn find_fuzzy_path_candidates(norm: &str, rel_paths: &HashSet<String>) -> Vec<(S
     let mut scored: Vec<(String, usize)> = Vec::new();
     for cand in rel_paths {
         let clean_cand = cand.trim_end_matches('/');
-        // Prefer actual files (having extension) when target has an extension
         let c_base = clean_cand
             .rsplit('/')
             .next()
@@ -429,10 +420,6 @@ fn levenshtein(a: &[char], b: &[char]) -> usize {
     }
     prev[b.len()]
 }
-
-// ---------------------------------------------------------------------------
-// Cross-File Sync Discovery (Sibling Agent Docs)
-// ---------------------------------------------------------------------------
 
 fn is_boundary_char(b: u8) -> bool {
     !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/' | b'.'))

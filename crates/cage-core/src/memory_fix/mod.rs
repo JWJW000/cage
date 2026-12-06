@@ -136,10 +136,6 @@ pub struct MemoryRewriteDraft {
     pub latency_ms: u64,
 }
 
-// ---------------------------------------------------------------------------
-// Writable Document Guard
-// ---------------------------------------------------------------------------
-
 pub fn is_writable_memory_doc(path: &Path) -> bool {
     let ext = path
         .extension()

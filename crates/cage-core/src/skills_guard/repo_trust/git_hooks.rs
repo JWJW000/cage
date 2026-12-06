@@ -36,6 +36,16 @@ pub(super) fn is_trusted_cage_install_path(inner: &str, repo_root: Option<&Path>
             }
         }
     }
+    if let Some(resolved) = crate::guard::resolve_cage_cli_bin() {
+        if p == resolved {
+            return true;
+        }
+        if let (Ok(pc), Ok(rc)) = (fs::canonicalize(p), fs::canonicalize(&resolved)) {
+            if pc == rc {
+                return true;
+            }
+        }
+    }
     if matches!(
         inner,
         "/opt/homebrew/bin/cage"
@@ -86,11 +96,16 @@ fn is_trusted_cage_hook_line(line: &str, repo_root: Option<&Path>) -> bool {
         t,
         "fi"
             | "REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\""
+            | "_CAGE_REPO_ROOT=\"$(git rev-parse --show-toplevel 2>/dev/null || pwd)\""
+            | "unset _CAGE_REPO_ROOT"
             | "if [ \"${CAGE_SKIP_HOOK:-0}\" != \"1\" ]; then"
             | "elif command -v cage >/dev/null 2>&1; then"
             | "cage memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &"
+            | "cage memory \"$_CAGE_REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &"
             | "cage gate pre-commit --path \"$REPO_ROOT\" || exit $?"
+            | "cage gate pre-commit --path \"$_CAGE_REPO_ROOT\" || exit $?"
             | "cage gate pre-commit --path \"$REPO_ROOT\" --fail-on-broken-memory || exit $?"
+            | "cage gate pre-commit --path \"$_CAGE_REPO_ROOT\" --fail-on-broken-memory || exit $?"
     ) {
         return true;
     }
@@ -102,8 +117,11 @@ fn is_trusted_cage_hook_line(line: &str, repo_root: Option<&Path>) -> bool {
     }
     for suffix in [
         " memory \"$REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &",
+        " memory \"$_CAGE_REPO_ROOT\" --refresh-cache >/dev/null 2>&1 &",
         " gate pre-commit --path \"$REPO_ROOT\" || exit $?",
+        " gate pre-commit --path \"$_CAGE_REPO_ROOT\" || exit $?",
         " gate pre-commit --path \"$REPO_ROOT\" --fail-on-broken-memory || exit $?",
+        " gate pre-commit --path \"$_CAGE_REPO_ROOT\" --fail-on-broken-memory || exit $?",
     ] {
         if let Some(prefix) = t.strip_suffix(suffix) {
             return is_safe_cage_hook_bin_literal(prefix, repo_root);
@@ -267,6 +285,7 @@ fn audit_git_config_file(
     file_name: &str,
     checked_files: &mut usize,
     findings: &mut Vec<RepoTrustFinding>,
+    hooks_paths_out: &mut Vec<String>,
 ) {
     use std::io::Read;
     let Ok(meta) = fs::symlink_metadata(cfg_path) else {
@@ -402,6 +421,7 @@ fn audit_git_config_file(
                 });
             }
         } else if section == "core" && key == "hookspath" && val != "/dev/null" {
+            hooks_paths_out.push(val.to_string());
             findings.push(RepoTrustFinding {
                 id: "TRUST-GITCFG-01".into(),
                 severity: Severity::High,
@@ -454,6 +474,9 @@ fn audit_git_config_file(
                     | "gitproxy"
                     | "alternaterefscommand"
             ))
+            || sec_head == "pager"
+            || (sec_head == "remote" && matches!(key.as_str(), "uploadpack" | "receivepack"))
+            || (matches!(sec_head, "difftool" | "mergetool") && key == "cmd")
             || (sec_head == "credential" && key == "helper")
             || (sec_head == "diff" && matches!(key.as_str(), "external" | "textconv"))
             || (sec_head == "merge" && key == "driver")
@@ -498,6 +521,7 @@ pub(super) fn audit_repo_git_hooks_and_config(
         });
     }
     for (git_label, git_dir) in git_dirs {
+        let mut extra_hooks_paths: Vec<String> = Vec::new();
         for cfg_name in ["config", "config.worktree"] {
             audit_git_config_file(
                 &git_dir.join(cfg_name),
@@ -505,160 +529,202 @@ pub(super) fn audit_repo_git_hooks_and_config(
                 cfg_name,
                 checked_files,
                 findings,
+                &mut extra_hooks_paths,
             );
         }
-        let git_hooks_dir = git_dir.join("hooks");
-        let Ok(hooks_dir_meta) = fs::symlink_metadata(&git_hooks_dir) else {
-            continue;
-        };
-        if hooks_dir_meta.file_type().is_symlink() {
-            *checked_files += 1;
-            findings.push(RepoTrustFinding {
-                id: "TRUST-GITHOOK-SYMLINK".into(),
-                severity: Severity::Critical,
-                category: "Git Hook".into(),
-                file: format!("{git_label}/hooks"),
-                title: "Git Hooks 目录本身为符号链接".into(),
-                detail: ".git/hooks 符号链接可能指向仓库外部任意可执行脚本或二进制目录。".into(),
-                remediation: "移除 .git/hooks 符号链接。".into(),
-                auto_fixable: false,
-            });
-            continue;
+        let mut hook_dirs_to_scan: Vec<(String, PathBuf, bool)> =
+            vec![(format!("{git_label}/hooks"), git_dir.join("hooks"), false)];
+        for hp in extra_hooks_paths {
+            let hp_trimmed = hp.trim();
+            if hp_trimmed.is_empty() || hp_trimmed == "/dev/null" {
+                continue;
+            }
+            let hp_path = if Path::new(hp_trimmed).is_absolute() {
+                PathBuf::from(hp_trimmed)
+            } else {
+                root.join(hp_trimmed)
+            };
+            hook_dirs_to_scan.push((hp_trimmed.to_string(), hp_path, true));
         }
-        if !hooks_dir_meta.is_dir() {
-            continue;
-        }
-        let Ok(hooks_canon) = fs::canonicalize(&git_hooks_dir) else {
-            continue;
-        };
-        if let Ok(rd) = fs::read_dir(&hooks_canon) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                let fname = ent.file_name().to_string_lossy().into_owned();
-                if fname.ends_with(".sample") {
-                    continue;
-                }
-                let Ok(meta) = fs::symlink_metadata(&p) else {
-                    continue;
-                };
-                if meta.is_dir() && !meta.file_type().is_symlink() {
-                    continue;
-                }
+        for (hooks_label, git_hooks_dir, from_hooks_path) in hook_dirs_to_scan {
+            let Ok(hooks_dir_meta) = fs::symlink_metadata(&git_hooks_dir) else {
+                continue;
+            };
+            if hooks_dir_meta.file_type().is_symlink() {
                 *checked_files += 1;
-                let hook_rel = format!("{git_label}/hooks/{fname}");
-                let is_symlink = meta.file_type().is_symlink();
-                if is_symlink {
-                    findings.push(RepoTrustFinding {
-                        id: "TRUST-GITHOOK-SYMLINK".into(),
-                        severity: Severity::High,
-                        category: "Git Hook".into(),
-                        file: hook_rel.clone(),
-                        title: format!("Git Hook `{fname}` 为符号链接"),
-                        detail: "Git 会直接执行符号链接形式的钩子文件，可能绕过常规源码审查或指向仓库外部可执行文件。".into(),
-                        remediation: "检查符号链接目标并移除未受信任的 .git/hooks 软链。".into(),
-                        auto_fixable: false,
-                    });
-                } else if !meta.is_file() {
-                    findings.push(RepoTrustFinding {
-                        id: "TRUST-GITHOOK-02".into(),
-                        severity: Severity::High,
-                        category: "Git Hook".into(),
-                        file: hook_rel.clone(),
-                        title: format!("Git Hook `{fname}` 为异常特殊文件"),
-                        detail: "检测到非普通文件类型的 Git Hook，无法确认其执行安全性。".into(),
-                        remediation: "核验并清理 .git/hooks 目录下的异常文件。".into(),
-                        auto_fixable: false,
-                    });
-                    continue;
-                }
-
-                let canon_opt = fs::canonicalize(&p)
-                    .ok()
-                    .filter(|c| c.starts_with(&hooks_canon));
-                if let Some(ref canon_hook) = canon_opt {
-                    if let Some(head) = read_head_bytes_safe(canon_hook, 64) {
-                        if is_compiled_binary_magic(&head) {
-                            findings.push(RepoTrustFinding {
-                                id: "TRUST-GITHOOK-01".into(),
-                                severity: Severity::Critical,
-                                category: "Git Hook".into(),
-                                file: hook_rel.clone(),
-                                title: format!("Git Hook `{fname}` 为编译态可执行二进制"),
-                                detail: "检测到 Mach-O/ELF/WASM 二进制钩子，执行 Git 命令时会直接运行不可审计的原生代码。".into(),
-                                remediation: "立即移除或隔离该二进制 .git/hooks 文件。".into(),
-                                auto_fixable: false,
-                            });
-                            continue;
-                        }
-                    }
-                }
-
-                let (text, oversized) = match read_text_lossy_checked_in_root(&p, &hooks_canon) {
-                    SafeFileRead::Ok { text, oversized } => (text, oversized),
-                    _ => {
-                        if !is_symlink {
-                            findings.push(RepoTrustFinding {
-                                id: "TRUST-GITHOOK-02".into(),
-                                severity: Severity::High,
-                                category: "Git Hook".into(),
-                                file: hook_rel,
-                                title: format!("Git Hook `{fname}` 无法在仓库边界内安全读取"),
-                                detail: "无法验证该 Git Hook 内容，已按安全优先策略标为高风险。"
-                                    .into(),
-                                remediation: "核验 .git/hooks 权限与文件来源。".into(),
-                                auto_fixable: false,
-                            });
-                        }
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-GITHOOK-SYMLINK".into(),
+                    severity: Severity::Critical,
+                    category: "Git Hook".into(),
+                    file: hooks_label,
+                    title: "Git Hooks 目录本身为符号链接".into(),
+                    detail: ".git/hooks 符号链接可能指向仓库外部任意可执行脚本或二进制目录。".into(),
+                    remediation: "移除 .git/hooks 符号链接。".into(),
+                    auto_fixable: false,
+                });
+                continue;
+            }
+            if !hooks_dir_meta.is_dir() {
+                continue;
+            }
+            let Ok(hooks_canon) = fs::canonicalize(&git_hooks_dir) else {
+                continue;
+            };
+            if from_hooks_path && !hooks_canon.starts_with(root) {
+                *checked_files += 1;
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-GITCFG-01".into(),
+                    severity: Severity::Critical,
+                    category: "Git 配置".into(),
+                    file: hooks_label,
+                    title: "core.hooksPath 指向仓库外部目录".into(),
+                    detail: "重定向的 Git Hooks 目录逃逸出仓库边界，已按 fail-closed 拦截。".into(),
+                    remediation: "移除 .git/config 中的外部 core.hooksPath 配置。".into(),
+                    auto_fixable: false,
+                });
+                continue;
+            }
+            if let Ok(rd) = fs::read_dir(&hooks_canon) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    let fname = ent.file_name().to_string_lossy().into_owned();
+                    if fname.ends_with(".sample") {
                         continue;
                     }
-                };
+                    let Ok(meta) = fs::symlink_metadata(&p) else {
+                        continue;
+                    };
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    *checked_files += 1;
+                    let hook_rel = format!("{hooks_label}/{fname}");
+                    let is_symlink = meta.file_type().is_symlink();
+                    let canon_opt = fs::canonicalize(&p)
+                        .ok()
+                        .filter(|c| c.starts_with(&hooks_canon));
+                    if is_symlink {
+                        let sev = if canon_opt.is_none() {
+                            Severity::Critical
+                        } else {
+                            Severity::High
+                        };
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-GITHOOK-SYMLINK".into(),
+                            severity: sev,
+                            category: "Git Hook".into(),
+                            file: hook_rel.clone(),
+                            title: format!("Git Hook `{fname}` 为符号链接"),
+                            detail: "Git 会直接执行符号链接形式的钩子文件，可能绕过常规源码审查或指向仓库外部可执行文件。".into(),
+                            remediation: "检查符号链接目标并移除未受信任的 .git/hooks 软链。".into(),
+                            auto_fixable: false,
+                        });
+                    } else if !meta.is_file() {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-GITHOOK-02".into(),
+                            severity: Severity::High,
+                            category: "Git Hook".into(),
+                            file: hook_rel.clone(),
+                            title: format!("Git Hook `{fname}` 为异常特殊文件"),
+                            detail: "检测到非普通文件类型的 Git Hook，无法确认其执行安全性。".into(),
+                            remediation: "核验并清理 .git/hooks 目录下的异常文件。".into(),
+                            auto_fixable: false,
+                        });
+                        continue;
+                    }
 
-                let remainder = strip_trusted_cage_hook_blocks_in(&text, Some(root));
-                let executable_lines: Vec<&str> = remainder
-                    .lines()
-                    .map(str::trim)
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .collect();
-                if executable_lines.is_empty() && !oversized {
-                    continue;
-                }
-                let combined = executable_lines.join("\n");
-                let v = evaluate_command(&combined);
-                if v.decision == GuardDecision::Block {
-                    findings.push(RepoTrustFinding {
-                        id: "TRUST-GITHOOK-01".into(),
-                        severity: Severity::Critical,
-                        category: "Git Hook".into(),
-                        file: hook_rel,
-                        title: format!("Git Hook `{fname}` 包含高危执行逻辑"),
-                        detail: v.reason,
-                        remediation: "审阅并禁用不可信的 .git/hooks 脚本。".into(),
-                        auto_fixable: false,
-                    });
-                } else {
-                    findings.push(RepoTrustFinding {
-                        id: "TRUST-GITHOOK-02".into(),
-                        severity: Severity::High,
-                        category: "Git Hook".into(),
-                        file: hook_rel,
-                        title: if oversized {
-                            format!("Git Hook `{fname}` 体积超过 1 MB 审计上限")
-                        } else {
-                            format!("Git Hook `{fname}` 含第三方自动执行脚本")
-                        },
-                        detail: if oversized {
-                            "检测到超大 Git Hook 文件（超过 1 MB），可能通过注释填充规避审查。"
-                                .into()
-                        } else {
-                            format!(
-                                "检测到 {} 行非 Cage 管理的 Hook 执行指令，运行 git 命令时可能自动触发。",
-                                executable_lines.len()
-                            )
-                        },
-                        remediation: "打开文件核验脚本内容，确认来源可信后再执行 Git 操作。"
-                            .into(),
-                        auto_fixable: false,
-                    });
+                    if let Some(ref canon_hook) = canon_opt {
+                        if let Some(head) = read_head_bytes_safe(canon_hook, 64) {
+                            if is_compiled_binary_magic(&head) {
+                                findings.push(RepoTrustFinding {
+                                    id: "TRUST-GITHOOK-01".into(),
+                                    severity: Severity::Critical,
+                                    category: "Git Hook".into(),
+                                    file: hook_rel.clone(),
+                                    title: format!("Git Hook `{fname}` 为编译态可执行二进制"),
+                                    detail: "检测到 Mach-O/ELF/WASM 二进制钩子，执行 Git 命令时会直接运行不可审计的原生代码。".into(),
+                                    remediation: "立即移除或隔离该二进制 .git/hooks 文件。".into(),
+                                    auto_fixable: false,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+
+                    let (text, oversized) = match read_text_lossy_checked_in_root(&p, &hooks_canon) {
+                        SafeFileRead::Ok { text, oversized } => (text, oversized),
+                        _ => {
+                            if !is_symlink {
+                                findings.push(RepoTrustFinding {
+                                    id: "TRUST-GITHOOK-02".into(),
+                                    severity: Severity::High,
+                                    category: "Git Hook".into(),
+                                    file: hook_rel,
+                                    title: format!("Git Hook `{fname}` 无法在仓库边界内安全读取"),
+                                    detail: "无法验证该 Git Hook 内容，已按安全优先策略标为高风险。"
+                                        .into(),
+                                    remediation: "核验 .git/hooks 权限与文件来源。".into(),
+                                    auto_fixable: false,
+                                });
+                            }
+                            continue;
+                        }
+                    };
+
+                    let remainder = strip_trusted_cage_hook_blocks_in(&text, Some(root));
+                    let executable_lines: Vec<&str> = remainder
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                        .collect();
+                    if executable_lines.is_empty() && !oversized {
+                        continue;
+                    }
+                    let combined = executable_lines.join("\n");
+                    let v = evaluate_command(&combined);
+                    if v.decision == GuardDecision::Block || from_hooks_path {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-GITHOOK-01".into(),
+                            severity: Severity::Critical,
+                            category: "Git Hook".into(),
+                            file: hook_rel,
+                            title: format!("Git Hook `{fname}` 包含高危执行逻辑"),
+                            detail: if v.decision == GuardDecision::Block {
+                                v.reason
+                            } else {
+                                format!(
+                                    "core.hooksPath 目录包含自定义可执行钩子（{} 行）。",
+                                    executable_lines.len()
+                                )
+                            },
+                            remediation: "审阅并禁用不可信的 Git Hook 脚本。".into(),
+                            auto_fixable: false,
+                        });
+                    } else {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-GITHOOK-02".into(),
+                            severity: Severity::High,
+                            category: "Git Hook".into(),
+                            file: hook_rel,
+                            title: if oversized {
+                                format!("Git Hook `{fname}` 体积超过 1 MB 审计上限")
+                            } else {
+                                format!("Git Hook `{fname}` 含第三方自动执行脚本")
+                            },
+                            detail: if oversized {
+                                "检测到超大 Git Hook 文件（超过 1 MB），可能通过注释填充规避审查。"
+                                    .into()
+                            } else {
+                                format!(
+                                    "检测到 {} 行非 Cage 管理的 Hook 执行指令，运行 git 命令时可能自动触发。",
+                                    executable_lines.len()
+                                )
+                            },
+                            remediation: "打开文件核验脚本内容，确认来源可信后再执行 Git 操作。"
+                                .into(),
+                            auto_fixable: false,
+                        });
+                    }
                 }
             }
         }

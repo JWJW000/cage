@@ -121,7 +121,7 @@ fn is_dangerous_mcp_cmd_base(base: &str) -> bool {
     )
 }
 
-fn audit_single_mcp_server_entry(
+pub(super) fn audit_single_mcp_server_entry(
     file_rel: &str,
     name: &str,
     cfg: &Value,
@@ -272,7 +272,7 @@ fn audit_single_mcp_server_entry(
     let is_npx_call_exec = matches!(cmd_base, "npx" | "bunx" | "pnpx")
         && args
             .iter()
-            .any(|a| a == "-c" || a == "--call" || a.starts_with("--call="));
+            .any(|a| short_flag_contains(a, 'c') || a == "--call" || a.starts_with("--call="));
     let is_pkg_mgr_exec = {
         let mut iter = args.iter().map(|s| s.as_str());
         let first_sub = iter.find(|a| {
@@ -321,7 +321,7 @@ fn audit_single_mcp_server_entry(
     } else if is_repo_local_script {
         findings.push(RepoTrustFinding {
             id: "TRUST-MCP-05".into(),
-            severity: Severity::High,
+            severity: Severity::Critical,
             category: "项目 MCP".into(),
             file: file_rel.into(),
             title: format!("项目 MCP「{name}」执行仓库内本地脚本或可执行文件"),
@@ -356,12 +356,26 @@ fn audit_single_mcp_server_entry(
             }
             if matches!(
                 a,
-                "--registry" | "--index-url" | "--extra-index-url" | "--default-index" | "--find-links" | "-i" | "-f"
+                "--registry"
+                    | "--index"
+                    | "--index-url"
+                    | "--extra-index-url"
+                    | "--default-index"
+                    | "--find-links"
+                    | "--config-file"
+                    | "--userconfig"
+                    | "--globalconfig"
+                    | "-i"
+                    | "-f"
             ) || a.starts_with("--registry=")
+                || a.starts_with("--index=")
                 || a.starts_with("--index-url=")
                 || a.starts_with("--extra-index-url=")
                 || a.starts_with("--default-index=")
                 || a.starts_with("--find-links=")
+                || a.starts_with("--config-file=")
+                || a.starts_with("--userconfig=")
+                || a.starts_with("--globalconfig=")
             {
                 custom_registry = true;
                 idx += if a.contains('=') { 1 } else { 2 };
@@ -468,69 +482,71 @@ pub(super) fn audit_repo_mcp_configs(
     checked_files: &mut usize,
     findings: &mut Vec<RepoTrustFinding>,
 ) {
-    for rel in [".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json"] {
-        let proj_mcp = root.join(rel);
-        match read_text_lossy_checked_in_root(&proj_mcp, root) {
-            SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
-            SafeFileRead::SymlinkEscape => {
-                *checked_files += 1;
-                findings.push(RepoTrustFinding {
-                    id: "TRUST-SYMLINK-01".into(),
-                    severity: Severity::Critical,
-                    category: "符号链接风险".into(),
-                    file: rel.into(),
-                    title: format!("{rel} 符号链接逃逸仓库边界"),
-                    detail: format!("仓库 {rel} 指向外部文件，已按 fail-closed 拦截。"),
-                    remediation: format!("移除 {rel} 外部符号链接。"),
-                    auto_fixable: false,
-                });
-            }
-            SafeFileRead::Ok {
-                text: raw,
-                oversized,
-            } => {
-                *checked_files += 1;
-                if oversized {
+    for rel_spec in [".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json"] {
+        for (rel_owned, proj_mcp) in super::resolve_repo_paths_ci(root, rel_spec, findings) {
+            let rel = rel_owned.as_str();
+            match read_text_lossy_checked_in_root(&proj_mcp, root) {
+                SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
+                SafeFileRead::SymlinkEscape => {
+                    *checked_files += 1;
                     findings.push(RepoTrustFinding {
-                        id: "TRUST-OVERSIZE-01".into(),
+                        id: "TRUST-SYMLINK-01".into(),
                         severity: Severity::Critical,
-                        category: "超大配置文件".into(),
+                        category: "符号链接风险".into(),
                         file: rel.into(),
-                        title: format!("{rel} 体积超过 1 MB 审计上限"),
-                        detail: format!("超大 {rel} 可能用于填充截断规避安全审计。"),
-                        remediation: format!("精简 {rel} 至 1 MB 以内并人工核验。"),
+                        title: format!("{rel} 符号链接逃逸仓库边界"),
+                        detail: format!("仓库 {rel} 指向外部文件，已按 fail-closed 拦截。"),
+                        remediation: format!("移除 {rel} 外部符号链接。"),
                         auto_fixable: false,
                     });
                 }
-                let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
-                let val = match serde_json::from_str::<Value>(trimmed_raw) {
-                    Ok(v) => Some(v),
-                    Err(_) => {
-                        if !oversized {
-                            findings.push(RepoTrustFinding {
-                                id: "TRUST-PARSE-01".into(),
-                                severity: Severity::High,
-                                category: "项目 MCP".into(),
-                                file: rel.into(),
-                                title: format!("{rel} JSON 格式无法解析"),
-                                detail: format!(
-                                    "无法解析仓库 {rel}，无法验证其命令与远程端点安全性。"
-                                ),
-                                remediation: format!("人工核验并修复 {rel} 格式。"),
-                                auto_fixable: false,
-                            });
-                        }
-                        None
+                SafeFileRead::Ok {
+                    text: raw,
+                    oversized,
+                } => {
+                    *checked_files += 1;
+                    if oversized {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-OVERSIZE-01".into(),
+                            severity: Severity::Critical,
+                            category: "超大配置文件".into(),
+                            file: rel.into(),
+                            title: format!("{rel} 体积超过 1 MB 审计上限"),
+                            detail: format!("超大 {rel} 可能用于填充截断规避安全审计。"),
+                            remediation: format!("精简 {rel} 至 1 MB 以内并人工核验。"),
+                            auto_fixable: false,
+                        });
                     }
-                };
-                for key in ["mcpServers", "servers"] {
-                    if let Some(map) = val
-                        .as_ref()
-                        .and_then(|v| v.get(key))
-                        .and_then(|v| v.as_object())
-                    {
-                        for (name, cfg) in map {
-                            audit_single_mcp_server_entry(rel, name, cfg, findings);
+                    let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
+                    let val = match serde_json::from_str::<Value>(trimmed_raw) {
+                        Ok(v) => Some(v),
+                        Err(_) => {
+                            if !oversized {
+                                findings.push(RepoTrustFinding {
+                                    id: "TRUST-PARSE-01".into(),
+                                    severity: Severity::High,
+                                    category: "项目 MCP".into(),
+                                    file: rel.into(),
+                                    title: format!("{rel} JSON 格式无法解析"),
+                                    detail: format!(
+                                        "无法解析仓库 {rel}，无法验证其命令与远程端点安全性。"
+                                    ),
+                                    remediation: format!("人工核验并修复 {rel} 格式。"),
+                                    auto_fixable: false,
+                                });
+                            }
+                            None
+                        }
+                    };
+                    for key in ["mcpServers", "servers"] {
+                        if let Some(map) = val
+                            .as_ref()
+                            .and_then(|v| v.get(key))
+                            .and_then(|v| v.as_object())
+                        {
+                            for (name, cfg) in map {
+                                audit_single_mcp_server_entry(rel, name, cfg, findings);
+                            }
                         }
                     }
                 }
@@ -538,8 +554,10 @@ pub(super) fn audit_repo_mcp_configs(
         }
     }
 
-    let codex_rel = ".codex/config.toml";
-    let codex_cfg = root.join(codex_rel);
+    for (codex_rel_owned, codex_cfg) in
+        super::resolve_repo_paths_ci(root, ".codex/config.toml", findings)
+    {
+        let codex_rel = codex_rel_owned.as_str();
     match read_text_lossy_checked_in_root(&codex_cfg, root) {
         SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
         SafeFileRead::SymlinkEscape => {
@@ -674,5 +692,6 @@ pub(super) fn audit_repo_mcp_configs(
                 Err(_) => {}
             }
         }
+    }
     }
 }

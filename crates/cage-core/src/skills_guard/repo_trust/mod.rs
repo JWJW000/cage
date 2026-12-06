@@ -81,7 +81,75 @@ const DANGEROUS_REPO_ENV_KEYS: &[&str] = &[
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    "HOME",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GEMINI_CLI_HOME",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "CARGO_HOME",
+    "NPM_CONFIG_USERCONFIG",
+    "PIP_CONFIG_FILE",
+    "RUSTFLAGS",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
 ];
+
+pub(super) fn resolve_repo_paths_ci(
+    root: &Path,
+    rel: &str,
+    findings: &mut Vec<RepoTrustFinding>,
+) -> Vec<(String, PathBuf)> {
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let mut frontier: Vec<(String, PathBuf)> = vec![(String::new(), root.to_path_buf())];
+    for part in parts {
+        let mut next: Vec<(String, PathBuf)> = Vec::new();
+        for (cur_rel, cur_dir) in frontier {
+            let Ok(rd) = fs::read_dir(&cur_dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case(part) {
+                    let child_rel = if cur_rel.is_empty() {
+                        name
+                    } else {
+                        format!("{cur_rel}/{name}")
+                    };
+                    next.push((child_rel, ent.path()));
+                }
+            }
+        }
+        frontier = next;
+        if frontier.is_empty() {
+            break;
+        }
+    }
+    if frontier.len() > 1 {
+        let names: Vec<&str> = frontier.iter().map(|(r, _)| r.as_str()).collect();
+        findings.push(RepoTrustFinding {
+            id: "TRUST-COLLISION-01".into(),
+            severity: Severity::Critical,
+            category: "大小写碰撞".into(),
+            file: rel.into(),
+            title: format!("存在多个大小写变体路径碰撞 `{rel}`"),
+            detail: format!(
+                "检测到同路径的大小写变体 ({})，可能在 Linux 与 macOS 间造成审计绕过。",
+                names.join(", ")
+            ),
+            remediation: "仅保留标准大小写路径，删除多余变体文件。".into(),
+            auto_fixable: false,
+        });
+    }
+    frontier
+}
 
 fn is_dangerous_repo_env_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
@@ -165,39 +233,60 @@ fn audit_repo_instructions_and_skills(
         ".windsurfrules",
         ".github/copilot-instructions.md",
     ] {
-        let p = root.join(single);
-        if fs::symlink_metadata(&p).is_ok() {
-            text_targets.push((single.into(), p));
+        for (rel, p) in resolve_repo_paths_ci(root, single, findings) {
+            if fs::symlink_metadata(&p).is_ok() {
+                text_targets.push((rel, p));
+            }
         }
     }
     for dir_rel in [".cursor/rules", ".claude/commands", ".claude/rules"] {
-        let d = root.join(dir_rel);
-        if fs::symlink_metadata(&d).is_err() {
-            continue;
-        }
-        let Some(canon_d) = crate::system::confined_non_symlink_under(root, &d, true) else {
-            *checked_files += 1;
-            findings.push(RepoTrustFinding {
-                id: "TRUST-SYMLINK-01".into(),
-                severity: Severity::Critical,
-                category: "符号链接风险".into(),
-                file: dir_rel.into(),
-                title: format!("{dir_rel} 符号链接逃逸仓库边界"),
-                detail: "该规则或指令目录包含符号链接，可能加载仓库外部未审计提示词。".into(),
-                remediation: "移除符号链接并使用仓库内常规目录。".into(),
-                auto_fixable: false,
-            });
-            continue;
-        };
-        for ent in WalkDir::new(&canon_d).max_depth(5).into_iter().flatten() {
-            let p = ent.path();
-            if ent.file_type().is_file() || ent.path_is_symlink() {
-                let rel = p
-                    .strip_prefix(root)
-                    .unwrap_or(p)
-                    .display()
-                    .to_string();
-                text_targets.push((rel, p.to_path_buf()));
+        for (resolved_dir_rel, d) in resolve_repo_paths_ci(root, dir_rel, findings) {
+            if fs::symlink_metadata(&d).is_err() {
+                continue;
+            }
+            let Some(canon_d) = crate::system::confined_non_symlink_under(root, &d, true) else {
+                *checked_files += 1;
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-SYMLINK-01".into(),
+                    severity: Severity::Critical,
+                    category: "符号链接风险".into(),
+                    file: resolved_dir_rel,
+                    title: format!("{dir_rel} 符号链接逃逸仓库边界"),
+                    detail: "该规则或指令目录包含符号链接，可能加载仓库外部未审计提示词。".into(),
+                    remediation: "移除符号链接并使用仓库内常规目录。".into(),
+                    auto_fixable: false,
+                });
+                continue;
+            };
+            for ent in WalkDir::new(&canon_d).max_depth(5).into_iter().flatten() {
+                let p = ent.path();
+                if ent.path_is_symlink() && fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string();
+                    *checked_files += 1;
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-SYMLINK-01".into(),
+                        severity: Severity::Critical,
+                        category: "符号链接风险".into(),
+                        file: rel,
+                        title: "规则目录包含指向目录的符号链接".into(),
+                        detail: "规则或指令目录内的目录符号链接可引入未审计的隐藏提示词文件。".into(),
+                        remediation: "移除规则目录内的目录符号链接，直接存放常规 Markdown 规则文件。".into(),
+                        auto_fixable: false,
+                    });
+                    continue;
+                }
+                if ent.file_type().is_file() || ent.path_is_symlink() {
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap_or(p)
+                        .display()
+                        .to_string();
+                    text_targets.push((rel, p.to_path_buf()));
+                }
             }
         }
     }
@@ -260,75 +349,84 @@ fn audit_repo_instructions_and_skills(
         }
     }
 
-    for skill_root_rel in [".claude/skills", ".agents/skills", ".codex/skills"] {
-        let dir = root.join(skill_root_rel);
-        if fs::symlink_metadata(&dir).is_err() {
-            continue;
-        }
-        let Some(canon_skill_root) = crate::system::confined_non_symlink_under(root, &dir, true)
-        else {
-            *checked_files += 1;
-            findings.push(RepoTrustFinding {
-                id: "SKILL-SYMLINK-01".into(),
-                severity: Severity::High,
-                category: "项目 Skill".into(),
-                file: skill_root_rel.into(),
-                title: format!("项目技能根目录 `{skill_root_rel}` 包含符号链接或越界"),
-                detail: "技能根目录或其父目录通过符号链接逃逸仓库边界，已拒绝继续扫描外部内容。"
-                    .into(),
-                remediation: "移除指向仓库外部的技能目录符号链接。".into(),
-                auto_fixable: false,
-            });
-            continue;
-        };
-        let Ok(rd) = fs::read_dir(&canon_skill_root) else {
-            continue;
-        };
-        for ent in rd.flatten() {
-            let sp = ent.path();
-            let sname = ent.file_name().to_string_lossy().into_owned();
-            if fs::symlink_metadata(&sp)
-                .map(|m| m.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                let escapes = fs::canonicalize(&sp)
-                    .map(|c| !c.starts_with(root))
-                    .unwrap_or(true);
-                if escapes {
-                    *checked_files += 1;
-                    findings.push(RepoTrustFinding {
-                        id: "SKILL-SYMLINK-01".into(),
-                        severity: Severity::High,
-                        category: "项目 Skill".into(),
-                        file: format!("{skill_root_rel}/{sname}"),
-                        title: format!("项目技能「{sname}」符号链接指向仓库外部"),
-                        detail: "该技能目录软链逃逸仓库边界，可能在读取技能时加载外部未审计内容。"
-                            .into(),
-                        remediation: "移除指向仓库外部的技能符号链接。".into(),
-                        auto_fixable: false,
-                    });
-                    continue;
-                }
-            }
-            if !sp.is_dir() {
+    for skill_root_rel in [
+        ".claude/skills",
+        ".agents/skills",
+        ".codex/skills",
+        ".cursor/skills",
+    ] {
+        for (resolved_skill_rel, dir) in resolve_repo_paths_ci(root, skill_root_rel, findings) {
+            if fs::symlink_metadata(&dir).is_err() {
                 continue;
             }
-            *checked_files += 1;
-            for sf in scan_single_skill_dir(&sname, "项目 Skill", &sp) {
-                let rel = Path::new(&sf.path)
-                    .strip_prefix(root)
-                    .map(|r| r.display().to_string())
-                    .unwrap_or(sf.path);
+            let Some(canon_skill_root) =
+                crate::system::confined_non_symlink_under(root, &dir, true)
+            else {
+                *checked_files += 1;
                 findings.push(RepoTrustFinding {
-                    id: sf.rule_id,
-                    severity: sf.severity,
+                    id: "SKILL-SYMLINK-01".into(),
+                    severity: Severity::High,
                     category: "项目 Skill".into(),
-                    file: rel,
-                    title: format!("项目技能「{sname}」存在安全风险 · {}", sf.category),
-                    detail: sf.detail,
-                    remediation: "审阅该技能脚本与 SKILL.md 内容后再启用。".into(),
+                    file: resolved_skill_rel,
+                    title: format!("项目技能根目录 `{skill_root_rel}` 包含符号链接或越界"),
+                    detail:
+                        "技能根目录或其父目录通过符号链接逃逸仓库边界，已拒绝继续扫描外部内容。"
+                            .into(),
+                    remediation: "移除指向仓库外部的技能目录符号链接。".into(),
                     auto_fixable: false,
                 });
+                continue;
+            };
+            let Ok(rd) = fs::read_dir(&canon_skill_root) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let sp = ent.path();
+                let sname = ent.file_name().to_string_lossy().into_owned();
+                if fs::symlink_metadata(&sp)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let escapes = fs::canonicalize(&sp)
+                        .map(|c| !c.starts_with(root))
+                        .unwrap_or(true);
+                    if escapes {
+                        *checked_files += 1;
+                        findings.push(RepoTrustFinding {
+                            id: "SKILL-SYMLINK-01".into(),
+                            severity: Severity::High,
+                            category: "项目 Skill".into(),
+                            file: format!("{resolved_skill_rel}/{sname}"),
+                            title: format!("项目技能「{sname}」符号链接指向仓库外部"),
+                            detail:
+                                "该技能目录软链逃逸仓库边界，可能在读取技能时加载外部未审计内容。"
+                                    .into(),
+                            remediation: "移除指向仓库外部的技能符号链接。".into(),
+                            auto_fixable: false,
+                        });
+                        continue;
+                    }
+                }
+                if !sp.is_dir() {
+                    continue;
+                }
+                *checked_files += 1;
+                for sf in scan_single_skill_dir(&sname, "项目 Skill", &sp) {
+                    let rel = Path::new(&sf.path)
+                        .strip_prefix(root)
+                        .map(|r| r.display().to_string())
+                        .unwrap_or(sf.path);
+                    findings.push(RepoTrustFinding {
+                        id: sf.rule_id,
+                        severity: sf.severity,
+                        category: "项目 Skill".into(),
+                        file: rel,
+                        title: format!("项目技能「{sname}」存在安全风险 · {}", sf.category),
+                        detail: sf.detail,
+                        remediation: "审阅该技能脚本与 SKILL.md 内容后再启用。".into(),
+                        auto_fixable: false,
+                    });
+                }
             }
         }
     }

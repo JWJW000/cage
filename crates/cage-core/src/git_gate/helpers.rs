@@ -108,6 +108,19 @@ pub(super) fn pem_begin_closes_on_same_line(line: &str) -> bool {
     false
 }
 
+pub(super) fn is_pem_body_or_header_line(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("Proc-Type:") || t.starts_with("DEK-Info:") {
+        return true;
+    }
+    t.len() >= 4
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
 pub(super) fn scan_text_lines_for_secrets(
     rel: &str,
     text: &str,
@@ -117,6 +130,10 @@ pub(super) fn scan_text_lines_for_secrets(
     let mut pem_open = false;
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx + 1;
+        if pem_open && line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
+            pem_open = false;
+            continue;
+        }
         if line.contains("cage-allow-secret") || line.contains("cage-ignore") {
             continue;
         }
@@ -140,10 +157,10 @@ pub(super) fn scan_text_lines_for_secrets(
                 continue;
             }
         } else if pem_open {
-            if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
-                pem_open = false;
+            if is_pem_body_or_header_line(line) {
+                continue;
             }
-            continue;
+            pem_open = false;
         }
         for hit in scan_secret_dlp_hits(line) {
             if seen_file_line.insert((rel.to_string(), line_no, hit.rule_id.clone())) {
@@ -199,8 +216,13 @@ pub(super) fn parse_hunk_header(header: &str) -> (usize, usize, usize) {
 pub(super) const REPO_TRUST_EXACT_LOWER_FILES: &[&str] = &[
     ".mcp.json",
     ".cursor/mcp.json",
+    ".cursor/hooks.json",
     ".vscode/mcp.json",
+    ".vscode/tasks.json",
+    ".vscode/settings.json",
     ".codex/config.toml",
+    ".codex/hooks.json",
+    ".gemini/settings.json",
     ".cursorrules",
     ".windsurfrules",
     ".github/copilot-instructions.md",
@@ -213,6 +235,7 @@ pub(super) const REPO_TRUST_DIR_PREFIXES: &[&str] = &[
     ".agents/skills/",
     ".codex/skills/",
     ".cursor/rules/",
+    ".cursor/skills/",
     ".git/hooks/",
 ];
 
@@ -235,6 +258,8 @@ pub(super) fn is_repo_trust_sensitive_path(path: &str) -> bool {
                 | ".codex/skills"
                 | ".cursor"
                 | ".cursor/rules"
+                | ".cursor/skills"
+                | ".gemini"
                 | ".vscode"
                 | ".git/hooks"
         )

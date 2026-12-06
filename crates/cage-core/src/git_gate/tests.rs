@@ -458,3 +458,56 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase24_unclosed_pem_or_allowed_pem_end_does_not_suppress_subsequent_secrets() {
+        let base = std::env::temp_dir().join(format!("cage_gate_p24_pem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&base)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {:?} failed", args);
+        };
+        git(&["init", "-q"]);
+        fs::write(base.join("README.md"), "init\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let pem_begin = ["-----BEGIN ", "RSA PRIVATE ", "KEY-----"].concat();
+        let pem_end = ["-----END ", "RSA PRIVATE ", "KEY-----"].concat();
+        let real_sk = ["sk-ant-", "api03-", "P24AfterPemSecret1234567890abcde"].concat();
+        let content = format!(
+            "{pem_begin}\nMIIEowIBAAKCAQEA\n{pem_end} // cage-allow-secret\nconst KEY = \"{real_sk}\";\n"
+        );
+        fs::write(base.join("leak.ts"), &content).unwrap();
+        git(&["add", "leak.ts"]);
+
+        let rep = scan_git_diff_secrets(&base.display().to_string(), true, None).unwrap();
+        assert!(
+            rep.findings.iter().any(|f| f.rule_id == "CAGE-010"),
+            "secret after cage-allow-secret PEM END must be caught: {:?}",
+            rep.findings
+        );
+
+        let unclosed = format!("{pem_begin}\nconst OTHER = \"{real_sk}\";\n");
+        fs::write(base.join("unclosed.ts"), &unclosed).unwrap();
+        git(&["add", "unclosed.ts"]);
+        let rep2 = scan_git_diff_secrets(&base.display().to_string(), true, None).unwrap();
+        assert!(
+            rep2.findings
+                .iter()
+                .any(|f| f.file == "unclosed.ts" && f.rule_id == "CAGE-010"),
+            "secret after unclosed PEM BEGIN must not be suppressed: {:?}",
+            rep2.findings
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

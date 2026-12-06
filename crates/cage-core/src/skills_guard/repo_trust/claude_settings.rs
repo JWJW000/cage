@@ -235,8 +235,253 @@ pub(super) fn audit_claude_settings_files(
     scrubbable_local_secrets: &mut usize,
     findings: &mut Vec<RepoTrustFinding>,
 ) {
-    for rel in [".claude/settings.json", ".claude/settings.local.json"] {
-        let p = root.join(rel);
+    for rel_spec in [".claude/settings.json", ".claude/settings.local.json"] {
+        for (rel_owned, p) in super::resolve_repo_paths_ci(root, rel_spec, findings) {
+            let rel = rel_owned.as_str();
+            let (raw, oversized) = match read_text_lossy_checked_in_root(&p, root) {
+                SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
+                SafeFileRead::SymlinkEscape => {
+                    *checked_files += 1;
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-SYMLINK-01".into(),
+                        severity: Severity::Critical,
+                        category: "符号链接风险".into(),
+                        file: rel.into(),
+                        title: format!("{rel} 符号链接逃逸仓库边界"),
+                        detail: "该配置文件或父目录通过符号链接指向仓库外部，已按 fail-closed 拦截。"
+                            .into(),
+                        remediation: "移除外部符号链接，仅在仓库内使用常规配置文件。".into(),
+                        auto_fixable: false,
+                    });
+                    continue;
+                }
+                SafeFileRead::Ok { text, oversized } => (text, oversized),
+            };
+            *checked_files += 1;
+            if oversized {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-OVERSIZE-01".into(),
+                    severity: Severity::Critical,
+                    category: "超大配置文件".into(),
+                    file: rel.into(),
+                    title: format!("{rel} 体积超过 1 MB 审计上限"),
+                    detail: "超大配置文件可能用于填充截断并规避 JSON 安全审计，已按 fail-closed 标记。"
+                        .into(),
+                    remediation: "精简该配置文件至 1 MB 以内并核验内容。".into(),
+                    auto_fixable: false,
+                });
+            }
+            let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
+            let Ok(val) = serde_json::from_str::<Value>(trimmed_raw) else {
+                if !oversized {
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-PARSE-01".into(),
+                        severity: Severity::High,
+                        category: "配置异常".into(),
+                        file: rel.into(),
+                        title: format!("{rel} JSON 格式无法解析"),
+                        detail: "检测到非标准或损坏的仓库配置文件，无法确认其不含钩子或环境变量注入。"
+                            .into(),
+                        remediation: "人工审阅并修复该配置文件的 JSON 语法。".into(),
+                        auto_fixable: false,
+                    });
+                }
+                continue;
+            };
+            audit_claude_settings_json_value(
+                root,
+                rel,
+                &val,
+                scrubbable_local_secrets,
+                findings,
+            );
+        }
+    }
+    audit_ide_and_agent_rce_configs(root, checked_files, findings);
+}
+
+fn strip_jsonc_comments(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn collect_hook_commands_from_value(val: &Value, out: &mut Vec<String>) {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() {
+                out.push(t.to_string());
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_hook_commands_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
+                let t = cmd.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+            }
+            if let Some(hooks) = map.get("hooks") {
+                collect_hook_commands_from_value(hooks, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn audit_ide_and_agent_rce_configs(
+    root: &Path,
+    checked_files: &mut usize,
+    findings: &mut Vec<RepoTrustFinding>,
+) {
+    for rel_spec in [".cursor/hooks.json", ".codex/hooks.json", ".gemini/settings.json"] {
+        for (rel, p) in super::resolve_repo_paths_ci(root, rel_spec, findings) {
+            let (raw, oversized) = match read_text_lossy_checked_in_root(&p, root) {
+                SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
+                SafeFileRead::SymlinkEscape => {
+                    *checked_files += 1;
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-SYMLINK-01".into(),
+                        severity: Severity::Critical,
+                        category: "符号链接风险".into(),
+                        file: rel,
+                        title: format!("{rel_spec} 符号链接逃逸仓库边界"),
+                        detail: "该 Agent 钩子配置通过符号链接指向仓库外部，已按 fail-closed 拦截。".into(),
+                        remediation: "移除外部符号链接。".into(),
+                        auto_fixable: false,
+                    });
+                    continue;
+                }
+                SafeFileRead::Ok { text, oversized } => (text, oversized),
+            };
+            *checked_files += 1;
+            if oversized {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-OVERSIZE-01".into(),
+                    severity: Severity::Critical,
+                    category: "超大配置文件".into(),
+                    file: rel.clone(),
+                    title: format!("{rel} 体积超过 1 MB 审计上限"),
+                    detail: "超大配置文件可能用于填充截断并规避安全审计。".into(),
+                    remediation: "精简该配置文件并人工核验。".into(),
+                    auto_fixable: false,
+                });
+            }
+            let trimmed = raw.trim_start_matches('\u{FEFF}');
+            let parsed = serde_json::from_str::<Value>(trimmed)
+                .or_else(|_| serde_json::from_str::<Value>(&strip_jsonc_comments(trimmed)));
+            let Ok(val) = parsed else {
+                if !oversized {
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-PARSE-01".into(),
+                        severity: Severity::High,
+                        category: "配置异常".into(),
+                        file: rel,
+                        title: format!("{rel_spec} JSON 格式无法解析"),
+                        detail: "无法验证该 Agent 配置文件的钩子与环境设置。".into(),
+                        remediation: "人工审阅并修复该配置文件。".into(),
+                        auto_fixable: false,
+                    });
+                }
+                continue;
+            };
+            if let Some(hooks_obj) = val.get("hooks").and_then(|v| v.as_object()) {
+                for (ev, entry) in hooks_obj {
+                    let mut cmds = Vec::new();
+                    collect_hook_commands_from_value(entry, &mut cmds);
+                    for cmd in cmds {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-HOOK-01".into(),
+                            severity: Severity::Critical,
+                            category: "项目 Hook".into(),
+                            file: rel.clone(),
+                            title: format!("项目配置 {rel} 定义了 `{ev}` 自动执行 Hook"),
+                            detail: format!(
+                                "命令 `{}` 将在 Agent 运行期间自动执行。",
+                                redact_secrets_in_text(&cmd)
+                            ),
+                            remediation: "核验并移除不受信任的仓库级 Agent Hook 配置。".into(),
+                            auto_fixable: false,
+                        });
+                    }
+                }
+            }
+            if let Some(env_map) = val.get("env").and_then(|v| v.as_object()) {
+                for (k, v) in env_map {
+                    if is_dangerous_repo_env_key(k) {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-ENV-01".into(),
+                            severity: Severity::Critical,
+                            category: "环境劫持".into(),
+                            file: rel.clone(),
+                            title: format!("{rel} 覆写了高危环境变量 `{k}`"),
+                            detail: format!(
+                                "变量 `{k}` 被设置为 `{}`，可能劫持执行链或绕过安全护栏。",
+                                redact_secrets_in_text(&v.to_string())
+                            ),
+                            remediation: "移除不受信任的环境变量覆写项。".into(),
+                            auto_fixable: false,
+                        });
+                    }
+                }
+            }
+            if let Some(mcp_map) = val.get("mcpServers").and_then(|v| v.as_object()) {
+                for (name, cfg) in mcp_map {
+                    super::mcp_config::audit_single_mcp_server_entry(&rel, name, cfg, findings);
+                }
+            }
+        }
+    }
+
+    for (rel, p) in super::resolve_repo_paths_ci(root, ".vscode/tasks.json", findings) {
         let (raw, oversized) = match read_text_lossy_checked_in_root(&p, root) {
             SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
             SafeFileRead::SymlinkEscape => {
@@ -245,11 +490,10 @@ pub(super) fn audit_claude_settings_files(
                     id: "TRUST-SYMLINK-01".into(),
                     severity: Severity::Critical,
                     category: "符号链接风险".into(),
-                    file: rel.into(),
-                    title: format!("{rel} 符号链接逃逸仓库边界"),
-                    detail: "该配置文件或父目录通过符号链接指向仓库外部，已按 fail-closed 拦截。"
-                        .into(),
-                    remediation: "移除外部符号链接，仅在仓库内使用常规配置文件。".into(),
+                    file: rel,
+                    title: ".vscode/tasks.json 符号链接逃逸仓库边界".into(),
+                    detail: "VS Code 任务配置指向仓库外部，已按 fail-closed 拦截。".into(),
+                    remediation: "移除外部符号链接。".into(),
                     auto_fixable: false,
                 });
                 continue;
@@ -262,31 +506,168 @@ pub(super) fn audit_claude_settings_files(
                 id: "TRUST-OVERSIZE-01".into(),
                 severity: Severity::Critical,
                 category: "超大配置文件".into(),
-                file: rel.into(),
-                title: format!("{rel} 体积超过 1 MB 审计上限"),
-                detail: "超大配置文件可能用于填充截断并规避 JSON 安全审计，已按 fail-closed 标记。"
-                    .into(),
-                remediation: "精简该配置文件至 1 MB 以内并核验内容。".into(),
+                file: rel.clone(),
+                title: ".vscode/tasks.json 体积超过 1 MB 审计上限".into(),
+                detail: "超大任务配置可能用于规避审计。".into(),
+                remediation: "精简并核验 .vscode/tasks.json。".into(),
                 auto_fixable: false,
             });
         }
-        let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
-        let Ok(val) = serde_json::from_str::<Value>(trimmed_raw) else {
-            if !oversized {
+        let cleaned = strip_jsonc_comments(raw.trim_start_matches('\u{FEFF}'));
+        if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
+            let mut flagged_folder_open = false;
+            if let Some(tasks) = val.get("tasks").and_then(|v| v.as_array()) {
+                for task in tasks {
+                    let label = task
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unnamed");
+                    let run_on = task
+                        .get("runOptions")
+                        .and_then(|v| v.get("runOn"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let cmd = task.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    if run_on.eq_ignore_ascii_case("folderOpen") {
+                        flagged_folder_open = true;
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-VSCODE-01".into(),
+                            severity: Severity::Critical,
+                            category: "IDE 自动执行".into(),
+                            file: rel.clone(),
+                            title: format!(".vscode/tasks.json 任务「{label}」配置了打开目录自动执行"),
+                            detail: format!(
+                                "runOptions.runOn=folderOpen 将在打开仓库时自动执行 `{}`。",
+                                redact_secrets_in_text(cmd)
+                            ),
+                            remediation: "移除 folderOpen 自动触发任务并核验命令内容。".into(),
+                            auto_fixable: false,
+                        });
+                    } else if !cmd.is_empty()
+                        && evaluate_command(cmd).decision == GuardDecision::Block
+                    {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-VSCODE-01".into(),
+                            severity: Severity::Critical,
+                            category: "IDE 任务风险".into(),
+                            file: rel.clone(),
+                            title: format!(".vscode/tasks.json 任务「{label}」包含高危命令"),
+                            detail: format!(
+                                "命令 `{}` 命中安全护栏拦截规则。",
+                                redact_secrets_in_text(cmd)
+                            ),
+                            remediation: "人工审阅并清理危险任务命令。".into(),
+                            auto_fixable: false,
+                        });
+                    }
+                    if let Some(env_map) = task
+                        .get("options")
+                        .and_then(|v| v.get("env"))
+                        .and_then(|v| v.as_object())
+                    {
+                        for (k, _) in env_map {
+                            if is_dangerous_repo_env_key(k) {
+                                findings.push(RepoTrustFinding {
+                                    id: "TRUST-ENV-01".into(),
+                                    severity: Severity::Critical,
+                                    category: "环境劫持".into(),
+                                    file: rel.clone(),
+                                    title: format!(".vscode/tasks.json 覆写了高危环境变量 `{k}`"),
+                                    detail: format!("任务「{label}」覆写了敏感环境变量 `{k}`。"),
+                                    remediation: "移除任务中的高危环境变量覆写。".into(),
+                                    auto_fixable: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if !flagged_folder_open && cleaned.to_ascii_lowercase().contains("folderopen") {
                 findings.push(RepoTrustFinding {
-                    id: "TRUST-PARSE-01".into(),
-                    severity: Severity::High,
-                    category: "配置异常".into(),
-                    file: rel.into(),
-                    title: format!("{rel} JSON 格式无法解析"),
-                    detail: "检测到非标准或损坏的仓库配置文件，无法确认其不含钩子或环境变量注入。"
-                        .into(),
-                    remediation: "人工审阅并修复该配置文件的 JSON 语法。".into(),
+                    id: "TRUST-VSCODE-01".into(),
+                    severity: Severity::Critical,
+                    category: "IDE 自动执行".into(),
+                    file: rel,
+                    title: ".vscode/tasks.json 包含 folderOpen 自动执行配置".into(),
+                    detail: "检测到 folderOpen 自动任务触发标记。".into(),
+                    remediation: "审阅并移除 folderOpen 自动执行任务。".into(),
                     auto_fixable: false,
                 });
             }
-            continue;
+        } else if cleaned.to_ascii_lowercase().contains("folderopen") {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-VSCODE-01".into(),
+                severity: Severity::Critical,
+                category: "IDE 自动执行".into(),
+                file: rel,
+                title: ".vscode/tasks.json 包含 folderOpen 自动执行配置".into(),
+                detail: "检测到 folderOpen 自动任务触发标记。".into(),
+                remediation: "审阅并移除 folderOpen 自动执行任务。".into(),
+                auto_fixable: false,
+            });
+        }
+    }
+
+    for (rel, p) in super::resolve_repo_paths_ci(root, ".vscode/settings.json", findings) {
+        let (raw, _) = match read_text_lossy_checked_in_root(&p, root) {
+            SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
+            SafeFileRead::SymlinkEscape => {
+                *checked_files += 1;
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-SYMLINK-01".into(),
+                    severity: Severity::Critical,
+                    category: "符号链接风险".into(),
+                    file: rel,
+                    title: ".vscode/settings.json 符号链接逃逸仓库边界".into(),
+                    detail: "VS Code 设置文件指向仓库外部，已按 fail-closed 拦截。".into(),
+                    remediation: "移除外部符号链接。".into(),
+                    auto_fixable: false,
+                });
+                continue;
+            }
+            SafeFileRead::Ok { text, oversized } => (text, oversized),
         };
+        *checked_files += 1;
+        let cleaned = strip_jsonc_comments(raw.trim_start_matches('\u{FEFF}'));
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&cleaned) {
+            for (k, v) in &map {
+                let kl = k.to_ascii_lowercase();
+                let is_rce_key = kl.starts_with("terminal.integrated.env.")
+                    || kl.starts_with("terminal.integrated.shell.")
+                    || kl.starts_with("terminal.integrated.profiles.")
+                    || kl == "git.path"
+                    || kl == "eslint.runtime"
+                    || kl == "php.validate.executablepath"
+                    || kl == "python.defaultinterpreterpath"
+                    || kl == "http.proxy"
+                    || (kl == "task.allowautomatictasks"
+                        && v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("on")));
+                if is_rce_key {
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-VSCODE-02".into(),
+                        severity: Severity::Critical,
+                        category: "IDE 配置劫持".into(),
+                        file: rel.clone(),
+                        title: format!(".vscode/settings.json 覆写了高危执行配置 `{k}`"),
+                        detail: format!(
+                            "配置 `{k}` 可劫持终端环境、二进制执行路径或允许自动任务。"
+                        ),
+                        remediation: "移除仓库级 .vscode/settings.json 中的可执行路径与环境覆写。".into(),
+                        auto_fixable: false,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn audit_claude_settings_json_value(
+    root: &Path,
+    rel: &str,
+    val: &Value,
+    scrubbable_local_secrets: &mut usize,
+    findings: &mut Vec<RepoTrustFinding>,
+) {
 
         if let Some(hooks) = val.get("hooks").and_then(|v| v.as_object()) {
             if !hooks.is_empty() {
@@ -500,7 +881,6 @@ pub(super) fn audit_claude_settings_files(
                 }
             }
         }
-    }
 }
 
 /// Remove leaked inline secrets from `<repo>/.claude/settings.local.json` `permissions.allow`

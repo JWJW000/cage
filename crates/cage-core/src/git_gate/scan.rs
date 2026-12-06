@@ -1,6 +1,7 @@
 use super::helpers::{
-    parse_hunk_header, parse_name_status_z, pem_begin_closes_on_same_line,
-    scan_blob_bytes_for_secrets, unquote_git_diff_path, validate_git_base_ref,
+    is_pem_body_or_header_line, parse_hunk_header, parse_name_status_z,
+    pem_begin_closes_on_same_line, scan_blob_bytes_for_secrets, unquote_git_diff_path,
+    validate_git_base_ref,
 };
 use super::ignore::{
     is_forbidden_credential_file, is_known_media_asset, is_lockfile,
@@ -487,6 +488,10 @@ fn scan_diff_text_secrets_tracking(
             let line_no = cur_line;
             cur_line = cur_line.saturating_add(1);
 
+            if in_pem_block && added.contains("-----END ") && added.contains("PRIVATE KEY-----") {
+                in_pem_block = false;
+                continue;
+            }
             if added.contains("cage-allow-secret") || added.contains("cage-ignore") {
                 continue;
             }
@@ -511,10 +516,10 @@ fn scan_diff_text_secrets_tracking(
                     continue;
                 }
             } else if in_pem_block {
-                if added.contains("-----END ") && added.contains("PRIVATE KEY-----") {
-                    in_pem_block = false;
+                if is_pem_body_or_header_line(added) {
+                    continue;
                 }
-                continue;
+                in_pem_block = false;
             }
 
             for hit in scan_secret_dlp_hits(added) {

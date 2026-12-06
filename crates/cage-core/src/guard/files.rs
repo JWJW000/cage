@@ -503,11 +503,17 @@ pub(super) fn extract_mcp_server_and_tool(
             }
         }
     }
+    let is_wrapper = tool_name.eq_ignore_ascii_case("use_mcp_tool")
+        || tool_name.eq_ignore_ascii_case("call_mcp_tool");
+
     let mut srv: Option<String> = None;
     for key in MCP_SERVER_KEYS {
-        if let Some(s) = input
-            .get(key)
-            .or_else(|| payload.get(key))
+        let val = if is_wrapper {
+            payload.get(key).or_else(|| input.get(key))
+        } else {
+            payload.get(key)
+        };
+        if let Some(s) = val
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -516,18 +522,31 @@ pub(super) fn extract_mcp_server_and_tool(
             break;
         }
     }
-    let mut tool_out: Option<String> = None;
-    for key in ["tool", "tool_name", "name"] {
-        if let Some(t) = input
-            .get(key)
+
+    let tool_out: Option<String> = if is_wrapper {
+        ["tool", "tool_name", "name"].iter().find_map(|key| {
+            input
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    } else {
+        payload
+            .get("tool_name")
+            .or_else(|| payload.get("tool"))
             .and_then(|v| v.as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            tool_out = Some(t.to_string());
-            break;
-        }
-    }
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("Cursor:beforeMCPExecution"))
+            .map(str::to_string)
+            .or_else(|| {
+                let t = tool_name.trim();
+                (!t.is_empty() && !t.eq_ignore_ascii_case("Cursor:beforeMCPExecution"))
+                    .then(|| t.to_string())
+            })
+    };
+
     if srv.is_some() {
         return (srv, tool_out);
     }
@@ -559,18 +578,14 @@ pub(super) fn mcp_server_tool_candidates(
     }
     if !tool_name.starts_with("mcp__") {
         if let Some(rest) = tool_name.strip_prefix("mcp_") {
-            // Explicit payload server key takes precedence; otherwise enumerate every `_` split
-            // so underscored Gemini server names like `mcp_my_github_delete_repo` cannot bypass rules.
-            let has_explicit_srv = MCP_SERVER_KEYS
-                .iter()
-                .any(|k| {
-                    input
-                        .get(*k)
-                        .or_else(|| payload.get(*k))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .is_some_and(|s| !s.is_empty())
-                });
+            // Explicit trusted envelope server key takes precedence; ignore LLM-controlled `input`.
+            let has_explicit_srv = MCP_SERVER_KEYS.iter().any(|k| {
+                payload
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+            });
             if !has_explicit_srv {
                 let mut splits = Vec::new();
                 for (idx, _) in rest.match_indices('_') {

@@ -48,16 +48,6 @@ pub fn write_budget_cache_snapshot_full(today_usd: f64, block_usd: f64, month_us
     }
 }
 
-/// Backward-compatible wrapper persisting 5h block and 30d totals (preserves existing today_usd if cached).
-pub fn write_budget_cache_snapshot(block_usd: f64, month_usd: f64) {
-    let existing_today = BUDGET_BREAKER_CACHE
-        .get()
-        .and_then(|m| m.lock().ok())
-        .and_then(|g| g.map(|(_, t, _, _)| t))
-        .unwrap_or(0.0);
-    write_budget_cache_snapshot_full(existing_today, block_usd, month_usd);
-}
-
 pub(super) fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, f64) {
     if let Ok(g) = BUDGET_BREAKER_CACHE
         .get_or_init(|| std::sync::Mutex::new(None))

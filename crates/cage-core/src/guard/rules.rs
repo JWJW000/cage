@@ -248,7 +248,13 @@ pub fn add_custom_rule(name: &str, pattern: &str, decision: &str, reason: &str) 
         "block"
     };
     let mut cfg = load_config();
-    let next_num = cfg.custom_rules.len() + 1;
+    let max_num = cfg
+        .custom_rules
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("CUSTOM-")?.parse::<usize>().ok())
+        .max()
+        .unwrap_or(0);
+    let next_num = max_num.max(cfg.custom_rules.len()) + 1;
     let id = format!("CUSTOM-{next_num:03}");
     cfg.custom_rules.push(CustomGuardRule {
         id,
@@ -595,8 +601,45 @@ fn split_shell_segments_with_pipes(cmd: &str, split_single_pipe: bool) -> Vec<&s
     let bytes = cmd.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
     while i < bytes.len() {
         let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
         if b == b';' || b == b'\n' {
             out.push(&cmd[start..i]);
             start = i + 1;
@@ -608,7 +651,7 @@ fn split_shell_segments_with_pipes(cmd: &str, split_single_pipe: bool) -> Vec<&s
             start = i + 2;
             i += 2;
         } else if b == b'&' {
-            let is_redir = (i > 0 && matches!(bytes[i - 1], b'>' | b'<'))
+            let is_redir = (i > 0 && matches!(bytes[i - 1], b'>' | b'<' | b'|'))
                 || bytes.get(i + 1) == Some(&b'>');
             if !is_redir {
                 out.push(&cmd[start..i]);
@@ -617,8 +660,9 @@ fn split_shell_segments_with_pipes(cmd: &str, split_single_pipe: bool) -> Vec<&s
             i += 1;
         } else if split_single_pipe && b == b'|' {
             out.push(&cmd[start..i]);
-            start = i + 1;
-            i += 1;
+            let step = if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
+            start = i + step;
+            i += step;
         } else if b == b'{' {
             let prev_ok = i == start
                 || bytes[i - 1].is_ascii_whitespace()
@@ -649,6 +693,65 @@ fn split_shell_segments_with_pipes(cmd: &str, split_single_pipe: bool) -> Vec<&s
     }
     if start <= cmd.len() {
         out.push(&cmd[start..]);
+    }
+    out
+}
+
+fn split_unquoted_pipes(stmt: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = stmt.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if b == b'|' && bytes.get(i + 1) != Some(&b'|') {
+            out.push(&stmt[start..i]);
+            let step = if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
+            start = i + step;
+            i += step;
+        } else {
+            i += 1;
+        }
+    }
+    if start <= stmt.len() {
+        out.push(&stmt[start..]);
     }
     out
 }
@@ -768,6 +871,9 @@ fn extract_cd_target<'a>(tokens: &[&'a str]) -> Option<&'a str> {
             }
         }
         return Some(tok.trim_end_matches([')', ';']));
+    }
+    if first == "cd" {
+        return Some("~");
     }
     None
 }
@@ -1194,29 +1300,37 @@ fn matches_structural_guard_tamper(cmd: &str) -> bool {
             return true;
         }
 
+        let has_short_flag = |ch: char| -> bool {
+            for &t in &tokens {
+                if t == "--" {
+                    break;
+                }
+                if t.starts_with('-') && !t.starts_with("--") && t.len() > 1 && t[1..].contains(ch) {
+                    return true;
+                }
+            }
+            false
+        };
         let has_redir = seg.contains('>');
         let has_sed_inplace = tokens.iter().any(|t| {
             let clean = strip_shell_token_prefix(t);
             let base = clean.rsplit('/').next().unwrap_or(clean).to_ascii_lowercase();
             base == "sed"
-        }) && tokens
-            .iter()
-            .any(|t| *t == "-i" || t.starts_with("-i") || t.starts_with("--in-place"));
+        }) && (has_short_flag('i') || tokens.iter().any(|t| t.starts_with("--in-place")));
         let has_curl_out = tokens.iter().any(|t| {
             let clean = strip_shell_token_prefix(t);
             clean.rsplit('/').next().unwrap_or(clean).eq_ignore_ascii_case("curl")
-        }) && tokens.iter().any(|t| {
-            *t == "-o" || t.starts_with("-o") || *t == "--output" || t.starts_with("--output=")
-        });
+        }) && (has_short_flag('o')
+            || tokens
+                .iter()
+                .any(|t| *t == "--output" || t.starts_with("--output=")));
         let has_wget_out = tokens.iter().any(|t| {
             let clean = strip_shell_token_prefix(t);
             clean.rsplit('/').next().unwrap_or(clean).eq_ignore_ascii_case("wget")
-        }) && tokens.iter().any(|t| {
-            *t == "-O"
-                || t.starts_with("-O")
-                || *t == "--output-document"
-                || t.starts_with("--output-document=")
-        });
+        }) && (has_short_flag('O')
+            || tokens
+                .iter()
+                .any(|t| *t == "--output-document" || t.starts_with("--output-document=")));
         let has_mutator = has_redir
             || has_sed_inplace
             || has_curl_out
@@ -1400,7 +1514,7 @@ fn contains_fetcher_command(text: &str) -> bool {
 
 fn matches_structural_remote_exec(cmd: &str) -> bool {
     for stmt in split_shell_segments_with_pipes(cmd, false) {
-        let pipe_stages: Vec<&str> = stmt.split('|').collect();
+        let pipe_stages = split_unquoted_pipes(stmt);
         if pipe_stages.len() >= 2 {
             let mut saw_fetcher = false;
             for stage in &pipe_stages {

@@ -10,7 +10,7 @@ mod tests;
 
 pub use budget::{
     evaluate_budget_circuit_breaker, evaluate_budget_circuit_breaker_with_session,
-    write_budget_cache_snapshot, write_budget_cache_snapshot_full,
+    write_budget_cache_snapshot_full,
 };
 pub(crate) use dlp::has_potential_secret_dlp_hit;
 pub use dlp::{mask_secret_preview, redact_secrets_in_text, scan_secret_dlp_hits, DlpMatch};
@@ -170,37 +170,8 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
         }
     }
 
-    #[cfg(unix)]
-    let _lock_file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        let lock_path = path.with_file_name("guard-events.jsonl.lock");
-        if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.file_type().is_symlink()) {
-            return Err(CageError::SafetyBlocked(format!(
-                "拒绝使用符号链接护栏锁文件：{}",
-                lock_path.display()
-            )));
-        }
-        let lf = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)?;
-        let fd = lf.as_raw_fd();
-        loop {
-            let rc = unsafe { libc::flock(fd, libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                break;
-            }
-        }
-        lf
-    };
+    let lock_path = path.with_file_name("guard-events.jsonl.lock");
+    let _lock = crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?;
 
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -254,13 +225,29 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
     drop(file);
 
     const KEEP_AFTER_ROTATE: usize = 1500;
+    const ROTATE_TRIGGER_BYTES: u64 = 512 * 1024;
+    const KEEP_BYTE_BUDGET: usize = 384 * 1024;
     if let Ok(meta) = fs::metadata(path) {
-        if meta.len() > 512 * 1024 {
-            if let Ok(text) = fs::read_to_string(path) {
+        if meta.len() > ROTATE_TRIGGER_BYTES {
+            if let Some(text) =
+                crate::system::read_file_prefix_lossy_nofollow(path, MAX_GUARD_LOG_READ_BYTES)
+            {
                 let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-                if lines.len() > MAX_GUARD_LOG_LINES {
-                    let keep = &lines[lines.len() - KEEP_AFTER_ROTATE..];
-                    let rotated = format!("{}\n", keep.join("\n"));
+                if lines.len() > MAX_GUARD_LOG_LINES || meta.len() > ROTATE_TRIGGER_BYTES {
+                    let start_idx = lines.len().saturating_sub(KEEP_AFTER_ROTATE);
+                    let mut kept_rev: Vec<&str> = Vec::new();
+                    let mut kept_bytes = 0usize;
+                    for &ln in lines[start_idx..].iter().rev() {
+                        let add = ln.len().saturating_add(1);
+                        if !kept_rev.is_empty() && kept_bytes.saturating_add(add) > KEEP_BYTE_BUDGET
+                        {
+                            break;
+                        }
+                        kept_rev.push(ln);
+                        kept_bytes = kept_bytes.saturating_add(add);
+                    }
+                    kept_rev.reverse();
+                    let rotated = format!("{}\n", kept_rev.join("\n"));
                     let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
                 }
             }

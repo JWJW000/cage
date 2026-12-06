@@ -1042,9 +1042,14 @@ pub(crate) fn install_agent_hook_in(
         root_obj.entry("version").or_insert_with(|| json!(1));
     }
     if spec.is_gemini {
-        root_obj
+        let hc = root_obj
             .entry("hooksConfig")
             .or_insert_with(|| json!({ "enabled": true }));
+        if let Some(hc_obj) = hc.as_object_mut() {
+            hc_obj.insert("enabled".into(), json!(true));
+        } else {
+            *hc = json!({ "enabled": true });
+        }
     }
 
     let hooks_obj = root_obj

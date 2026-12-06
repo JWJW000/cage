@@ -37,7 +37,6 @@ export interface CommandPaletteBuilderDeps {
   handleExportWeeklyReport: (format: "markdown" | "html") => void;
   handleCheckUpdate: (silent?: boolean) => void;
   handleFocusSession: (s: LiveAgentSession) => void;
-  handleCleanupOrphans: (dryRun: boolean) => void;
   handleOpenUrl: (port: number) => void;
   handleLaunchSandboxTerminal: (
     profile: SandboxProfile,
@@ -74,7 +73,6 @@ export function buildCommandPaletteItems(deps: CommandPaletteBuilderDeps): Palet
     handleExportWeeklyReport,
     handleCheckUpdate,
     handleFocusSession,
-    handleCleanupOrphans,
     handleOpenUrl,
     handleLaunchSandboxTerminal,
   } = deps;
@@ -240,6 +238,7 @@ export function buildCommandPaletteItems(deps: CommandPaletteBuilderDeps): Palet
       meta: "更新",
       keywords: "update version release",
       run: () => {
+        setSettingsTab("general");
         setView("settings");
         handleCheckUpdate(false);
       },
@@ -261,10 +260,13 @@ export function buildCommandPaletteItems(deps: CommandPaletteBuilderDeps): Palet
   if (orphansCount > 0) {
     items.push({
       id: "clean-orphans-now",
-      label: `清理孤儿进程 · ${orphansCount} 个`,
+      label: `查看孤儿进程 · ${orphansCount} 个`,
       meta: "运行时",
       keywords: "orphan cleanup kill process",
-      run: () => handleCleanupOrphans(false),
+      run: () => {
+        setRuntimeSubTab("ai");
+        setView("runtime");
+      },
     });
   }
 

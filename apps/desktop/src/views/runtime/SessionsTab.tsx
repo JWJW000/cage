@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ChevronRight, History, Search } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type { SessionSearchReport } from "../../types";
+import { fmtLocalDateTime } from "../../utils";
 
 interface Props {
   visible: boolean;
@@ -146,7 +147,7 @@ export function SessionsTab({
                   </div>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                     <span className="muted mono" style={{ fontSize: 11 }}>
-                      {hit.timestamp ? new Date(hit.timestamp).toLocaleDateString() : ""}
+                      {hit.timestamp ? fmtLocalDateTime(hit.timestamp).slice(0, 10) : ""}
                     </span>
                     <ChevronRight size={14} className="muted" />
                   </div>

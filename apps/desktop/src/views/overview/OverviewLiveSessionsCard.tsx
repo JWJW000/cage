@@ -227,6 +227,7 @@ export function OverviewLiveSessionsCard({
 interface HandoffDrawerProps {
   activeHandoff: SessionHandoffReport;
   handoffTarget: string;
+  loadingHandoff?: boolean;
   onChangeTarget: (next: string) => void;
   onClose: () => void;
   onCopy?: (text: string, label: string) => void;
@@ -237,6 +238,7 @@ interface HandoffDrawerProps {
 export function OverviewHandoffDrawer({
   activeHandoff,
   handoffTarget,
+  loadingHandoff = false,
   onChangeTarget,
   onClose,
   onCopy,
@@ -266,10 +268,16 @@ export function OverviewHandoffDrawer({
       </div>
 
       <div className="kv-block">
-        <span className="kv-label">交接提示词预览</span>
+        <span className="kv-label">{loadingHandoff ? "正在生成交接提示词…" : "交接提示词预览"}</span>
         <pre
           className="kv-code"
-          style={{ maxHeight: 320, overflow: "auto", margin: 0, whiteSpace: "pre-wrap" }}
+          style={{
+            maxHeight: 320,
+            overflow: "auto",
+            margin: 0,
+            whiteSpace: "pre-wrap",
+            opacity: loadingHandoff ? 0.5 : 1,
+          }}
         >
           {activeHandoff.prompt_markdown}
         </pre>
@@ -280,6 +288,7 @@ export function OverviewHandoffDrawer({
           <button
             type="button"
             className="btn primary sm"
+            disabled={loadingHandoff}
             onClick={() => onCopy(activeHandoff.prompt_markdown, "交接摘要")}
           >
             <Copy size={12} /> 复制提示词
@@ -289,6 +298,7 @@ export function OverviewHandoffDrawer({
           <button
             type="button"
             className="btn sm"
+            disabled={loadingHandoff}
             onClick={() => onSaveHandoff(activeHandoff.session_id, handoffTarget)}
           >
             保存交接文件

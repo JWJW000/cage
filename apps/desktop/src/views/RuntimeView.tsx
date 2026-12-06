@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { MacToggle } from "../components/ui/MacToggle";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type {
@@ -65,6 +65,24 @@ export function RuntimeView({
     setInternalTab(next);
     onTabChange?.(next);
   };
+
+  useEffect(() => {
+    setSelectedKey(null);
+    if (tab !== "worktrees") {
+      diffSeqRef.current += 1;
+      setActiveDiff(null);
+      setLoadingDiff(false);
+      setCreateWorktreeOpen(false);
+    }
+    if (tab !== "sessions") {
+      handoffSeqRef.current += 1;
+      setActiveHandoff(null);
+      setLoadingHandoff(false);
+    }
+    if (tab !== "checkpoints") {
+      setClearCkptDiffToken((n) => n + 1);
+    }
+  }, [tab]);
 
   const [devOnly, setDevOnly] = useState(true);
   const [query, setQuery] = useState("");
@@ -366,8 +384,13 @@ export function RuntimeView({
         open={Boolean(activeDiff) && !selected && !createWorktreeOpen && !activeHandoff}
         activeDiff={activeDiff}
         onUpdateDiff={(next) => {
+          const expectedSeq = diffSeqRef.current;
           setActiveDiff((prev) =>
-            prev && prev.worktree_path === next.worktree_path ? next : prev
+            diffSeqRef.current === expectedSeq &&
+            prev &&
+            prev.worktree_path === next.worktree_path
+              ? next
+              : prev
           );
         }}
         onClose={() => {
@@ -395,6 +418,7 @@ export function RuntimeView({
         open={Boolean(activeHandoff) && !selected}
         activeHandoff={activeHandoff}
         handoffTarget={handoffTarget}
+        loadingHandoff={loadingHandoff}
         onChangeTarget={(next, sessionId) => {
           setHandoffTarget(next);
           void openHandoffDrawer(sessionId, next);

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Copy, Layers, RefreshCw, Zap } from "lucide-react";
 import type { GatewayMigrateResult, McpGatewayStatus } from "../../types";
-import { fmtTokens } from "../../utils";
+import { fmtLocalDateTime, fmtTokens } from "../../utils";
 
 interface Props {
   visible: boolean;
@@ -90,7 +90,7 @@ export function GatewayTab({
 
             <div className="muted mono truncate" style={{ fontSize: 11 }}>
               {mcpGateway.cli_command}
-              {mcpGateway.catalog_updated_at ? ` · 目录更新于 ${new Date(mcpGateway.catalog_updated_at).toLocaleString()}` : ""}
+              {mcpGateway.catalog_updated_at ? ` · 目录更新于 ${fmtLocalDateTime(mcpGateway.catalog_updated_at)}` : ""}
             </div>
           </>
         ) : gatewayError ? (

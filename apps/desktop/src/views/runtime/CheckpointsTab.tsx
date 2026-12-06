@@ -9,6 +9,7 @@ import type {
   StatusSnapshot,
   WorktreeRadarReport,
 } from "../../types";
+import { fmtLocalDateTime } from "../../utils";
 
 interface Props {
   visible: boolean;
@@ -112,6 +113,9 @@ export function CheckpointsTab({
     if (!visible || !ckptRepo.trim() || !onListCheckpoints) {
       ckptLoadSeqRef.current += 1;
       setLoadingCkpts(false);
+      if (!ckptRepo.trim()) {
+        setCheckpoints([]);
+      }
       return;
     }
     const targetRepo = ckptRepo.trim();
@@ -136,8 +140,10 @@ export function CheckpointsTab({
   }, [visible, ckptRepo, ckptCustomPathMode, onListCheckpoints]);
 
   const resetRepoTransientState = () => {
+    ckptLoadSeqRef.current += 1;
     ckptDiffSeqRef.current += 1;
     restorePreviewSeqRef.current += 1;
+    setCheckpoints([]);
     setActiveCkptDiff(null);
     setSelectedCkptFiles([]);
     setConfirmRestoreFile(null);
@@ -309,7 +315,7 @@ export function CheckpointsTab({
                   </span>
                 </div>
                 <div className="muted mono" style={{ fontSize: 11, marginTop: 2 }}>
-                  {cp.id} · {new Date(cp.created_at).toLocaleString()}
+                  {cp.id} · {fmtLocalDateTime(cp.created_at, true)}
                 </div>
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>

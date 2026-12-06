@@ -66,6 +66,16 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
         e.preventDefault();
         onChange(options[options.length - 1].value);
       } else if (e.key === "Enter") {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          activeEl &&
+          wrapRef.current?.contains(activeEl) &&
+          activeEl.getAttribute("role") === "option"
+        ) {
+          e.preventDefault();
+          activeEl.click();
+          return;
+        }
         e.preventDefault();
         setOpen(false);
       }

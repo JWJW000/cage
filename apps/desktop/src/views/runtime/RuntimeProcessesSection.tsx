@@ -57,12 +57,14 @@ export function RuntimeProcessesSection({
   const [confirmDockerPrune, setConfirmDockerPrune] = useState(false);
   const [pruningDocker, setPruningDocker] = useState(false);
   const [busyContainerId, setBusyContainerId] = useState<string | null>(null);
+  const [confirmStopContainerId, setConfirmStopContainerId] = useState<string | null>(null);
   const [confirmOrphanPid, setConfirmOrphanPid] = useState<number | null>(null);
   const [confirmBatchOrphans, setConfirmBatchOrphans] = useState(false);
 
   useEffect(() => {
     setConfirmBatchOrphans(false);
     setConfirmOrphanPid(null);
+    setConfirmStopContainerId(null);
   }, [tab]);
 
   const visiblePorts = useMemo(() => {
@@ -326,22 +328,42 @@ export function RuntimeProcessesSection({
                             >
                               <RotateCw size={13} />
                             </button>
-                            <button
-                              className="icon-btn"
-                              style={{ color: "var(--coral)" }}
-                              title="停止容器"
-                              disabled={busyContainerId === c.id}
-                              onClick={async () => {
-                                setBusyContainerId(c.id);
-                                try {
-                                  await onDockerAction(c.id, "stop");
-                                } finally {
-                                  setBusyContainerId(null);
-                                }
-                              }}
-                            >
-                              <Square size={12} />
-                            </button>
+                            {confirmStopContainerId === c.id ? (
+                              <>
+                                <button
+                                  className="btn danger sm"
+                                  disabled={busyContainerId === c.id}
+                                  onClick={async () => {
+                                    setBusyContainerId(c.id);
+                                    setConfirmStopContainerId(null);
+                                    try {
+                                      await onDockerAction(c.id, "stop");
+                                    } finally {
+                                      setBusyContainerId(null);
+                                    }
+                                  }}
+                                >
+                                  确认停止
+                                </button>
+                                <button
+                                  className="btn ghost sm"
+                                  onClick={() => setConfirmStopContainerId(null)}
+                                >
+                                  取消
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                className="icon-btn"
+                                style={{ color: "var(--coral)" }}
+                                title="停止容器"
+                                aria-label={`停止容器 ${c.name}`}
+                                disabled={busyContainerId === c.id}
+                                onClick={() => setConfirmStopContainerId(c.id)}
+                              >
+                                <Square size={12} />
+                              </button>
+                            )}
                           </>
                         ) : (
                           <button

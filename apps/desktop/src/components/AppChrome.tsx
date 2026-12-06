@@ -28,6 +28,7 @@ interface AppSidebarProps {
   memoryDriftCount: number;
   hasGuardAlert: boolean;
   onOpenPalette: () => void;
+  onOpenUpdates: () => void;
 }
 
 export function AppSidebar({
@@ -41,6 +42,7 @@ export function AppSidebar({
   memoryDriftCount,
   hasGuardAlert,
   onOpenPalette,
+  onOpenUpdates,
 }: AppSidebarProps) {
   return (
     <aside className="sidebar">
@@ -171,7 +173,7 @@ export function AppSidebar({
               background: "var(--accent-soft)",
               color: "var(--accent)",
             }}
-            onClick={() => onSelectView("settings")}
+            onClick={onOpenUpdates}
           >
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
               <ArrowUpCircle size={12} />

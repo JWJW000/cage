@@ -69,6 +69,7 @@ export function MenuBarPopover({
   const loadSeqRef = useRef(0);
   const manualRefreshSeqRef = useRef(0);
   const approvalEventEpochRef = useRef(0);
+  const attentionEventEpochRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -138,16 +139,26 @@ export function MenuBarPopover({
       if (!isTauri) return;
       const seq = ++loadSeqRef.current;
       const approvalEpochBefore = approvalEventEpochRef.current;
+      const attentionEpochBefore = attentionEventEpochRef.current;
       const manualSeq = quiet ? 0 : ++manualRefreshSeqRef.current;
       if (!quiet) setRefreshing(true);
       try {
         const pop = await invoke<TrayPopoverState>("get_tray_popover_state");
         if (!mountedRef.current || loadSeqRef.current !== seq) return;
-        setState((prev) =>
-          prev && approvalEventEpochRef.current !== approvalEpochBefore
-            ? { ...pop, pending_approvals: prev.pending_approvals }
-            : pop
-        );
+        setState((prev) => {
+          if (!prev) return pop;
+          const keepApprovals = approvalEventEpochRef.current !== approvalEpochBefore;
+          const keepAttention = attentionEventEpochRef.current !== attentionEpochBefore;
+          if (!keepApprovals && !keepAttention) return pop;
+          return {
+            ...pop,
+            pending_approvals: keepApprovals ? prev.pending_approvals : pop.pending_approvals,
+            attention_events: keepAttention ? prev.attention_events : pop.attention_events,
+            unacknowledged_attention_count: keepAttention
+              ? prev.unacknowledged_attention_count
+              : pop.unacknowledged_attention_count,
+          };
+        });
         if (pop.quotas) {
           setQuotas(pop.quotas);
         } else {
@@ -177,6 +188,7 @@ export function MenuBarPopover({
     Promise.allSettled([
       listen("cage://popover-opened", () => loadPopover(true)),
       listen<AttentionEvent>("cage://attention", (ev) => {
+        attentionEventEpochRef.current += 1;
         setState((prev) => {
           if (!prev) return prev;
           const exists = prev.attention_events.some((x) => x.id === ev.payload.id);
@@ -191,6 +203,7 @@ export function MenuBarPopover({
         });
       }),
       listen<number>("cage://attention-changed", () => {
+        attentionEventEpochRef.current += 1;
         if (document.visibilityState === "visible") loadPopover(true);
       }),
       listen("cage://guard-event", () => {
@@ -385,6 +398,7 @@ export function MenuBarPopover({
     }
     try {
       await invoke<boolean>("acknowledge_attention_event", { id });
+      attentionEventEpochRef.current += 1;
       await loadPopover(true);
     } catch (e) {
       flashNotice(`确认失败 · ${String(e)}`);
@@ -407,6 +421,7 @@ export function MenuBarPopover({
     }
     try {
       await invoke<number>("clear_attention_events", { acknowledgedOnly: false });
+      attentionEventEpochRef.current += 1;
       await loadPopover(true);
     } catch (e) {
       flashNotice(`清空失败 · ${String(e)}`);

@@ -398,7 +398,12 @@ export function McpServersTab({
         {mcpSecurity && mcpSecurity.poisoning_findings.length > 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
             {mcpSecurity.poisoning_findings.map((pf, idx) => {
-              const matchedSrv = hub.servers.find((s) => s.name === pf.server_name);
+              const matchedSrv =
+                hub.servers.find(
+                  (s) =>
+                    s.name === pf.server_name &&
+                    (s.source_id === pf.source || s.source === pf.source)
+                ) ?? hub.servers.find((s) => s.name === pf.server_name);
               return (
                 <div
                   key={`${pf.server_name}-${pf.tool_name}-${idx}`}

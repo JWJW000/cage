@@ -33,6 +33,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
   } = deps;
   const manualTraceSeqRef = useRef(0);
   const checkCmdSeqRef = useRef(0);
+  const doctorSeqRef = useRef(0);
 
   const handleCheckCommand = useCallback(
     async (command: string) => {
@@ -433,9 +434,11 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      const seq = ++doctorSeqRef.current;
       setRunningDoctor(true);
       try {
         const rep = await invoke<DoctorReport>("run_doctor_cmd", { fix });
+        if (doctorSeqRef.current !== seq) return;
         setDoctorReport(rep);
         showToast(
           fix && rep.fixed_count > 0
@@ -444,6 +447,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         );
         if (fix) {
           await refresh(true, false);
+          if (doctorSeqRef.current !== seq) return;
           if (rep.fixed_count > 0) {
             const appliedIds = new Set(
               rep.checks.filter((c) => c.fix_applied).map((c) => c.id)
@@ -462,9 +466,13 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
           }
         }
       } catch (e) {
-        showToast(`环境体检失败：${String(e)}`, "err");
+        if (doctorSeqRef.current === seq) {
+          showToast(`环境体检失败：${String(e)}`, "err");
+        }
       } finally {
-        setRunningDoctor(false);
+        if (doctorSeqRef.current === seq) {
+          setRunningDoctor(false);
+        }
       }
     },
     [refresh, showToast]

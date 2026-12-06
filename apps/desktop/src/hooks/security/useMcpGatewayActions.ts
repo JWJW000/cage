@@ -49,6 +49,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
   const inFlightPinKeysRef = useRef<Set<string>>(new Set());
   const gatewayOpInFlightRef = useRef(false);
   const gatewayRefreshSeqRef = useRef(0);
+  const skillsScanSeqRef = useRef(0);
 
   const handleRegisterCageMcp = useCallback(
     async (agentId: string) => {
@@ -472,9 +473,12 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
       showToast("技能供应链安全扫描已完成");
       return;
     }
+    if (!IS_TAURI) return;
+    const seq = ++skillsScanSeqRef.current;
     setScanningSkills(true);
     try {
       const rep = await invoke<SkillsSecurityReport>("scan_skills_security_cmd");
+      if (skillsScanSeqRef.current !== seq) return;
       setSkillsSecurity(rep);
       showToast(
         rep.findings.length === 0
@@ -482,9 +486,13 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
           : `发现 ${rep.findings.length} 项技能安全风险`
       );
     } catch (e) {
-      showToast(`技能安全扫描失败：${String(e)}`, "err");
+      if (skillsScanSeqRef.current === seq) {
+        showToast(`技能安全扫描失败：${String(e)}`, "err");
+      }
     } finally {
-      setScanningSkills(false);
+      if (skillsScanSeqRef.current === seq) {
+        setScanningSkills(false);
+      }
     }
   }, [showToast]);
 
@@ -559,6 +567,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
           rollback,
         });
         if (!dryRun) {
+          gatewayRefreshSeqRef.current += 1;
           const next = await invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", {
             sourceFilter: null,
           });
@@ -672,6 +681,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
           agentId,
           dryRun: false,
         });
+        gatewayRefreshSeqRef.current += 1;
         const next = await invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", {
           sourceFilter: null,
         });

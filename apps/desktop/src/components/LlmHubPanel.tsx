@@ -143,11 +143,13 @@ export function LlmHubPanel({
     const latestConfig = configRef.current;
     const latestHub: LlmHubConfig = latestConfig.llm_hub ?? hubRef.current;
     const nextHub = updater(latestHub);
-    hubRef.current = nextHub;
-    onSaveConfig({
+    const nextConfig: CageConfig = {
       ...latestConfig,
       llm_hub: nextHub,
-    });
+    };
+    configRef.current = nextConfig;
+    hubRef.current = nextHub;
+    onSaveConfig(nextConfig);
   };
 
   const clearRefIf = (

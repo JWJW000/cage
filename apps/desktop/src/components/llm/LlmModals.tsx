@@ -17,10 +17,16 @@ export function LlmPresetPickerModal({
 }: PresetPickerModalProps) {
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="添加服务商"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div style={{ fontWeight: 600, fontSize: 14 }}>添加服务商</div>
-          <button className="icon-btn" onClick={onClose}>
+          <button type="button" className="icon-btn" aria-label="关闭弹窗" onClick={onClose}>
             <X size={14} />
           </button>
         </div>
@@ -91,10 +97,16 @@ export function LlmLocalImportModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="从本机导入"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <div style={{ fontWeight: 600, fontSize: 14 }}>从本机导入</div>
-          <button className="icon-btn" onClick={onClose}>
+          <button type="button" className="icon-btn" aria-label="关闭弹窗" onClick={onClose}>
             <X size={14} />
           </button>
         </div>

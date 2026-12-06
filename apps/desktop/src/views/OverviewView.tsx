@@ -472,6 +472,7 @@ export function OverviewView({
         <OverviewHandoffDrawer
           activeHandoff={activeHandoff}
           handoffTarget={handoffTarget}
+          loadingHandoff={loadingHandoff}
           onChangeTarget={(next) => {
             setHandoffTarget(next);
             openHandoffDrawer(activeHandoff.session_id, next);

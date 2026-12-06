@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
 import type { ManagedMcpServer, McpPinDiffReport, McpProbeResult } from "../types";
 import { AgentDetailDrawer } from "./mcp/AgentDetailDrawer";
@@ -55,12 +55,16 @@ export function McpSkillsView({
   const [internalSubTab, setInternalSubTab] = useState<McpSubTab>("agents");
   const subTab = controlledSubTab ?? internalSubTab;
   const setSubTab = (next: McpSubTab) => {
-    pinDiffSeqRef.current += 1;
-    setLoadingPinDiff(null);
-    setActivePinDiff(null);
     setInternalSubTab(next);
     onSubTabChange?.(next);
   };
+
+  useEffect(() => {
+    pinDiffSeqRef.current += 1;
+    setLoadingPinDiff(null);
+    setActivePinDiff(null);
+    setSelected(null);
+  }, [subTab]);
 
   const [skillSyncTargets, setSkillSyncTargets] = useState<string[]>([
     "agents",

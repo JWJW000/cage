@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Plus, Shield, Trash2 } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type { GuardVerdict, StatusSnapshot } from "../../types";
-import { decisionLabel } from "../../utils";
+import { decisionLabel, fmtLocalTime } from "../../utils";
 
 interface GuardRulesPanelProps {
   status: StatusSnapshot;
@@ -474,10 +474,7 @@ export function GuardEventsTimeline({ status }: { status: StatusSnapshot }) {
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
                   <span className="muted mono" style={{ fontSize: 11, flexShrink: 0 }}>
-                    {new Date(ev.timestamp).toLocaleTimeString([], {
-                      hour: "2-digit",
-                      minute: "2-digit",
-                    })}
+                    {fmtLocalTime(ev.timestamp).slice(0, 5)}
                   </span>
                   <span className={`tag ${ev.decision === "block" ? "coral" : "amber"}`}>
                     {decisionLabel(ev.decision)}

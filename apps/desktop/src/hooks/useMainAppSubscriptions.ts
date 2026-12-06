@@ -33,6 +33,7 @@ export interface UseMainAppSubscriptionsDeps {
   traceHoursRef: MutableRefObject<number>;
   traceSeqRef: MutableRefObject<number>;
   approvalEventEpochRef: MutableRefObject<number>;
+  attentionEventEpochRef: MutableRefObject<number>;
   notifyFilterRef: MutableRefObject<string | undefined>;
   doctorLoadedRef: MutableRefObject<boolean>;
   refresh: (silent?: boolean, forceMemory?: boolean) => Promise<void>;
@@ -73,6 +74,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     traceHoursRef,
     traceSeqRef,
     approvalEventEpochRef,
+    attentionEventEpochRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,
@@ -142,16 +144,18 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     let cancelled = false;
     Promise.allSettled([
       listen<AttentionEvent>("cage://attention", (ev) => {
+        attentionEventEpochRef.current += 1;
         setAttentionEvents((prev) =>
           prev.some((x) => x.id === ev.payload.id) ? prev : [ev.payload, ...prev].slice(0, 20)
         );
         const nf = notifyFilterRef.current;
         const isUrgent = ev.payload.event_type === "approval_wait";
-        if (nf !== "off" && (nf !== "urgent_only" || isUrgent)) {
+        if (nf !== "off" && (nf !== "approvals" || isUrgent)) {
           showToast(`${ev.payload.agent} · ${ev.payload.message}`, "info");
         }
       }),
       listen<number>("cage://attention-changed", () => {
+        attentionEventEpochRef.current += 1;
         const seq = ++attentionSeqRef.current;
         invoke<AttentionEvent[]>("get_attention_events", { limit: 20 })
           .then((events) => {
@@ -235,6 +239,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     };
   }, [
     approvalEventEpochRef,
+    attentionEventEpochRef,
     notifyFilterRef,
     setAttentionEvents,
     setLoopAlerts,

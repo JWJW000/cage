@@ -20,7 +20,7 @@ import type {
   LlmModelRef,
   LlmProviderConfig,
 } from "../../types";
-import { fmtBytes, terminalDisplayLabel } from "../../utils";
+import { fmtBytes, fmtLocalTime, terminalDisplayLabel } from "../../utils";
 import type { SettingsTab, ThemeMode } from "../SettingsView";
 
 interface Props {
@@ -267,7 +267,7 @@ export function SettingsGeneralTab({
                 <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
                   {updateInfo.has_update
                     ? `${updateInfo.release_name}${updateInfo.asset_size_bytes > 0 ? ` · ${fmtBytes(updateInfo.asset_size_bytes)}` : ""}`
-                    : `上次检查 ${new Date(updateInfo.checked_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`}
+                    : `上次检查 ${fmtLocalTime(updateInfo.checked_at).slice(0, 5)}`}
                 </div>
               )}
             </div>

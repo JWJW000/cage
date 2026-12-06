@@ -493,6 +493,17 @@ export function LlmProviderDetailPane({
                           onClick={() =>
                             mutateHub((cur) => ({
                               ...cur,
+                              providers: cur.providers.map((p) =>
+                                p.id === activeProvider.id
+                                  ? {
+                                      ...p,
+                                      enabled: true,
+                                      models: p.models.map((item) =>
+                                        item.id === m.id ? { ...item, enabled: true } : item
+                                      ),
+                                    }
+                                  : p
+                              ),
                               default_model: {
                                 provider_id: activeProvider.id,
                                 model_id: m.id,

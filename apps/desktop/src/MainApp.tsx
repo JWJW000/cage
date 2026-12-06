@@ -243,6 +243,7 @@ export function MainApp({
 
   const toastTimer = useRef<number | null>(null);
   const approvalEventEpochRef = useRef(0);
+  const attentionEventEpochRef = useRef(0);
   const memoryLoadSeqRef = useRef(0);
   const memoryLoadingSeqRef = useRef(0);
   const traceSeqRef = useRef(0);
@@ -347,6 +348,7 @@ export function MainApp({
       const seqBefore = snapshotConfigWriteSeq();
       const traceSeqBefore = traceSeqRef.current;
       const approvalEpochBefore = approvalEventEpochRef.current;
+      const attentionEpochBefore = attentionEventEpochRef.current;
       try {
         const bundle = await invoke<DashboardBundle>("get_dashboard_bundle", { forceRefresh });
         setStatus((prev) =>
@@ -355,7 +357,9 @@ export function MainApp({
             : bundle.status
         );
         setLicense(bundle.license);
-        setAttentionEvents(bundle.attention_events);
+        if (attentionEventEpochRef.current === attentionEpochBefore) {
+          setAttentionEvents(bundle.attention_events);
+        }
         if (approvalEventEpochRef.current === approvalEpochBefore) {
           setPendingApprovals(bundle.pending_approvals ?? []);
         }
@@ -636,6 +640,7 @@ export function MainApp({
     traceHoursRef,
     traceSeqRef,
     approvalEventEpochRef,
+    attentionEventEpochRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,
@@ -691,14 +696,12 @@ export function MainApp({
         handleExportWeeklyReport,
         handleCheckUpdate,
         handleFocusSession,
-        handleCleanupOrphans,
         handleOpenUrl,
         handleLaunchSandboxTerminal,
       }),
     [
       effectiveTheme,
       handleCheckUpdate,
-      handleCleanupOrphans,
       handleExportWeeklyReport,
       handleFocusSession,
       handleLaunchSandboxTerminal,
@@ -750,6 +753,10 @@ export function MainApp({
         memoryDriftCount={memoryDriftCount}
         hasGuardAlert={hasGuardAlert}
         onOpenPalette={() => setPaletteOpen(true)}
+        onOpenUpdates={() => {
+          setSettingsTab("general");
+          setView("settings");
+        }}
       />
 
       <main className="main-area">
@@ -1129,7 +1136,7 @@ export function MainApp({
       />
 
       {toast && (
-        <div className="floating-toast">
+        <div className="floating-toast" role="status" aria-live="polite">
           <span
             className={`dot ${
               toast.tone === "err" ? "coral" : toast.tone === "info" ? "accent" : "emerald"
@@ -1149,7 +1156,7 @@ export function MainApp({
               <RotateCcw size={11} /> 撤销
             </button>
           )}
-          <button className="icon-btn" onClick={() => setToast(null)}>
+          <button type="button" className="icon-btn" aria-label="关闭提示" onClick={() => setToast(null)}>
             <X size={12} />
           </button>
         </div>

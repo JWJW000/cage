@@ -25,8 +25,12 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
   const commitConfigSave = useCallback(
     (draft: CageConfig, seq: number, toastOnSuccess: boolean): Promise<void> => {
       inFlightCountRef.current += 1;
+      const prevFlight = inFlightPromiseRef.current;
       let savePromise: Promise<void> | null = null;
       savePromise = (async () => {
+        if (prevFlight) {
+          await prevFlight.catch(() => {});
+        }
         try {
           const saved = await invoke<CageConfig>("update_config", { config: draft });
           if (writeSeqRef.current === seq) {
@@ -83,19 +87,29 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
   );
 
   const flushPendingConfigSave = useCallback(async () => {
-    if (timerRef.current) {
-      window.clearTimeout(timerRef.current);
-      timerRef.current = null;
+    let flushedAny = false;
+    while (
+      timerRef.current !== null ||
+      inFlightPromiseRef.current !== null ||
+      pendingDraftRef.current !== null
+    ) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (inFlightPromiseRef.current !== null) {
+        await inFlightPromiseRef.current;
+        continue;
+      }
+      const draft = pendingDraftRef.current;
+      pendingDraftRef.current = null;
+      if (draft && !IS_DEMO && IS_TAURI) {
+        const seq = ++writeSeqRef.current;
+        flushedAny = true;
+        await commitConfigSave(draft, seq, false);
+      }
     }
-    if (inFlightPromiseRef.current) {
-      await inFlightPromiseRef.current;
-    }
-    const draft = pendingDraftRef.current;
-    pendingDraftRef.current = null;
-    if (draft && !IS_DEMO && IS_TAURI) {
-      const seq = ++writeSeqRef.current;
-      await commitConfigSave(draft, seq, false);
-    } else {
+    if (!flushedAny) {
       writeSeqRef.current += 1;
     }
   }, [commitConfigSave]);

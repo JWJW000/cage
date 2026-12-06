@@ -645,7 +645,7 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
             canon_input.display()
         )));
     }
-    let git_top = crate::system::resolve_git_toplevel(&canon_input);
+    let git_top = crate::system::resolve_git_toplevel_checked(&canon_input)?;
     let has_git_dir = git_top.is_some()
         || canon_input.join(".git").exists()
         || crate::system::safe_git_cmd(&canon_input)

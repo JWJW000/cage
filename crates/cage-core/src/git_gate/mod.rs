@@ -26,7 +26,7 @@ pub(super) fn resolve_gate_repo_root(repo_path: &std::path::Path) -> crate::Resu
             canon.display()
         )));
     }
-    Ok(crate::system::resolve_git_toplevel(&canon).unwrap_or(canon))
+    Ok(crate::system::resolve_git_toplevel_checked(&canon)?.unwrap_or(canon))
 }
 
 pub(crate) use gate::{audit_staged_repo_trust_report, read_staged_policy_blob};

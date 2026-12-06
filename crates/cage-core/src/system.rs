@@ -166,25 +166,41 @@ pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
     cmd
 }
 
-pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
-    let canon_dir = fs::canonicalize(dir).ok()?;
-    let out = safe_git_cmd(&canon_dir)
+pub(crate) fn resolve_git_toplevel_checked(dir: &Path) -> Result<Option<PathBuf>> {
+    let canon_dir = match fs::canonicalize(dir) {
+        Ok(p) => p,
+        Err(_) => return Ok(None),
+    };
+    let Ok(out) = safe_git_cmd(&canon_dir)
         .args(["rev-parse", "--show-toplevel"])
         .output()
-        .ok()?;
+    else {
+        return Ok(None);
+    };
     if !out.status.success() {
-        return None;
+        return Ok(None);
     }
     let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if raw.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let canon_top = fs::canonicalize(&raw).ok()?;
+    let canon_top = fs::canonicalize(&raw).map_err(|_| {
+        CageError::SafetyBlocked(format!(
+            "拒绝执行：Git 仓库顶层目录指向不可访问路径 `{raw}`"
+        ))
+    })?;
     if canon_dir == canon_top || canon_dir.starts_with(&canon_top) {
-        Some(canon_top)
+        Ok(Some(canon_top))
     } else {
-        None
+        Err(CageError::SafetyBlocked(format!(
+            "拒绝执行：Git 仓库 core.worktree 指向目标目录之外 ({})",
+            canon_top.display()
+        )))
     }
+}
+
+pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
+    resolve_git_toplevel_checked(dir).ok().flatten()
 }
 
 /// Discover all active `filter.*.{clean,smudge,process}` keys across all Git config scopes

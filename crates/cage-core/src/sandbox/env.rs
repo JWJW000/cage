@@ -32,6 +32,14 @@ pub(crate) fn is_secret_env_key_name(key: &str) -> bool {
         || up.ends_with("TOKEN")
         || up.contains("PASSWORD")
         || up.contains("PASSWD")
+        || up.ends_with("_PASSPHRASE")
+        || up == "PASSPHRASE"
+        || up.ends_with("_COOKIE")
+        || up == "COOKIE"
+        || up.ends_with("_BEARER")
+        || up == "BEARER"
+        || up.ends_with("_JWT")
+        || up == "JWT"
         || up.contains("CREDENTIAL")
         || up.contains("_AUTH")
         || up.starts_with("AUTH_")
@@ -48,6 +56,9 @@ pub(crate) fn is_secret_env_key_name(key: &str) -> bool {
         || up.starts_with("AWS_")
         || up.starts_with("AZURE_")
         || up.starts_with("GCP_")
+        || up.starts_with("DYLD_")
+        || up.starts_with("LD_")
+        || up.starts_with("CAGE_")
         || matches!(
             up.as_str(),
             "GOOGLE_APPLICATION_CREDENTIALS"
@@ -61,36 +72,46 @@ pub(crate) fn is_secret_env_key_name(key: &str) -> bool {
                 | "OPENAI_API_KEY"
                 | "ANTHROPIC_BASE_URL"
                 | "OPENAI_BASE_URL"
+                | "OPENAI_API_BASE"
+                | "GEMINI_API_BASE_URL"
+                | "GOOGLE_GEMINI_BASE_URL"
                 | "ANTHROPIC_CUSTOM_HEADERS"
-                | "LD_PRELOAD"
-                | "LD_LIBRARY_PATH"
-                | "DYLD_INSERT_LIBRARIES"
-                | "DYLD_LIBRARY_PATH"
-                | "DYLD_FRAMEWORK_PATH"
                 | "NODE_OPTIONS"
+                | "NODE_EXTRA_CA_CERTS"
                 | "BASH_ENV"
                 | "ENV"
                 | "ZDOTDIR"
                 | "PYTHONPATH"
                 | "PYTHONSTARTUP"
+                | "PYTHONINSPECT"
+                | "PYTHONUSERBASE"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "JDK_JAVA_OPTIONS"
+                | "RUSTC_WRAPPER"
+                | "CARGO_BUILD_RUSTC_WRAPPER"
                 | "GIT_SSH_COMMAND"
                 | "GIT_EXTERNAL_DIFF"
                 | "GIT_EXEC_PATH"
-                | "CAGE_SKIP_HOOK"
-                | "CAGE_TOOL_TRACE_FILE"
-                | "CAGE_APPROVAL_SOCK"
-                | "CAGE_APPROVAL_ADMIN_SOCK"
-                | "CAGE_APPROVAL_ADMIN_TOKEN_FILE"
-                | "CAGE_APPROVAL_ADMIN_TOKEN"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_COUNT"
+                | "GIT_TEMPLATE_DIR"
+                | "GIT_ASKPASS"
+                | "SSH_ASKPASS"
+                | "KUBECONFIG"
+                | "PGPASSFILE"
+                | "NETRC"
+                | "CURL_NETRC_FILE"
         )
 }
 
 fn is_proxy_env_with_creds(key: &str, value: &str) -> bool {
     let up = key.trim().to_ascii_uppercase();
-    matches!(
-        up.as_str(),
-        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "FTP_PROXY"
-    ) && value.contains('@')
+    (up == "PROXY" || up.ends_with("_PROXY")) && up != "NO_PROXY" && value.contains('@')
 }
 
 pub fn scrub_environment(

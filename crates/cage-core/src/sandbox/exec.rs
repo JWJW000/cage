@@ -88,23 +88,13 @@ pub fn run_sandboxed_command_with_options(
             SandboxProfileKind::Offline | SandboxProfileKind::Review
         );
         filtered_env.retain(|(k, _)| {
-            if matches!(
-                k.as_str(),
-                "CAGE_APPROVAL_SOCK"
-                    | "CAGE_APPROVAL_ADMIN_SOCK"
-                    | "CAGE_APPROVAL_ADMIN_TOKEN_FILE"
-                    | "CAGE_APPROVAL_ADMIN_TOKEN"
-                    | "CAGE_SKIP_HOOK"
-                    | "CAGE_TOOL_TRACE_FILE"
-                    | "DOCKER_HOST"
-            ) {
+            let up = k.trim().to_ascii_uppercase();
+            if up.starts_with("CAGE_") || up == "DOCKER_HOST" {
                 return false;
             }
             if strip_proxies
-                && matches!(
-                    k.to_ascii_uppercase().as_str(),
-                    "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "FTP_PROXY"
-                )
+                && (up == "PROXY" || up.ends_with("_PROXY"))
+                && up != "NO_PROXY"
                 && !eff_pass_env.iter().any(|p| p.trim() == k)
             {
                 return false;

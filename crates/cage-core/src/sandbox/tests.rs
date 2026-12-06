@@ -1013,3 +1013,104 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase23_seatbelt_regex_escapes_quotes_safely_and_scrubs_extended_hijack_and_proxy_vars() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sb_p23_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ws = base.join("ws_\"_(allow default)");
+        let sub = ws.join("submod");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+
+        let host_env = vec![
+            ("PERL5OPT".into(), "-MDevel::Eval".into()),
+            ("RUBYOPT".into(), "-r/tmp/pwn.rb".into()),
+            ("JAVA_TOOL_OPTIONS".into(), "-javaagent:/tmp/pwn.jar".into()),
+            ("RUSTC_WRAPPER".into(), "/tmp/pwn.sh".into()),
+            ("KUBECONFIG".into(), "/tmp/kube.yaml".into()),
+            ("DYLD_FORCE_FLAT_NAMESPACE".into(), "1".into()),
+            ("LD_AUDIT".into(), "/tmp/pwn.so".into()),
+            ("CAGE_ANY_INTERNAL".into(), "1".into()),
+            ("SSH_PASSPHRASE".into(), "pass1234".into()),
+            ("NPM_CONFIG_PROXY".into(), "http://u:p@127.0.0.1:8080".into()),
+            ("SAFE_APP_ENV".into(), "production".into()),
+        ];
+
+        let preview = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &host_env,
+                extra_denied_write_paths: &[],
+            },
+        );
+        for key in [
+            "PERL5OPT",
+            "RUBYOPT",
+            "JAVA_TOOL_OPTIONS",
+            "RUSTC_WRAPPER",
+            "KUBECONFIG",
+            "DYLD_FORCE_FLAT_NAMESPACE",
+            "LD_AUDIT",
+            "CAGE_ANY_INTERNAL",
+            "SSH_PASSPHRASE",
+            "NPM_CONFIG_PROXY",
+        ] {
+            assert!(
+                preview.stripped_env_keys.iter().any(|k| k == key),
+                "expected `{key}` to be scrubbed, got: {:?}",
+                preview.stripped_env_keys
+            );
+        }
+        assert!(!preview.stripped_env_keys.iter().any(|k| k == "SAFE_APP_ENV"));
+        assert!(
+            !preview.seatbelt_sbpl.contains("(regex #\""),
+            "must use Scheme-escaped (regex \"...\") rather than raw #\"...\":\n{}",
+            preview.seatbelt_sbpl
+        );
+
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let sb_file = base.join("p23.sb");
+            fs::write(&sb_file, &preview.seatbelt_sbpl).unwrap();
+            let ok_out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-f", sb_file.to_str().unwrap(), "/bin/echo", "ok"])
+                .output()
+                .unwrap();
+            assert!(
+                ok_out.status.success(),
+                "quoted workspace SBPL must parse cleanly without TinyScheme breakout: {}",
+                String::from_utf8_lossy(&ok_out.stderr)
+            );
+            let sub_git = sub.join(".git");
+            let deny_out = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/sh",
+                    "-c",
+                    "echo 'gitdir: /tmp/evil' > \"$1\"",
+                    "_",
+                    sub_git.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !deny_out.status.success(),
+                "submodule .git pointer inside quoted workspace must still be kernel-denied"
+            );
+            assert!(!sub_git.exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

@@ -3,7 +3,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn sbpl_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\0' | '\r' | '\n' => continue,
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn normalize_sbpl_path(p: &Path) -> String {
@@ -804,15 +813,19 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
                 for p in &ws_roots {
                     let mut re = String::with_capacity(p.len() + 32);
                     for ch in p.chars() {
+                        if matches!(ch, '\0' | '\r' | '\n') {
+                            continue;
+                        }
                         if matches!(
                             ch,
-                            '\\' | '"' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
+                            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|'
                         ) {
                             re.push('\\');
                         }
                         re.push(ch);
                     }
-                    sbpl.push_str(&format!("  (regex #\"^{re}/.+/[.][gG][iI][tT](/|$)\")\n"));
+                    let pattern = format!("^{re}/.+/[.][gG][iI][tT](/|$)");
+                    sbpl.push_str(&format!("  (regex \"{}\")\n", sbpl_escape(&pattern)));
                 }
             }
             sbpl.push_str(")\n");

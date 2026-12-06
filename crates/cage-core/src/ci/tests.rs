@@ -396,3 +396,95 @@ fn adversarial_hardening_blocks_diff_header_spoof_annotation_injection_and_fail_
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase23_ci_dangling_git_symlink_fails_closed_sarif_omits_abs_paths_and_workflow_guards_sarif_env() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_ci_p23_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(base.join("nonexistent_git_dir"), base.join(".git")).unwrap();
+        let rep = run_ci_check(&CiCheckOptions {
+            repo_path: base.display().to_string(),
+            base_ref: None,
+            staged: false,
+            skip_checks: vec!["trust".into(), "policy".into(), "impact".into(), "memory".into()],
+            fail_on: "high".into(),
+        })
+        .unwrap();
+        assert!(
+            !rep.passed,
+            "dangling .git symlink must fail closed in secrets engine instead of passing: {rep:?}"
+        );
+        let _ = fs::remove_file(base.join(".git"));
+    }
+
+    let sarif_rep = CiCheckReport {
+        generated_at: Utc::now(),
+        repo_path: base.display().to_string(),
+        base_ref: None,
+        staged: false,
+        fail_on: "high".into(),
+        passed: false,
+        latency_ms: 1,
+        critical_count: 1,
+        high_count: 1,
+        medium_count: 1,
+        low_count: 0,
+        engines: vec![],
+        findings: vec![
+            CiFinding {
+                rule_id: "ABS-01".into(),
+                engine: "memory".into(),
+                severity: Severity::High,
+                file: Some("/home/runner/.claude/CLAUDE.md".into()),
+                line: Some(3),
+                title: "abs".into(),
+                detail: "d".into(),
+                remediation: "r".into(),
+            },
+            CiFinding {
+                rule_id: "TRAV-01".into(),
+                engine: "memory".into(),
+                severity: Severity::Medium,
+                file: Some("../outside.md".into()),
+                line: Some(1),
+                title: "trav".into(),
+                detail: "d".into(),
+                remediation: "r".into(),
+            },
+            CiFinding {
+                rule_id: "REL-01".into(),
+                engine: "secrets".into(),
+                severity: Severity::Critical,
+                file: Some("src/lib.rs".into()),
+                line: Some(5),
+                title: "rel".into(),
+                detail: "d".into(),
+                remediation: "r".into(),
+            },
+        ],
+    };
+    let sarif_val: serde_json::Value = serde_json::from_str(&render_sarif(&sarif_rep)).unwrap();
+    let results = sarif_val["runs"][0]["results"].as_array().unwrap();
+    assert!(results[0].get("locations").is_none(), "absolute path must be omitted from SARIF locations");
+    assert!(results[1].get("locations").is_none(), "parent traversal must be omitted from SARIF locations");
+    assert_eq!(
+        results[2]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/lib.rs"
+    );
+
+    let wf = init_ci_workflow(&base.display().to_string(), "main", true).unwrap();
+    assert!(wf.yaml.contains(r#"git cat-file -e -- "$EVENT_BEFORE^{commit}""#));
+    assert!(wf.yaml.contains(r#"if [ -f "$SARIF_OUT" ]; then"#));
+
+    let _ = fs::remove_dir_all(&base);
+}

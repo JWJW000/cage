@@ -344,7 +344,7 @@ fn format_impact_result(
                     .changed_files
                     .iter()
                     .find(|c| c.is_god_node)
-                    .map(|c| c.path.clone());
+                    .map(|c| normalize_rel_uri(root_ref, &c.path));
                 findings.push(CiFinding {
                     rule_id: "CAGE-IMPACT-GODNODE".into(),
                     engine: "impact".into(),
@@ -558,18 +558,28 @@ fn run_memory_and_impact_engines(
                 vec![f],
             )
         }
-        Some(Err(err)) => (
-            CiEngineSummary {
+        Some(Err(err)) => {
+            let safe_msg = crate::guard::redact_secrets_in_text(&err.to_string());
+            let f = CiFinding {
+                rule_id: "CAGE-CI-ENGINE-ERR".into(),
                 engine: "memory".into(),
-                status: "warn".into(),
-                finding_count: 0,
-                detail: format!(
-                    "记忆核验失败 · {}",
-                    crate::guard::redact_secrets_in_text(&err.to_string())
-                ),
-            },
-            Vec::new(),
-        ),
+                severity: Severity::High,
+                file: None,
+                line: None,
+                title: "记忆核验引擎执行失败".into(),
+                detail: safe_msg.clone(),
+                remediation: "检查目标仓库记忆文档完整性与访问权限后重试。".into(),
+            };
+            (
+                CiEngineSummary {
+                    engine: "memory".into(),
+                    status: "fail".into(),
+                    finding_count: 1,
+                    detail: format!("记忆核验失败 · {safe_msg}"),
+                },
+                vec![f],
+            )
+        }
     };
 
     let imp_out = if !run_impact {
@@ -647,7 +657,7 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
     }
     let git_top = crate::system::resolve_git_toplevel_checked(&canon_input)?;
     let has_git_dir = git_top.is_some()
-        || canon_input.join(".git").exists()
+        || canon_input.join(".git").symlink_metadata().is_ok()
         || crate::system::safe_git_cmd(&canon_input)
             .args(["rev-parse", "--git-dir"])
             .output()

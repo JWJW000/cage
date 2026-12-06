@@ -80,13 +80,27 @@ pub fn render_sarif(report: &CiCheckReport) -> String {
             "message": { "text": format!("{} — {}", f.title, f.detail) }
         });
         if let Some(ref uri) = f.file {
-            let mut phys = json!({
-                "artifactLocation": { "uri": percent_encode_sarif_uri(uri) }
-            });
-            if let Some(ln) = f.line {
-                phys["region"] = json!({ "startLine": ln.max(1) });
+            let trimmed = uri.trim();
+            let is_safe_rel = !trimmed.is_empty()
+                && !trimmed.starts_with('/')
+                && !trimmed.starts_with('\\')
+                && !std::path::Path::new(trimmed).components().any(|c| {
+                    matches!(
+                        c,
+                        std::path::Component::ParentDir
+                            | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_)
+                    )
+                });
+            if is_safe_rel {
+                let mut phys = json!({
+                    "artifactLocation": { "uri": percent_encode_sarif_uri(trimmed) }
+                });
+                if let Some(ln) = f.line {
+                    phys["region"] = json!({ "startLine": ln.max(1) });
+                }
+                res["locations"] = json!([{ "physicalLocation": phys }]);
             }
-            res["locations"] = json!([{ "physicalLocation": phys }]);
         }
         results.push(res);
     }

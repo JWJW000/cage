@@ -97,19 +97,23 @@ jobs:
           BASE_REF=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_REF" ]; then
             BASE_REF="origin/$PR_BASE_REF"
-          elif [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$EVENT_BEFORE^{{commit}}" 2>/dev/null; then
+          elif [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e -- "$EVENT_BEFORE^{{commit}}" 2>/dev/null; then
             BASE_REF="$EVENT_BEFORE"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             BASE_REF="HEAD~1"
           fi
           SARIF_OUT="${{RUNNER_TEMP:-/tmp}}/cage-results.sarif"
           echo "BASE_REF=$BASE_REF" >> "$GITHUB_ENV"
-          echo "SARIF_OUT=$SARIF_OUT" >> "$GITHUB_ENV"
+          RC=0
           if [ -n "$BASE_REF" ]; then
-            cage ci check --base "$BASE_REF" --format sarif --out "$SARIF_OUT"
+            cage ci check --base "$BASE_REF" --format sarif --out "$SARIF_OUT" || RC=$?
           else
-            cage ci check --format sarif --out "$SARIF_OUT"
+            cage ci check --format sarif --out "$SARIF_OUT" || RC=$?
           fi
+          if [ -f "$SARIF_OUT" ]; then
+            echo "SARIF_OUT=$SARIF_OUT" >> "$GITHUB_ENV"
+          fi
+          exit "$RC"
 
       - name: Upload SARIF to GitHub Code Scanning
         if: always() && env.SARIF_OUT != ''

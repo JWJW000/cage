@@ -566,10 +566,16 @@ pub(super) fn read_claude_settings(path: &Path) -> std::result::Result<Vec<RawIm
         .trim();
     let key = env
         .get("ANTHROPIC_AUTH_TOKEN")
-        .or_else(|| env.get("ANTHROPIC_API_KEY"))
         .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .trim();
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env.get("ANTHROPIC_API_KEY")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
     if base.is_empty() && key.is_empty() {
         return Ok(Vec::new());
     }

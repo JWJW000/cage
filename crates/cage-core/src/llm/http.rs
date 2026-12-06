@@ -265,7 +265,7 @@ pub(super) fn diagnostic_hint_for(status: u16, err: Option<&str>, provider: &Llm
     if let Some(e) = err {
         let lc = e.to_ascii_lowercase();
         if lc.contains("timed out") || lc.contains("timeout") || lc.contains("could not connect") || lc.contains("failed to connect") {
-            if is_local_endpoint(&provider.base_url) {
+            if is_local_endpoint(&provider.base_url) || is_local_endpoint(&provider.endpoint_override) {
                 return "本地服务未启动或端口未监听，请先启动 Ollama / LM Studio。".into();
             }
             if !provider.use_proxy {
@@ -289,6 +289,20 @@ pub(super) fn diagnostic_hint_for(status: u16, err: Option<&str>, provider: &Llm
     }
 }
 
+pub(super) fn redact_then_truncate(raw: &str, max_chars: usize) -> String {
+    let bounded = if raw.len() > 64 * 1024 {
+        let mut end = 64 * 1024;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    let redacted = crate::guard::redact_secrets_in_text(bounded);
+    truncate_str(&redacted, max_chars)
+}
+
 pub(super) fn extract_non_null_error_field(v: &Value) -> Option<String> {
     let err = v.get("error").filter(|e| !e.is_null())?;
     err.get("message")
@@ -296,12 +310,7 @@ pub(super) fn extract_non_null_error_field(v: &Value) -> Option<String> {
         .or_else(|| err.as_str())
         .map(|s| crate::guard::redact_secrets_in_text(s.trim()))
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            Some(crate::guard::redact_secrets_in_text(&truncate_str(
-                &err.to_string(),
-                160,
-            )))
-        })
+        .or_else(|| Some(redact_then_truncate(&err.to_string(), 160)))
 }
 
 pub(super) fn extract_error_message(body: &str) -> Option<String> {

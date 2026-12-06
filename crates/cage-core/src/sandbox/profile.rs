@@ -76,7 +76,7 @@ struct WorktreeGitProtection {
 }
 
 fn push_git_protected_subpaths(extra: &mut Vec<PathBuf>, dir: &Path) {
-    for rel in ["hooks", "config", "config.worktree"] {
+    for rel in ["hooks", "config", "config.worktree", "commondir"] {
         extra.push(dir.join(rel));
     }
 }
@@ -103,9 +103,21 @@ fn resolve_worktree_git_protected_paths(workspace: &Path) -> WorktreeGitProtecti
         };
     };
     if meta.is_dir() && !meta.file_type().is_symlink() {
+        let mut extra = Vec::new();
+        let commondir_file = dot_git.join("commondir");
+        if let Some(mut cf) = crate::system::open_regular_nofollow(&commondir_file) {
+            use std::io::Read;
+            let mut cd_raw = String::new();
+            let _ = cf.by_ref().take(4096).read_to_string(&mut cd_raw);
+            if let Some(resolved_cd) =
+                resolve_git_pointer_path(&dot_git, cd_raw.lines().next().unwrap_or(""))
+            {
+                push_git_protected_subpaths(&mut extra, &resolved_cd);
+            }
+        }
         return WorktreeGitProtection {
             protect_dot_git: false,
-            extra_paths: Vec::new(),
+            extra_paths: extra,
         };
     }
     let mut extra = Vec::new();
@@ -626,6 +638,9 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
                 ".git/hooks",
                 ".git/config",
                 ".git/config.worktree",
+                ".git/commondir",
+                ".git/worktrees",
+                ".git/modules",
                 ".claude/settings.json",
                 ".claude/settings.local.json",
                 ".codex/config.toml",
@@ -643,11 +658,11 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             let worktree_git = resolve_worktree_git_protected_paths(workspace);
             if worktree_git.protect_dot_git {
                 push_unique_rel_paths(&mut denied_workspace_writes, workspace, &ws_canon, &[".git"]);
-                for gp in worktree_git.extra_paths {
-                    for s in canonical_pair(&gp) {
-                        if !denied_workspace_writes.contains(&s) {
-                            denied_workspace_writes.push(s);
-                        }
+            }
+            for gp in worktree_git.extra_paths {
+                for s in canonical_pair(&gp) {
+                    if !denied_workspace_writes.contains(&s) {
+                        denied_workspace_writes.push(s);
                     }
                 }
             }

@@ -1,10 +1,10 @@
 use super::http::{
     build_auth_headers, curl_request, diagnostic_hint_for, extract_error_message,
-    extract_non_null_error_field,
+    extract_non_null_error_field, redact_then_truncate,
 };
 use super::{
     is_local_endpoint, make_model_item, redact_display_url, resolve_api_key,
-    resolve_chat_endpoint, resolve_models_endpoint, truncate_str, validate_model_id_for_url,
+    resolve_chat_endpoint, resolve_models_endpoint, validate_model_id_for_url,
 };
 use crate::config::{load_config, LlmHubConfig, LlmModelItem, LlmModelRef, LlmProviderConfig};
 use crate::{CageError, Result};
@@ -57,7 +57,17 @@ fn execute_provider_chat(
         is_timeout_or_network: false,
         message: e,
     })?;
+    if let Err(msg) = validate_model_id_for_url(provider, model_id) {
+        return Err(CallFailure {
+            http_status: 0,
+            is_timeout_or_network: false,
+            message: format!("服务商「{}」{msg}", provider.name),
+        });
+    }
+
+    let endpoint = resolve_chat_endpoint(provider, model_id);
     if api_key.is_empty()
+        && !is_local_endpoint(&endpoint)
         && !is_local_endpoint(&provider.base_url)
         && provider.preset != "ollama"
         && provider.preset != "lmstudio"
@@ -68,16 +78,6 @@ fn execute_provider_chat(
             message: format!("服务商「{}」需要配置 API Key", provider.name),
         });
     }
-
-    if let Err(msg) = validate_model_id_for_url(provider, model_id) {
-        return Err(CallFailure {
-            http_status: 0,
-            is_timeout_or_network: false,
-            message: format!("服务商「{}」{msg}", provider.name),
-        });
-    }
-
-    let endpoint = resolve_chat_endpoint(provider, model_id);
     let headers = build_auth_headers(provider, &api_key);
     let body = build_chat_payload(
         &provider.protocol,
@@ -105,9 +105,8 @@ fn execute_provider_chat(
     })?;
 
     if !(200..300).contains(&reply.status) {
-        let api_msg = extract_error_message(&reply.body).unwrap_or_else(|| {
-            crate::guard::redact_secrets_in_text(&truncate_str(reply.body.trim(), 160))
-        });
+        let api_msg = extract_error_message(&reply.body)
+            .unwrap_or_else(|| redact_then_truncate(reply.body.trim(), 160));
         return Err(CallFailure {
             http_status: reply.status,
             is_timeout_or_network: false,
@@ -535,10 +534,7 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
                                 latency_ms: reply.latency_ms,
                                 resolved_url: display_url,
                                 model_id: chosen_model,
-                                reply_preview: crate::guard::redact_secrets_in_text(&truncate_str(
-                                    preview.trim(),
-                                    40,
-                                )),
+                                reply_preview: redact_then_truncate(preview.trim(), 40),
                                 diagnostic_hint: format!(
                                     "HTTP {} · {} ms · 连通正常",
                                     reply.status, reply.latency_ms
@@ -566,16 +562,12 @@ pub fn test_provider_model(provider: &LlmProviderConfig, model_id: Option<&str>)
                         model_id: chosen_model,
                         reply_preview: String::new(),
                         diagnostic_hint: "接口返回非 JSON 内容（可能为网关登录页或错误路径），请检查 Base URL。".into(),
-                        error: Some(crate::guard::redact_secrets_in_text(&truncate_str(
-                            reply.body.trim(),
-                            120,
-                        ))),
+                        error: Some(redact_then_truncate(reply.body.trim(), 120)),
                     },
                 }
             } else {
-                let err_msg = extract_error_message(&reply.body).unwrap_or_else(|| {
-                    crate::guard::redact_secrets_in_text(&truncate_str(reply.body.trim(), 140))
-                });
+                let err_msg = extract_error_message(&reply.body)
+                    .unwrap_or_else(|| redact_then_truncate(reply.body.trim(), 140));
                 LlmTestResult {
                     ok: false,
                     http_status: reply.status,

@@ -440,7 +440,8 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
 
         if spec.command_mode == Some("pnpm_prune") {
             let store_dir = match resolve_confined_cache_dir(&canon_home, "Library/pnpm/store") {
-                Ok(opt) => opt,
+                Ok(Some(p)) => p,
+                Ok(None) => continue,
                 Err(_) => {
                     skipped.push(format!("{}（安全围栏拦截）", spec.name));
                     continue;
@@ -450,15 +451,41 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
                 cleaned_ids.push(spec.id.into());
                 continue;
             }
-            let before = store_dir.as_deref().map(|p| dir_size(p).0).unwrap_or(0);
-            let output = Command::new("pnpm").args(["store", "prune"]).output();
-            match output {
-                Ok(out) if out.status.success() => {
-                    let after = store_dir.as_deref().map(|p| dir_size(p).0).unwrap_or(0);
-                    freed_bytes += before.saturating_sub(after);
-                    cleaned_ids.push(spec.id.into());
+            let before = dir_size(&store_dir).0;
+            let mut cmd = Command::new("pnpm");
+            cmd.arg("--store-dir")
+                .arg(&store_dir)
+                .args(["store", "prune"])
+                .current_dir(&store_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            crate::system::clear_proxy_env(&mut cmd);
+            let ok = match cmd.spawn() {
+                Ok(mut child) => {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(st)) => break st.success(),
+                            Ok(None) if std::time::Instant::now() < deadline => {
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                            }
+                            _ => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break false;
+                            }
+                        }
+                    }
                 }
-                _ => skipped.push(format!("{}（pnpm 命令不可用或执行失败）", spec.name)),
+                Err(_) => false,
+            };
+            if ok {
+                let after = dir_size(&store_dir).0;
+                freed_bytes += before.saturating_sub(after);
+                cleaned_ids.push(spec.id.into());
+            } else {
+                skipped.push(format!("{}（pnpm 命令不可用或执行失败）", spec.name));
             }
             continue;
         }

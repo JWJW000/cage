@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -555,13 +555,8 @@ pub(super) fn query_sqlite_readonly_json(db_path: &Path, sql: &str) -> std::resu
         return Err("拒绝读取含符号链接旁路文件的 SQLite 数据库".into());
     }
 
-    let mut child = Command::new("/usr/bin/sqlite3")
-        .arg("-cmd")
-        .arg(".timeout 2000")
-        .arg("-readonly")
-        .arg("-json")
-        .arg(db_path)
-        .arg(sql)
+    let mut cmd = crate::cost::build_hardened_sqlite_readonly_cmd(db_path, sql)?;
+    let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

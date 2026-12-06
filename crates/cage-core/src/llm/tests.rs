@@ -401,4 +401,32 @@ fn phase13_import_identity_port_distinction_validation_and_gemini_thought_filter
 
     let body = chat::build_chat_payload("anthropic", "claude-sonnet-4", "sys", "usr", 0.2, u32::MAX, "high");
     assert_eq!(body["max_tokens"], u32::MAX);
+
+    let fake_key = format!("{}AbCdEfGhIjKlMnOpQrStUvWxYz1234567890", "sk-proj-");
+    let preview = http::redact_then_truncate(&format!("invalid api key: {fake_key}"), 32);
+    assert!(
+        !preview.contains("AbCdEfGhIjKl"),
+        "redact_then_truncate must redact BEFORE truncating below DLP threshold: {preview}"
+    );
+
+    let dir = std::env::temp_dir().join(format!("cage_llm_p17_imp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let claude_json = dir.join("settings.json");
+    let fallback_key = format!("{}FallbackKey1234567890abcdef", "sk-ant-api03-");
+    std::fs::write(
+        &claude_json,
+        serde_json::json!({
+            "env": {
+                "ANTHROPIC_AUTH_TOKEN": "   ",
+                "ANTHROPIC_API_KEY": fallback_key
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let entries = importers::read_claude_settings(&claude_json).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].provider.api_key, fallback_key);
+    let _ = std::fs::remove_dir_all(&dir);
 }

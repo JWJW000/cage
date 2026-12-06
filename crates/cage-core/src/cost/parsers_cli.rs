@@ -882,20 +882,23 @@ fn run_bounded_command_stdout(
     run_bounded_command(cmd, timeout, max_bytes, false, true)
 }
 
-pub(crate) fn run_sqlite_json_checked(db_path: &Path, sql: &str) -> Option<Vec<Value>> {
-    let meta = std::fs::symlink_metadata(db_path).ok()?;
+pub(crate) fn build_hardened_sqlite_readonly_cmd(
+    db_path: &Path,
+    sql: &str,
+) -> std::result::Result<Command, String> {
+    let meta = std::fs::symlink_metadata(db_path)
+        .map_err(|_| "SQLite 数据库不存在或不可访问".to_string())?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return None;
+        return Err("拒绝读取符号链接或非常规 SQLite 数据库".into());
     }
-    // Canonicalize OS alias prefixes (`/var` -> `/private/var`, `/tmp` -> `/private/tmp`)
-    // after verifying the leaf itself is a non-symlink regular file so `-nofollow` works
-    // reliably on macOS while still blocking leaf symlinks in SQLite's open path.
-    let canon_db = std::fs::canonicalize(db_path).ok()?;
-    let canon_meta = std::fs::symlink_metadata(&canon_db).ok()?;
+    let canon_db = std::fs::canonicalize(db_path)
+        .map_err(|_| "无法解析 SQLite 数据库路径".to_string())?;
+    let canon_meta = std::fs::symlink_metadata(&canon_db)
+        .map_err(|_| "SQLite 数据库不存在或不可访问".to_string())?;
     if canon_meta.file_type().is_symlink() || !canon_meta.file_type().is_file() {
-        return None;
+        return Err("拒绝读取符号链接或非常规 SQLite 数据库".into());
     }
-    let bin = find_sqlite3_bin()?;
+    let bin = find_sqlite3_bin().ok_or_else(|| "未找到 sqlite3 可执行文件".to_string())?;
     let flags = sqlite_supported_flags(bin);
     let mut cmd = Command::new(bin);
     if flags.noinit {
@@ -919,6 +922,11 @@ pub(crate) fn run_sqlite_json_checked(db_path: &Path, sql: &str) -> Option<Vec<V
         .arg("--")
         .arg(&canon_db)
         .arg(sql);
+    Ok(cmd)
+}
+
+pub(crate) fn run_sqlite_json_checked(db_path: &Path, sql: &str) -> Option<Vec<Value>> {
+    let mut cmd = build_hardened_sqlite_readonly_cmd(db_path, sql).ok()?;
 
     let stdout = run_bounded_command_stdout(&mut cmd, Duration::from_secs(5), MAX_COST_JSON_BYTES)?;
     let text = String::from_utf8_lossy(&stdout);

@@ -893,3 +893,72 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase17_strict_seatbelt_blocks_git_commondir_worktrees_and_modules_persistence() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sb_p17_commondir_{}_{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let ws = base.join("repo");
+        let ext_common = base.join("ext_common");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        fs::create_dir_all(ws.join(".git/worktrees/w1")).unwrap();
+        fs::create_dir_all(ws.join(".git/modules/m1")).unwrap();
+        fs::create_dir_all(ext_common.join("hooks")).unwrap();
+        fs::write(ws.join(".git/commondir"), "../../ext_common\n").unwrap();
+
+        let fake_home = base.join("home");
+        fs::create_dir_all(&fake_home).unwrap();
+        let preview = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &[],
+                extra_denied_write_paths: &[],
+            },
+        );
+        let sbpl = preview.seatbelt_sbpl;
+        assert!(sbpl.contains(".git/commondir"), "SBPL must deny .git/commondir");
+        assert!(sbpl.contains(".git/worktrees"), "SBPL must deny .git/worktrees");
+        assert!(sbpl.contains(".git/modules"), "SBPL must deny .git/modules");
+        assert!(
+            sbpl.contains("ext_common/hooks") && sbpl.contains("ext_common/config"),
+            "SBPL must also protect resolved existing .git/commondir target: {sbpl}"
+        );
+
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").exists() {
+            let sb_file = base.join("p17.sb");
+            fs::write(&sb_file, &sbpl).unwrap();
+            for target in [
+                ws.join(".git/commondir"),
+                ws.join(".git/worktrees/w1/config"),
+                ws.join(".git/modules/m1/config"),
+            ] {
+                let out = std::process::Command::new("/usr/bin/sandbox-exec")
+                    .args([
+                        "-f",
+                        sb_file.to_str().unwrap(),
+                        "/bin/sh",
+                        "-c",
+                        &format!("echo pwn > '{}'", target.display()),
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    !out.status.success(),
+                    "Seatbelt must kernel-deny writing {}",
+                    target.display()
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

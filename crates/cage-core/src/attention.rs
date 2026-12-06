@@ -1021,7 +1021,6 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].id, "keep-me-unacked");
 
-        // Phase 13: Rotation compacts corrupt bloat even when valid event count <= KEEP_ATTENTION_EVENTS
         let bloat_path = dir.join("bloat.jsonl");
         let mut f = OpenOptions::new()
             .create(true)

@@ -2380,7 +2380,6 @@ mod tests {
 
         #[cfg(unix)]
         {
-            // Named pipe (FIFO) must be rejected by both validator and write_private_export_file without blocking
             let fifo = base.join("pipe.md");
             let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
             let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };

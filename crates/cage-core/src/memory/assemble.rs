@@ -226,7 +226,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         .collect();
     let conflicts = detect_cross_doc_conflicts(&mut facts, &truth.package_managers, &archive_source_ids);
 
-    // Graphify-style deterministic code structure, clustering & God Node analysis (on detail inspect)
     let mut architecture = if !summary_only && include_architecture && !is_global {
         truth
             .root
@@ -236,7 +235,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         None
     };
 
-    // Symbol-level grounding BEFORE normal_budget truncation so hallucinated facts aren't dropped first.
     if !is_global {
         if let Some(root) = truth.root.as_deref() {
             verify_fact_code_symbols(&mut facts, root);

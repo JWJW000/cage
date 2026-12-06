@@ -807,6 +807,7 @@ pub(crate) fn install_agent_hook_in(
             )));
         }
     }
+    let mut existing_raw: Option<String> = None;
     let mut root: Value = if spec.path.exists() {
         let text = crate::system::read_file_capped_nofollow(&spec.path, 4 * 1024 * 1024)
             .ok_or_else(|| {
@@ -815,11 +816,13 @@ pub(crate) fn install_agent_hook_in(
                     spec.path.display()
                 ))
             })?;
-        if text.trim().is_empty() {
+        let parsed = if text.trim().is_empty() {
             json!({})
         } else {
             serde_json::from_str(&text)?
-        }
+        };
+        existing_raw = Some(text);
+        parsed
     } else {
         json!({})
     };
@@ -879,17 +882,10 @@ pub(crate) fn install_agent_hook_in(
         }
     }
 
-    let backup_path = if spec.path.exists() {
+    let backup_path = if let Some(raw) = existing_raw.as_deref() {
         let stamp = Utc::now().format("%Y%m%d%H%M%S");
         let bak_dir = home.join(".config").join("cage").join("backups");
         let bak = bak_dir.join(format!("{agent_id}-hooks.{stamp}.bak"));
-        let raw = crate::system::read_file_capped_nofollow(&spec.path, 4 * 1024 * 1024)
-            .ok_or_else(|| {
-                CageError::SafetyBlocked(format!(
-                    "拒绝备份符号链接或异常 Agent 配置文件：{}",
-                    spec.path.display()
-                ))
-            })?;
         crate::config::write_private_atomic_file(&bak, raw.as_bytes())?;
         Some(bak.display().to_string())
     } else {

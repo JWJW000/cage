@@ -515,22 +515,19 @@ fn is_genuine_git_root(dir: &Path) -> bool {
     false
 }
 
-/// Collect enclosing directories containing `.cage.toml` files from outermost
-/// (repository root) to innermost (`cwd`). Ignores fake empty `.git` dirs and walks past
-/// submodule `.git` pointers so nested `.git` cannot shadow an enclosing repository's policy.
 fn collect_policy_roots_outermost_first(cwd: &Path) -> Vec<PathBuf> {
     let mut cur = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     if cur.is_file() {
         cur.pop();
     }
-    let mut found_innermost_first = Vec::new();
+    let mut visited: Vec<(PathBuf, bool, bool)> = Vec::new();
     let mut saw_git_root = false;
     let mut extra_levels_after_git = 0usize;
     for _ in 0..64 {
-        if dir_has_policy_entry(&cur) {
-            found_innermost_first.push(cur.clone());
-        }
-        if is_genuine_git_root(&cur) {
+        let has_policy = dir_has_policy_entry(&cur);
+        let is_git = is_genuine_git_root(&cur);
+        visited.push((cur.clone(), has_policy, is_git));
+        if is_git {
             if saw_git_root {
                 break;
             }
@@ -545,17 +542,14 @@ fn collect_policy_roots_outermost_first(cwd: &Path) -> Vec<PathBuf> {
             break;
         }
     }
-    // Keep only directories at or below the outermost enclosing genuine git root (when any exists)
-    // so an unrelated sibling/parent repo never leaks into a separate git repo, while fake `mkdir .git`
-    // and submodules inside a monorepo still inherit the monorepo root's `.cage.toml`.
-    if let Some(outer_git_idx) = found_innermost_first
-        .iter()
-        .rposition(|d| is_genuine_git_root(d))
-    {
-        found_innermost_first.truncate(outer_git_idx + 1);
+    if let Some(outer_git_idx) = visited.iter().rposition(|(_, _, is_git)| *is_git) {
+        visited.truncate(outer_git_idx + 1);
     }
-    found_innermost_first.reverse();
-    found_innermost_first
+    visited
+        .into_iter()
+        .filter_map(|(dir, has_policy, _)| has_policy.then_some(dir))
+        .rev()
+        .collect()
 }
 
 /// Walk up from `cwd` (canonicalized, up to 64 parent levels) to locate the primary enclosing

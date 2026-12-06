@@ -5,7 +5,7 @@ use super::budget::{
 use super::dlp::redact_secrets_in_text;
 use super::files::{
     check_repo_allowed_mcp, check_target_repo_protected_write, evaluate_file_access_with_cfg,
-    mcp_server_tool_candidates,
+    mcp_server_tool_candidates, MCP_SERVER_KEYS,
 };
 use super::rules::{
     evaluate_command_with_ctx, evaluate_secret_dlp_with_cfg, normalize_shell_words,
@@ -427,9 +427,7 @@ pub(super) fn evaluate_hook_rules_core(
         let input = parsed_string_input.as_ref().unwrap_or(raw_input);
 
         let is_explicit_mcp_event = effective_event_name.eq_ignore_ascii_case("beforeMCPExecution")
-            || ["server", "server_name", "mcp_server", "mcpServer"]
-                .iter()
-                .any(|k| payload.get(*k).is_some())
+            || MCP_SERVER_KEYS.iter().any(|k| payload.get(*k).is_some())
             || tool_name.starts_with("mcp__")
             || tool_name.starts_with("mcp_")
             || tool_name.eq_ignore_ascii_case("use_mcp_tool")
@@ -474,6 +472,7 @@ pub(super) fn evaluate_hook_rules_core(
                 }
             }
 
+            let mut dlp_cached: Option<(GuardVerdict, String)> = None;
             if mcp_verdict.is_none() && !candidates.is_empty() {
                 let repo_rules: &[String] = repo_policy
                     .as_ref()
@@ -541,12 +540,11 @@ pub(super) fn evaluate_hook_rules_core(
                                     truncate_excerpt(&target, 120),
                                 ));
                             } else {
-                                // Run deterministic DLP BEFORE prompting for interactive approval so
-                                // secret exfiltration is blocked outright without prompting.
                                 let dlp_pre = evaluate_mcp_tool_args_with_dlp(eff, input, cfg);
                                 if dlp_pre.0.decision == GuardDecision::Block {
                                     mcp_verdict = Some(dlp_pre);
                                 } else {
+                                    dlp_cached = Some(dlp_pre);
                                     let approved = if cfg.interactive_approval {
                                         let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
                                         let now = Utc::now();
@@ -614,7 +612,7 @@ pub(super) fn evaluate_hook_rules_core(
             if let Some(b) = mcp_verdict.as_ref().filter(|(v, _)| v.decision == GuardDecision::Block) {
                 b.clone()
             } else {
-                let dlp = evaluate_mcp_tool_args_with_dlp(eff, input, cfg);
+                let dlp = dlp_cached.unwrap_or_else(|| evaluate_mcp_tool_args_with_dlp(eff, input, cfg));
                 if dlp.0.decision == GuardDecision::Block {
                     dlp
                 } else if let Some(w) = mcp_verdict {
@@ -624,7 +622,7 @@ pub(super) fn evaluate_hook_rules_core(
                 }
             }
         } else {
-        match tool_name {
+            match tool_name {
             "Bash" | "bash" | "shell" | "run_command" | "run_shell_command" => {
                 let cmd = input
                     .get("command")

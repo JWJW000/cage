@@ -333,7 +333,6 @@
 
     #[test]
     fn phase13_jsonrpc_strict_validation_utf8_and_typed_tool_args() {
-        // 1. Missing jsonrpc / non-2.0 / non-string method / invalid id / non-object params return -32600
         assert_eq!(
             handle_jsonrpc_message(&json!({"id": 1, "method": "ping"})).unwrap()["error"]["code"],
             -32600
@@ -351,7 +350,6 @@
             -32600
         );
 
-        // 2. tools/call unknown tool and non-object arguments return -32602 Invalid params
         assert_eq!(
             handle_jsonrpc_message(&json!({
                 "jsonrpc": "2.0",
@@ -373,7 +371,6 @@
             -32602
         );
 
-        // 3. Invalid UTF-8 in both NDJSON and Content-Length framing returns -32700 Parse error
         let mut out_nd = Vec::new();
         serve_reader_writer(&mut io::Cursor::new(b"\xff\xfe\n".as_slice()), &mut out_nd).unwrap();
         assert!(String::from_utf8(out_nd).unwrap().contains("-32700"));
@@ -384,7 +381,6 @@
         serve_reader_writer(&mut io::Cursor::new(cl_bytes), &mut out_cl).unwrap();
         assert!(String::from_utf8(out_cl).unwrap().contains("-32700"));
 
-        // 4. Mistyped target_ids in sync_project_rules and optional_str fields reject instead of silent wildcard
         assert!(execute_tool(
             "sync_project_rules",
             &json!({"project_path": "/tmp", "target_ids": "claude", "dry_run": true})

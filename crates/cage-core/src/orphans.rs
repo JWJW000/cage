@@ -1012,7 +1012,6 @@ mod tests {
             ),
             None
         );
-        // Phase 13: parent directory named `my-mcp-server` or `fastmcp` must NOT match unrelated script
         assert_eq!(
             is_orphan_process_candidate(
                 41009,
@@ -1031,7 +1030,6 @@ mod tests {
             ),
             None
         );
-        // Authentic scoped MCP server under node_modules must still match
         assert_eq!(
             is_orphan_process_candidate(
                 41011,

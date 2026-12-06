@@ -430,23 +430,7 @@ pub(crate) fn ensure_writable_memory_path_confined(
             if let Some(home) = dirs::home_dir() {
                 let claude_projects = home.join(".claude").join("projects");
                 if let Ok(canon_cp) = fs::canonicalize(&claude_projects) {
-                    let raw_str = proj_pb.display().to_string();
-                    let canon_str = c.display().to_string();
-                    let encode = |s: &str, full: bool| -> String {
-                        let base = s.trim_end_matches('/');
-                        if full {
-                            base.replace(['/', '_', '.', ' '], "-")
-                        } else {
-                            base.replace(['/', '_'], "-")
-                        }
-                    };
-                    let candidates = [
-                        encode(&raw_str, false),
-                        encode(&raw_str, true),
-                        encode(&canon_str, false),
-                        encode(&canon_str, true),
-                    ];
-                    for name in candidates {
+                    for name in crate::memory::claude_project_dir_candidates(&proj_pb, &c) {
                         let mem_dir = claude_projects.join(&name).join("memory");
                         if let Ok(cm) = fs::canonicalize(&mem_dir) {
                             if cm.starts_with(&canon_cp) && !allowed_roots.contains(&cm) {

@@ -337,7 +337,6 @@ fn phase10b_env_allowlist_and_url_credential_redaction() {
 
 #[test]
 fn phase13_import_identity_port_distinction_validation_and_gemini_thought_filter() {
-    // 1. Ollama (11434) and LM Studio (1234) on 127.0.0.1 must NOT collide as same provider
     let ollama = LlmProviderConfig {
         id: "ollama".into(),
         name: "Ollama".into(),
@@ -357,7 +356,6 @@ fn phase13_import_identity_port_distinction_validation_and_gemini_thought_filter
         "distinct localhost ports must not deduplicate as same provider"
     );
 
-    // 2. validate_import_entry marks forbidden env refs and non-http URLs with skip_reason
     let mut bad_env = import::RawImportEntry {
         ref_id: "bad-env".into(),
         from: "codex".into(),
@@ -386,7 +384,6 @@ fn phase13_import_identity_port_distinction_validation_and_gemini_thought_filter
     import::validate_import_entry(&mut bad_url);
     assert!(bad_url.skip_reason.is_some());
 
-    // 3. Gemini 2.5 thought parts are skipped in favor of visible output text
     let gemini_val = serde_json::json!({
         "candidates": [{
             "content": {
@@ -402,7 +399,6 @@ fn phase13_import_identity_port_distinction_validation_and_gemini_thought_filter
         Some("{\"answer\":\"ok\"}")
     );
 
-    // 4. Anthropic thinking budget uses saturating_add without overflow on u32::MAX
     let body = chat::build_chat_payload("anthropic", "claude-sonnet-4", "sys", "usr", 0.2, u32::MAX, "high");
     assert_eq!(body["max_tokens"], u32::MAX);
 }

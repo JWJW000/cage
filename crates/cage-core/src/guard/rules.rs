@@ -1027,7 +1027,6 @@ fn matches_structural_guard_tamper(cmd: &str) -> bool {
             continue;
         }
 
-        // Block `git config` mutating hook/fsmonitor/filter execution vectors
         let is_git_config_tamper = tokens
             .iter()
             .any(|t| t.rsplit('/').next().unwrap_or(t).eq_ignore_ascii_case("git"))

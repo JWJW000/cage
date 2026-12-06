@@ -16,30 +16,50 @@ use std::io::{self, BufRead, Read, Write};
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 pub(crate) const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
+enum ReadFrameError {
+    Io(io::Error),
+    TooLarge(String),
+    InvalidUtf8,
+}
+
+fn read_bounded_frame_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> std::result::Result<Option<String>, ReadFrameError> {
+    let mut buf: Vec<u8> = Vec::new();
+    let cap = max_bytes.saturating_add(1) as u64;
+    let n = reader
+        .take(cap)
+        .read_until(b'\n', &mut buf)
+        .map_err(ReadFrameError::Io)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(ReadFrameError::TooLarge(format!(
+            "MCP frame line exceeds {max_bytes} byte limit"
+        )));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| ReadFrameError::InvalidUtf8)
+}
+
 /// Read a single newline-terminated line while bounding memory to `max_bytes` so a hostile
 /// peer omitting `\n` cannot trigger an unbounded heap allocation (OOM DoS).
 pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<Option<String>> {
-    let mut buf: Vec<u8> = Vec::new();
-    let cap = max_bytes.saturating_add(1) as u64;
-    let n = reader.take(cap).read_until(b'\n', &mut buf)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("MCP frame line exceeds {max_bytes} byte limit"),
-        ));
-    }
-    String::from_utf8(buf).map(Some).map_err(|_| {
-        io::Error::new(
+    match read_bounded_frame_line(reader, max_bytes) {
+        Ok(line) => Ok(line),
+        Err(ReadFrameError::Io(e)) => Err(e),
+        Err(ReadFrameError::TooLarge(msg)) => Err(io::Error::new(io::ErrorKind::InvalidData, msg)),
+        Err(ReadFrameError::InvalidUtf8) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Parse error: invalid UTF-8 in MCP frame",
-        )
-    })
+        )),
+    }
 }
 
 /// Run the Cage local stdio MCP server until EOF on stdin.
@@ -62,24 +82,24 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
     mut handler: F,
 ) -> Result<()> {
     loop {
-        let line = match read_bounded_line(reader, MAX_MCP_FRAME_BYTES) {
+        let line = match read_bounded_frame_line(reader, MAX_MCP_FRAME_BYTES) {
             Ok(Some(l)) => l,
             Ok(None) => break,
-            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                let msg = err.to_string();
-                let code = if msg.starts_with("Parse error:") {
-                    -32700
-                } else {
-                    -32600
-                };
-                let resp = jsonrpc_error(Value::Null, code, &msg);
+            Err(ReadFrameError::InvalidUtf8) => {
+                let resp = jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    "Parse error: invalid UTF-8 in MCP frame",
+                );
                 write_framed_json(writer, &resp, false)?;
-                if code == -32700 {
-                    continue;
-                }
+                continue;
+            }
+            Err(ReadFrameError::TooLarge(msg)) => {
+                let resp = jsonrpc_error(Value::Null, -32600, &msg);
+                write_framed_json(writer, &resp, false)?;
                 break;
             }
-            Err(err) => return Err(err.into()),
+            Err(ReadFrameError::Io(err)) => return Err(err.into()),
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -302,38 +322,6 @@ fn is_valid_jsonrpc_id(val: &Value) -> bool {
     matches!(val, Value::Null | Value::String(_) | Value::Number(_))
 }
 
-fn is_known_mcp_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "list_projects"
-            | "get_architecture_map"
-            | "get_god_nodes"
-            | "trace_impact"
-            | "query_project_memory"
-            | "verify_project_memory"
-            | "analyze_git_diff_impact"
-            | "get_worktree_collisions"
-            | "search_past_sessions"
-            | "list_checkpoints"
-            | "get_tool_trace_summary"
-            | "analyze_context_diet"
-            | "get_repo_policy"
-            | "create_checkpoint"
-            | "diff_checkpoint"
-            | "run_pre_commit_gate"
-            | "get_session_handoff"
-            | "refresh_project_memory"
-            | "edit_project_memory_line"
-            | "remove_project_memory_line"
-            | "batch_fix_project_memory"
-            | "resolve_memory_conflict"
-            | "promote_project_memory"
-            | "curate_memory_candidates"
-            | "sync_project_rules"
-            | "manage_memory_state_and_undo"
-    )
-}
-
 fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
     let raw_id = req.get("id");
     let valid_id = match raw_id {
@@ -423,13 +411,6 @@ fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
                     "Invalid params: missing or non-string tool name",
                 ));
             };
-            if !is_known_mcp_tool(name) {
-                return Some(jsonrpc_error(
-                    id,
-                    -32602,
-                    &format!("Invalid params: unknown tool '{name}'"),
-                ));
-            }
             let args = match params.get("arguments") {
                 None | Some(Value::Null) => json!({}),
                 Some(v) if v.is_object() => v.clone(),
@@ -441,7 +422,14 @@ fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
                     ));
                 }
             };
-            match execute_tool(name, &args) {
+            let Some(tool_result) = dispatch_tool(name, &args) else {
+                return Some(jsonrpc_error(
+                    id,
+                    -32602,
+                    &format!("Invalid params: unknown tool '{name}'"),
+                ));
+            };
+            match tool_result {
                 Ok(text) => {
                     let safe_text = redact_secrets_in_text(&text);
                     Some(jsonrpc_ok(
@@ -514,7 +502,7 @@ pub(super) fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| CageError::Command(format!("Missing required string argument: {key}")))
 }
 
-pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
+fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
     match name {
         "list_projects"
         | "get_architecture_map"
@@ -524,7 +512,7 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
         | "verify_project_memory"
         | "analyze_git_diff_impact"
         | "get_worktree_collisions"
-        | "search_past_sessions" => dispatch_read::execute(name, args),
+        | "search_past_sessions" => Some(dispatch_read::execute(name, args)),
         "list_checkpoints"
         | "get_tool_trace_summary"
         | "analyze_context_diet"
@@ -532,7 +520,7 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
         | "create_checkpoint"
         | "diff_checkpoint"
         | "run_pre_commit_gate"
-        | "get_session_handoff" => dispatch_ops::execute(name, args),
+        | "get_session_handoff" => Some(dispatch_ops::execute(name, args)),
         "refresh_project_memory"
         | "edit_project_memory_line"
         | "remove_project_memory_line"
@@ -541,7 +529,12 @@ pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
         | "promote_project_memory"
         | "curate_memory_candidates"
         | "sync_project_rules"
-        | "manage_memory_state_and_undo" => dispatch_memory::execute(name, args),
-        other => Err(CageError::NotFound(format!("Unknown MCP tool: {other}"))),
+        | "manage_memory_state_and_undo" => Some(dispatch_memory::execute(name, args)),
+        _ => None,
     }
+}
+
+pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
+    dispatch_tool(name, args)
+        .unwrap_or_else(|| Err(CageError::NotFound(format!("Unknown MCP tool: {name}"))))
 }

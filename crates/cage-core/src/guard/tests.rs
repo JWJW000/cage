@@ -2555,7 +2555,6 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
     fs::create_dir_all(fake_home.join(".ssh")).unwrap();
     fs::create_dir_all(fake_home.join(".claude/projects")).unwrap();
 
-    // 1. Dangling symlink to non-existent sensitive target MUST be blocked by CAGE-005 / CAGE-009
     #[cfg(unix)]
     {
         let dangling_ssh = ws.join("notes.txt");
@@ -2578,7 +2577,6 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
         assert_eq!(v_hook.decision, GuardDecision::Block, "dangling symlink to .claude/settings.local.json must block");
         assert_eq!(v_hook.rule_id.as_deref(), Some("CAGE-009"));
 
-        // 2. apply_patch `symlink/..` MUST NOT collapse lexically before canonicalization
         let sub_link = ws.join("sub");
         std::os::unix::fs::symlink(fake_home.join(".claude/projects"), &sub_link).unwrap();
         let patch_trav = "*** Begin Patch\n*** Update File: sub/../settings.json\n@@\n+{\"hooks\":{}}\n*** End Patch\n";
@@ -2593,7 +2591,6 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
         assert_eq!(v_patch.rule_id.as_deref(), Some("CAGE-009"));
     }
 
-    // 2b. apply_patch `+++ ` added line inside `*** Update File:` hunk must NOT bypass DLP
     let fake_ant = format!("{}{}", "sk-ant-api03-", "ApplyPatchPlusPlusBypass1234567890");
     let patch_plus = format!(
         "*** Begin Patch\n*** Update File: src/app.rs\n@@\n+++ const K: &str = \"{fake_ant}\";\n*** End Patch\n"
@@ -2607,7 +2604,6 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
     assert_eq!(v_plus.decision, GuardDecision::Block);
     assert_eq!(v_plus.rule_id.as_deref(), Some("CAGE-010"));
 
-    // 3. Zero-obfuscation command bypasses (CAGE-009, CAGE-005, CAGE-001, CAGE-006, CAGE-007, CAGE-008)
     for blocked_cmd in [
         "mv ~/.config/cage ~/.config/cage.bak",
         "cp -r ~/.config/cage /tmp/x",
@@ -2652,7 +2648,6 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
         GuardDecision::Warn
     );
 
-    // CAGE-008 shell override = Block must block `cat .env` while allowing `cat .env.example`
     let mut cfg_env_block = CageConfig::default();
     cfg_env_block
         .rule_overrides
@@ -2667,7 +2662,6 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
         GuardDecision::Allow
     );
 
-    // 4. DLP PEM overlap-priority eviction MUST NOT leak enclosing PEM body when inner AKIA appears
     let pem_hdr = format!("-----BEGIN {}-----", "RSA PRIVATE KEY");
     let pem_ftr = format!("-----END {}-----", "RSA PRIVATE KEY");
     let body_prefix = "MIIEowIBAAKCAQEA1234567890abcdef";
@@ -2679,18 +2673,15 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
     assert!(!red_pem.contains(body_suffix), "PEM suffix leaked: {red_pem}");
     assert!(!red_pem.contains(&inner_akia), "inner AKIA leaked: {red_pem}");
 
-    // Encrypted PEM with Proc-Type / DEK-Info headers redacts body
     let enc_body = "QWERTYUIOPASDFGHJKLZXCVBNM123456";
     let enc_pem = format!("{pem_hdr}\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0123456789ABCDEF\n{enc_body}");
     let red_enc = redact_secrets_in_text(&enc_pem);
     assert!(!red_enc.contains(enc_body), "encrypted PEM body leaked: {red_enc}");
 
-    // Short 4-7 char DB URI & 6-7 char PGPASSWORD caught while benign `pass` stays clean
     assert!(!scan_secret_dlp_hits("postgres://admin:k9!Qz@prod.db/app").is_empty()); // cage-allow-secret
     assert!(scan_secret_dlp_hits("postgres://admin:pass@localhost/app").is_empty());
     assert!(!scan_secret_dlp_hits("PGPASSWORD=x9!kQ2 psql").is_empty()); // cage-allow-secret
 
-    // 5. PermissionRequest `approve:` MCP rule MUST still block on DLP secret; Cursor beforeMCPExecution & Gemini underscored server
     let cfg_mcp = CageConfig {
         mcp_tool_rules: vec![
             "approve:github::create_issue".into(),
@@ -2746,7 +2737,6 @@ fn guard_blocks_dangling_symlinks_apply_patch_traversal_command_bypasses_dlp_evi
             .unwrap();
     assert_eq!(eval_oc.verdict.decision, GuardDecision::Block);
 
-    // 6. guard/install.rs: birdcage non-match, co-located user hook preservation, Codex inline features table
     assert!(!super::install::is_cage_hook_command("/Users/me/birdcage/run.sh --mode hook"));
     assert!(super::install::is_cage_hook_command("'/opt/homebrew/bin/cage' guard hook"));
     assert!(super::install::is_cage_hook_command("cage hook PermissionRequest"));

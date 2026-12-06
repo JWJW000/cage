@@ -325,7 +325,6 @@ pub(crate) fn undo_memory_edit_checked_in(
         let pre_snapshots =
             validate_undo_entry_targets(bak_dir, &bak_dir_canon, &entry, force, true)?;
 
-        // Phase 2: Restore all files atomically with rollback if any later file fails.
         let mut restored_files = Vec::new();
         let mut rollback_log: Vec<(PathBuf, Option<String>)> = Vec::new();
         for rec in &entry.files {

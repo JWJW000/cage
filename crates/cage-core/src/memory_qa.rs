@@ -1302,7 +1302,6 @@ mod tests {
             .iter()
             .find(|c| c.heading.contains("Runtime"))
             .expect("runtime section chunk");
-        // Line 12 is `## Runtime`, line 13 is `Worker timeout is 45s.`
         assert_eq!(
             runtime_chunk.line_start, 12,
             "line_start drifted after CAGE:SYNC block: got {}",

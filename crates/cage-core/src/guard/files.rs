@@ -432,6 +432,9 @@ pub(super) fn check_target_repo_protected_write(
     check_repo_protected_write(raw_path, cwd, &target_root, &target_spec.protected_write_paths)
 }
 
+pub(super) const MCP_SERVER_KEYS: &[&str] =
+    &["server", "server_name", "mcp_server", "mcpServer", "serverName"];
+
 pub(super) fn extract_mcp_server_and_tool(
     tool_name: &str,
     payload: &Value,
@@ -483,7 +486,7 @@ pub(super) fn extract_mcp_server_and_tool(
         }
     }
     let mut srv: Option<String> = None;
-    for key in ["server", "server_name", "mcp_server", "serverName"] {
+    for key in MCP_SERVER_KEYS {
         if let Some(s) = input
             .get(key)
             .or_else(|| payload.get(key))
@@ -535,7 +538,7 @@ pub(super) fn mcp_server_tool_candidates(
         if let Some(rest) = tool_name.strip_prefix("mcp_") {
             // Explicit payload server key takes precedence; otherwise enumerate every `_` split
             // so underscored Gemini server names like `mcp_my_github_delete_repo` cannot bypass rules.
-            let has_explicit_srv = ["server", "server_name", "mcp_server", "mcpServer"]
+            let has_explicit_srv = MCP_SERVER_KEYS
                 .iter()
                 .any(|k| {
                     input

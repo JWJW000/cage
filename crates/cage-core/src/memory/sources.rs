@@ -260,6 +260,23 @@ pub(super) fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
     docs
 }
 
+pub(crate) fn claude_project_dir_candidates(raw_root: &Path, canon_root: &Path) -> Vec<String> {
+    let mut out = Vec::with_capacity(4);
+    for p in [raw_root, canon_root] {
+        let s = p.display().to_string();
+        let trimmed = s.trim_end_matches('/');
+        for cand in [
+            trimmed.replace(['/', ' ', '_'], "-"),
+            trimmed.replace(['/', '.', '_', ' '], "-"),
+        ] {
+            if !cand.is_empty() && !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn collect_claude_project_memory(
     home: &Path,
     root: &Path,
@@ -267,8 +284,8 @@ pub(super) fn collect_claude_project_memory(
     timeline: &mut Vec<MemoryTimelineEvent>,
     include_sessions: bool,
 ) {
-    let encoded = root.display().to_string().replace(['/', ' ', '_'], "-");
-    let encoded_full = root.display().to_string().replace(['/', '.', '_', ' '], "-");
+    let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let encoded_candidates = claude_project_dir_candidates(root, &canon_root);
     let projects_dir = home.join(".claude").join("projects");
     let Some(canon_projects_dir) =
         crate::system::confined_non_symlink_under(home, &projects_dir, true)
@@ -284,13 +301,8 @@ pub(super) fn collect_claude_project_memory(
         Ok(r) => r,
         Err(_) => return,
     };
-    let canon_root_str = fs::canonicalize(root)
-        .unwrap_or_else(|_| root.to_path_buf())
-        .display()
-        .to_string();
+    let canon_root_str = canon_root.display().to_string();
     let root_str = root.display().to_string();
-    let encoded_canon = canon_root_str.replace(['/', ' ', '_'], "-");
-    let encoded_canon_full = canon_root_str.replace(['/', '.', '_', ' '], "-");
 
     let mut exact_dirs = Vec::new();
     let mut suffix_dirs = Vec::new();
@@ -309,11 +321,7 @@ pub(super) fn collect_claude_project_memory(
             continue;
         }
         let dname = e.file_name().to_string_lossy().into_owned();
-        if dname == encoded
-            || dname == encoded_full
-            || dname == encoded_canon
-            || dname == encoded_canon_full
-        {
+        if encoded_candidates.iter().any(|cand| cand == &dname) {
             exact_dirs.push(pdir);
         } else if proj_name_lower.len() >= 3
             && dname

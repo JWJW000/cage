@@ -333,7 +333,6 @@ monthly_usd = 9999.0
         fs::create_dir_all(repo.join(".git")).unwrap();
         fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
 
-        // 1. Explicit `allowed_servers = []` must be enforced (deny-all) and round-trip via render_repo_policy_toml
         fs::write(
             repo.join(".cage.toml"),
             "[mcp]\nallowed_servers = []\ntool_rules = [\"allow:github::*\"]\n",
@@ -349,8 +348,6 @@ monthly_usd = 9999.0
             "rendered TOML lost empty enforced allowlist:\n{rendered}"
         );
 
-        // 2. Fake empty nested `.git` dir must NOT shadow root `.cage.toml`,
-        //    and nested `deny:`/`approve:` must override parent `allow:` without relaxing parent `deny:`
         fs::write(
             repo.join(".cage.toml"),
             "[mcp]\ntool_rules = [\"deny:github::delete_*\", \"allow:github::*\"]\n",
@@ -381,7 +378,6 @@ monthly_usd = 9999.0
             eff_nested.mcp_tool_rules
         );
 
-        // 3. Symlinked `.cage.toml` must be rejected
         #[cfg(unix)]
         {
             let sym_repo = base.join("sym_repo");
@@ -394,6 +390,21 @@ monthly_usd = 9999.0
                 "symlinked .cage.toml must be rejected"
             );
         }
+
+        // Parent directory `.cage.toml` outside a genuine git repo must NOT leak into that git repo
+        let outer_dir = base.join("outer_parent");
+        let inner_git_repo = outer_dir.join("standalone_repo");
+        fs::create_dir_all(inner_git_repo.join(".git/objects")).unwrap();
+        fs::write(inner_git_repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            outer_dir.join(".cage.toml"),
+            "[guard]\nblocked_command_patterns = [\"leaked_parent_rule\"]\n",
+        )
+        .unwrap();
+        assert!(
+            load_effective_policy_for_cwd(&inner_git_repo).is_none(),
+            "parent dir .cage.toml must not leak across a genuine git repo boundary"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

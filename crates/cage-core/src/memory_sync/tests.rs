@@ -348,7 +348,6 @@ fn phase13_blocks_forged_worktree_commondir_and_handles_nested_tilde_fence() {
         .status()
         .unwrap()
         .success());
-    // Attacker creates a fake linked gitdir with bidirectional backlink, plus forged commondir pointing at victim/.git
     fs::write(
         attacker.join(".git"),
         format!("gitdir: {}\n", fake_gitdir.display()),
@@ -372,7 +371,6 @@ fn phase13_blocks_forged_worktree_commondir_and_handles_nested_tilde_fence() {
     ));
     assert!(!victim.join(".git/hooks/pre-commit").exists());
 
-    // Nested ~~~ inside a ``` fence must not close the outer fence before the literal example marker
     let nested_fence_doc = "<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->\nold\n<!-- CAGE:SYNC:END -->\n\n## Custom\n```md\n~~~\nexample\n~~~\n<!-- CAGE:SYNC:END -->\n```\nKeep trailing!\n";
     let rendered = render_synced_target_content(Some(nested_fence_doc), "AGENTS.md", "new", false);
     assert!(

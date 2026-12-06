@@ -52,7 +52,7 @@ export function useDialogFocusTrap(
       (first ?? container).focus();
     }
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Tab" || !container) return;
+      if (e.defaultPrevented || e.key !== "Tab" || !container) return;
       const items = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
       if (items.length === 0) {
         e.preventDefault();

@@ -46,7 +46,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
       }
     };
     const onNav = (e: KeyboardEvent) => {
-      if (options.length === 0) return;
+      if (e.isComposing || e.keyCode === 229 || options.length === 0) return;
       const curIdx = Math.max(
         0,
         options.findIndex((o) => o.value === value)

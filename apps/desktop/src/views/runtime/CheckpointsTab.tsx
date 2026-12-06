@@ -403,7 +403,6 @@ export function CheckpointsTab({
                         const targetRepo = ckptRepo.trim();
                         if (!targetRepo || anyRestoreBusy) return;
                         const seq = ++restorePreviewSeqRef.current;
-                        setConfirmRestoreId(cp.id);
                         setRestorePreview(null);
                         setPreviewingRestoreId(cp.id);
                         try {
@@ -419,6 +418,7 @@ export function CheckpointsTab({
                             preview
                           ) {
                             setRestorePreview(preview);
+                            setConfirmRestoreId(cp.id);
                           }
                         } finally {
                           if (restorePreviewSeqRef.current === seq) {

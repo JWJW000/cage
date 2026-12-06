@@ -282,7 +282,7 @@ export function LlmLocalImportModal({
 
         <div className="modal-footer">
           <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <button className="btn ghost sm" disabled={scanningLocal} onClick={onRescan}>
+            <button className="btn ghost sm" disabled={scanningLocal || importingLocal} onClick={onRescan}>
               <RefreshCw size={12} className={scanningLocal ? "spin" : ""} /> 重新扫描
             </button>
           </div>

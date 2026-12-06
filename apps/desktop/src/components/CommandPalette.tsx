@@ -84,19 +84,6 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
             e.preventDefault();
             filtered[selected].run();
             onClose();
-          } else if (e.key === "Tab" && boxRef.current) {
-            const focusables = Array.from(
-              boxRef.current.querySelectorAll<HTMLElement>(
-                'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])'
-              )
-            );
-            if (focusables.length === 0) return;
-            const idx = focusables.indexOf(document.activeElement as HTMLElement);
-            e.preventDefault();
-            const nextIdx = e.shiftKey
-              ? (idx <= 0 ? focusables.length - 1 : idx - 1)
-              : (idx + 1) % focusables.length;
-            focusables[nextIdx]?.focus();
           }
         }}
       >

@@ -604,6 +604,7 @@ export function MemoryFactInspectorDrawer({
                 value={feedbackInput}
                 onChange={(e) => setFeedbackInput(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && feedbackInput.trim() && !draftingAi) {
                     e.preventDefault();
                     handleGuidedAiRevise(activeFact);

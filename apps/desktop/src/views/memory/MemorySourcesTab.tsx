@@ -128,6 +128,7 @@ export function MemorySourcesTab({
   const projectRef = useRef(detail.summary.path);
   projectRef.current = detail.summary.path;
   const harvestSeqRef = useRef(0);
+  const candidateSeqRef = useRef(0);
   const trustSeqRef = useRef(0);
   const trustLoadSeqRef = useRef(0);
   const scrubSeqRef = useRef(0);
@@ -137,6 +138,7 @@ export function MemorySourcesTab({
 
   useEffect(() => {
     harvestSeqRef.current += 1;
+    candidateSeqRef.current += 1;
     trustSeqRef.current += 1;
     trustLoadSeqRef.current += 1;
     scrubSeqRef.current += 1;
@@ -144,6 +146,7 @@ export function MemorySourcesTab({
     ruleSyncLoadSeqRef.current += 1;
     ruleSyncApplySeqRef.current += 1;
     setHarvestLoading(false);
+    setCandidateBusyId(null);
     setRepoTrustLoading(false);
     setScrubbingSecrets(false);
     setLoadingRuleSync(false);
@@ -239,11 +242,12 @@ export function MemorySourcesTab({
     alsoSync: boolean
   ) => {
     if (!onApproveCandidate || candidateBusyId || !line.trim()) return;
+    const seq = ++candidateSeqRef.current;
     const targetPath = detail.summary.path;
     setCandidateBusyId(id);
     try {
       const ok = await onApproveCandidate(id, candTargetDoc, line, alsoSync);
-      if (ok && projectRef.current === targetPath) {
+      if (ok && candidateSeqRef.current === seq && projectRef.current === targetPath) {
         setHarvestResult((prev) =>
           prev
             ? { ...prev, candidates: prev.candidates.filter((c) => c.id !== id) }
@@ -252,17 +256,18 @@ export function MemorySourcesTab({
         if (editingCandId === id) setEditingCandId(null);
       }
     } finally {
-      setCandidateBusyId(null);
+      if (candidateSeqRef.current === seq) setCandidateBusyId(null);
     }
   };
 
   const handleDismissCand = async (id: string) => {
     if (!onDismissCandidate || candidateBusyId) return;
+    const seq = ++candidateSeqRef.current;
     const targetPath = detail.summary.path;
     setCandidateBusyId(id);
     try {
       const ok = await onDismissCandidate(id);
-      if (ok && projectRef.current === targetPath) {
+      if (ok && candidateSeqRef.current === seq && projectRef.current === targetPath) {
         setHarvestResult((prev) =>
           prev
             ? { ...prev, candidates: prev.candidates.filter((c) => c.id !== id) }
@@ -270,7 +275,7 @@ export function MemorySourcesTab({
         );
       }
     } finally {
-      setCandidateBusyId(null);
+      if (candidateSeqRef.current === seq) setCandidateBusyId(null);
     }
   };
 

@@ -332,13 +332,14 @@ export function RuntimeProcessesSection({
                             <button
                               className="icon-btn"
                               title="重启容器"
-                              disabled={busyContainerId === c.id}
+                              disabled={busyContainerId !== null}
                               onClick={async () => {
+                                if (busyContainerId !== null) return;
                                 setBusyContainerId(c.id);
                                 try {
                                   await onDockerAction(c.id, "restart");
                                 } finally {
-                                  setBusyContainerId(null);
+                                  setBusyContainerId((prev) => (prev === c.id ? null : prev));
                                 }
                               }}
                             >
@@ -348,14 +349,15 @@ export function RuntimeProcessesSection({
                               <>
                                 <button
                                   className="btn danger sm"
-                                  disabled={busyContainerId === c.id}
+                                  disabled={busyContainerId !== null}
                                   onClick={async () => {
+                                    if (busyContainerId !== null) return;
                                     setBusyContainerId(c.id);
                                     setConfirmStopContainerId(null);
                                     try {
                                       await onDockerAction(c.id, "stop");
                                     } finally {
-                                      setBusyContainerId(null);
+                                      setBusyContainerId((prev) => (prev === c.id ? null : prev));
                                     }
                                   }}
                                 >
@@ -374,7 +376,7 @@ export function RuntimeProcessesSection({
                                 style={{ color: "var(--coral)" }}
                                 title="停止容器"
                                 aria-label={`停止容器 ${c.name}`}
-                                disabled={busyContainerId === c.id}
+                                disabled={busyContainerId !== null}
                                 onClick={() => setConfirmStopContainerId(c.id)}
                               >
                                 <Square size={12} />
@@ -386,13 +388,14 @@ export function RuntimeProcessesSection({
                             className="icon-btn"
                             style={{ color: "var(--emerald)" }}
                             title="启动容器"
-                            disabled={busyContainerId === c.id}
+                            disabled={busyContainerId !== null}
                             onClick={async () => {
+                              if (busyContainerId !== null) return;
                               setBusyContainerId(c.id);
                               try {
                                 await onDockerAction(c.id, "start");
                               } finally {
-                                setBusyContainerId(null);
+                                setBusyContainerId((prev) => (prev === c.id ? null : prev));
                               }
                             }}
                           >

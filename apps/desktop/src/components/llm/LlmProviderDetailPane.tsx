@@ -117,6 +117,32 @@ export function LlmProviderDetailPane({
   const [apiKeyDirty, setApiKeyDirty] = useState(false);
   const [clearSavedKey, setClearSavedKey] = useState(false);
   const [headersDraftOverride, setHeadersDraftOverride] = useState<HeaderDraftRow[] | null>(null);
+  const [tempDraftOverride, setTempDraftOverride] = useState<string | null>(null);
+  const [maxTokensDraftOverride, setMaxTokensDraftOverride] = useState<string | null>(null);
+
+  const commitTemperature = () => {
+    if (tempDraftOverride === null) return;
+    const v = parseFloat(tempDraftOverride);
+    setTempDraftOverride(null);
+    if (!Number.isNaN(v)) {
+      const clamped = Math.round(Math.max(0, Math.min(2, v)) * 100) / 100;
+      if (clamped !== hub.temperature) {
+        mutateHub((cur) => ({ ...cur, temperature: clamped }));
+      }
+    }
+  };
+
+  const commitMaxTokens = () => {
+    if (maxTokensDraftOverride === null) return;
+    const v = parseInt(maxTokensDraftOverride, 10);
+    setMaxTokensDraftOverride(null);
+    if (!Number.isNaN(v)) {
+      const clamped = Math.max(256, Math.min(32768, v));
+      if (clamped !== hub.max_tokens) {
+        mutateHub((cur) => ({ ...cur, max_tokens: clamped }));
+      }
+    }
+  };
 
   const baseUrlDraft = baseUrlDraftOverride ?? activeProvider.base_url;
   const baseUrlDirty = baseUrlDraftOverride !== null && baseUrlDraftOverride !== activeProvider.base_url;
@@ -697,11 +723,13 @@ export function LlmProviderDetailPane({
                   max="2"
                   className="mac-input mono"
                   style={{ width: 68, textAlign: "right" }}
-                  value={hub.temperature}
-                  onChange={(e) => {
-                    const v = parseFloat(e.target.value);
-                    if (!Number.isNaN(v) && v >= 0 && v <= 2) {
-                      mutateHub((cur) => ({ ...cur, temperature: v }));
+                  value={tempDraftOverride ?? String(hub.temperature)}
+                  onChange={(e) => setTempDraftOverride(e.target.value)}
+                  onBlur={commitTemperature}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === "Enter") {
+                      e.currentTarget.blur();
                     }
                   }}
                 />
@@ -715,11 +743,13 @@ export function LlmProviderDetailPane({
                   max="32768"
                   className="mac-input mono"
                   style={{ width: 88, textAlign: "right" }}
-                  value={hub.max_tokens}
-                  onChange={(e) => {
-                    const v = parseInt(e.target.value, 10);
-                    if (!Number.isNaN(v) && v >= 256) {
-                      mutateHub((cur) => ({ ...cur, max_tokens: v }));
+                  value={maxTokensDraftOverride ?? String(hub.max_tokens)}
+                  onChange={(e) => setMaxTokensDraftOverride(e.target.value)}
+                  onBlur={commitMaxTokens}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === "Enter") {
+                      e.currentTarget.blur();
                     }
                   }}
                 />

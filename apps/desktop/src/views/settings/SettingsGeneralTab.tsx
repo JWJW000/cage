@@ -162,8 +162,7 @@ export function SettingsGeneralTab({
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") {
-                  commitWatchRoots();
-                  (e.target as HTMLInputElement).blur();
+                  (e.currentTarget as HTMLInputElement).blur();
                 }
               }}
             />

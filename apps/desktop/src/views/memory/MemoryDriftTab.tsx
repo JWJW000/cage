@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Check, Copy, Wand2 } from "lucide-react";
+import { clickableRowProps } from "../../lib/a11y";
 import type { MemoryFact, MemoryMutationResult, ProjectMemoryDetail } from "../../types";
 import { STATUS_META, type ConflictPreviewState } from "./shared";
 
@@ -250,6 +251,7 @@ export function MemoryDriftTab({
                   className={`list-row clickable ${activeFactId === f.id ? "selected" : ""}`}
                   style={{ alignItems: "flex-start", padding: "11px 14px" }}
                   onClick={() => setSelectedFact(f)}
+                  {...clickableRowProps(() => setSelectedFact(f), f.title)}
                 >
                   <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 4 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>

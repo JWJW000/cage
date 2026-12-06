@@ -769,7 +769,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
   }, [fullscreen, zoomBy]);
 
   const handlePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest("button, input, .mg-node-hit")) return;
+    if ((e.target as HTMLElement).closest("button, input, .mg-node-hit, .mg-edge-hit")) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     setPanning(true);
     dragRef.current = {
@@ -845,25 +845,36 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     }
   };
 
-  const handleInspectFirstRelatedFact = () => {
-    if (!focusedNode) return;
+  const focusedRelatedFactId = useMemo<string | null>(() => {
+    if (!focusedNode) return null;
     if (focusedNode.kind === "source") {
       const f = detail.facts.find(
         (x) => !x.dismissed && x.source_id === (focusedNode.ref_id ?? focusedNode.id)
       );
-      if (f) {
-        if (fullscreen) setFullscreen(false);
-        onSelectFact(f.id);
-      }
-    } else if (focusedNode.kind === "code") {
-      const edge = filteredGraph.edges.find(
+      return f?.id ?? null;
+    }
+    if (focusedNode.kind === "code") {
+      const direct = filteredGraph.edges.find(
         (e) => e.to === focusedNode.id && (e.kind === "broken_ref" || e.kind === "references")
       );
-      if (edge) {
-        if (fullscreen) setFullscreen(false);
-        onSelectFact(edge.from);
+      if (direct) return direct.from;
+      const rename = filteredGraph.edges.find(
+        (e) => e.to === focusedNode.id && e.kind === "rename_hint"
+      );
+      if (rename) {
+        const upstream = filteredGraph.edges.find(
+          (e) => e.to === rename.from && (e.kind === "broken_ref" || e.kind === "references")
+        );
+        if (upstream) return upstream.from;
       }
     }
+    return null;
+  }, [detail.facts, filteredGraph.edges, focusedNode]);
+
+  const handleInspectFirstRelatedFact = () => {
+    if (!focusedRelatedFactId) return;
+    if (fullscreen) setFullscreen(false);
+    onSelectFact(focusedRelatedFactId);
   };
 
   // Summary counts for legend strip
@@ -1047,7 +1058,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                 <FolderOpen size={11} /> 打开
               </button>
             )}
-            {(focusedNode.kind === "source" || focusedNode.kind === "code") && (
+            {focusedRelatedFactId && (
               <button
                 className="btn ghost sm"
                 style={{ flexShrink: 0 }}
@@ -1229,6 +1240,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                     return (
                       <g
                         key={`edge-${idx}`}
+                        className="mg-edge-hit"
                         opacity={opacity}
                         style={{ transition: "opacity 140ms ease", cursor: onJumpConflicts ? "pointer" : "default" }}
                         onClick={() => {
@@ -1276,6 +1288,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                     return (
                       <g
                         key={`edge-${idx}`}
+                        className="mg-edge-hit"
                         opacity={opacity}
                         style={{ cursor: onJumpConflicts ? "pointer" : "default" }}
                         onClick={() => {

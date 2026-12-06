@@ -13,7 +13,7 @@ use std::process::Command;
 
         let p_ws = preview_sandbox_profile_in(&home, SandboxProfileKind::Workspace, &ws, &[]);
         assert_eq!(p_ws.workspace, "/Users/tester/repo");
-        assert!(p_ws.seatbelt_sbpl.contains("(deny file-write*)"));
+        assert!(p_ws.seatbelt_sbpl.contains("(deny file-write* file-link)"));
         assert!(p_ws.seatbelt_sbpl.contains("/Users/tester/.ssh"));
         assert!(p_ws.seatbelt_sbpl.contains("/Users/tester/.config/cage"));
         // Workspace mode preserves read access to OAuth credentials while still denying writes to them.
@@ -745,6 +745,154 @@ use std::process::Command;
             assert!(
                 stripped.iter().any(|k| k == must_strip),
                 "expected {must_strip} to be stripped: {stripped:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase14_sandbox_blocks_file_link_file_clone_prefs_appleevents_and_symlink_dot_git() {
+        let base = std::env::temp_dir().join(format!("cage_sb_p14_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let ssh_dir = fake_home.join(".ssh");
+        let ws = base.join("ws");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ssh_dir).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let secret_key = ssh_dir.join("id_ed25519");
+        fs::write(&secret_key, b"TOP_SECRET_SSH_KEY").unwrap();
+        let outside_rc = fake_home.join(".zshrc");
+        fs::write(&outside_rc, b"export SAFE=1\n").unwrap();
+        let ws_src = ws.join("legit.txt");
+        fs::write(&ws_src, b"hello").unwrap();
+
+        // Symlinked `.git` pointing to a fake pointer outside workspace must NOT be followed
+        let fake_git_ptr = outside.join("fake_git_pointer");
+        fs::write(&fake_git_ptr, "gitdir: /should/not/be/read\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&fake_git_ptr, ws.join(".git")).unwrap();
+
+        let strict_preview = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &[],
+                extra_denied_write_paths: &[],
+            },
+        );
+        assert!(strict_preview.seatbelt_sbpl.contains("(deny file-write* file-link)"));
+        assert!(strict_preview.seatbelt_sbpl.contains("(allow file-write* file-link"));
+        assert!(strict_preview.seatbelt_sbpl.contains("(deny user-preference-write)"));
+        assert!(strict_preview.seatbelt_sbpl.contains("(deny appleevent-send)"));
+        assert!(strict_preview.seatbelt_sbpl.contains("(deny file-read* file-clone file-link"));
+        assert!(
+            !strict_preview.seatbelt_sbpl.contains("/should/not/be/read"),
+            "symlinked .git pointer must never be followed"
+        );
+        assert!(
+            strict_preview
+                .denied_workspace_writes
+                .iter()
+                .any(|p| p.ends_with("/.git")),
+            "symlinked .git itself must still be write-protected"
+        );
+
+        #[cfg(target_os = "macos")]
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            let ws_preview = preview_sandbox_profile_in_with_env_and_denies(
+                &fake_home,
+                SandboxProfileKind::Workspace,
+                &ws,
+                SandboxPreviewOpts {
+                    extra_write_paths: &[],
+                    env_policy: Some(SandboxEnvPolicy::Inherit),
+                    pass_env: &[],
+                    host_env: &[],
+                    extra_denied_write_paths: &[],
+                },
+            );
+            let sb_file = base.join("ws.sb");
+            fs::write(&sb_file, &ws_preview.seatbelt_sbpl).unwrap();
+
+            // 1. Hardlinking a write-denied file outside workspace into /tmp must be kernel-denied.
+            let ln_escape = base.join("escaped_zshrc");
+            let out_ln_write = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/ln",
+                    outside_rc.to_str().unwrap(),
+                    ln_escape.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !out_ln_write.status.success(),
+                "hardlink write escape via ln outside workspace must be kernel-denied"
+            );
+            assert!(!ln_escape.exists());
+
+            // 2. APFS clonefile (`cp -c`) of read-denied ~/.ssh/id_ed25519 must be kernel-denied.
+            let clone_escape = base.join("cloned_key");
+            let out_clone = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/cp",
+                    "-c",
+                    secret_key.to_str().unwrap(),
+                    clone_escape.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !out_clone.status.success(),
+                "APFS clonefile read escape via cp -c must be kernel-denied"
+            );
+            assert!(!clone_escape.exists());
+
+            // 3. Hardlinking a read-denied secret into /tmp must also be kernel-denied.
+            let ln_secret = base.join("linked_key");
+            let out_ln_read = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/ln",
+                    secret_key.to_str().unwrap(),
+                    ln_secret.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                !out_ln_read.status.success(),
+                "hardlink read escape of ~/.ssh key must be kernel-denied"
+            );
+            assert!(!ln_secret.exists());
+
+            // 4. Legitimate hardlink inside writable workspace must still succeed.
+            let ws_link = ws.join("legit_hardlink.txt");
+            let out_ws_ln = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args([
+                    "-f",
+                    sb_file.to_str().unwrap(),
+                    "/bin/ln",
+                    ws_src.to_str().unwrap(),
+                    ws_link.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out_ws_ln.status.success(),
+                "legitimate hardlink inside writable workspace must succeed: stderr={}",
+                String::from_utf8_lossy(&out_ws_ln.stderr)
             );
         }
 

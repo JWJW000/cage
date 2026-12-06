@@ -1140,3 +1140,145 @@ fn phase10b_cost_overflow_underflow_aider_and_sqlite_cache_hardening() {
     assert_eq!(third.len(), 1);
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[test]
+fn phase14_sqlite_flags_lenient_nulls_cursor_projection_and_cline_sidecar() {
+    if let Some(bin) = parsers_cli::find_sqlite3_bin() {
+        let flags = parsers_cli::sqlite_supported_flags(bin);
+        assert!(
+            flags.noinit || flags.batch || flags.safe,
+            "sqlite3 --help writes to stderr on macOS; at least one hardening flag must be detected: {flags:?}"
+        );
+    }
+
+    let base = TempDirGuard::new("cage_cost_p14");
+
+    // 1. Explicit JSON `null` in token fields + empty message id must not drop turns or collapse lines.
+    let claude_f = base.0.join("claude_nulls.jsonl");
+    std::fs::write(
+        &claude_f,
+        concat!(
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"sessionId\":\"\",\"cwd\":\"/work/app\",\"message\":{\"id\":\"\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":null,\"cache_read_input_tokens\":null,\"output_tokens\":25}}}\n",
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-01T10:01:00Z\",\"sessionId\":\"\",\"cwd\":\"/work/app\",\"message\":{\"id\":\"\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input_tokens\":200,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":null,\"output_tokens\":50}}}\n"
+        ),
+    )
+    .unwrap();
+    let mut claude_evs = Vec::new();
+    parsers_cli::parse_claude_jsonl(&claude_f, &mut claude_evs);
+    assert_eq!(claude_evs.len(), 2, "empty message.id must not collapse distinct turns");
+    assert!(claude_evs.iter().all(|e| e.session_id == "claude_nulls"));
+
+    let codex_f = base.0.join("codex_nulls.jsonl");
+    std::fs::write(
+        &codex_f,
+        concat!(
+            "{\"type\":\"session_meta\",\"timestamp\":\"2026-12-01T10:00:00Z\",\"payload\":{\"model\":\"gpt-5\",\"cwd\":\"/work/app\"}}\n",
+            "{\"type\":\"event_msg\",\"timestamp\":\"2026-12-01T10:01:00Z\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":500,\"cached_input_tokens\":null,\"output_tokens\":100}}}}\n"
+        ),
+    )
+    .unwrap();
+    let mut codex_evs = Vec::new();
+    parsers_cli::parse_codex_jsonl(&codex_f, &mut codex_evs);
+    assert_eq!(codex_evs.len(), 1);
+    assert_eq!(codex_evs[0].input_tokens, 500);
+    assert_eq!(codex_evs[0].output_tokens, 100);
+
+    let gemini_f = base.0.join("gemini_nulls.json");
+    std::fs::write(
+        &gemini_f,
+        r#"{
+            "sessionId": "gem-1",
+            "projectHash": "abcdef123456",
+            "messages": [
+                {"type": "gemini", "model": "gemini-2.5-pro", "timestamp": "2026-12-01T10:00:00Z", "tokens": {"input": 1000, "cached": null, "output": 200, "thoughts": null}}
+            ]
+        }"#,
+    )
+    .unwrap();
+    let mut gemini_evs = Vec::new();
+    parsers_cli::parse_gemini_cli_json(&gemini_f, &mut gemini_evs);
+    assert_eq!(gemini_evs.len(), 1, "null cached/thoughts must not fail entire Gemini session");
+    assert_eq!(gemini_evs[0].input_tokens, 1000);
+    assert_eq!(gemini_evs[0].output_tokens, 200);
+
+    // 2. Cursor SQLite without `cursorDiskKV` returns `true` (cacheable), and with `cursorDiskKV` projects slim columns.
+    if parsers_cli::find_sqlite3_bin().is_some() {
+        let empty_cur = base.0.join("workspace_state.vscdb");
+        exec_sqlite(
+            &empty_cur,
+            "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB); INSERT INTO ItemTable VALUES ('k', X'01');",
+        );
+        let mut empty_evs = Vec::new();
+        assert!(
+            parsers_ide::parse_cursor_sqlite(&empty_cur, &mut empty_evs),
+            "workspace DB lacking cursorDiskKV must return true so cache avoids re-spawning sqlite3"
+        );
+        assert!(empty_evs.is_empty());
+
+        let cur_db = base.0.join("global_state.vscdb");
+        let big_blob = "X".repeat(32_768);
+        let comp = serde_json::json!({
+            "composerId": "comp-p14",
+            "workspaceUris": ["file:///work/proj-slim"],
+            "hugeConversationText": big_blob
+        })
+        .to_string()
+        .replace('\'', "''");
+        let bub = serde_json::json!({
+            "type": 2,
+            "bubbleId": "bub-p14",
+            "composerId": "comp-p14",
+            "modelName": "claude-sonnet-4-5",
+            "createdAt": 1764583200000i64,
+            "text": big_blob,
+            "tokenCount": { "inputTokens": 3000, "outputTokens": 400, "cacheReadTokens": 500 }
+        })
+        .to_string()
+        .replace('\'', "''");
+        exec_sqlite(
+            &cur_db,
+            &format!(
+                "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value BLOB); \
+                 INSERT INTO cursorDiskKV VALUES ('composerData:comp-p14', CAST('{comp}' AS BLOB)); \
+                 INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-p14:bub-p14', CAST('{bub}' AS BLOB)); \
+                 INSERT INTO cursorDiskKV VALUES ('bubbleId:comp-p14:bad', CAST('not-json' AS BLOB));"
+            ),
+        );
+        let mut cur_evs = Vec::new();
+        assert!(parsers_ide::parse_cursor_sqlite(&cur_db, &mut cur_evs));
+        assert_eq!(cur_evs.len(), 1);
+        assert_eq!(cur_evs[0].project, "proj-slim");
+        assert_eq!(cur_evs[0].input_tokens, 3000);
+        assert_eq!(cur_evs[0].output_tokens, 400);
+        assert_eq!(cur_evs[0].cache_read_tokens, 500);
+    }
+
+    // 3. Cline task_metadata.json sidecar invalidates cached ui_messages.json project name.
+    let tasks_dir = base.0.join("cline_tasks");
+    let task_dir = tasks_dir.join("t1");
+    std::fs::create_dir_all(&task_dir).unwrap();
+    let ui_json = r#"[{"say":"api_req_started","ts":1764583200000,"text":"{\"tokensIn\":100,\"tokensOut\":50,\"model\":\"claude-sonnet-4-5\"}"}]"#;
+    std::fs::write(task_dir.join("ui_messages.json"), ui_json).unwrap();
+    std::fs::write(
+        task_dir.join("task_metadata.json"),
+        r#"{"cwd":"/work/old-proj"}"#,
+    )
+    .unwrap();
+    let cache = std::sync::Mutex::new(std::collections::HashMap::new());
+    let mut evs1 = Vec::new();
+    let mut scanned = 0usize;
+    parsers_ide::parse_cline_like_tasks_dir(&tasks_dir, "Cline", &mut evs1, &mut scanned, &cache, true);
+    assert_eq!(evs1.len(), 1);
+    assert_eq!(evs1[0].project, "old-proj");
+
+    // Mutate task_metadata.json length so sidecar invalidates cache even within same mtime tick.
+    std::fs::write(
+        task_dir.join("task_metadata.json"),
+        r#"{"cwd":"/work/renamed-longer-proj"}"#,
+    )
+    .unwrap();
+    let mut evs2 = Vec::new();
+    parsers_ide::parse_cline_like_tasks_dir(&tasks_dir, "Cline", &mut evs2, &mut scanned, &cache, true);
+    assert_eq!(evs2.len(), 1);
+    assert_eq!(evs2[0].project, "renamed-longer-proj");
+}

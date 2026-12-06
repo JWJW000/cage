@@ -11,7 +11,7 @@ use super::UsageEvent;
 use crate::config::CageConfig;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 use walkdir::WalkDir;
@@ -22,7 +22,15 @@ pub(super) struct CachedJsonlFile {
     len: u64,
     extra_mtime: Option<SystemTime>,
     extra_len: u64,
+    last_access: u64,
     events: Vec<UsageEvent>,
+}
+
+static CACHE_ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_cache_access_seq() -> u64 {
+    CACHE_ACCESS_SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 pub(super) static JSONL_EVENT_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedJsonlFile>>> = OnceLock::new();
@@ -368,14 +376,19 @@ pub(super) fn insert_cached_jsonl_entry(
     path: PathBuf,
     entry: CachedJsonlFile,
 ) {
-    const MAX_JSONL_CACHE_ENTRIES: usize = 2048;
+    const MAX_JSONL_CACHE_ENTRIES: usize = 4096;
+    const EVICT_BATCH: usize = 512;
     if guard.len() >= MAX_JSONL_CACHE_ENTRIES && !guard.contains_key(&path) {
-        if let Some(evict_key) = guard
+        let mut by_lru: Vec<(u64, PathBuf)> = guard
             .iter()
-            .min_by_key(|(_, v)| v.mtime)
-            .map(|(k, _)| k.clone())
-        {
-            guard.remove(&evict_key);
+            .map(|(k, v)| (v.last_access, k.clone()))
+            .collect();
+        let drop_n = EVICT_BATCH.min(by_lru.len());
+        if drop_n > 0 {
+            by_lru.select_nth_unstable_by_key(drop_n - 1, |&(seq, _)| seq);
+            for (_, k) in by_lru.into_iter().take(drop_n) {
+                guard.remove(&k);
+            }
         }
     }
     guard.insert(path, entry);
@@ -416,15 +429,16 @@ pub(super) fn maybe_cached_parse_batch(
     };
 
     if use_cache {
-        if let Ok(guard) = cache.lock() {
+        if let Ok(mut guard) = cache.lock() {
             for (idx, p) in paths.iter().enumerate() {
                 let (mtime, len) = metas[idx];
-                if let Some(entry) = guard.get(p) {
+                if let Some(entry) = guard.get_mut(p) {
                     if entry.len == len
                         && entry.mtime == mtime
                         && entry.extra_len == 0
                         && entry.extra_mtime.is_none()
                     {
+                        entry.last_access = next_cache_access_seq();
                         slots[idx] = Some(entry.events.clone());
                         continue;
                     }
@@ -508,6 +522,7 @@ pub(super) fn maybe_cached_parse_batch(
                             len,
                             extra_mtime: None,
                             extra_len: 0,
+                            last_access: next_cache_access_seq(),
                             events: evs.clone(),
                         },
                     );
@@ -558,13 +573,14 @@ where
     let extra_mtime = extra_meta.as_ref().and_then(|m| m.modified().ok());
     let extra_len = extra_meta.as_ref().map(|m| m.len()).unwrap_or(0);
 
-    if let Ok(guard) = cache.lock() {
-        if let Some(entry) = guard.get(p) {
+    if let Ok(mut guard) = cache.lock() {
+        if let Some(entry) = guard.get_mut(p) {
             if entry.len == len
                 && entry.mtime == mtime
                 && entry.extra_len == extra_len
                 && entry.extra_mtime == extra_mtime
             {
+                entry.last_access = next_cache_access_seq();
                 return entry.events.clone();
             }
         }
@@ -582,6 +598,7 @@ where
                     len,
                     extra_mtime,
                     extra_len,
+                    last_access: next_cache_access_seq(),
                     events: parsed.clone(),
                 },
             );

@@ -1,3 +1,4 @@
+use crate::cache::SingleFlightTtlCache;
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -5,29 +6,40 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use walkdir::WalkDir;
 
-static CLEANER_CACHE: OnceLock<Mutex<Option<(Instant, CleanerReport)>>> = OnceLock::new();
+static CLEANER_CACHE: SingleFlightTtlCache<(PathBuf, CleanerReport)> =
+    SingleFlightTtlCache::new();
 
-pub fn invalidate_cleaner_cache() {
-    if let Ok(mut guard) = CLEANER_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *guard = None;
-    }
+fn current_home_cache_key() -> PathBuf {
+    dirs::home_dir()
+        .and_then(|h| fs::canonicalize(&h).ok().or(Some(h)))
+        .unwrap_or_default()
 }
 
-/// Return cached cache scan if fresher than `max_age`, otherwise run a parallel fresh scan.
+pub fn invalidate_cleaner_cache() {
+    CLEANER_CACHE.invalidate();
+}
+
+/// Return cached cache scan if fresher than `max_age` for the current `$HOME`,
+/// otherwise run a coalesced fresh scan.
 pub fn scan_caches_cached(max_age: Duration) -> CleanerReport {
-    if let Ok(guard) = CLEANER_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        if let Some((ts, ref report)) = *guard {
-            if ts.elapsed() < max_age {
-                return report.clone();
-            }
-        }
+    let home_key = current_home_cache_key();
+    let entry = CLEANER_CACHE.get_or_load(max_age, false, || {
+        let key = current_home_cache_key();
+        (key, scan_caches_uncached())
+    });
+    if entry.0 == home_key {
+        return entry.1.clone();
     }
-    scan_caches()
+    CLEANER_CACHE.invalidate();
+    let fresh = CLEANER_CACHE.get_or_load(max_age, true, || {
+        let key = current_home_cache_key();
+        (key, scan_caches_uncached())
+    });
+    fresh.1.clone()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -275,6 +287,14 @@ const BLOCKED_COMPONENTS: &[&str] = &[
 
 /// Scan safe, regenerable AI & developer caches on macOS (read-only, zero side effects).
 pub fn scan_caches() -> CleanerReport {
+    let fresh = CLEANER_CACHE.get_or_load(Duration::ZERO, true, || {
+        let key = current_home_cache_key();
+        (key, scan_caches_uncached())
+    });
+    fresh.1.clone()
+}
+
+fn scan_caches_uncached() -> CleanerReport {
     let home = match dirs::home_dir() {
         Some(h) => h,
         None => {
@@ -299,66 +319,79 @@ pub fn scan_caches() -> CleanerReport {
     };
 
     let running = collect_running_procs();
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4)
+        .min(CACHE_SPECS.len().max(1));
+    let next_spec = AtomicUsize::new(0);
+    let canon_home_ref = &canon_home;
+    let running_ref = &running;
+    let next_spec_ref = &next_spec;
 
-    let raw_items: Vec<Option<CacheItem>> = std::thread::scope(|s| {
-        let handles: Vec<_> = CACHE_SPECS
-            .iter()
-            .map(|spec| {
-                let canon_home_ref = &canon_home;
-                let running_ref = &running;
+    let raw_items: Vec<CacheItem> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
                 s.spawn(move || {
-                    let mut total_bytes = 0u64;
-                    let mut total_files = 0usize;
-                    let mut existing_paths = Vec::new();
-                    let min_age = (spec.command_mode == Some("older_than_14d"))
-                        .then(|| Duration::from_secs(14 * 86_400));
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_spec_ref.fetch_add(1, Ordering::Relaxed);
+                        let Some(spec) = CACHE_SPECS.get(idx) else {
+                            break;
+                        };
+                        let mut total_bytes = 0u64;
+                        let mut total_files = 0usize;
+                        let mut existing_paths = Vec::new();
+                        let min_age = (spec.command_mode == Some("older_than_14d"))
+                            .then(|| Duration::from_secs(14 * 86_400));
 
-                    for rel in spec.rel_paths {
-                        if let Ok(Some(target)) = resolve_confined_cache_dir(canon_home_ref, rel) {
-                            existing_paths.push(format!("~/{rel}"));
-                            let (b, f) = match min_age {
-                                Some(cutoff) => dir_size_older_than(&target, cutoff),
-                                None => dir_size(&target),
-                            };
-                            total_bytes = total_bytes.saturating_add(b);
-                            total_files += f;
+                        for rel in spec.rel_paths {
+                            if let Ok(Some(target)) = resolve_confined_cache_dir(canon_home_ref, rel) {
+                                existing_paths.push(format!("~/{rel}"));
+                                let (b, f) = dir_size_with_age_opts(&target, min_age, false);
+                                total_bytes = total_bytes.saturating_add(b);
+                                total_files += f;
+                            }
                         }
-                    }
 
-                    if total_bytes == 0 && total_files == 0 {
-                        return None;
-                    }
-
-                    let blocker = spec.conflict_process.and_then(|proc_name| {
-                        if is_conflict_process_running(proc_name, running_ref) {
-                            Some(proc_name.to_string())
-                        } else {
-                            None
+                        if total_bytes == 0 && total_files == 0 {
+                            continue;
                         }
-                    });
 
-                    Some(CacheItem {
-                        id: spec.id.into(),
-                        category: spec.category.into(),
-                        name: spec.name.into(),
-                        description: spec.description.into(),
-                        path_display: existing_paths.join(" · "),
-                        size_bytes: total_bytes,
-                        file_count: total_files,
-                        safe_default: spec.safe_default && blocker.is_none(),
-                        app_running_blocker: blocker,
-                        warning: spec.warning.map(|s| s.to_string()),
-                    })
+                        let blocker = spec.conflict_process.and_then(|proc_name| {
+                            if is_conflict_process_running(proc_name, running_ref) {
+                                Some(proc_name.to_string())
+                            } else {
+                                None
+                            }
+                        });
+
+                        local.push(CacheItem {
+                            id: spec.id.into(),
+                            category: spec.category.into(),
+                            name: spec.name.into(),
+                            description: spec.description.into(),
+                            path_display: existing_paths.join(" · "),
+                            size_bytes: total_bytes,
+                            file_count: total_files,
+                            safe_default: spec.safe_default && blocker.is_none(),
+                            app_running_blocker: blocker,
+                            warning: spec.warning.map(|s| s.to_string()),
+                        });
+                    }
+                    local
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().ok().flatten())
-            .collect()
+        let mut all = Vec::new();
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                all.append(&mut part);
+            }
+        }
+        all
     });
 
-    let mut items: Vec<CacheItem> = raw_items.into_iter().flatten().collect();
+    let mut items = raw_items;
     let mut cat_totals: std::collections::BTreeMap<String, u64> =
         std::collections::BTreeMap::new();
     for it in &items {
@@ -382,16 +415,12 @@ pub fn scan_caches() -> CleanerReport {
         })
         .collect();
 
-    let report = CleanerReport {
+    CleanerReport {
         total_reclaimable_bytes,
         safe_reclaimable_bytes,
         categories,
         items,
-    };
-    if let Ok(mut guard) = CLEANER_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *guard = Some((Instant::now(), report.clone()));
     }
-    report
 }
 
 /// Safely clean selected cache IDs (supports Dry-Run preview and strict $HOME + symlink + blocklist checks).
@@ -661,6 +690,7 @@ fn open_confined_cache_dir_fd(
 #[cfg(unix)]
 fn clean_dir_fd_contents(
     dir_fd: libc::c_int,
+    root_dev: libc::dev_t,
     dry_run: bool,
     min_age: Option<Duration>,
     now_secs: i64,
@@ -717,7 +747,7 @@ fn clean_dir_fd_contents(
         let rc = unsafe {
             libc::fstatat(dir_fd, cname.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
         };
-        if rc != 0 {
+        if rc != 0 || st.st_dev != root_dev {
             all_removed = false;
             continue;
         }
@@ -739,8 +769,15 @@ fn clean_dir_fd_contents(
                 continue;
             }
             let child_guard = FdGuard(child_fd);
+            let mut child_st: libc::stat = unsafe { std::mem::zeroed() };
+            let fstat_rc = unsafe { libc::fstat(child_guard.0, &mut child_st) };
+            if fstat_rc != 0 || child_st.st_dev != root_dev {
+                drop(child_guard);
+                all_removed = false;
+                continue;
+            }
             let (child_freed, child_removed, child_had_entries) =
-                clean_dir_fd_contents(child_guard.0, dry_run, min_age, now_secs, depth + 1);
+                clean_dir_fd_contents(child_guard.0, root_dev, dry_run, min_age, now_secs, depth + 1);
             drop(child_guard);
             freed = freed.saturating_add(child_freed);
             let dir_old_enough = match min_age {
@@ -872,18 +909,27 @@ fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
 
 #[cfg(unix)]
 fn clean_directory_contents_fd(dir_fd: libc::c_int, dry_run: bool) -> u64 {
-    let (freed, _, _) = clean_dir_fd_contents(dir_fd, dry_run, None, 0, 0);
+    let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd, &mut root_st) } != 0 {
+        return 0;
+    }
+    let (freed, _, _) = clean_dir_fd_contents(dir_fd, root_st.st_dev, dry_run, None, 0, 0);
     freed
 }
 
 #[cfg(unix)]
 fn clean_older_entries_fd(dir_fd: libc::c_int, max_age_days: u64, dry_run: bool) -> u64 {
+    let mut root_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(dir_fd, &mut root_st) } != 0 {
+        return 0;
+    }
     let cutoff = Duration::from_secs(max_age_days * 86_400);
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let (freed, _, _) = clean_dir_fd_contents(dir_fd, dry_run, Some(cutoff), now_secs, 0);
+    let (freed, _, _) =
+        clean_dir_fd_contents(dir_fd, root_st.st_dev, dry_run, Some(cutoff), now_secs, 0);
     freed
 }
 
@@ -915,11 +961,12 @@ fn clean_older_entries(dir: &Path, max_age_days: u64, dry_run: bool) -> u64 {
 }
 
 pub(crate) fn dir_size(path: &Path) -> (u64, usize) {
-    dir_size_with_age(path, None)
+    dir_size_with_age_opts(path, None, true)
 }
 
+#[cfg(test)]
 fn dir_size_older_than(path: &Path, min_age: Duration) -> (u64, usize) {
-    dir_size_with_age(path, Some(min_age))
+    dir_size_with_age_opts(path, Some(min_age), true)
 }
 
 fn walk_dir_size_single(path: &Path, min_age: Option<Duration>, now: std::time::SystemTime) -> (u64, usize) {
@@ -928,6 +975,7 @@ fn walk_dir_size_single(path: &Path, min_age: Option<Duration>, now: std::time::
     let mut it = WalkDir::new(path)
         .max_depth(MAX_CLEAN_DEPTH)
         .follow_links(false)
+        .same_file_system(true)
         .into_iter();
     while let Some(entry_res) = it.next() {
         let Ok(entry) = entry_res else {
@@ -960,13 +1008,22 @@ fn walk_dir_size_single(path: &Path, min_age: Option<Duration>, now: std::time::
     (bytes, count)
 }
 
-fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
+fn dir_size_with_age_opts(
+    path: &Path,
+    min_age: Option<Duration>,
+    allow_parallel: bool,
+) -> (u64, usize) {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     let Ok(root_meta) = fs::symlink_metadata(path) else {
         return (0, 0);
     };
     if root_meta.file_type().is_symlink() {
         return (0, 0);
     }
+    #[cfg(unix)]
+    let root_dev = root_meta.dev();
     let now = std::time::SystemTime::now();
     if !root_meta.is_dir() {
         return walk_dir_size_single(path, min_age, now);
@@ -992,37 +1049,40 @@ fn dir_size_with_age(path: &Path, min_age: Option<Duration>) -> (u64, usize) {
                 if is_blocked_component_name(&name.to_string_lossy()) {
                     continue;
                 }
-                let Ok(ft) = entry.file_type() else {
+                let entry_path = entry.path();
+                let Ok(m) = fs::symlink_metadata(&entry_path) else {
                     continue;
                 };
-                if ft.is_symlink() {
+                if m.file_type().is_symlink() {
                     continue;
                 }
-                if ft.is_dir() {
-                    next_dirs.push(entry.path());
-                } else if ft.is_file() {
-                    if let Ok(m) = entry.metadata() {
-                        if let Some(cutoff) = min_age {
-                            let is_old = m
-                                .modified()
-                                .ok()
-                                .and_then(|mt| now.duration_since(mt).ok())
-                                .map(|age| age >= cutoff)
-                                .unwrap_or(false);
-                            if !is_old {
-                                continue;
-                            }
+                #[cfg(unix)]
+                if m.dev() != root_dev {
+                    continue;
+                }
+                if m.is_dir() {
+                    next_dirs.push(entry_path);
+                } else if m.is_file() {
+                    if let Some(cutoff) = min_age {
+                        let is_old = m
+                            .modified()
+                            .ok()
+                            .and_then(|mt| now.duration_since(mt).ok())
+                            .map(|age| age >= cutoff)
+                            .unwrap_or(false);
+                        if !is_old {
+                            continue;
                         }
-                        bytes = bytes.saturating_add(m.len());
-                        count += 1;
                     }
+                    bytes = bytes.saturating_add(m.len());
+                    count += 1;
                 }
             }
         }
         subdirs = next_dirs;
     }
 
-    if subdirs.len() < 12 {
+    if !allow_parallel || subdirs.len() < 12 {
         for sub in subdirs {
             let (b, c) = walk_dir_size_single(&sub, min_age, now);
             bytes = bytes.saturating_add(b);

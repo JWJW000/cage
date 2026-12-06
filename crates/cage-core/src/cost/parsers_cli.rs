@@ -366,13 +366,13 @@ pub(super) fn split_model_names(raw: &str) -> (String, Option<String>) {
 #[derive(Deserialize)]
 pub(super) struct ClaudeUsageFields {
     #[serde(default)]
-    input_tokens: u64,
+    input_tokens: LenientU64,
     #[serde(default)]
-    cache_creation_input_tokens: u64,
+    cache_creation_input_tokens: LenientU64,
     #[serde(default)]
-    cache_read_input_tokens: u64,
+    cache_read_input_tokens: LenientU64,
     #[serde(default)]
-    output_tokens: u64,
+    output_tokens: LenientU64,
 }
 
 #[derive(Deserialize)]
@@ -481,10 +481,10 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             continue;
         }
 
-        let input_tokens = usage.input_tokens;
-        let cache_write_tokens = usage.cache_creation_input_tokens;
-        let cache_read_tokens = usage.cache_read_input_tokens;
-        let output_tokens = usage.output_tokens;
+        let input_tokens = usage.input_tokens.0.unwrap_or(0);
+        let cache_write_tokens = usage.cache_creation_input_tokens.0.unwrap_or(0);
+        let cache_read_tokens = usage.cache_read_input_tokens.0.unwrap_or(0);
+        let output_tokens = usage.output_tokens.0.unwrap_or(0);
 
         if input_tokens == 0 && cache_write_tokens == 0 && cache_read_tokens == 0 && output_tokens == 0 {
             continue;
@@ -496,11 +496,13 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 
         let key = msg
             .id
+            .filter(|s| !s.is_empty())
             .map(|s| s.into_owned())
             .unwrap_or_else(|| format!("line-{cur_idx}"));
 
         let session_id = obj
             .session_id
+            .filter(|s| !s.is_empty())
             .map(|s| s.into_owned())
             .unwrap_or_else(|| file_session_id.clone());
 
@@ -527,14 +529,16 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         dedup
             .entry(key)
             .and_modify(|existing| {
-                let old_sum = existing.input_tokens
-                    + existing.cache_write_tokens
-                    + existing.cache_read_tokens
-                    + existing.output_tokens;
-                let new_sum = candidate.input_tokens
-                    + candidate.cache_write_tokens
-                    + candidate.cache_read_tokens
-                    + candidate.output_tokens;
+                let old_sum = existing
+                    .input_tokens
+                    .saturating_add(existing.cache_write_tokens)
+                    .saturating_add(existing.cache_read_tokens)
+                    .saturating_add(existing.output_tokens);
+                let new_sum = candidate
+                    .input_tokens
+                    .saturating_add(candidate.cache_write_tokens)
+                    .saturating_add(candidate.cache_read_tokens)
+                    .saturating_add(candidate.output_tokens);
                 if new_sum >= old_sum {
                     *existing = candidate.clone();
                 }
@@ -548,11 +552,11 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 #[derive(Deserialize)]
 pub(super) struct CodexTotalUsage {
     #[serde(default)]
-    input_tokens: u64,
+    input_tokens: LenientU64,
     #[serde(default)]
-    cached_input_tokens: u64,
+    cached_input_tokens: LenientU64,
     #[serde(default)]
-    output_tokens: u64,
+    output_tokens: LenientU64,
 }
 
 #[derive(Deserialize)]
@@ -651,9 +655,9 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
                 continue;
             };
 
-            let tot_in = total_usage.input_tokens;
-            let tot_cached = total_usage.cached_input_tokens;
-            let tot_out = total_usage.output_tokens;
+            let tot_in = total_usage.input_tokens.0.unwrap_or(0);
+            let tot_cached = total_usage.cached_input_tokens.0.unwrap_or(0);
+            let tot_out = total_usage.output_tokens.0.unwrap_or(0);
 
             if tot_in <= prev_total_in && tot_cached <= prev_total_cached && tot_out <= prev_total_out
             {
@@ -669,7 +673,7 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             prev_total_cached = tot_cached;
             prev_total_out = tot_out;
 
-            if d_non_cached_in + d_cached + d_out == 0 {
+            if d_non_cached_in == 0 && d_cached == 0 && d_out == 0 {
                 continue;
             }
 
@@ -760,20 +764,100 @@ pub(super) fn find_zstd_bin() -> Option<&'static str> {
         .find(|&cand| Path::new(cand).is_file())
 }
 
-#[derive(Clone, Copy)]
-struct SqliteFlags {
-    noinit: bool,
-    safe: bool,
-    nofollow: bool,
-    batch: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SqliteFlags {
+    pub(super) noinit: bool,
+    pub(super) safe: bool,
+    pub(super) nofollow: bool,
+    pub(super) batch: bool,
 }
 
-fn sqlite_supported_flags(bin: &str) -> SqliteFlags {
+fn run_bounded_command_combined(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let exceeded = Arc::new(AtomicBool::new(false));
+    let exceeded_out = Arc::clone(&exceeded);
+    let exceeded_err = Arc::clone(&exceeded);
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stdout.take((max_bytes as u64).saturating_add(1));
+        let _ = limited.read_to_end(&mut buf);
+        if buf.len() > max_bytes {
+            exceeded_out.store(true, Ordering::Relaxed);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut limited = stderr.take((max_bytes as u64).saturating_add(1));
+        let _ = limited.read_to_end(&mut buf);
+        if buf.len() > max_bytes {
+            exceeded_err.store(true, Ordering::Relaxed);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_ms = 1u64;
+    loop {
+        if exceeded.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let _ = err_handle.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(10);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return None;
+            }
+        }
+    }
+
+    let mut out = out_handle.join().ok()?;
+    let err = err_handle.join().ok()?;
+    if exceeded.load(Ordering::Relaxed) || out.len().saturating_add(err.len()) > max_bytes * 2 {
+        return None;
+    }
+    if !out.is_empty() && !err.is_empty() {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(&err);
+    Some(out)
+}
+
+pub(super) fn sqlite_supported_flags(bin: &str) -> SqliteFlags {
     static CAPS: OnceLock<SqliteFlags> = OnceLock::new();
     *CAPS.get_or_init(|| {
         let mut cmd = Command::new(bin);
         cmd.arg("--help");
-        let text = run_bounded_command_stdout(&mut cmd, Duration::from_secs(2), 64 * 1024)
+        // macOS `/usr/bin/sqlite3 --help` prints option documentation to stderr only.
+        let text = run_bounded_command_combined(&mut cmd, Duration::from_secs(2), 64 * 1024)
             .map(|b| String::from_utf8_lossy(&b).into_owned())
             .unwrap_or_default();
         SqliteFlags {
@@ -854,6 +938,14 @@ pub(crate) fn run_sqlite_json_checked(db_path: &Path, sql: &str) -> Option<Vec<V
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
+    // Canonicalize OS alias prefixes (`/var` -> `/private/var`, `/tmp` -> `/private/tmp`)
+    // after verifying the leaf itself is a non-symlink regular file so `-nofollow` works
+    // reliably on macOS while still blocking leaf symlinks in SQLite's open path.
+    let canon_db = std::fs::canonicalize(db_path).ok()?;
+    let canon_meta = std::fs::symlink_metadata(&canon_db).ok()?;
+    if canon_meta.file_type().is_symlink() || !canon_meta.file_type().is_file() {
+        return None;
+    }
     let bin = find_sqlite3_bin()?;
     let flags = sqlite_supported_flags(bin);
     let mut cmd = Command::new(bin);
@@ -876,7 +968,7 @@ pub(crate) fn run_sqlite_json_checked(db_path: &Path, sql: &str) -> Option<Vec<V
         .arg("-cmd")
         .arg(".timeout 2000")
         .arg("--")
-        .arg(db_path)
+        .arg(&canon_db)
         .arg(sql);
 
     let stdout = run_bounded_command_stdout(&mut cmd, Duration::from_secs(5), MAX_COST_JSON_BYTES)?;
@@ -1068,6 +1160,7 @@ pub(super) fn parse_omp_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         let ev_id = obj
             .id
             .0
+            .filter(|s| !s.is_empty())
             .map(|s| s.into_owned())
             .unwrap_or_else(|| format!("line-{cur_idx}"));
         if !seen_ids.insert(ev_id) {
@@ -1679,21 +1772,21 @@ pub(super) fn parse_opencode_legacy_json(path: &Path, out: &mut Vec<UsageEvent>)
 #[derive(Deserialize)]
 pub(super) struct GeminiTokens {
     #[serde(default)]
-    input: u64,
+    input: LenientU64,
     #[serde(default)]
-    cached: u64,
+    cached: LenientU64,
     #[serde(default)]
-    output: u64,
+    output: LenientU64,
     #[serde(default)]
-    thoughts: u64,
+    thoughts: LenientU64,
 }
 
 #[derive(Deserialize)]
 pub(super) struct GeminiMessage<'a> {
     #[serde(default, borrow, rename = "type")]
-    kind: Option<std::borrow::Cow<'a, str>>,
+    kind: LenientStr<'a>,
     #[serde(default, borrow)]
-    model: Option<std::borrow::Cow<'a, str>>,
+    model: LenientStr<'a>,
     #[serde(default)]
     timestamp: Option<Value>,
     #[serde(default, rename = "tokens")]
@@ -1703,11 +1796,11 @@ pub(super) struct GeminiMessage<'a> {
 #[derive(Deserialize)]
 pub(super) struct GeminiSessionFile<'a> {
     #[serde(default, borrow, rename = "sessionId")]
-    session_id: Option<std::borrow::Cow<'a, str>>,
+    session_id: LenientStr<'a>,
     #[serde(default, borrow, rename = "projectHash")]
-    project_hash: Option<std::borrow::Cow<'a, str>>,
+    project_hash: LenientStr<'a>,
     #[serde(default, borrow)]
-    messages: Vec<GeminiMessage<'a>>,
+    messages: Option<Vec<GeminiMessage<'a>>>,
 }
 
 pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
@@ -1717,11 +1810,16 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
     let Ok(obj) = serde_json::from_str::<GeminiSessionFile>(&txt) else {
         return;
     };
-    if obj.messages.is_empty() {
+    let Some(messages) = obj.messages else {
+        return;
+    };
+    if messages.is_empty() {
         return;
     }
     let session_id = obj
         .session_id
+        .0
+        .filter(|s| !s.is_empty())
         .map(|s| s.into_owned())
         .unwrap_or_else(|| {
             path.file_stem()
@@ -1731,22 +1829,27 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
     let project = obj
         .project_hash
         .as_deref()
+        .filter(|s| !s.is_empty())
         .map(|s| {
             let prefix: String = s.chars().take(8).collect();
             format!("gemini-{prefix}")
         })
         .unwrap_or_else(|| "Gemini CLI".into());
 
-    for msg in obj.messages {
+    for msg in messages {
         if msg.kind.as_deref() != Some("gemini") {
             continue;
         }
         let Some(tokens) = msg.token_counts else {
             continue;
         };
-        let raw_in = tokens.input;
-        let cache_read = tokens.cached;
-        let output = tokens.output.saturating_add(tokens.thoughts);
+        let raw_in = tokens.input.0.unwrap_or(0);
+        let cache_read = tokens.cached.0.unwrap_or(0);
+        let output = tokens
+            .output
+            .0
+            .unwrap_or(0)
+            .saturating_add(tokens.thoughts.0.unwrap_or(0));
         let input_tokens = raw_in.saturating_sub(cache_read);
         if input_tokens == 0 && cache_read == 0 && output == 0 {
             continue;

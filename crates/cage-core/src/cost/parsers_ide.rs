@@ -34,37 +34,53 @@ pub(super) fn strip_file_uri_project(raw: &str) -> Option<String> {
     Some(short_project_name(path_str))
 }
 
+fn value_as_json_object(v: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
+    match v? {
+        Value::Object(m) => Some(m.clone()),
+        Value::String(s) => serde_json::from_str::<Value>(s).ok()?.as_object().cloned(),
+        _ => None,
+    }
+}
+
 pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> bool {
+    let Some(table_rows) = run_sqlite_json_checked(
+        db_path,
+        "SELECT 1 AS ok FROM sqlite_master WHERE type='table' AND name='cursorDiskKV' LIMIT 1",
+    ) else {
+        return false;
+    };
+    if table_rows.is_empty() {
+        return true;
+    }
+
     let mut composer_projects: HashMap<String, String> = HashMap::new();
-    let comp_sql = "SELECT key, CAST(value AS TEXT) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%'";
+    let comp_sql = "SELECT key, \
+        json_extract(CAST(value AS TEXT), '$.composerId') AS cid, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.workspaceUris[0]'), \
+            json_extract(CAST(value AS TEXT), '$.workspaceUri'), \
+            json_extract(CAST(value AS TEXT), '$.cwd'), \
+            json_extract(CAST(value AS TEXT), '$.projectPath')\
+        ) AS proj \
+        FROM cursorDiskKV \
+        WHERE key LIKE 'composerData:%' AND json_valid(CAST(value AS TEXT))";
     let Some(comp_rows) = run_sqlite_json_checked(db_path, comp_sql) else {
         return false;
     };
     for row in comp_rows {
         let key = row.get("key").and_then(|v| v.as_str()).unwrap_or("");
         let fallback_cid = key.strip_prefix("composerData:").unwrap_or("");
-        let Some(val_str) = row.get("val").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Ok(obj) = serde_json::from_str::<Value>(val_str) else {
-            continue;
-        };
-        let cid = obj
-            .get("composerId")
+        let cid = row
+            .get("cid")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(fallback_cid);
         if cid.is_empty() {
             continue;
         }
-        let proj = obj
-            .get("workspaceUris")
-            .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
+        let proj = row
+            .get("proj")
             .and_then(|v| v.as_str())
-            .or_else(|| obj.get("workspaceUri").and_then(|v| v.as_str()))
-            .or_else(|| obj.get("cwd").and_then(|v| v.as_str()))
-            .or_else(|| obj.get("projectPath").and_then(|v| v.as_str()))
             .and_then(strip_file_uri_project);
         if let Some(p) = proj {
             composer_projects.insert(cid.to_string(), p);
@@ -72,27 +88,42 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
     }
 
     let mut seen_bubbles: HashSet<String> = HashSet::new();
-    let bub_sql = "SELECT key, CAST(value AS TEXT) AS val FROM cursorDiskKV WHERE key LIKE 'bubbleId:%'";
+    let bub_sql = "SELECT key, \
+        json_extract(CAST(value AS TEXT), '$.type') AS btype, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.tokenCount'), \
+            json_extract(CAST(value AS TEXT), '$.usage'), \
+            json_extract(CAST(value AS TEXT), '$.usageData')\
+        ) AS tokens_json, \
+        json_extract(CAST(value AS TEXT), '$.bubbleId') AS bid, \
+        json_extract(CAST(value AS TEXT), '$.composerId') AS cid, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.cwd'), \
+            json_extract(CAST(value AS TEXT), '$.workspaceUri')\
+        ) AS proj, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.modelName'), \
+            json_extract(CAST(value AS TEXT), '$.modelInfo.modelName'), \
+            json_extract(CAST(value AS TEXT), '$.model')\
+        ) AS model, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.createdAt'), \
+            json_extract(CAST(value AS TEXT), '$.timestamp'), \
+            json_extract(CAST(value AS TEXT), '$.unixMs')\
+        ) AS ts \
+        FROM cursorDiskKV \
+        WHERE key LIKE 'bubbleId:%' \
+          AND (instr(CAST(value AS TEXT), 'tokenCount') > 0 OR instr(CAST(value AS TEXT), 'usage') > 0) \
+          AND json_valid(CAST(value AS TEXT))";
     let Some(bub_rows) = run_sqlite_json_checked(db_path, bub_sql) else {
         return false;
     };
     for row in bub_rows {
         let key = row.get("key").and_then(|v| v.as_str()).unwrap_or("");
-        let Some(val_str) = row.get("val").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let Ok(obj) = serde_json::from_str::<Value>(val_str) else {
-            continue;
-        };
-        if obj.get("type").and_then(|v| v.as_i64()) == Some(1) {
+        if row.get("btype").and_then(|v| v.as_i64()) == Some(1) {
             continue;
         }
-        let Some(tokens) = obj
-            .get("tokenCount")
-            .or_else(|| obj.get("usage"))
-            .or_else(|| obj.get("usageData"))
-            .and_then(|v| v.as_object())
-        else {
+        let Some(tokens) = value_as_json_object(row.get("tokens_json")) else {
             continue;
         };
 
@@ -134,8 +165,8 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
             continue;
         }
 
-        let bubble_id = obj
-            .get("bubbleId")
+        let bubble_id = row
+            .get("bid")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .or_else(|| {
@@ -148,8 +179,8 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
             continue;
         }
 
-        let composer_id = obj
-            .get("composerId")
+        let composer_id = row
+            .get("cid")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string())
@@ -164,27 +195,19 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
             .get(&composer_id)
             .cloned()
             .or_else(|| {
-                obj.get("cwd")
-                    .or_else(|| obj.get("workspaceUri"))
+                row.get("proj")
                     .and_then(|v| v.as_str())
                     .and_then(strip_file_uri_project)
             })
             .unwrap_or_else(|| "Cursor".to_string());
 
-        let (model, raw_model) = obj
-            .get("modelName")
-            .or_else(|| obj.get("modelInfo").and_then(|m| m.get("modelName")))
-            .or_else(|| obj.get("model"))
+        let (model, raw_model) = row
+            .get("model")
             .and_then(|v| v.as_str())
             .map(split_model_names)
             .unwrap_or_else(|| ("unknown".to_string(), None));
 
-        let timestamp = parse_any_timestamp_utc(
-            obj.get("createdAt")
-                .or_else(|| obj.get("timestamp"))
-                .or_else(|| obj.get("unixMs")),
-            db_path,
-        );
+        let timestamp = parse_any_timestamp_utc(row.get("ts"), db_path);
         let date = timestamp.with_timezone(&Local).date_naive();
 
         out.push(UsageEvent {
@@ -445,6 +468,7 @@ pub(super) fn parse_antigravity(
     use_cache: bool,
 ) {
     let mut ag_meta: HashMap<String, AntigravityConvMeta> = HashMap::new();
+    let mut ag_db_sidecar: Option<PathBuf> = None;
 
     if let Some(db_path) = scan.antigravity_db.as_deref() {
         if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
@@ -493,6 +517,7 @@ pub(super) fn parse_antigravity(
                     },
                 );
             }
+            ag_db_sidecar = Some(canon_db);
         }
     }
 
@@ -501,9 +526,10 @@ pub(super) fn parse_antigravity(
                          is_json: bool,
                          fallback_cid: &str,
                          ag_meta: &HashMap<String, AntigravityConvMeta>,
+                         ag_sidecar: Option<&Path>,
                          seen_keys: &mut HashSet<String>,
                          out: &mut Vec<UsageEvent>| {
-        let parsed = maybe_cached_parse_file(cache, use_cache, canon_p, None, |cp, local_out| {
+        let parsed = maybe_cached_parse_file(cache, use_cache, canon_p, ag_sidecar, |cp, local_out| {
             let mut tmp_seen: HashSet<String> = HashSet::new();
             if is_json {
                 if let Some(txt) = read_cost_file_capped_nofollow(cp, MAX_COST_JSON_BYTES) {
@@ -586,7 +612,15 @@ pub(super) fn parse_antigravity(
                     .and_then(|s| s.to_str())
                     .unwrap_or("antigravity-session");
                 *files_scanned += 1;
-                parse_ag_file(&canon_p, fname == "usage.json", fallback_cid, &ag_meta, &mut seen_keys, out);
+                parse_ag_file(
+                    &canon_p,
+                    fname == "usage.json",
+                    fallback_cid,
+                    &ag_meta,
+                    ag_db_sidecar.as_deref(),
+                    &mut seen_keys,
+                    out,
+                );
             }
         }
     }
@@ -627,7 +661,15 @@ pub(super) fn parse_antigravity(
                     continue;
                 };
                 *files_scanned += 1;
-                parse_ag_file(&canon_p, fname.ends_with(".json"), "antigravity-app", &ag_meta, &mut seen_keys, out);
+                parse_ag_file(
+                    &canon_p,
+                    fname.ends_with(".json"),
+                    "antigravity-app",
+                    &ag_meta,
+                    ag_db_sidecar.as_deref(),
+                    &mut seen_keys,
+                    out,
+                );
             }
         }
     }
@@ -819,21 +861,25 @@ pub(super) fn parse_cline_like_tasks_dir(
             continue;
         };
         let task_id = entry.file_name().to_string_lossy().into_owned();
-        let task_project = crate::system::confined_non_symlink_under(
+        let meta_path = crate::system::confined_non_symlink_under(
             &task_dir,
             &task_dir.join("task_metadata.json"),
             false,
-        )
-        .and_then(|meta_path| read_cost_file_capped_nofollow(&meta_path, 256 * 1024))
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| {
-            v.get("cwd")
-                .or_else(|| v.get("workspace"))
-                .or_else(|| v.get("workspacePath"))
-                .or_else(|| v.get("project"))
-                .and_then(|x| x.as_str())
-                .and_then(strip_file_uri_project)
-        });
+        );
+        let load_task_project = || -> Option<String> {
+            meta_path
+                .as_deref()
+                .and_then(|mp| read_cost_file_capped_nofollow(mp, 256 * 1024))
+                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                .and_then(|v| {
+                    v.get("cwd")
+                        .or_else(|| v.get("workspace"))
+                        .or_else(|| v.get("workspacePath"))
+                        .or_else(|| v.get("project"))
+                        .and_then(|x| x.as_str())
+                        .and_then(strip_file_uri_project)
+                })
+        };
 
         let mut yielded = 0usize;
         if let Some(ui_path) = crate::system::confined_non_symlink_under(
@@ -842,9 +888,16 @@ pub(super) fn parse_cline_like_tasks_dir(
             false,
         ) {
             *files_scanned += 1;
-            let parsed = maybe_cached_parse_file(cache, use_cache, &ui_path, None, |p, buf| {
-                parse_cline_ui_messages(p, source_label, &task_id, &task_project, buf);
-            });
+            let parsed = maybe_cached_parse_file(
+                cache,
+                use_cache,
+                &ui_path,
+                meta_path.as_deref(),
+                |p, buf| {
+                    let task_project = load_task_project();
+                    parse_cline_ui_messages(p, source_label, &task_id, &task_project, buf);
+                },
+            );
             yielded = parsed.len();
             out.extend(parsed);
         }
@@ -856,10 +909,16 @@ pub(super) fn parse_cline_like_tasks_dir(
                 false,
             ) {
                 *files_scanned += 1;
-                let parsed =
-                    maybe_cached_parse_file(cache, use_cache, &api_path, None, |p, buf| {
+                let parsed = maybe_cached_parse_file(
+                    cache,
+                    use_cache,
+                    &api_path,
+                    meta_path.as_deref(),
+                    |p, buf| {
+                        let task_project = load_task_project();
                         parse_cline_api_history(p, source_label, &task_id, &task_project, buf);
-                    });
+                    },
+                );
                 out.extend(parsed);
             }
         }

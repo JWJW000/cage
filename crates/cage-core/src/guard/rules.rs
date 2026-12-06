@@ -594,49 +594,110 @@ pub fn evaluate_command_in_cwd(command: &str, cwd: Option<&str>) -> GuardVerdict
     evaluate_command_with_ctx(command, cwd, &cfg, repo_policy.as_ref())
 }
 
+#[derive(Default)]
+struct ShellQuoteState {
+    in_single: bool,
+    in_ansi_c: bool,
+    in_double: bool,
+    escaped: bool,
+}
+
+impl ShellQuoteState {
+    fn consume(&mut self, bytes: &[u8], i: usize) -> Option<usize> {
+        let b = bytes[i];
+        if self.in_ansi_c {
+            if self.escaped {
+                self.escaped = false;
+            } else if b == b'\\' {
+                self.escaped = true;
+            } else if b == b'\'' {
+                self.in_ansi_c = false;
+            }
+            return Some(1);
+        }
+        if self.in_single {
+            if b == b'\'' {
+                self.in_single = false;
+            }
+            return Some(1);
+        }
+        if self.escaped {
+            self.escaped = false;
+            return Some(1);
+        }
+        if b == b'\\' {
+            self.escaped = true;
+            return Some(1);
+        }
+        if self.in_double {
+            if b == b'"' {
+                self.in_double = false;
+            }
+            return Some(1);
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            self.in_ansi_c = true;
+            return Some(2);
+        }
+        if b == b'\'' {
+            self.in_single = true;
+            return Some(1);
+        }
+        if b == b'"' {
+            self.in_double = true;
+            return Some(1);
+        }
+        None
+    }
+}
+
 fn split_shell_segments_with_pipes(cmd: &str, split_single_pipe: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = cmd.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
+    let mut q = ShellQuoteState::default();
+    let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
     while i < bytes.len() {
+        if let Some(step) = q.consume(bytes, i) {
+            i += step;
+            continue;
+        }
         let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
+        if !split_single_pipe {
+            if b == b'(' {
+                paren_depth += 1;
+                i += 1;
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                in_double = false;
+            if b == b')' && paren_depth > 0 {
+                paren_depth -= 1;
+                i += 1;
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_double = true;
-            i += 1;
-            continue;
+            if b == b'{' {
+                let prev_ok = i == start
+                    || bytes[i - 1].is_ascii_whitespace()
+                    || matches!(bytes[i - 1], b';' | b'&' | b'|' | b'\n');
+                let next_ok = bytes
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_whitespace() || *c == b'\n');
+                if prev_ok && next_ok {
+                    brace_depth += 1;
+                    i += 1;
+                    continue;
+                }
+            }
+            if b == b'}' && brace_depth > 0 {
+                brace_depth -= 1;
+                i += 1;
+                continue;
+            }
+            if brace_depth > 0 || paren_depth > 0 {
+                i += 1;
+                continue;
+            }
         }
         if b == b';' || b == b'\n' {
             out.push(&cmd[start..i]);
@@ -700,45 +761,13 @@ fn split_unquoted_pipes(stmt: &str) -> Vec<&str> {
     let bytes = stmt.as_bytes();
     let mut start = 0usize;
     let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
+    let mut q = ShellQuoteState::default();
     while i < bytes.len() {
+        if let Some(step) = q.consume(bytes, i) {
+            i += step;
+            continue;
+        }
         let b = bytes[i];
-        if in_single {
-            if b == b'\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if escaped {
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if b == b'\\' {
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' {
-            in_single = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_double = true;
-            i += 1;
-            continue;
-        }
         if b == b'|' && bytes.get(i + 1) != Some(&b'|') {
             out.push(&stmt[start..i]);
             let step = if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
@@ -776,12 +805,59 @@ fn extract_command_substitutions(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = cmd.as_bytes();
     let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_ansi_c = false;
+    let mut escaped = false;
     while i < bytes.len() {
-        if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'(') {
+        let b = bytes[i];
+        if in_ansi_c {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'\'' {
+                in_ansi_c = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'\'') {
+            in_ansi_c = true;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
             let mut depth = 1usize;
             let start = i + 2;
             let mut j = start;
+            let mut inner_q = ShellQuoteState::default();
             while j < bytes.len() && depth > 0 {
+                if let Some(step) = inner_q.consume(bytes, j) {
+                    j += step;
+                    continue;
+                }
                 if bytes[j] == b'(' {
                     depth += 1;
                 } else if bytes[j] == b')' {
@@ -797,14 +873,28 @@ fn extract_command_substitutions(cmd: &str) -> Vec<String> {
                 j += 1;
             }
             i = if j < bytes.len() { j + 1 } else { bytes.len() };
-        } else if bytes[i] == b'`' {
+        } else if b == b'`' {
             let start = i + 1;
-            if let Some(rel_end) = cmd[start..].find('`') {
-                let inner = cmd[start..start + rel_end].trim();
+            let mut j = start;
+            let mut bt_escaped = false;
+            let mut found_end = None;
+            while j < bytes.len() {
+                if bt_escaped {
+                    bt_escaped = false;
+                } else if bytes[j] == b'\\' {
+                    bt_escaped = true;
+                } else if bytes[j] == b'`' {
+                    found_end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end_idx) = found_end {
+                let inner = cmd[start..end_idx].trim();
                 if !inner.is_empty() {
                     out.push(inner.to_string());
                 }
-                i = start + rel_end + 1;
+                i = end_idx + 1;
             } else {
                 i += 1;
             }
@@ -1064,19 +1154,124 @@ fn token_is_sensitive_cred_path(raw_tok: &str, include_env: bool) -> bool {
     })
 }
 
+fn classify_cred_dir(dest: &str) -> Option<&'static str> {
+    let dl = dest.trim_end_matches('/').to_ascii_lowercase();
+    if dl.ends_with(".ssh") || dl.contains(".ssh/") {
+        Some("ssh")
+    } else if dl.ends_with(".gnupg") || dl.contains(".gnupg/") {
+        Some("gnupg")
+    } else if dl.ends_with(".aws") || dl.contains(".aws/") {
+        Some("aws")
+    } else if dl.ends_with(".config/cage") || dl.contains(".config/cage/") {
+        Some("cage")
+    } else if dl.ends_with(".codex") || dl.contains(".codex/") {
+        Some("codex")
+    } else if dl.ends_with(".claude") || dl.contains(".claude/") {
+        Some("claude")
+    } else if dl.ends_with(".gemini") || dl.contains(".gemini/") {
+        Some("gemini")
+    } else if dl.ends_with(".kube") || dl.contains(".kube/") {
+        Some("kube")
+    } else if dl.ends_with(".docker") || dl.contains(".docker/") {
+        Some("docker")
+    } else if dl.ends_with(".config/gh") || dl.contains(".config/gh/") {
+        Some("gh")
+    } else {
+        None
+    }
+}
+
+fn token_touches_cred_in_dir(raw_tok: &str, dir_kind: &str) -> bool {
+    let trimmed = raw_tok.trim_matches(['"', '\'', ')', '}', ';']);
+    let mut candidates: Vec<&str> = Vec::with_capacity(3);
+    if !trimmed.starts_with('-') {
+        candidates.push(trimmed);
+    }
+    if let Some((_, rhs)) = trimmed.split_once('=') {
+        candidates.push(rhs);
+    }
+    if let Some((_, after_at)) = trimmed.split_once('@') {
+        candidates.push(after_at);
+    }
+    candidates.into_iter().any(|cand| {
+        let mut s = cand.trim_matches(['"', '\'', ')', '}', ';']);
+        s = s
+            .strip_prefix('@')
+            .or_else(|| s.strip_prefix('<'))
+            .unwrap_or(s);
+        s = s.strip_prefix("file://").unwrap_or(s);
+        let tl = s.trim_start_matches("./").to_ascii_lowercase();
+        if tl.is_empty() || tl.starts_with('-') {
+            return false;
+        }
+        let is_wildcard_or_dir_sweep =
+            (tl == "." || tl == "*" || tl == "?" || tl.contains('*') || tl.contains('?'))
+                && !(dir_kind == "ssh" && tl.ends_with(".pub"));
+        if is_wildcard_or_dir_sweep {
+            return true;
+        }
+        match dir_kind {
+            "ssh" => {
+                !tl.ends_with(".pub")
+                    && (tl.starts_with("id_") || tl == "config" || tl == "authorized_keys")
+            }
+            "gnupg" => tl.ends_with(".key") || tl.contains("private") || tl == "secring.gpg",
+            "aws" => tl == "credentials" || tl == "config",
+            "cage" => tl == "config.json" || tl.ends_with(".json"),
+            "codex" => tl == "auth.json",
+            "claude" => tl == ".credentials.json" || tl == "credentials.json",
+            "gemini" => tl == "oauth_creds.json",
+            "kube" => tl == "config",
+            "docker" => tl == "config.json",
+            "gh" => tl == "hosts.yml",
+            _ => false,
+        }
+    })
+}
+
 fn matches_structural_cred_exfil(cmd: &str) -> bool {
     let tokens: Vec<&str> = cmd
         .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&'))
         .filter(|t| !t.is_empty())
         .collect();
     let has_net_tool = tokens.iter().any(|t| {
-        let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+        let clean = strip_shell_token_prefix(t).trim_end_matches([')', '}', ';', '`']);
+        let base = clean.rsplit('/').next().unwrap_or(clean).to_ascii_lowercase();
         matches!(base.as_str(), "curl" | "wget" | "nc" | "ncat" | "http")
     });
-    has_net_tool
+    if has_net_tool
         && tokens
             .iter()
             .any(|t| token_is_sensitive_cred_path(t, true))
+    {
+        return true;
+    }
+    let mut cd_cred_dir: Option<&'static str> = None;
+    for seg in split_shell_segments(cmd) {
+        let seg_toks: Vec<&str> = seg.split_whitespace().collect();
+        if let Some(dest) = extract_cd_target(&seg_toks) {
+            cd_cred_dir = classify_cred_dir(dest);
+            continue;
+        }
+        let Some(dir_kind) = cd_cred_dir else {
+            continue;
+        };
+        let seg_has_net = seg_toks.iter().any(|t| {
+            let clean = strip_shell_token_prefix(t).trim_end_matches([')', '}', ';', '`']);
+            let base = clean.rsplit('/').next().unwrap_or(clean).to_ascii_lowercase();
+            matches!(base.as_str(), "curl" | "wget" | "nc" | "ncat" | "http")
+        });
+        if seg_has_net {
+            let (_, expanded_tokens) = expand_redirection_tokens(seg);
+            if expanded_tokens
+                .iter()
+                .any(|t| token_touches_cred_in_dir(t, dir_kind))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn matches_structural_cred_read(cmd: &str) -> bool {
@@ -1084,42 +1279,20 @@ fn matches_structural_cred_read(cmd: &str) -> bool {
         "cat", "less", "more", "head", "tail", "cp", "mv", "ln", "scp", "rsync", "tar", "zip",
         "gzip", "base64", "dd", "sed", "awk", "grep", "egrep", "fgrep", "rg", "jq", "xxd",
         "hexdump", "od", "strings", "diff", "nl", "paste", "cut", "sort", "uniq", "rev", "tac",
-        "openssl", "python", "python3", "perl", "ruby", "node", "bun", "deno", "php",
+        "openssl", "python", "python3", "perl", "ruby", "node", "bun", "deno", "php", "curl",
+        "wget", "nc", "ncat", "http",
     ];
     let mut cd_cred_dir: Option<&'static str> = None;
     for seg in split_shell_segments(cmd) {
         let tokens: Vec<&str> = seg.split_whitespace().collect();
         if let Some(dest) = extract_cd_target(&tokens) {
-            let dl = dest.trim_end_matches('/').to_ascii_lowercase();
-            cd_cred_dir = if dl.ends_with(".ssh") || dl.contains(".ssh/") {
-                Some("ssh")
-            } else if dl.ends_with(".gnupg") || dl.contains(".gnupg/") {
-                Some("gnupg")
-            } else if dl.ends_with(".aws") || dl.contains(".aws/") {
-                Some("aws")
-            } else if dl.ends_with(".config/cage") || dl.contains(".config/cage/") {
-                Some("cage")
-            } else if dl.ends_with(".codex") || dl.contains(".codex/") {
-                Some("codex")
-            } else if dl.ends_with(".claude") || dl.contains(".claude/") {
-                Some("claude")
-            } else if dl.ends_with(".gemini") || dl.contains(".gemini/") {
-                Some("gemini")
-            } else if dl.ends_with(".kube") || dl.contains(".kube/") {
-                Some("kube")
-            } else if dl.ends_with(".docker") || dl.contains(".docker/") {
-                Some("docker")
-            } else if dl.ends_with(".config/gh") || dl.contains(".config/gh/") {
-                Some("gh")
-            } else {
-                None
-            };
+            cd_cred_dir = classify_cred_dir(dest);
             continue;
         }
         let (has_input_redir, expanded_tokens) = expand_redirection_tokens(seg);
         let has_reader = has_input_redir
             || expanded_tokens.iter().any(|t| {
-                let clean = strip_shell_token_prefix(t);
+                let clean = strip_shell_token_prefix(t).trim_end_matches([')', '}', ';', '`']);
                 let base = clean.rsplit('/').next().unwrap_or(clean).to_ascii_lowercase();
                 READERS.contains(&base.as_str())
                     || base.starts_with("python3.")
@@ -1133,46 +1306,12 @@ fn matches_structural_cred_read(cmd: &str) -> bool {
             return true;
         }
         if let Some(dir_kind) = cd_cred_dir {
-            if has_reader {
-                let touches_secret = expanded_tokens.iter().any(|t| {
-                    let tl = t
-                        .trim_matches(['"', '\'', ')', '}', ';'])
-                        .trim_start_matches("./")
-                        .to_ascii_lowercase();
-                    if tl.is_empty() || tl.starts_with('-') {
-                        return false;
-                    }
-                    let is_wildcard_or_dir_sweep = (tl == "."
-                        || tl == "*"
-                        || tl == "?"
-                        || tl.contains('*')
-                        || tl.contains('?'))
-                        && !(dir_kind == "ssh" && tl.ends_with(".pub"));
-                    if is_wildcard_or_dir_sweep {
-                        return true;
-                    }
-                    match dir_kind {
-                        "ssh" => {
-                            !tl.ends_with(".pub")
-                                && (tl.starts_with("id_")
-                                    || tl == "config"
-                                    || tl == "authorized_keys")
-                        }
-                        "gnupg" => tl.ends_with(".key") || tl.contains("private") || tl == "secring.gpg",
-                        "aws" => tl == "credentials" || tl == "config",
-                        "cage" => tl == "config.json" || tl.ends_with(".json"),
-                        "codex" => tl == "auth.json",
-                        "claude" => tl == ".credentials.json" || tl == "credentials.json",
-                        "gemini" => tl == "oauth_creds.json",
-                        "kube" => tl == "config",
-                        "docker" => tl == "config.json",
-                        "gh" => tl == "hosts.yml",
-                        _ => false,
-                    }
-                });
-                if touches_secret {
-                    return true;
-                }
+            if has_reader
+                && expanded_tokens
+                    .iter()
+                    .any(|t| token_touches_cred_in_dir(t, dir_kind))
+            {
+                return true;
             }
         }
     }
@@ -1291,6 +1430,20 @@ fn matches_structural_guard_tamper(cmd: &str) -> bool {
             && (lower_seg.contains("core.hookspath")
                 || lower_seg.contains("core.fsmonitor")
                 || lower_seg.contains("core.sshcommand")
+                || lower_seg.contains("core.worktree")
+                || lower_seg.contains("core.pager")
+                || lower_seg.contains("core.editor")
+                || lower_seg.contains("core.askpass")
+                || lower_seg.contains("core.gitproxy")
+                || lower_seg.contains("core.alternaterefscommand")
+                || lower_seg.contains("credential.helper")
+                || lower_seg.contains("diff.external")
+                || lower_seg.contains(".textconv")
+                || lower_seg.contains(".driver")
+                || lower_seg.contains("gpg.program")
+                || lower_seg.contains("gpg.ssh.program")
+                || lower_seg.contains("uploadpack.packobjectshook")
+                || (lower_seg.contains("alias.") && lower_seg.contains('!'))
                 || lower_seg.contains("include.path")
                 || lower_seg.contains("includeif.")
                 || lower_seg.contains("filter."));
@@ -1496,7 +1649,7 @@ fn effective_stage_command<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'
     if idx >= tokens.len() {
         return None;
     }
-    let t = strip_shell_token_prefix(tokens[idx]);
+    let t = strip_shell_token_prefix(tokens[idx]).trim_end_matches([')', '}', ';', '`']);
     let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
     Some((base, &tokens[idx + 1..]))
 }
@@ -1516,11 +1669,17 @@ fn matches_structural_remote_exec(cmd: &str) -> bool {
         if pipe_stages.len() >= 2 {
             let mut saw_fetcher = false;
             for stage in &pipe_stages {
-                let toks: Vec<&str> = stage.split_whitespace().collect();
                 if saw_fetcher {
-                    if let Some((base, _)) = effective_stage_command(&toks) {
-                        if is_remote_exec_interpreter(&base) {
-                            return true;
+                    let inner = stage
+                        .trim()
+                        .trim_start_matches(['(', '{'])
+                        .trim_end_matches([')', '}']);
+                    for sub in split_shell_segments(inner) {
+                        let sub_toks: Vec<&str> = sub.split_whitespace().collect();
+                        if let Some((base, _)) = effective_stage_command(&sub_toks) {
+                            if is_remote_exec_interpreter(&base) {
+                                return true;
+                            }
                         }
                     }
                 }
@@ -1633,6 +1792,24 @@ pub(super) fn evaluate_command_with_ctx(
     let path_norm_raw = normalize_command_paths(trimmed);
     let shell_norm = normalize_shell_words(trimmed);
     let path_norm_shell = normalize_command_paths(&shell_norm);
+    let mut owned_subs: Vec<String> = Vec::new();
+    let mut frontier = extract_command_substitutions(trimmed);
+    for _ in 0..3 {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next_frontier = Vec::new();
+        for sub in frontier {
+            if owned_subs.len() >= 16 {
+                break;
+            }
+            if !owned_subs.contains(&sub) {
+                next_frontier.extend(extract_command_substitutions(&sub));
+                owned_subs.push(sub);
+            }
+        }
+        frontier = next_frontier;
+    }
     let mut cmd_variants: Vec<&str> = vec![trimmed];
     for cand in [
         path_norm_raw.as_str(),
@@ -1641,6 +1818,11 @@ pub(super) fn evaluate_command_with_ctx(
     ] {
         if !cmd_variants.contains(&cand) {
             cmd_variants.push(cand);
+        }
+    }
+    for sub in &owned_subs {
+        if !cmd_variants.contains(&sub.as_str()) {
+            cmd_variants.push(sub.as_str());
         }
     }
 

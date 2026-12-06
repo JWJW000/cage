@@ -354,10 +354,20 @@ export function CreateWorktreeDrawer({
   const [createRepoTrust, setCreateRepoTrust] = useState<RepoTrustReport | null>(null);
 
   useEffect(() => {
-    if (!createRepoPath && repoOptions.length > 0) {
+    if (repoOptions.length === 0) {
+      if (createRepoPath) setCreateRepoPath("");
+      return;
+    }
+    if (!createRepoPath || !repoOptions.some((o) => o.value === createRepoPath)) {
       setCreateRepoPath(repoOptions[0].value);
     }
   }, [createRepoPath, repoOptions]);
+
+  useEffect(() => {
+    if (open) {
+      setCreateTerminal(defaultTerminal);
+    }
+  }, [open, defaultTerminal]);
 
   useEffect(() => {
     setCreateRepoTrust(null);

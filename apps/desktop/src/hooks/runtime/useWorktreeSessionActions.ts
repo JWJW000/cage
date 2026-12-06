@@ -34,6 +34,7 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
   const worktreeSeqRef = useRef(0);
   const sessionSearchSeqRef = useRef(0);
   const replaySeqRef = useRef(0);
+  const inFlightOpsRef = useRef<Set<string>>(new Set());
 
   const handleRefreshWorktrees = useCallback(
     async (includeBloat: boolean) => {
@@ -93,6 +94,9 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
         return true;
       }
       if (!IS_TAURI) return false;
+      const opKey = `prune:${worktreePath}`;
+      if (inFlightOpsRef.current.has(opKey)) return false;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<WorktreePruneResult>("prune_worktree_cmd", {
           worktreePath,
@@ -108,6 +112,8 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
       } catch (e) {
         showToast(`清理 Worktree 失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [handleRefreshWorktrees, showToast]
@@ -183,6 +189,9 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
         };
       }
       if (!IS_TAURI) return null;
+      const opKey = `commit:${worktreePath}`;
+      if (inFlightOpsRef.current.has(opKey)) return null;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<WorktreeCommitResult>("commit_worktree_cmd", {
           worktreePath,
@@ -200,6 +209,8 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
       } catch (e) {
         showToast(`提交变更失败：${String(e)}`, "err");
         return null;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [handleRefreshWorktrees, showToast, worktreeRadar]
@@ -229,6 +240,9 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
         };
       }
       if (!IS_TAURI) return null;
+      const opKey = `discard:${worktreePath}`;
+      if (inFlightOpsRef.current.has(opKey)) return null;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<WorktreeDiscardResult>("discard_worktree_changes_cmd", {
           worktreePath,
@@ -241,6 +255,8 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
       } catch (e) {
         showToast(`丢弃变更失败：${String(e)}`, "err");
         return null;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [handleRefreshWorktrees, showToast]
@@ -289,6 +305,9 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
         };
       }
       if (!IS_TAURI) return null;
+      const opKey = `create:${opts.repoPath}:${branch}`;
+      if (inFlightOpsRef.current.has(opKey)) return null;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<WorktreeCreateResult>("create_agent_worktree_cmd", {
           repoPath: opts.repoPath,
@@ -310,6 +329,8 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
       } catch (e) {
         showToast(`创建工作区失败：${String(e)}`, "err");
         return null;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [handleRefreshWorktrees, showToast]

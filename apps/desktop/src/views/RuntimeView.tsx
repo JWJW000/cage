@@ -6,7 +6,7 @@ import type {
   SessionHandoffReport,
   WorktreeDiffReport,
 } from "../types";
-import { terminalDisplayLabel } from "../utils";
+import { buildTerminalOptions } from "../utils";
 import { CheckpointsTab } from "./runtime/CheckpointsTab";
 import { RuntimeInspectorDrawer } from "./runtime/RuntimeInspectorDrawer";
 import { RuntimeProcessesSection } from "./runtime/RuntimeProcessesSection";
@@ -137,16 +137,10 @@ export function RuntimeView({
       .map((p) => ({ value: p.path, label: p.name }));
   }, [worktreeRadar?.repos, status.memory_overview.projects]);
 
-  const terminalOptions = useMemo(() => {
-    const list =
-      availableTerminals.length > 0
-        ? availableTerminals
-        : status.installed_apps.filter((a) => a.kind === "terminal");
-    return [
-      { value: "auto", label: "自动检测" },
-      ...list.map((app) => ({ value: app.id, label: terminalDisplayLabel(app) })),
-    ];
-  }, [availableTerminals, status.installed_apps]);
+  const terminalOptions = useMemo(
+    () => buildTerminalOptions(availableTerminals, status.installed_apps),
+    [availableTerminals, status.installed_apps]
+  );
 
   const suggestedFreePort = useMemo(() => {
     const used = new Set(status.ports.map((p) => p.port));

@@ -24,7 +24,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
     orphans,
     pendingApprovals,
     selectedProjectPath,
-    flushPendingConfigSave,
+    runSerializedConfigMutation,
     setStatus,
     setOrphans,
     setAttentionEvents,
@@ -84,7 +84,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         }
         return;
       }
-      const opKey = dryRun ? `kill-port-dry:${port}` : `kill-port:${port}`;
+      const opKey = `kill-port:${port}`;
       if (inFlightOpsRef.current.has(opKey)) return;
       inFlightOpsRef.current.add(opKey);
       try {
@@ -191,7 +191,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已清理 ${targets.length} 个孤儿进程`);
         return;
       }
-      const opKey = dryRun ? "cleanup-orphans:dry" : "cleanup-orphans:apply";
+      const opKey = "cleanup-orphans";
       if (inFlightOpsRef.current.has(opKey)) return;
       inFlightOpsRef.current.add(opKey);
       try {
@@ -621,18 +621,28 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         return true;
       }
       if (!IS_TAURI) return false;
-      await flushPendingConfigSave();
+      const opKey = `upsert-preset:${cleanName.toLowerCase()}`;
+      if (inFlightOpsRef.current.has(opKey)) return false;
+      inFlightOpsRef.current.add(opKey);
       try {
-        const nextCfg = await invoke<CageConfig>("upsert_launch_preset_cmd", { preset });
-        setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+        await runSerializedConfigMutation(
+          () => invoke<CageConfig>("upsert_launch_preset_cmd", { preset }),
+          (nextCfg, isLatest) => {
+            if (isLatest) {
+              setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+            }
+          }
+        );
         showToast(`已保存预设 · ${cleanName}`);
         return true;
       } catch (e) {
         showToast(`保存预设失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, showToast]
+    [runSerializedConfigMutation, showToast]
   );
 
   const handleDeleteLaunchPreset = useCallback(
@@ -654,16 +664,26 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
-      await flushPendingConfigSave();
+      const opKey = `delete-preset:${name.trim().toLowerCase()}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
-        const nextCfg = await invoke<CageConfig>("delete_launch_preset_cmd", { name });
-        setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+        await runSerializedConfigMutation(
+          () => invoke<CageConfig>("delete_launch_preset_cmd", { name }),
+          (nextCfg, isLatest) => {
+            if (isLatest) {
+              setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
+            }
+          }
+        );
         showToast(`已删除预设 · ${name}`);
       } catch (e) {
         showToast(`删除预设失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, showToast]
+    [runSerializedConfigMutation, showToast]
   );
 
   return {

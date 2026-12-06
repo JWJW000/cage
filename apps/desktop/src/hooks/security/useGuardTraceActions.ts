@@ -20,7 +20,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
     selectedProjectPath,
     traceHoursRef,
     traceSeqRef,
-    flushPendingConfigSave,
+    runSerializedConfigMutation,
     setStatus,
     setGuardVerdict,
     setDoctorReport,
@@ -34,6 +34,7 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
   const manualTraceSeqRef = useRef(0);
   const checkCmdSeqRef = useRef(0);
   const doctorSeqRef = useRef(0);
+  const inFlightOpsRef = useRef<Set<string>>(new Set());
 
   const handleCheckCommand = useCallback(
     async (command: string) => {
@@ -155,19 +156,32 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已更新规则 ${ruleId} 策略`);
         return;
       }
-      await flushPendingConfigSave();
+      const opKey = `set-rule:${ruleId}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
-        const rules = await invoke<GuardRuleInfo[]>("update_guard_rule_mode", { ruleId, mode });
-        const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
-        setStatus((prev) =>
-          prev ? { ...prev, guard_rules: rules, ...(freshCfg ? { config: freshCfg } : {}) } : prev
+        await runSerializedConfigMutation(
+          async () => {
+            const rules = await invoke<GuardRuleInfo[]>("update_guard_rule_mode", { ruleId, mode });
+            const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
+            return { rules, freshCfg };
+          },
+          ({ rules, freshCfg }, isLatest) => {
+            setStatus((prev) =>
+              prev
+                ? { ...prev, guard_rules: rules, ...(isLatest && freshCfg ? { config: freshCfg } : {}) }
+                : prev
+            );
+          }
         );
         showToast(`已更新规则 ${ruleId} 为「${mode === "block" ? "拦截" : mode === "warn" ? "告警" : "关闭"}」`);
       } catch (e) {
         showToast(`更新规则失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, showToast]
+    [runSerializedConfigMutation, showToast]
   );
 
   const handleAddCustomRule = useCallback(
@@ -188,26 +202,39 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已添加自定义规则「${nextRule.name}」`);
         return true;
       }
-      await flushPendingConfigSave();
+      const opKey = "add-custom-rule";
+      if (inFlightOpsRef.current.has(opKey)) return false;
+      inFlightOpsRef.current.add(opKey);
       try {
-        const rules = await invoke<GuardRuleInfo[]>("create_custom_guard_rule", {
-          name,
-          pattern,
-          decision,
-          reason,
-        });
-        const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
-        setStatus((prev) =>
-          prev ? { ...prev, guard_rules: rules, ...(freshCfg ? { config: freshCfg } : {}) } : prev
+        await runSerializedConfigMutation(
+          async () => {
+            const rules = await invoke<GuardRuleInfo[]>("create_custom_guard_rule", {
+              name,
+              pattern,
+              decision,
+              reason,
+            });
+            const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
+            return { rules, freshCfg };
+          },
+          ({ rules, freshCfg }, isLatest) => {
+            setStatus((prev) =>
+              prev
+                ? { ...prev, guard_rules: rules, ...(isLatest && freshCfg ? { config: freshCfg } : {}) }
+                : prev
+            );
+          }
         );
         showToast(`已添加自定义规则「${name}」`);
         return true;
       } catch (e) {
         showToast(`添加规则失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, showToast]
+    [runSerializedConfigMutation, showToast]
   );
 
   const handleDeleteCustomRule = useCallback(
@@ -221,19 +248,32 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已删除规则 ${ruleId}`);
         return;
       }
-      await flushPendingConfigSave();
+      const opKey = `del-rule:${ruleId}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
-        const rules = await invoke<GuardRuleInfo[]>("remove_custom_guard_rule", { ruleId });
-        const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
-        setStatus((prev) =>
-          prev ? { ...prev, guard_rules: rules, ...(freshCfg ? { config: freshCfg } : {}) } : prev
+        await runSerializedConfigMutation(
+          async () => {
+            const rules = await invoke<GuardRuleInfo[]>("remove_custom_guard_rule", { ruleId });
+            const freshCfg = await invoke<CageConfig>("get_config").catch(() => null);
+            return { rules, freshCfg };
+          },
+          ({ rules, freshCfg }, isLatest) => {
+            setStatus((prev) =>
+              prev
+                ? { ...prev, guard_rules: rules, ...(isLatest && freshCfg ? { config: freshCfg } : {}) }
+                : prev
+            );
+          }
         );
         showToast(`已删除自定义规则 ${ruleId}`);
       } catch (e) {
         showToast(`删除规则失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, showToast]
+    [runSerializedConfigMutation, showToast]
   );
 
   const handleAutoFix = useCallback(

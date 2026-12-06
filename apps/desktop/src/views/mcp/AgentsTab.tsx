@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { FolderOpen, Trash2 } from "lucide-react";
+import { clickableRowProps } from "../../lib/a11y";
 import type { DetectedAgent } from "../../types";
 import { AGENT_CAT_LABELS } from "./types";
 
@@ -65,6 +66,7 @@ export function AgentsTab({
                 key={ag.id}
                 className={`skill-card ${isSel ? "selected" : ""}`}
                 onClick={() => onSelectAgent(ag.id)}
+                {...clickableRowProps(() => onSelectAgent(ag.id))}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>

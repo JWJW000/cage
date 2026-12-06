@@ -114,6 +114,38 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
     }
   }, [commitConfigSave]);
 
+  const runSerializedConfigMutation = useCallback(
+    async <T,>(
+      fn: () => Promise<T>,
+      applyResult?: (res: T, isLatestConfig: boolean) => void
+    ): Promise<T> => {
+      await flushPendingConfigSave();
+      const prevFlight = inFlightPromiseRef.current;
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      inFlightCountRef.current += 1;
+      inFlightPromiseRef.current = gate;
+      try {
+        if (prevFlight) {
+          await prevFlight.catch(() => {});
+        }
+        const seq = ++writeSeqRef.current;
+        const result = await fn();
+        applyResult?.(result, writeSeqRef.current === seq);
+        return result;
+      } finally {
+        inFlightCountRef.current = Math.max(0, inFlightCountRef.current - 1);
+        if (inFlightPromiseRef.current === gate) {
+          inFlightPromiseRef.current = null;
+        }
+        release();
+      }
+    },
+    [flushPendingConfigSave]
+  );
+
   const snapshotConfigWriteSeq = useCallback(() => writeSeqRef.current, []);
 
   const hasPendingConfigSave = useCallback(
@@ -127,6 +159,7 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
   return {
     handleSaveConfig,
     flushPendingConfigSave,
+    runSerializedConfigMutation,
     snapshotConfigWriteSeq,
     hasPendingConfigSave,
   };

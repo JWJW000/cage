@@ -96,6 +96,7 @@ export function SettingsBillingTab({
   const [pricingCacheRead, setPricingCacheRead] = useState("");
   const [pricingCacheWrite, setPricingCacheWrite] = useState("");
   const [confirmDeletePricing, setConfirmDeletePricing] = useState<string | null>(null);
+  const [deletingPricingPattern, setDeletingPricingPattern] = useState<string | null>(null);
   const [savingPricing, setSavingPricing] = useState(false);
 
   const pricingOverrides = config.custom_model_pricing ?? [];
@@ -379,16 +380,24 @@ export function SettingsBillingTab({
                       <button
                         type="button"
                         className="btn danger sm"
-                        onClick={() => {
-                          onDeleteModelPricing(ov.model_pattern);
-                          setConfirmDeletePricing(null);
+                        disabled={deletingPricingPattern !== null}
+                        onClick={async () => {
+                          if (deletingPricingPattern !== null) return;
+                          setDeletingPricingPattern(ov.model_pattern);
+                          try {
+                            await onDeleteModelPricing(ov.model_pattern);
+                          } finally {
+                            setDeletingPricingPattern(null);
+                            setConfirmDeletePricing(null);
+                          }
                         }}
                       >
-                        确认删除
+                        {deletingPricingPattern === ov.model_pattern ? "删除中..." : "确认删除"}
                       </button>
                       <button
                         type="button"
                         className="btn ghost sm"
+                        disabled={deletingPricingPattern === ov.model_pattern}
                         onClick={() => setConfirmDeletePricing(null)}
                       >
                         取消

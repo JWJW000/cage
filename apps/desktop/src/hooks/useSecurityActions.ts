@@ -23,7 +23,10 @@ export interface SecurityActionsDeps {
   traceHoursRef: MutableRefObject<number>;
   traceSeqRef: MutableRefObject<number>;
   gatewayRefreshSeqRef: MutableRefObject<number>;
-  flushPendingConfigSave: () => Promise<void>;
+  runSerializedConfigMutation: <T>(
+    fn: () => Promise<T>,
+    applyResult?: (res: T, isLatestConfig: boolean) => void
+  ) => Promise<T>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCageMcpStatus: Dispatch<SetStateAction<CageMcpStatusOverview | null>>;
   setRegisteringCageMcp: Dispatch<SetStateAction<boolean>>;

@@ -21,7 +21,7 @@ import type {
   LlmModelRef,
   LlmProviderConfig,
 } from "../../types";
-import { fmtBytes, fmtLocalTime, terminalDisplayLabel } from "../../utils";
+import { buildTerminalOptions, fmtBytes, fmtLocalTime } from "../../utils";
 import type { SettingsTab, ThemeMode } from "../SettingsView";
 
 interface Props {
@@ -178,13 +178,7 @@ export function SettingsGeneralTab({
             <div style={{ fontWeight: 500 }}>默认终端</div>
             <MacPopUpButton
               value={config.preferred_terminal ?? "auto"}
-              options={[
-                { value: "auto", label: "自动检测" },
-                ...availableTerminals.map((t) => ({
-                  value: t.id,
-                  label: terminalDisplayLabel(t),
-                })),
-              ]}
+              options={buildTerminalOptions(availableTerminals)}
               onChange={(v) => onSaveConfig({ ...config, preferred_terminal: v })}
             />
           </div>

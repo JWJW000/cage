@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, FolderOpen, GitBranch, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { clickableRowProps } from "../../lib/a11y";
 import type { WorktreeRadarReport } from "../../types";
 import { fmtBytes } from "../../utils";
 import { collisionSevLabel } from "./types";
@@ -172,6 +173,7 @@ export function WorktreesTab({
                   onClick={() => {
                     if (canInspectDiff) onOpenDiffDrawer(wt.path);
                   }}
+                  {...(canInspectDiff ? clickableRowProps(() => onOpenDiffDrawer(wt.path)) : {})}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>

@@ -189,8 +189,12 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
     if (IS_DEMO) {
       const mod = await loadDemoData();
       if (probeSeqRef.current !== seq) return;
-      setMcpSecurity((prev) => prev ?? mod.DEMO_MCP_SECURITY_REPORT);
-      const count = (mcpSecurity ?? mod.DEMO_MCP_SECURITY_REPORT).probes.length;
+      let count = mod.DEMO_MCP_SECURITY_REPORT.probes.length;
+      setMcpSecurity((prev) => {
+        const next = prev ?? mod.DEMO_MCP_SECURITY_REPORT;
+        count = next.probes.length;
+        return next;
+      });
       showToast(`探测完成 · ${count} 个 MCP 服务`);
       return;
     }
@@ -210,7 +214,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         setProbingMcp(false);
       }
     }
-  }, [mcpSecurity, showToast]);
+  }, [showToast]);
 
   const handlePinMcpServer = useCallback(
     async (srv: ManagedMcpServer) => {
@@ -567,11 +571,13 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
           rollback,
         });
         if (!dryRun) {
-          gatewayRefreshSeqRef.current += 1;
+          const seq = ++gatewayRefreshSeqRef.current;
           const next = await invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", {
             sourceFilter: null,
           });
-          setMcpGateway(next);
+          if (gatewayRefreshSeqRef.current === seq) {
+            setMcpGateway(next);
+          }
           await refresh(true, true);
         }
         showToast(res.message);
@@ -681,11 +687,13 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
           agentId,
           dryRun: false,
         });
-        gatewayRefreshSeqRef.current += 1;
+        const seq = ++gatewayRefreshSeqRef.current;
         const next = await invoke<McpGatewayStatus>("get_mcp_gateway_status_cmd", {
           sourceFilter: null,
         });
-        setMcpGateway(next);
+        if (gatewayRefreshSeqRef.current === seq) {
+          setMcpGateway(next);
+        }
         await refresh(true);
         showToast(agentId === "all" ? "已接入全部支持网关的客户端" : `已接入 ${agentId}`);
       } catch (e) {

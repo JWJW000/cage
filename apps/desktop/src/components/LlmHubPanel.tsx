@@ -147,6 +147,17 @@ export function LlmHubPanel({
     const nextConfig: CageConfig = {
       ...latestConfig,
       llm_hub: nextHub,
+      ...(nextHub.providers.length === 0
+        ? {
+            llm: {
+              ...latestConfig.llm,
+              enabled: false,
+              base_url: "",
+              model: "",
+              api_key: "",
+            },
+          }
+        : {}),
     };
     configRef.current = nextConfig;
     hubRef.current = nextHub;

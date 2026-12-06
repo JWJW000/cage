@@ -95,20 +95,24 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
 
   const handlePinFact = useCallback(
     async (factId: string, pinned: boolean) => {
+      const opKey = `pin:${factId}`;
+      if (!IS_DEMO && inFlightRef.current.has(opKey)) return;
       const targetProj = selectedProjectPath;
-      const prevPinned = memoryDetail?.facts.find((f) => f.id === factId)?.pinned ?? !pinned;
-      setMemoryDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              facts: prev.facts.map((f) => (f.id === factId ? { ...f, pinned } : f)),
-            }
-          : prev
-      );
+      let prevPinned = !pinned;
+      setMemoryDetail((prev) => {
+        if (!prev) return prev;
+        const existing = prev.facts.find((f) => f.id === factId);
+        if (existing) prevPinned = existing.pinned;
+        return {
+          ...prev,
+          facts: prev.facts.map((f) => (f.id === factId ? { ...f, pinned } : f)),
+        };
+      });
       if (IS_DEMO) {
         showToast(pinned ? "已锁定为人工确认真相" : "已取消锁定");
         return;
       }
+      inFlightRef.current.add(opKey);
       try {
         const msg = await invoke<string>("pin_memory_fact", { factId, pinned });
         showToast(msg);
@@ -129,28 +133,34 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           );
         }
         showToast(`操作失败：${String(e)}`, "err");
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
-    [loadProjectMemory, memoryDetail?.facts, selectedProjectPath, selectedProjectPathRef, showToast]
+    [loadProjectMemory, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
   const handleDismissFact = useCallback(
     async (factId: string, dismissed: boolean) => {
+      const opKey = `dismiss:${factId}`;
+      if (!IS_DEMO && inFlightRef.current.has(opKey)) return;
       const targetProj = selectedProjectPath;
-      const prevDismissed = memoryDetail?.facts.find((f) => f.id === factId)?.dismissed ?? !dismissed;
-      setMemoryDetail((prev) =>
-        prev
-          ? {
-              ...prev,
-              facts: prev.facts.map((f) => (f.id === factId ? { ...f, dismissed } : f)),
-            }
-          : prev
-      );
+      let prevDismissed = !dismissed;
+      setMemoryDetail((prev) => {
+        if (!prev) return prev;
+        const existing = prev.facts.find((f) => f.id === factId);
+        if (existing) prevDismissed = existing.dismissed;
+        return {
+          ...prev,
+          facts: prev.facts.map((f) => (f.id === factId ? { ...f, dismissed } : f)),
+        };
+      });
       if (IS_DEMO) {
         showToast("已忽略此条记忆告警");
         return;
       }
+      inFlightRef.current.add(opKey);
       try {
         const msg = await invoke<string>("dismiss_memory_fact", { factId, dismissed });
         showToast(msg);
@@ -171,9 +181,11 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
           );
         }
         showToast(`操作失败：${String(e)}`, "err");
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
-    [loadProjectMemory, memoryDetail?.facts, selectedProjectPath, selectedProjectPathRef, showToast]
+    [loadProjectMemory, selectedProjectPath, selectedProjectPathRef, showToast]
   );
 
 
@@ -252,6 +264,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return true;
       }
       const targetProj = selectedProjectPath;
+      const opKey = `remove-line:${sourcePath}:${lineNumber}`;
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<MemoryLineEditResult>("remove_memory_fact_line", {
           sourcePath,
@@ -270,6 +285,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       } catch (e) {
         showToast(`删除行失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
@@ -394,6 +411,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return true;
       }
       const targetProj = selectedProjectPath;
+      const opKey = `replace-line:${sourcePath}:${lineNumber}`;
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<MemoryMutationResult>("replace_memory_fact_line", {
           projectPath: targetProj,
@@ -414,6 +434,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       } catch (e) {
         showToast(`更新失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
@@ -523,6 +545,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         };
       }
       const targetProj = selectedProjectPath;
+      const opKey = `conflict:${winnerFactId}:${loserFactId}`;
+      if (inFlightRef.current.has(opKey)) return null;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<MemoryMutationResult>("resolve_memory_conflict_cmd", {
           projectPath: targetProj,
@@ -542,6 +567,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       } catch (e) {
         showToast(`冲突裁决失败：${String(e)}`, "err");
         return null;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
@@ -600,6 +627,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return true;
       }
       const targetProj = selectedProjectPath;
+      const opKey = `batch-fix:${targetProj}`;
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<MemoryMutationResult>("batch_fix_memory_facts", {
           projectPath: targetProj,
@@ -615,6 +645,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       } catch (e) {
         showToast(`批量修复失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [loadProjectMemory, memoryDetail, recomputeDemoDetail, refresh, selectedProjectPath, selectedProjectPathRef, showToast]
@@ -1371,6 +1403,9 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         return true;
       }
       const targetProj = selectedProjectPath;
+      const opKey = `approve-candidate:${candidateId}`;
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<CandidateApproveResult>("approve_project_memory_candidate", {
           projectPath: targetProj,
@@ -1388,6 +1423,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       } catch (e) {
         showToast(`批准写入失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [loadProjectMemory, refresh, selectedProjectPath, selectedProjectPathRef, showToast]

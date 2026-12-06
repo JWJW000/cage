@@ -291,7 +291,7 @@ export function MainApp({
 
   const {
     handleSaveConfig,
-    flushPendingConfigSave,
+    runSerializedConfigMutation,
     snapshotConfigWriteSeq,
     hasPendingConfigSave,
   } = useConfigSaver({ setStatus, showToast });
@@ -501,7 +501,7 @@ export function MainApp({
     traceHoursRef,
     traceSeqRef,
     gatewayRefreshSeqRef,
-    flushPendingConfigSave,
+    runSerializedConfigMutation,
     setStatus,
     setCageMcpStatus,
     setRegisteringCageMcp,
@@ -576,7 +576,7 @@ export function MainApp({
     worktreeRadar,
     selectedProjectPath,
     approvalEventEpochRef,
-    flushPendingConfigSave,
+    runSerializedConfigMutation,
     setStatus,
     setOrphans,
     setAttentionEvents,
@@ -618,7 +618,7 @@ export function MainApp({
     status,
     costWindow,
     allCostReport,
-    flushPendingConfigSave,
+    runSerializedConfigMutation,
     setStatus,
     setCostWindow,
     setAllCostReport,

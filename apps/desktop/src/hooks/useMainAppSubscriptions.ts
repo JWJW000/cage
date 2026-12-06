@@ -251,7 +251,6 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     showToast,
     traceHoursRef,
     traceSeqRef,
-    gatewayRefreshSeqRef,
     viewRef,
   ]);
 

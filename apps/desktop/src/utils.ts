@@ -17,6 +17,20 @@ export function terminalDisplayLabel(app: InstalledApp): string {
   }
 }
 
+export function buildTerminalOptions(
+  availableTerminals: InstalledApp[],
+  installedApps?: InstalledApp[]
+): { value: string; label: string }[] {
+  const list =
+    availableTerminals.length > 0
+      ? availableTerminals
+      : (installedApps ?? []).filter((a) => a.kind === "terminal");
+  return [
+    { value: "auto", label: "自动检测" },
+    ...list.map((app) => ({ value: app.id, label: terminalDisplayLabel(app) })),
+  ];
+}
+
 export function isAutoFixableAudit(id: string): boolean {
   return (
     id === "AUD-PERM-01" ||

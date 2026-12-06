@@ -8,6 +8,7 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { clickableRowProps } from "../../lib/a11y";
 import type { SkillRuleItem, SkillsSecurityReport } from "../../types";
 import { fmtBytes, fmtTokens, sevLabel, sevTone } from "../../utils";
 import { SKILL_SYNC_TARGET_CHIPS, skillCategoryLabel } from "./types";
@@ -155,6 +156,7 @@ export function SkillsTab({
                   key={item.path}
                   className={`skill-card ${isSel ? "selected" : ""}`}
                   onClick={() => onSelectSkill(item.path)}
+                  {...clickableRowProps(() => onSelectSkill(item.path))}
                 >
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600, minWidth: 0, flex: 1 }}>

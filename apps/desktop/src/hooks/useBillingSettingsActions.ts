@@ -29,7 +29,10 @@ export interface BillingSettingsActionsDeps {
   status: StatusSnapshot | null;
   costWindow: string;
   allCostReport: CostReport | null;
-  flushPendingConfigSave: () => Promise<void>;
+  runSerializedConfigMutation: <T>(
+    fn: () => Promise<T>,
+    applyResult?: (res: T, isLatestConfig: boolean) => void
+  ) => Promise<T>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCostWindow: Dispatch<SetStateAction<string>>;
   setAllCostReport: Dispatch<SetStateAction<CostReport | null>>;
@@ -50,7 +53,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     status,
     costWindow,
     allCostReport,
-    flushPendingConfigSave,
+    runSerializedConfigMutation,
     setStatus,
     setCostWindow,
     setAllCostReport,
@@ -80,6 +83,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      const opKey = "check-update";
+      if (inFlightRef.current.has(opKey)) return;
+      inFlightRef.current.add(opKey);
       if (!silent) setCheckingUpdate(true);
       try {
         const info = await invoke<AppUpdateInfo>("check_app_update");
@@ -95,6 +101,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       } catch (e) {
         if (!silent) showToast(`检查更新失败：${String(e)}`, "err");
       } finally {
+        inFlightRef.current.delete(opKey);
         if (!silent) setCheckingUpdate(false);
       }
     },
@@ -119,7 +126,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
-      const opKey = dryRun ? "install-update:dry" : "install-update:apply";
+      const opKey = "install-update";
       if (inFlightRef.current.has(opKey)) return;
       inFlightRef.current.add(opKey);
       setInstallingUpdate(true);
@@ -237,6 +244,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       return;
     }
     if (!IS_TAURI) return;
+    const opKey = "rescan-caches";
+    if (inFlightRef.current.has(opKey)) return;
+    inFlightRef.current.add(opKey);
     setRefreshing(true);
     try {
       const report = await invoke<CleanerReport>("scan_dev_caches");
@@ -245,6 +255,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     } catch (e) {
       showToast(`扫描缓存失败：${String(e)}`, "err");
     } finally {
+      inFlightRef.current.delete(opKey);
       setRefreshing(false);
     }
   }, [showToast]);
@@ -255,6 +266,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       showToast("已将 cage CLI 链接至 /usr/local/bin/cage");
       return;
     }
+    const opKey = "install-cli";
+    if (inFlightRef.current.has(opKey)) return;
+    inFlightRef.current.add(opKey);
     setInstallingCli(true);
     try {
       const msg = await invoke<string>("install_cage_cli_to_path");
@@ -264,6 +278,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     } catch (e) {
       showToast(`安装 CLI 失败：${String(e)}`, "err");
     } finally {
+      inFlightRef.current.delete(opKey);
       setInstallingCli(false);
     }
   }, [showToast]);
@@ -277,7 +292,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         );
         return;
       }
-      const opKey = dryRun ? "clean-caches:dry" : "clean-caches:apply";
+      const opKey = "clean-caches";
       if (inFlightRef.current.has(opKey)) return;
       inFlightRef.current.add(opKey);
       try {
@@ -322,21 +337,32 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return true;
       }
       if (!IS_TAURI) return false;
-      await flushPendingConfigSave();
+      const opKey = `upsert-pricing:${entry.model_pattern.trim().toLowerCase()}`;
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
-        const cfg = await invoke<CageConfig>("upsert_model_pricing_override", {
-          overrideEntry: entry,
-        });
-        setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
+        await runSerializedConfigMutation(
+          () =>
+            invoke<CageConfig>("upsert_model_pricing_override", {
+              overrideEntry: entry,
+            }),
+          (cfg, isLatest) => {
+            if (isLatest) {
+              setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
+            }
+          }
+        );
         showToast(`已保存定价规则 · ${entry.model_pattern}`);
         await refresh(true, true);
         return true;
       } catch (e) {
         showToast(`保存定价失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, refresh, showToast]
+    [refresh, runSerializedConfigMutation, showToast]
   );
 
 
@@ -360,17 +386,27 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
-      await flushPendingConfigSave();
+      const opKey = `delete-pricing:${modelPattern.trim().toLowerCase()}`;
+      if (inFlightRef.current.has(opKey)) return;
+      inFlightRef.current.add(opKey);
       try {
-        const cfg = await invoke<CageConfig>("delete_model_pricing_override", { modelPattern });
-        setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
+        await runSerializedConfigMutation(
+          () => invoke<CageConfig>("delete_model_pricing_override", { modelPattern }),
+          (cfg, isLatest) => {
+            if (isLatest) {
+              setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
+            }
+          }
+        );
         showToast(`已删除定价规则 · ${modelPattern}`);
         await refresh(true, true);
       } catch (e) {
         showToast(`删除定价失败：${String(e)}`, "err");
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, refresh, showToast]
+    [refresh, runSerializedConfigMutation, showToast]
   );
 
 
@@ -440,10 +476,18 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         };
       }
       if (!IS_TAURI) return null;
-      await flushPendingConfigSave();
+      const opKey = "import-local-llm";
+      if (inFlightRef.current.has(opKey)) return null;
+      inFlightRef.current.add(opKey);
       try {
-        const res = await invoke<LocalImportResult>("import_local_llm_sources", { picks });
-        setStatus((prev) => (prev ? { ...prev, config: res.config } : prev));
+        const res = await runSerializedConfigMutation(
+          () => invoke<LocalImportResult>("import_local_llm_sources", { picks }),
+          (imported, isLatest) => {
+            if (isLatest) {
+              setStatus((prev) => (prev ? { ...prev, config: imported.config } : prev));
+            }
+          }
+        );
         showToast(
           res.imported_count > 0
             ? `已安全导入 ${res.imported_count} 个服务商：${res.added_names.join("、")}`
@@ -454,9 +498,11 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       } catch (e) {
         showToast(`导入失败：${String(e)}`, "err");
         return null;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
-    [flushPendingConfigSave, showToast, status]
+    [runSerializedConfigMutation, showToast, status]
   );
 
 

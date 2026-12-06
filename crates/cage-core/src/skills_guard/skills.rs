@@ -45,13 +45,7 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        // Scan SKILL.md and references/*.md with Markdown-aware poisoning scanner
-        let is_ref_md = ext == "md"
-            && (fname.eq_ignore_ascii_case("SKILL.md")
-                || p.strip_prefix(&dir_canon)
-                    .map(|r| r.starts_with("references"))
-                    .unwrap_or(false));
-        if is_ref_md {
+        if ext == "md" {
             match read_text_lossy_checked_in_root(p, &dir_canon) {
                 SafeFileRead::SymlinkEscape => {
                     out.push(SkillSecurityFinding {
@@ -109,7 +103,15 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
             ext.as_str(),
             "pyc" | "pyo" | "so" | "dylib" | "wasm" | "dll" | "exe"
         );
-        let head = read_head_bytes_safe(p, 64).unwrap_or_default();
+        let head_target = if ent.path_is_symlink() {
+            fs::canonicalize(p).ok().filter(|c| c.starts_with(&dir_canon))
+        } else {
+            Some(p.to_path_buf())
+        };
+        let head = head_target
+            .as_deref()
+            .and_then(|t| read_head_bytes_safe(t, 64))
+            .unwrap_or_default();
         if is_binary_ext || is_compiled_binary_magic(&head) {
             let kind_label = if is_binary_ext {
                 format!(".{ext}")
@@ -146,8 +148,19 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
                 | "command"
                 | "ps1"
         );
-        let has_shebang = ext != "md" && head.starts_with(b"#!");
-        if is_script_ext || has_shebang {
+        #[cfg(unix)]
+        let is_executable_file = {
+            use std::os::unix::fs::PermissionsExt;
+            head_target
+                .as_deref()
+                .and_then(|t| fs::symlink_metadata(t).ok())
+                .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                .unwrap_or(false)
+        };
+        #[cfg(not(unix))]
+        let is_executable_file = false;
+        let has_shebang = head.starts_with(b"#!");
+        if is_script_ext || has_shebang || is_executable_file {
             match read_text_lossy_checked_in_root(p, &dir_canon) {
                 SafeFileRead::Ok {
                     text: script,
@@ -164,8 +177,8 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
                             detail: format!("脚本 `{fname}` 体积超过 1 MB 审计上限，可能通过注释填充绕过命令审查"),
                         });
                     }
-                    // Coalesce backslash line continuations so `curl \\\n | bash` cannot bypass line scanning.
-                    let normalized = script.replace("\\\r\n", " ").replace("\\\n", " ");
+                    // POSIX shell deletes backslash-newline with zero characters (never inserts a space).
+                    let normalized = script.replace("\\\r\n", "").replace("\\\n", "");
                     let whole_v = evaluate_command(&normalized);
                     if whole_v.decision == GuardDecision::Block {
                         out.push(SkillSecurityFinding {
@@ -236,7 +249,7 @@ pub(crate) fn scan_skills_security_in(home: &Path) -> SkillsSecurityReport {
                 continue;
             }
             let name = ent.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') || !p.join("SKILL.md").is_file() {
+            if name.starts_with('.') {
                 continue;
             }
             let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
@@ -367,11 +380,29 @@ pub(crate) fn sync_skill_to_agents_in(
         .map(|(id, _, p)| (*id, p.clone()))
         .collect();
 
+    let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     let mut source_dir: Option<PathBuf> = None;
     for (_, _, dir) in &roots {
         let cand = dir.join(clean_name);
-        if cand.is_dir() && cand.join("SKILL.md").is_file() {
-            source_dir = Some(fs::canonicalize(&cand).unwrap_or(cand));
+        let Ok(canon_cand) = fs::canonicalize(&cand) else {
+            continue;
+        };
+        if !canon_cand.starts_with(&canon_home) || !canon_cand.is_dir() {
+            continue;
+        }
+        let has_skill_md = fs::read_dir(&canon_cand)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("SKILL.md")
+                    && e.path().is_file()
+            });
+        if has_skill_md {
+            source_dir = Some(canon_cand);
             break;
         }
     }
@@ -412,6 +443,7 @@ pub(crate) fn sync_skill_to_agents_in(
             continue;
         }
         if !dry_run {
+            crate::system::ensure_non_symlink_parent_dirs(&dest)?;
             fs::create_dir_all(base_dir)?;
             #[cfg(unix)]
             std::os::unix::fs::symlink(&src, &dest)?;

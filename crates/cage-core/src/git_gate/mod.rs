@@ -18,6 +18,17 @@ pub(super) const MAX_GIT_DIFF_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) use crate::system::safe_git_cmd;
 
+pub(super) fn resolve_gate_repo_root(repo_path: &std::path::Path) -> crate::Result<std::path::PathBuf> {
+    let canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.to_path_buf());
+    if !canon.is_dir() {
+        return Err(crate::CageError::NotFound(format!(
+            "仓库目录不存在：{}",
+            canon.display()
+        )));
+    }
+    Ok(crate::system::resolve_git_toplevel(&canon).unwrap_or(canon))
+}
+
 pub(crate) use gate::{audit_staged_repo_trust_report, read_staged_policy_blob};
 pub use gate::run_pre_commit_gate;
 pub(crate) use ignore::is_forbidden_credential_file;

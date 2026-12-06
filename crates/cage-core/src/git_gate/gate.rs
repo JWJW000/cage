@@ -9,7 +9,7 @@ use crate::guard::{append_guard_event, GuardDecision, GuardEvent};
 use crate::skills_guard::{audit_repo_trust, RepoTrustFinding};
 use crate::{CageError, Result};
 use chrono::Utc;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -144,7 +144,8 @@ impl Drop for StageDirGuard {
 pub(crate) fn audit_staged_repo_trust_report(
     root: &Path,
 ) -> Result<crate::skills_guard::RepoTrustReport> {
-    let ls_out = super::safe_git_cmd(root)
+    let repo_root = super::resolve_gate_repo_root(root)?;
+    let ls_out = super::safe_git_cmd(&repo_root)
         .args(["ls-files", "--stage", "-z"])
         .output()?;
     if !ls_out.status.success() {
@@ -156,6 +157,7 @@ pub(crate) fn audit_staged_repo_trust_report(
 
     let stage = StageDirGuard::create_private()?;
     let mut extra_findings: Vec<RepoTrustFinding> = Vec::new();
+    let mut seen_lower_paths: HashMap<String, String> = HashMap::new();
 
     for entry in ls_out.stdout.split(|b| *b == 0) {
         if entry.is_empty() {
@@ -168,6 +170,7 @@ pub(crate) fn audit_staged_repo_trust_report(
         let mut meta_parts = meta_part.split_whitespace();
         let mode = meta_parts.next().unwrap_or("");
         let oid = meta_parts.next().unwrap_or("");
+        let stage_num = meta_parts.next().unwrap_or("0");
         let rel = String::from_utf8_lossy(&entry[tab_pos + 1..]).into_owned();
         if !is_repo_trust_sensitive_path(&rel) {
             continue;
@@ -180,6 +183,38 @@ pub(crate) fn audit_staged_repo_trust_report(
         {
             continue;
         }
+        if stage_num != "0" {
+            extra_findings.push(RepoTrustFinding {
+                id: "TRUST-CONFLICT-01".into(),
+                severity: Severity::Critical,
+                category: "索引冲突风险".into(),
+                file: rel,
+                title: "暂存区信任敏感路径存在未合并冲突状态".into(),
+                detail: format!(
+                    "索引阶段 {stage_num} 表明该信任敏感文件处于未解决冲突态，已按 fail-closed 拦截。"
+                ),
+                remediation: "解决合并冲突并重新暂存后再提交。".into(),
+                auto_fixable: false,
+            });
+            continue;
+        }
+        let lower_rel = rel.to_ascii_lowercase();
+        if let Some(prev) = seen_lower_paths.get(&lower_rel) {
+            extra_findings.push(RepoTrustFinding {
+                id: "TRUST-COLLISION-01".into(),
+                severity: Severity::Critical,
+                category: "大小写碰撞风险".into(),
+                file: rel.clone(),
+                title: "暂存区信任敏感路径存在大小写碰撞文件".into(),
+                detail: format!(
+                    "索引同时包含 `{prev}` 与 `{rel}`，在大小写不敏感文件系统上可能互相覆盖并绕过审计。"
+                ),
+                remediation: "移除重复大小写变体，仅保留单一规范路径。".into(),
+                auto_fixable: false,
+            });
+            continue;
+        }
+        seen_lower_paths.insert(lower_rel, rel.clone());
         if mode == "120000" {
             extra_findings.push(RepoTrustFinding {
                 id: "TRUST-SYMLINK-01".into(),
@@ -211,7 +246,8 @@ pub(crate) fn audit_staged_repo_trust_report(
         } else {
             format!(":0:{rel}")
         };
-        let Some((bytes, truncated)) = read_git_blob_capped(root, &spec, MAX_STAGED_TRUST_BLOB_BYTES)
+        let Some((bytes, truncated)) =
+            read_git_blob_capped(&repo_root, &spec, MAX_STAGED_TRUST_BLOB_BYTES)
         else {
             extra_findings.push(RepoTrustFinding {
                 id: "TRUST-BLOB-ERR".into(),
@@ -246,7 +282,7 @@ pub(crate) fn audit_staged_repo_trust_report(
     }
 
     let mut report = audit_repo_trust(&stage.path.display().to_string())?;
-    report.project_path = root.display().to_string();
+    report.project_path = repo_root.display().to_string();
     if !extra_findings.is_empty() {
         report.findings.extend(extra_findings);
         report.trust_level = "danger".into();
@@ -255,9 +291,10 @@ pub(crate) fn audit_staged_repo_trust_report(
     Ok(report)
 }
 
-/// Read the staged index view of `.cage.toml` (fail-closed on symlink, gitlink, or >128 KB oversize).
+/// Read the staged index view of `.cage.toml` (fail-closed on symlink, gitlink, conflict, or >128 KB oversize).
 pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
-    let ls_out = super::safe_git_cmd(root)
+    let repo_root = super::resolve_gate_repo_root(root)?;
+    let ls_out = super::safe_git_cmd(&repo_root)
         .args(["ls-files", "--stage", "-z", "--", ".cage.toml"])
         .output()?;
     if !ls_out.status.success() {
@@ -266,10 +303,20 @@ pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
             String::from_utf8_lossy(&ls_out.stderr).trim()
         )));
     }
-    let entry = ls_out.stdout.split(|b| *b == 0).find(|e| !e.is_empty());
-    let Some(entry) = entry else {
+    let entries: Vec<&[u8]> = ls_out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .collect();
+    if entries.is_empty() {
         return Ok(None);
-    };
+    }
+    if entries.len() > 1 {
+        return Err(CageError::SafetyBlocked(
+            "安全拦截：暂存区 .cage.toml 存在多个冲突索引项".into(),
+        ));
+    }
+    let entry = entries[0];
     let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
         return Ok(None);
     };
@@ -277,6 +324,12 @@ pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
     let mut meta_parts = meta_str.split_whitespace();
     let mode = meta_parts.next().unwrap_or("");
     let oid = meta_parts.next().unwrap_or("");
+    let stage_num = meta_parts.next().unwrap_or("0");
+    if stage_num != "0" {
+        return Err(CageError::SafetyBlocked(
+            "安全拦截：暂存区 .cage.toml 处于未合并冲突状态".into(),
+        ));
+    }
     if mode == "120000" || mode == "160000" {
         return Err(CageError::SafetyBlocked(
             "安全拦截：暂存区 .cage.toml 不允许为符号链接或子模块".into(),
@@ -287,7 +340,7 @@ pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
     } else {
         ":0:.cage.toml".to_string()
     };
-    let Some((bytes, truncated)) = read_git_blob_capped(root, &spec, 128 * 1024) else {
+    let Some((bytes, truncated)) = read_git_blob_capped(&repo_root, &spec, 128 * 1024) else {
         return Err(CageError::SafetyBlocked(
             "安全拦截：无法读取暂存区 .cage.toml 对象内容".into(),
         ));
@@ -317,7 +370,7 @@ pub fn run_pre_commit_gate(
     fail_on_broken_memory: bool,
 ) -> Result<PreCommitGateReport> {
     let t0 = std::time::Instant::now();
-    let root = fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
+    let root = super::resolve_gate_repo_root(Path::new(repo_path))?;
     let secrets = scan_git_diff_secrets(&root.display().to_string(), true, None)?;
 
     let ns_out = super::safe_git_cmd(&root)

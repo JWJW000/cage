@@ -137,6 +137,73 @@ pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
     cmd
 }
 
+pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
+    let out = safe_git_cmd(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(&raw);
+    Some(fs::canonicalize(&p).unwrap_or(p))
+}
+
+/// Discover all active `filter.*.{clean,smudge,process}` keys across all Git config scopes
+/// (including `[include]` / `[includeIf]` and worktree config) so worktree-touching Git commands
+/// can disable them via `-c <key>=`. Fails closed if any filter key contains `=` because `git -c`
+/// cannot override subsection names containing `=`.
+pub(crate) fn collect_git_filter_disable_args(root: &Path) -> Result<Vec<String>> {
+    let out = safe_git_cmd(root)
+        .args([
+            "config",
+            "--includes",
+            "--name-only",
+            "--get-regexp",
+            r"^filter\..*\.(clean|smudge|process)$",
+        ])
+        .output()?;
+    if !out.status.success() {
+        if out.status.code() == Some(1) {
+            return Ok(Vec::new());
+        }
+        return Err(CageError::SafetyBlocked(format!(
+            "安全拦截：无法读取 Git filter 配置（{}）",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut args = Vec::new();
+    for raw in String::from_utf8_lossy(&out.stdout).lines() {
+        let k = raw.trim();
+        if k.is_empty() {
+            continue;
+        }
+        if k.contains('=') {
+            return Err(CageError::SafetyBlocked(format!(
+                "安全拦截：Git filter 键名含 `=` 无法通过命令行安全禁用：{k}"
+            )));
+        }
+        if seen.insert(k.to_string()) {
+            args.push(format!("{k}="));
+        }
+    }
+    Ok(args)
+}
+
+pub(crate) fn safe_git_worktree_cmd(root: &Path) -> Result<Command> {
+    let disabled = collect_git_filter_disable_args(root)?;
+    let mut cmd = safe_git_cmd(root);
+    for kv in &disabled {
+        cmd.args(["-c", kv]);
+    }
+    Ok(cmd)
+}
+
 pub(crate) fn run_cmd_stdout_capped(
     cmd: &mut Command,
     max_bytes: usize,

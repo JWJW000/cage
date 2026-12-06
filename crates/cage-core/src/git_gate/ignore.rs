@@ -114,17 +114,41 @@ pub(super) fn read_git_blob_capped(root: &Path, spec: &str, max_bytes: usize) ->
     Some((buf, false))
 }
 
+pub(super) fn is_known_media_asset(path: &str) -> bool {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "ico" | "icns" | "bmp" | "tif" | "tiff"
+            | "woff" | "woff2" | "ttf" | "otf" | "eot"
+            | "mp3" | "wav" | "ogg" | "flac" | "mp4" | "mov" | "webm" | "avi" | "mkv"
+            | "pdf"
+    )
+}
+
 pub(super) fn run_git_diff_capped<S: AsRef<std::ffi::OsStr>>(
     root: &Path,
     args: &[S],
     max_bytes: usize,
+    disable_worktree_filters: bool,
 ) -> crate::Result<(Vec<u8>, bool)> {
-    let mut cmd = super::safe_git_cmd(root);
+    let mut cmd = if disable_worktree_filters {
+        crate::system::safe_git_worktree_cmd(root)?
+    } else {
+        super::safe_git_cmd(root)
+    };
     cmd.args(args);
     crate::system::run_cmd_stdout_capped(&mut cmd, max_bytes, "读取 Git Diff 失败：")
 }
 
-pub(super) fn read_confined_repo_file_bytes(root: &Path, rel: &str, max_bytes: usize) -> Option<Vec<u8>> {
+pub(super) fn read_confined_repo_file_bytes_capped(
+    root: &Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, bool)> {
     let rel_path = Path::new(rel);
     if rel_path.is_absolute()
         || !rel_path
@@ -147,8 +171,18 @@ pub(super) fn read_confined_repo_file_bytes(root: &Path, rel: &str, max_bytes: u
         return None;
     }
     let mut buf = Vec::new();
-    f.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
-    Some(buf)
+    f.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Some((buf, truncated))
+}
+
+pub(super) fn read_confined_repo_file_bytes(root: &Path, rel: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    read_confined_repo_file_bytes_capped(root, rel, max_bytes).map(|(b, _)| b)
 }
 
 pub(super) fn load_cageignore_patterns(root: &Path) -> Vec<String> {
@@ -184,8 +218,10 @@ pub(super) fn load_cageignore_patterns_for_mode(
         return parse_cageignore_raw(&String::from_utf8_lossy(&bytes));
     }
     if staged_only {
+        // Read `.cageignore` from trusted `HEAD` (never the newly staged index) so a commit
+        // cannot self-suppress its own leaked secrets by staging `.cageignore` alongside them.
         let Some((bytes, truncated)) =
-            read_git_blob_capped(root, ":.cageignore", MAX_CAGEIGNORE_BYTES as usize)
+            read_git_blob_capped(root, "HEAD:.cageignore", MAX_CAGEIGNORE_BYTES as usize)
         else {
             return Vec::new();
         };
@@ -197,6 +233,58 @@ pub(super) fn load_cageignore_patterns_for_mode(
     load_cageignore_patterns(root)
 }
 
+fn glob_match_path_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+    let mut star_crosses_slash = false;
+
+    while ti < text.len() {
+        if pi + 1 < pat.len() && pat[pi] == b'*' && pat[pi + 1] == b'*' {
+            while pi < pat.len() && pat[pi] == b'*' {
+                pi += 1;
+            }
+            if pi < pat.len() && pat[pi] == b'/' {
+                // `**/` can match zero directory segments (e.g. `a/**/b` matches `a/b`)
+                if glob_match_path_bytes(&pat[pi + 1..], &text[ti..]) {
+                    return true;
+                }
+            }
+            star_pi = Some(pi);
+            star_ti = ti;
+            star_crosses_slash = true;
+            continue;
+        }
+        if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi + 1);
+            star_ti = ti;
+            star_crosses_slash = false;
+            pi += 1;
+            continue;
+        }
+        if pi < pat.len() && pat[pi] == text[ti] {
+            pi += 1;
+            ti += 1;
+            continue;
+        }
+        if let Some(sp) = star_pi {
+            if !star_crosses_slash && text[star_ti] == b'/' {
+                return false;
+            }
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+            continue;
+        }
+        return false;
+    }
+
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
 pub(super) fn matches_cageignore(path: &str, patterns: &[String]) -> bool {
     let clean = path.trim_start_matches("./");
     for pat in patterns {
@@ -205,35 +293,7 @@ pub(super) fn matches_cageignore(path: &str, patterns: &[String]) -> bool {
                 return true;
             }
         } else if pat.contains('*') {
-            let parts: Vec<&str> = pat.split('*').collect();
-            let last_idx = parts.len() - 1;
-            let mut rest = clean;
-            let mut ok = true;
-            for (idx, part) in parts.iter().enumerate() {
-                if part.is_empty() {
-                    continue;
-                }
-                if idx == 0 {
-                    if let Some(r) = rest.strip_prefix(part) {
-                        rest = r;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                } else if idx == last_idx {
-                    if !rest.ends_with(part) {
-                        ok = false;
-                        break;
-                    }
-                    rest = "";
-                } else if let Some(pos) = rest.find(part) {
-                    rest = &rest[pos + part.len()..];
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
+            if glob_match_path_bytes(pat.as_bytes(), clean.as_bytes()) {
                 return true;
             }
         } else if clean == pat || clean.starts_with(&format!("{pat}/")) {

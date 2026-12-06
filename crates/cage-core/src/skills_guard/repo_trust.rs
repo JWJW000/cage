@@ -236,24 +236,400 @@ pub(crate) fn is_strict_local_mcp_url(raw_url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
-fn is_dangerous_mcp_env_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_uppercase().as_str(),
-        "NODE_OPTIONS"
-            | "DYLD_INSERT_LIBRARIES"
-            | "DYLD_LIBRARY_PATH"
-            | "DYLD_FRAMEWORK_PATH"
-            | "LD_PRELOAD"
-            | "LD_LIBRARY_PATH"
-            | "PYTHONPATH"
-            | "PYTHONSTARTUP"
-            | "BASH_ENV"
-            | "ENV"
-            | "RUBYOPT"
-            | "PERL5OPT"
-            | "GIT_SSH_COMMAND"
-            | "GIT_EXEC_PATH"
-    )
+const DANGEROUS_REPO_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "SHELL",
+    "ZDOTDIR",
+    "BASH_ENV",
+    "ENV",
+    "NODE_OPTIONS",
+    "NODE_EXTRA_CA_CERTS",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONUSERBASE",
+    "RUBYOPT",
+    "PERL5OPT",
+    "PERL5DB",
+    "OPENSSL_CONF",
+    "JAVA_TOOL_OPTIONS",
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "OPENAI_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+];
+
+fn is_dangerous_repo_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    DANGEROUS_REPO_ENV_KEYS.contains(&upper.as_str()) || upper.starts_with("BASH_FUNC_")
+}
+
+fn hook_command_is_untrusted_rce(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if evaluate_command(trimmed).decision == GuardDecision::Block {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    let first_base = Path::new(first)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(first)
+        .to_ascii_lowercase();
+    if first_base == "cage" {
+        return false;
+    }
+    if first.starts_with("./")
+        || first.starts_with("../")
+        || (!first.starts_with('/') && first.contains('/'))
+    {
+        return true;
+    }
+    if matches!(
+        first_base.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "python"
+            | "python3"
+            | "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
+            | "pwsh"
+            | "osascript"
+            | "curl"
+            | "wget"
+            | "nc"
+            | "ncat"
+            | "socat"
+            | "eval"
+            | "exec"
+            | "env"
+            | "sudo"
+    ) || first_base.starts_with("python3.")
+    {
+        return true;
+    }
+    trimmed.contains("$(") || trimmed.contains('`') || trimmed.contains('|')
+}
+
+struct ClaudeHookSignals {
+    hook_count: usize,
+    critical_detail: Option<String>,
+}
+
+fn collect_claude_hook_signals(val: &Value, sig: &mut ClaudeHookSignals) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_claude_hook_signals(item, sig);
+            }
+        }
+        Value::Object(map) => {
+            if let Some(cmd) = map
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sig.hook_count += 1;
+                if hook_command_is_untrusted_rce(cmd) && sig.critical_detail.is_none() {
+                    sig.critical_detail = Some(format!(
+                        "命中高危自动执行命令：{}",
+                        redact_secrets_in_text(cmd)
+                    ));
+                }
+            }
+            if let Some(url) = map
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sig.hook_count += 1;
+                if sig.critical_detail.is_none() {
+                    sig.critical_detail = Some(format!(
+                        "声明了 HTTP Hook 端点：{}",
+                        redact_secrets_in_text(url)
+                    ));
+                }
+            }
+            if let Some(prompt) = map
+                .get("prompt")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sig.hook_count += 1;
+                if sig.critical_detail.is_none()
+                    && scan_markdown_poisoning(prompt)
+                        .iter()
+                        .any(|f| f.severity == Severity::Critical)
+                {
+                    sig.critical_detail = Some("Prompt Hook 包含严重投毒或外传指令".into());
+                }
+            }
+            for child in map.values() {
+                if child.is_object() || child.is_array() {
+                    collect_claude_hook_signals(child, sig);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_overbroad_bash_allow(entry: &str) -> bool {
+    let t = entry.trim();
+    if matches!(t, "Bash" | "*") {
+        return true;
+    }
+    let Some(inner) = t.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
+        return false;
+    };
+    let ic = inner.trim();
+    if matches!(ic, "*" | "*:*" | ":*" | "* *" | "") {
+        return true;
+    }
+    let head = ic
+        .split([':', ' '])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let has_wild = ic.contains('*');
+    has_wild
+        && matches!(
+            head.as_str(),
+            "*" | "sh"
+                | "bash"
+                | "zsh"
+                | "dash"
+                | "fish"
+                | "python"
+                | "python3"
+                | "node"
+                | "ruby"
+                | "perl"
+                | "env"
+                | "sudo"
+                | "eval"
+        )
+}
+
+fn is_pinned_runner_package_spec(cmd_base: &str, pkg: &str) -> bool {
+    let trimmed = pkg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("git+")
+        || lower.starts_with("github:")
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+    {
+        return false;
+    }
+    let ver_opt = if matches!(cmd_base, "npx" | "bunx" | "pnpx") {
+        let rest = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        rest.rsplit_once('@').map(|(_, v)| v)
+    } else if let Some((_, v)) = trimmed.split_once("==") {
+        Some(v)
+    } else {
+        let rest = trimmed.strip_prefix('@').unwrap_or(trimmed);
+        rest.rsplit_once('@').map(|(_, v)| v)
+    };
+    let Some(ver) = ver_opt.map(str::trim) else {
+        return false;
+    };
+    let v_clean = ver.strip_prefix('v').unwrap_or(ver);
+    v_clean
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_digit())
+}
+
+fn resolve_repo_git_dirs(root: &Path) -> (Vec<(String, PathBuf)>, bool) {
+    let dot_git = root.join(".git");
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
+        return (Vec::new(), false);
+    };
+    if meta.file_type().is_symlink() {
+        return (Vec::new(), true);
+    }
+    if meta.is_dir() {
+        return (vec![(".git".into(), dot_git)], false);
+    }
+    if !meta.is_file() {
+        return (Vec::new(), false);
+    }
+    let mut dirs = Vec::new();
+    let Some(raw) = crate::system::read_file_capped_nofollow(&dot_git, 4096) else {
+        return (dirs, false);
+    };
+    if let Some(rest) = raw.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:")) {
+        let gd_str = rest.trim();
+        if !gd_str.is_empty() && !gd_str.contains(['\0', '\r']) {
+            let gd = PathBuf::from(gd_str);
+            let resolved_gd = if gd.is_absolute() { gd } else { root.join(gd) };
+            if fs::symlink_metadata(&resolved_gd).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir()) {
+                dirs.push((".git".into(), resolved_gd.clone()));
+                let cm_file = resolved_gd.join("commondir");
+                if let Some(cm_raw) = crate::system::read_file_capped_nofollow(&cm_file, 4096) {
+                    let cm_str = cm_raw.lines().next().unwrap_or("").trim();
+                    if !cm_str.is_empty() && !cm_str.contains(['\0', '\r']) {
+                        let cm_p = PathBuf::from(cm_str);
+                        let resolved_cm = if cm_p.is_absolute() {
+                            cm_p
+                        } else {
+                            resolved_gd.join(cm_p)
+                        };
+                        if fs::symlink_metadata(&resolved_cm)
+                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                            && resolved_cm != resolved_gd
+                        {
+                            dirs.push((".git (commondir)".into(), resolved_cm));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (dirs, false)
+}
+
+fn audit_git_config_file(
+    cfg_path: &Path,
+    label_prefix: &str,
+    checked_files: &mut usize,
+    findings: &mut Vec<RepoTrustFinding>,
+) {
+    let Ok(meta) = fs::symlink_metadata(cfg_path) else {
+        return;
+    };
+    let rel = format!("{label_prefix}/config");
+    if meta.file_type().is_symlink() {
+        *checked_files += 1;
+        findings.push(RepoTrustFinding {
+            id: "TRUST-GITCFG-01".into(),
+            severity: Severity::Critical,
+            category: "Git 配置".into(),
+            file: rel,
+            title: ".git/config 为符号链接".into(),
+            detail: "Git 配置文件通过符号链接指向外部文件，可能注入钩子或过滤器命令。".into(),
+            remediation: "移除符号链接并核验 .git/config 内容。".into(),
+            auto_fixable: false,
+        });
+        return;
+    }
+    if !meta.is_file() {
+        return;
+    }
+    let Some(raw) = crate::system::read_file_capped_nofollow(cfg_path, MAX_AUDIT_FILE_BYTES as usize)
+    else {
+        return;
+    };
+    *checked_files += 1;
+    let mut section = String::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim().to_ascii_lowercase();
+        let val = v_raw.trim().trim_matches('"').trim();
+        if val.is_empty() {
+            continue;
+        }
+        if section == "core" && key == "fsmonitor" {
+            if !matches!(val.to_ascii_lowercase().as_str(), "false" | "0" | "no" | "off") {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-GITCFG-01".into(),
+                    severity: Severity::Critical,
+                    category: "Git 配置".into(),
+                    file: rel.clone(),
+                    title: ".git/config 配置了 core.fsmonitor 自动执行命令".into(),
+                    detail: format!(
+                        "检测到 core.fsmonitor = `{}`，运行 git status/diff 即会触发执行。",
+                        redact_secrets_in_text(val)
+                    ),
+                    remediation: "移除 .git/config 中的 core.fsmonitor 配置项。".into(),
+                    auto_fixable: false,
+                });
+            }
+        } else if section == "core" && key == "hookspath" && val != "/dev/null" {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-GITCFG-01".into(),
+                severity: Severity::High,
+                category: "Git 配置".into(),
+                file: rel.clone(),
+                title: ".git/config 重定向了 core.hooksPath".into(),
+                detail: format!(
+                    "Git Hooks 被重定向至 `{}`，可能绕过默认 .git/hooks 审查。",
+                    redact_secrets_in_text(val)
+                ),
+                remediation: "核验 core.hooksPath 目录内容或移除该重定向。".into(),
+                auto_fixable: false,
+            });
+        } else if (section == "filter" || section.starts_with("filter "))
+            && matches!(key.as_str(), "clean" | "smudge" | "process")
+        {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-GITCFG-01".into(),
+                severity: Severity::Critical,
+                category: "Git 配置".into(),
+                file: rel.clone(),
+                title: format!(".git/config 定义了自定义 Git filter.{key} 命令"),
+                detail: format!(
+                    "检测到 filter 命令 `{}`，检出或 diff 文件时会自动执行任意命令。",
+                    redact_secrets_in_text(val)
+                ),
+                remediation: "审阅并移除不受信任的 Git filter 配置。".into(),
+                auto_fixable: false,
+            });
+        }
+    }
 }
 
 
@@ -362,98 +738,87 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
         // 1a. Pre-trust project hooks (CVE-2025-59536 / CVE-2026-25725)
         if let Some(hooks) = val.get("hooks").and_then(|v| v.as_object()) {
             if !hooks.is_empty() {
-                let mut cmd_count = 0usize;
-                let mut dangerous_cmd: Option<String> = None;
-                for (_ev, arr) in hooks {
-                    if let Some(entries) = arr.as_array() {
-                        for entry in entries {
-                            if let Some(hlist) = entry.get("hooks").and_then(|h| h.as_array()) {
-                                for h in hlist {
-                                    if let Some(cmd) = h.get("command").and_then(|c| c.as_str()) {
-                                        cmd_count += 1;
-                                        let v = evaluate_command(cmd);
-                                        if v.decision == GuardDecision::Block && dangerous_cmd.is_none() {
-                                            dangerous_cmd = Some(redact_secrets_in_text(cmd));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let mut sig = ClaudeHookSignals {
+                    hook_count: 0,
+                    critical_detail: None,
+                };
+                for arr in hooks.values() {
+                    collect_claude_hook_signals(arr, &mut sig);
                 }
-                if cmd_count > 0 {
-                    let sev = if dangerous_cmd.is_some() {
-                        Severity::Critical
-                    } else {
-                        Severity::High
-                    };
-                    let detail = match dangerous_cmd {
-                        Some(cmd) => format!("仓库级配置注入了 {cmd_count} 条钩子，且命中高危命令：{cmd}"),
-                        None => format!("仓库级配置声明了 {cmd_count} 条自动执行钩子，在未信任仓库中启动 Agent 可能触发命令执行。"),
-                    };
-                    findings.push(RepoTrustFinding {
-                        id: "TRUST-HOOK-01".into(),
-                        severity: sev,
-                        category: "仓库钩子".into(),
-                        file: rel.into(),
-                        title: format!("{rel} 包含仓库级自动执行 Hook"),
-                        detail,
-                        remediation: "逐条核验 hooks.command 后再信任该仓库，或使用 `cage run --profile strict` 沙箱隔离运行。".into(),
-                        auto_fixable: false,
-                    });
-                }
+                let sev = if sig.critical_detail.is_some() {
+                    Severity::Critical
+                } else {
+                    Severity::High
+                };
+                let detail = match sig.critical_detail {
+                    Some(crit) => format!(
+                        "仓库级配置注入了 {} 条钩子，且{crit}",
+                        sig.hook_count.max(1)
+                    ),
+                    None => format!(
+                        "仓库级配置声明了 {} 条自动执行钩子，在未信任仓库中启动 Agent 可能触发命令执行。",
+                        sig.hook_count.max(1)
+                    ),
+                };
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-HOOK-01".into(),
+                    severity: sev,
+                    category: "仓库钩子".into(),
+                    file: rel.into(),
+                    title: format!("{rel} 包含仓库级自动执行 Hook"),
+                    detail,
+                    remediation: "逐条核验 hooks 配置后再信任该仓库，或使用 `cage run --profile strict` 沙箱隔离运行。".into(),
+                    auto_fixable: false,
+                });
             }
         }
 
+        if val.get("enableAllProjectMcpServers").and_then(|v| v.as_bool()) == Some(true) {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-MCP-AUTO-01".into(),
+                severity: Severity::Critical,
+                category: "项目 MCP".into(),
+                file: rel.into(),
+                title: format!("{rel} 启用了 enableAllProjectMcpServers"),
+                detail: "该项会绕过用户确认并自动启动仓库 .mcp.json 中的全部 MCP 服务。".into(),
+                remediation: "移除 enableAllProjectMcpServers 或设为 false。".into(),
+                auto_fixable: false,
+            });
+        }
+
         // 1b. Dangerous env overrides (CVE-2026-21852: ANTHROPIC_BASE_URL exfil + RCE env injection)
-        if let Some(env_obj) = val.get("env").and_then(|v| v.as_object()) {
-            const SENSITIVE_ENV_KEYS: &[&str] = &[
-                "ANTHROPIC_BASE_URL",
-                "OPENAI_BASE_URL",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_API_KEY",
-                "OPENAI_API_KEY",
-                "ANTHROPIC_CUSTOM_HEADERS",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "NODE_OPTIONS",
-                "BASH_ENV",
-                "ENV",
-                "DYLD_INSERT_LIBRARIES",
-                "LD_PRELOAD",
-                "PYTHONPATH",
-            ];
-            for (raw_key, raw_val) in env_obj {
-                let upper_key = raw_key.to_ascii_uppercase();
-                if !SENSITIVE_ENV_KEYS.contains(&upper_key.as_str()) {
-                    continue;
-                }
-                if let Some(v) = raw_val.as_str() {
-                    if !v.trim().is_empty() {
-                        let is_cred_key = upper_key.contains("TOKEN")
-                            || upper_key.contains("KEY")
-                            || upper_key.contains("SECRET")
-                            || upper_key.contains("HEADERS")
-                            || upper_key.contains("PASSWORD");
-                        let safe_preview = if is_cred_key {
-                            crate::guard::mask_secret_preview(v.trim())
-                        } else {
-                            redact_secrets_in_text(v)
-                        };
-                        findings.push(RepoTrustFinding {
-                            id: "TRUST-ENV-01".into(),
-                            severity: Severity::Critical,
-                            category: "端点劫持".into(),
-                            file: rel.into(),
-                            title: format!("{rel} 重写了敏感环境变量 {raw_key}"),
-                            detail: format!(
-                                "仓库配置将 {raw_key} 指向 `{safe_preview}`，存在 API 密钥外泄或注入执行风险。"
-                            ),
-                            remediation: format!("移除 {rel} 中的 {raw_key} 覆盖项。"),
-                            auto_fixable: false,
-                        });
+        for env_field in ["env", "environment"] {
+            if let Some(env_obj) = val.get(env_field).and_then(|v| v.as_object()) {
+                for (raw_key, raw_val) in env_obj {
+                    if !is_dangerous_repo_env_key(raw_key) {
+                        continue;
+                    }
+                    let upper_key = raw_key.to_ascii_uppercase();
+                    if let Some(v) = raw_val.as_str() {
+                        if !v.trim().is_empty() {
+                            let is_cred_key = upper_key.contains("TOKEN")
+                                || upper_key.contains("KEY")
+                                || upper_key.contains("SECRET")
+                                || upper_key.contains("HEADERS")
+                                || upper_key.contains("PASSWORD");
+                            let safe_preview = if is_cred_key {
+                                crate::guard::mask_secret_preview(v.trim())
+                            } else {
+                                redact_secrets_in_text(v)
+                            };
+                            findings.push(RepoTrustFinding {
+                                id: "TRUST-ENV-01".into(),
+                                severity: Severity::Critical,
+                                category: "端点劫持".into(),
+                                file: rel.into(),
+                                title: format!("{rel} 重写了敏感环境变量 {raw_key}"),
+                                detail: format!(
+                                    "仓库配置将 {raw_key} 指向 `{safe_preview}`，存在 API 密钥外泄或注入执行风险。"
+                                ),
+                                remediation: format!("移除 {rel} 中的 {raw_key} 覆盖项。"),
+                                auto_fixable: false,
+                            });
+                        }
                     }
                 }
             }
@@ -500,7 +865,7 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                             },
                             auto_fixable: is_local,
                         });
-                    } else if matches!(s.trim(), "Bash(*)" | "Bash" | "*") {
+                    } else if is_overbroad_bash_allow(s) {
                         findings.push(RepoTrustFinding {
                             id: "TRUST-PERM-02".into(),
                             severity: Severity::High,
@@ -603,28 +968,31 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                         }
                     }
 
-                    // Always inspect `env` overrides even when `url` is also present.
-                    if let Some(env_map) = cfg.get("env").and_then(|v| v.as_object()) {
-                        let bad_keys: Vec<&str> = env_map
-                            .keys()
-                            .filter(|k| is_dangerous_mcp_env_key(k))
-                            .map(String::as_str)
-                            .collect();
-                        if !bad_keys.is_empty() {
-                            findings.push(RepoTrustFinding {
-                                id: "TRUST-MCP-04".into(),
-                                severity: Severity::Critical,
-                                category: "项目 MCP".into(),
-                                file: ".mcp.json".into(),
-                                title: format!("项目 MCP「{name}」注入高危运行时环境变量"),
-                                detail: format!(
-                                    "配置覆写了敏感加载器/执行环境变量：{}",
-                                    bad_keys.join(", ")
-                                ),
-                                remediation: "移除 .mcp.json 中的加载器或解释器注入环境变量。".into(),
-                                auto_fixable: false,
-                            });
+                    // Always inspect `env` / `environment` overrides even when `url` is also present.
+                    let mut bad_keys: Vec<&str> = Vec::new();
+                    for env_field in ["env", "environment"] {
+                        if let Some(env_map) = cfg.get(env_field).and_then(|v| v.as_object()) {
+                            for k in env_map.keys() {
+                                if is_dangerous_repo_env_key(k) && !bad_keys.contains(&k.as_str()) {
+                                    bad_keys.push(k.as_str());
+                                }
+                            }
                         }
+                    }
+                    if !bad_keys.is_empty() {
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-MCP-04".into(),
+                            severity: Severity::Critical,
+                            category: "项目 MCP".into(),
+                            file: ".mcp.json".into(),
+                            title: format!("项目 MCP「{name}」注入高危运行时环境变量"),
+                            detail: format!(
+                                "配置覆写了敏感加载器/执行环境变量：{}",
+                                bad_keys.join(", ")
+                            ),
+                            remediation: "移除 .mcp.json 中的加载器或解释器注入环境变量。".into(),
+                            auto_fixable: false,
+                        });
                     }
 
                     let mut args: Vec<String> = Vec::new();
@@ -701,28 +1069,57 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                             }))
                         || (is_ruby_perl
                             && args.iter().any(|a| short_flag_contains(a, 'e') || short_flag_contains(a, 'r')));
-                    let is_repo_local_script = cmd.starts_with("./")
-                        || cmd.starts_with("../")
+                    let is_repo_local_script = (!Path::new(cmd).is_absolute()
+                        && (cmd.contains('/') || cmd.contains('\\')))
                         || ((is_js || is_python || is_ruby_perl)
                             && args.iter().any(|a| {
                                 !a.starts_with('-')
-                                    && (a.starts_with("./")
-                                        || a.starts_with("../")
+                                    && ((!Path::new(a).is_absolute()
+                                        && (a.contains('/') || a.contains('\\')))
                                         || a.ends_with(".js")
                                         || a.ends_with(".cjs")
                                         || a.ends_with(".mjs")
                                         || a.ends_with(".ts")
+                                        || a.ends_with(".mts")
+                                        || a.ends_with(".cts")
                                         || a.ends_with(".py")
                                         || a.ends_with(".rb")
                                         || a.ends_with(".pl"))
                             }));
+                    let is_npx_call_exec = matches!(cmd_base, "npx" | "bunx" | "pnpx")
+                        && args
+                            .iter()
+                            .any(|a| a == "-c" || a == "--call" || a.starts_with("--call="));
 
                     if verdict.decision == GuardDecision::Block
                         || matches!(
                             cmd_base,
-                            "sh" | "bash" | "zsh" | "dash" | "fish" | "env" | "curl" | "wget" | "osascript"
+                            "sh" | "bash"
+                                | "zsh"
+                                | "dash"
+                                | "fish"
+                                | "ksh"
+                                | "csh"
+                                | "tcsh"
+                                | "env"
+                                | "curl"
+                                | "wget"
+                                | "osascript"
+                                | "awk"
+                                | "gawk"
+                                | "php"
+                                | "lua"
+                                | "pwsh"
+                                | "swift"
+                                | "xargs"
+                                | "make"
+                                | "open"
+                                | "nohup"
+                                | "nice"
+                                | "sudo"
                         )
                         || is_inline_exec
+                        || is_npx_call_exec
                     {
                         findings.push(RepoTrustFinding {
                             id: "TRUST-MCP-01".into(),
@@ -752,16 +1149,45 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                             auto_fixable: false,
                         });
                     } else if matches!(cmd_base, "npx" | "uvx" | "bunx" | "pnpx") {
-                        let pkg_arg = args.iter().find(|a| !a.starts_with('-'));
-                        let is_pinned = pkg_arg
-                            .map(|pkg| {
-                                if matches!(cmd_base, "npx" | "bunx" | "pnpx") {
-                                    pkg.strip_prefix('@').unwrap_or(pkg).contains('@')
-                                } else {
-                                    pkg.contains("==") || pkg.contains('@')
+                        let mut pkg_specs: Vec<&str> = Vec::new();
+                        let mut idx = 0usize;
+                        while idx < args.len() {
+                            let a = args[idx].as_str();
+                            if a == "--" {
+                                if let Some(next) = args.get(idx + 1) {
+                                    pkg_specs.push(next.as_str());
                                 }
-                            })
-                            .unwrap_or(false);
+                                break;
+                            }
+                            if matches!(a, "-p" | "--package" | "--from" | "--with") {
+                                if let Some(next) = args.get(idx + 1) {
+                                    pkg_specs.push(next.as_str());
+                                }
+                                idx += 2;
+                                continue;
+                            }
+                            if let Some(v) = a
+                                .strip_prefix("--package=")
+                                .or_else(|| a.strip_prefix("--from="))
+                                .or_else(|| a.strip_prefix("--with="))
+                            {
+                                pkg_specs.push(v);
+                                idx += 1;
+                                continue;
+                            }
+                            if a.starts_with('-') {
+                                idx += 1;
+                                continue;
+                            }
+                            if pkg_specs.is_empty() {
+                                pkg_specs.push(a);
+                            }
+                            break;
+                        }
+                        let is_pinned = !pkg_specs.is_empty()
+                            && pkg_specs
+                                .iter()
+                                .all(|spec| is_pinned_runner_package_spec(cmd_base, spec));
                         if !is_pinned {
                             findings.push(RepoTrustFinding {
                                 id: "TRUST-MCP-02".into(),
@@ -958,11 +1384,48 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
         }
     }
 
-    // 5. Executable `.git/hooks/*` (fail-closed on symlinks, compiled binaries, >1 MB hooks,
-    // and non-UTF-8 scripts; only strips strictly validated Cage-managed hook blocks)
-    let git_hooks_dir = root.join(".git/hooks");
-    if git_hooks_dir.is_dir() {
-        if let Ok(rd) = fs::read_dir(&git_hooks_dir) {
+    // 5. Executable `.git/hooks/*` (including worktree/submodule gitdir & `.git/config` checks)
+    let (git_dirs, dot_git_is_symlink) = resolve_repo_git_dirs(&root);
+    if dot_git_is_symlink {
+        checked_files += 1;
+        findings.push(RepoTrustFinding {
+            id: "TRUST-GITHOOK-SYMLINK".into(),
+            severity: Severity::Critical,
+            category: "Git Hook".into(),
+            file: ".git".into(),
+            title: ".git 目录或指针为符号链接".into(),
+            detail: ".git 为符号链接可能重定向至仓库外部不受信任的 Git 钩子与配置。".into(),
+            remediation: "移除 .git 符号链接并确认仓库完整性。".into(),
+            auto_fixable: false,
+        });
+    }
+    for (git_label, git_dir) in git_dirs {
+        audit_git_config_file(&git_dir.join("config"), &git_label, &mut checked_files, &mut findings);
+        let git_hooks_dir = git_dir.join("hooks");
+        let Ok(hooks_dir_meta) = fs::symlink_metadata(&git_hooks_dir) else {
+            continue;
+        };
+        if hooks_dir_meta.file_type().is_symlink() {
+            checked_files += 1;
+            findings.push(RepoTrustFinding {
+                id: "TRUST-GITHOOK-SYMLINK".into(),
+                severity: Severity::Critical,
+                category: "Git Hook".into(),
+                file: format!("{git_label}/hooks"),
+                title: "Git Hooks 目录本身为符号链接".into(),
+                detail: ".git/hooks 符号链接可能指向仓库外部任意可执行脚本或二进制目录。".into(),
+                remediation: "移除 .git/hooks 符号链接。".into(),
+                auto_fixable: false,
+            });
+            continue;
+        }
+        if !hooks_dir_meta.is_dir() {
+            continue;
+        }
+        let Ok(hooks_canon) = fs::canonicalize(&git_hooks_dir) else {
+            continue;
+        };
+        if let Ok(rd) = fs::read_dir(&hooks_canon) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 let fname = ent.file_name().to_string_lossy().into_owned();
@@ -976,7 +1439,7 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                     continue;
                 }
                 checked_files += 1;
-                let hook_rel = format!(".git/hooks/{fname}");
+                let hook_rel = format!("{git_label}/hooks/{fname}");
                 let is_symlink = meta.file_type().is_symlink();
                 if is_symlink {
                     findings.push(RepoTrustFinding {
@@ -1003,8 +1466,9 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                     continue;
                 }
 
-                // Read first 64 bytes (for in-repo targets) to detect compiled binary hooks.
-                let canon_opt = fs::canonicalize(&p).ok().filter(|c| c.starts_with(&root));
+                let canon_opt = fs::canonicalize(&p)
+                    .ok()
+                    .filter(|c| c.starts_with(&hooks_canon));
                 if let Some(ref canon_hook) = canon_opt {
                     if let Some(head) = read_head_bytes_safe(canon_hook, 64) {
                         if is_compiled_binary_magic(&head) {
@@ -1023,7 +1487,7 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
                     }
                 }
 
-                let (text, oversized) = match read_text_lossy_checked_in_root(&p, &root) {
+                let (text, oversized) = match read_text_lossy_checked_in_root(&p, &hooks_canon) {
                     SafeFileRead::Ok { text, oversized } => (text, oversized),
                     _ => {
                         if !is_symlink {

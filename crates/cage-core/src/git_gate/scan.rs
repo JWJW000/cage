@@ -3,20 +3,40 @@ use super::helpers::{
     scan_blob_bytes_for_secrets, unquote_git_diff_path, validate_git_base_ref,
 };
 use super::ignore::{
-    is_forbidden_credential_file, is_lockfile, load_cageignore_patterns,
-    load_cageignore_patterns_for_mode, matches_cageignore, read_confined_repo_file_bytes,
+    is_forbidden_credential_file, is_known_media_asset, is_lockfile, load_cageignore_patterns,
+    load_cageignore_patterns_for_mode, matches_cageignore, read_confined_repo_file_bytes_capped,
     read_git_blob_capped, run_git_diff_capped,
 };
 use super::{
-    safe_git_cmd, StagedSecretFinding, StagedSecretsReport, MAX_GIT_DIFF_BYTES,
-    MAX_UNTRACKED_SCAN_BYTES,
+    resolve_gate_repo_root, safe_git_cmd, StagedSecretFinding, StagedSecretsReport,
+    MAX_GIT_DIFF_BYTES, MAX_UNTRACKED_SCAN_BYTES,
 };
 use crate::audit::Severity;
 use crate::guard::scan_secret_dlp_hits;
 use crate::{CageError, Result};
 use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+fn push_oversize_finding_if_needed(
+    rel: &str,
+    seen_file_line: &mut HashSet<(String, usize, String)>,
+    findings: &mut Vec<StagedSecretFinding>,
+) {
+    if is_known_media_asset(rel) {
+        return;
+    }
+    if seen_file_line.insert((rel.to_string(), 1, "CAGE-GATE-OVERSIZE".into())) {
+        findings.push(StagedSecretFinding {
+            file: rel.to_string(),
+            line: 1,
+            rule_id: "CAGE-GATE-OVERSIZE".into(),
+            label: "超出 512 KB 密钥扫描上限".into(),
+            severity: Severity::High,
+            masked_preview: "[OVERSIZED_SCAN_TRUNCATED]".into(),
+            kind: "oversized_file".into(),
+        });
+    }
+}
 
 /// Scan staged index diff (or `base_ref...HEAD`) for leaked API keys, tokens, DB URIs,
 /// multi-line PEM private keys, and forbidden credential files.
@@ -26,13 +46,7 @@ pub fn scan_git_diff_secrets(
     staged_only: bool,
     base_ref: Option<&str>,
 ) -> Result<StagedSecretsReport> {
-    let root = fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
-    if !root.is_dir() {
-        return Err(CageError::NotFound(format!(
-            "仓库目录不存在：{}",
-            root.display()
-        )));
-    }
+    let root = resolve_gate_repo_root(Path::new(repo_path))?;
     let clean_base = base_ref.map(str::trim).filter(|s| !s.is_empty());
     if let Some(base) = clean_base {
         validate_git_base_ref(base)?;
@@ -199,8 +213,14 @@ pub fn scan_git_diff_secrets(
     let mut diff_candidate_files: Vec<String> = Vec::new();
     let mut force_blob_scan: HashSet<String> = HashSet::new();
 
+    let uses_worktree = !staged_only && clean_base.is_none();
     for ns_args in &name_status_cmds {
-        let ns_out = safe_git_cmd(&root).args(ns_args).output()?;
+        let mut cmd = if uses_worktree {
+            crate::system::safe_git_worktree_cmd(&root)?
+        } else {
+            safe_git_cmd(&root)
+        };
+        let ns_out = cmd.args(ns_args).output()?;
         if !ns_out.status.success() {
             return Err(CageError::Command(format!(
                 "读取 Git 改动列表失败：{}",
@@ -248,8 +268,8 @@ pub fn scan_git_diff_secrets(
     }
 
     let mut untracked_secret_files: Vec<String> = Vec::new();
-    if !staged_only && clean_base.is_none() {
-        if let Ok(st_out) = safe_git_cmd(&root)
+    if uses_worktree {
+        if let Ok(st_out) = crate::system::safe_git_worktree_cmd(&root)?
             .args([
                 "-c",
                 "core.quotePath=false",
@@ -300,7 +320,8 @@ pub fn scan_git_diff_secrets(
     let mut scanned_by_text_diff: HashSet<String> = HashSet::new();
     let mut diff_truncated = false;
     for diff_args in &diff_cmds {
-        let (diff_bytes, truncated) = run_git_diff_capped(&root, diff_args, MAX_GIT_DIFF_BYTES)?;
+        let (diff_bytes, truncated) =
+            run_git_diff_capped(&root, diff_args, MAX_GIT_DIFF_BYTES, uses_worktree)?;
         if truncated {
             diff_truncated = true;
         }
@@ -319,24 +340,29 @@ pub fn scan_git_diff_secrets(
         }
         let blob_opt = if clean_base.is_some() {
             read_git_blob_capped(&root, &format!("HEAD:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
-                .map(|(b, _)| b)
         } else if staged_only {
             read_git_blob_capped(&root, &format!(":0:{rel}"), MAX_UNTRACKED_SCAN_BYTES)
-                .map(|(b, _)| b)
         } else {
-            read_confined_repo_file_bytes(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
+            read_confined_repo_file_bytes_capped(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
         };
-        if let Some(bytes) = blob_opt {
+        if let Some((bytes, truncated)) = blob_opt {
             scan_blob_bytes_for_secrets(rel, &bytes, &mut seen_file_line, &mut findings);
+            if truncated {
+                push_oversize_finding_if_needed(rel, &mut seen_file_line, &mut findings);
+            }
         }
     }
 
     for rel in untracked_secret_files {
-        let Some(bytes) = read_confined_repo_file_bytes(&root, &rel, MAX_UNTRACKED_SCAN_BYTES)
+        let Some((bytes, truncated)) =
+            read_confined_repo_file_bytes_capped(&root, &rel, MAX_UNTRACKED_SCAN_BYTES)
         else {
             continue;
         };
         scan_blob_bytes_for_secrets(&rel, &bytes, &mut seen_file_line, &mut findings);
+        if truncated {
+            push_oversize_finding_if_needed(&rel, &mut seen_file_line, &mut findings);
+        }
     }
 
     Ok(StagedSecretsReport {
@@ -500,7 +526,7 @@ pub(crate) fn scan_working_tree_secrets(
     changed_paths: &[String],
     untracked_files: &[String],
 ) -> Result<StagedSecretsReport> {
-    let root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let root = resolve_gate_repo_root(repo_root)?;
     let ignore_patterns = load_cageignore_patterns(&root);
 
     let has_head = safe_git_cmd(&root)
@@ -535,20 +561,20 @@ pub(crate) fn scan_working_tree_secrets(
         validate_git_base_ref(base)?;
         let mut args = DIFF_BASE_ARGS.to_vec();
         args.extend([base, "--"]);
-        let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES)?;
+        let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES, true)?;
         diff_truncated |= trunc;
         diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
     } else if has_head {
         let mut args = DIFF_BASE_ARGS.to_vec();
         args.extend(["HEAD", "--"]);
-        let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES)?;
+        let (bytes, trunc) = run_git_diff_capped(&root, &args, MAX_GIT_DIFF_BYTES, true)?;
         diff_truncated |= trunc;
         diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
     } else {
         let mut cached_args = DIFF_BASE_ARGS.to_vec();
         cached_args.push("--cached");
         for sub in [cached_args.as_slice(), DIFF_BASE_ARGS] {
-            let (bytes, trunc) = run_git_diff_capped(&root, sub, MAX_GIT_DIFF_BYTES)?;
+            let (bytes, trunc) = run_git_diff_capped(&root, sub, MAX_GIT_DIFF_BYTES, true)?;
             diff_truncated |= trunc;
             diff_texts.push(String::from_utf8_lossy(&bytes).into_owned());
         }
@@ -610,8 +636,13 @@ pub(crate) fn scan_working_tree_secrets(
         {
             continue;
         }
-        if let Some(bytes) = read_confined_repo_file_bytes(&root, rel, MAX_UNTRACKED_SCAN_BYTES) {
+        if let Some((bytes, truncated)) =
+            read_confined_repo_file_bytes_capped(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
+        {
             scan_blob_bytes_for_secrets(rel, &bytes, &mut seen_file_line, &mut findings);
+            if truncated {
+                push_oversize_finding_if_needed(rel, &mut seen_file_line, &mut findings);
+            }
         }
     }
 
@@ -623,11 +654,15 @@ pub(crate) fn scan_working_tree_secrets(
         {
             continue;
         }
-        let Some(bytes) = read_confined_repo_file_bytes(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
+        let Some((bytes, truncated)) =
+            read_confined_repo_file_bytes_capped(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
         else {
             continue;
         };
         scan_blob_bytes_for_secrets(rel, &bytes, &mut seen_file_line, &mut findings);
+        if truncated {
+            push_oversize_finding_if_needed(rel, &mut seen_file_line, &mut findings);
+        }
     }
 
     Ok(StagedSecretsReport {

@@ -285,3 +285,33 @@ fn phase8_orphans_rejects_tautology_false_positives_and_handles_spaces_in_argv0(
         Some("MCP Server")
     );
 }
+
+#[test]
+fn phase23_xpc_and_appex_exe_paths_are_unconditionally_protected() {
+    assert_eq!(
+        is_orphan_process_candidate_detailed(
+            42001,
+            1,
+            "mcp-server",
+            "mcp-server --stdio",
+            Some(std::path::Path::new(
+                "/Applications/Xcode.app/Contents/XPCServices/Foo.xpc/Contents/MacOS/mcp-server"
+            )),
+            Some("mcp-server"),
+        ),
+        None
+    );
+    assert_eq!(
+        is_orphan_process_candidate_detailed(
+            42002,
+            1,
+            "language_server",
+            "language_server",
+            Some(std::path::Path::new(
+                "/Applications/Demo.app/Contents/PlugIns/Ext.appex/Contents/MacOS/language_server"
+            )),
+            Some("language_server"),
+        ),
+        None
+    );
+}

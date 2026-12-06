@@ -205,11 +205,6 @@ pub(crate) fn is_orphan_process_candidate_detailed(
         return None;
     }
 
-    // Unconditionally protect macOS XPC services and app extensions (launched on demand by launchd)
-    if c.contains(".xpc/") || c.contains("/contents/xpcservices/") || c.contains(".appex/") {
-        return None;
-    }
-
     let exe_lower = exe.map(|p| p.to_string_lossy().to_ascii_lowercase());
     let argv0_owned = raw_argv0.map(|s| s.trim().to_ascii_lowercase());
     let argv0 = argv0_owned
@@ -217,6 +212,18 @@ pub(crate) fn is_orphan_process_candidate_detailed(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| c.split_whitespace().next().unwrap_or(""));
     let exe_path_ref = exe_lower.as_deref().unwrap_or(argv0);
+
+    // Unconditionally protect macOS XPC services and app extensions (launched on demand by launchd)
+    if c.contains(".xpc/")
+        || c.contains("/contents/xpcservices/")
+        || c.contains(".appex/")
+        || exe_path_ref.contains(".xpc/")
+        || exe_path_ref.contains("/contents/xpcservices/")
+        || exe_path_ref.contains(".appex/")
+    {
+        return None;
+    }
+
     let exe_base = exe_path_ref.rsplit('/').next().unwrap_or(exe_path_ref);
 
     let is_explicit_mcp_bin =

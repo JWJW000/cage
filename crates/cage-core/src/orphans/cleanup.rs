@@ -1,12 +1,13 @@
 use super::classify::is_orphan_process_candidate_detailed;
 use super::{
     format_cmd, invalidate_orphans_cache, is_owned_by_current_user, orphan_refresh_kind,
-    sanitize_orphan_cmd, scan_orphan_processes_with_start_times, OrphanCleanupResult, OrphanProcess,
-    OrphanSkippedEntry,
+    sanitize_orphan_cmd, scan_orphan_processes_with_start_times, OrphanCleanupResult,
+    OrphanProcess, OrphanSkippedEntry, OrphanTarget,
 };
 use crate::ports::{send_signal_to_pid, SignalKind, SignalOutcome};
 use crate::Result;
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
@@ -15,6 +16,7 @@ fn verify_orphan_identity(
     sys: &mut System,
     pid: u32,
     expected_start_time: u64,
+    expected_exe: Option<&Path>,
     ancestors: &HashSet<u32>,
     refresh: ProcessRefreshKind,
 ) -> std::result::Result<(), &'static str> {
@@ -31,6 +33,11 @@ fn verify_orphan_identity(
     }
     if proc_info.start_time() != expected_start_time {
         return Err("refused: PID recycled before signal");
+    }
+    if let Some(exp_exe) = expected_exe {
+        if proc_info.exe() != Some(exp_exe) {
+            return Err("refused: process executable changed before signal");
+        }
     }
     if !is_owned_by_current_user(proc_info) {
         return Err("refused: process owned by another user");
@@ -65,6 +72,7 @@ fn check_target_liveness(
     sys: &mut System,
     pid: u32,
     expected_start_time: u64,
+    expected_exe: Option<&Path>,
     refresh: ProcessRefreshKind,
 ) -> TargetLiveness {
     let sys_pid = Pid::from_u32(pid);
@@ -78,6 +86,11 @@ fn check_target_liveness(
             if proc_info.start_time() != expected_start_time {
                 // Original target exited and kernel recycled the PID.
                 return TargetLiveness::Exited;
+            }
+            if let Some(exp_exe) = expected_exe {
+                if proc_info.exe() != Some(exp_exe) {
+                    return TargetLiveness::Exited;
+                }
             }
             match send_signal_to_pid(pid, SignalKind::Probe) {
                 SignalOutcome::NotFound => TargetLiveness::Exited,
@@ -93,7 +106,7 @@ pub fn cleanup_orphan_processes(
     dry_run: bool,
 ) -> Result<OrphanCleanupResult> {
     let mut skipped: Vec<OrphanSkippedEntry> = Vec::new();
-    let targets_with_start: Vec<(OrphanProcess, u64)>;
+    let targets_with_start: Vec<OrphanTarget>;
     let inspected: usize;
 
     let refresh = orphan_refresh_kind();
@@ -168,8 +181,8 @@ pub fn cleanup_orphan_processes(
                 });
                 continue;
             };
-            selected.push((
-                OrphanProcess {
+            selected.push(OrphanTarget {
+                proc_entry: OrphanProcess {
                     pid,
                     ppid,
                     name,
@@ -178,8 +191,9 @@ pub fn cleanup_orphan_processes(
                     memory_kb: proc_info.memory() / 1024,
                     uptime_secs: proc_info.run_time(),
                 },
-                proc_info.start_time(),
-            ));
+                start_time: proc_info.start_time(),
+                exe: proc_info.exe().map(Path::to_path_buf),
+            });
         }
         targets_with_start = selected;
     } else {
@@ -197,7 +211,10 @@ pub fn cleanup_orphan_processes(
         }
     }
 
-    let targets: Vec<OrphanProcess> = targets_with_start.iter().map(|(p, _)| p.clone()).collect();
+    let targets: Vec<OrphanProcess> = targets_with_start
+        .iter()
+        .map(|t| t.proc_entry.clone())
+        .collect();
 
     if dry_run {
         let message = if targets.is_empty() {
@@ -216,49 +233,65 @@ pub fn cleanup_orphan_processes(
     }
 
     let mut killed_pids = Vec::new();
-    let mut pending_term: Vec<(u32, u64)> = Vec::new();
-    for (t, expected_start_time) in &targets_with_start {
-        if let Err(reason) =
-            verify_orphan_identity(&mut sys, t.pid, *expected_start_time, &ancestors, refresh)
-        {
+    let mut pending_term: Vec<(u32, u64, Option<PathBuf>)> = Vec::new();
+    for target in &targets_with_start {
+        let pid = target.proc_entry.pid;
+        if let Err(reason) = verify_orphan_identity(
+            &mut sys,
+            pid,
+            target.start_time,
+            target.exe.as_deref(),
+            &ancestors,
+            refresh,
+        ) {
             skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
+                pid,
                 reason: reason.into(),
             });
             continue;
         }
 
-        match send_signal_to_pid(t.pid, SignalKind::Term) {
-            SignalOutcome::Sent => pending_term.push((t.pid, *expected_start_time)),
+        match send_signal_to_pid(pid, SignalKind::Term) {
+            SignalOutcome::Sent => {
+                pending_term.push((pid, target.start_time, target.exe.clone()))
+            }
             SignalOutcome::NotFound => skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
+                pid,
                 reason: "vanished before signal".into(),
             }),
             SignalOutcome::PermissionDenied => skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
+                pid,
                 reason: "refused: permission denied".into(),
             }),
             SignalOutcome::Failed(code) => skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
+                pid,
                 reason: format!("SIGTERM failed (errno {code})"),
             }),
         }
     }
 
-    let liveness_refresh = ProcessRefreshKind::nothing();
+    let liveness_refresh = ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always);
     for _ in 0..12 {
         if pending_term.is_empty() {
             break;
         }
         let mut still_alive = Vec::new();
-        for (pid, expected_start_time) in pending_term {
-            match check_target_liveness(&mut sys, pid, expected_start_time, liveness_refresh) {
+        for (pid, expected_start_time, expected_exe) in pending_term {
+            match check_target_liveness(
+                &mut sys,
+                pid,
+                expected_start_time,
+                expected_exe.as_deref(),
+                liveness_refresh,
+            ) {
                 TargetLiveness::Exited => killed_pids.push(pid),
                 TargetLiveness::PermissionDenied => skipped.push(OrphanSkippedEntry {
                     pid,
                     reason: "refused: permission denied".into(),
                 }),
-                TargetLiveness::Alive => still_alive.push((pid, expected_start_time)),
+                TargetLiveness::Alive => {
+                    still_alive.push((pid, expected_start_time, expected_exe))
+                }
             }
         }
         pending_term = still_alive;
@@ -267,11 +300,16 @@ pub fn cleanup_orphan_processes(
         }
     }
 
-    let mut pending_kill: Vec<(u32, u64)> = Vec::new();
-    for (pid, expected_start_time) in pending_term {
-        if let Err(reason) =
-            verify_orphan_identity(&mut sys, pid, expected_start_time, &ancestors, refresh)
-        {
+    let mut pending_kill: Vec<(u32, u64, Option<PathBuf>)> = Vec::new();
+    for (pid, expected_start_time, expected_exe) in pending_term {
+        if let Err(reason) = verify_orphan_identity(
+            &mut sys,
+            pid,
+            expected_start_time,
+            expected_exe.as_deref(),
+            &ancestors,
+            refresh,
+        ) {
             if reason == "vanished before signal"
                 || reason == "refused: PID recycled before signal"
             {
@@ -285,7 +323,7 @@ pub fn cleanup_orphan_processes(
             continue;
         }
         match send_signal_to_pid(pid, SignalKind::Kill) {
-            SignalOutcome::Sent => pending_kill.push((pid, expected_start_time)),
+            SignalOutcome::Sent => pending_kill.push((pid, expected_start_time, expected_exe)),
             SignalOutcome::NotFound => killed_pids.push(pid),
             SignalOutcome::PermissionDenied => skipped.push(OrphanSkippedEntry {
                 pid,
@@ -300,8 +338,14 @@ pub fn cleanup_orphan_processes(
 
     if !pending_kill.is_empty() {
         thread::sleep(Duration::from_millis(100));
-        for (pid, expected_start_time) in pending_kill {
-            match check_target_liveness(&mut sys, pid, expected_start_time, liveness_refresh) {
+        for (pid, expected_start_time, expected_exe) in pending_kill {
+            match check_target_liveness(
+                &mut sys,
+                pid,
+                expected_start_time,
+                expected_exe.as_deref(),
+                liveness_refresh,
+            ) {
                 TargetLiveness::Exited => killed_pids.push(pid),
                 TargetLiveness::PermissionDenied => skipped.push(OrphanSkippedEntry {
                     pid,

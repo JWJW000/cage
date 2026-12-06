@@ -618,11 +618,12 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                                 notified += 1;
                                 let rule = ev.rule_id.clone().unwrap_or_else(|| "CAGE".into());
                                 let subtitle = format!("[{rule}] {}", ev.tool_name);
-                                enqueue_macos_notification(
+                                enqueue_macos_notification_throttled(
                                     "Cage 已拦截高危 Agent 操作",
-                                    &subtitle,
-                                    &ev.excerpt,
+                                    subtitle,
+                                    ev.excerpt.clone(),
                                     cfg.notify_sound,
+                                    Duration::from_millis(1500),
                                 );
                             }
                         }

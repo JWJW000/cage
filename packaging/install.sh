@@ -13,6 +13,9 @@ else
   echo "Neither CAGE_INSTALL_DIR nor HOME is set" >&2
   exit 1
 fi
+case "$INSTALL_DIR" in
+  -*) INSTALL_DIR="./${INSTALL_DIR}" ;;
+esac
 
 if [ "$(printf '%s\n' "$REPO" | wc -l)" -ne 1 ] || ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s\n' "$REPO" | grep -Fq '..'; then
   echo "Invalid CAGE_REPO: $REPO" >&2
@@ -57,7 +60,7 @@ esac
 ASSET="cage-${TARGET}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
   LATEST_URL="https://github.com/${REPO}/releases/latest"
-  RESOLVED_URL="$(curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --noproxy '*' -fsSL -o /dev/null -w '%{url_effective}' "$LATEST_URL")"
+  RESOLVED_URL="$(curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-redirs 5 --noproxy '*' -fsSL -o /dev/null -w '%{url_effective}' "$LATEST_URL")"
   case "$RESOLVED_URL" in
     "https://github.com/${REPO}/releases/tag/"*)
       RESOLVED_TAG="${RESOLVED_URL#"https://github.com/${REPO}/releases/tag/"}"
@@ -91,9 +94,9 @@ trap 'cleanup; exit 143' TERM
 trap 'cleanup; exit 129' HUP
 
 echo "Downloading ${URL}..."
-curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --noproxy '*' -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"
+curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-redirs 5 --noproxy '*' -fsSL "$URL" -o "${TMP_DIR}/${ASSET}"
 
-if ! curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --noproxy '*' -fsSL "${URL}.sha256" -o "${TMP_DIR}/${ASSET}.sha256"; then
+if ! curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-redirs 5 --noproxy '*' -fsSL "${URL}.sha256" -o "${TMP_DIR}/${ASSET}.sha256"; then
   echo "Failed to download required SHA256 checksum: ${URL}.sha256" >&2
   exit 1
 fi
@@ -120,7 +123,7 @@ if [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
   exit 1
 fi
 
-tar -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR" cage
+tar --no-same-owner --no-same-permissions -xzf "${TMP_DIR}/${ASSET}" -C "$TMP_DIR" cage
 if [ ! -f "${TMP_DIR}/cage" ] || [ -L "${TMP_DIR}/cage" ]; then
   echo "Archive did not contain a regular cage binary" >&2
   exit 1

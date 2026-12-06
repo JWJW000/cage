@@ -12,7 +12,7 @@ pub use client::{
 };
 pub use socket::{
     bind_approval_listener_at, claimed_cwd_matches_peer, peer_pid, peer_process_cwd,
-    read_line_bounded_with_deadline, verify_peer_uid,
+    read_line_bounded_with_deadline, verify_peer_uid, BoundApprovalListener,
 };
 
 use crate::Result;

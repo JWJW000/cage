@@ -335,3 +335,59 @@ fn rejects_symlinked_socket_parent_and_does_not_leak_admin_token_to_custom_socke
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase23_approval_socket_requires_abs_path_locks_live_listener_tightens_cwd_and_maps_error_ack() {
+    assert!(bind_approval_listener_at(Path::new("rel.sock")).is_err());
+    assert!(bind_approval_listener_at(Path::new("./rel.sock")).is_err());
+
+    let sock = short_test_sock_path("p23lock");
+    let parent = sock.parent().unwrap().to_path_buf();
+    let listener = bind_approval_listener_at(&sock).unwrap();
+    assert!(
+        bind_approval_listener_at(&sock).is_err(),
+        "second bind while lock is held must fail"
+    );
+    assert!(
+        sock.exists(),
+        "live socket must remain intact when duplicate bind fails"
+    );
+
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let _ = read_line_bounded_with_deadline(
+                &mut s,
+                MAX_APPROVAL_LINE_BYTES,
+                Instant::now() + Duration::from_secs(2),
+            );
+            let _ = s.write_all(b"{\"ok\":false,\"error\":\"concurrency limit reached\"}\n");
+        }
+    });
+    let req = make_req(&generate_request_id(), "git push");
+    let err = request_interactive_approval_at(&sock, &req, Duration::from_secs(2)).unwrap_err();
+    let _ = srv.join();
+    assert!(
+        matches!(err, crate::CageError::SafetyBlocked(ref msg) if msg.contains("concurrency limit reached")),
+        "expected SafetyBlocked for ok:false ack, got {err:?}"
+    );
+
+    let repo = parent.join("repo");
+    let sub = repo.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status();
+    if git_init.is_ok_and(|s| s.success()) {
+        assert!(
+            claimed_cwd_matches_peer(&repo.display().to_string(), &sub),
+            "subdir peer may claim its ancestor repo root"
+        );
+        assert!(
+            !claimed_cwd_matches_peer(&sub.display().to_string(), &repo),
+            "parent peer must NOT claim a child directory"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&parent);
+}

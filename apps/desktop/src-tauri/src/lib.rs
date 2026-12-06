@@ -111,6 +111,9 @@ pub fn run() {
                         let retry_token = Arc::clone(&admin_token);
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(500));
+                            if approval_bridge::APPROVAL_SHUTDOWN.load(Ordering::SeqCst) {
+                                return;
+                            }
                             if spawn_approval_admin_listener_with_token_file_at(
                                 admin_sock,
                                 &token_path,
@@ -121,6 +124,9 @@ pub fn run() {
                             .is_ok()
                             {
                                 APPROVAL_ADMIN_LISTENER_ONLINE.store(true, Ordering::SeqCst);
+                                if approval_bridge::APPROVAL_SHUTDOWN.load(Ordering::SeqCst) {
+                                    cleanup_approval_socket_on_exit();
+                                }
                             }
                         });
                     }
@@ -134,7 +140,7 @@ pub fn run() {
                     Some(app.handle().clone()),
                 ) {
                     Ok(_) => {
-                        APPROVAL_LISTENER_ONLINE.store(true, Ordering::Relaxed);
+                        APPROVAL_LISTENER_ONLINE.store(true, Ordering::SeqCst);
                         if let Ok(mut err_g) = APPROVAL_LISTENER_ERROR
                             .get_or_init(|| Mutex::new(None))
                             .lock()
@@ -154,22 +160,28 @@ pub fn run() {
                         }
                         thread::spawn(move || {
                             thread::sleep(Duration::from_millis(500));
+                            if approval_bridge::APPROVAL_SHUTDOWN.load(Ordering::SeqCst) {
+                                return;
+                            }
                             match spawn_approval_listener_at(
                                 sock_path,
                                 retry_broker,
                                 Some(retry_handle),
                             ) {
                                 Ok(_) => {
-                                    APPROVAL_LISTENER_ONLINE.store(true, Ordering::Relaxed);
+                                    APPROVAL_LISTENER_ONLINE.store(true, Ordering::SeqCst);
                                     if let Ok(mut err_g) = APPROVAL_LISTENER_ERROR
                                         .get_or_init(|| Mutex::new(None))
                                         .lock()
                                     {
                                         *err_g = None;
                                     }
+                                    if approval_bridge::APPROVAL_SHUTDOWN.load(Ordering::SeqCst) {
+                                        cleanup_approval_socket_on_exit();
+                                    }
                                 }
                                 Err(e2) => {
-                                    APPROVAL_LISTENER_ONLINE.store(false, Ordering::Relaxed);
+                                    APPROVAL_LISTENER_ONLINE.store(false, Ordering::SeqCst);
                                     if let Ok(mut err_g) = APPROVAL_LISTENER_ERROR
                                         .get_or_init(|| Mutex::new(None))
                                         .lock()
@@ -1604,6 +1616,97 @@ mod tests {
             assert_eq!(
                 commands::expand_memory_project_path("~/work/demo"),
                 home.join("work/demo").display().to_string()
+            );
+        }
+    }
+
+    #[test]
+    fn phase23_relay_dual_bucket_blocks_chdir_rotation_and_unexpected_request_bytes_cancel() {
+        let mut state = approval_bridge::RelayRateState::default();
+        let t0 = std::time::Instant::now();
+        for i in 0..30usize {
+            let p = PathBuf::from(format!("/tmp/rot-ws-{i}"));
+            assert!(
+                approval_bridge::allow_relayed_telemetry_event_in(&mut state, Some(7777), Some(&p), t0),
+                "first 30 events from same PID across rotating cwds allowed (i={i})"
+            );
+        }
+        assert!(
+            !approval_bridge::allow_relayed_telemetry_event_in(
+                &mut state,
+                Some(7777),
+                Some(std::path::Path::new("/tmp/rot-ws-31")),
+                t0,
+            ),
+            "31st event from same PID rotating cwd MUST be blocked by PID bucket"
+        );
+
+        let mut guard_state = approval_bridge::RelayRateState::default();
+        for i in 0..10usize {
+            assert!(approval_bridge::allow_relayed_event_with_limits(
+                &mut guard_state,
+                Some(8888),
+                Some(std::path::Path::new("/tmp/ws-guard")),
+                t0,
+                10,
+                60,
+            ), "guard relay slot {i}");
+        }
+        assert!(
+            !approval_bridge::allow_relayed_event_with_limits(
+                &mut guard_state,
+                Some(8888),
+                Some(std::path::Path::new("/tmp/ws-guard")),
+                t0,
+                10,
+                60,
+            ),
+            "guard relay must enforce tighter 10/10s quota"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::io::Write as _;
+            use std::os::unix::net::UnixStream;
+            let broker = Arc::new(approval_bridge::ApprovalBroker::new());
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let b_srv = Arc::clone(&broker);
+            let h = thread::spawn(move || {
+                approval_bridge::handle_approval_stream(
+                    server,
+                    b_srv,
+                    None,
+                    approval_bridge::ApprovalSocketRole::HookRequestOnly,
+                    None,
+                );
+            });
+            let req_id = cage_core::approval::generate_request_id();
+            let now = chrono::Utc::now();
+            let wire = cage_core::approval::ApprovalWireMessage::Request {
+                payload: cage_core::approval::PendingApprovalRequest {
+                    request_id: req_id.clone(),
+                    agent: "Test".into(),
+                    project: "p23".into(),
+                    cwd: Some("/tmp".into()),
+                    tool_name: "Bash".into(),
+                    summary: "echo hi".into(),
+                    rule_verdict: None,
+                    created_at: now,
+                    expires_at: now + chrono::Duration::seconds(30),
+                },
+            };
+            let line = format!("{}\n", serde_json::to_string(&wire).unwrap());
+            client.write_all(line.as_bytes()).unwrap();
+            client.flush().unwrap();
+            thread::sleep(Duration::from_millis(80));
+            assert_eq!(broker.list_pending().len(), 1);
+            // Send unexpected junk bytes while request is pending
+            client.write_all(b"UNEXPECTED\n").unwrap();
+            client.flush().unwrap();
+            h.join().unwrap();
+            assert!(
+                broker.list_pending().is_empty(),
+                "unexpected bytes on pending Request stream must cancel & remove pending approval"
             );
         }
     }

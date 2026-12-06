@@ -415,6 +415,83 @@ fn scan_caches_uncached() -> CleanerReport {
     }
 }
 
+fn is_trusted_executable_file(path: &Path) -> bool {
+    let Ok(canon) = fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode();
+        if (mode & 0o111) == 0 || (mode & 0o002) != 0 {
+            return false;
+        }
+        let my_uid = unsafe { libc::geteuid() };
+        if meta.uid() != my_uid && meta.uid() != 0 {
+            return false;
+        }
+        if let Some(parent) = canon.parent() {
+            if let Ok(pmeta) = fs::metadata(parent) {
+                if (pmeta.permissions().mode() & 0o002) != 0
+                    || (pmeta.uid() != my_uid && pmeta.uid() != 0)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn resolve_trusted_pnpm_bin(canon_home: &Path) -> Option<PathBuf> {
+    let fixed_candidates = [
+        PathBuf::from("/opt/homebrew/bin/pnpm"),
+        PathBuf::from("/usr/local/bin/pnpm"),
+        PathBuf::from("/usr/bin/pnpm"),
+        canon_home.join("Library/pnpm/pnpm"),
+        canon_home.join(".local/share/pnpm/pnpm"),
+        canon_home.join(".volta/bin/pnpm"),
+        canon_home.join(".local/bin/pnpm"),
+    ];
+    for cand in &fixed_candidates {
+        if is_trusted_executable_file(cand) {
+            return Some(cand.clone());
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if !dir.is_absolute()
+                || dir.components().any(|c| matches!(c, Component::ParentDir))
+            {
+                continue;
+            }
+            let dir_str = dir.to_string_lossy();
+            if dir_str == "/tmp"
+                || dir_str.starts_with("/tmp/")
+                || dir_str == "/private/tmp"
+                || dir_str.starts_with("/private/tmp/")
+                || dir_str == "/var/tmp"
+                || dir_str.starts_with("/var/tmp/")
+                || dir_str == "/private/var/tmp"
+                || dir_str.starts_with("/private/var/tmp/")
+            {
+                continue;
+            }
+            let cand = dir.join("pnpm");
+            if is_trusted_executable_file(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
 /// Safely clean selected cache IDs (supports Dry-Run preview and strict $HOME + symlink + blocklist checks).
 pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
     let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
@@ -463,8 +540,12 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
                 cleaned_ids.push(spec.id.into());
                 continue;
             }
+            let Some(pnpm_bin) = resolve_trusted_pnpm_bin(&canon_home) else {
+                skipped.push(format!("{}（未找到受信任的 pnpm 可执行文件）", spec.name));
+                continue;
+            };
             let before = dir_size(&store_dir).0;
-            let mut cmd = Command::new("pnpm");
+            let mut cmd = Command::new(&pnpm_bin);
             cmd.arg("--store-dir")
                 .arg(&store_dir)
                 .args(["store", "prune"])
@@ -473,6 +554,7 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             crate::system::clear_proxy_env(&mut cmd);
+            crate::system::set_new_process_group(&mut cmd);
             let ok = match cmd.spawn() {
                 Ok(mut child) => {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -483,8 +565,7 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
                                 std::thread::sleep(std::time::Duration::from_millis(25));
                             }
                             _ => {
-                                let _ = child.kill();
-                                let _ = child.wait();
+                                crate::system::terminate_child_process_group(&mut child);
                                 break false;
                             }
                         }
@@ -1375,5 +1456,23 @@ mod tests {
             full_cmd: "node /opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js".into(),
         }];
         assert!(is_conflict_process_running("claude", &cli_node), "npm Claude Code must trigger claude blocker");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp_dir = std::env::temp_dir().join(format!("cage_pnpm_trust_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp_dir);
+            fs::create_dir_all(&tmp_dir).unwrap();
+            let world_bin = tmp_dir.join("pnpm");
+            fs::write(&world_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&world_bin, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!is_trusted_executable_file(&world_bin), "world-writable pnpm binary must be rejected");
+            fs::set_permissions(&world_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!is_trusted_executable_file(&world_bin), "pnpm in world-writable parent dir must be rejected");
+            fs::set_permissions(&tmp_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(is_trusted_executable_file(&world_bin), "owner-only executable in safe parent must be trusted");
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
     }
 }

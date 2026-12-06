@@ -77,7 +77,19 @@ pub fn request_interactive_approval_at(
             if trimmed.is_empty() {
                 return Ok(None);
             }
-            let msg: ApprovalDecisionMessage = serde_json::from_str(trimmed)?;
+            let val: serde_json::Value = serde_json::from_str(trimmed)?;
+            if val.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+                let err_msg = val
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("审批通道拒绝请求");
+                return Err(CageError::SafetyBlocked(format!(
+                    "审批通道拒绝请求：{err_msg}"
+                )));
+            }
+            let msg: ApprovalDecisionMessage = serde_json::from_value(val)?;
             if msg.request_id != req.request_id {
                 return Err(CageError::SafetyBlocked(
                     "审批响应 request_id 与当前请求不匹配".into(),

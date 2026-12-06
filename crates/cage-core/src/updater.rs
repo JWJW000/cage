@@ -2,6 +2,7 @@ use crate::{CageError, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -57,15 +58,33 @@ pub fn current_app_version() -> String {
 }
 
 fn parse_semver_full(raw: &str) -> Option<(u64, u64, u64, Vec<String>)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let without_build = match trimmed.split_once('+') {
+        Some((before, build)) => {
+            if build.is_empty()
+                || build.split('.').any(|s| {
+                    s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+            {
+                return None;
+            }
+            before
+        }
+        None => trimmed,
+    };
     let (core, pre_ids) = match without_build.split_once('-') {
         Some((c, pre)) => {
             if pre.is_empty() {
                 return None;
             }
             let ids: Vec<String> = pre.split('.').map(str::to_string).collect();
-            if ids.iter().any(|s| s.is_empty()) {
+            if ids.iter().any(|s| {
+                s.is_empty() || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) {
                 return None;
             }
             (c, ids)
@@ -74,8 +93,11 @@ fn parse_semver_full(raw: &str) -> Option<(u64, u64, u64, Vec<String>)> {
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u64>().ok()?,
+        None => 0,
+    };
     if parts.next().is_some() {
         return None;
     }
@@ -431,6 +453,7 @@ fn curl_get_direct(
         .arg("-g")
         .arg("--noproxy")
         .arg("*")
+        .arg("--tlsv1.2")
         .arg("--proto")
         .arg("=https")
         .arg("--proto-redir")
@@ -522,6 +545,7 @@ fn curl_download_asset_direct(
         .arg("-g")
         .arg("--noproxy")
         .arg("*")
+        .arg("--tlsv1.2")
         .arg("--proto")
         .arg("=https")
         .arg("--proto-redir")
@@ -1014,6 +1038,77 @@ fn audit_tar_listing(listing: &str, allow_symlinks: bool) -> Result<()> {
     audit_tar_listing_inner(listing, allow_symlinks, false)
 }
 
+fn resolve_tar_components_through_symlinks(
+    base: &[String],
+    rel: &str,
+    symlinks: &HashMap<Vec<String>, String>,
+    follow_final: bool,
+    hops: &mut usize,
+) -> Result<Vec<String>> {
+    if rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.chars().any(|c| c.is_control())
+    {
+        return Err(CageError::SafetyBlocked(format!(
+            "更新归档包含越界或绝对软链目标: {rel}"
+        )));
+    }
+    let mut cur = base.to_vec();
+    let comps: Vec<Component<'_>> = Path::new(rel).components().collect();
+    let last_idx = comps.len().saturating_sub(1);
+    for (idx, comp) in comps.into_iter().enumerate() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if cur.pop().is_none() {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "更新归档包含逃逸解压目录的软链链目标: {rel}"
+                    )));
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg.to_string_lossy().into_owned());
+                let is_last = idx == last_idx;
+                if (!is_last || follow_final) && symlinks.contains_key(&cur) {
+                    *hops += 1;
+                    if *hops > 32 {
+                        return Err(CageError::SafetyBlocked(format!(
+                            "更新归档包含循环或过深软链链: {rel}"
+                        )));
+                    }
+                    let target = symlinks[&cur].clone();
+                    let link_parent = cur[..cur.len() - 1].to_vec();
+                    cur = resolve_tar_components_through_symlinks(
+                        &link_parent,
+                        &target,
+                        symlinks,
+                        true,
+                        hops,
+                    )?;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "更新归档包含绝对软链目标: {rel}"
+                )));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn resolve_tar_member_parent(
+    parts: &[String],
+    symlinks: &HashMap<Vec<String>, String>,
+) -> Result<Vec<String>> {
+    if parts.len() <= 1 {
+        return Ok(Vec::new());
+    }
+    let parent_rel = parts[..parts.len() - 1].join("/");
+    let mut hops = 0usize;
+    resolve_tar_components_through_symlinks(&[], &parent_rel, symlinks, true, &mut hops)
+}
+
 fn audit_tar_listing_inner(
     listing: &str,
     allow_symlinks: bool,
@@ -1021,6 +1116,7 @@ fn audit_tar_listing_inner(
 ) -> Result<()> {
     let mut entry_count = 0usize;
     let mut total_bytes = 0u64;
+    let mut symlinks: HashMap<Vec<String>, String> = HashMap::new();
 
     for raw_line in listing.lines() {
         if raw_line.trim().is_empty() {
@@ -1048,7 +1144,17 @@ fn audit_tar_listing_inner(
                         "更新归档包含硬链接条目，已拒绝解压: {tail}"
                     )));
                 }
-                validate_tar_member_path(tail)?;
+                let parts = validate_tar_member_path(tail)?;
+                let parent_resolved = resolve_tar_member_parent(&parts, &symlinks)?;
+                if let Some(leaf) = parts.last() {
+                    let mut full = parent_resolved;
+                    full.push(leaf.clone());
+                    if symlinks.contains_key(&full) {
+                        return Err(CageError::SafetyBlocked(format!(
+                            "更新归档试图通过既有软链覆盖路径，已拒绝解压: {tail}"
+                        )));
+                    }
+                }
             }
             'l' => {
                 if !allow_symlinks {
@@ -1068,6 +1174,20 @@ fn audit_tar_listing_inner(
                 };
                 let link_parts = validate_tar_member_path(link_path)?;
                 validate_tar_symlink_target(&link_parts, target)?;
+                let resolved_parent = resolve_tar_member_parent(&link_parts, &symlinks)?;
+                let mut resolved_link = resolved_parent.clone();
+                if let Some(leaf) = link_parts.last() {
+                    resolved_link.push(leaf.clone());
+                }
+                let mut hops = 0usize;
+                resolve_tar_components_through_symlinks(
+                    &resolved_parent,
+                    target,
+                    &symlinks,
+                    true,
+                    &mut hops,
+                )?;
+                symlinks.insert(resolved_link, target.to_string());
             }
             other => {
                 return Err(CageError::SafetyBlocked(format!(
@@ -1075,6 +1195,12 @@ fn audit_tar_listing_inner(
                 )));
             }
         }
+    }
+
+    for (link_parts, target) in &symlinks {
+        let parent = &link_parts[..link_parts.len().saturating_sub(1)];
+        let mut hops = 0usize;
+        resolve_tar_components_through_symlinks(parent, target, &symlinks, true, &mut hops)?;
     }
 
     if entry_count == 0 {
@@ -1423,6 +1549,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
             "下载更新包失败（HTTP {code}）"
         )));
     }
+    verify_downloaded_archive_bounds(&archive_path, MAX_ASSET_DOWNLOAD_BYTES)?;
 
     let sha_url = info.sha256_asset_api_url.as_ref().ok_or_else(|| {
         let _ = fs::remove_file(&archive_path);
@@ -1607,7 +1734,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
         run_dir_guard.disarm();
         if std::env::var_os("CAGE_NO_REVEAL").is_none() {
             let _ = Command::new("/usr/bin/open")
-                .arg("-R")
+                .args(["-R", "--"])
                 .arg(&staged_app)
                 .spawn();
         }
@@ -1627,7 +1754,12 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
     }
 
     run_dir_guard.disarm();
-    let _ = Command::new("/usr/bin/open").arg(&archive_path).spawn();
+    if std::env::var_os("CAGE_NO_REVEAL").is_none() {
+        let _ = Command::new("/usr/bin/open")
+            .args(["-R", "--"])
+            .arg(&archive_path)
+            .spawn();
+    }
     Ok(AppUpdateInstallResult {
         dry_run: false,
         installed_version: info.latest_version.clone(),
@@ -1757,6 +1889,7 @@ pub fn install_latest_cli_update(
         let _ = fs::remove_file(&archive_path);
         return Err(CageError::Command(format!("下载 CLI 更新包失败（HTTP {code}）")));
     }
+    verify_downloaded_archive_bounds(&archive_path, MAX_ASSET_DOWNLOAD_BYTES)?;
     let scode = curl_download_asset_direct(
         &sha_url,
         token.as_deref(),
@@ -1843,18 +1976,70 @@ pub fn install_latest_cli_update(
     })
 }
 
+fn verify_downloaded_archive_bounds(path: &Path, max_bytes: u64) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        let _ = fs::remove_file(path);
+        CageError::Command(format!("读取已下载更新包元数据失败: {e}"))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        let _ = fs::remove_file(path);
+        return Err(CageError::SafetyBlocked(
+            "更新包落盘目标不是普通文件，已中止安装".into(),
+        ));
+    }
+    if meta.len() > max_bytes {
+        let _ = fs::remove_file(path);
+        return Err(CageError::SafetyBlocked(format!(
+            "已下载更新包超过大小上限（{} > {} 字节），已中止安装",
+            meta.len(),
+            max_bytes
+        )));
+    }
+    Ok(())
+}
+
+fn validate_relaunch_bundle_path(app_bundle_path: &str) -> Option<PathBuf> {
+    if app_bundle_path.is_empty()
+        || app_bundle_path.starts_with('-')
+        || app_bundle_path.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    let path = Path::new(app_bundle_path);
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || path.extension().and_then(|e| e.to_str()) != Some("app")
+    {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    Some(path.to_path_buf())
+}
+
 /// Schedule a detached relaunch of `Cage.app` 1 second after exit.
 pub fn spawn_relaunch_helper(app_bundle_path: &str) {
-    let script = "sleep 1 && /usr/bin/open -n \"$1\"";
-    let _ = Command::new("/bin/sh")
+    let Some(bundle) = validate_relaunch_bundle_path(app_bundle_path) else {
+        return;
+    };
+    let script = "/bin/sleep 1 && /usr/bin/open -n -- \"$1\"";
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear()
+        .env("PATH", "/usr/bin:/bin")
         .arg("-c")
         .arg(script)
         .arg("_")
-        .arg(app_bundle_path)
+        .arg(&bundle)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    if let Some(home) = std::env::var_os("HOME") {
+        cmd.env("HOME", home);
+    }
+    crate::system::set_new_process_group(&mut cmd);
+    let _ = cmd.spawn();
 }
 
 #[cfg(test)]
@@ -2093,5 +2278,69 @@ mod tests {
         assert!(is_newer_version("1.0.0-rc.1", "1.0.0+git-abc123"));
         assert!(is_newer_version("1.0.0-beta.1", "1.0.0-beta.2"));
         assert!(parse_semver("1.2.3.garbage").is_none());
+    }
+
+    #[test]
+    fn phase23_updater_semver_chained_tar_symlink_bounds_and_relaunch_validation() {
+        assert!(parse_semver("vv1.2.3").is_none());
+        assert!(parse_semver("1").is_none());
+        assert!(parse_semver("1.2.3-alpha!").is_none());
+        assert!(parse_semver("1.2.3+bad!").is_none());
+        assert_eq!(parse_semver("v1.2"), Some((1, 2, 0, false)));
+        assert_eq!(parse_semver("V1.2.3-rc.1+build.4"), Some((1, 2, 3, true)));
+
+        let chained_escape = "\
+drwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/a/b/c/
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/a/b/c/up -> ../../..
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/a/b/c/up/esc -> ../..
+";
+        assert!(
+            audit_tar_listing(chained_escape, true).is_err(),
+            "chained symlink escape through earlier symlink must be rejected pre-extraction"
+        );
+
+        let cyclic = "\
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/a -> b
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/b -> a
+";
+        assert!(
+            audit_tar_listing(cyclic, true).is_err(),
+            "cyclic symlinks in tar must be rejected"
+        );
+
+        let valid_framework = "\
+drwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/Contents/Frameworks/Foo.framework/Versions/A/
+-rw-r--r-- 0/0 12 2026-01-01 00:00 Cage.app/Contents/Frameworks/Foo.framework/Versions/A/Foo
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/Contents/Frameworks/Foo.framework/Versions/Current -> A
+lrwxr-xr-x 0/0 0 2026-01-01 00:00 Cage.app/Contents/Frameworks/Foo.framework/Foo -> Versions/Current/Foo
+";
+        assert!(
+            audit_tar_listing(valid_framework, true).is_ok(),
+            "legitimate macOS Framework symlinks must pass audit"
+        );
+
+        let root = std::env::temp_dir().join(format!("cage_upd_p23_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let real_app = root.join("Cage.app");
+        fs::create_dir_all(&real_app).unwrap();
+        assert!(validate_relaunch_bundle_path(&real_app.display().to_string()).is_some());
+        assert!(validate_relaunch_bundle_path("relative/Cage.app").is_none());
+        assert!(validate_relaunch_bundle_path("-a/Cage.app").is_none());
+        assert!(validate_relaunch_bundle_path(&format!("{}\n", real_app.display())).is_none());
+        assert!(validate_relaunch_bundle_path(&root.display().to_string()).is_none());
+        #[cfg(unix)]
+        {
+            let sym_app = root.join("Sym.app");
+            std::os::unix::fs::symlink(&real_app, &sym_app).unwrap();
+            assert!(validate_relaunch_bundle_path(&sym_app.display().to_string()).is_none());
+        }
+
+        let big = root.join("archive.tar.gz");
+        fs::write(&big, vec![0u8; 64]).unwrap();
+        assert!(verify_downloaded_archive_bounds(&big, 64).is_ok());
+        assert!(verify_downloaded_archive_bounds(&big, 32).is_err());
+        assert!(!big.exists(), "oversized downloaded archive must be removed");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

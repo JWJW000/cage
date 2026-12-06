@@ -94,7 +94,13 @@ pub fn scan_orphan_processes_cached(ttl: Duration) -> Vec<OrphanProcess> {
     (*ORPHANS_CACHE.get_or_load(ttl, false, scan_orphan_processes)).clone()
 }
 
-pub(super) fn scan_orphan_processes_with_start_times() -> Vec<(OrphanProcess, u64)> {
+pub(super) struct OrphanTarget {
+    pub(super) proc_entry: OrphanProcess,
+    pub(super) start_time: u64,
+    pub(super) exe: Option<std::path::PathBuf>,
+}
+
+pub(super) fn scan_orphan_processes_with_start_times() -> Vec<OrphanTarget> {
     let mut sys = System::new();
     let refresh = orphan_refresh_kind();
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
@@ -119,8 +125,8 @@ pub(super) fn scan_orphan_processes_with_start_times() -> Vec<(OrphanProcess, u6
             proc_info.exe(),
             argv0.as_deref(),
         ) {
-            orphans.push((
-                OrphanProcess {
+            orphans.push(OrphanTarget {
+                proc_entry: OrphanProcess {
                     pid: pid_u32,
                     ppid,
                     name,
@@ -129,19 +135,25 @@ pub(super) fn scan_orphan_processes_with_start_times() -> Vec<(OrphanProcess, u6
                     memory_kb: proc_info.memory() / 1024,
                     uptime_secs: proc_info.run_time(),
                 },
-                proc_info.start_time(),
-            ));
+                start_time: proc_info.start_time(),
+                exe: proc_info.exe().map(std::path::Path::to_path_buf),
+            });
         }
     }
 
-    orphans.sort_by(|(a, _), (b, _)| b.memory_kb.cmp(&a.memory_kb).then_with(|| a.pid.cmp(&b.pid)));
+    orphans.sort_by(|a, b| {
+        b.proc_entry
+            .memory_kb
+            .cmp(&a.proc_entry.memory_kb)
+            .then_with(|| a.proc_entry.pid.cmp(&b.proc_entry.pid))
+    });
     orphans
 }
 
 pub fn scan_orphan_processes() -> Vec<OrphanProcess> {
     scan_orphan_processes_with_start_times()
         .into_iter()
-        .map(|(p, _)| p)
+        .map(|t| t.proc_entry)
         .collect()
 }
 

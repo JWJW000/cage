@@ -4,7 +4,7 @@ use cage_core::approval::{
     default_approval_admin_socket_path, default_approval_admin_token_path,
     default_approval_socket_path, peer_pid, peer_process_cwd, read_line_bounded_with_deadline,
     verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage, ApprovalListResponse,
-    ApprovalWireMessage, PendingApprovalRequest, MAX_APPROVAL_LINE_BYTES,
+    ApprovalWireMessage, BoundApprovalListener, PendingApprovalRequest, MAX_APPROVAL_LINE_BYTES,
 };
 use cage_core::config::load_config;
 use cage_core::guard::{redact_secrets_in_text, GuardEvent};
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -27,21 +27,28 @@ pub(crate) static APPROVAL_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
 pub(crate) static APPROVAL_ADMIN_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub(crate) static APPROVAL_SHUTDOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) static ACTIVE_HOOK_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 pub(crate) static ACTIVE_ADMIN_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) const MAX_HOOK_WORKERS: usize = 48;
+pub(crate) const MAX_HOOK_CONNS_PER_PID: usize = 12;
 pub(crate) const MAX_PENDING_REQUEST_WORKERS: usize = MAX_HOOK_WORKERS - 16;
 pub(crate) const MAX_REQUESTS_PER_PEER_PID: usize = 8;
 pub(crate) const MAX_ADMIN_WORKERS: usize = 16;
 pub(crate) static ACTIVE_REQUEST_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static ACTIVE_HOOK_CONNS_BY_PID: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
 static ACTIVE_REQUESTS_BY_PID: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
 const MAX_RELAY_TELEMETRY_BYTES: usize = 4 * 1024;
 const MAX_RELAY_EVENTS_PER_WINDOW: usize = 30;
 const MAX_GLOBAL_RELAY_EVENTS_PER_WINDOW: usize = 240;
+const MAX_RELAY_GUARD_EVENTS_PER_WINDOW: usize = 10;
+const MAX_GLOBAL_RELAY_GUARD_EVENTS_PER_WINDOW: usize = 60;
 const RELAY_WINDOW: Duration = Duration::from_secs(10);
 const MAX_RELAY_TRACKED_BUCKETS: usize = 128;
 
@@ -52,6 +59,7 @@ pub(crate) struct RelayRateState {
 }
 
 static RELAY_RATE_WINDOW: OnceLock<Mutex<RelayRateState>> = OnceLock::new();
+static GUARD_RELAY_RATE_WINDOW: OnceLock<Mutex<RelayRateState>> = OnceLock::new();
 
 fn enqueue_approval_notification(title: String, subtitle: String, body: String, play_sound: bool) {
     crate::tray::enqueue_macos_notification_throttled(
@@ -73,14 +81,16 @@ fn prune_expired_stamps(q: &mut VecDeque<Instant>, now: Instant) {
     }
 }
 
-pub(crate) fn allow_relayed_telemetry_event_in(
+pub(crate) fn allow_relayed_event_with_limits(
     state: &mut RelayRateState,
     peer_pid_opt: Option<u32>,
     peer_cwd_opt: Option<&Path>,
     now: Instant,
+    per_bucket_limit: usize,
+    global_limit: usize,
 ) -> bool {
     prune_expired_stamps(&mut state.global, now);
-    if state.global.len() >= MAX_GLOBAL_RELAY_EVENTS_PER_WINDOW {
+    if state.global.len() >= global_limit {
         return false;
     }
 
@@ -91,30 +101,72 @@ pub(crate) fn allow_relayed_telemetry_event_in(
         });
     }
 
-    let key = match peer_cwd_opt {
-        Some(cwd) if !cwd.as_os_str().is_empty() => format!("cwd:{}", cwd.to_string_lossy()),
-        _ => format!("pid:{}", peer_pid_opt.unwrap_or(0)),
-    };
+    let pid_key = format!("pid:{}", peer_pid_opt.unwrap_or(0));
+    let cwd_key = peer_cwd_opt
+        .filter(|cwd| !cwd.as_os_str().is_empty())
+        .map(|cwd| format!("cwd:{}", cwd.to_string_lossy()));
 
-    if !state.buckets.contains_key(&key) && state.buckets.len() >= MAX_RELAY_TRACKED_BUCKETS {
-        if let Some(oldest_key) = state
-            .buckets
-            .iter()
-            .min_by_key(|(_, q)| q.back().copied())
-            .map(|(k, _)| k.clone())
-        {
-            state.buckets.remove(&oldest_key);
+    if let Some(stamps) = state.buckets.get_mut(&pid_key) {
+        prune_expired_stamps(stamps, now);
+        if stamps.len() >= per_bucket_limit {
+            return false;
+        }
+    }
+    if let Some(ref ck) = cwd_key {
+        if let Some(stamps) = state.buckets.get_mut(ck) {
+            prune_expired_stamps(stamps, now);
+            if stamps.len() >= per_bucket_limit {
+                return false;
+            }
         }
     }
 
-    let stamps = state.buckets.entry(key).or_default();
-    prune_expired_stamps(stamps, now);
-    if stamps.len() >= MAX_RELAY_EVENTS_PER_WINDOW {
-        return false;
+    let evict_if_full = |state: &mut RelayRateState, protect_a: &str, protect_b: Option<&str>| {
+        if state.buckets.len() >= MAX_RELAY_TRACKED_BUCKETS {
+            if let Some(oldest_key) = state
+                .buckets
+                .iter()
+                .filter(|(k, _)| {
+                    k.as_str() != protect_a && protect_b.is_none_or(|b| k.as_str() != b)
+                })
+                .min_by_key(|(_, q)| q.back().copied())
+                .map(|(k, _)| k.clone())
+            {
+                state.buckets.remove(&oldest_key);
+            }
+        }
+    };
+
+    if !state.buckets.contains_key(&pid_key) {
+        evict_if_full(state, &pid_key, cwd_key.as_deref());
     }
-    stamps.push_back(now);
+    state.buckets.entry(pid_key.clone()).or_default().push_back(now);
+
+    if let Some(ck) = cwd_key {
+        if !state.buckets.contains_key(&ck) {
+            evict_if_full(state, &pid_key, Some(ck.as_str()));
+        }
+        state.buckets.entry(ck).or_default().push_back(now);
+    }
+
     state.global.push_back(now);
     true
+}
+
+pub(crate) fn allow_relayed_telemetry_event_in(
+    state: &mut RelayRateState,
+    peer_pid_opt: Option<u32>,
+    peer_cwd_opt: Option<&Path>,
+    now: Instant,
+) -> bool {
+    allow_relayed_event_with_limits(
+        state,
+        peer_pid_opt,
+        peer_cwd_opt,
+        now,
+        MAX_RELAY_EVENTS_PER_WINDOW,
+        MAX_GLOBAL_RELAY_EVENTS_PER_WINDOW,
+    )
 }
 
 pub(crate) fn allow_relayed_telemetry_event(
@@ -126,6 +178,24 @@ pub(crate) fn allow_relayed_telemetry_event(
         return false;
     };
     allow_relayed_telemetry_event_in(&mut state, peer_pid_opt, peer_cwd_opt, Instant::now())
+}
+
+pub(crate) fn allow_relayed_guard_event(
+    peer_pid_opt: Option<u32>,
+    peer_cwd_opt: Option<&Path>,
+) -> bool {
+    let lock = GUARD_RELAY_RATE_WINDOW.get_or_init(|| Mutex::new(RelayRateState::default()));
+    let Ok(mut state) = lock.lock() else {
+        return false;
+    };
+    allow_relayed_event_with_limits(
+        &mut state,
+        peer_pid_opt,
+        peer_cwd_opt,
+        Instant::now(),
+        MAX_RELAY_GUARD_EVENTS_PER_WINDOW,
+        MAX_GLOBAL_RELAY_GUARD_EVENTS_PER_WINDOW,
+    )
 }
 
 fn clamp_chars(s: &str, max_chars: usize) -> String {
@@ -168,6 +238,7 @@ pub(crate) fn remove_if_unix_socket(path: &Path) {
 
 
 pub(crate) fn cleanup_approval_socket_on_exit() {
+    APPROVAL_SHUTDOWN.store(true, Ordering::SeqCst);
     if APPROVAL_LISTENER_ONLINE.swap(false, Ordering::SeqCst) {
         if let Some(p) = default_approval_socket_path() {
             remove_if_unix_socket(&p);
@@ -372,11 +443,72 @@ pub(crate) enum ApprovalSocketRole {
 }
 
 
-pub(crate) struct ApprovalWorkerGuard(ApprovalSocketRole);
+pub(crate) struct ApprovalWorkerGuard {
+    role: ApprovalSocketRole,
+    hook_pid_bucket: Option<u32>,
+}
+
+impl ApprovalWorkerGuard {
+    fn try_acquire(role: ApprovalSocketRole, peer_pid: Option<u32>) -> Option<Self> {
+        let (counter, max_workers) = match role {
+            ApprovalSocketRole::HookRequestOnly => (&ACTIVE_HOOK_WORKERS, MAX_HOOK_WORKERS),
+            ApprovalSocketRole::OperatorAdmin => (&ACTIVE_ADMIN_WORKERS, MAX_ADMIN_WORKERS),
+        };
+        let hook_pid_bucket = if role == ApprovalSocketRole::HookRequestOnly {
+            let pid_bucket = peer_pid.unwrap_or(0);
+            let map = ACTIVE_HOOK_CONNS_BY_PID.get_or_init(|| Mutex::new(HashMap::new()));
+            let Ok(mut guard) = map.lock() else {
+                return None;
+            };
+            let count = guard.entry(pid_bucket).or_insert(0);
+            if *count >= MAX_HOOK_CONNS_PER_PID {
+                return None;
+            }
+            *count += 1;
+            Some(pid_bucket)
+        } else {
+            None
+        };
+
+        let prev = counter.fetch_add(1, Ordering::SeqCst);
+        if prev >= max_workers {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            if let Some(pid_bucket) = hook_pid_bucket {
+                if let Some(map) = ACTIVE_HOOK_CONNS_BY_PID.get() {
+                    if let Ok(mut guard) = map.lock() {
+                        if let Some(c) = guard.get_mut(&pid_bucket) {
+                            *c = c.saturating_sub(1);
+                            if *c == 0 {
+                                guard.remove(&pid_bucket);
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        Some(Self {
+            role,
+            hook_pid_bucket,
+        })
+    }
+}
 
 impl Drop for ApprovalWorkerGuard {
     fn drop(&mut self) {
-        match self.0 {
+        if let Some(pid_bucket) = self.hook_pid_bucket {
+            if let Some(map) = ACTIVE_HOOK_CONNS_BY_PID.get() {
+                if let Ok(mut guard) = map.lock() {
+                    if let Some(c) = guard.get_mut(&pid_bucket) {
+                        *c = c.saturating_sub(1);
+                        if *c == 0 {
+                            guard.remove(&pid_bucket);
+                        }
+                    }
+                }
+            }
+        }
+        match self.role {
             ApprovalSocketRole::HookRequestOnly => {
                 ACTIVE_HOOK_WORKERS.fetch_sub(1, Ordering::SeqCst);
             }
@@ -388,7 +520,7 @@ impl Drop for ApprovalWorkerGuard {
 }
 
 struct RequestSlotGuard {
-    peer_pid: Option<u32>,
+    pid_bucket: u32,
 }
 
 impl RequestSlotGuard {
@@ -398,33 +530,30 @@ impl RequestSlotGuard {
             ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
             return None;
         }
-        if let Some(pid) = peer_pid {
-            let map = ACTIVE_REQUESTS_BY_PID.get_or_init(|| Mutex::new(HashMap::new()));
-            let Ok(mut guard) = map.lock() else {
-                ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
-                return None;
-            };
-            let count = guard.entry(pid).or_insert(0);
-            if *count >= MAX_REQUESTS_PER_PEER_PID {
-                ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
-                return None;
-            }
-            *count += 1;
+        let pid_bucket = peer_pid.unwrap_or(0);
+        let map = ACTIVE_REQUESTS_BY_PID.get_or_init(|| Mutex::new(HashMap::new()));
+        let Ok(mut guard) = map.lock() else {
+            ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        };
+        let count = guard.entry(pid_bucket).or_insert(0);
+        if *count >= MAX_REQUESTS_PER_PEER_PID {
+            ACTIVE_REQUEST_WORKERS.fetch_sub(1, Ordering::SeqCst);
+            return None;
         }
-        Some(Self { peer_pid })
+        *count += 1;
+        Some(Self { pid_bucket })
     }
 }
 
 impl Drop for RequestSlotGuard {
     fn drop(&mut self) {
-        if let Some(pid) = self.peer_pid {
-            if let Some(map) = ACTIVE_REQUESTS_BY_PID.get() {
-                if let Ok(mut guard) = map.lock() {
-                    if let Some(c) = guard.get_mut(&pid) {
-                        *c = c.saturating_sub(1);
-                        if *c == 0 {
-                            guard.remove(&pid);
-                        }
+        if let Some(map) = ACTIVE_REQUESTS_BY_PID.get() {
+            if let Ok(mut guard) = map.lock() {
+                if let Some(c) = guard.get_mut(&self.pid_bucket) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 {
+                        guard.remove(&self.pid_bucket);
                     }
                 }
             }
@@ -610,7 +739,26 @@ pub(crate) fn handle_approval_stream(
                                     reason: Some("审批连接已断开".into()),
                                 };
                             }
-                            Ok(_) => {}
+                            Ok(_) => {
+                                peer_closed = true;
+                                if broker.remove_if_present(&req_id) {
+                                    if let Some(ref handle) = app {
+                                        let _ = handle.emit(
+                                            "cage://approval-resolved",
+                                            ApprovalResolvedEvent {
+                                                request_id: req_id.clone(),
+                                                decision: ApprovalDecision::Timeout,
+                                                reason: Some("审批连接协议异常".into()),
+                                            },
+                                        );
+                                    }
+                                }
+                                break ApprovalDecisionMessage {
+                                    request_id: req_id,
+                                    decision: ApprovalDecision::Timeout,
+                                    reason: Some("审批连接协议异常".into()),
+                                };
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -698,6 +846,7 @@ pub(crate) fn handle_approval_stream(
                 return;
             }
             let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES
+                && allow_relayed_guard_event(conn_peer_pid, conn_peer_cwd.as_deref())
                 && allow_relayed_telemetry_event(conn_peer_pid, conn_peer_cwd.as_deref())
             {
                 if let Ok(mut ev) = serde_json::from_value::<GuardEvent>(event) {
@@ -771,7 +920,7 @@ pub(crate) fn handle_approval_stream(
 
 
 fn spawn_listener_loop(
-    listener: UnixListener,
+    listener: BoundApprovalListener,
     broker: Arc<ApprovalBroker>,
     app: Option<AppHandle>,
     role: ApprovalSocketRole,
@@ -781,31 +930,31 @@ fn spawn_listener_loop(
         for incoming in listener.incoming() {
             match incoming {
                 Ok(stream) => {
-                    let (counter, max_workers) = match role {
-                        ApprovalSocketRole::HookRequestOnly => {
-                            (&ACTIVE_HOOK_WORKERS, MAX_HOOK_WORKERS)
-                        }
-                        ApprovalSocketRole::OperatorAdmin => {
-                            (&ACTIVE_ADMIN_WORKERS, MAX_ADMIN_WORKERS)
-                        }
-                    };
-                    let prev = counter.fetch_add(1, Ordering::SeqCst);
-                    if prev >= max_workers {
-                        counter.fetch_sub(1, Ordering::SeqCst);
+                    if verify_peer_uid(&stream).is_err() {
                         drop(stream);
                         continue;
                     }
+                    let conn_pid = if role == ApprovalSocketRole::HookRequestOnly {
+                        peer_pid(&stream)
+                    } else {
+                        None
+                    };
+                    let Some(worker_guard) = ApprovalWorkerGuard::try_acquire(role, conn_pid)
+                    else {
+                        drop(stream);
+                        continue;
+                    };
                     let b = Arc::clone(&broker);
                     let h = app.clone();
                     let tok = admin_token.clone();
                     if thread::Builder::new()
                         .spawn(move || {
-                            let _guard = ApprovalWorkerGuard(role);
+                            let _guard = worker_guard;
                             handle_approval_stream(stream, b, h, role, tok);
                         })
                         .is_err()
                     {
-                        counter.fetch_sub(1, Ordering::SeqCst);
+                        // `_guard` was moved into closure only on spawn; drop happens on closure drop
                     }
                 }
                 Err(_) => {
@@ -885,7 +1034,7 @@ pub(crate) fn spawn_approval_admin_listener_at(
 
 pub(crate) fn current_approval_bridge_health() -> ApprovalBridgeHealth {
     ApprovalBridgeHealth {
-        online: APPROVAL_LISTENER_ONLINE.load(Ordering::Relaxed),
+        online: APPROVAL_LISTENER_ONLINE.load(Ordering::SeqCst),
         socket_path: default_approval_socket_path().map(|p| p.display().to_string()),
         last_error: APPROVAL_LISTENER_ERROR
             .get_or_init(|| Mutex::new(None))

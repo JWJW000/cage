@@ -167,6 +167,11 @@ pub(super) fn validate_socket_path(sock_path: &Path) -> Result<()> {
     if raw.is_empty() {
         return Err(CageError::SafetyBlocked("审批 Socket 路径不能为空".into()));
     }
+    if !sock_path.is_absolute() {
+        return Err(CageError::SafetyBlocked(
+            "审批 Socket 路径必须为绝对路径".into(),
+        ));
+    }
     if sock_path
         .components()
         .any(|c| matches!(c, Component::ParentDir))
@@ -389,9 +394,8 @@ fn is_broad_shared_ancestor(p: &Path) -> bool {
     false
 }
 
-/// Verify that a relayed `cwd` claim belongs to the connecting peer's actual workspace hierarchy
-/// (either equal, an ancestor workspace root, or a subdirectory within the same Git repository),
-/// defeating cross-workspace DoS from broad parent directories.
+/// Verify that a relayed `cwd` claim matches the connecting peer's actual directory
+/// or an ancestor workspace root within the same Git repository, defeating cross-workspace DoS.
 pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
     let trimmed = claimed.trim();
     if trimmed.is_empty() {
@@ -409,7 +413,7 @@ pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
         if is_broad_shared_ancestor(&canon_claimed) || is_broad_shared_ancestor(&canon_peer) {
             return false;
         }
-        if !(canon_claimed.starts_with(&canon_peer) || canon_peer.starts_with(&canon_claimed)) {
+        if !canon_peer.starts_with(&canon_claimed) {
             return false;
         }
         match crate::system::resolve_git_toplevel_checked(&canon_claimed) {
@@ -427,9 +431,83 @@ pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
     claimed_path == peer_cwd || claimed_path == canon_peer
 }
 
-pub fn bind_approval_listener_at(sock_path: &Path) -> Result<UnixListener> {
+pub struct BoundApprovalListener {
+    listener: UnixListener,
+    _lock: Option<fs::File>,
+}
+
+impl BoundApprovalListener {
+    pub fn listener(&self) -> &UnixListener {
+        &self.listener
+    }
+}
+
+impl std::ops::Deref for BoundApprovalListener {
+    type Target = UnixListener;
+
+    fn deref(&self) -> &Self::Target {
+        &self.listener
+    }
+}
+
+#[cfg(unix)]
+fn try_acquire_socket_lock(sock_path: &Path) -> Result<fs::File> {
+    use std::ffi::OsString;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let mut lock_os = OsString::from(sock_path.as_os_str());
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CageError::SafetyBlocked(
+                "审批 Socket 锁路径不是普通文件，拒绝绑定".into(),
+            ));
+        }
+    }
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .mode(0o600)
+        .open(&lock_path)?;
+
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(CageError::SafetyBlocked(
+            "审批 Socket 锁句柄不是普通文件，拒绝绑定".into(),
+        ));
+    }
+    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::PermissionDenied
+        ) || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Err(CageError::Command(
+                "审批 Socket 已被另一个运行中的监听实例占用".into(),
+            ));
+        }
+        return Err(CageError::Io(err));
+    }
+    Ok(file)
+}
+
+pub fn bind_approval_listener_at(sock_path: &Path) -> Result<BoundApprovalListener> {
     validate_socket_path(sock_path)?;
     verify_socket_parent_safe(sock_path, true)?;
+
+    #[cfg(unix)]
+    let lock_file = Some(try_acquire_socket_lock(sock_path)?);
+    #[cfg(not(unix))]
+    let lock_file: Option<fs::File> = None;
 
     if let Ok(meta) = fs::symlink_metadata(sock_path) {
         if meta.file_type().is_symlink() {
@@ -472,5 +550,8 @@ pub fn bind_approval_listener_at(sock_path: &Path) -> Result<UnixListener> {
     {
         fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
     }
-    Ok(listener)
+    Ok(BoundApprovalListener {
+        listener,
+        _lock: lock_file,
+    })
 }

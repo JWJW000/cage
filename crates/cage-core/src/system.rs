@@ -212,6 +212,17 @@ pub(crate) fn resolve_git_toplevel_checked(dir: &Path) -> Result<Option<PathBuf>
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
+    let mut cur = Some(canon_dir.as_path());
+    while let Some(d) = cur {
+        let dot_git = d.join(".git");
+        if dot_git.symlink_metadata().is_ok() {
+            if fs::metadata(&dot_git).is_err() {
+                return Ok(None);
+            }
+            break;
+        }
+        cur = d.parent();
+    }
     let Ok(out) = safe_git_cmd(&canon_dir)
         .args(["rev-parse", "--show-toplevel"])
         .output()

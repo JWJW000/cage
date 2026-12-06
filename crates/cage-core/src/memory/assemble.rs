@@ -120,47 +120,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         facts.extend(extracted);
     }
 
-    if is_git && !is_global {
-        if let Some(ref root) = truth.root {
-            let missing_paths: Vec<String> = facts
-                .iter()
-                .flat_map(|f| f.referenced_paths.iter())
-                .filter(|pc| !pc.exists)
-                .map(|pc| pc.path.clone())
-                .collect();
-            let ignored = batch_check_gitignored(root, &missing_paths);
-            if !ignored.is_empty() {
-                for f in &mut facts {
-                    if f.status != "hallucinated" && f.status != "stale" {
-                        continue;
-                    }
-                    let mut ignored_hits: Vec<String> = Vec::new();
-                    for pc in &mut f.referenced_paths {
-                        if !pc.exists {
-                            let norm = pc.path.strip_prefix("./").unwrap_or(&pc.path);
-                            if ignored.contains(norm)
-                                || ignored.contains(norm.trim_end_matches('/'))
-                            {
-                                pc.exists = true;
-                                ignored_hits.push(pc.path.clone());
-                            }
-                        }
-                    }
-                    if !ignored_hits.is_empty() && f.referenced_paths.iter().all(|pc| pc.exists) {
-                        f.status = "verified".into();
-                        f.confidence = "EXTRACTED".into();
-                        f.evidence = format!(
-                            "路径 `{}` 命中 .gitignore（本地构建/代码生成或私有目录，未入库属正常）",
-                            ignored_hits.join(", ")
-                        );
-                        f.fix_prompt = None;
-                        f.suggested_fix = None;
-                    }
-                }
-            }
-        }
-    }
-
     let mut llm_distilled_at = None;
     let mut llm_summary = None;
     let current_fp = truth.root.as_deref().map(project_docs_fingerprint);
@@ -210,6 +169,47 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
                     }
                     f.confidence = confidence_for_fact(&f.status, &f.origin, &f.evidence);
                     facts.push(f);
+                }
+            }
+        }
+    }
+
+    if is_git && !is_global {
+        if let Some(ref root) = truth.root {
+            let missing_paths: Vec<String> = facts
+                .iter()
+                .flat_map(|f| f.referenced_paths.iter())
+                .filter(|pc| !pc.exists)
+                .map(|pc| pc.path.clone())
+                .collect();
+            let ignored = batch_check_gitignored(root, &missing_paths);
+            if !ignored.is_empty() {
+                for f in &mut facts {
+                    if f.status != "hallucinated" && f.status != "stale" {
+                        continue;
+                    }
+                    let mut ignored_hits: Vec<String> = Vec::new();
+                    for pc in &mut f.referenced_paths {
+                        if !pc.exists {
+                            let norm = pc.path.strip_prefix("./").unwrap_or(&pc.path);
+                            if ignored.contains(norm)
+                                || ignored.contains(norm.trim_end_matches('/'))
+                            {
+                                pc.exists = true;
+                                ignored_hits.push(pc.path.clone());
+                            }
+                        }
+                    }
+                    if !ignored_hits.is_empty() && f.referenced_paths.iter().all(|pc| pc.exists) {
+                        f.status = "verified".into();
+                        f.confidence = "EXTRACTED".into();
+                        f.evidence = format!(
+                            "路径 `{}` 命中 .gitignore（本地构建/代码生成或私有目录，未入库属正常）",
+                            ignored_hits.join(", ")
+                        );
+                        f.fix_prompt = None;
+                        f.suggested_fix = None;
+                    }
                 }
             }
         }

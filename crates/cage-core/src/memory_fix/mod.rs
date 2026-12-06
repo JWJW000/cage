@@ -518,6 +518,8 @@ pub(crate) fn ensure_writable_memory_path_confined(
                 ".pi",
                 ".agents",
                 ".agent",
+                ".dsh",
+                ".orca/bots",
                 ".config/cage",
             ] {
                 let candidate = home.join(rel);

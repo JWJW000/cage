@@ -412,3 +412,74 @@ use std::collections::HashSet;
         assert!(!md.contains("<img "), "raw HTML img tag in prose must be escaped");
         assert!(!md.contains("\n## injected.rs"), "newlines in file path must not inject headings");
     }
+
+    #[test]
+    fn phase21_impact_blocks_git_filter_rce_core_worktree_and_fifo_hang() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_graph_p21_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t.local"]);
+        git(&["config", "user.name", "T"]);
+        fs::write(repo.join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        fs::write(repo.join(".gitattributes"), "*.rs filter=pwn\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let marker = base.join("filter_ran");
+        let clean_cmd = format!("touch {}; cat", marker.display());
+        git(&["config", "filter.pwn.clean", &clean_cmd]);
+        fs::write(repo.join("src/a.rs"), "pub fn a() { let _ = 1; }\n").unwrap();
+
+        let (_, changed) = collect_git_changed_files(&repo, None, false).unwrap();
+        assert!(
+            changed.iter().any(|(_, p, _)| p == "src/a.rs"),
+            "expected src/a.rs in changed files: {changed:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "filter.pwn.clean must NOT execute during collect_git_changed_files"
+        );
+
+        #[cfg(unix)]
+        {
+            let fifo = repo.join("src/pipe.rs");
+            let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+            let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed");
+            let root_canon = fs::canonicalize(&repo).unwrap();
+            assert!(
+                read_confined_repo_text_capped(&root_canon, "src/pipe.rs", 4096).is_none(),
+                "FIFO must return None without blocking"
+            );
+            let _ = fs::remove_file(&fifo);
+        }
+
+        git(&["config", "core.worktree", outside.to_str().unwrap()]);
+        let hijack = collect_git_changed_files(&repo, None, false);
+        assert!(
+            matches!(hijack, Err(crate::CageError::SafetyBlocked(_))),
+            "core.worktree hijack must fail closed, got: {hijack:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

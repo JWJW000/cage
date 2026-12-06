@@ -423,6 +423,19 @@ fn phase13_blocks_forged_worktree_commondir_and_handles_nested_tilde_fence() {
         install_memory_git_hook(unclosed_repo.to_str().unwrap(), false),
         Err(CageError::SafetyBlocked(_))
     ));
+    assert!(matches!(
+        uninstall_memory_git_hook(unclosed_repo.to_str().unwrap()),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    fs::write(
+        unclosed_repo.join(".git/hooks/pre-commit"),
+        "#!/bin/sh\n# CAGE-PRE-COMMIT-HOOK-START\necho custom\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        uninstall_pre_commit_git_hook_with_dry_run(unclosed_repo.to_str().unwrap(), false),
+        Err(CageError::SafetyBlocked(_))
+    ));
 
     let _ = fs::remove_dir_all(&base);
 }

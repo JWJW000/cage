@@ -186,14 +186,14 @@ pub(crate) fn rollback_staged_writes_and_cleanup(
 ) {
     for prev in written.iter().rev() {
         let pt = PathBuf::from(&prev.target_path);
-        if prev.existed_before {
-            if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
-                let _ = atomic_write_text(&pt, &orig);
-            }
+        let restored = if prev.existed_before {
+            fs::read_to_string(&prev.backup_path)
+                .ok()
+                .is_some_and(|orig| atomic_write_text(&pt, &orig).is_ok())
         } else {
-            let _ = fs::remove_file(&pt);
-        }
-        if !prev.backup_path.is_empty() {
+            !pt.exists() || fs::remove_file(&pt).is_ok()
+        };
+        if restored && !prev.backup_path.is_empty() {
             let _ = fs::remove_file(&prev.backup_path);
         }
     }

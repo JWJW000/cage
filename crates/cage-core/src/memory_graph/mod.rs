@@ -18,7 +18,7 @@ pub(crate) use report::render_graph_report_markdown_for_qa;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::Read;
 use std::path::{Component, Path};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -47,14 +47,7 @@ pub(super) fn read_confined_repo_text_capped(
             }
         }
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(&cur).ok()?;
+    let file = crate::system::open_regular_nofollow(&cur)?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes as u64 {
         return None;

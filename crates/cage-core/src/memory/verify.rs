@@ -477,12 +477,17 @@ pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
     {
         return true;
     }
-    let suffixes = ["", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".vue", "/index.ts", "/index.js"];
-    let canon_root = truth
-        .root
-        .as_ref()
-        .and_then(|root| std::fs::canonicalize(root).ok().map(|canon| (root, canon)));
-    for sfx in suffixes {
+    const ALL_SUFFIXES: &[&str] = &[
+        "", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".vue", "/index.ts", "/index.js",
+    ];
+    const EXACT_ONLY: &[&str] = &[""];
+    let suffixes = if Path::new(norm).extension().is_some() {
+        EXACT_ONLY
+    } else {
+        ALL_SUFFIXES
+    };
+    let root_pair = truth.root.as_deref().zip(truth.canon_root.as_deref());
+    for &sfx in suffixes {
         let cand_rel = format!("{norm}{sfx}");
         if !sfx.is_empty() {
             let slash_cand = format!("/{cand_rel}");
@@ -492,7 +497,7 @@ pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
                 return true;
             }
         }
-        if let Some((root, ref canon_root)) = canon_root {
+        if let Some((root, canon_root)) = root_pair {
             let check_confined = |p: std::path::PathBuf| {
                 std::fs::canonicalize(&p)
                     .map(|c| c.starts_with(canon_root))
@@ -615,7 +620,7 @@ pub(super) fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_lik
 
     if !has_code_ext && !t.ends_with('/') {
         let segs: Vec<&str> = norm.split('/').collect();
-        if segs.len() == 2 && !check_path_exists(t, truth) {
+        if segs.len() == 2 {
             let second_lc = segs[1].to_ascii_lowercase();
             const OPTION_PAIR_WORDS: &[&str] = &[
                 "js", "ts", "tsx", "jsx", "py", "python", "go", "rs", "rust", "css", "html",
@@ -624,7 +629,7 @@ pub(super) fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_lik
                 "api", "sdk", "mcp", "llm", "ai", "dev", "prod", "read", "write", "get", "post",
                 "true", "false", "on", "off", "yes", "no", "dark", "light", "cpu", "gpu", "dest",
             ];
-            if OPTION_PAIR_WORDS.contains(&second_lc.as_str()) {
+            if OPTION_PAIR_WORDS.contains(&second_lc.as_str()) && !check_path_exists(t, truth) {
                 return false;
             }
         }

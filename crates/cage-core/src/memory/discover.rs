@@ -299,6 +299,7 @@ fn assemble_global_memory_detail(
 ) -> ProjectMemoryDetail {
     let truth = RepoTruth {
         root: None,
+        canon_root: None,
         anchor: ProjectTruthAnchor {
             package_manager: None,
             tech_stack: vec!["跨 Agent 全局规则与常驻记忆".into()],
@@ -568,6 +569,9 @@ pub(super) fn build_repo_truth_with_options(
             if file_count >= 15_000 {
                 break;
             }
+            if !entry.file_type().is_file() && !entry.file_type().is_dir() {
+                continue;
+            }
             if let Ok(rel) = entry.path().strip_prefix(root) {
                 let rel_s = rel.to_string_lossy().replace('\\', "/");
                 if !rel_s.is_empty() {
@@ -706,6 +710,7 @@ pub(super) fn build_repo_truth_with_options(
 
     RepoTruth {
         root: Some(root.to_path_buf()),
+        canon_root: Some(canon_root_truth),
         anchor: ProjectTruthAnchor {
             package_manager,
             tech_stack,

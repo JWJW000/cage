@@ -1,18 +1,8 @@
 use super::*;
 
 fn read_head_and_tail(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path).ok()?;
+    let mut f = crate::system::open_regular_nofollow(path)?;
     let meta = f.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
     let len = meta.len();
     if len == 0 {
         return None;
@@ -41,18 +31,8 @@ fn read_head_and_tail(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<S
 }
 
 fn read_head_only(path: &Path, head_bytes: u64) -> Option<(String, bool)> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path).ok()?;
+    let mut f = crate::system::open_regular_nofollow(path)?;
     let meta = f.metadata().ok()?;
-    if !meta.is_file() {
-        return None;
-    }
     let len = meta.len();
     if len == 0 {
         return None;

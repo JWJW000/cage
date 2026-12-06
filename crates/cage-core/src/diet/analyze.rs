@@ -299,6 +299,7 @@ pub fn analyze_context_diet_for_agent(
             )));
         }
     }
+    rep.heavy_mcp_servers.truncate(8);
     Ok(rep)
 }
 
@@ -308,7 +309,10 @@ pub(super) fn analyze_context_diet_with_mcp(
     home: Option<&Path>,
     include_global_mcp: bool,
 ) -> Result<ContextDietReport> {
-    analyze_context_diet_with_mcp_and_owners(root, home, include_global_mcp).map(|(r, _)| r)
+    analyze_context_diet_with_mcp_and_owners(root, home, include_global_mcp).map(|(mut r, _)| {
+        r.heavy_mcp_servers.truncate(8);
+        r
+    })
 }
 
 fn analyze_context_diet_with_mcp_and_owners(
@@ -520,13 +524,16 @@ fn analyze_context_diet_with_mcp_and_owners(
         if include_global_mcp {
             let ov = mcp::get_mcp_overview_with_turns(Some(400), None);
             let mut seen_heavy: HashSet<(String, String)> = HashSet::new();
+            let mut seen_agent_mcp: HashSet<(&'static str, String)> = HashSet::new();
             let mut heavy: Vec<DietMcpItem> = Vec::new();
             for s in &ov.servers {
                 if !s.enabled {
                     continue;
                 }
                 if let Some(aid) = mcp_source_to_agent(&s.source_id) {
-                    *agent_mcp_tokens.entry(aid).or_insert(0) += s.estimated_tokens as usize;
+                    if seen_agent_mcp.insert((aid, s.name.to_ascii_lowercase())) {
+                        *agent_mcp_tokens.entry(aid).or_insert(0) += s.estimated_tokens as usize;
+                    }
                 }
                 if s.estimated_tokens >= 1_200
                     && seen_heavy.insert((s.source_id.clone(), s.name.clone()))
@@ -541,7 +548,6 @@ fn analyze_context_diet_with_mcp_and_owners(
                 }
             }
             heavy.sort_by_key(|m| std::cmp::Reverse(m.estimated_tokens));
-            heavy.truncate(8);
 
             let mut skills_tok = 0usize;
             let mut seen_skill_paths: HashSet<PathBuf> = HashSet::new();

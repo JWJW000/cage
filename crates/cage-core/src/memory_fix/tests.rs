@@ -775,3 +775,34 @@ fn phase13_project_confinement_blocks_global_claude_and_allows_project_claude_me
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase21_suggested_path_fix_uses_token_boundaries() {
+    let script_re =
+        Regex::new(r"(?i)\b(npm|yarn|pnpm|bun)\s+(?:run\s+)?([a-zA-Z0-9:_-]{2,32})").unwrap();
+    let mut rel_paths = HashSet::new();
+    rel_paths.insert("src/new_app".to_string());
+    rel_paths.insert("src/app/v2/index.ts".to_string());
+    let mut renamed = HashMap::new();
+    renamed.insert("src/app".to_string(), "src/new_app".to_string());
+
+    let missing = vec![crate::memory::PathCheck {
+        path: "src/app".to_string(),
+        exists: false,
+    }];
+    let fix = compute_suggested_fix(
+        "- Compare `src/app/v2/index.ts` against legacy `src/app`",
+        &missing,
+        &rel_paths,
+        &renamed,
+        &HashSet::new(),
+        &HashSet::new(),
+        &script_re,
+    )
+    .expect("bounded path rename fix");
+    assert_eq!(
+        fix.replacement_line,
+        "- Compare `src/app/v2/index.ts` against legacy `src/new_app`",
+        "must not corrupt longer path prefix `src/app/v2/index.ts`"
+    );
+}

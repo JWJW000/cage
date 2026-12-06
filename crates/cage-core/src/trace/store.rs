@@ -211,14 +211,7 @@ pub(crate) fn append_tool_trace_sanitized_at(
 }
 
 fn read_tail_utf8_nofollow_with_flag(path: &Path, max_read: u64) -> Option<(String, bool)> {
-    let mut open_opts = OpenOptions::new();
-    open_opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = open_opts.open(path).ok()?;
+    let mut f = crate::system::open_regular_nofollow(path)?;
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let mut skipped_partial = false;
     if file_len > max_read && f.seek(SeekFrom::End(-(max_read as i64))).is_ok() {

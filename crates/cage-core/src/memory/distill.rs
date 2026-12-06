@@ -39,14 +39,18 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
     });
     let mut indexed_sources: Vec<(usize, &MemorySourceItem)> = Vec::new();
     let mut doc_snippets = String::new();
-    for s in ranked_sources.into_iter().take(10) {
-        if s.path.ends_with(".jsonl") {
-            continue;
-        }
+    for s in ranked_sources
+        .into_iter()
+        .filter(|s| {
+            let p_lc = s.path.to_ascii_lowercase();
+            !p_lc.ends_with(".jsonl")
+                && !p_lc.ends_with(".sqlite")
+                && !p_lc.ends_with(".db")
+                && !super::sources::is_sensitive_memory_path(Path::new(&s.path))
+        })
+        .take(10)
+    {
         let sp = Path::new(&s.path);
-        if super::sources::is_sensitive_memory_path(sp) {
-            continue;
-        }
         if let Some(txt) = crate::system::read_file_capped_nofollow(sp, 2 * 1024 * 1024) {
             let idx = indexed_sources.len() + 1;
             indexed_sources.push((idx, s));

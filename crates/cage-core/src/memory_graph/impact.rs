@@ -348,6 +348,7 @@ pub(crate) fn collect_git_changed_files(
     base_ref: Option<&str>,
     staged_only: bool,
 ) -> Result<(String, Vec<GitChangedEntry>)> {
+    let _ = crate::system::resolve_git_toplevel_checked(root)?;
     let mut entries: Vec<GitChangedEntry> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
@@ -419,7 +420,7 @@ pub(crate) fn collect_git_changed_files(
     }
 
     // Working tree (staged + unstaged + untracked)
-    let out = crate::system::safe_git_cmd(root)
+    let out = crate::system::safe_git_worktree_cmd(root)?
         .args(["-c", "core.quotePath=false", "status", "--porcelain=v1", "-unormal"])
         .output()?;
     if !out.status.success() {

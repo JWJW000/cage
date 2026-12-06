@@ -286,6 +286,7 @@ pub(super) struct CachedLlmDistill {
 
 pub(super) struct RepoTruth {
     pub(super) root: Option<PathBuf>,
+    pub(super) canon_root: Option<PathBuf>,
     pub(super) anchor: ProjectTruthAnchor,
     pub(super) rel_paths: HashSet<String>,
     pub(super) basenames: HashSet<String>,

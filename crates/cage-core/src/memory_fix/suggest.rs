@@ -66,7 +66,7 @@ pub fn compute_suggested_fix(
         // 1a. Git rename exact or suffix match
         if let Some(dest) = find_git_rename_target(norm, renamed_paths, rel_paths) {
             let new_tok = preserve_dot_slash(old_raw, &dest);
-            if let Some(repl) = replace_first_token(raw_line, old_raw, &new_tok) {
+            if let Some(repl) = replace_token_bounded(raw_line, old_raw, &new_tok) {
                 return Some(MemorySuggestedFix {
                     kind: "path_rename".into(),
                     confidence: "high".into(),
@@ -93,7 +93,7 @@ pub fn compute_suggested_fix(
                 .take(3)
                 .map(|(p, _)| preserve_dot_slash(old_raw, p))
                 .collect();
-            if let Some(repl) = replace_first_token(raw_line, old_raw, &new_tok) {
+            if let Some(repl) = replace_token_bounded(raw_line, old_raw, &new_tok) {
                 return Some(MemorySuggestedFix {
                     kind: "path_fuzzy".into(),
                     confidence: confidence.into(),
@@ -400,13 +400,6 @@ fn preserve_dot_slash(old_raw: &str, new_rel: &str) -> String {
     } else {
         new_rel.to_string()
     }
-}
-
-fn replace_first_token(line: &str, old_tok: &str, new_tok: &str) -> Option<String> {
-    if old_tok.is_empty() || old_tok == new_tok || !line.contains(old_tok) {
-        return None;
-    }
-    Some(line.replacen(old_tok, new_tok, 1))
 }
 
 fn normalized_similarity(a: &str, b: &str) -> usize {

@@ -599,3 +599,58 @@ fn phase19_memory_docs_fp_xml_sanitize_path_traversal_and_chinese_paths() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase21_claude_suffix_fallback_fails_closed_without_verified_cwd() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_mem_p21_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let fake_home = base.join("home");
+    let repo_a = base.join("client_a/webapp");
+    let repo_b = base.join("client_b/webapp");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&repo_b).unwrap();
+
+    // Another project with the same leaf directory name (`webapp`) but NO matching jsonl cwd
+    let other_pdir = fake_home.join(".claude/projects/-unrelated-client-b-webapp");
+    fs::create_dir_all(other_pdir.join("memory")).unwrap();
+    fs::write(
+        other_pdir.join("memory/MEMORY.md"),
+        "# Private\n- SECRET_CLIENT_B_NOTE\n",
+    )
+    .unwrap();
+    // Add 10 non-jsonl files plus a jsonl belonging to repo_b (NOT repo_a)
+    for i in 0..10 {
+        fs::write(other_pdir.join(format!("00_meta_{i}.txt")), "noise").unwrap();
+    }
+    fs::write(
+        other_pdir.join("zz_session.jsonl"),
+        format!("{{\"cwd\":\"{}\"}}\n", repo_b.display()),
+    )
+    .unwrap();
+
+    let mut docs = Vec::new();
+    let mut tl = Vec::new();
+    sources::collect_claude_project_memory(&fake_home, &repo_a, &mut docs, &mut tl, false);
+    assert!(
+        docs.is_empty(),
+        "unrelated suffix-matching Claude project dir must not leak into repo_a: {:?}",
+        docs.iter().map(|d| &d.path).collect::<Vec<_>>()
+    );
+
+    // Also test a suffix dir with zero jsonl files at all -> must fail closed
+    let _ = fs::remove_file(other_pdir.join("zz_session.jsonl"));
+    sources::collect_claude_project_memory(&fake_home, &repo_a, &mut docs, &mut tl, false);
+    assert!(
+        docs.is_empty(),
+        "suffix dir with zero jsonl files must fail closed"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

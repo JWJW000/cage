@@ -581,6 +581,12 @@ pub fn uninstall_memory_git_hook(project_path: &str) -> Result<MemoryGitHookResu
         });
     };
 
+    if has_unclosed_marker(&existing, HOOK_START_MARKER, HOOK_END_MARKER) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：现有 post-commit 钩子包含未闭合的 Cage 标记，拒绝卸载以防误删用户脚本：{}",
+            hook_path.display()
+        )));
+    }
     if !has_closed_marker_block(&existing, HOOK_START_MARKER, HOOK_END_MARKER) {
         return Ok(MemoryGitHookResult {
             ok: true,
@@ -744,6 +750,12 @@ pub fn uninstall_pre_commit_git_hook_with_dry_run(
             message: "未检测到已安装的 pre-commit 门禁钩子".into(),
         });
     };
+    if has_unclosed_marker(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：现有 pre-commit 钩子包含未闭合的 Cage 标记，拒绝卸载以防误删用户脚本：{}",
+            hook_path.display()
+        )));
+    }
     if !has_closed_marker_block(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER) {
         return Ok(MemoryGitHookResult {
             ok: true,

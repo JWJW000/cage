@@ -429,12 +429,12 @@ fn claude_project_dir_matches_cwd(pdir: &Path, root_str: &str, canon_root_str: &
     let Ok(rd) = fs::read_dir(pdir) else {
         return false;
     };
-    let mut saw_any_cwd = false;
-    for entry in rd.flatten().take(8) {
-        let p = entry.path();
-        if p.extension().and_then(|s| s.to_str()) != Some("jsonl") {
-            continue;
-        }
+    let jsonl_paths = rd
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("jsonl"))
+        .take(8);
+    for p in jsonl_paths {
         let Some(f) = crate::system::open_regular_nofollow(&p) else {
             continue;
         };
@@ -445,7 +445,6 @@ fn claude_project_dir_matches_cwd(pdir: &Path, root_str: &str, canon_root_str: &
                 Ok(Some(true)) => {
                     if let Ok(v) = serde_json::from_slice::<Value>(&raw) {
                         if let Some(cwd) = v.get("cwd").and_then(|c| c.as_str()) {
-                            saw_any_cwd = true;
                             let cwd_clean = cwd.trim_end_matches('/');
                             if cwd_clean == root_str.trim_end_matches('/')
                                 || cwd_clean == canon_root_str.trim_end_matches('/')
@@ -467,7 +466,7 @@ fn claude_project_dir_matches_cwd(pdir: &Path, root_str: &str, canon_root_str: &
             }
         }
     }
-    !saw_any_cwd
+    false
 }
 
 pub(super) fn extract_claude_session_summary(path: &Path) -> Option<(String, String)> {

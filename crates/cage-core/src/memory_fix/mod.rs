@@ -700,7 +700,7 @@ pub use undo::{
 pub(crate) use undo::{
     create_file_backup_from_content, find_undo_entry_by_id, history_file_in,
     record_undo_entry_unlocked_in, remove_memory_line_checked_in,
-    rollback_staged_writes_and_cleanup, undo_memory_edit_checked_in,
+    rollback_staged_writes_and_cleanup, undo_memory_edit_checked_in_with_state,
 };
 #[cfg(test)]
-pub(crate) use undo::undo_memory_edit_in;
+pub(crate) use undo::{undo_memory_edit_checked_in, undo_memory_edit_in};

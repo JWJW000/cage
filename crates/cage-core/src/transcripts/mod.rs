@@ -213,6 +213,73 @@ pub(super) fn trim_capped_sql_tail(raw: &str, cap_chars: usize) -> &str {
     trim_to_token_boundary(&raw[..slice_end])
 }
 
+pub(super) const OPENCODE_MSG_ROLE_EXPR: &str =
+    "CASE WHEN json_valid(m.data) THEN json_extract(m.data, '$.role') ELSE NULL END";
+
+pub(super) const OPENCODE_MSG_TEXT_EXPR: &str = "CASE \
+    WHEN json_valid(m.data) AND json_extract(m.data, '$.text') IS NOT NULL \
+        THEN CAST(json_extract(m.data, '$.text') AS TEXT) \
+    WHEN json_valid(m.data) AND json_extract(m.data, '$.content') IS NOT NULL \
+        THEN CAST(json_extract(m.data, '$.content') AS TEXT) \
+    ELSE CAST(m.data AS TEXT) \
+END";
+
+pub(super) const OPENCODE_MSG_IS_ARRAY_EXPR: &str = "CASE \
+    WHEN json_valid(m.data) AND json_extract(m.data, '$.text') IS NULL AND json_type(m.data, '$.content') = 'array' \
+        THEN 1 \
+    ELSE 0 \
+END";
+
+pub(super) fn extract_opencode_row_text(
+    row: &Value,
+    cap_chars: usize,
+    trim_leading_partial: bool,
+) -> String {
+    let raw = trim_capped_sql_tail(
+        row.get("content_text")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+        cap_chars,
+    );
+    let raw = if trim_leading_partial {
+        match raw.find(|c: char| c.is_whitespace()) {
+            Some(idx) => raw[idx..].trim_start(),
+            None => raw,
+        }
+    } else {
+        raw
+    };
+    let is_array = row
+        .get("content_is_array")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0)
+        != 0;
+    if is_array || raw.trim_start().starts_with('[') {
+        if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        parts.push(s.to_string());
+                    }
+                } else if let Some(t) = item
+                    .get("text")
+                    .or_else(|| item.get("content"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !t.trim().is_empty() {
+                        parts.push(t.to_string());
+                    }
+                }
+            }
+            if !parts.is_empty() {
+                return parts.join("\n");
+            }
+        }
+    }
+    raw.to_string()
+}
+
 pub(super) fn truncate_utf8_bytes_safe(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;

@@ -224,9 +224,9 @@ fn validate_undo_entry_targets(
     entry: &MemoryUndoEntry,
     force: bool,
     save_pre_snapshots: bool,
-) -> Result<Vec<String>> {
-    let mut pre_snapshots: Vec<String> = Vec::new();
-    for rec in &entry.files {
+) -> Result<Vec<MemoryUndoFileRecord>> {
+    let mut pre_snapshots: Vec<MemoryUndoFileRecord> = Vec::new();
+    for (idx, rec) in entry.files.iter().enumerate() {
         let target = PathBuf::from(&rec.target_path);
         validate_writable_doc(&target)?;
         ensure_writable_memory_path_confined(&entry.project_path, &target)?;
@@ -268,9 +268,9 @@ fn validate_undo_entry_targets(
                     });
                 }
                 if save_pre_snapshots && target.is_file() {
-                    if let Ok(snap) = create_file_backup(bak_dir, &target, 999) {
+                    if let Ok(snap) = create_file_backup(bak_dir, &target, 900 + idx) {
                         if !snap.backup_path.is_empty() {
-                            pre_snapshots.push(snap.backup_path);
+                            pre_snapshots.push(snap);
                         }
                     }
                 }
@@ -302,8 +302,38 @@ pub(crate) fn undo_memory_edit_in(bak_dir: &Path, undo_id: &str) -> Result<Memor
     undo_memory_edit_checked_in(bak_dir, undo_id, true)
 }
 
+fn is_default_backup_dir(bak_dir: &Path) -> bool {
+    let Ok(default_dir) = backup_base_dir() else {
+        return false;
+    };
+    if bak_dir == default_dir {
+        return true;
+    }
+    match (fs::canonicalize(bak_dir), fs::canonicalize(&default_dir)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn cleanup_snapshot_files(snaps: &[MemoryUndoFileRecord]) {
+    for snap in snaps {
+        if !snap.backup_path.is_empty() {
+            let _ = fs::remove_file(&snap.backup_path);
+        }
+    }
+}
+
 pub(crate) fn undo_memory_edit_checked_in(
     bak_dir: &Path,
+    undo_id: &str,
+    force: bool,
+) -> Result<MemoryMutationResult> {
+    undo_memory_edit_checked_in_with_state(bak_dir, None, undo_id, force)
+}
+
+pub(crate) fn undo_memory_edit_checked_in_with_state(
+    bak_dir: &Path,
+    state_path: Option<&Path>,
     undo_id: &str,
     force: bool,
 ) -> Result<MemoryMutationResult> {
@@ -319,13 +349,19 @@ pub(crate) fn undo_memory_edit_checked_in(
 
         let entry = history[pos].clone();
         let bak_dir_canon = fs::canonicalize(bak_dir).unwrap_or_else(|_| bak_dir.to_path_buf());
-        let pre_snapshots =
+        let mut pre_snapshots =
             validate_undo_entry_targets(bak_dir, &bak_dir_canon, &entry, force, true)?;
 
         let mut pre_reads: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(entry.files.len());
         for rec in &entry.files {
             let target = PathBuf::from(&rec.target_path);
-            let prior_content = read_confined_text_capped(&target, 4 * 1024 * 1024)?;
+            let prior_content = match read_confined_text_capped(&target, 4 * 1024 * 1024) {
+                Ok(v) => v,
+                Err(err) => {
+                    cleanup_snapshot_files(&pre_snapshots);
+                    return Err(err);
+                }
+            };
             pre_reads.push((target, prior_content));
         }
 
@@ -364,6 +400,7 @@ pub(crate) fn undo_memory_edit_checked_in(
                         let _ = fs::remove_file(&prev_target);
                     }
                 }
+                cleanup_snapshot_files(&pre_snapshots);
                 return Err(err);
             }
             rollback_log.push((target, prior_content));
@@ -371,6 +408,30 @@ pub(crate) fn undo_memory_edit_checked_in(
         }
 
         history[pos].undone = true;
+        if !pre_snapshots.is_empty() {
+            for snap in &mut pre_snapshots {
+                let target = PathBuf::from(&snap.target_path);
+                if let Ok(Some(after_raw)) = read_confined_text_capped(&target, 4 * 1024 * 1024) {
+                    snap.post_sha256 = Some(sha256_text(&after_raw));
+                }
+            }
+            let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let snap_id = format!(
+                "undo-{:016x}",
+                fnv1a(&format!("{}:pre_undo_snapshot:{stamp}:{seq}", entry.project_path))
+            );
+            history.push(MemoryUndoEntry {
+                id: snap_id,
+                project_path: entry.project_path.clone(),
+                timestamp: Utc::now().to_rfc3339(),
+                action_kind: "pre_undo_snapshot".into(),
+                summary: format!("强制撤销「{}」前自动快照", entry.summary),
+                files: pre_snapshots.clone(),
+                undone: false,
+                candidate_id: None,
+            });
+        }
         if let Err(err) = save_all_history_in(bak_dir, &history) {
             for (prev_target, prev_body) in rollback_log.into_iter().rev() {
                 if let Some(body) = prev_body {
@@ -379,13 +440,18 @@ pub(crate) fn undo_memory_edit_checked_in(
                     let _ = fs::remove_file(&prev_target);
                 }
             }
+            cleanup_snapshot_files(&pre_snapshots);
             return Err(err);
         }
         Ok((entry, restored_files, pre_snapshots))
     })?;
 
     if let Some(ref cid) = entry.candidate_id {
-        let _ = crate::memory_distill::revert_candidate_approval(cid);
+        if let Some(sp) = state_path {
+            let _ = crate::memory_distill::revert_candidate_approval_in(sp, cid);
+        } else if is_default_backup_dir(bak_dir) {
+            let _ = crate::memory_distill::revert_candidate_approval(cid);
+        }
     }
     invalidate_memory_cache();
 

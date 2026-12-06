@@ -118,12 +118,14 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
             store
                 .decisions
                 .insert(candidate_id.to_string(), "approved".into());
+            store.cached_lines.remove(candidate_id);
             if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
                 for sid in src_ids {
-                    store.decisions.insert(sid, "approved".into());
+                    if !has_other_undecided_sibling(&store, candidate_id, &sid) {
+                        store.decisions.insert(sid, "approved".into());
+                    }
                 }
             }
-            store.cached_lines.remove(candidate_id);
             save_state_in(state_path, &store)?;
             Ok(false)
         });
@@ -131,14 +133,24 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
             Ok(v) => v,
             Err(err) => {
                 if let Some(ref uid) = res.undo_id {
-                    let _ = crate::memory_fix::undo_memory_edit_checked_in(bak_dir, uid, true);
+                    let _ = crate::memory_fix::undo_memory_edit_checked_in_with_state(
+                        bak_dir,
+                        Some(state_path),
+                        uid,
+                        true,
+                    );
                 }
                 return Err(err);
             }
         };
         if concurrently_dismissed {
             if let Some(ref uid) = res.undo_id {
-                let _ = crate::memory_fix::undo_memory_edit_checked_in(bak_dir, uid, true);
+                let _ = crate::memory_fix::undo_memory_edit_checked_in_with_state(
+                    bak_dir,
+                    Some(state_path),
+                    uid,
+                    true,
+                );
             }
             return Err(CageError::SafetyBlocked(format!(
                 "候选记忆 {candidate_id} 在写入期间已被并发忽略，已自动回滚变更。"
@@ -176,6 +188,31 @@ pub fn dismiss_memory_candidate(candidate_id: &str) -> Result<String> {
     dismiss_memory_candidate_in(&state_path, candidate_id)
 }
 
+fn has_other_undecided_sibling(
+    store: &CandidateStateStore,
+    candidate_id: &str,
+    src_id: &str,
+) -> bool {
+    store.source_links.iter().any(|(other_cid, sids)| {
+        other_cid != candidate_id
+            && !store.decisions.contains_key(other_cid)
+            && store.cached_lines.contains_key(other_cid)
+            && sids.iter().any(|s| s == src_id)
+    })
+}
+
+fn has_approved_sibling(
+    store: &CandidateStateStore,
+    candidate_id: &str,
+    src_id: &str,
+) -> bool {
+    store.source_links.iter().any(|(other_cid, sids)| {
+        other_cid != candidate_id
+            && store.decisions.get(other_cid).map(String::as_str) == Some("approved")
+            && sids.iter().any(|s| s == src_id)
+    })
+}
+
 pub(crate) fn dismiss_memory_candidate_in(state_path: &Path, candidate_id: &str) -> Result<String> {
     with_state_file_lock(state_path, || {
         let mut store = load_state_strict_in(state_path)?;
@@ -184,7 +221,15 @@ pub(crate) fn dismiss_memory_candidate_in(state_path: &Path, candidate_id: &str)
             .insert(candidate_id.to_string(), "dismissed".into());
         if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
             for sid in src_ids {
-                store.decisions.insert(sid, "dismissed".into());
+                if !has_other_undecided_sibling(&store, candidate_id, &sid) {
+                    if store.decisions.get(&sid).map(String::as_str) == Some("approved")
+                        || has_approved_sibling(&store, candidate_id, &sid)
+                    {
+                        store.decisions.insert(sid, "approved".into());
+                    } else {
+                        store.decisions.insert(sid, "dismissed".into());
+                    }
+                }
             }
         }
         save_state_in(state_path, &store)
@@ -213,18 +258,24 @@ pub(crate) fn revert_candidate_approval(candidate_id: &str) -> Result<()> {
     let Some(state_path) = state_store_path() else {
         return Ok(());
     };
-    with_state_file_lock(&state_path, || {
-        let mut store = load_state_strict_in(&state_path)?;
+    revert_candidate_approval_in(&state_path, candidate_id)
+}
+
+pub(crate) fn revert_candidate_approval_in(state_path: &Path, candidate_id: &str) -> Result<()> {
+    with_state_file_lock(state_path, || {
+        let mut store = load_state_strict_in(state_path)?;
         if store.decisions.get(candidate_id).map(|s| s.as_str()) == Some("approved") {
             store.decisions.remove(candidate_id);
             if let Some(src_ids) = store.source_links.get(candidate_id).cloned() {
                 for sid in src_ids {
-                    if store.decisions.get(&sid).map(|s| s.as_str()) == Some("approved") {
+                    if store.decisions.get(&sid).map(|s| s.as_str()) == Some("approved")
+                        && !has_approved_sibling(&store, candidate_id, &sid)
+                    {
                         store.decisions.remove(&sid);
                     }
                 }
             }
-            save_state_in(&state_path, &store)?;
+            save_state_in(state_path, &store)?;
         }
         Ok(())
     })

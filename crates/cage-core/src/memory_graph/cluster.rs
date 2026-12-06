@@ -265,18 +265,14 @@ pub(super) fn analyze_code_architecture_inner(
             .map(|c| (c, c.to_ascii_lowercase()))
             .collect()
     };
-    let file_long_syms: Vec<(&String, &String, Vec<&str>)> = labels
-        .iter()
-        .filter_map(|(p, c)| {
-            let syms: Vec<&str> = file_symbols
-                .get(p)?
-                .iter()
-                .filter(|s| s.len() >= 6)
-                .map(String::as_str)
-                .collect();
-            (!syms.is_empty()).then_some((p, c, syms))
-        })
-        .collect();
+    let mut sym_to_files: HashMap<&str, Vec<(&String, &String)>> = HashMap::new();
+    for (p, c) in &labels {
+        if let Some(syms) = file_symbols.get(p) {
+            for s in syms.iter().filter(|s| s.len() >= 6) {
+                sym_to_files.entry(s.as_str()).or_default().push((p, c));
+            }
+        }
+    }
     for fact in facts.iter().filter(|f| !f.dismissed) {
         for pc in &fact.referenced_paths {
             let norm = pc.path.strip_prefix("./").unwrap_or(&pc.path).trim_end_matches('/');
@@ -304,10 +300,24 @@ pub(super) fn analyze_code_architecture_inner(
                 comm_doc_facts.entry((*c).clone()).or_default().insert(fact.id.clone());
             }
         }
-        for (p, c, syms) in &file_long_syms {
-            if syms.iter().any(|s| fact.detail.contains(*s)) {
-                *file_doc_mentions.entry((*p).clone()).or_insert(0) += 1;
-                comm_doc_facts.entry((*c).clone()).or_default().insert(fact.id.clone());
+        let mut matched_files_for_fact: HashSet<&str> = HashSet::new();
+        for tok in fact
+            .detail
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '$')
+        {
+            if tok.len() < 6 {
+                continue;
+            }
+            if let Some(owners) = sym_to_files.get(tok) {
+                for (p, c) in owners {
+                    if matched_files_for_fact.insert(p.as_str()) {
+                        *file_doc_mentions.entry((*p).clone()).or_insert(0) += 1;
+                        comm_doc_facts
+                            .entry((*c).clone())
+                            .or_default()
+                            .insert(fact.id.clone());
+                    }
+                }
             }
         }
     }

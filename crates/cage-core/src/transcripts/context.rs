@@ -505,7 +505,10 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
 
     let escaped = raw_sid.trim().replace('\'', "''");
     let sql = format!(
-        "SELECT s.id AS sid, s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 16001) AS data \
+        "SELECT s.id AS sid, s.directory AS dir, \
+         {OPENCODE_MSG_ROLE_EXPR} AS role, \
+         substr({OPENCODE_MSG_TEXT_EXPR}, 1, 16001) AS content_text, \
+         {OPENCODE_MSG_IS_ARRAY_EXPR} AS content_is_array \
          FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id \
          WHERE s.id = '{escaped}' ORDER BY m.id ASC LIMIT 120;"
     );
@@ -526,28 +529,11 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
     let mut recent_errors = Vec::new();
 
     for row in rows {
-        let raw_data = trim_capped_sql_tail(
-            row.get("data").and_then(|v| v.as_str()).unwrap_or(""),
-            16000,
-        );
-        let (role, txt) = match serde_json::from_str::<Value>(raw_data) {
-            Ok(dv) => {
-                let r = dv
-                    .get("role")
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let t = dv
-                    .get("text")
-                    .or_else(|| dv.get("content"))
-                    .and_then(|x| x.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                (r, t)
-            }
-            Err(_) if !raw_data.trim().is_empty() => ("assistant".to_string(), raw_data.to_string()),
-            Err(_) => continue,
-        };
+        let role = row
+            .get("role")
+            .and_then(|v| v.as_str())
+            .unwrap_or("assistant");
+        let txt = extract_opencode_row_text(&row, 16000, false);
         if !txt.trim().is_empty() {
             if role == "user" {
                 push_unique_capped(&mut user_prompts, txt.trim().to_string(), 12);

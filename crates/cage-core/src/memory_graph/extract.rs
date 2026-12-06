@@ -307,14 +307,37 @@ pub(super) fn load_tsconfig_aliases(root_canon: &Path, rel_set: &HashSet<String>
     aliases
 }
 
-/// Extract leading Rust module names from a `use` tail such as `{foo, bar::baz, qux as q};`
+/// Extract leading Rust module names from a `use` tail such as `{foo::{a, b}, bar::baz, qux as q};`
 /// or `foo::bar;`.
 fn extract_rust_use_segments(tail: &str) -> Vec<String> {
     let trimmed = tail.trim().trim_end_matches(';').trim();
     let mut out = Vec::new();
     if let Some(inner) = trimmed.strip_prefix('{') {
-        let body = inner.split('}').next().unwrap_or(inner);
-        for part in body.split(',') {
+        let mut depth = 1usize;
+        let mut start = 0usize;
+        let mut items: Vec<&str> = Vec::new();
+        for (idx, ch) in inner.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        items.push(&inner[start..idx]);
+                        start = inner.len();
+                        break;
+                    }
+                }
+                ',' if depth == 1 => {
+                    items.push(&inner[start..idx]);
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth > 0 && start < inner.len() {
+            items.push(&inner[start..]);
+        }
+        for part in items {
             let item = part.trim();
             if item.is_empty() || item == "self" || item == "*" {
                 continue;
@@ -327,7 +350,7 @@ fn extract_rust_use_segments(tail: &str) -> Vec<String> {
                 .next()
                 .unwrap_or("")
                 .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
-            if !first.is_empty() {
+            if !first.is_empty() && first != "self" && first != "*" {
                 out.push(first.to_string());
             }
         }

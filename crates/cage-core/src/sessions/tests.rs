@@ -85,6 +85,7 @@ use std::process::Command;
             agent_id: "claude".into(),
             agent_name: "Claude Code".into(),
             pid: 42424,
+            start_time: 1_700_000_000,
             cwd: Some("/Users/dev/moves".into()),
             memory_bytes: 256 * 1024 * 1024,
             uptime_secs: 600,
@@ -855,6 +856,88 @@ use std::process::Command;
             .expect("codex session");
         assert_eq!(s.turns, 2, "compaction reset must count post-reset turn");
         assert!(s.session_cost_usd > 0.0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase24_codex_large_session_streams_all_turns_and_pid_start_time_guard() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_sessions_p24_large_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let codex_dir = base.join(".codex/sessions/2026/12/07");
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let now = Utc::now();
+        let t0 = (now - Duration::seconds(120)).to_rfc3339();
+        let mut lines = vec![
+            serde_json::json!({
+                "timestamp": t0,
+                "type": "session_meta",
+                "payload": { "id": "cdx-large-p24", "cwd": "/tmp/p24-large" }
+            })
+            .to_string(),
+            serde_json::json!({
+                "timestamp": t0,
+                "type": "turn_context",
+                "payload": { "model": "gpt-5.3-codex", "cwd": "/tmp/p24-large" }
+            })
+            .to_string(),
+        ];
+        // Exceed the legacy 224 KiB head+tail threshold with 5 distinct turns spread across >300 KiB.
+        let pad = "p".repeat(65_000);
+        for i in 1..=5u64 {
+            let ts = (now - Duration::seconds(100 - (i as i64) * 10)).to_rfc3339();
+            lines.push(
+                serde_json::json!({
+                    "timestamp": ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "model_context_window": 272000,
+                            "last_token_usage": { "input_tokens": i * 2000, "cached_input_tokens": i * 500 },
+                            "total_token_usage": { "input_tokens": i * 5000, "cached_input_tokens": i * 1000, "output_tokens": i * 400 }
+                        }
+                    }
+                })
+                .to_string(),
+            );
+            lines.push(
+                serde_json::json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": { "type": "message", "role": "assistant", "content": [{ "text": pad }] }
+                })
+                .to_string(),
+            );
+        }
+        let rollout = codex_dir.join("rollout-large-p24.jsonl");
+        fs::write(&rollout, lines.join("\n") + "\n").unwrap();
+        assert!(fs::metadata(&rollout).unwrap().len() > 300_000);
+
+        let rep = scan_live_sessions_in(&base, now, 60, &[], &[]);
+        let s = rep
+            .sessions
+            .iter()
+            .find(|s| s.id == "codex:cdx-large-p24")
+            .expect("large codex session");
+        assert_eq!(s.turns, 5, "streaming parser must preserve all 5 turns across >300 KiB file");
+        assert_eq!(s.context_limit_tokens, 272_000);
+        assert_eq!(s.model.as_deref(), Some("gpt-5.3-codex"));
+        assert!(s.session_cost_usd > 0.0);
+
+        let mut child = Command::new("sleep").arg("15").spawn().expect("spawn sleep");
+        let child_pid = child.id();
+        let err = terminate_live_session_checked(child_pid, Some(1), false, true).unwrap_err();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            matches!(err, crate::CageError::NotFound(_)) && err.to_string().contains("复用"),
+            "mismatched start_time must refuse signaling reused PID, got: {err:?}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

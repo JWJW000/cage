@@ -204,6 +204,7 @@ fn assemble_live_sessions(
                 && proc_keys[*p_idx].as_ref() == Some(s_key)
         }) {
             s.pid = Some(p.pid);
+            s.start_time = Some(p.start_time);
             s.memory_bytes = p.memory_bytes;
             matched_proc_pids.insert(p.pid, true);
         }
@@ -234,6 +235,7 @@ fn assemble_live_sessions(
             context_limit_tokens: 200_000,
             context_pct: 0,
             pid: Some(pr.pid),
+            start_time: Some(pr.start_time),
             memory_bytes: pr.memory_bytes,
             session_cost_usd: 0.0,
             cache_hit_pct: 0,
@@ -317,6 +319,7 @@ fn assemble_live_sessions(
                 context_limit_tokens: 200_000,
                 context_pct: 0,
                 pid: None,
+                start_time: None,
                 memory_bytes: 0,
                 session_cost_usd: 0.0,
                 cache_hit_pct: 0,

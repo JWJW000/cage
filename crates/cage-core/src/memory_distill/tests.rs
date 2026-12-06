@@ -377,3 +377,76 @@ fn strip_injected_xml_blocks_is_linear_on_unclosed_and_nested_tags() {
         started.elapsed()
     );
 }
+
+#[test]
+fn phase24_shared_source_siblings_gate_retirement_and_preserve_approved_status() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_distill_p24_sib_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let bak = base.join("_bak");
+    let state = base.join("cand_state.json");
+    fs::create_dir_all(&repo).unwrap();
+    let canon = fs::canonicalize(&repo).unwrap();
+    let canon_str = canon.display().to_string();
+    fs::write(canon.join("AGENTS.md"), "# 规范\n").unwrap();
+
+    let c1 = MemoryCandidate {
+        id: "cand-sib-1".into(),
+        category: "constraint".into(),
+        title: "规则一".into(),
+        suggested_line: "- 规则一：使用 pnpm 构建前端".into(),
+        source_agent: "Claude Code · AI 提炼".into(),
+        source_session: "s1".into(),
+        source_timestamp: None,
+        evidence_excerpt: "规则一".into(),
+        confidence: "high".into(),
+        source_ids: vec!["src-shared-1".into()],
+    };
+    let c2 = MemoryCandidate {
+        id: "cand-sib-2".into(),
+        category: "gotcha".into(),
+        title: "规则二".into(),
+        suggested_line: "- 规则二：发布前跑 cargo clippy".into(),
+        source_agent: "Claude Code · AI 提炼".into(),
+        source_session: "s1".into(),
+        source_timestamp: None,
+        evidence_excerpt: "规则二".into(),
+        confidence: "high".into(),
+        source_ids: vec!["src-shared-1".into()],
+    };
+    persist_harvested_candidates_in(&state, &[c1, c2]);
+
+    // Approving c1 while sibling c2 is still undecided must NOT retire src-shared-1 yet.
+    approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
+        state_path: &state,
+        bak_dir: &bak,
+        project_path: &canon_str,
+        candidate_id: "cand-sib-1",
+        target_rel_path: "AGENTS.md",
+        content_line: "规则一：使用 pnpm 构建前端",
+        also_sync_all: false,
+        dry_run: false,
+    })
+    .unwrap();
+    let st_mid = load_state_in(&state);
+    assert_eq!(st_mid.decisions.get("cand-sib-1").map(String::as_str), Some("approved"));
+    assert!(
+        !st_mid.decisions.contains_key("src-shared-1"),
+        "shared source_id must stay active while sibling cand-sib-2 is undecided"
+    );
+
+    // Dismissing c2 now decides the last sibling: src-shared-1 must retire as "approved" (not "dismissed").
+    dismiss_memory_candidate_in(&state, "cand-sib-2").unwrap();
+    let st_end = load_state_in(&state);
+    assert_eq!(st_end.decisions.get("cand-sib-2").map(String::as_str), Some("dismissed"));
+    assert_eq!(
+        st_end.decisions.get("src-shared-1").map(String::as_str),
+        Some("approved"),
+        "dismissing second sibling must preserve approved status on shared source_id"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

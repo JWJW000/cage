@@ -7,7 +7,10 @@ mod tests;
 
 pub use handoff::{build_resume_command, default_handoff_path, generate_session_handoff};
 pub use parsers::invalidate_sessions_cache;
-pub use procs::{classify_running_agent, focus_live_session, terminate_live_session};
+pub use procs::{
+    classify_running_agent, focus_live_session, terminate_live_session,
+    terminate_live_session_checked,
+};
 pub(crate) use procs::classify_running_agent_argv;
 pub use scan::{scan_live_sessions, scan_live_sessions_cached};
 #[cfg(test)]
@@ -39,6 +42,8 @@ pub struct LiveAgentSession {
     pub context_limit_tokens: u64,
     pub context_pct: u8,
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub start_time: Option<u64>,
     pub memory_bytes: u64,
     #[serde(default)]
     pub session_cost_usd: f64,
@@ -63,6 +68,7 @@ pub(crate) struct RunningAgentProc {
     pub agent_id: String,
     pub agent_name: String,
     pub pid: u32,
+    pub start_time: u64,
     pub cwd: Option<String>,
     pub memory_bytes: u64,
     pub uptime_secs: u64,

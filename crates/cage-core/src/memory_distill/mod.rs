@@ -161,6 +161,6 @@ pub(crate) use apply::{
     approve_memory_candidate_in, approve_memory_candidate_in_with_bak, dismiss_memory_candidate_in,
     ApproveCandidateRequest,
 };
-pub(crate) use apply::revert_candidate_approval;
+pub(crate) use apply::{revert_candidate_approval, revert_candidate_approval_in};
 pub(crate) use extract::strip_injected_xml_blocks;
 pub use harvest::harvest_session_memory_candidates;

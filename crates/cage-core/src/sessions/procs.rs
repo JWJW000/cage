@@ -448,6 +448,7 @@ pub(super) fn scan_running_agent_procs() -> Vec<RunningAgentProc> {
             agent_id: agent_id.into(),
             agent_name: agent_name.into(),
             pid: pid.as_u32(),
+            start_time: proc_.start_time(),
             cwd,
             memory_bytes: proc_.memory(),
             uptime_secs: proc_.run_time(),
@@ -473,6 +474,17 @@ pub fn focus_live_session(agent_name: &str, project_path: &str) -> Result<String
 
 /// Safely terminate a runaway or stalled coding-agent process by PID after re-verifying its identity.
 pub fn terminate_live_session(pid: u32, force: bool, dry_run: bool) -> Result<String> {
+    terminate_live_session_checked(pid, None, force, dry_run)
+}
+
+/// Safely terminate a coding-agent process by PID, optionally verifying its process `start_time`
+/// to prevent signaling an unrelated process after PID reuse.
+pub fn terminate_live_session_checked(
+    pid: u32,
+    expected_start_time: Option<u64>,
+    force: bool,
+    dry_run: bool,
+) -> Result<String> {
     let my_pid = std::process::id();
     if pid <= 1 || pid == my_pid {
         return Err(CageError::SafetyBlocked("拒绝终止系统或 Cage 自身进程".into()));
@@ -496,6 +508,13 @@ pub fn terminate_live_session(pid: u32, force: bool, dry_run: bool) -> Result<St
     };
     if matches!(proc.status(), ProcessStatus::Zombie | ProcessStatus::Dead) {
         return Err(CageError::NotFound(format!("进程 PID {pid} 已退出")));
+    }
+    if let Some(expected_start) = expected_start_time.filter(|&t| t > 0) {
+        if proc.start_time() != expected_start {
+            return Err(CageError::NotFound(format!(
+                "进程 PID {pid} 已被其他进程复用，已拒绝终止"
+            )));
+        }
     }
     #[cfg(unix)]
     {

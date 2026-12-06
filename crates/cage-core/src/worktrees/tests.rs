@@ -59,6 +59,7 @@ fn detects_nested_worktree_sessions_file_collisions_missing_env_and_safe_prune()
         context_limit_tokens: 200_000,
         context_pct: 1,
         pid: Some(pid),
+        start_time: None,
         memory_bytes: 0,
         session_cost_usd: 0.1,
         cache_hit_pct: 80,

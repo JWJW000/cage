@@ -478,3 +478,110 @@ use std::collections::HashSet;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase24_nested_rust_use_groups_and_inverted_symbol_index() {
+        let root = std::env::temp_dir().join(format!(
+            "cage_graph_p24_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/mcp_gateway")).unwrap();
+        fs::create_dir_all(root.join("src/mcp_security")).unwrap();
+
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo_p24\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/mcp_gateway/mod.rs"),
+            "pub fn run_gateway_proxy_p24() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/mcp_security/mod.rs"),
+            "pub fn verify_tool_pin_p24() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "mod mcp_gateway;\nmod mcp_security;\nmod consumer;\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/consumer.rs"),
+            "use crate::{mcp_gateway::{catalog, runtime}, mcp_security::pin};\npub fn entry_main() { run_gateway_proxy_p24(); verify_tool_pin_p24(); }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("AGENTS.md"),
+            "# Rules\n- Always verify `verify_tool_pin_p24` before enabling upstream servers.\n",
+        )
+        .unwrap();
+
+        let rel_paths: HashSet<String> = [
+            "src/mcp_gateway/mod.rs",
+            "src/mcp_security/mod.rs",
+            "src/lib.rs",
+            "src/consumer.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let fact = crate::memory::MemoryFact {
+            id: "fact-p24-sym".into(),
+            category: "constraint".into(),
+            title: "Pin check".into(),
+            detail: "Always verify `verify_tool_pin_p24` before enabling upstream servers.".into(),
+            source_id: "agents-md".into(),
+            source_kind: "agents_md".into(),
+            source_label: "AGENTS.md".into(),
+            source_path: root.join("AGENTS.md").display().to_string(),
+            line_number: Some(2),
+            updated_at: None,
+            status: "verified".into(),
+            confidence: "EXTRACTED".into(),
+            evidence: "AGENTS.md:2".into(),
+            referenced_paths: Vec::new(),
+            context_lines: Vec::new(),
+            pinned: false,
+            dismissed: false,
+            origin: "deterministic".into(),
+            fix_prompt: None,
+            importance: 3,
+            editable: true,
+            suggested_fix: None,
+            raw_line: None,
+            file_sha256: None,
+        };
+
+        let report = analyze_code_architecture(&root, &rel_paths, &[fact])
+            .expect("architecture insights");
+        assert!(
+            report.import_edges_count >= 5,
+            "nested Rust use group in consumer.rs must extract both mcp_gateway and mcp_security edges (3 mod + 2 use >= 5), got {}: {:?}",
+            report.import_edges_count,
+            report.communities
+        );
+        let sec_node = report
+            .god_nodes
+            .iter()
+            .find(|n| n.path == "src/mcp_security/mod.rs")
+            .expect("mcp_security god node");
+        assert_eq!(
+            sec_node.in_degree, 2,
+            "mcp_security must have in_degree=2 (lib.rs mod + consumer.rs nested use)"
+        );
+        assert!(
+            !sec_node.undocumented,
+            "inverted symbol index must mark mcp_security documented via verify_tool_pin_p24"
+        );
+        assert!(
+            report.communities.iter().any(|c| c.doc_fact_count >= 1),
+            "inverted symbol index must credit community doc_fact_count: {:?}",
+            report.communities
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }

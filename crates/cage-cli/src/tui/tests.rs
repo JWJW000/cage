@@ -288,6 +288,7 @@ fn test_backend_renders_all_6_tabs_and_redacts_secrets_in_sessions_diff_modal_an
         context_limit_tokens: 100_000,
         context_pct: 42,
         pid: None,
+        start_time: None,
         memory_bytes: 0,
         session_cost_usd: 1.25,
         cache_hit_pct: 80,

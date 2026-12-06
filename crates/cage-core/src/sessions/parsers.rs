@@ -495,6 +495,7 @@ pub(super) fn parse_claude_session_file(
         context_limit_tokens: limit,
         context_pct,
         pid: None,
+        start_time: None,
         memory_bytes: 0,
         session_cost_usd,
         cache_hit_pct,
@@ -525,11 +526,8 @@ pub(super) fn parse_codex_session_file(
     now: DateTime<Utc>,
     cfg: &CageConfig,
 ) -> Option<LiveAgentSession> {
-    let file_meta = fs::symlink_metadata(path).ok()?;
-    if file_meta.file_type().is_symlink() || !file_meta.is_file() {
-        return None;
-    }
-    let file_len = file_meta.len();
+    let file = crate::system::open_regular_nofollow(path)?;
+    let file_len = file.metadata().ok()?.len();
     let mtime_nanos = mtime.timestamp_nanos_opt().unwrap_or(0);
     let pricing_fp = config_pricing_fingerprint(cfg);
     let cache = SESSION_FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -544,12 +542,6 @@ pub(super) fn parse_codex_session_file(
         }
     }
 
-    let (text, was_truncated) = read_head_lines_and_tail_utf8(
-        path,
-        SESSION_HEAD_LINES,
-        SESSION_HEAD_MAX_BYTES,
-        SESSION_TAIL_BYTES,
-    )?;
     let mut session_id = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -573,13 +565,13 @@ pub(super) fn parse_codex_session_file(
     let mut session_cost_usd: f64 = 0.0;
     let mut cache_hit_pct: u8 = 0;
 
-    for line in text.lines() {
+    let mut process_line = |line: &str| {
         let trimmed = line.trim();
         if trimmed.is_empty() || !trimmed.starts_with('{') {
-            continue;
+            return;
         }
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+            return;
         };
         if let Some(ts_str) = v.get("timestamp").and_then(|x| x.as_str()) {
             if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
@@ -720,13 +712,41 @@ pub(super) fn parse_codex_session_file(
             }
             _ => {}
         }
+    };
+
+    let mut had_skipped_line = false;
+    if file_len <= MAX_SESSION_STREAM_BYTES {
+        let mut reader = BufReader::new(file.take(MAX_SESSION_STREAM_BYTES));
+        let mut line_buf = Vec::new();
+        while let Ok(Some(within_limit)) =
+            crate::transcripts::read_bounded_line(&mut reader, &mut line_buf, MAX_SESSION_LINE_BYTES)
+        {
+            if !within_limit {
+                had_skipped_line = true;
+                continue;
+            }
+            let line = String::from_utf8_lossy(&line_buf);
+            process_line(&line);
+        }
+    } else {
+        had_skipped_line = true;
+        drop(file);
+        let (text, _) = read_head_lines_and_tail_utf8(
+            path,
+            SESSION_HEAD_LINES,
+            SESSION_HEAD_MAX_BYTES,
+            SESSION_TAIL_BYTES,
+        )?;
+        for line in text.lines() {
+            process_line(line);
+        }
     }
 
     if cwd.is_empty() {
         cwd = "unknown".into();
     }
 
-    let effective_last = if was_truncated {
+    let effective_last = if had_skipped_line {
         last_ts.map(|ts| ts.max(mtime)).unwrap_or(mtime)
     } else {
         last_ts.unwrap_or(mtime)
@@ -767,6 +787,7 @@ pub(super) fn parse_codex_session_file(
         context_limit_tokens: limit,
         context_pct,
         pid: None,
+        start_time: None,
         memory_bytes: 0,
         session_cost_usd,
         cache_hit_pct,
@@ -896,6 +917,7 @@ pub(super) fn scan_opencode_recent_sessions(
             context_limit_tokens: limit,
             context_pct,
             pid: None,
+            start_time: None,
             memory_bytes: 0,
             session_cost_usd,
             cache_hit_pct,

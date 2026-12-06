@@ -852,3 +852,60 @@ fn phase22_memory_fix_redacts_original_line_and_blocks_symlink_lock_and_backup_d
         let _ = fs::remove_dir_all(&base);
     }
 }
+
+#[test]
+fn phase24_force_undo_records_recoverable_pre_undo_snapshot_in_history() {
+    let root = std::env::temp_dir().join(format!(
+        "cage_mfix_p24_snap_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let bak = root.join("_bak");
+    fs::create_dir_all(&bak).unwrap();
+
+    let doc = root.join("AGENTS.md");
+    fs::write(&doc, "# Rules\n- Use npm test\n").unwrap();
+
+    let edit = apply_line_replacements_in(
+        &bak,
+        root.to_str().unwrap(),
+        "replace",
+        "改为 pnpm test",
+        &[BatchFixItem {
+            source_path: doc.display().to_string(),
+            line_number: 2,
+            new_line: "- Use pnpm test".into(),
+            expected_old_line: None,
+            expected_file_sha256: None,
+        }],
+        false,
+    )
+    .unwrap();
+    let uid = edit.undo_id.unwrap();
+
+    // User manually edits AGENTS.md after Cage's fix.
+    fs::write(&doc, "# Rules\n- Use pnpm test\n- Manual user rule\n").unwrap();
+
+    // Safe undo rejects conflict; force undo succeeds AND records a recoverable pre_undo_snapshot.
+    assert!(matches!(
+        undo_memory_edit_checked_in(&bak, &uid, false),
+        Err(CageError::Conflict { .. })
+    ));
+    undo_memory_edit_checked_in(&bak, &uid, true).unwrap();
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "# Rules\n- Use npm test\n");
+
+    let history = undo::load_undo_history_in(&bak, root.to_str().unwrap());
+    let snap_entry = history
+        .iter()
+        .find(|e| e.action_kind == "pre_undo_snapshot" && !e.undone)
+        .expect("force-undo must record a recoverable pre_undo_snapshot in history.json");
+
+    // Undoing the snapshot restores the overwritten manual edit!
+    undo_memory_edit_checked_in(&bak, &snap_entry.id, false).unwrap();
+    assert!(
+        fs::read_to_string(&doc).unwrap().contains("Manual user rule"),
+        "undoing pre_undo_snapshot must recover the user's manual edits"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

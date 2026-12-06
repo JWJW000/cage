@@ -233,7 +233,7 @@ fn search_single_jsonl_file(
         agent_id: cand.agent_id.into(),
         agent_name: cand.agent_name.into(),
         project,
-        model,
+        model: model.map(|m| redact_secrets_in_text(&m)),
         timestamp: last_ts.unwrap_or_else(|| cand.mtime.to_rfc3339()),
         matched_turns,
         score,
@@ -370,12 +370,36 @@ fn search_opencode_db(
         return Vec::new();
     };
 
-    let like_clause = build_sql_like_clause("lower(CAST(m.data AS TEXT))", terms);
+    let like_clause = build_sql_like_clause(&format!("lower({OPENCODE_MSG_TEXT_EXPR})"), terms);
     let cutoff_clause = cutoff
         .map(|c| format!(" AND s.time_updated >= {}", c.timestamp_millis()))
         .unwrap_or_default();
+    let pos_candidates: Vec<String> = terms
+        .iter()
+        .take(6)
+        .map(|t| {
+            let esc = t.replace('\'', "''");
+            format!("NULLIF(instr(lower(txt), '{esc}'), 0)")
+        })
+        .collect();
+    let pos_expr = if pos_candidates.is_empty() {
+        "1".to_string()
+    } else {
+        format!("COALESCE({}, 1)", pos_candidates.join(", "))
+    };
     let sql = format!(
-        "SELECT s.id AS sid, s.directory AS dir, s.time_updated AS tu, substr(CAST(m.data AS TEXT), 1, 8001) AS data FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE ({like_clause}){cutoff_clause} ORDER BY s.time_updated DESC LIMIT 60;"
+        "WITH matched AS ( \
+           SELECT s.id AS sid, s.directory AS dir, s.time_updated AS tu, \
+                  {OPENCODE_MSG_TEXT_EXPR} AS txt, \
+                  {OPENCODE_MSG_IS_ARRAY_EXPR} AS content_is_array \
+           FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id \
+           WHERE ({like_clause}){cutoff_clause} \
+           ORDER BY s.time_updated DESC LIMIT 60 \
+         ) \
+         SELECT sid, dir, tu, content_is_array, \
+                max(1, {pos_expr} - 1000) AS start_pos, \
+                substr(txt, max(1, {pos_expr} - 1000), 8001) AS content_text \
+         FROM matched;"
     );
 
     let Some(rows) = crate::cost::run_sqlite_json_checked(&db_path, &sql) else {
@@ -393,19 +417,12 @@ fn search_opencode_db(
                 continue;
             }
         }
-        let raw_data = trim_capped_sql_tail(
-            row.get("data").and_then(|v| v.as_str()).unwrap_or(""),
-            8000,
-        );
-        let visible_text = serde_json::from_str::<Value>(raw_data)
-            .ok()
-            .and_then(|dv| {
-                dv.get("text")
-                    .or_else(|| dv.get("content"))
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string())
-            })
-            .unwrap_or_else(|| raw_data.to_string());
+        let trim_leading = row
+            .get("start_pos")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1)
+            > 1;
+        let visible_text = extract_opencode_row_text(&row, 8000, trim_leading);
         let safe_visible = redact_secrets_in_text(&visible_text);
         let lc = safe_visible.to_ascii_lowercase();
         let hit_terms = terms.iter().filter(|t| lc.contains(t.as_str())).count() as u32;

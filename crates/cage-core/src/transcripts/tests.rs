@@ -805,3 +805,99 @@ fn phase21_codex_event_msg_search_replay_and_adjacent_dedup() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase24_opencode_long_json_role_centered_search_model_redact_and_tilde_replay() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_tr_p24_oc_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let claude_dir = home.join(".claude/projects/demo-p24");
+    fs::create_dir_all(&claude_dir).unwrap();
+
+    let fake_key = ["sk-", "ant-", "api03-", "ModelFieldLeakSecret99887766"].concat();
+    let claude_file = claude_dir.join("sess-tilde-p24.jsonl");
+    fs::write(
+        &claude_file,
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "sess-tilde-p24",
+                "cwd": home.join("proj").display().to_string(),
+                "timestamp": "2026-12-07T10:00:00Z",
+                "message": {
+                    "model": format!("custom-{fake_key}"),
+                    "content": [{ "type": "text", "text": "Phase24 tilde replay canary" }]
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    // Search must redact secrets inside the `model` metadata field.
+    let s_hit = search_session_transcripts_in(&home, "tilde replay canary", Some("claude"), None, None, 10);
+    assert_eq!(s_hit.hits.len(), 1);
+    let model_str = s_hit.hits[0].model.as_deref().unwrap_or("");
+    assert!(
+        !model_str.contains("ModelFieldLeakSecret99887766"),
+        "model metadata must be redacted, got: {model_str}"
+    );
+
+    // Anonymized `~/...` transcript path must replay cleanly while escaping paths stay blocked.
+    let cfg = CageConfig::default();
+    let tilde_rep = replay_session_transcript_in(
+        &home,
+        &cfg,
+        "~/.claude/projects/demo-p24/sess-tilde-p24.jsonl",
+        true,
+        true,
+        20,
+    )
+    .expect("anonymized ~/.claude path must replay cleanly");
+    assert_eq!(tilde_rep.turns.len(), 1);
+    assert!(replay_session_transcript_in(&home, &cfg, "~/.ssh/id_rsa", true, true, 20).is_err());
+    assert!(replay_session_transcript_in(&home, &cfg, "~/../etc/passwd", true, true, 20).is_err());
+
+    if Command::new("sqlite3").arg("--version").output().is_ok() {
+        let oc_dir = home.join(".local/share/opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let db = oc_dir.join("opencode.db");
+        let long_user_msg = serde_json::json!({
+            "role": "user",
+            "text": format!("{} late_needle_p24_found {}", "x ".repeat(12_500), "y ".repeat(6_000))
+        })
+        .to_string()
+        .replace('\'', "''");
+        let now_ms = Utc::now().timestamp_millis();
+        let sql = format!(
+            "CREATE TABLE session (id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER); \
+             CREATE TABLE message (id INTEGER, session_id TEXT, data TEXT, time_created INTEGER); \
+             INSERT INTO session VALUES ('ses_p24_long', '/tmp/p24-oc', {now_ms}, {now_ms}); \
+             INSERT INTO message VALUES (1, 'ses_p24_long', '{long_user_msg}', {now_ms});"
+        );
+        let st = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
+        assert!(st.success());
+
+        // Long >32KB JSON must preserve `role == "user"` and clean extracted text (not raw JSON).
+        let oc_rep = replay_session_transcript_in(&home, &cfg, "ses_p24_long", true, false, 20)
+            .expect("bare OpenCode session ID must fall back and replay");
+        assert_eq!(oc_rep.session_id, "opencode:ses_p24_long");
+        assert_eq!(oc_rep.turns.len(), 1);
+        assert_eq!(oc_rep.turns[0].role, "user");
+        assert!(!oc_rep.turns[0].text.starts_with("{\"role\""));
+
+        // Context extraction must also preserve `user` role on >16KB messages.
+        let ctx = resolve_session_context_in(&home, "opencode:ses_p24_long").unwrap();
+        assert_eq!(ctx.user_prompts.len(), 1);
+
+        // Search must locate hits beyond char 8000 using centered SQLite extraction.
+        let hit = search_session_transcripts_in(&home, "late_needle_p24_found", Some("opencode"), None, Some(7), 10);
+        assert_eq!(hit.hits.len(), 1, "late OpenCode hit at offset 25k must be found");
+        assert!(hit.hits[0].snippet.contains("late_needle_p24_found"));
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

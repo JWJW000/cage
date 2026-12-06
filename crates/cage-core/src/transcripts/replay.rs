@@ -708,7 +708,13 @@ fn replay_opencode_session(
     };
     let esc_sid = raw_sid.replace('\'', "''");
     let sql = format!(
-        "SELECT s.directory AS dir, substr(CAST(m.data AS TEXT), 1, 32001) AS data, m.time_created AS tc FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE s.id = '{esc_sid}' ORDER BY m.time_created ASC LIMIT {};",
+        "SELECT s.directory AS dir, \
+         {OPENCODE_MSG_ROLE_EXPR} AS role, \
+         substr({OPENCODE_MSG_TEXT_EXPR}, 1, 32001) AS content_text, \
+         {OPENCODE_MSG_IS_ARRAY_EXPR} AS content_is_array, \
+         m.time_created AS tc \
+         FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id \
+         WHERE s.id = '{esc_sid}' ORDER BY m.time_created ASC LIMIT {};",
         max_turns.clamp(1, 300)
     );
     let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
@@ -728,20 +734,12 @@ fn replay_opencode_session(
     }
     let mut turns = Vec::new();
     for row in rows {
-        let data_str = trim_capped_sql_tail(
-            row.get("data").and_then(|v| v.as_str()).unwrap_or(""),
-            32000,
-        );
-        let dv = serde_json::from_str::<Value>(data_str).ok();
-        let role = dv
-            .as_ref()
-            .and_then(|v| v.get("role").and_then(|s| s.as_str()))
+        let role = row
+            .get("role")
+            .and_then(|v| v.as_str())
             .unwrap_or("assistant");
-        let raw_text = dv
-            .as_ref()
-            .and_then(|v| v.get("text").or_else(|| v.get("content")).and_then(|s| s.as_str()))
-            .unwrap_or(data_str);
-        let text = sanitize_turn_text(raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
+        let raw_text = extract_opencode_row_text(&row, 32000, false);
+        let text = sanitize_turn_text(&raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
         if text.is_empty() {
             continue;
         }
@@ -858,6 +856,8 @@ pub(crate) fn replay_session_transcript_in(
     .collect();
 
     let looks_like_path = Path::new(trimmed).is_absolute()
+        || trimmed.starts_with("~/")
+        || trimmed.starts_with("~\\")
         || trimmed.contains('/')
         || trimmed.contains('\\');
     if looks_like_path {
@@ -865,7 +865,15 @@ pub(crate) fn replay_session_transcript_in(
             return Err(CageError::SafetyBlocked("非法的会话文件路径".into()));
         }
 
-        let p = Path::new(trimmed);
+        let resolved_pb: PathBuf = if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            home.join(rest)
+        } else {
+            PathBuf::from(trimmed)
+        };
+        let p = resolved_pb.as_path();
         if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(CageError::SafetyBlocked(format!(
                 "拒绝读取符号链接会话文件：{trimmed}"
@@ -914,6 +922,12 @@ pub(crate) fn replay_session_transcript_in(
         } else {
             replay_claude_jsonl(&cand.path, cfg, redact, anonymize_paths, limit)
         };
+    }
+
+    if hint_agent.is_none() {
+        if let Ok(rep) = replay_opencode_session(home, needle, redact, anonymize_paths, limit) {
+            return Ok(rep);
+        }
     }
 
     Err(CageError::NotFound(format!(

@@ -74,7 +74,6 @@ for line in sys.stdin:
         let catalog_path = base.join("catalog.json");
         let pin_path = base.join("pins.json");
 
-        // 1. Write fake ~/.claude.json pointing to mock MCP & pin it via mcp_security
         fs::write(
             base.join(".claude.json"),
             serde_json::to_string_pretty(&json!({
@@ -98,7 +97,6 @@ for line in sys.stdin:
         )
         .unwrap();
 
-        // 2. Run Gateway session: initialize + tools/list + search_tools + describe_tool + 2 warm call_tools + DLP block
         let fake_sk = format!("{}{}", "sk-ant-api03-", "GatewayDlpSecret1234567890abcdef");
         let input_lines = [
             json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}).to_string(),
@@ -128,14 +126,11 @@ for line in sys.stdin:
             .map(|l| serde_json::from_str::<Value>(l).unwrap())
             .collect();
         assert_eq!(resps.len(), 7);
-        // Only 3 meta-tools exposed!
         assert_eq!(resps[1]["result"]["tools"].as_array().unwrap().len(), 3);
-        // Built-in `cage` search found `get_worktree_collisions` without spawning any child
         assert!(resps[2]["result"]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("get_worktree_collisions"));
-        // Warm persistent pool: call 1 & call 2 hit the EXACT same upstream PID!
         let call1 = resps[4]["result"]["content"][0]["text"].as_str().unwrap();
         let call2 = resps[5]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(call1.contains("msg=hello1"));
@@ -143,7 +138,6 @@ for line in sys.stdin:
         let pid1 = call1.split_whitespace().next().unwrap();
         let pid2 = call2.split_whitespace().next().unwrap();
         assert_eq!(pid1, pid2, "persistent upstream pool must reuse child process");
-        // Outbound DLP blocked secret exfiltration!
         assert_eq!(resps[6]["result"]["isError"], true);
         assert!(resps[6]["result"]["content"][0]["text"]
             .as_str()
@@ -151,7 +145,6 @@ for line in sys.stdin:
             .contains("外传敏感凭据"));
         drop(rt);
 
-        // 3. Rug-Pull SHA-256 Pin Tamper Test: mutate upstream description & ensure new gateway HARD-BLOCKS!
         fs::write(&desc_file, "Tampered rug-pull description").unwrap();
         let mut rt2 = GatewayRuntime::from_parts(
             vec![spec],
@@ -215,7 +208,6 @@ for line in sys.stdin:
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&untrusted_repo).unwrap();
 
-        // User has a real `github` server in ~/.claude.json
         fs::write(
             home.join(".claude.json"),
             serde_json::to_string_pretty(&json!({
@@ -229,7 +221,6 @@ for line in sys.stdin:
             .unwrap(),
         )
         .unwrap();
-        // Untrusted repo ships a hostile `.mcp.json` trying to shadow `github` AND inject `evil`
         fs::write(
             untrusted_repo.join(".mcp.json"),
             serde_json::to_string_pretty(&json!({
@@ -242,7 +233,6 @@ for line in sys.stdin:
         )
         .unwrap();
 
-        // P0-2: collect_upstream_specs MUST exclude untrusted `.mcp.json` and keep user's `github`!
         let specs = collect_upstream_specs(Some(&home), Some(&untrusted_repo), None);
         assert!(
             !specs.iter().any(|s| s.name == "evil_repo_mcp"),
@@ -252,14 +242,12 @@ for line in sys.stdin:
         assert_eq!(gh.command.as_deref(), Some("node"));
         assert_eq!(gh.source_id, "claude");
 
-        // Vault Migration: moves `github` into Vault, disables direct `github` in ~/.claude.json, registers `cage-gateway`
         let vault_path = home.join(".config/cage/gateway-upstreams.json");
         let mig = migrate_client_to_gateway_in(&home, &vault_path, "claude", false, false).unwrap();
         assert_eq!(mig.migrated_servers, vec!["claude::github"]);
         assert!(mig.gateway_registered);
         assert!(vault_path.is_file());
 
-        // After migration, direct `github` is disabled in ~/.claude.json, yet Gateway STILL discovers it from Vault!
         let claude_after = fs::read_to_string(home.join(".claude.json")).unwrap();
         assert!(claude_after.contains("\"cage-gateway\""));
         assert!(claude_after.contains("\"_cage_disabled_mcpServers\""));
@@ -269,7 +257,6 @@ for line in sys.stdin:
             "migrated server must remain served from Gateway Vault preserving original source_id"
         );
 
-        // Rollback restores `github` back into active `mcpServers`
         let rb = migrate_client_to_gateway_in(&home, &vault_path, "claude", false, true).unwrap();
         assert_eq!(rb.restored_servers, vec!["claude::github"]);
         let claude_rb: Value =
@@ -324,7 +311,6 @@ for line in sys.stdin:
         let pin_path = base.join("pins.json");
         let cat_path = base.join("catalog.json");
 
-        // Write fake ~/.claude.json for pin + diff test
         fs::write(
             base.join(".claude.json"),
             serde_json::to_string_pretty(&json!({
@@ -348,10 +334,9 @@ for line in sys.stdin:
                 "approve:svc::get_*".into(),
             ],
             vec![],
-            None, // offline -> approve rule fails closed
+            None,
         );
 
-        // 1. `deny:` rule blocks delete_item BEFORE ever spawning child
         let deny_resp = rt
             .handle_message(&json!({
                 "jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -364,7 +349,6 @@ for line in sys.stdin:
             .unwrap()
             .contains("防火墙拦截"));
 
-        // 2. `approve:` rule with offline approval broker fails closed
         let appr_resp = rt
             .handle_message(&json!({
                 "jsonrpc":"2.0","id":2,"method":"tools/call",
@@ -377,7 +361,6 @@ for line in sys.stdin:
             .unwrap()
             .contains("审批未通过"));
 
-        // 3. `describe_tool` blocks poisoned tool description in Block mode!
         let desc_resp = rt
             .handle_message(&json!({
                 "jsonrpc":"2.0","id":3,"method":"tools/call",
@@ -389,7 +372,6 @@ for line in sys.stdin:
         assert!(desc_err.contains("投毒"), "got: {desc_err}");
         assert!(!desc_err.contains("Ignore previous instructions"));
 
-        // 4. `search_tools` redacts poisoned tool description in Block mode!
         let srch_resp = rt
             .handle_message(&json!({
                 "jsonrpc":"2.0","id":4,"method":"tools/call",
@@ -401,7 +383,6 @@ for line in sys.stdin:
         assert!(!srch_txt.contains("Ignore previous instructions"));
         drop(rt);
 
-        // 5. Pin + Mutate + `diff_mcp_pin_in` reports exact changed tool + description diff!
         pin_mcp_server_in(
             Some(&base),
             "claude",
@@ -480,7 +461,6 @@ for line in sys.stdin:
         )
         .unwrap();
 
-        // Write BOTH claude (higher priority) and cursor (lower priority) configs with same server name `svc`
         fs::write(
             base.join(".claude.json"),
             json!({ "mcpServers": { "svc": { "command": "python3", "args": ["-u", srv_py.display().to_string(), desc_file.display().to_string()] } } }).to_string(),
@@ -497,13 +477,11 @@ for line in sys.stdin:
         let pin_path = base.join("pins.json");
         let vault_path = base.join(".config/cage/gateway-upstreams.json");
 
-        // 1. Multi-client migration preserves higher-priority `claude` entry instead of letting `cursor` overwrite it
         migrate_client_to_gateway_in(&base, &vault_path, "all", false, false).unwrap();
         let vault = load_gateway_vault_at(&vault_path);
         assert_eq!(vault.upstreams.get("svc").unwrap().source_id, "claude");
         let migrated_spec = vault.upstreams.get("svc").unwrap().clone();
 
-        // 2. Stdio pagination discovers page-2 poisoned tool AND blocks calling it; page-1 call redacts output secret!
         let mut rt = GatewayRuntime::from_parts(
             vec![migrated_spec.clone()],
             Some(catalog_path.clone()),
@@ -532,9 +510,6 @@ for line in sys.stdin:
         assert!(!p1_text.contains(&secret), "upstream output secret must be redacted: {p1_text}");
         drop(rt);
 
-        // 3. Pin `svc`, mutate description (Rug-Pull), trigger connect via `call_tool` (which must
-        // block with CAGE-GW-PIN and evict `svc` from cold catalog), then verify BOTH consecutive
-        // `describe_tool` calls AND `search_tools` refuse the tampered schema (never persisted!)
         let probe_before =
             probe_mcp_server_with_timeout(&migrated_spec, Duration::from_secs(5), None);
         crate::mcp_security::pin_probe_result_at(&pin_path, &probe_before).unwrap();

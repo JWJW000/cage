@@ -211,8 +211,6 @@ impl Drop for TempPathGuard {
     }
 }
 
-/// Resolve an optional GitHub token for private-repo update checks without storing secrets on disk.
-/// Checks `GITHUB_TOKEN` / `GH_TOKEN` env vars, then falls back to local `gh auth token`.
 fn resolve_github_token() -> Option<String> {
     for key in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(v) = std::env::var(key) {
@@ -517,7 +515,6 @@ fn curl_download_asset_direct(
         cfg.push_str(&format!("header = \"Authorization: Bearer {tok}\"\n"));
     }
 
-    // Step 1: resolve redirect without `-L` so Authorization is only sent to api.github.com.
     let mut cmd = Command::new("/usr/bin/curl");
     crate::system::clear_proxy_env(&mut cmd);
     let child = cmd
@@ -573,7 +570,7 @@ fn curl_download_asset_direct(
         let (final_code, _) = curl_get_direct(
             &safe_redirect,
             "application/octet-stream",
-            None, // Never send GitHub Bearer token to S3/CDN pre-signed URL
+            None,
             Some(dest),
             timeout_secs,
             max_filesize,
@@ -892,7 +889,6 @@ fn validate_tar_symlink_target(link_parts: &[String], target: &str) -> Result<()
             "更新归档包含越界或绝对软链目标: {target}"
         )));
     }
-    // Resolve logically relative to link's parent directory inside archive root.
     let mut depth: isize = (link_parts.len().saturating_sub(1)) as isize;
     for comp in Path::new(target).components() {
         match comp {
@@ -2035,7 +2031,6 @@ mod tests {
         let abs_sym = "lrwxr-xr-x  0 root  wheel      0 Dec  5 14:15 Cage.app/abs -> /etc/passwd\n";
         assert!(audit_tar_listing(abs_sym, true).is_err());
 
-        // Reject spoofed uname/gname trying to smuggle GNU date into BSD listing
         let spoofed = "-rw-r--r--  0 0 2026-01-01 00:00 999999999 Jan  1  1970 ../evil\n";
         assert!(audit_tar_listing(spoofed, true).is_err());
 

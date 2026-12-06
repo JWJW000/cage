@@ -83,8 +83,6 @@ pub(crate) fn sanitize_notification_fields(
     )
 }
 
-/// Enqueue a macOS desktop notification onto a single bounded background worker thread,
-/// applying DLP secret redaction to all fields before leaving the process.
 pub(crate) fn enqueue_macos_notification(
     title: impl AsRef<str>,
     subtitle: impl AsRef<str>,
@@ -149,7 +147,6 @@ fn enqueue_macos_notification_with_throttle(
     });
 }
 
-/// Coalesce concurrent tray summary refresh requests so bursts never spawn unbounded threads.
 pub(crate) fn request_tray_summary_refresh(app: AppHandle) {
     TRAY_REFRESH_DIRTY.store(true, Ordering::SeqCst);
     if TRAY_REFRESH_IN_FLIGHT

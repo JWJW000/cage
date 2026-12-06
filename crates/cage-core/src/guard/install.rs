@@ -475,8 +475,6 @@ pub(crate) fn list_agent_hooks_in(home: &Path) -> Vec<AgentHookInfo> {
 }
 
 pub(super) fn hook_event_needs_upgrade(agent_id: &str, event_key: &str, existing_cmd: &str) -> bool {
-    // Legacy Claude PermissionRequest used `cage guard hook` instead of `cage hook PermissionRequest`,
-    // which bypassed the interactive Desktop approval socket.
     if agent_id == "claude" && event_key == "PermissionRequest" {
         return !existing_cmd.contains("PermissionRequest");
     }

@@ -131,7 +131,6 @@ fn extract_npm_package_with_prefix(
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    // Match the outermost `node_modules` so nested transitive dependencies cannot spoof the prefix/package.
     let nm_idx = comps.iter().position(|c| c == "node_modules")?;
     let pkg = if comps.get(nm_idx + 1)?.starts_with('@') {
         format!("{}/{}", comps.get(nm_idx + 1)?, comps.get(nm_idx + 2)?)
@@ -197,7 +196,6 @@ pub(super) fn extract_brew_formula_from_path(real_path: &Path) -> Option<String>
         .or_else(|| s.strip_prefix("/usr/local/Cellar/"))
         .or_else(|| s.strip_prefix("/home/linuxbrew/.linuxbrew/Cellar/"))?;
     let parts: Vec<&str> = rest.split('/').collect();
-    // Require direct Cellar/<formula>/<ver>/bin/<bin> layout (never Cellar/node/.../node_modules/... or Frameworks/libexec)
     if parts.len() != 4 || parts[2] != "bin" || parts[1].is_empty() || parts[3].is_empty() {
         return None;
     }
@@ -297,8 +295,6 @@ pub(super) fn assert_safe_agent_target(path: &Path, home: &Path) -> Result<()> {
         )));
     }
 
-    // Reject symlinked ancestor directories for both $HOME (case-insensitive on macOS)
-    // and non-$HOME targets (allowing only macOS top-level OS symlinks /tmp, /var, /etc).
     let (walk_base, walk_rel, allow_os_root_links) =
         if let Some(rel) = strip_prefix_platform(path, home) {
             (home.to_path_buf(), rel, false)
@@ -333,7 +329,6 @@ pub(super) fn assert_safe_agent_target(path: &Path, home: &Path) -> Result<()> {
         }
     }
 
-    // Also check canonicalized target (when it is not itself a symlink) against system & forbidden roots.
     let is_leaf_symlink = fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
@@ -406,7 +401,6 @@ pub(super) fn build_agent_uninstall_plan_in(
                     "cursor" => "~/.cursor/hooks.json".to_string(),
                     "codex" => "~/.codex/hooks.json".to_string(),
                     "gemini" => "~/.gemini/settings.json".to_string(),
-                    "opencode" => "~/.config/opencode/plugins/cage-guard.ts".to_string(),
                     _ => spec
                         .mcp_rel_paths
                         .first()
@@ -514,7 +508,6 @@ pub(super) fn build_agent_uninstall_plan_in(
             if let Ok(meta) = fs::symlink_metadata(&p) {
                 let is_sym = meta.file_type().is_symlink();
                 let sz = if is_sym { 0 } else { mcp::path_size_bytes(&p) };
-                // Drop child CLI entries already covered by this parent directory (e.g. ~/.t3/bin/t3 under ~/.t3/bin).
                 if !is_sym && p.is_dir() {
                     program_items.retain(|it| {
                         it.kind != "cli_binary"
@@ -608,8 +601,6 @@ pub(super) fn execute_agent_uninstall_in(
         targets.extend(plan.config_items.iter());
     }
 
-    // Deduplicate filesystem targets whose strict ancestor directory is also scheduled for removal
-    // (e.g. ~/.t3/bin when ~/.t3 is also being removed), avoiding double accounting and fragmented trash moves.
     let dir_ancestors: Vec<PathBuf> = targets
         .iter()
         .filter(|it| {
@@ -769,7 +760,7 @@ pub(super) fn execute_agent_uninstall_in(
                 }
                 let sym_meta = match fs::symlink_metadata(&p) {
                     Ok(m) => m,
-                    Err(_) => continue, // already removed (e.g. parent removed first)
+                    Err(_) => continue,
                 };
                 if sym_meta.file_type().is_symlink() {
                     match fs::remove_file(&p) {

@@ -123,7 +123,6 @@ pub(super) fn compiled_command_rules() -> &'static [(&'static BuiltinRule, Regex
             COMMAND_RULES
                 .iter()
                 .filter_map(|r| {
-                    // CAGE-008 is evaluated by evaluate_file_access; CAGE-010..012 are evaluated by scan_secret_dlp_hits
                     if matches!(r.id, "CAGE-008" | "CAGE-010" | "CAGE-011" | "CAGE-012") {
                         return None;
                     }
@@ -314,7 +313,6 @@ pub(crate) fn coalesce_shell_continuations_and_quotes(text: &str) -> String {
         {
             let prev_is_delim = j == 0 || is_left_delim(fchars[j - 1]);
             let next_is_delim = j + 2 >= fchars.len() || is_right_delim(fchars[j + 2]);
-            // Skip collapsing empty string literals like `"token": ""`
             if !(prev_is_delim && next_is_delim) {
                 j += 2;
                 continue;

@@ -208,7 +208,6 @@ pub(super) fn evaluate_file_access_single(p: &str, cfg: &CageConfig) -> GuardVer
     ];
 
     if let Some(dec) = effective_decision("CAGE-005", GuardDecision::Block, &cfg.rule_overrides) {
-        // Protect all ~/.ssh/* files (authorized_keys, config, private keys, etc.) except *.pub public keys
         let in_ssh_dir = matches_sensitive_dir_target(&lower, ".ssh");
         if in_ssh_dir && !lower.ends_with(".pub") {
             let detail = if lower.contains("/.ssh/id_")
@@ -420,8 +419,6 @@ pub(super) fn check_target_repo_protected_write(
             return Some(pv);
         }
     }
-    // Cross-repo write protection: resolve the target path's enclosing repository `.cage.toml`
-    // even when `cwd` is in a different directory or another repository.
     let target_canon = resolve_deepest_existing_canonical(raw_path, cwd)?;
     let target_path = Path::new(&target_canon);
     let probe_dir = if target_path.is_dir() {
@@ -467,8 +464,6 @@ pub(super) fn extract_mcp_server_and_tool(
     payload: &Value,
     input: &Value,
 ) -> (Option<String>, Option<String>) {
-    // 1. Unwrap `cage-gateway` (`call_tool` / `describe_tool`) so repo MCP allowlists & ACLs
-    // apply to the real upstream server + tool rather than blindly allowing `cage-gateway`.
     let is_gateway_tool = is_gateway_mcp_tool(tool_name, payload);
     if is_gateway_tool {
         let nested_args = input.get("arguments").unwrap_or(input);
@@ -578,7 +573,6 @@ pub(super) fn mcp_server_tool_candidates(
     }
     if !tool_name.starts_with("mcp__") {
         if let Some(rest) = tool_name.strip_prefix("mcp_") {
-            // Explicit trusted envelope server key takes precedence; ignore LLM-controlled `input`.
             let has_explicit_srv = MCP_SERVER_KEYS.iter().any(|k| {
                 payload
                     .get(*k)

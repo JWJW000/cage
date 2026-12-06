@@ -74,7 +74,6 @@ fn uninstalls_mcp_across_json_opencode_zcode_and_toml_with_backup() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
 
-    // 1. Standard JSON (both active and disabled)
     let std_cfg = dir.join("claude.json");
     fs::write(
         &std_cfg,
@@ -94,7 +93,6 @@ fn uninstalls_mcp_across_json_opencode_zcode_and_toml_with_backup() {
     assert!(v["mcpServers"].get("rm_active").is_none());
     assert!(v["_cage_disabled_mcpServers"].get("rm_disabled").is_none());
 
-    // 2. OpenCode (`mcp`)
     let oc_cfg = dir.join("opencode.json");
     fs::write(&oc_cfg, r#"{"mcp":{"a":{"command":["npx","a"]},"b":{"command":["npx","b"]}}}"#).unwrap();
     uninstall_mcp_at_path(&oc_cfg, "opencode", "OpenCode", false, "a", false).unwrap();
@@ -102,7 +100,6 @@ fn uninstalls_mcp_across_json_opencode_zcode_and_toml_with_backup() {
     assert!(ov["mcp"].get("a").is_none());
     assert!(ov["mcp"].get("b").is_some());
 
-    // 3. ZCode (`mcp.servers`)
     let zc_cfg = dir.join("zcode.json");
     fs::write(&zc_cfg, r#"{"mcp":{"servers":{"x":{"command":"x"},"y":{"command":"y"}}}}"#).unwrap();
     uninstall_mcp_at_path(&zc_cfg, "zcode", "ZCode", false, "x", false).unwrap();
@@ -110,7 +107,6 @@ fn uninstalls_mcp_across_json_opencode_zcode_and_toml_with_backup() {
     assert!(zv["mcp"]["servers"].get("x").is_none());
     assert!(zv["mcp"]["servers"].get("y").is_some());
 
-    // 4. Codex TOML (`[mcp_servers.<name>]` + nested `.env`)
     let toml_cfg = dir.join("config.toml");
     fs::write(
         &toml_cfg,
@@ -131,7 +127,6 @@ fn uninstalls_real_skill_symlink_skill_and_blocks_unsafe_paths() {
     let fake_home = std::env::temp_dir().join(format!("cage_skill_home_{}", std::process::id()));
     let _ = fs::remove_dir_all(&fake_home);
 
-    // Setup real skill, shared skill target, symlinked skill, and rule file
     let real_skill = fake_home.join(".claude").join("skills").join("my-skill");
     let shared_skill = fake_home.join(".agents").join("skills").join("shared-skill");
     let sym_skill = fake_home.join(".claude").join("skills").join("shared-skill");
@@ -149,17 +144,14 @@ fn uninstalls_real_skill_symlink_skill_and_blocks_unsafe_paths() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(&shared_skill, &sym_skill).unwrap();
 
-    // Dry run keeps real skill intact
     let dry = uninstall_skill_at_path(&real_skill.join("SKILL.md"), &fake_home, true).unwrap();
     assert!(dry.dry_run);
     assert!(real_skill.exists());
 
-    // Real uninstall moves skill dir to trash
     let res = uninstall_skill_at_path(&real_skill.join("SKILL.md"), &fake_home, false).unwrap();
     assert!(!real_skill.exists());
     assert!(PathBuf::from(res.trash_path.unwrap()).join("SKILL.md").exists());
 
-    // Symlink uninstall ONLY removes symlink, NEVER deletes shared target!
     #[cfg(unix)]
     {
         let sres = uninstall_skill_at_path(&sym_skill.join("SKILL.md"), &fake_home, false).unwrap();
@@ -168,13 +160,11 @@ fn uninstalls_real_skill_symlink_skill_and_blocks_unsafe_paths() {
         assert!(shared_skill.join("SKILL.md").exists());
     }
 
-    // Rule uninstall moves single rule file to trash, keeping rules/ dir intact
     let rres = uninstall_skill_at_path(&rule_file, &fake_home, false).unwrap();
     assert!(!rule_file.exists());
     assert!(rule_file.parent().unwrap().exists());
     assert!(PathBuf::from(rres.trash_path.unwrap()).exists());
 
-    // Safety blocks: secret file, root skills dir, traversal, builtin skills
     assert!(uninstall_skill_at_path(&secret_file, &fake_home, false).is_err());
     assert!(uninstall_skill_at_path(&fake_home.join(".claude").join("skills"), &fake_home, false).is_err());
     assert!(uninstall_skill_at_path(&fake_home.join(".claude/skills/../CLAUDE.md"), &fake_home, false).is_err());
@@ -201,7 +191,6 @@ fn phase6_trailing_slash_symlink_skill_unlinks_safely_and_inventory_redacts_secr
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&shared, &link).unwrap();
-        // Trailing `/` on symlink path must still be detected as symlink and NEVER trash target!
         let with_slash = PathBuf::from(format!("{}/", link.display()));
         let res = uninstall_skill_at_path(&with_slash, &fake_home, false).unwrap();
         assert!(res.is_symlink, "trailing slash must not hide symlink: {res:?}");
@@ -209,7 +198,6 @@ fn phase6_trailing_slash_symlink_skill_unlinks_safely_and_inventory_redacts_secr
         assert!(shared.join("SKILL.md").exists(), "symlink target must remain intact");
     }
 
-    // Inventory must redact inline secrets in command_or_url
     let secret = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789");
     let spec = SourceSpec {
         id: "claude",
@@ -427,7 +415,6 @@ fn phase20_mcp_parent_symlink_check_codex_disabled_reenable_and_inline_table_fal
     let home = base.join("home");
     fs::create_dir_all(&home).unwrap();
 
-    // 1. Immediate parent symlink must be rejected even when create_parents=false
     #[cfg(unix)]
     {
         let real_dir = base.join("real_cursor");
@@ -441,7 +428,6 @@ fn phase20_mcp_parent_symlink_check_codex_disabled_reenable_and_inline_table_fal
         );
     }
 
-    // 2. Re-enabling a Codex TOML entry with `disabled = true` removes `disabled`
     let toml_dis = "[mcp_servers.alpha]\ncommand = \"/usr/bin/true\"\ndisabled = true\n";
     let reenabled = set_toml_mcp_enabled_preserving_comments(toml_dis, "alpha", true);
     let parsed: toml::Value = reenabled.parse().unwrap();
@@ -452,7 +438,6 @@ fn phase20_mcp_parent_symlink_check_codex_disabled_reenable_and_inline_table_fal
         "disabled = true must be cleared when enabling Codex MCP server: {reenabled}"
     );
 
-    // 3. Registering in Codex config.toml with inline `mcp_servers = {}` succeeds via toml::Value fallback
     let codex_dir = home.join(".codex");
     fs::create_dir_all(&codex_dir).unwrap();
     fs::write(codex_dir.join("config.toml"), "model = \"gpt-5\"\nmcp_servers = {}\n").unwrap();

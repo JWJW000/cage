@@ -130,8 +130,6 @@ pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
         Err(CageError::Io(ref io_err))
             if io_err.kind() == std::io::ErrorKind::PermissionDenied =>
         {
-            // Inside Seatbelt sandbox `~/.config/cage` is write-denied; relay via Desktop's
-            // hook-only `approval.sock` so security blocks are never lost.
             let mut sanitized = event.clone();
             sanitized.reason = redact_secrets_in_text(&event.reason);
             sanitized.excerpt = redact_secrets_in_text(&event.excerpt);
@@ -150,7 +148,6 @@ pub fn append_guard_event(event: &GuardEvent) -> Result<()> {
 }
 
 pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<()> {
-    const MAX_GUARD_LOG_LINES: usize = 2000;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let is_os_tmp = parent == Path::new("/tmp") || parent == Path::new("/var");
@@ -233,23 +230,20 @@ pub(crate) fn append_guard_event_at(path: &Path, event: &GuardEvent) -> Result<(
                 crate::system::read_file_prefix_lossy_nofollow(path, MAX_GUARD_LOG_READ_BYTES)
             {
                 let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-                if lines.len() > MAX_GUARD_LOG_LINES || meta.len() > ROTATE_TRIGGER_BYTES {
-                    let start_idx = lines.len().saturating_sub(KEEP_AFTER_ROTATE);
-                    let mut kept_rev: Vec<&str> = Vec::new();
-                    let mut kept_bytes = 0usize;
-                    for &ln in lines[start_idx..].iter().rev() {
-                        let add = ln.len().saturating_add(1);
-                        if !kept_rev.is_empty() && kept_bytes.saturating_add(add) > KEEP_BYTE_BUDGET
-                        {
-                            break;
-                        }
-                        kept_rev.push(ln);
-                        kept_bytes = kept_bytes.saturating_add(add);
+                let start_idx = lines.len().saturating_sub(KEEP_AFTER_ROTATE);
+                let mut kept_rev: Vec<&str> = Vec::new();
+                let mut kept_bytes = 0usize;
+                for &ln in lines[start_idx..].iter().rev() {
+                    let add = ln.len().saturating_add(1);
+                    if !kept_rev.is_empty() && kept_bytes.saturating_add(add) > KEEP_BYTE_BUDGET {
+                        break;
                     }
-                    kept_rev.reverse();
-                    let rotated = format!("{}\n", kept_rev.join("\n"));
-                    let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
+                    kept_rev.push(ln);
+                    kept_bytes = kept_bytes.saturating_add(add);
                 }
+                kept_rev.reverse();
+                let rotated = format!("{}\n", kept_rev.join("\n"));
+                let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
             }
         }
     }

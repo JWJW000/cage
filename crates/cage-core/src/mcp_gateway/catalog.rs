@@ -18,7 +18,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Guard against self-recursion fork bomb: NEVER allow the gateway to load itself as an upstream!
 pub(crate) fn is_self_gateway_spec(spec: &McpServerSpec) -> bool {
     let lower_name = spec.name.trim().to_ascii_lowercase();
     if matches!(lower_name.as_str(), "cage-gateway" | "cage_gateway" | "cage-mcp-gateway") {
@@ -66,8 +65,6 @@ pub(super) fn source_priority(source_id: &str) -> u8 {
     }
 }
 
-/// Discover enabled upstream MCP specs (Vault + user configs + explicitly trusted project configs),
-/// filtering out the gateway itself & deduplicating by server name with user/vault priority over project configs.
 pub(crate) fn collect_upstream_specs(
     home: Option<&Path>,
     cwd: Option<&Path>,
@@ -79,7 +76,6 @@ pub(crate) fn collect_upstream_specs(
 
     let mut tagged: Vec<(u8, McpServerSpec)> = Vec::new();
 
-    // 1. Load migrated upstreams from Cage's private Gateway Vault first (priority 0)
     let vault_path = home
         .map(|h| h.join(".config/cage/gateway-upstreams.json"))
         .or_else(default_gateway_vault_path);
@@ -99,7 +95,6 @@ pub(crate) fn collect_upstream_specs(
         }
     }
 
-    // 2. Discover enabled specs from client configs (rejecting untrusted project-mcp / claude-project!)
     for s in list_mcp_server_specs_in(home, cwd) {
         if !s.enabled || is_self_gateway_spec(&s) {
             continue;
@@ -485,7 +480,6 @@ pub(crate) fn compute_gateway_status_in(
                 builtin: false,
             });
         } else {
-            // Conservative unprobed estimate (same heuristic as mcp.rs: ~2,200 tokens)
             let est = 2_200u32;
             raw_tokens = raw_tokens.saturating_add(est);
             servers.push(GatewayServerSummary {
@@ -532,8 +526,6 @@ pub(crate) fn compute_gateway_status_in(
         .map(|p| load_gateway_vault_at(p).upstreams.len())
         .unwrap_or(0);
 
-    // Detect direct MCP servers still enabled in clients that already registered `cage-gateway`
-    // (causes double upfront context tax until migrated into the Gateway Vault).
     let registered_agent_ids: HashSet<String> = targets
         .iter()
         .filter(|t| t.registered)

@@ -153,7 +153,6 @@ impl GatewayRuntime {
             .as_deref()
             .map(load_gateway_catalog_at)
             .unwrap_or_default();
-        // Always include built-in in-process `cage` upstream in catalog
         catalog
             .servers
             .insert("cage".into(), builtin_cage_catalog_server());
@@ -567,7 +566,6 @@ impl GatewayRuntime {
             redact_secrets_in_text(&cloned.to_string())
         };
 
-        // Stage 0: Repo `.cage.toml` allowed_mcp_servers enforcement
         if !self.is_server_allowed(&skey) {
             let reason = format!("仓级策略 .cage.toml 未授权 MCP 服务 · {server}");
             let _ = append_guard_event(&GuardEvent {
@@ -594,7 +592,6 @@ impl GatewayRuntime {
             return Err(reason);
         }
 
-        // Stage 0a: Per-Tool MCP Firewall ACL — evaluate deterministic Deny first, defer interactive Approve until after loop-breaker & Block-DLP
         let mut pending_approve_rule: Option<String> = None;
         if !self.global_tool_rules.is_empty() || !self.repo_tool_rule_layers.is_empty() {
             let acl = crate::policy::evaluate_mcp_tool_rule_layers(
@@ -642,7 +639,6 @@ impl GatewayRuntime {
             }
         }
 
-        // Stage 0b: Active in-process loop-breaker for runaway retry storms & ping-pong cycles.
         let active_loop_alert = crate::trace::detect_loop_alerts(&self.recent_calls, 300)
             .into_iter()
             .find(|a| {
@@ -687,7 +683,6 @@ impl GatewayRuntime {
             }
         }
 
-        // Stage 0c: Deterministic DLP check before prompting interactive Desktop approval.
         let dlp_hits = scan_json_value_dlp_hits(&tool_args, &serialized_args);
         if !dlp_hits.is_empty() {
             let labels: Vec<String> = dlp_hits
@@ -729,7 +724,6 @@ impl GatewayRuntime {
             redact_json_value_in_place(&mut tool_args);
         }
 
-        // Stage 0d: Interactive Desktop approval for `Approve` ACL rules (only after deterministic blocks clear).
         if let Some(rule_desc) = pending_approve_rule {
             let timeout_secs = self.approval_timeout_secs.clamp(5, 120);
             let now = Utc::now();
@@ -841,7 +835,6 @@ impl GatewayRuntime {
             };
         }
 
-        // Lazily spawn / connect upstream
         self.ensure_upstream_connected(&skey)?;
 
         let mut evict_tampered = false;
@@ -938,7 +931,6 @@ impl GatewayRuntime {
             return Err(reason);
         }
 
-        // Execute upstream tool call (timed for tool-trace telemetry)
         let call_started = Instant::now();
         let enforce_block_policy = self.policy == GatewaySecurityPolicy::Block;
         let call_result = {

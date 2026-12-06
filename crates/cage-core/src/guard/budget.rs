@@ -3,7 +3,6 @@ use crate::config::CageConfig;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -65,8 +64,6 @@ pub(super) fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, 
         if let Some(raw) = crate::system::read_file_capped_nofollow(&cache_path, 64 * 1024) {
             if let Ok(snap) = serde_json::from_str::<BudgetCacheSnapshot>(&raw) {
                 let age = now_secs.abs_diff(snap.updated_at_secs);
-                // Stale-while-revalidate: serve cache up to 180s old in <1ms so PreToolUse hooks
-                // stay fast while bounding budget-breaker drift (Desktop 30s ticker & config writes refresh it).
                 if age < 180 {
                     if let Ok(mut g) = BUDGET_BREAKER_CACHE
                         .get_or_init(|| std::sync::Mutex::new(None))
@@ -87,7 +84,6 @@ pub(super) fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, 
 
     let (today, _, d30, block) = crate::cost::analyze_cost_windows(cfg);
     let today_usd = today.total.cost_usd;
-    // Only count the 5h rolling block if it is currently active; expired blocks must not trigger next-day blocks.
     let active_block_usd = if block.active { block.cost_usd } else { 0.0 };
     let month_usd = d30.total.cost_usd;
     write_budget_cache_snapshot_full(today_usd, active_block_usd, month_usd);
@@ -96,23 +92,8 @@ pub(super) fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, 
 
 pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Option<f64> {
     use std::io::{Read, Seek, SeekFrom};
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return None;
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut f = opts.open(path).ok()?;
-    let fd_meta = f.metadata().ok()?;
-    if !fd_meta.is_file() {
-        return None;
-    }
-    let len = fd_meta.len();
+    let mut f = crate::system::open_regular_nofollow(path)?;
+    let len = f.metadata().ok()?.len();
     const MAX_TAIL: u64 = 4 * 1024 * 1024;
     let mut head_prefix = String::new();
     if len > MAX_TAIL {

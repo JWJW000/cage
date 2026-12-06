@@ -59,6 +59,8 @@ fn safe_git_cmd_with_filters(root: &Path, disabled_filters: &[String]) -> Comman
     cmd
 }
 
+const GIT_MODE_GITLINK: &str = "160000";
+
 pub(super) fn resolve_git_root(path: &str) -> Result<PathBuf> {
     let raw = PathBuf::from(path.trim());
     if !raw.is_dir() {
@@ -68,25 +70,13 @@ pub(super) fn resolve_git_root(path: &str) -> Result<PathBuf> {
         )));
     }
     let canon_raw = fs::canonicalize(&raw).map_err(CageError::Io)?;
-    let out = safe_git_cmd(&canon_raw)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()?;
-    if !out.status.success() {
-        return Err(CageError::Command(format!(
+    match crate::system::resolve_git_toplevel_checked(&canon_raw)? {
+        Some(canon_root) => Ok(canon_root),
+        None => Err(CageError::Command(format!(
             "目录 `{}` 不是有效的 Git 仓库，无法使用影子快照",
             raw.display()
-        )));
+        ))),
     }
-    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let canon_root = fs::canonicalize(root).map_err(CageError::Io)?;
-    if canon_raw != canon_root && !canon_raw.starts_with(&canon_root) {
-        return Err(CageError::SafetyBlocked(format!(
-            "安全拦截：Git 仓库根目录 `{}` 不包含目标目录 `{}`（疑似恶意 core.worktree 重定向）",
-            canon_root.display(),
-            canon_raw.display()
-        )));
-    }
-    Ok(canon_root)
 }
 
 pub(super) fn validate_checkpoint_id(id: &str) -> Result<String> {
@@ -164,7 +154,6 @@ pub(super) fn validate_relative_file_path(
     if normals.is_empty() {
         return Err(CageError::SafetyBlocked("文件路径不能为空".into()));
     }
-    // Reject any symlink ancestor; reject leaf symlink unless explicitly removing an untracked leaf symlink
     let mut cur = root.to_path_buf();
     for (idx, seg) in normals.iter().enumerate() {
         let is_leaf = idx + 1 == normals.len();
@@ -256,8 +245,7 @@ pub(super) fn parse_ls_tree_non_gitlink_paths(bytes: &[u8]) -> HashSet<String> {
         if let Some(tab_pos) = entry.iter().position(|b| *b == b'\t') {
             let header = String::from_utf8_lossy(&entry[..tab_pos]);
             let mode = header.split_whitespace().next().unwrap_or("");
-            // Skip 160000 submodule gitlinks so restore never tries to delete or overwrite nested repos
-            if mode == "160000" {
+            if mode == GIT_MODE_GITLINK {
                 continue;
             }
             let path = String::from_utf8_lossy(&entry[tab_pos + 1..]).into_owned();
@@ -283,7 +271,7 @@ pub(super) fn parse_diff_tree_raw_non_gitlink_paths(bytes: &[u8]) -> Vec<String>
         let mut parts = header_s.trim_start_matches(':').split_whitespace();
         let old_mode = parts.next().unwrap_or("");
         let new_mode = parts.next().unwrap_or("");
-        if old_mode == "160000" || new_mode == "160000" {
+        if old_mode == GIT_MODE_GITLINK || new_mode == GIT_MODE_GITLINK {
             continue;
         }
         let path = String::from_utf8_lossy(path_bytes).into_owned();
@@ -319,9 +307,6 @@ pub(super) enum OversizePolicy {
     SkipAndTrack,
 }
 
-/// Build a Git tree SHA for the current working tree inside an isolated `0700` temp index,
-/// filtering out untracked forbidden credentials BEFORE invoking `git add` so plaintext secrets
-/// are never hashed or written into `.git/objects/`.
 pub(super) fn build_working_tree_sha(
     root: &Path,
     prefix: &str,

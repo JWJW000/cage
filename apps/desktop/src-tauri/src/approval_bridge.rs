@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read as _, Write as _};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -27,16 +27,13 @@ pub(crate) static APPROVAL_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
 pub(crate) static APPROVAL_ADMIN_LISTENER_ONLINE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Isolated worker pools so sandbox-reachable `approval.sock` traffic can NEVER starve `approval-admin.sock`.
 pub(crate) static ACTIVE_HOOK_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 pub(crate) static ACTIVE_ADMIN_WORKERS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 pub(crate) const MAX_HOOK_WORKERS: usize = 48;
-/// Cap long-lived interactive `Request` handlers below `MAX_HOOK_WORKERS` so at least 16 worker
-/// slots always remain available for short-lived `RecordGuardEvent` / `RecordTraceEvent` relays.
-pub(crate) const MAX_PENDING_REQUEST_WORKERS: usize = 32;
+pub(crate) const MAX_PENDING_REQUEST_WORKERS: usize = MAX_HOOK_WORKERS - 16;
 pub(crate) const MAX_REQUESTS_PER_PEER_PID: usize = 8;
 pub(crate) const MAX_ADMIN_WORKERS: usize = 16;
 pub(crate) static ACTIVE_REQUEST_WORKERS: std::sync::atomic::AtomicUsize =
@@ -66,19 +63,23 @@ fn enqueue_approval_notification(title: String, subtitle: String, body: String, 
     );
 }
 
+fn prune_expired_stamps(q: &mut VecDeque<Instant>, now: Instant) {
+    while let Some(&front) = q.front() {
+        if now.saturating_duration_since(front) >= RELAY_WINDOW {
+            q.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
 pub(crate) fn allow_relayed_telemetry_event_in(
     state: &mut RelayRateState,
     peer_pid_opt: Option<u32>,
     peer_cwd_opt: Option<&Path>,
     now: Instant,
 ) -> bool {
-    while let Some(&front) = state.global.front() {
-        if now.saturating_duration_since(front) >= RELAY_WINDOW {
-            state.global.pop_front();
-        } else {
-            break;
-        }
-    }
+    prune_expired_stamps(&mut state.global, now);
     if state.global.len() >= MAX_GLOBAL_RELAY_EVENTS_PER_WINDOW {
         return false;
     }
@@ -107,13 +108,7 @@ pub(crate) fn allow_relayed_telemetry_event_in(
     }
 
     let stamps = state.buckets.entry(key).or_default();
-    while let Some(&front) = stamps.front() {
-        if now.saturating_duration_since(front) >= RELAY_WINDOW {
-            stamps.pop_front();
-        } else {
-            break;
-        }
-    }
+    prune_expired_stamps(stamps, now);
     if stamps.len() >= MAX_RELAY_EVENTS_PER_WINDOW {
         return false;
     }
@@ -372,9 +367,7 @@ pub(crate) fn resolve_approval_stream_message(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ApprovalSocketRole {
-    /// Hook-facing `approval.sock`: strictly Request + telemetry relay only (NEVER List/Resolve).
     HookRequestOnly,
-    /// Operator-facing `approval-admin.sock`: requires per-launch 256-bit bearer token for List/Resolve.
     OperatorAdmin,
 }
 
@@ -454,7 +447,6 @@ pub(crate) fn handle_approval_stream(
     let conn_peer_cwd = conn_peer_pid.and_then(peer_process_cwd);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-    // Enforce total wall-clock read deadline (2s) + 64 KiB cap to defeat Slowloris drip attacks.
     let Ok(line) = read_line_bounded_with_deadline(
         &mut stream,
         MAX_APPROVAL_LINE_BYTES,
@@ -527,7 +519,6 @@ pub(crate) fn handle_approval_stream(
                             reason: Some("桌面端审批超时".into()),
                         };
                     }
-                    // Another thread already removed & resolved `req_id`; honor committed decision!
                     match rx.recv_timeout(Duration::from_millis(200)) {
                         Ok(m) => {
                             if m.decision == ApprovalDecision::Timeout {
@@ -737,13 +728,9 @@ pub(crate) fn handle_approval_stream(
                 if let Ok(mut ev) =
                     serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
                 {
-                    // Untrusted sandboxed hook clients may only relay error/blocked events:
-                    // forbid operator-only `reset` barriers AND `ok` noise that could flood
-                    // past the 128-line tail window in active_loop_alert_for_pretool_at.
                     let st_lower = ev.status.trim().to_ascii_lowercase();
                     let fp_ok = !ev.args_fingerprint.trim().is_empty();
-                    let peer_cwd = conn_peer_cwd.clone().or_else(|| conn_peer_pid.and_then(peer_process_cwd));
-                    let cwd_ok = match (&ev.cwd, &peer_cwd) {
+                    let cwd_ok = match (&ev.cwd, &conn_peer_cwd) {
                         (Some(claimed), Some(real_cwd)) => {
                             claimed_cwd_matches_peer(claimed, real_cwd)
                         }
@@ -783,15 +770,14 @@ pub(crate) fn handle_approval_stream(
 }
 
 
-pub(crate) fn spawn_approval_listener_with_role_at(
-    sock_path: PathBuf,
+fn spawn_listener_loop(
+    listener: UnixListener,
     broker: Arc<ApprovalBroker>,
     app: Option<AppHandle>,
     role: ApprovalSocketRole,
     admin_token: Option<Arc<String>>,
-) -> cage_core::Result<thread::JoinHandle<()>> {
-    let listener = bind_approval_listener_at(&sock_path)?;
-    Ok(thread::spawn(move || {
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
         for incoming in listener.incoming() {
             match incoming {
                 Ok(stream) => {
@@ -827,7 +813,18 @@ pub(crate) fn spawn_approval_listener_with_role_at(
                 }
             }
         }
-    }))
+    })
+}
+
+pub(crate) fn spawn_approval_listener_with_role_at(
+    sock_path: PathBuf,
+    broker: Arc<ApprovalBroker>,
+    app: Option<AppHandle>,
+    role: ApprovalSocketRole,
+    admin_token: Option<Arc<String>>,
+) -> cage_core::Result<thread::JoinHandle<()>> {
+    let listener = bind_approval_listener_at(&sock_path)?;
+    Ok(spawn_listener_loop(listener, broker, app, role, admin_token))
 }
 
 
@@ -860,36 +857,13 @@ pub(crate) fn spawn_approval_admin_listener_with_token_file_at(
         remove_if_unix_socket(&sock_path);
         return Err(err);
     }
-    Ok(thread::spawn(move || {
-        let role = ApprovalSocketRole::OperatorAdmin;
-        for incoming in listener.incoming() {
-            match incoming {
-                Ok(stream) => {
-                    let prev = ACTIVE_ADMIN_WORKERS.fetch_add(1, Ordering::SeqCst);
-                    if prev >= MAX_ADMIN_WORKERS {
-                        ACTIVE_ADMIN_WORKERS.fetch_sub(1, Ordering::SeqCst);
-                        drop(stream);
-                        continue;
-                    }
-                    let b = Arc::clone(&broker);
-                    let h = app.clone();
-                    let tok = Some(Arc::clone(&admin_token));
-                    if thread::Builder::new()
-                        .spawn(move || {
-                            let _guard = ApprovalWorkerGuard(role);
-                            handle_approval_stream(stream, b, h, role, tok);
-                        })
-                        .is_err()
-                    {
-                        ACTIVE_ADMIN_WORKERS.fetch_sub(1, Ordering::SeqCst);
-                    }
-                }
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(25));
-                }
-            }
-        }
-    }))
+    Ok(spawn_listener_loop(
+        listener,
+        broker,
+        app,
+        ApprovalSocketRole::OperatorAdmin,
+        Some(admin_token),
+    ))
 }
 
 #[cfg(test)]

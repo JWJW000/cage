@@ -1300,8 +1300,6 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         )));
     }
 
-    // Re-verify process identity (PID + start_time + UID + protections) right before signaling
-    // because `scan_ports(true)` above spawns `lsof` and a fast-exiting PID could be recycled.
     sys.refresh_processes_specifics(ProcessesToUpdate::Some(&[sys_pid]), true, refresh);
     let fresh = sys
         .process(sys_pid)
@@ -1844,8 +1842,6 @@ impl Drop for AdvisoryFileLock {
     }
 }
 
-/// Verify SQLite WAL/SHM/journal sidecar files alongside `db_path` are non-symlink regular files
-/// residing inside `canon_root` (when present).
 pub(crate) fn sqlite_sidecars_safe(db_path: &Path, canon_root: &Path) -> bool {
     let base = db_path.as_os_str();
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -1871,9 +1867,6 @@ pub(crate) fn sqlite_sidecars_safe(db_path: &Path, canon_root: &Path) -> bool {
     true
 }
 
-/// Resolve a home-relative SQLite database path ensuring no symlinked ancestor directories,
-/// no symlinked DB file, no symlinked `-wal`/`-shm`/`-journal` sidecars, and canonical confinement
-/// within `canon_home`.
 pub(crate) fn resolve_confined_home_sqlite_db(home: &Path, rel: &Path) -> Option<PathBuf> {
     if rel.is_absolute()
         || !rel
@@ -1938,7 +1931,6 @@ pub fn read_file_capped_nofollow(path: &Path, max_bytes: usize) -> Option<String
     String::from_utf8(buf).ok()
 }
 
-/// Read at most `max_bytes` from a regular non-symlink file as lossy UTF-8.
 pub(crate) fn read_file_prefix_lossy_nofollow(path: &Path, max_bytes: u64) -> Option<String> {
     use std::io::Read;
     let file = open_regular_nofollow(path)?;
@@ -1947,7 +1939,6 @@ pub(crate) fn read_file_prefix_lossy_nofollow(path: &Path, max_bytes: u64) -> Op
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Drain a reader up to `cap` bytes, returning `(bytes, exceeded)`.
 pub(crate) fn read_stream_bounded<R: std::io::Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
     use std::io::Read;
     let mut buf = Vec::new();
@@ -1959,8 +1950,6 @@ pub(crate) fn read_stream_bounded<R: std::io::Read>(mut reader: R, cap: usize) -
     (buf, exceeded)
 }
 
-/// Canonicalize `path` directly if it exists, or canonicalize its deepest existing ancestor
-/// and re-append the non-existent tail components.
 pub(crate) fn canonicalize_deepest_existing(path: &Path) -> Option<PathBuf> {
     if let Ok(c) = fs::canonicalize(path) {
         return Some(c);

@@ -248,7 +248,6 @@ fn key_handling_jumps_tabs_toggles_diff_modal_and_esc_closes_modal_before_quit()
     assert!(handle_key_event(&mut app, KeyCode::Esc).is_continue());
     assert!(app.diff_modal.is_none());
 
-    // Coalesced Esc+q (Alt+q) closes diff modal and quits cleanly
     app.diff_modal = Some(DiffModalState {
         worktree_path: "/tmp/wt".into(),
         report: None,
@@ -385,7 +384,6 @@ fn test_backend_renders_all_6_tabs_and_redacts_secrets_in_sessions_diff_modal_an
         );
     }
 
-    // Also test Worktree diff modal redaction
     app.tab = Tab::Worktrees;
     app.diff_modal = Some(DiffModalState {
         worktree_path: "/tmp/moves".into(),
@@ -445,17 +443,14 @@ fn empty_state_renders_all_6_tabs_without_panic() {
 #[test]
 fn tui_v2_ctrl_c_help_filter_and_diff_paging_work() {
     let mut app = AppState::from_parts(None, empty_collected_state());
-    // Esc without modal does NOT quit anymore; q and Ctrl+C do
     assert!(handle_key_event(&mut app, KeyCode::Esc).is_continue());
     assert!(handle_key_event_with_mods(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).is_break());
 
-    // Help overlay toggles on '?' and closes on Esc
     assert!(handle_key_event(&mut app, KeyCode::Char('?')).is_continue());
     assert!(app.help_modal);
     assert!(handle_key_event(&mut app, KeyCode::Esc).is_continue());
     assert!(!app.help_modal);
 
-    // Live filter via '/'
     assert!(handle_key_event(&mut app, KeyCode::Char('/')).is_continue());
     assert!(app.filter_mode);
     assert!(handle_key_event(&mut app, KeyCode::Char('c')).is_continue());
@@ -466,7 +461,6 @@ fn tui_v2_ctrl_c_help_filter_and_diff_paging_work() {
     assert!(handle_key_event(&mut app, KeyCode::Esc).is_continue());
     assert!(app.filter_query.is_empty());
 
-    // Diff modal PgDn / g / G paging
     app.diff_modal = Some(DiffModalState {
         worktree_path: "/tmp/wt".into(),
         report: None,
@@ -482,7 +476,6 @@ fn tui_v2_ctrl_c_help_filter_and_diff_paging_work() {
     assert!(app.diff_modal.as_ref().unwrap().scroll > 100);
     app.diff_modal = None;
 
-    // Wave 6 TUI v3: Guard [t] trace toggle, [7] Checkpoints tab, dynamic mouse row click
     assert!(handle_key_event(&mut app, KeyCode::Char('6')).is_continue());
     assert_eq!(app.tab, Tab::Guard);
     assert!(!app.guard_show_trace);
@@ -520,7 +513,6 @@ fn tui_v2_ctrl_c_help_filter_and_diff_paging_work() {
     let backend = TestBackend::new(120, 32);
     let mut terminal = Terminal::new(backend).unwrap();
     terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
-    // Click row index 1 inside rendered main_table_rect
     let tr = app.main_table_rect;
     let clicked = handle_mouse_event(
         &mut app,
@@ -533,7 +525,6 @@ fn tui_v2_ctrl_c_help_filter_and_diff_paging_work() {
     );
     assert!(clicked);
     assert_eq!(app.checkpoint_table.selected(), Some(1));
-    // Pressing 'R' opens restore confirmation modal
     assert!(handle_key_event(&mut app, KeyCode::Char('R')).is_continue());
     assert_eq!(app.confirm_restore.as_ref().map(|c| c.id.as_str()), Some("cp-2"));
     assert!(handle_key_event(&mut app, KeyCode::Esc).is_continue());
@@ -557,8 +548,6 @@ fn tui_v35_narrow_80x24_tabs_global_approval_strip_and_prune_confirm() {
     });
     let mut app = AppState::from_parts(Some(PathBuf::from("/tmp/acme-api")), state);
 
-    // 1. 80x24 narrow layout must show ALL 7 full tab names including [7]Checkpoints without clipping,
-    // and render global approval strip on every tab
     let backend = TestBackend::new(80, 24);
     let mut terminal = Terminal::new(backend).unwrap();
     for tab in [
@@ -583,7 +572,6 @@ fn tui_v35_narrow_80x24_tabs_global_approval_strip_and_prune_confirm() {
         );
     }
 
-    // Ultra-narrow 64x24 switches cleanly to compact [7]Ckpt without clipping
     let ultra_backend = TestBackend::new(64, 24);
     let mut ultra_term = Terminal::new(ultra_backend).unwrap();
     ultra_term.draw(|f| draw_ui(f, &mut app)).unwrap();
@@ -593,7 +581,6 @@ fn tui_v35_narrow_80x24_tabs_global_approval_strip_and_prune_confirm() {
         "64x24 ultra-narrow tab bar clipped [7]Ckpt:\n{ultra_out}"
     );
 
-    // 2. Dynamic tab_hitboxes click accurately switches from Overview to Checkpoints at 80x24
     app.tab = Tab::Overview;
     terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
     let ckpt_box = app
@@ -615,7 +602,6 @@ fn tui_v35_narrow_80x24_tabs_global_approval_strip_and_prune_confirm() {
     assert!(switched);
     assert_eq!(app.tab, Tab::Checkpoints);
 
-    // 3. Pressing 'v' opens approval inspector modal from any tab, Esc closes
     assert!(handle_key_event(&mut app, KeyCode::Char('v')).is_continue());
     assert_eq!(
         app.approval_inspect_modal.as_ref().map(|r| r.request_id.as_str()),
@@ -627,7 +613,6 @@ fn tui_v35_narrow_80x24_tabs_global_approval_strip_and_prune_confirm() {
     assert!(handle_key_event(&mut app, KeyCode::Esc).is_continue());
     assert!(app.approval_inspect_modal.is_none());
 
-    // 4. Pressing 'p' on Checkpoints opens prune confirmation modal instead of immediately deleting
     assert!(handle_key_event(&mut app, KeyCode::Char('p')).is_continue());
     assert_eq!(app.confirm_prune, Some(DEFAULT_PRUNE_KEEP));
     terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
@@ -636,7 +621,6 @@ fn tui_v35_narrow_80x24_tabs_global_approval_strip_and_prune_confirm() {
     assert!(handle_key_event(&mut app, KeyCode::Esc).is_continue());
     assert!(app.confirm_prune.is_none());
 
-    // 5. Fast refresh clears ghost ports and recomputes total_dev_memory_bytes when Some(vec![]) arrives
     app.snapshot.dev_port_count = 1;
     app.snapshot.total_dev_memory_bytes = 123_456;
     let (tx, rx) = std::sync::mpsc::channel();

@@ -81,14 +81,11 @@ pub fn run() {
 
             let _tray = builder.build(app)?;
 
-            // Ensure sanitized runtime-policy-snapshot.json exists for Seatbelt-sandboxed hooks
             let _ = write_runtime_policy_snapshot(&load_config());
 
             let approval_broker = Arc::new(ApprovalBroker::new());
             app.manage(Arc::clone(&approval_broker));
 
-            // Spawn operator-only admin socket with a per-launch 256-bit random bearer token (0600).
-            // Never bind OperatorAdmin onto the HookRequestOnly socket path if CAGE_APPROVAL_SOCK was set.
             let hook_sock_opt = default_approval_socket_path();
             if let (Some(admin_sock), Some(token_path)) = (
                 default_approval_admin_socket_path(),
@@ -185,10 +182,8 @@ pub fn run() {
                 }
             }
 
-            // Fast 120ms watcher for instant attention & guard event alerts
             spawn_fast_event_watcher(app.handle().clone());
 
-            // Background ultra-lightweight 30s guardian ticker (delayed 8s at launch so it doesn't compete with initial get_status)
             let bg_handle = app.handle().clone();
             thread::spawn(move || {
                 thread::sleep(Duration::from_secs(8));
@@ -198,8 +193,6 @@ pub fn run() {
                     LAST_STALLED_COUNT.store(live_sess.stalled_count, Ordering::Relaxed);
                     update_tray_from_summary(&bg_handle, &summary);
 
-                    // Prune LAST_STALLED_NOTIFIED to currently stalled IDs so unstalled -> re-stalled alerts fire again
-                    // and the set never grows unboundedly.
                     let current_stalled: HashSet<String> = live_sess
                         .sessions
                         .iter()
@@ -228,7 +221,6 @@ pub fn run() {
                         }
                     }
 
-                    // Proactive stalled-session & single-session cost alerts (notifications spawned off-thread)
                     for s in &live_sess.sessions {
                         if s.state == "stalled"
                             && should_send_notification(&summary.config.notify_filter, false)
@@ -285,7 +277,6 @@ pub fn run() {
                         }
                     }
 
-                    // Check for 5h rolling block or daily budget threshold alerts (currency-aware)
                     if summary.config.notify_on_budget_alert
                         && should_send_notification(&summary.config.notify_filter, false)
                     {
@@ -552,7 +543,6 @@ mod tests {
             }),
             (540, 30)
         );
-        // Right edge clamp
         assert_eq!(
             compute_popover_physical_position(PopoverLayoutInput {
                 tray: RectF64 { x: 1400.0, y: 0.0, width: 40.0, height: 24.0 },
@@ -564,7 +554,6 @@ mod tests {
             }),
             (1072, 30)
         );
-        // Left edge clamp
         assert_eq!(
             compute_popover_physical_position(PopoverLayoutInput {
                 tray: RectF64 { x: 0.0, y: 0.0, width: 20.0, height: 24.0 },
@@ -577,7 +566,6 @@ mod tests {
             (8, 30)
         );
 
-        // 2x Retina centering and clamping
         let wa_2x = RectI32 {
             x: 0,
             y: 50,
@@ -595,7 +583,6 @@ mod tests {
         assert_eq!(x2, 3024 - 720 - 16);
         assert_eq!(y2, 48 + 12);
 
-        // Narrow monitor fallback
         let wa_narrow = RectI32 {
             x: 100,
             y: 25,
@@ -859,7 +846,6 @@ mod tests {
         let sock = base.join("a.sock");
         assert!(sock.as_os_str().len() <= 103);
 
-        // Oversized path > 103 bytes must fail synchronously
         let long_sock = PathBuf::from(format!("/tmp/{}/a.sock", "x".repeat(100)));
         assert!(long_sock.as_os_str().len() > 103);
         let broker = Arc::new(ApprovalBroker::new());
@@ -891,7 +877,6 @@ mod tests {
             }
         };
 
-        // 1. Allow roundtrip via authenticated admin socket + self-approval rejection on hook socket + replay rejection
         let req1 = make_req(10);
         let req1_id = req1.request_id.clone();
         let sock_req = sock.clone();
@@ -921,7 +906,6 @@ mod tests {
                     ),
                     Err(cage_core::CageError::SafetyBlocked(_))
                 ));
-                // Admin socket with valid token SUCCEEDS!
                 resolved = cage_core::approval::send_approval_resolution_with_token_at(
                     &admin_sock,
                     &req1_id,
@@ -939,7 +923,6 @@ mod tests {
         assert_eq!(resp1.request_id, req1_id);
         assert_eq!(resp1.decision, ApprovalDecision::Allow);
 
-        // Replay of the same single-use request_id must return Ok(false)
         assert!(!cage_core::approval::send_approval_resolution_with_token_at(
             &admin_sock,
             &req1_id,
@@ -949,7 +932,6 @@ mod tests {
         )
         .unwrap());
 
-        // 2. In-process Deny resolution
         let req2 = make_req(10);
         let req2_id = req2.request_id.clone();
         let sock_req2 = sock.clone();
@@ -968,7 +950,6 @@ mod tests {
         let resp2 = client_t2.join().unwrap().unwrap().unwrap();
         assert_eq!(resp2.decision, ApprovalDecision::Deny);
 
-        // 3. Silent timeout removes entry from pending list
         let req3 = make_req(1);
         let req3_id = req3.request_id.clone();
         let resp3 = request_interactive_approval_at(&sock, &req3, Duration::from_secs(4))
@@ -977,7 +958,6 @@ mod tests {
         assert_eq!(resp3.decision, ApprovalDecision::Timeout);
         assert!(!broker.list_pending().iter().any(|r| r.request_id == req3_id));
 
-        // 4. Admin socket Resolve trims padded request_id and emits clean_id
         let req4 = make_req(10);
         let req4_id = req4.request_id.clone();
         let sock_req4 = sock.clone();
@@ -1012,7 +992,6 @@ mod tests {
         assert_eq!(resp4.request_id, req4_id);
         assert_eq!(resp4.decision, ApprovalDecision::Allow);
 
-        // Verify resolve_approval_stream_message returns trimmed request_id for event emission
         let req5 = make_req(10);
         let req5_id = req5.request_id.clone();
         let (_sanitized5, _rx5) = broker.register(req5).unwrap();
@@ -1054,7 +1033,6 @@ mod tests {
         fs::create_dir_all(&app_dir).unwrap();
         fs::write(&file, "#!/bin/sh\necho hi\n").unwrap();
 
-        // L-02: rejects .. and control chars; files, .app, and macOS bundle/package dirs use `open -R` (is_plain_dir = false)
         assert!(resolve_safe_open_folder_target("../etc").is_err());
         assert!(resolve_safe_open_folder_target("bad\0path").is_err());
         let (_canon_dir, is_dir_true) =
@@ -1108,7 +1086,6 @@ mod tests {
             "expected is_plain_dir == false for directory with Contents/Info.plist"
         );
 
-        // I-01: expired request rejected synchronously; cwd & rule_verdict redacted
         let broker = ApprovalBroker::new();
         let past = Utc::now() - chrono::Duration::seconds(5);
         assert!(broker
@@ -1147,12 +1124,10 @@ mod tests {
         assert!(!sanitized.cwd.unwrap().contains(&secret));
         assert!(!sanitized.rule_verdict.unwrap().contains(&secret));
 
-        // I-03: open_external_url rejects whitespace & control characters
         assert!(validate_external_https_url("https://example.com\tbad").is_err());
         assert!(validate_external_https_url("https://example.com\0bad").is_err());
         assert!(validate_external_https_url("http://example.com").is_err());
 
-        // Wave 7: Hook socket rejects List (prevents self-approval), while token-authenticated Admin socket succeeds
         let sock = PathBuf::from(format!("/tmp/cg_list_hook_{}.sock", std::process::id()));
         let admin_sock = PathBuf::from(format!("/tmp/cg_list_adm_{}.sock", std::process::id()));
         let _ = fs::remove_file(&sock);
@@ -1181,14 +1156,11 @@ mod tests {
             Arc::clone(&tok),
         )
         .unwrap();
-        // Hook-facing socket must return empty/unauthorized (no pending list leak)
         let hook_listed = cage_core::approval::list_pending_approvals_at(&sock).unwrap_or_default();
         assert!(hook_listed.is_empty());
-        // Admin socket without token must fail/empty
         let unauth_listed =
             cage_core::approval::list_pending_approvals_at(&admin_sock).unwrap_or_default();
         assert!(unauth_listed.is_empty());
-        // Admin socket with valid bearer token returns pending requests
         let listed = cage_core::approval::list_pending_approvals_with_token_at(
             &admin_sock,
             Some(tok.as_str()),
@@ -1197,7 +1169,6 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].request_id, "list-req-1");
         assert_eq!(listed[0].summary, "cargo test");
-        // Broker truncates oversized fields and admin pool stays isolated from hook saturation
         let (clamped, _rx3) = broker_arc
             .register(PendingApprovalRequest {
                 request_id: "clamp-req-1".into(),
@@ -1218,7 +1189,6 @@ mod tests {
         assert!(clamped.summary.chars().count() <= 512);
         assert!(clamped.rule_verdict.as_deref().unwrap().chars().count() <= 128);
 
-        // Even if hook worker pool is completely saturated, OperatorAdmin socket STILL answers List immediately!
         let listed_under_saturation = {
             let _sat = AtomicRestoreGuard::swap(
                 &approval_bridge::ACTIVE_HOOK_WORKERS,

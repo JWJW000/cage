@@ -105,6 +105,17 @@ export function RuntimeProcessesSection({
     );
   }, [status.audit.ai_processes, query]);
 
+  const runContainerAction = async (id: string, action: "restart" | "stop" | "start") => {
+    if (busyContainerId !== null) return;
+    setBusyContainerId(id);
+    if (action === "stop") setConfirmStopContainerId(null);
+    try {
+      await onDockerAction(id, action);
+    } finally {
+      setBusyContainerId((prev) => (prev === id ? null : prev));
+    }
+  };
+
   const maxPortMem = Math.max(100 * 1024 * 1024, ...visiblePorts.map((p) => p.memory_bytes));
   const maxAiMem = Math.max(
     100 * 1024 * 1024,
@@ -333,15 +344,7 @@ export function RuntimeProcessesSection({
                               className="icon-btn"
                               title="重启容器"
                               disabled={busyContainerId !== null}
-                              onClick={async () => {
-                                if (busyContainerId !== null) return;
-                                setBusyContainerId(c.id);
-                                try {
-                                  await onDockerAction(c.id, "restart");
-                                } finally {
-                                  setBusyContainerId((prev) => (prev === c.id ? null : prev));
-                                }
-                              }}
+                              onClick={() => runContainerAction(c.id, "restart")}
                             >
                               <RotateCw size={13} />
                             </button>
@@ -350,16 +353,7 @@ export function RuntimeProcessesSection({
                                 <button
                                   className="btn danger sm"
                                   disabled={busyContainerId !== null}
-                                  onClick={async () => {
-                                    if (busyContainerId !== null) return;
-                                    setBusyContainerId(c.id);
-                                    setConfirmStopContainerId(null);
-                                    try {
-                                      await onDockerAction(c.id, "stop");
-                                    } finally {
-                                      setBusyContainerId((prev) => (prev === c.id ? null : prev));
-                                    }
-                                  }}
+                                  onClick={() => runContainerAction(c.id, "stop")}
                                 >
                                   确认停止
                                 </button>
@@ -389,15 +383,7 @@ export function RuntimeProcessesSection({
                             style={{ color: "var(--emerald)" }}
                             title="启动容器"
                             disabled={busyContainerId !== null}
-                            onClick={async () => {
-                              if (busyContainerId !== null) return;
-                              setBusyContainerId(c.id);
-                              try {
-                                await onDockerAction(c.id, "start");
-                              } finally {
-                                setBusyContainerId((prev) => (prev === c.id ? null : prev));
-                              }
-                            }}
+                            onClick={() => runContainerAction(c.id, "start")}
                           >
                             <Play size={13} />
                           </button>

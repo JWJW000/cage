@@ -231,7 +231,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
   const [focusNodeId, setFocusNodeId] = useState<string | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
 
-  // Camera transform in SVG coordinates
   const [cam, setCam] = useState({ scale: 0.9, tx: 16, ty: 16 });
   const [panning, setPanning] = useState(false);
   const dragRef = useRef<{
@@ -244,7 +243,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageSize, setStageSize] = useState({ w: 860, h: 520 });
 
-  // Build quick lookup tables from live detail
   const factMap = useMemo(() => {
     const m = new Map<string, MemoryFact>();
     for (const f of detail.facts) m.set(f.id, f);
@@ -257,7 +255,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     return m;
   }, [detail.sources]);
 
-  // Synchronize graph node statuses with live detail.facts (critical when mutations happen in demo mode)
   const liveGraph = useMemo(() => {
     const rawNodes = detail.graph.nodes;
     const rawEdges = detail.graph.edges;
@@ -295,7 +292,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     return { nodes: syncedNodes, edges: syncedEdges };
   }, [detail.graph, factMap]);
 
-  // Compute scope counts for crisp filter pills
   const scopeCounts = useMemo(() => {
     const facts = liveGraph.nodes.filter((n) => n.kind === "fact");
     return {
@@ -310,7 +306,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     };
   }, [liveGraph.nodes]);
 
-  // Apply scope + search filtering while preserving complete upstream/downstream chains
   const filteredGraph = useMemo(() => {
     const q = search.trim().toLowerCase();
     const { nodes, edges } = liveGraph;
@@ -362,7 +357,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     };
   }, [liveGraph, scope, search]);
 
-  // Compute node geometry for either 4-Column Architecture Trace ("flow") or Orbital Knowledge Map ("radial")
   const geometry = useMemo(() => {
     const { nodes, edges } = filteredGraph;
     const pos = new Map<string, NodeBox>();
@@ -398,7 +392,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       const col4X = col3X + col3W + (hasConflicts ? 88 : 54);
       const col4W = 232;
 
-      // Order sources by group order so Column 1 -> Column 2 edges stay clean and non-crossing
       const groupOrderMap = new Map<string, number>();
       groupNodes.forEach((g, i) => groupOrderMap.set(g.id, i));
       const srcParentMap = new Map<string, string>();
@@ -412,7 +405,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         return ga - gb || a.label.localeCompare(b.label);
       });
 
-      // Order facts by their parent source so Column 2 -> Column 3 edges stay nearly parallel!
       const factParentMap = new Map<string, string>();
       edges.forEach((e) => {
         if (e.kind === "extracts") factParentMap.set(e.to, e.from);
@@ -429,7 +421,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         return sa - sb || statusRank(a.status) - statusRank(b.status);
       });
 
-      // Place Column 3 (Facts) first as the vertical spine
       const factH = 54;
       const factGap = 10;
       let curFactY = topY;
@@ -442,7 +433,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         prevSrcId = sid;
       });
 
-      // Place Column 2 (Sources) aligned to centroid of their extracted facts
       const srcH = 50;
       const srcDesired = orderedSources.map((s, idx) => {
         const childYs = orderedFacts
@@ -462,7 +452,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         pos.set(s.id, { x: col2X, y: srcYMap.get(s.id) ?? topY, w: col2W, h: srcH });
       });
 
-      // Place Column 1 (Groups or Root) aligned to centroid of their child sources
       const col1H = 48;
       if (hasGroups) {
         const grpDesired = groupNodes.map((g, idx) => {
@@ -491,7 +480,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         pos.set(rootNode.id, { x: col1X, y: Math.max(topY, mid), w: col1W, h: col1H });
       }
 
-      // Place Column 4 (Code Anchors) aligned to centroid of referencing facts (or source ghost path for rename targets)
       if (hasCode) {
         const codeH = 48;
         const codeDesired = codeNodes.map((cn, idx) => {
@@ -502,7 +490,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
               if (fb) incomingYs.push(fb.y + fb.h / 2);
             }
           });
-          // For rename targets, anchor right below their ghost predecessor
           if (incomingYs.length === 0) {
             edges.forEach((e) => {
               if (e.to === cn.id && e.kind === "rename_hint") {
@@ -555,7 +542,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       };
     }
 
-    // Layout 2: Elliptical Orbital Knowledge Map ("radial") — wider X axis prevents horizontal card collisions
     const factParentMap = new Map<string, string>();
     edges.forEach((e) => {
       if (e.kind === "extracts") factParentMap.set(e.to, e.from);
@@ -572,7 +558,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       pos.set(rootNode.id, { x: -78, y: -26, w: 156, h: 52 });
     }
 
-    // Partition 2*PI among sources proportional to their fact count (min weight 1)
     const srcWeights = sourceNodes.map((s) =>
       Math.max(1, factNodes.filter((f) => factParentMap.get(f.id) === s.id).length)
     );
@@ -610,7 +595,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       angleCursor += span;
     });
 
-    // Place Code Anchors on outer orbit near mean angle of referencing facts, de-overlapped angularly
     const codeAngles = codeNodes.map((cn, idx) => {
       const angs: number[] = [];
       edges.forEach((e) => {
@@ -620,7 +604,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         }
       });
       if (angs.length === 0) {
-        // Place rename targets right next to their ghost source code node
         edges.forEach((e) => {
           if (e.to === cn.id && e.kind === "rename_hint") {
             edges.forEach((e2) => {
@@ -680,7 +663,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     };
   }, [filteredGraph, layout]);
 
-  // Measure container size with ResizeObserver for crisp auto-fit
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
@@ -877,7 +859,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     onSelectFact(focusedRelatedFactId);
   };
 
-  // Summary counts for legend strip
   const visibleCounts = useMemo(() => {
     const nodes = filteredGraph.nodes;
     return {
@@ -888,7 +869,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     };
   }, [filteredGraph]);
 
-  // Visible nodes for current layout (in flow mode we hide root when groups exist; in radial mode we hide groups)
   const renderNodes = useMemo(() => {
     const hasGroups = filteredGraph.nodes.some((n) => n.kind === "group");
     return filteredGraph.nodes.filter((n) => {
@@ -898,7 +878,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     });
   }, [filteredGraph.nodes, geometry.pos, layout]);
 
-  // Edges adapted for current layout (in radial mode root connects directly to sources)
   const renderEdges = useMemo(() => {
     const out: { edge: GraphEdge; origIdx: number }[] = [];
     if (layout === "flow") {
@@ -939,7 +918,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
 
   return (
     <div className={`mg-workbench ${fullscreen ? "fullscreen" : ""}`}>
-      {/* Top Toolbar */}
       <div className="mg-toolbar">
         <div className="mg-toolbar-group">
           <SegmentedControl<GraphLayoutMode>
@@ -1010,7 +988,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         </div>
       </div>
 
-      {/* Interactive SVG Stage */}
       <div
         ref={stageRef}
         className={`mg-canvas-stage ${panning ? "panning" : ""}`}
@@ -1019,7 +996,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
-        {/* Top-Right Zoom & Fit HUD */}
         <div className="mg-hud-top-right">
           <button className="icon-btn" title="缩小" onClick={() => zoomBy(0.84)}>
             <Minus size={12} />
@@ -1035,7 +1011,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
           </button>
         </div>
 
-        {/* Top-Left Focused Source / Code Banner */}
         {focusedNode && (
           <div className="mg-hud-focus">
             <span
@@ -1077,7 +1052,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
           </div>
         )}
 
-        {/* Bottom-Left Rich Hover Card */}
         {hoveredNode && (
           <div className="mg-hud-hover">
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -1170,7 +1144,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
             </defs>
 
             <g transform={`translate(${cam.tx}, ${cam.ty}) scale(${cam.scale})`}>
-              {/* Flow Mode Column Headers & Subtle Lane Guides */}
               {layout === "flow" &&
                 geometry.columns.map((col, ci) => (
                   <g key={col.title}>
@@ -1196,7 +1169,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                   </g>
                 ))}
 
-              {/* Radial Mode Subtle Elliptical Orbit Rings */}
               {layout === "radial" && (
                 <g opacity={0.48}>
                   {geometry.radii.map((r) => (
@@ -1214,7 +1186,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                 </g>
               )}
 
-              {/* Edges */}
               {renderEdges.map(({ edge: e, origIdx }, idx) => {
                 const a = geometry.pos.get(e.from);
                 const b = geometry.pos.get(e.to);
@@ -1403,7 +1374,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                   );
                 }
 
-                // Standard directional edge
                 let pathD = "";
                 if (layout === "flow") {
                   const x1 = a.x + a.w;
@@ -1456,7 +1426,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                 );
               })}
 
-              {/* Nodes */}
               {renderNodes.map((node) => {
                 const box = geometry.pos.get(node.id);
                 if (!box) return null;
@@ -1507,7 +1476,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                       strokeDasharray={isGhostCode ? "4 3" : undefined}
                     />
 
-                    {/* Left Semantic Accent Bar */}
                     <rect
                       x={box.x + 1}
                       y={box.y + 7}
@@ -1517,10 +1485,8 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                       fill={accentCol}
                     />
 
-                    {/* Fact Card Layout (Two-Tier Structured Card) */}
                     {node.kind === "fact" ? (
                       <>
-                        {/* Top metadata strip */}
                         <circle cx={box.x + 16} cy={box.y + 15} r={3.5} fill={accentCol} />
                         {catMeta && (
                           <text
@@ -1577,7 +1543,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                             </text>
                           </g>
                         )}
-                        {/* Fact Title */}
                         <text
                           x={box.x + 14}
                           y={box.y + (box.h >= 50 ? 39 : 34)}
@@ -1590,7 +1555,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                         </text>
                       </>
                     ) : (
-                      /* Project / Group / Source / Code Two-Line Card */
                       <>
                         <text
                           x={box.x + 14}
@@ -1625,7 +1589,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
         )}
       </div>
 
-      {/* Bottom Legend & Counts Strip */}
       <div className="mg-legend-bar">
         <div className="mg-legend-items">
           <span className="mg-legend-chip">

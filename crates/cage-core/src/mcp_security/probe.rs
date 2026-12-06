@@ -217,7 +217,6 @@ pub fn probe_all_mcp_servers_in(
             .collect()
     });
 
-    // Single atomic batch write after all parallel probes complete (avoids RMW race & test $HOME pollution).
     let overhead_path = pin_store_path
         .map(|p| p.with_file_name("mcp-overhead-cache.json"))
         .or_else(|| home.map(|h| h.join(".config").join("cage").join("mcp-overhead-cache.json")));
@@ -481,15 +480,23 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
         || cmd_lower == "php"
         || cmd_lower.starts_with("php8");
 
+    let has_long_flag = |flags: &[&str], names: &[&str]| {
+        flags.iter().any(|a| {
+            names.iter().any(|name| {
+                *a == *name || a.strip_prefix(name).is_some_and(|rest| rest.starts_with('='))
+            })
+        })
+    };
+    let is_unsafe_script = |pos: &[&str], saw_unknown_flag: bool| {
+        pos.first().is_some_and(|p| !p.starts_with('/'))
+            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')))
+    };
+
     let (inline_exec, bad_pos) = if is_python {
         let (flags, pos, saw_unknown_flag) = collect_interpreter_args(&spec.args, &["-W", "-X"]);
-        let inline = has_short_flag_char(&flags, &['c', 'm'])
-            || flags
-                .iter()
-                .any(|a| *a == "--command" || a.starts_with("--command="));
-        let bad_script = pos.first().is_some_and(|p| !p.starts_with('/'))
-            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')));
-        (inline, bad_script)
+        let inline =
+            has_short_flag_char(&flags, &['c', 'm']) || has_long_flag(&flags, &["--command"]);
+        (inline, is_unsafe_script(&pos, saw_unknown_flag))
     } else if is_node {
         let (flags, pos, saw_unknown_flag) =
             collect_interpreter_args(&spec.args, &["-C", "--conditions"]);
@@ -504,33 +511,21 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             ),
             _ => false,
         });
+        const NODE_EXEC_FLAGS: &[&str] = &[
+            "--eval",
+            "--print",
+            "--require",
+            "--import",
+            "--loader",
+            "--experimental-loader",
+            "--run",
+            "--env-file",
+            "--env-file-if-exists",
+        ];
         let inline = subcmd_exec
             || has_short_flag_char(&flags, &['e', 'p', 'r'])
-            || flags.iter().any(|a| {
-                matches!(
-                    *a,
-                    "--eval"
-                        | "--print"
-                        | "--require"
-                        | "--import"
-                        | "--loader"
-                        | "--experimental-loader"
-                        | "--run"
-                        | "--env-file"
-                        | "--env-file-if-exists"
-                ) || a.starts_with("--eval=")
-                    || a.starts_with("--print=")
-                    || a.starts_with("--require=")
-                    || a.starts_with("--import=")
-                    || a.starts_with("--loader=")
-                    || a.starts_with("--experimental-loader=")
-                    || a.starts_with("--run=")
-                    || a.starts_with("--env-file=")
-                    || a.starts_with("--env-file-if-exists=")
-            });
-        let bad_script = pos.first().is_some_and(|p| !p.starts_with('/'))
-            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')));
-        (inline, bad_script)
+            || has_long_flag(&flags, NODE_EXEC_FLAGS);
+        (inline, is_unsafe_script(&pos, saw_unknown_flag))
     } else if is_ruby_perl_php {
         let (flags, pos, saw_unknown_flag) = collect_interpreter_args(&spec.args, &["-I", "-d"]);
         let is_php = cmd_lower.starts_with("php");
@@ -543,14 +538,8 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             &['e', 'E', 'M', 'm']
         };
         let inline = has_short_flag_char(&flags, chars)
-            || flags.iter().any(|a| {
-                *a == "--eval"
-                    || a.starts_with("--eval=")
-                    || (is_ruby && (*a == "--require" || a.starts_with("--require=")))
-            });
-        let bad_script = pos.first().is_some_and(|p| !p.starts_with('/'))
-            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')));
-        (inline, bad_script)
+            || has_long_flag(&flags, if is_ruby { &["--eval", "--require"] } else { &["--eval"] });
+        (inline, is_unsafe_script(&pos, saw_unknown_flag))
     } else {
         (false, false)
     };

@@ -176,7 +176,6 @@ fn read_pin_store_safe(home: &Path, path: &Path) -> bool {
     if !is_path_confined_in_cage_dir(home, path) {
         return match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // If ~/.config or ~/.config/cage is a symlink, fail closed!
                 check_cage_config_dir_confined(home, false).is_ok()
             }
             _ => false,
@@ -409,8 +408,6 @@ pub fn run_doctor_with_options(
         remediation: "执行 cage guard install --agent all 或 cage doctor --fix".into(),
     });
 
-    // 4. Desktop live approval bridge socket (in-process override avoids Desktop self-connecting,
-    // and strict `is_socket()` ensures we NEVER unlink a regular file or symlink)
     #[allow(unused_mut)]
     let mut sock_online = override_approval_online.unwrap_or(false);
     #[allow(unused_mut)]
@@ -709,7 +706,6 @@ pub fn run_doctor_with_options(
         checks,
     };
     if fix {
-        // Re-invalidate after fixes complete so concurrent pre-fix readers never poison cache.
         DOCTOR_REPORT_CACHE.invalidate();
     }
     report

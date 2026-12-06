@@ -989,7 +989,6 @@ pub(super) fn normalize_no_trailing_slash(path: &Path) -> PathBuf {
     }
 }
 
-/// Compute recursive size of a file or directory without following symlinks.
 pub(crate) fn path_size_bytes(path: &Path) -> u64 {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -1009,8 +1008,6 @@ pub(crate) fn path_size_bytes(path: &Path) -> u64 {
     total
 }
 
-/// Safely quarantine a file or directory into `~/.config/cage/trash/<category>/` instead of permanent deletion.
-/// Uses atomic `fs::rename` on the same volume, with macOS `ditto` / copy fallback across volumes.
 pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Result<PathBuf> {
     let clean_path = normalize_no_trailing_slash(path);
     let path = clean_path.as_path();
@@ -1078,7 +1075,6 @@ pub(crate) fn move_to_cage_trash(path: &Path, home: &Path, category: &str) -> Re
         }
     }
 
-    // Cross-volume fallback (preserve macOS .app bundles & symlinks cleanly via /usr/bin/ditto, or cp -a -- on Linux)
     if meta.is_dir() {
         #[cfg(target_os = "macos")]
         let status = Command::new("/usr/bin/ditto")

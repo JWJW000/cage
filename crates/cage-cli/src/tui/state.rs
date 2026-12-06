@@ -291,6 +291,35 @@ pub(super) const SLOW_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 pub(super) const APPROVAL_POLL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const DEFAULT_PRUNE_KEEP: usize = 10;
 
+struct ChannelPanicGuard<T, F: FnOnce() -> T> {
+    tx: Option<std::sync::mpsc::Sender<T>>,
+    fallback: Option<F>,
+}
+
+impl<T, F: FnOnce() -> T> ChannelPanicGuard<T, F> {
+    fn new(tx: std::sync::mpsc::Sender<T>, fallback: F) -> Self {
+        Self {
+            tx: Some(tx),
+            fallback: Some(fallback),
+        }
+    }
+
+    fn finish(mut self, val: T) {
+        self.fallback = None;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(val);
+        }
+    }
+}
+
+impl<T, F: FnOnce() -> T> Drop for ChannelPanicGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(tx), Some(make)) = (self.tx.take(), self.fallback.take()) {
+            let _ = tx.send(make());
+        }
+    }
+}
+
 pub(super) struct AppState {
     pub(super) tab: Tab,
     pub(super) snapshot: StatusSnapshot,
@@ -770,25 +799,10 @@ impl AppState {
         self.toast = format!("Acknowledging attention event {event_id}...");
         let spawn_id = event_id.clone();
         if let Err(err) = std::thread::Builder::new().spawn(move || {
-            struct AckUnwindGuard {
-                tx: Option<AttentionAckTx>,
-                event_id: String,
-            }
-            impl Drop for AckUnwindGuard {
-                fn drop(&mut self) {
-                    if let Some(tx) = self.tx.take() {
-                        let _ = tx.send((
-                            self.event_id.clone(),
-                            Err("attention ack worker panicked".into()),
-                            None,
-                        ));
-                    }
-                }
-            }
-            let mut guard = AckUnwindGuard {
-                tx: Some(tx),
-                event_id: spawn_id.clone(),
-            };
+            let panic_id = spawn_id.clone();
+            let guard = ChannelPanicGuard::new(tx, move || {
+                (panic_id, Err("attention ack worker panicked".into()), None)
+            });
             let res = cage_core::attention::acknowledge_attention_event(&spawn_id)
                 .map_err(|e| e.to_string());
             let refreshed = if matches!(res, Ok(true)) {
@@ -796,9 +810,7 @@ impl AppState {
             } else {
                 None
             };
-            if let Some(tx) = guard.tx.take() {
-                let _ = tx.send((spawn_id, res, refreshed));
-            }
+            guard.finish((spawn_id, res, refreshed));
         }) {
             self.ack_in_flight = None;
             self.toast = format!("Ack worker spawn failed: {err}");
@@ -902,20 +914,10 @@ impl AppState {
         let tx = self.ckpt_action_tx.clone();
         self.toast = "Creating shadow checkpoint...".into();
         if let Err(err) = std::thread::Builder::new().spawn(move || {
-            struct CreateCkptUnwindGuard {
-                tx: Option<CheckpointActionTx>,
-            }
-            impl Drop for CreateCkptUnwindGuard {
-                fn drop(&mut self) {
-                    if let Some(tx) = self.tx.take() {
-                        let _ = tx.send(CheckpointActionResult::Created {
-                            toast: "Create checkpoint worker panicked".into(),
-                            checkpoints: None,
-                        });
-                    }
-                }
-            }
-            let mut guard = CreateCkptUnwindGuard { tx: Some(tx) };
+            let guard = ChannelPanicGuard::new(tx, || CheckpointActionResult::Created {
+                toast: "Create checkpoint worker panicked".into(),
+                checkpoints: None,
+            });
             let res = match create_checkpoint(&dir, Some("tui-manual"), Some("tui"), true) {
                 Ok(out) => {
                     let toast = if out.deduplicated {
@@ -934,9 +936,7 @@ impl AppState {
                     checkpoints: None,
                 },
             };
-            if let Some(tx) = guard.tx.take() {
-                let _ = tx.send(res);
-            }
+            guard.finish(res);
         }) {
             self.checkpoint_creating = false;
             self.toast = format!("Create checkpoint worker spawn failed: {err}");

@@ -66,7 +66,6 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Enforce direct-first.md: clear all proxy env vars so local HTTP / stdio / preview calls never hit proxies
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY || true
 export NO_PROXY="*"
 export no_proxy="*"

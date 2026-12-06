@@ -430,9 +430,7 @@ export function LlmHubPanel({
         if (firstAdded) setSelectedId(firstAdded.id);
       }
     } finally {
-      if (importModalOpenRef.current) {
-        setImportingLocal(false);
-      }
+      setImportingLocal(false);
     }
   };
 

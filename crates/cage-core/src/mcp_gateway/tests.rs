@@ -848,7 +848,6 @@ for line in sys.stdin:
 
     #[test]
     fn phase18_gateway_dlp_password_nested_json_redaction_and_symlink_catalog() {
-        // P2-2: password & credential context keys + nested JSON + unconditional parent-key redaction
         let pwd_val = json!({ "password": "ProdDbPass12345678" });
         let pwd_hits = super::catalog::scan_json_value_dlp_hits(&pwd_val, &pwd_val.to_string());
         assert!(!pwd_hits.is_empty(), "password key must trigger DLP");
@@ -879,7 +878,6 @@ for line in sys.stdin:
             "both inner token and outer api_key value must be redacted: {red_str}"
         );
 
-        // P2-3: symlinked gateway catalog must be ignored (O_NOFOLLOW)
         #[cfg(unix)]
         {
             let dir = std::env::temp_dir().join(format!(

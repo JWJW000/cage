@@ -268,10 +268,27 @@ pub(super) fn scan_json_value_dlp_hits(val: &Value, serialized: &str) -> Vec<Dlp
 }
 
 pub(super) fn redact_json_value_in_place(val: &mut Value) {
-    fn redact_inner(v: &mut Value, parent_key: Option<&str>) {
+    const MAX_JSON_REDACT_DEPTH: usize = 4;
+    fn redact_inner(v: &mut Value, parent_key: Option<&str>, depth: usize) {
         match v {
             Value::String(s) => {
                 let mut redacted = redact_secrets_in_text(s);
+                if depth < MAX_JSON_REDACT_DEPTH && redacted.len() <= 256 * 1024 {
+                    let trimmed = redacted.trim();
+                    if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                    {
+                        if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
+                            let before = parsed.clone();
+                            redact_inner(&mut parsed, parent_key, depth + 1);
+                            if parsed != before {
+                                if let Ok(serialized) = serde_json::to_string(&parsed) {
+                                    redacted = serialized;
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(prefix) = parent_key.and_then(synthetic_secret_context_prefix) {
                     let ctx = format!("{prefix}{redacted}");
                     let red_ctx = redact_secrets_in_text(&ctx);
@@ -287,7 +304,7 @@ pub(super) fn redact_json_value_in_place(val: &mut Value) {
             }
             Value::Array(arr) => {
                 for item in arr {
-                    redact_inner(item, parent_key);
+                    redact_inner(item, parent_key, depth + 1);
                 }
             }
             Value::Object(map) => {
@@ -298,19 +315,19 @@ pub(super) fn redact_json_value_in_place(val: &mut Value) {
                     let old = std::mem::take(map);
                     for (k, mut child) in old {
                         let red_k = redact_secrets_in_text(&k);
-                        redact_inner(&mut child, Some(&k));
+                        redact_inner(&mut child, Some(&k), depth + 1);
                         map.insert(red_k, child);
                     }
                 } else {
                     for (k, child) in map.iter_mut() {
-                        redact_inner(child, Some(k.as_str()));
+                        redact_inner(child, Some(k.as_str()), depth + 1);
                     }
                 }
             }
             _ => {}
         }
     }
-    redact_inner(val, None);
+    redact_inner(val, None, 0);
 }
 
 pub(super) fn catalog_server_from_probe(probe: &McpProbeResult) -> GatewayCatalogServer {

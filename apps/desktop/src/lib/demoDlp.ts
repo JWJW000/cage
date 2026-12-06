@@ -152,11 +152,19 @@ export function matchDemoSecretDlp(text: string): DemoDlpHit | null {
       matched_excerpt: maskDemoSecret(genericSk),
     };
   }
-  if (DEMO_PEM_RE.test(text) || DEMO_JWT_RE.test(text)) {
+  if (DEMO_PEM_RE.test(text)) {
     return {
       rule_id: "CAGE-011",
-      reason: "检测到私钥块或完整令牌，已触发密钥防泄露阻断。",
+      reason: "检测到私钥块，已触发密钥防泄露阻断。",
       matched_excerpt: "-----BEGIN … PRIVATE KEY-----", // cage-allow-secret
+    };
+  }
+  const jwtMatch = text.match(DEMO_JWT_RE);
+  if (jwtMatch) {
+    return {
+      rule_id: "CAGE-011",
+      reason: "检测到完整 JWT 令牌，已触发密钥防泄露阻断。",
+      matched_excerpt: maskDemoSecret(jwtMatch[0]),
     };
   }
   const dbUriMatch = text.match(DEMO_DB_URI_RE);
@@ -183,9 +191,17 @@ export function matchDemoSecretDlp(text: string): DemoDlpHit | null {
       matched_excerpt: `${bearerMatch[1]}${maskDemoSecret(bearerMatch[2])}`,
     };
   }
+  const headerBearer = text.match(/\b(Bearer\s+)([A-Za-z0-9._~+/=-]{16,})/i);
+  if (headerBearer) {
+    return {
+      rule_id: "CAGE-012",
+      reason: "检测到 Bearer 令牌，已触发密钥防泄露阻断。",
+      matched_excerpt: `${headerBearer[1]}${maskDemoSecret(headerBearer[2])}`,
+    };
+  }
   return null;
 }
 
 export function containsDemoSecret(text: string): boolean {
-  return matchDemoSecretDlp(text) !== null || /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/i.test(text);
+  return matchDemoSecretDlp(text) !== null;
 }

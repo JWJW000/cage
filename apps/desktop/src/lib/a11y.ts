@@ -54,7 +54,11 @@ export function useDialogFocusTrap(
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
       if (e.key !== "Tab" || !container) return;
       const items = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-      if (items.length === 0) return;
+      if (items.length === 0) {
+        e.preventDefault();
+        container.focus();
+        return;
+      }
       const first = items[0];
       const last = items[items.length - 1];
       if (e.shiftKey) {

@@ -555,117 +555,124 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
         loop {
             thread::sleep(Duration::from_millis(120));
 
-        let cur_attn_fp = attn_path.as_deref().and_then(file_fingerprint);
-        if cur_attn_fp != last_attn_fp {
-            last_attn_fp = cur_attn_fp;
-            let events = read_attention_events(0);
-            let unacked = events.iter().filter(|e| !e.acknowledged).count();
-            LAST_UNACKED_ATTENTION.store(unacked, Ordering::Relaxed);
-            let _ = app.emit("cage://attention-changed", unacked);
-            request_tray_summary_refresh(app.clone());
+            let cur_attn_fp = attn_path.as_deref().and_then(file_fingerprint);
+            if cur_attn_fp != last_attn_fp {
+                last_attn_fp = cur_attn_fp;
+                let events = read_attention_events(0);
+                let unacked = events.iter().filter(|e| !e.acknowledged).count();
+                LAST_UNACKED_ATTENTION.store(unacked, Ordering::Relaxed);
+                let _ = app.emit("cage://attention-changed", unacked);
+                request_tray_summary_refresh(app.clone());
 
-            let mut new_unacked = Vec::new();
-            for ev in events.iter().rev() {
-                if seen_attention_ids.insert(ev.id.clone()) && !ev.acknowledged {
-                    let _ = app.emit("cage://attention", ev);
-                    new_unacked.push(ev.clone());
-                }
-            }
-
-            if !new_unacked.is_empty() {
-                let cfg = load_config();
-                let start = new_unacked.len().saturating_sub(3);
-                for ev in new_unacked.into_iter().skip(start) {
-                    let is_approval = matches!(ev.event_type, AttentionKind::ApprovalWait);
-                    if !should_send_notification(&cfg.notify_filter, is_approval) {
-                        continue;
+                let mut new_unacked = Vec::new();
+                for ev in events.iter().rev() {
+                    if seen_attention_ids.insert(ev.id.clone()) && !ev.acknowledged {
+                        let _ = app.emit("cage://attention", ev);
+                        new_unacked.push(ev.clone());
                     }
-                    let title = match ev.event_type {
-                        AttentionKind::ApprovalWait => format!("{} 等待审批", ev.agent),
-                        AttentionKind::TaskCompleted => format!("{} 已完成任务", ev.agent),
-                    };
-                    enqueue_macos_notification(&title, &ev.project, &ev.message, cfg.notify_sound);
                 }
-            }
 
-            if seen_attention_ids.len() > 2000 {
-                let current_ids: HashSet<String> = events.into_iter().map(|e| e.id).collect();
-                seen_attention_ids = current_ids;
-            }
-        }
-
-        let cur_guard_fp = guard_path.as_deref().and_then(file_fingerprint);
-        if cur_guard_fp != last_guard_fp {
-            last_guard_fp = cur_guard_fp;
-            LAST_GUARD_EVENT_COUNT.store(count_guard_events(), Ordering::Relaxed);
-            let recent = read_guard_events(32);
-            if let Some(newest_sig) = recent.first().map(guard_event_sig) {
-                if last_guard_sig.as_deref() != Some(newest_sig.as_str()) {
-                    let unseen_end = match last_guard_sig.as_deref() {
-                        Some(prev_sig) => recent
-                            .iter()
-                            .position(|ev| guard_event_sig(ev) == prev_sig)
-                            .unwrap_or(recent.len()),
-                        None => 1.min(recent.len()),
-                    };
+                if !new_unacked.is_empty() {
                     let cfg = load_config();
-                    let mut notified = 0usize;
-                    for ev in recent[..unseen_end].iter().rev() {
-                        let _ = app.emit("cage://guard-event", ev);
-                        if notified < 3 && should_notify_guard_event(&cfg, ev) {
-                            notified += 1;
-                            let rule = ev.rule_id.clone().unwrap_or_else(|| "CAGE".into());
-                            let subtitle = format!("[{rule}] {}", ev.tool_name);
-                            enqueue_macos_notification(
-                                "Cage 已拦截高危 Agent 操作",
-                                &subtitle,
-                                &ev.excerpt,
-                                cfg.notify_sound,
-                            );
+                    let start = new_unacked.len().saturating_sub(3);
+                    for ev in new_unacked.into_iter().skip(start) {
+                        let is_approval = matches!(ev.event_type, AttentionKind::ApprovalWait);
+                        if !should_send_notification(&cfg.notify_filter, is_approval) {
+                            continue;
                         }
+                        let title = match ev.event_type {
+                            AttentionKind::ApprovalWait => format!("{} 等待审批", ev.agent),
+                            AttentionKind::TaskCompleted => format!("{} 已完成任务", ev.agent),
+                        };
+                        enqueue_macos_notification(
+                            &title,
+                            &ev.project,
+                            &ev.message,
+                            cfg.notify_sound,
+                        );
                     }
-                    last_guard_sig = Some(newest_sig);
+                }
+
+                if seen_attention_ids.len() > 2000 {
+                    let current_ids: HashSet<String> = events.into_iter().map(|e| e.id).collect();
+                    seen_attention_ids = current_ids;
                 }
             }
-        }
 
-        let cur_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
-        if cur_trace_fp != last_trace_fp {
-            last_trace_fp = cur_trace_fp;
-            if let Some(ref tp) = trace_path {
-                let recent = read_tool_traces_at(tp, 48);
-                let alerts = detect_loop_alerts(&recent, 300);
-                let _ = app.emit("cage://trace-updated", alerts.len());
-                if !alerts.is_empty() {
-                    let now = Instant::now();
-                    let dedup_window = Duration::from_secs(300);
-                    let cfg = load_config();
-                    for alert in alerts.into_iter().take(2) {
-                        let key = format!("{}|{}|{}", alert.kind, alert.server, alert.tool);
-                        let should_emit = last_loop_alert_sent
-                            .get(&key)
-                            .is_none_or(|prev| now.saturating_duration_since(*prev) >= dedup_window);
-                        if should_emit {
-                            last_loop_alert_sent.insert(key, now);
-                            let _ = app.emit("cage://loop-alert", &alert);
-                            if should_send_notification(&cfg.notify_filter, true) {
-                                let subtitle = format!("{} · {}", alert.server, alert.tool);
+            let cur_guard_fp = guard_path.as_deref().and_then(file_fingerprint);
+            if cur_guard_fp != last_guard_fp {
+                last_guard_fp = cur_guard_fp;
+                LAST_GUARD_EVENT_COUNT.store(count_guard_events(), Ordering::Relaxed);
+                let recent = read_guard_events(32);
+                if let Some(newest_sig) = recent.first().map(guard_event_sig) {
+                    if last_guard_sig.as_deref() != Some(newest_sig.as_str()) {
+                        let unseen_end = match last_guard_sig.as_deref() {
+                            Some(prev_sig) => recent
+                                .iter()
+                                .position(|ev| guard_event_sig(ev) == prev_sig)
+                                .unwrap_or(recent.len()),
+                            None => 1.min(recent.len()),
+                        };
+                        let cfg = load_config();
+                        let mut notified = 0usize;
+                        for ev in recent[..unseen_end].iter().rev() {
+                            let _ = app.emit("cage://guard-event", ev);
+                            if notified < 3 && should_notify_guard_event(&cfg, ev) {
+                                notified += 1;
+                                let rule = ev.rule_id.clone().unwrap_or_else(|| "CAGE".into());
+                                let subtitle = format!("[{rule}] {}", ev.tool_name);
                                 enqueue_macos_notification(
-                                    "Cage 检测到 Agent 异常循环",
+                                    "Cage 已拦截高危 Agent 操作",
                                     &subtitle,
-                                    &alert.detail,
+                                    &ev.excerpt,
                                     cfg.notify_sound,
                                 );
                             }
                         }
-                    }
-                    if last_loop_alert_sent.len() > 64 {
-                        last_loop_alert_sent
-                            .retain(|_, ts| now.saturating_duration_since(*ts) < dedup_window);
+                        last_guard_sig = Some(newest_sig);
                     }
                 }
             }
-        }
+
+            let cur_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
+            if cur_trace_fp != last_trace_fp {
+                last_trace_fp = cur_trace_fp;
+                if let Some(ref tp) = trace_path {
+                    let recent = read_tool_traces_at(tp, 48);
+                    let alerts = detect_loop_alerts(&recent, 300);
+                    let _ = app.emit("cage://trace-updated", alerts.len());
+                    if !alerts.is_empty() {
+                        let now = Instant::now();
+                        let dedup_window = Duration::from_secs(300);
+                        let cfg = load_config();
+                        for alert in alerts.into_iter().take(2) {
+                            let key = format!("{}|{}|{}", alert.kind, alert.server, alert.tool);
+                            let should_emit = last_loop_alert_sent
+                                .get(&key)
+                                .is_none_or(|prev| {
+                                    now.saturating_duration_since(*prev) >= dedup_window
+                                });
+                            if should_emit {
+                                last_loop_alert_sent.insert(key, now);
+                                let _ = app.emit("cage://loop-alert", &alert);
+                                if should_send_notification(&cfg.notify_filter, true) {
+                                    let subtitle = format!("{} · {}", alert.server, alert.tool);
+                                    enqueue_macos_notification(
+                                        "Cage 检测到 Agent 异常循环",
+                                        &subtitle,
+                                        &alert.detail,
+                                        cfg.notify_sound,
+                                    );
+                                }
+                            }
+                        }
+                        if last_loop_alert_sent.len() > 64 {
+                            last_loop_alert_sent
+                                .retain(|_, ts| now.saturating_duration_since(*ts) < dedup_window);
+                        }
+                    }
+                }
+            }
         }
     });
 }

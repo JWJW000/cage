@@ -712,23 +712,16 @@ pub(crate) fn parse_release_payload(
 }
 
 /// Check GitHub Releases (`JWJW000/cage`) for a newer version of Cage (direct-first, supports private repos via `gh auth token`).
-pub fn check_for_updates() -> Result<AppUpdateInfo> {
-    let token = resolve_github_token();
-    check_for_updates_with_token(token.as_deref())
-}
-
-fn check_for_updates_with_token(token: Option<&str>) -> Result<AppUpdateInfo> {
+fn fetch_github_latest_release_json(token: &mut Option<String>) -> Result<(u16, String)> {
     let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
-
     let (mut code, mut body) = curl_get_direct(
         &url,
         "application/vnd.github+json",
-        token,
+        token.as_deref(),
         None,
         15,
         MAX_CURL_JSON_BYTES as u64,
     )?;
-
     if code == 401 && token.is_some() {
         let (retry_code, retry_body) = curl_get_direct(
             &url,
@@ -741,8 +734,19 @@ fn check_for_updates_with_token(token: Option<&str>) -> Result<AppUpdateInfo> {
         if (200..300).contains(&retry_code) {
             code = retry_code;
             body = retry_body;
+            *token = None;
         }
     }
+    Ok((code, body))
+}
+
+pub fn check_for_updates() -> Result<AppUpdateInfo> {
+    let mut token = resolve_github_token();
+    check_for_updates_with_token(&mut token)
+}
+
+fn check_for_updates_with_token(token: &mut Option<String>) -> Result<AppUpdateInfo> {
+    let (code, body) = fetch_github_latest_release_json(token)?;
 
     if code == 404 || code == 401 || code == 403 {
         return Err(CageError::Command(if token.is_none() {
@@ -1339,8 +1343,8 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// Download the latest verified macOS app archive from GitHub Release, verify its SHA256 digest,
 /// back up the current `Cage.app`, and atomically swap in the new version (or open in Finder in dev mode).
 pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
-    let token = resolve_github_token();
-    let info = check_for_updates_with_token(token.as_deref())?;
+    let mut token = resolve_github_token();
+    let info = check_for_updates_with_token(&mut token)?;
     if !info.has_update {
         return Ok(AppUpdateInstallResult {
             dry_run,
@@ -1656,31 +1660,8 @@ pub fn install_latest_cli_update(
         ));
     };
 
-    let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
     let mut token = resolve_github_token();
-    let (mut status, mut body) = curl_get_direct(
-        &url,
-        "application/vnd.github+json",
-        token.as_deref(),
-        None,
-        15,
-        MAX_CURL_JSON_BYTES as u64,
-    )?;
-    if status == 401 && token.is_some() {
-        let (retry_status, retry_body) = curl_get_direct(
-            &url,
-            "application/vnd.github+json",
-            None,
-            None,
-            15,
-            MAX_CURL_JSON_BYTES as u64,
-        )?;
-        if retry_status == 200 {
-            status = retry_status;
-            body = retry_body;
-            token = None;
-        }
-    }
+    let (status, body) = fetch_github_latest_release_json(&mut token)?;
     if status != 200 {
         return Err(CageError::Command(format!(
             "检查 GitHub Releases 失败（HTTP {status}）"

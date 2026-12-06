@@ -831,67 +831,10 @@ fn matches_structural_dangerous_rm_inner(cmd: &str, depth: u8) -> bool {
             cd_in_home = matches!(dl.as_str(), "~" | "$home" | "${home}");
             continue;
         }
-        let mut idx = 0usize;
-        while idx < raw_tokens.len() {
+        let idx = strip_shell_command_wrappers(&raw_tokens, false);
+        if idx < raw_tokens.len() {
             let t = strip_shell_token_prefix(raw_tokens[idx]);
-            if t.is_empty() {
-                idx += 1;
-                continue;
-            }
             let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
-            if matches!(
-                base.as_str(),
-                "{" | "}" | "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "for"
-            ) {
-                idx += 1;
-                continue;
-            }
-            if matches!(
-                base.as_str(),
-                "sudo" | "env" | "command" | "exec" | "nice" | "nohup" | "time"
-            ) || (t.contains('=') && !t.starts_with('-'))
-            {
-                idx += 1;
-                if matches!(base.as_str(), "sudo" | "env" | "command" | "nice") {
-                    while idx < raw_tokens.len() {
-                        let fl = raw_tokens[idx];
-                        if fl == "--" {
-                            idx += 1;
-                            break;
-                        }
-                        if fl.starts_with('-') {
-                            let takes_val = matches!(
-                                (base.as_str(), fl),
-                                (
-                                    "sudo",
-                                    "-u" | "-g"
-                                        | "-C"
-                                        | "-h"
-                                        | "-p"
-                                        | "-r"
-                                        | "-t"
-                                        | "-T"
-                                        | "--user"
-                                        | "--group"
-                                        | "--close-from"
-                                        | "--host"
-                                        | "--prompt"
-                                        | "--role"
-                                        | "--type"
-                                        | "--command-timeout"
-                                ) | (
-                                    "env",
-                                    "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
-                                ) | ("nice", "-n" | "--adjustment")
-                            );
-                            idx += if takes_val { 2 } else { 1 };
-                            continue;
-                        }
-                        break;
-                    }
-                }
-                continue;
-            }
             if matches!(base.as_str(), "sh" | "bash" | "zsh") {
                 if let Some(c_pos) = raw_tokens[idx + 1..].iter().position(|a| {
                     *a == "-c"
@@ -909,7 +852,6 @@ fn matches_structural_dangerous_rm_inner(cmd: &str, depth: u8) -> bool {
                     }
                 }
             }
-            break;
         }
         let Some(&bin_raw) = raw_tokens.get(idx) else {
             continue;
@@ -1367,7 +1309,7 @@ fn is_remote_exec_interpreter(base: &str) -> bool {
     ) || base.starts_with("python3.")
 }
 
-fn effective_stage_command<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'a str])> {
+fn strip_shell_command_wrappers(tokens: &[&str], include_xargs: bool) -> usize {
     let mut idx = 0usize;
     while idx < tokens.len() {
         let t = strip_shell_token_prefix(tokens[idx]);
@@ -1383,13 +1325,15 @@ fn effective_stage_command<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'
             idx += 1;
             continue;
         }
-        if matches!(
+        let is_wrapper = matches!(
             base.as_str(),
-            "sudo" | "env" | "command" | "exec" | "nice" | "nohup" | "time" | "xargs"
-        ) || (t.contains('=') && !t.starts_with('-'))
-        {
+            "sudo" | "env" | "command" | "exec" | "nice" | "nohup" | "time"
+        ) || (include_xargs && base == "xargs");
+        if is_wrapper || (t.contains('=') && !t.starts_with('-')) {
             idx += 1;
-            if matches!(base.as_str(), "sudo" | "env" | "command" | "nice" | "xargs") {
+            if matches!(base.as_str(), "sudo" | "env" | "command" | "nice")
+                || (include_xargs && base == "xargs")
+            {
                 while idx < tokens.len() {
                     let fl = tokens[idx];
                     if fl == "--" {
@@ -1430,9 +1374,19 @@ fn effective_stage_command<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'
             }
             continue;
         }
-        return Some((base, &tokens[idx + 1..]));
+        break;
     }
-    None
+    idx
+}
+
+fn effective_stage_command<'a>(tokens: &'a [&'a str]) -> Option<(String, &'a [&'a str])> {
+    let idx = strip_shell_command_wrappers(tokens, true);
+    if idx >= tokens.len() {
+        return None;
+    }
+    let t = strip_shell_token_prefix(tokens[idx]);
+    let base = t.rsplit('/').next().unwrap_or(t).to_ascii_lowercase();
+    Some((base, &tokens[idx + 1..]))
 }
 
 fn contains_fetcher_command(text: &str) -> bool {

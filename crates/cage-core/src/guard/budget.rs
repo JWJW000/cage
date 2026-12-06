@@ -145,7 +145,6 @@ pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Opt
     let mut codex_model = "gpt-5-codex".to_string();
 
     for line in head_prefix.lines().chain(tail_text.lines()) {
-        // Fast raw-string pre-filter before JSON deserialization on hot path.
         if !line.contains("\"usage\"")
             && !line.contains("token_count")
             && !line.contains("turn_context")
@@ -170,7 +169,6 @@ pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Opt
             }
             continue;
         }
-        // Claude Code format
         if let Some(msg) = v.get("message") {
             if let Some(usage) = msg.get("usage") {
                 let model = msg

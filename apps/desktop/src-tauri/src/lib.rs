@@ -1477,7 +1477,6 @@ mod tests {
 
     #[test]
     fn phase18_tauri_ipc_redaction_url_validation_symlink_fingerprint_and_admin_cleanup() {
-        // 1. validate_external_https_url rejects empty host, query/frag without host, and userinfo@host
         for bad in [
             "https://?x=1",
             "https://#frag",
@@ -1494,7 +1493,6 @@ mod tests {
         assert!(validate_external_https_url("https://github.com/JWJW000/cage").is_ok());
         assert!(validate_external_https_url("https://[::1]:8443/docs").is_ok());
 
-        // 2. IPC error redaction strips embedded secrets
         let fake_tok = format!("sk-{}-api03-{}", "ant", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
         let redacted = commands::redact_ipc_err(format!("command failed: token={fake_tok}"));
         assert!(
@@ -1502,7 +1500,6 @@ mod tests {
             "IPC error must redact secret tokens: {redacted}"
         );
 
-        // 3. file_fingerprint ignores symlinks and non-files
         #[cfg(unix)]
         {
             let base = std::env::temp_dir().join(format!(
@@ -1519,7 +1516,6 @@ mod tests {
             assert!(tray::file_fingerprint(&link).is_none());
             assert!(tray::file_fingerprint(&base).is_none());
 
-            // 4. Admin listener cleans up bound socket if token write fails (e.g. symlink token path)
             let sock = base.join("admin.sock");
             let tok_link = base.join("token.link");
             std::os::unix::fs::symlink(base.join("target.tok"), &tok_link).unwrap();

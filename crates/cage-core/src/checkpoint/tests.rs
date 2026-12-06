@@ -528,7 +528,6 @@ use std::process::Command;
         git_in(&repo, &["add", "."]);
         git_in(&repo, &["commit", "-q", "-m", "init"]);
 
-        // Add committed submodule and advance it so submodule is dirty relative to superproject HEAD
         git_in(
             &repo,
             &[
@@ -555,14 +554,12 @@ use std::process::Command;
             "checkpoint tree must preserve 160000 submodule gitlink: {ls}"
         );
 
-        // Now modify app.rs AND create an untracked >25 MiB dump.bin
         fs::write(repo.join("app.rs"), "fn main() { panic!(); }\n").unwrap();
         let big = repo.join("dump.bin");
         let f = fs::File::create(&big).unwrap();
         f.set_len(26 * 1024 * 1024).unwrap();
         drop(f);
 
-        // diff_checkpoint MUST succeed and report app.rs & dump.bin
         let diff = diff_checkpoint(&repo_s, &ckpt.checkpoint.id).unwrap();
         assert!(diff.changed_files.contains(&"app.rs".to_string()));
         assert!(diff.changed_files.contains(&"dump.bin".to_string()));
@@ -572,7 +569,6 @@ use std::process::Command;
             diff.patch
         );
 
-        // Selective dry-run & real restore of app.rs MUST succeed despite 26 MiB dump.bin
         let dry = restore_checkpoint(&repo_s, &ckpt.checkpoint.id, &["app.rs".into()], true).unwrap();
         assert_eq!(dry.restored_files, vec!["app.rs".to_string()]);
         let real = restore_checkpoint(&repo_s, &ckpt.checkpoint.id, &["app.rs".into()], false).unwrap();
@@ -580,7 +576,6 @@ use std::process::Command;
         assert_eq!(fs::read_to_string(repo.join("app.rs")).unwrap(), "fn main() {}\n");
         assert!(big.exists(), "selective restore of app.rs must not delete unrelated dump.bin");
 
-        // Full restore MUST also preserve unbacked-up >25 MiB dump.bin while reverting app.rs!
         fs::write(repo.join("app.rs"), "fn main() { panic!(2); }\n").unwrap();
         let full_real = restore_checkpoint(&repo_s, &ckpt.checkpoint.id, &[], false).unwrap();
         assert!(full_real.ok);

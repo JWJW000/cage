@@ -351,7 +351,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       for (const id of lin.nodeIds) keepIds.add(id);
     }
 
-    // Keep root always if anything matched
     if (keepIds.size > 0 && nodes.some((n) => n.id === "root")) {
       keepIds.add("root");
     }
@@ -705,7 +704,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     const availW = Math.max(180, stageSize.w - pad * 2);
     const availH = Math.max(180, stageSize.h - pad * 2);
     const fitScale = Math.min(availW / gw, availH / gh, 1.08);
-    // In flow mode, keep readable scale (>=0.52) for very tall repos by anchoring top; otherwise fit width cleanly
     const minReadable = layout === "flow" && gh > gw * 1.35 ? Math.min(availW / gw, 0.62) : 0.24;
     const clamped = Math.max(minReadable, Math.min(1.08, fitScale));
     const tx = (stageSize.w - gw * clamped) / 2 - minX * clamped;
@@ -728,12 +726,10 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     }
   }, [scope, scopeCounts.fixable]);
 
-  // Auto-fit when layout, scope, project, or fullscreen changes
   useEffect(() => {
     fitToView();
   }, [fitToView, detail.summary.id, layout, scope, fullscreen]);
 
-  // Escape exits fullscreen or clears focus via LIFO escape stack
   useEscapeLayer(fullscreen || Boolean(focusNodeId), ESCAPE_PRIORITY.FULLSCREEN, () => {
     if (fullscreen) setFullscreen(false);
     else setFocusNodeId(null);
@@ -812,7 +808,6 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     [filteredGraph.edges]
   );
 
-  // Active multi-hop lineage (hover overrides focus/selected)
   const activeId = hoverId ?? focusNodeId ?? selectedFactId;
   const lineage = useMemo(() => {
     if (!activeId) return null;

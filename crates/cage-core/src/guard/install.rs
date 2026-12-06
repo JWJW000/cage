@@ -836,6 +836,91 @@ pub fn install_agent_hook(
     install_agent_hook_in(&home, agent_id, dry_run, cage_bin_path)
 }
 
+fn acquire_agent_hooks_lock(
+    home: &std::path::Path,
+    agent_id: &str,
+    dry_run: bool,
+) -> Result<Option<crate::system::AdvisoryFileLock>> {
+    if dry_run {
+        return Ok(None);
+    }
+    let lock_path = home
+        .join(".config")
+        .join("cage")
+        .join(format!(".hooks-{agent_id}.lock"));
+    Ok(Some(crate::system::AdvisoryFileLock::acquire_exclusive(
+        &lock_path,
+    )?))
+}
+
+fn advance_toml_multiline_state(line: &str, in_ml_basic: &mut bool, in_ml_literal: &mut bool) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_basic = false;
+    let mut in_literal = false;
+    while i < bytes.len() {
+        if *in_ml_basic {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i..].starts_with(b"\"\"\"") {
+                *in_ml_basic = false;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if *in_ml_literal {
+            if bytes[i..].starts_with(b"'''") {
+                *in_ml_literal = false;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_basic {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_basic = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_literal {
+            if bytes[i] == b'\'' {
+                in_literal = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *in_ml_basic = true;
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *in_ml_literal = true;
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_basic = true;
+        } else if bytes[i] == b'\'' {
+            in_literal = true;
+        }
+        i += 1;
+    }
+}
+
 pub(crate) fn install_agent_hook_in(
     home: &std::path::Path,
     agent_id: &str,
@@ -848,15 +933,7 @@ pub(crate) fn install_agent_hook_in(
     };
 
     let spec = build_agent_hook_spec(agent_id, home, &hook_command)?;
-    let _hook_lock = if !dry_run {
-        let lock_path = home
-            .join(".config")
-            .join("cage")
-            .join(format!(".hooks-{agent_id}.lock"));
-        Some(crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?)
-    } else {
-        None
-    };
+    let _hook_lock = acquire_agent_hooks_lock(home, agent_id, dry_run)?;
     let display_path = spec.path.display().to_string();
     crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
     if let Ok(meta) = fs::symlink_metadata(&spec.path) {
@@ -1013,15 +1090,7 @@ pub(crate) fn uninstall_agent_hook_in(
     dry_run: bool,
 ) -> Result<HookInstallResult> {
     let spec = build_agent_hook_spec(agent_id, home, "cage guard hook")?;
-    let _hook_lock = if !dry_run {
-        let lock_path = home
-            .join(".config")
-            .join("cage")
-            .join(format!(".hooks-{agent_id}.lock"));
-        Some(crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?)
-    } else {
-        None
-    };
+    let _hook_lock = acquire_agent_hooks_lock(home, agent_id, dry_run)?;
     let display_path = spec.path.display().to_string();
     crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
     match fs::symlink_metadata(&spec.path) {
@@ -1172,12 +1241,7 @@ pub(super) fn ensure_codex_hooks_feature_enabled(config_path: &PathBuf) -> Resul
             feat_idx = Some(idx);
             break;
         }
-        if !in_ml_literal && line.matches("\"\"\"").count() % 2 == 1 {
-            in_ml_basic = !in_ml_basic;
-        }
-        if !in_ml_basic && line.matches("'''").count() % 2 == 1 {
-            in_ml_literal = !in_ml_literal;
-        }
+        advance_toml_multiline_state(line, &mut in_ml_basic, &mut in_ml_literal);
     }
 
     let candidate_body = if let Some(f_idx) = feat_idx {
@@ -1201,12 +1265,7 @@ pub(super) fn ensure_codex_hooks_feature_enabled(config_path: &PathBuf) -> Resul
                     }
                 }
             }
-            if !ml_literal && line.matches("\"\"\"").count() % 2 == 1 {
-                ml_basic = !ml_basic;
-            }
-            if !ml_basic && line.matches("'''").count() % 2 == 1 {
-                ml_literal = !ml_literal;
-            }
+            advance_toml_multiline_state(line, &mut ml_basic, &mut ml_literal);
             insert_at = i + 1;
         }
         if !replaced {

@@ -543,14 +543,19 @@ fn replay_codex_jsonl(
                         .unwrap_or(0);
                     let tot_out =
                         tu.get("output_tokens").and_then(|n| n.as_u64()).unwrap_or(0);
+                    if tot_inp < prev_total_inp || tot_out < prev_total_out {
+                        prev_total_inp = 0;
+                        prev_total_cr = 0;
+                        prev_total_out = 0;
+                    }
                     let d_inp = tot_inp.saturating_sub(prev_total_inp);
                     let d_cr = tot_cr.saturating_sub(prev_total_cr);
                     let d_out = tot_out.saturating_sub(prev_total_out);
-                    if d_inp > 0 || d_out > 0 {
+                    if d_inp > 0 || d_out > 0 || d_cr > 0 {
                         prev_total_inp = tot_inp;
                         prev_total_cr = tot_cr;
                         prev_total_out = tot_out;
-                        let uncached = d_inp.saturating_sub(d_cr);
+                        let uncached = if d_inp >= d_cr { d_inp - d_cr } else { d_inp };
                         let rates = lookup_model_rates_with_config(
                             cur_model.as_deref().unwrap_or("gpt-5-codex"),
                             cfg,
@@ -571,6 +576,23 @@ fn replay_codex_jsonl(
                             last.cache_read_tokens = last.cache_read_tokens.saturating_add(d_cr);
                             last.output_tokens = last.output_tokens.saturating_add(d_out);
                             last.turn_cost_usd += cost;
+                        } else {
+                            turns.push(ReplayTurn {
+                                turn_index: turns.len() + 1,
+                                role: "assistant".into(),
+                                timestamp: ts.clone(),
+                                model: cur_model.clone(),
+                                text: String::new(),
+                                tools_called: Vec::new(),
+                                input_tokens: uncached,
+                                cache_read_tokens: d_cr,
+                                cache_write_tokens: 0,
+                                output_tokens: d_out,
+                                turn_cost_usd: cost,
+                                cache_waste_tag: None,
+                                cache_waste_usd: 0.0,
+                                cache_waste_hint: None,
+                            });
                         }
                     }
                 }

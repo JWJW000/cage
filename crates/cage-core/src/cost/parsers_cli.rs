@@ -346,7 +346,10 @@ pub(super) fn read_bounded_line<R: BufRead>(
         None => None,
         Some(false) => Some(false),
         Some(true) => {
-            *out = String::from_utf8_lossy(&raw).into_owned();
+            match std::str::from_utf8(&raw) {
+                Ok(s) => out.push_str(s),
+                Err(_) => out.push_str(&String::from_utf8_lossy(&raw)),
+            }
             Some(true)
         }
     }
@@ -494,11 +497,9 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
         let date = date_cache.date_naive(timestamp);
 
-        let key = msg
-            .id
-            .filter(|s| !s.is_empty())
-            .map(|s| s.into_owned())
-            .unwrap_or_else(|| format!("line-{cur_idx}"));
+        let msg_id_opt = msg.id.filter(|s| !s.is_empty()).map(|s| s.into_owned());
+        let dedup_id = msg_id_opt.as_ref().map(|id| format!("claude:{id}"));
+        let key = msg_id_opt.unwrap_or_else(|| format!("line-{cur_idx}"));
 
         let session_id = obj
             .session_id
@@ -523,7 +524,7 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             cache_write_tokens,
             cache_read_tokens,
             output_tokens,
-            dedup_id: None,
+            dedup_id,
         };
 
         dedup
@@ -659,15 +660,24 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             let tot_cached = total_usage.cached_input_tokens.0.unwrap_or(0);
             let tot_out = total_usage.output_tokens.0.unwrap_or(0);
 
-            if tot_in <= prev_total_in && tot_cached <= prev_total_cached && tot_out <= prev_total_out
+            if tot_in == prev_total_in && tot_cached == prev_total_cached && tot_out == prev_total_out
             {
                 continue;
+            }
+            if tot_in < prev_total_in || tot_out < prev_total_out {
+                prev_total_in = 0;
+                prev_total_cached = 0;
+                prev_total_out = 0;
             }
 
             let d_in_raw = tot_in.saturating_sub(prev_total_in);
             let d_cached = tot_cached.saturating_sub(prev_total_cached);
             let d_out = tot_out.saturating_sub(prev_total_out);
-            let d_non_cached_in = d_in_raw.saturating_sub(d_cached);
+            let d_non_cached_in = if d_in_raw >= d_cached {
+                d_in_raw - d_cached
+            } else {
+                d_in_raw
+            };
 
             prev_total_in = tot_in;
             prev_total_cached = tot_cached;
@@ -1582,13 +1592,34 @@ pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 }
 
 pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> bool {
-    let sql = "SELECT s.id, s.directory, s.model, s.tokens_input, s.tokens_output, s.tokens_cache_read, \
-               s.tokens_cache_write, s.time_updated, s.time_created, \
-               COALESCE((SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'assistant'), 1) AS msg_turns \
-               FROM session_v2 s \
-               WHERE (COALESCE(s.tokens_input,0) + COALESCE(s.tokens_output,0) + \
-                      COALESCE(s.tokens_cache_read,0) + COALESCE(s.tokens_cache_write,0)) > 0";
-    let Some(rows) = run_sqlite_json_checked(db_path, sql) else {
+    let Some(tables) = run_sqlite_json_checked(
+        db_path,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2','session_message','message')",
+    ) else {
+        return false;
+    };
+    let table_names: HashSet<&str> = tables
+        .iter()
+        .filter_map(|r| r.get("name").and_then(|v| v.as_str()))
+        .collect();
+    if !table_names.contains("session_v2") {
+        return true;
+    }
+    let msg_count_expr = if table_names.contains("session_message") {
+        "COALESCE((SELECT COUNT(*) FROM session_message m WHERE m.session_id = s.id AND m.type = 'assistant'), 1)"
+    } else if table_names.contains("message") {
+        "COALESCE((SELECT COUNT(*) FROM message m WHERE m.session_id = s.id AND json_extract(m.data, '$.role') = 'assistant'), 1)"
+    } else {
+        "1"
+    };
+    let sql = format!(
+        "SELECT s.id, s.directory, s.model, s.tokens_input, s.tokens_output, s.tokens_cache_read, \
+         s.tokens_cache_write, s.time_updated, s.time_created, {msg_count_expr} AS msg_turns \
+         FROM session_v2 s \
+         WHERE (COALESCE(s.tokens_input,0) + COALESCE(s.tokens_output,0) + \
+                COALESCE(s.tokens_cache_read,0) + COALESCE(s.tokens_cache_write,0)) > 0"
+    );
+    let Some(rows) = run_sqlite_json_checked(db_path, &sql) else {
         return false;
     };
     for row in rows {
@@ -1622,15 +1653,18 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -
             .and_then(|v| v.as_str())
             .unwrap_or("opencode-session")
             .to_string();
-        let timestamp = parse_any_timestamp_utc(
+        let ts_end = parse_any_timestamp_utc(
             row.get("time_updated").or_else(|| row.get("time_created")),
             db_path,
         );
-        let date = timestamp.with_timezone(&Local).date_naive();
+        let ts_start = row
+            .get("time_created")
+            .map(|v| parse_any_timestamp_utc(Some(v), db_path))
+            .filter(|t| *t <= ts_end)
+            .unwrap_or(ts_end);
+        let span_secs = ts_end.signed_duration_since(ts_start).num_seconds().max(0);
         let (model, raw_model) = split_model_names(&model_raw);
 
-        // Spread cumulative session totals evenly across assistant turns so OpenCode sessions
-        // don't falsely report 1 giant turn with 300k+ context bloat!
         let per_in = input_tokens / msg_turns;
         let rem_in = input_tokens % msg_turns;
         let per_cw = cache_write / msg_turns;
@@ -1641,13 +1675,22 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -
         let rem_out = output % msg_turns;
         for i in 0..msg_turns {
             let last = i + 1 == msg_turns;
+            let turn_ts = if msg_turns <= 1 || last {
+                ts_end
+            } else if span_secs > 0 {
+                let offset = (span_secs * i as i64) / (msg_turns as i64 - 1);
+                ts_start + chrono::Duration::seconds(offset)
+            } else {
+                ts_end - chrono::Duration::seconds((msg_turns - 1 - i) as i64 * 15)
+            };
+            let date = turn_ts.with_timezone(&Local).date_naive();
             out.push(UsageEvent {
                 session_id: session_id.clone(),
                 source: "OpenCode".to_string(),
                 model: model.clone(),
                 raw_model: raw_model.clone(),
                 project: project.clone(),
-                timestamp,
+                timestamp: turn_ts,
                 date,
                 input_tokens: per_in + if last { rem_in } else { 0 },
                 cache_write_tokens: per_cw + if last { rem_cw } else { 0 },

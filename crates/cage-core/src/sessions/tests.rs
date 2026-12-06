@@ -709,3 +709,84 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase19_clean_idle_not_stalled_and_empty_attention_agent_isolated() {
+        let base = std::env::temp_dir().join(format!(
+            "cage-phase19-sessions-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join(".claude/projects/-tmp-idle-app");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let now = Utc::now();
+        let t_old = (now - Duration::seconds(480)).to_rfc3339();
+        let t_new = (now - Duration::seconds(40)).to_rfc3339();
+        fs::write(
+            proj_dir.join("older.jsonl"),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "older-idle",
+                "cwd": "/tmp/idle-app",
+                "timestamp": t_old,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Done cleanly." }] }
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("newer.jsonl"),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "newer-idle",
+                "cwd": "/tmp/idle-app",
+                "timestamp": t_new,
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": "Ready." }] }
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let empty_agent_ev = crate::attention::AttentionEvent {
+            id: "ev-empty".into(),
+            timestamp: now - Duration::seconds(5),
+            agent: "".into(),
+            project: "idle-app".into(),
+            cwd: Some("/tmp/idle-app".into()),
+            event_type: crate::attention::AttentionKind::ApprovalWait,
+            message: "rogue empty agent".into(),
+            acknowledged: false,
+        };
+        let valid_ev = crate::attention::AttentionEvent {
+            id: "ev-valid".into(),
+            timestamp: now - Duration::seconds(3),
+            agent: "Claude Code".into(),
+            project: "idle-app".into(),
+            cwd: Some("/tmp/idle-app".into()),
+            event_type: crate::attention::AttentionKind::ApprovalWait,
+            message: "needs review".into(),
+            acknowledged: false,
+        };
+
+        let rep = scan_live_sessions_in(&base, now, 60, &[], &[empty_agent_ev, valid_ev]);
+        let older = rep
+            .sessions
+            .iter()
+            .find(|s| s.id == "claude:older-idle")
+            .expect("older session");
+        let newer = rep
+            .sessions
+            .iter()
+            .find(|s| s.id == "claude:newer-idle")
+            .expect("newer session");
+        assert_eq!(older.state, "idle", "clean 8-min idle session must stay idle, not stalled");
+        assert_eq!(newer.state, "waiting_approval", "valid attention event must target newest matching session");
+        assert_eq!(newer.attention_message.as_deref(), Some("needs review"));
+
+        let _ = fs::remove_dir_all(&base);
+    }

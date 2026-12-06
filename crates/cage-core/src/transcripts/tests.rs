@@ -704,3 +704,61 @@ fn phase17_transcript_prose_escaping_metadata_redaction_and_zero_cost_streaming(
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase19_codex_replay_downward_reset_and_early_token_count() {
+    let base = std::env::temp_dir().join(format!(
+        "cage-phase19-replay-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let codex_dir = home.join(".codex/sessions/2026/12/06");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let lines = [
+        serde_json::json!({
+            "timestamp": "2026-12-06T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": "cdx-p19", "cwd": "/tmp/cdx-p19" }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-06T10:00:01Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 100 } }
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-06T10:00:05Z",
+            "type": "response_item",
+            "payload": { "type": "message", "role": "assistant", "content": [{ "text": "After reset" }] }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-06T10:00:06Z",
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 40 } }
+            }
+        }),
+    ];
+    fs::write(
+        codex_dir.join("rollout-p19.jsonl"),
+        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let rep = replay_session_transcript_in(&home, &CageConfig::default(), "codex:cdx-p19", true, false, 50)
+        .expect("replay succeeds");
+    assert_eq!(rep.turns.len(), 2, "early token_count before assistant message should synthesize a turn");
+    assert_eq!(rep.turns[0].input_tokens, 600);
+    assert_eq!(rep.turns[0].output_tokens, 100);
+    assert_eq!(rep.turns[1].input_tokens, 200, "post-reset tokens must be counted instead of dropped");
+    assert_eq!(rep.turns[1].output_tokens, 40);
+
+    let _ = fs::remove_dir_all(&base);
+}

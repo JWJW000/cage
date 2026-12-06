@@ -731,7 +731,7 @@ pub(crate) fn load_events_from_scan_with_cache(
         magpie_res,
     ) = std::thread::scope(|s| {
         let h_claude = s.spawn(move || {
-            let mut out = Vec::new();
+            let mut out: Vec<UsageEvent> = Vec::new();
             let mut n = 0usize;
             if let Some(dir) = scan.claude_dir.as_deref() {
                 if let Some(canon_dir) = confined_cost_dir_with_home(scan, canon_home, dir) {
@@ -747,7 +747,32 @@ pub(crate) fn load_events_from_scan_with_cache(
                         }
                     }
                     n = claude_paths.len();
-                    out = maybe_cached_parse_batch(cache, use_cache, &claude_paths, parse_claude_jsonl);
+                    let raw_events =
+                        maybe_cached_parse_batch(cache, use_cache, &claude_paths, parse_claude_jsonl);
+                    let mut by_dedup: HashMap<String, usize> = HashMap::new();
+                    for ev in raw_events {
+                        if let Some(ref did) = ev.dedup_id {
+                            let new_sum = ev
+                                .input_tokens
+                                .saturating_add(ev.cache_write_tokens)
+                                .saturating_add(ev.cache_read_tokens)
+                                .saturating_add(ev.output_tokens);
+                            if let Some(&prev_idx) = by_dedup.get(did) {
+                                let prev = &out[prev_idx];
+                                let old_sum = prev
+                                    .input_tokens
+                                    .saturating_add(prev.cache_write_tokens)
+                                    .saturating_add(prev.cache_read_tokens)
+                                    .saturating_add(prev.output_tokens);
+                                if new_sum > old_sum {
+                                    out[prev_idx] = ev;
+                                }
+                                continue;
+                            }
+                            by_dedup.insert(did.clone(), out.len());
+                        }
+                        out.push(ev);
+                    }
                 }
             }
             (out, n)
@@ -899,17 +924,22 @@ pub(crate) fn load_events_from_scan_with_cache(
         let h_opencode = s.spawn(move || {
             let mut out = Vec::new();
             let mut n = 0usize;
+            let mut db_session_ids: HashSet<String> = HashSet::new();
             if let Some(db_path) = scan.opencode_db.as_deref() {
                 if let Some(canon_db) = confined_cost_sqlite_db_with_home(scan, canon_home, db_path) {
                     n += 1;
                     let wal = PathBuf::from(format!("{}-wal", canon_db.display()));
-                    out.extend(maybe_cached_parse_file_checked(
+                    let db_evs = maybe_cached_parse_file_checked(
                         cache,
                         use_cache,
                         &canon_db,
                         Some(&wal),
                         parse_opencode_sqlite,
-                    ));
+                    );
+                    for ev in &db_evs {
+                        db_session_ids.insert(ev.session_id.clone());
+                    }
+                    out.extend(db_evs);
                 }
             }
             if let Some(dir) = scan.opencode_legacy_dir.as_deref() {
@@ -926,7 +956,13 @@ pub(crate) fn load_events_from_scan_with_cache(
                         }
                     }
                     n += paths.len();
-                    out.extend(maybe_cached_parse_batch(cache, use_cache, &paths, parse_opencode_legacy_json));
+                    let legacy_evs =
+                        maybe_cached_parse_batch(cache, use_cache, &paths, parse_opencode_legacy_json);
+                    for ev in legacy_evs {
+                        if !db_session_ids.contains(&ev.session_id) {
+                            out.push(ev);
+                        }
+                    }
                 }
             }
             (out, n)

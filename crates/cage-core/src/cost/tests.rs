@@ -1320,3 +1320,175 @@ fn phase15_cost_pricing_mini_nano_o3_boundaries_5h_burn_guard_and_future_date_fi
     let rep = aggregate::aggregate_events(&[ev, future_ev], 1, Some(7), &CageConfig::default());
     assert_eq!(rep.total.turns, 1, "future-dated event must be filtered out under days window");
 }
+
+#[test]
+fn phase19_claude_fork_dedup_codex_reset_opencode_schema_and_ide_cached_input() {
+    let base = std::env::temp_dir().join(format!(
+        "cage-phase19-cost-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let claude_dir = base.join(".claude/projects/-tmp-fork");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let ts = Utc::now().to_rfc3339();
+    std::fs::write(
+        claude_dir.join("orig.jsonl"),
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "s-orig",
+                "timestamp": ts,
+                "message": {
+                    "id": "msg_fork_shared_1",
+                    "model": "claude-sonnet-4-5",
+                    "usage": { "input_tokens": 100, "output_tokens": 50 }
+                }
+            })
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        claude_dir.join("forked.jsonl"),
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "s-fork",
+                "timestamp": ts,
+                "message": {
+                    "id": "msg_fork_shared_1",
+                    "model": "claude-sonnet-4-5",
+                    "usage": { "input_tokens": 100, "output_tokens": 90 }
+                }
+            }),
+            serde_json::json!({
+                "type": "assistant",
+                "sessionId": "s-fork",
+                "timestamp": ts,
+                "message": {
+                    "id": "msg_fork_unique_2",
+                    "model": "claude-sonnet-4-5",
+                    "usage": { "input_tokens": 200, "output_tokens": 40 }
+                }
+            })
+        ),
+    )
+    .unwrap();
+
+    let codex_dir = base.join(".codex/sessions/2026/12/06");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    let codex_path = codex_dir.join("rollout-reset.jsonl");
+    let codex_lines = [
+        serde_json::json!({
+            "timestamp": ts,
+            "type": "session_meta",
+            "payload": { "id": "cdx-reset", "cwd": "/tmp/reset-proj" }
+        }),
+        serde_json::json!({
+            "timestamp": ts,
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 200 } }
+            }
+        }),
+        serde_json::json!({
+            "timestamp": ts,
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 300, "cached_input_tokens": 100, "output_tokens": 50 } }
+            }
+        }),
+    ];
+    std::fs::write(
+        &codex_path,
+        codex_lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let opencode_dir = base.join(".local/share/opencode");
+    std::fs::create_dir_all(opencode_dir.join("storage/message")).unwrap();
+    let oc_db = opencode_dir.join("opencode.db");
+    let now_ms = Utc::now().timestamp_millis();
+    let create_sql = format!(
+        "CREATE TABLE session_v2 (id TEXT, directory TEXT, model TEXT, tokens_input INT, tokens_output INT, tokens_cache_read INT, tokens_cache_write INT, time_updated INT, time_created INT);\
+         CREATE TABLE message (id TEXT, session_id TEXT, data TEXT);\
+         INSERT INTO session_v2 VALUES ('oc-sess-1', '/tmp/oc-proj', 'gpt-5', 1000, 200, 0, 0, {}, {});\
+         INSERT INTO message VALUES ('m1', 'oc-sess-1', '{{\"role\":\"assistant\"}}');\
+         INSERT INTO message VALUES ('m2', 'oc-sess-1', '{{\"role\":\"assistant\"}}');",
+        now_ms,
+        now_ms - 60_000
+    );
+    let status = std::process::Command::new("sqlite3")
+        .arg(&oc_db)
+        .arg(&create_sql)
+        .status()
+        .expect("sqlite3 must exist on host");
+    assert!(status.success());
+    std::fs::write(
+        opencode_dir.join("storage/message/dup.json"),
+        serde_json::json!({
+            "role": "assistant",
+            "sessionID": "oc-sess-1",
+            "modelID": "gpt-5",
+            "tokens": { "input": 1000, "output": 200 }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let report = collect_cost_report_in(&base, &CageConfig::default(), &[], Some(30));
+    let claude_src = report
+        .by_source
+        .iter()
+        .find(|s| s.source == "Claude Code")
+        .expect("claude source");
+    assert_eq!(claude_src.usage.turns, 2, "forked Claude message id must be deduplicated across files");
+    assert_eq!(claude_src.usage.output_tokens, 130, "must keep higher-token copy (90) + unique (40)");
+
+    let codex_src = report
+        .by_source
+        .iter()
+        .find(|s| s.source == "Codex CLI")
+        .expect("codex source");
+    assert_eq!(codex_src.usage.turns, 2, "downward Codex counter reset must count post-reset turn");
+    assert_eq!(codex_src.usage.input_tokens, 800, "uncached input: (1000-400) + (300-100)");
+    assert_eq!(codex_src.usage.output_tokens, 250);
+
+    let oc_src = report
+        .by_source
+        .iter()
+        .find(|s| s.source == "OpenCode")
+        .expect("opencode source");
+    assert_eq!(oc_src.usage.turns, 2, "OpenCode message table should yield 2 spaced turns without legacy double-count");
+    assert_eq!(oc_src.usage.input_tokens, 1000);
+
+    let cursor_jsonl = base.join("cursor-usage.jsonl");
+    std::fs::write(
+        &cursor_jsonl,
+        format!(
+            "{}\n{}\n",
+            serde_json::json!({
+                "model": "gpt-5",
+                "tokenCount": { "inputTokens": 1000, "cachedInputTokens": 800, "outputTokens": 100 }
+            }),
+            serde_json::json!({
+                "model": "claude-sonnet-4-5",
+                "tokenCount": { "inputTokens": 200, "cacheReadTokens": 800, "outputTokens": 100 }
+            })
+        ),
+    )
+    .unwrap();
+    let mut ide_evs = Vec::new();
+    parsers_ide::parse_cursor_jsonl(&cursor_jsonl, &mut ide_evs);
+    assert_eq!(ide_evs.len(), 2);
+    assert_eq!(ide_evs[0].input_tokens, 200, "inclusive OpenAI cachedInputTokens without total must subtract cache_read");
+    assert_eq!(ide_evs[1].input_tokens, 200, "Anthropic exclusive cacheReadTokens without total must keep raw_in");
+
+    let _ = std::fs::remove_dir_all(&base);
+}

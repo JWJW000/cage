@@ -770,3 +770,53 @@ fn phase14_trace_relay_isolation_tdd_no_false_positive_and_tail_rotation() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase19_ping_pong_dedup_precedence_and_bounded_multimb_sanitize_excerpt() {
+    let now = Utc::now();
+    let mut events = Vec::new();
+    for cycle in 0..8 {
+        let base_sec = (7 - cycle) * 4;
+        events.push(ToolTraceEvent {
+            timestamp: now - ChronoDuration::seconds(base_sec),
+            source: "hook".into(),
+            agent: "Claude Code".into(),
+            server: "local".into(),
+            tool: "Bash".into(),
+            status: "error".into(),
+            latency_ms: 5,
+            response_tokens_est: 10,
+            args_fingerprint: format!("fp-bash-{cycle}"),
+            excerpt: "failed".into(),
+            cwd: Some("/tmp/pp-dedup".into()),
+        });
+        events.push(ToolTraceEvent {
+            timestamp: now - ChronoDuration::seconds(base_sec + 2),
+            source: "hook".into(),
+            agent: "Claude Code".into(),
+            server: "local".into(),
+            tool: "Edit".into(),
+            status: "ok".into(),
+            latency_ms: 5,
+            response_tokens_est: 10,
+            args_fingerprint: format!("fp-edit-{cycle}"),
+            excerpt: "edited".into(),
+            cwd: Some("/tmp/pp-dedup".into()),
+        });
+    }
+    let alerts = detect_loop_alerts(&events, 300);
+    let pp_count = alerts.iter().filter(|a| a.kind == "ping_pong_cycle").count();
+    assert_eq!(pp_count, 1, "seen_pp must deduplicate active_error_oscillation runs too");
+
+    let secret = format!("{}AbCdEfGhIjKlMnOpQrStUvWxYz1234", "sk-proj-");
+    let huge = format!("token={secret} {}", "x".repeat(4 * 1024 * 1024));
+    let start = std::time::Instant::now();
+    let cleaned = sanitize_excerpt(&huge, 120);
+    assert!(
+        start.elapsed().as_millis() < 500,
+        "sanitize_excerpt on 4 MiB string must stay bounded O(1), took {:?}",
+        start.elapsed()
+    );
+    assert!(!cleaned.contains("AbCdEfGhIjKlMnOpQrStUvWxYz1234"));
+    assert!(cleaned.ends_with('…'));
+}

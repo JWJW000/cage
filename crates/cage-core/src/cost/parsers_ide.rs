@@ -42,6 +42,40 @@ fn value_as_json_object(v: Option<&Value>) -> Option<serde_json::Map<String, Val
     }
 }
 
+fn normalize_ide_input_tokens(
+    raw_in: u64,
+    cache_read: u64,
+    cache_write: u64,
+    output: u64,
+    total: u64,
+    explicit_inclusive_cache_key: bool,
+    model_hint: &str,
+) -> u64 {
+    if total > 0 {
+        return normalize_non_cached_input(raw_in, cache_read, cache_write, output, total);
+    }
+    if cache_read == 0 || raw_in < cache_read {
+        return raw_in;
+    }
+    let lc = model_hint.to_ascii_lowercase();
+    let is_inclusive_family = explicit_inclusive_cache_key
+        || (cache_write == 0
+            && (lc.contains("gpt")
+                || lc.contains("codex")
+                || lc.contains("gemini")
+                || lc.starts_with("o1")
+                || lc.starts_with("o3")
+                || lc.starts_with("o4")
+                || lc.contains("/o1")
+                || lc.contains("/o3")
+                || lc.contains("/o4")));
+    if is_inclusive_family {
+        raw_in.saturating_sub(cache_read)
+    } else {
+        raw_in
+    }
+}
+
 pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> bool {
     let Some(table_rows) = run_sqlite_json_checked(
         db_path,
@@ -50,6 +84,40 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
         return false;
     };
     if table_rows.is_empty() {
+        return true;
+    }
+
+    let bub_sql = "SELECT key, \
+        json_extract(CAST(value AS TEXT), '$.type') AS btype, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.tokenCount'), \
+            json_extract(CAST(value AS TEXT), '$.usage'), \
+            json_extract(CAST(value AS TEXT), '$.usageData')\
+        ) AS tokens_json, \
+        json_extract(CAST(value AS TEXT), '$.bubbleId') AS bid, \
+        json_extract(CAST(value AS TEXT), '$.composerId') AS cid, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.cwd'), \
+            json_extract(CAST(value AS TEXT), '$.workspaceUri')\
+        ) AS proj, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.modelName'), \
+            json_extract(CAST(value AS TEXT), '$.modelInfo.modelName'), \
+            json_extract(CAST(value AS TEXT), '$.model')\
+        ) AS model, \
+        COALESCE(\
+            json_extract(CAST(value AS TEXT), '$.createdAt'), \
+            json_extract(CAST(value AS TEXT), '$.timestamp'), \
+            json_extract(CAST(value AS TEXT), '$.unixMs')\
+        ) AS ts \
+        FROM cursorDiskKV \
+        WHERE key LIKE 'bubbleId:%' \
+          AND (instr(CAST(value AS TEXT), 'tokenCount') > 0 OR instr(CAST(value AS TEXT), 'usage') > 0) \
+          AND json_valid(CAST(value AS TEXT))";
+    let Some(bub_rows) = run_sqlite_json_checked(db_path, bub_sql) else {
+        return false;
+    };
+    if bub_rows.is_empty() {
         return true;
     }
 
@@ -88,36 +156,6 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
     }
 
     let mut seen_bubbles: HashSet<String> = HashSet::new();
-    let bub_sql = "SELECT key, \
-        json_extract(CAST(value AS TEXT), '$.type') AS btype, \
-        COALESCE(\
-            json_extract(CAST(value AS TEXT), '$.tokenCount'), \
-            json_extract(CAST(value AS TEXT), '$.usage'), \
-            json_extract(CAST(value AS TEXT), '$.usageData')\
-        ) AS tokens_json, \
-        json_extract(CAST(value AS TEXT), '$.bubbleId') AS bid, \
-        json_extract(CAST(value AS TEXT), '$.composerId') AS cid, \
-        COALESCE(\
-            json_extract(CAST(value AS TEXT), '$.cwd'), \
-            json_extract(CAST(value AS TEXT), '$.workspaceUri')\
-        ) AS proj, \
-        COALESCE(\
-            json_extract(CAST(value AS TEXT), '$.modelName'), \
-            json_extract(CAST(value AS TEXT), '$.modelInfo.modelName'), \
-            json_extract(CAST(value AS TEXT), '$.model')\
-        ) AS model, \
-        COALESCE(\
-            json_extract(CAST(value AS TEXT), '$.createdAt'), \
-            json_extract(CAST(value AS TEXT), '$.timestamp'), \
-            json_extract(CAST(value AS TEXT), '$.unixMs')\
-        ) AS ts \
-        FROM cursorDiskKV \
-        WHERE key LIKE 'bubbleId:%' \
-          AND (instr(CAST(value AS TEXT), 'tokenCount') > 0 OR instr(CAST(value AS TEXT), 'usage') > 0) \
-          AND json_valid(CAST(value AS TEXT))";
-    let Some(bub_rows) = run_sqlite_json_checked(db_path, bub_sql) else {
-        return false;
-    };
     for row in bub_rows {
         let key = row.get("key").and_then(|v| v.as_str()).unwrap_or("");
         if row.get("btype").and_then(|v| v.as_i64()) == Some(1) {
@@ -139,10 +177,15 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
             .or_else(|| tokens.get("completionTokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let explicit_inclusive_cache = tokens.contains_key("cachedInputTokens")
+            || tokens.contains_key("cached_input_tokens")
+            || tokens.contains_key("cached_tokens");
         let cache_read = tokens
             .get("cacheReadTokens")
             .or_else(|| tokens.get("cache_read_tokens"))
             .or_else(|| tokens.get("cachedInputTokens"))
+            .or_else(|| tokens.get("cached_input_tokens"))
+            .or_else(|| tokens.get("cached_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let cache_write = tokens
@@ -156,11 +199,21 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
 
-        let input_tokens = if total > 0 {
-            normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
-        } else {
-            raw_in
-        };
+        let (model, raw_model) = row
+            .get("model")
+            .and_then(|v| v.as_str())
+            .map(split_model_names)
+            .unwrap_or_else(|| ("unknown".to_string(), None));
+
+        let input_tokens = normalize_ide_input_tokens(
+            raw_in,
+            cache_read,
+            cache_write,
+            output,
+            total,
+            explicit_inclusive_cache,
+            &model,
+        );
         if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
             continue;
         }
@@ -200,12 +253,6 @@ pub(super) fn parse_cursor_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> 
                     .and_then(strip_file_uri_project)
             })
             .unwrap_or_else(|| "Cursor".to_string());
-
-        let (model, raw_model) = row
-            .get("model")
-            .and_then(|v| v.as_str())
-            .map(split_model_names)
-            .unwrap_or_else(|| ("unknown".to_string(), None));
 
         let timestamp = parse_any_timestamp_utc(row.get("ts"), db_path);
         let date = timestamp.with_timezone(&Local).date_naive();
@@ -260,9 +307,15 @@ pub(super) fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .or_else(|| tokens.get("output_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let explicit_inclusive_cache = tokens.get("cachedInputTokens").is_some()
+            || tokens.get("cached_input_tokens").is_some()
+            || tokens.get("cached_tokens").is_some();
         let cache_read = tokens
             .get("cacheReadTokens")
             .or_else(|| tokens.get("cache_read_tokens"))
+            .or_else(|| tokens.get("cachedInputTokens"))
+            .or_else(|| tokens.get("cached_input_tokens"))
+            .or_else(|| tokens.get("cached_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         let cache_write = tokens
@@ -275,20 +328,24 @@ pub(super) fn parse_cursor_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             .or_else(|| tokens.get("total_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        let input_tokens = if total > 0 {
-            normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
-        } else {
-            raw_in
-        };
-        if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
-            continue;
-        }
         let (model, raw_model) = obj
             .get("model")
             .or_else(|| obj.get("modelName"))
             .and_then(|v| v.as_str())
             .map(split_model_names)
             .unwrap_or_else(|| ("unknown".to_string(), None));
+        let input_tokens = normalize_ide_input_tokens(
+            raw_in,
+            cache_read,
+            cache_write,
+            output,
+            total,
+            explicit_inclusive_cache,
+            &model,
+        );
+        if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
+            continue;
+        }
         let project = obj
             .get("cwd")
             .or_else(|| obj.get("project"))
@@ -364,10 +421,15 @@ pub(super) fn parse_antigravity_record_into(
         .or_else(|| tokens.get("output"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let explicit_inclusive_cache = tokens.get("cachedInputTokens").is_some()
+        || tokens.get("cached_input_tokens").is_some()
+        || tokens.get("cached_tokens").is_some();
     let cache_read = tokens
         .get("cache_read_tokens")
         .or_else(|| tokens.get("cacheReadTokens"))
         .or_else(|| tokens.get("cacheRead"))
+        .or_else(|| tokens.get("cachedInputTokens"))
+        .or_else(|| tokens.get("cached_input_tokens"))
         .or_else(|| tokens.get("cached_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
@@ -382,15 +444,6 @@ pub(super) fn parse_antigravity_record_into(
         .or_else(|| tokens.get("totalTokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
-
-    let input_tokens = if total > 0 {
-        normalize_non_cached_input(raw_in, cache_read, cache_write, output, total)
-    } else {
-        raw_in
-    };
-    if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
-        return;
-    }
 
     let cid = obj
         .get("conversation_id")
@@ -409,6 +462,19 @@ pub(super) fn parse_antigravity_record_into(
         .map(split_model_names)
         .or_else(|| meta.and_then(|m| m.model_hint.as_deref()).map(split_model_names))
         .unwrap_or_else(|| ("unknown".to_string(), None));
+
+    let input_tokens = normalize_ide_input_tokens(
+        raw_in,
+        cache_read,
+        cache_write,
+        output,
+        total,
+        explicit_inclusive_cache,
+        &model,
+    );
+    if input_tokens == 0 && cache_write == 0 && cache_read == 0 && output == 0 {
+        return;
+    }
 
     let project = obj
         .get("project")

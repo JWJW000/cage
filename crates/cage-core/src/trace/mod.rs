@@ -106,14 +106,22 @@ pub(super) fn coalesce_split_quotes_for_dlp(raw: &str) -> String {
 }
 
 pub(super) fn sanitize_excerpt(raw: &str, max_chars: usize) -> String {
-    // Normalize escaped newlines/CRLF and adjacent shell quote boundaries BEFORE DLP redaction
-    // so CRLF PEM private key bodies and `'sk-proj-'"..."` split-quote tokens are fully redacted.
-    let coalesced = coalesce_split_quotes_for_dlp(raw);
+    let scan_cap = max_chars.saturating_mul(24).clamp(4096, 8192);
+    let bounded = if raw.len() > scan_cap {
+        let mut end = scan_cap;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        &raw[..end]
+    } else {
+        raw
+    };
+    let coalesced = coalesce_split_quotes_for_dlp(bounded);
     let red_coalesced = crate::guard::redact_secrets_in_text(&coalesced);
     let red = crate::guard::redact_secrets_in_text(&coalesce_split_quotes_for_dlp(&red_coalesced));
     let collapsed = red.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = collapsed.chars().take(max_chars).collect();
-    if collapsed.chars().count() > max_chars {
+    if collapsed.chars().count() > max_chars || bounded.len() < raw.len() {
         out.push('…');
     }
     out

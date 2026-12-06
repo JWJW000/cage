@@ -207,7 +207,7 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                 let max_fp_b = fp_counts_b.values().copied().max().unwrap_or(0);
                 let active_error_oscillation = run_len >= 6 && run_errors >= 2 && last_two_has_error;
                 let identical_args_oscillation = run_len >= 8 && max_fp_a >= 3 && max_fp_b >= 3;
-                if active_error_oscillation || identical_args_oscillation
+                if (active_error_oscillation || identical_args_oscillation)
                     && seen_pp.insert((a.0.clone(), a.1.clone(), b.0.clone(), b.1.clone()))
                 {
                     alerts.push(LoopAlert {

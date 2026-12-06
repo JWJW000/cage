@@ -94,10 +94,31 @@ pub fn scan_live_sessions_cached(max_age_mins: u64, ttl: Duration) -> LiveSessio
     let cached = LIVE_SESSIONS_REPORT_CACHE.get_or_load(ttl, false, || {
         (clamped, scan_live_sessions_fresh(clamped))
     });
-    if cached.0 != clamped {
+    if cached.0 < clamped {
         return scan_live_sessions(clamped);
     }
-    cached.1.clone()
+    if cached.0 == clamped {
+        return cached.1.clone();
+    }
+    let max_idle_secs = clamped.saturating_mul(60);
+    let sessions: Vec<LiveAgentSession> = cached
+        .1
+        .sessions
+        .iter()
+        .filter(|s| s.pid.is_some() || s.state == "waiting_approval" || s.idle_secs <= max_idle_secs)
+        .cloned()
+        .collect();
+    let waiting_count = sessions.iter().filter(|s| s.state == "waiting_approval").count();
+    let working_count = sessions.iter().filter(|s| s.state == "working").count();
+    let stalled_count = sessions.iter().filter(|s| s.state == "stalled").count();
+    LiveSessionsReport {
+        generated_at: cached.1.generated_at,
+        working_count,
+        waiting_count,
+        stalled_count,
+        total_count: sessions.len(),
+        sessions,
+    }
 }
 
 fn collect_file_sessions(
@@ -185,9 +206,6 @@ fn assemble_live_sessions(
             s.pid = Some(p.pid);
             s.memory_bytes = p.memory_bytes;
             matched_proc_pids.insert(p.pid, true);
-            if s.state == "idle" && s.idle_secs > 360 {
-                s.state = "stalled".into();
-            }
         }
     }
 
@@ -237,12 +255,14 @@ fn assemble_live_sessions(
         let ev_agent = ev.agent.to_ascii_lowercase();
         let ev_cwd = ev.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
         let ev_key = ev_cwd.and_then(build_match_path_key);
-        let mut matched = false;
-        for (idx, s) in sessions.iter_mut().enumerate() {
-            let agent_ok = ev_agent.contains(&s.agent_id) || s.agent_id.contains(&ev_agent);
+        let mut best_idx: Option<usize> = None;
+        for (idx, s) in sessions.iter().enumerate() {
+            let agent_ok = !ev_agent.is_empty()
+                && (ev_agent.contains(&s.agent_id) || s.agent_id.contains(&ev_agent));
             let proj_ok = if ev_cwd.is_some() {
                 if s.project_path != "unknown" {
-                    ev_key.is_some() && session_keys.get(idx).and_then(|k| k.as_ref()) == ev_key.as_ref()
+                    ev_key.is_some()
+                        && session_keys.get(idx).and_then(|k| k.as_ref()) == ev_key.as_ref()
                 } else {
                     s.project_name.eq_ignore_ascii_case(&ev.project)
                 }
@@ -250,14 +270,28 @@ fn assemble_live_sessions(
                 s.project_name.eq_ignore_ascii_case(&ev.project)
             };
             if agent_ok && proj_ok {
-                if alerted_session_idxs.insert(idx) {
-                    s.state = "waiting_approval".into();
-                    s.attention_message = Some(ev.message.clone());
+                let better = match best_idx {
+                    None => true,
+                    Some(prev_i) => {
+                        let prev = &sessions[prev_i];
+                        (s.pid.is_some(), &s.last_activity_at)
+                            > (prev.pid.is_some(), &prev.last_activity_at)
+                    }
+                };
+                if better {
+                    best_idx = Some(idx);
                 }
-                matched = true;
-                break;
             }
         }
+        let matched = if let Some(idx) = best_idx {
+            if alerted_session_idxs.insert(idx) {
+                sessions[idx].state = "waiting_approval".into();
+                sessions[idx].attention_message = Some(ev.message.clone());
+            }
+            true
+        } else {
+            false
+        };
         if !matched {
             let cwd = ev.cwd.clone().unwrap_or_else(|| ev.project.clone());
             let idle_secs = now

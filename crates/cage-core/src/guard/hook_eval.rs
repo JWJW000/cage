@@ -474,23 +474,30 @@ pub(super) fn evaluate_hook_rules_core(
 
             let mut dlp_cached: Option<(GuardVerdict, String)> = None;
             if mcp_verdict.is_none() && !candidates.is_empty() {
-                let repo_rules: &[String] = repo_policy
-                    .as_ref()
-                    .map(|(_, s, _)| s.mcp_tool_rules.as_slice())
-                    .unwrap_or(&[]);
-                if !cfg.mcp_tool_rules.is_empty() || !repo_rules.is_empty() {
+                let repo_spec = repo_policy.as_ref().map(|(_, s, _)| s);
+                if !cfg.mcp_tool_rules.is_empty()
+                    || repo_spec.is_some_and(|s| s.has_mcp_tool_rules())
+                {
                     let mut strictest: Option<(
                         crate::policy::McpToolRuleMatch,
                         String,
                     )> = None;
                     for (srv, tool_opt) in &candidates {
                         let tool_label = tool_opt.as_deref().unwrap_or(eff);
-                        let m = crate::policy::evaluate_mcp_tool_rule(
-                            srv,
-                            tool_label,
-                            &cfg.mcp_tool_rules,
-                            repo_rules,
-                        );
+                        let m = match repo_spec {
+                            Some(spec) => crate::policy::evaluate_mcp_tool_rule_for_spec(
+                                srv,
+                                tool_label,
+                                &cfg.mcp_tool_rules,
+                                spec,
+                            ),
+                            None => crate::policy::evaluate_mcp_tool_rule(
+                                srv,
+                                tool_label,
+                                &cfg.mcp_tool_rules,
+                                &[],
+                            ),
+                        };
                         let target = format!("{srv}::{tool_label}");
                         let replace = match &strictest {
                             None => true,

@@ -378,3 +378,37 @@ use std::collections::HashSet;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn render_diff_impact_markdown_escapes_html_markdown_and_redacts_secrets() {
+        let fake_tok = ["ghp", "_", "1234567890abcdefghijklmnopqrstuvwxyzABCD"].concat();
+        let report = GitDiffImpactReport {
+            project_path: "/tmp/demo".into(),
+            base_ref: "main` <script>alert(1)</script>".into(),
+            changed_files: vec![ChangedFileImpact {
+                path: "src/a`|b\n## injected.rs".into(),
+                git_status: "M".into(),
+                community_label: "src".into(),
+                is_god_node: false,
+                direct_dependents_count: 1,
+            }],
+            direct_dependents: vec![],
+            transitive_dependents: vec![],
+            affected_communities: vec![],
+            total_blast_radius: 1,
+            god_nodes_touched: 0,
+            overall_risk_level: "low".into(),
+            risk_summary: format!("leaked {fake_tok} <img src=x onerror=1>"),
+            related_facts: vec![],
+            stale_doc_hints: vec![DocGapHint {
+                doc_path: "AGENTS.md".into(),
+                reason: "line1\n<script>bad()</script>".into(),
+            }],
+        };
+        let md = render_diff_impact_markdown(&report);
+        assert!(!md.contains(&fake_tok), "secret must be redacted in diff impact markdown");
+        assert!(!md.contains("` <script>"), "backtick in base_ref must not break out of inline code");
+        assert!(!md.contains("<script>bad()"), "raw HTML script tag in prose must be escaped");
+        assert!(!md.contains("<img "), "raw HTML img tag in prose must be escaped");
+        assert!(!md.contains("\n## injected.rs"), "newlines in file path must not inject headings");
+    }

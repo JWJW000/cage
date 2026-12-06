@@ -2,6 +2,33 @@ use super::GitDiffImpactReport;
 use crate::guard::redact_secrets_in_text;
 use crate::memory::{MemoryFact, ProjectMemoryDetail};
 
+fn md_code(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '`' => out.push('\''),
+            '|' => out.push_str("\\|"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn md_prose(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '|' => out.push_str("\\|"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 /// Render a `GitDiffImpactReport` as a clean Markdown summary suitable for PR comments or CI logs.
 pub fn render_diff_impact_markdown(report: &GitDiffImpactReport) -> String {
     let shown_deps = report.direct_dependents.len() + report.transitive_dependents.len();
@@ -12,9 +39,9 @@ pub fn render_diff_impact_markdown(report: &GitDiffImpactReport) -> String {
     };
     let mut md = format!(
         "### Cage Git 改动爆炸半径体检 · `{}`\n\n- 风险等级：**{}** · {}\n- 改动文件：**{}** · 触及核心枢纽：**{}** · 波及范围：**{}**（直接 {} · 传递 {}{trunc_note}）\n",
-        report.base_ref,
-        report.overall_risk_level.to_ascii_uppercase(),
-        report.risk_summary,
+        md_code(&report.base_ref),
+        md_prose(&report.overall_risk_level.to_ascii_uppercase()),
+        md_prose(&report.risk_summary),
         report.changed_files.len(),
         report.god_nodes_touched,
         report.total_blast_radius,
@@ -27,23 +54,29 @@ pub fn render_diff_impact_markdown(report: &GitDiffImpactReport) -> String {
             let hub = if cf.is_god_node { " · 核心枢纽" } else { "" };
             md.push_str(&format!(
                 "- `[{}]` `{}` (直接依赖 {}){hub}\n",
-                cf.git_status, cf.path, cf.direct_dependents_count
+                md_code(&cf.git_status),
+                md_code(&cf.path),
+                cf.direct_dependents_count
             ));
         }
     }
     if !report.direct_dependents.is_empty() {
         md.push_str("\n#### 1 跳直接波及文件\n");
         for d in report.direct_dependents.iter().take(15) {
-            md.push_str(&format!("- `{}`\n", d.path));
+            md.push_str(&format!("- `{}`\n", md_code(&d.path)));
         }
     }
     if !report.stale_doc_hints.is_empty() {
         md.push_str("\n#### 文档与记忆同步提示\n");
         for h in &report.stale_doc_hints {
-            md.push_str(&format!("- `{}` · {}\n", h.doc_path, h.reason));
+            md.push_str(&format!(
+                "- `{}` · {}\n",
+                md_code(&h.doc_path),
+                md_prose(&h.reason)
+            ));
         }
     }
-    md
+    redact_secrets_in_text(&md)
 }
 
 /// Render a Graphify-inspired `GRAPH_REPORT.md` snapshot usable by both humans and coding agents.
@@ -59,10 +92,10 @@ pub(crate) fn render_graph_report_markdown_for_qa(detail: &ProjectMemoryDetail) 
 
 fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drift: bool) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# {} · 项目知识图谱报告\n\n", detail.summary.name));
+    out.push_str(&format!("# {} · 项目知识图谱报告\n\n", md_prose(&detail.summary.name)));
     out.push_str(&format!(
         "- 仓库路径：`{}`\n- 可信度评分：**{} / 100**（已核验 {} · 疑似幻觉 {} · 冲突 {} · 疑似过期 {}）\n",
-        detail.summary.path,
+        md_code(&detail.summary.path),
         detail.summary.trust_score,
         detail.summary.verified_count,
         detail.summary.hallucinated_count,
@@ -70,13 +103,17 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
         detail.summary.stale_count,
     ));
     if !detail.truth_anchor.tech_stack.is_empty() {
-        out.push_str(&format!(
-            "- 技术栈：{}\n",
-            detail.truth_anchor.tech_stack.join(" / ")
-        ));
+        let stack = detail
+            .truth_anchor
+            .tech_stack
+            .iter()
+            .map(|s| md_prose(s))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        out.push_str(&format!("- 技术栈：{stack}\n"));
     }
     if let Some(ref pm) = detail.truth_anchor.package_manager {
-        out.push_str(&format!("- 包管理器：`{pm}`\n"));
+        out.push_str(&format!("- 包管理器：`{}`\n", md_code(pm)));
     }
 
     if let Some(ref arch) = detail.architecture {
@@ -99,11 +136,21 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
                 let syms = if g.symbols.is_empty() {
                     "—".to_string()
                 } else {
-                    g.symbols.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                    g.symbols
+                        .iter()
+                        .take(4)
+                        .map(|s| md_code(s))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
                 out.push_str(&format!(
                     "| `{}` | `{}` | {} | {} | {} | `{}` |\n",
-                    g.path, g.community_label, g.in_degree, g.out_degree, g.doc_mentions, syms
+                    md_code(&g.path),
+                    md_code(&g.community_label),
+                    g.in_degree,
+                    g.out_degree,
+                    g.doc_mentions,
+                    syms
                 ));
             }
             out.push('\n');
@@ -114,7 +161,9 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
             for g in &arch.undocumented_hubs {
                 out.push_str(&format!(
                     "- `{}`（所属 `{}`，被 {} 个模块依赖，但当前记忆文档零提及）\n",
-                    g.path, g.community_label, g.in_degree
+                    md_code(&g.path),
+                    md_code(&g.community_label),
+                    g.in_degree
                 ));
             }
             out.push('\n');
@@ -129,12 +178,17 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
                     .top_files
                     .iter()
                     .take(3)
-                    .map(|f| format!("`{f}`"))
+                    .map(|f| format!("`{}`", md_code(f)))
                     .collect::<Vec<_>>()
                     .join(", ");
                 out.push_str(&format!(
                     "| `{}` | {} | {} | {}% | {} | {} |\n",
-                    c.label, c.file_count, c.symbol_count, c.cohesion, c.doc_fact_count, topf
+                    md_code(&c.label),
+                    c.file_count,
+                    c.symbol_count,
+                    c.cohesion,
+                    c.doc_fact_count,
+                    topf
                 ));
             }
             out.push('\n');
@@ -145,7 +199,11 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
             for b in &arch.cross_bridges {
                 out.push_str(&format!(
                     "- `{}` (`{}`) → `{}` (`{}`) `[{}]`\n",
-                    b.from_file, b.from_community, b.to_file, b.to_community, b.confidence
+                    md_code(&b.from_file),
+                    md_code(&b.from_community),
+                    md_code(&b.to_file),
+                    md_code(&b.to_community),
+                    md_code(&b.confidence)
                 ));
             }
             out.push('\n');
@@ -156,10 +214,10 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
             for r in arch.inline_rationales.iter().take(16) {
                 out.push_str(&format!(
                     "- `[{}]` `{}` L{}：{}\n",
-                    r.tag,
-                    r.path,
+                    md_code(&r.tag),
+                    md_code(&r.path),
                     r.line_number,
-                    redact_secrets_in_text(&r.text)
+                    md_prose(&redact_secrets_in_text(&r.text))
                 ));
             }
             out.push('\n');
@@ -178,9 +236,9 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
             let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
             out.push_str(&format!(
                 "- **[{}]** {}（`{}{}`）\n",
-                f.confidence,
-                redact_secrets_in_text(&f.title),
-                f.source_label,
+                md_prose(&f.confidence),
+                md_prose(&redact_secrets_in_text(&f.title)),
+                md_code(&f.source_label),
                 ln
             ));
         }
@@ -199,10 +257,10 @@ fn render_graph_report_markdown_inner(detail: &ProjectMemoryDetail, include_drif
                 let ln = f.line_number.map(|l| format!(":L{l}")).unwrap_or_default();
                 out.push_str(&format!(
                     "- **[{}]** `{}{}` — {}\n",
-                    f.status,
-                    f.source_label,
+                    md_prose(&f.status),
+                    md_code(&f.source_label),
                     ln,
-                    redact_secrets_in_text(&f.evidence)
+                    md_prose(&redact_secrets_in_text(&f.evidence))
                 ));
             }
             out.push('\n');

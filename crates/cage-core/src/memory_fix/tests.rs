@@ -748,7 +748,31 @@ fn phase13_project_confinement_blocks_global_claude_and_allows_project_claude_me
             ),
             "project-scoped edit must not be allowed to write global ~/.agents/AGENTS.md"
         );
+        let claude_root = home.join(".claude");
+        if claude_root.is_dir() {
+            assert!(
+                matches!(
+                    ensure_repo_relative_memory_path_confined(&claude_root, "CLAUDE.md"),
+                    Err(CageError::SafetyBlocked(_))
+                ),
+                "~/.claude must be rejected as a project root"
+            );
+        }
     }
+
+    // Broad shared roots (`/tmp`, `/Users`, temp_dir) and newline-injected rel paths must be rejected
+    assert!(matches!(
+        ensure_repo_relative_memory_path_confined(Path::new("/tmp"), "AGENTS.md"),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    assert!(matches!(
+        ensure_repo_relative_memory_path_confined(&std::env::temp_dir(), "AGENTS.md"),
+        Err(CageError::SafetyBlocked(_))
+    ));
+    assert!(matches!(
+        ensure_repo_relative_memory_path_confined(&repo, "docs\nAGENTS.md"),
+        Err(CageError::SafetyBlocked(_))
+    ));
 
     let _ = fs::remove_dir_all(&base);
 }

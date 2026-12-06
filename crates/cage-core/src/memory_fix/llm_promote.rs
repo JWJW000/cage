@@ -448,78 +448,95 @@ pub(super) fn promote_memory_to_doc_in(
         ));
     }
 
-    let existing = read_confined_text_capped(&target, 2 * 1024 * 1024)?.unwrap_or_default();
+    let hist_path = undo::history_file_in(bak_dir);
+    let res = with_state_file_lock(&hist_path, || {
+        let pre_raw = read_confined_text_capped(&target, 2 * 1024 * 1024)?;
+        let existing = pre_raw.as_deref().unwrap_or("");
 
-    // Idempotency guard: prevent duplicate bullets when promoting/approving an already-present rule.
-    let norm_new: String = bullet_line
-        .trim_start_matches(['-', '*', ' '])
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    if !norm_new.is_empty()
-        && existing.lines().any(|l| {
-            let nl: String = l
-                .trim()
-                .trim_start_matches(['-', '*', '>', ' '])
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .flat_map(|c| c.to_lowercase())
-                .collect();
-            nl == norm_new
-        })
-    {
-        return Ok(MemoryMutationResult {
+        // Idempotency guard: prevent duplicate bullets when promoting/approving an already-present rule.
+        let norm_new: String = bullet_line
+            .trim_start_matches(['-', '*', ' '])
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        if !norm_new.is_empty()
+            && existing.lines().any(|l| {
+                let nl: String = l
+                    .trim()
+                    .trim_start_matches(['-', '*', '>', ' '])
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                nl == norm_new
+            })
+        {
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run,
+                undo_id: None,
+                changed_files: Vec::new(),
+                diffs: Vec::new(),
+                message: format!("{clean_rel} 已包含相同记忆条目，无需重复写入"),
+            });
+        }
+
+        let heading = "## 项目关键记忆";
+        let (next_content, inserted_line_num) =
+            insert_bullet_into_memory_section(existing, heading, &bullet_line);
+
+        let diff = MemoryLineDiff {
+            path: target.display().to_string(),
+            label: clean_rel.to_string(),
+            line_number: inserted_line_num,
+            old_line: String::new(),
+            new_line: bullet_line.clone(),
+        };
+
+        if dry_run {
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run: true,
+                undo_id: None,
+                changed_files: vec![target.display().to_string()],
+                diffs: vec![diff],
+                message: format!("预览：将写入 {clean_rel}"),
+            });
+        }
+
+        let mut bak_rec =
+            undo::create_file_backup_from_content(bak_dir, &target, 0, pre_raw.as_deref())?;
+        if let Err(err) = atomic_write_text(&target, &next_content) {
+            undo::rollback_staged_writes_and_cleanup(&[], Some(&bak_rec));
+            return Err(err);
+        }
+        bak_rec.post_sha256 = Some(sha256_text(&next_content));
+        let summary = format!("沉淀关键记忆至 {clean_rel}");
+        let undo_id = undo::record_undo_entry_unlocked_in(
+            bak_dir,
+            project_path,
+            "promote",
+            summary,
+            vec![bak_rec],
+            None,
+        )?;
+        Ok(MemoryMutationResult {
             ok: true,
-            dry_run,
-            undo_id: None,
-            changed_files: Vec::new(),
-            diffs: Vec::new(),
-            message: format!("{clean_rel} 已包含相同记忆条目，无需重复写入"),
-        });
-    }
-
-    let heading = "## 项目关键记忆";
-    let (next_content, inserted_line_num) =
-        insert_bullet_into_memory_section(&existing, heading, &bullet_line);
-
-    let diff = MemoryLineDiff {
-        path: target.display().to_string(),
-        label: clean_rel.to_string(),
-        line_number: inserted_line_num,
-        old_line: String::new(),
-        new_line: bullet_line.clone(),
-    };
-
-    if dry_run {
-        return Ok(MemoryMutationResult {
-            ok: true,
-            dry_run: true,
-            undo_id: None,
+            dry_run: false,
+            undo_id: Some(undo_id),
             changed_files: vec![target.display().to_string()],
             diffs: vec![diff],
-            message: format!("预览：将写入 {clean_rel}"),
-        });
+            message: format!("已写入 {clean_rel}"),
+        })
+    })?;
+    if !res.dry_run && !res.changed_files.is_empty() {
+        if let Some(fid) = dismiss_fact_id {
+            let _ = toggle_dismiss_memory_fact(fid, true);
+        }
+        invalidate_memory_cache();
     }
-
-    let mut bak_rec = create_file_backup(bak_dir, &target, 0)?;
-    atomic_write_text(&target, &next_content)?;
-    bak_rec.post_sha256 = Some(sha256_text(&next_content));
-    let summary = format!("沉淀关键记忆至 {clean_rel}");
-    let undo_id = record_undo_entry_in(bak_dir, project_path, "promote", summary, vec![bak_rec])?;
-    if let Some(fid) = dismiss_fact_id {
-        let _ = toggle_dismiss_memory_fact(fid, true);
-    }
-    invalidate_memory_cache();
-
-    Ok(MemoryMutationResult {
-        ok: true,
-        dry_run: false,
-        undo_id: Some(undo_id),
-        changed_files: vec![target.display().to_string()],
-        diffs: vec![diff],
-        message: format!("已写入 {clean_rel}"),
-    })
+    Ok(res)
 }
 
 /// Atomically promotes a candidate rule into `target_rel_path` AND optionally syncs sibling
@@ -562,144 +579,144 @@ pub(crate) fn promote_candidate_with_optional_sync_in(
         ));
     }
 
-    let existing = read_confined_text_capped(&target, 2 * 1024 * 1024)?.unwrap_or_default();
+    let hist_path = undo::history_file_in(bak_dir);
+    let res = with_state_file_lock(&hist_path, || {
+        let pre_raw = read_confined_text_capped(&target, 2 * 1024 * 1024)?;
+        let existing = pre_raw.as_deref().unwrap_or("");
 
-    let norm_new: String = bullet_line
-        .trim_start_matches(['-', '*', ' '])
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .flat_map(|c| c.to_lowercase())
-        .collect();
-    let already_present = !norm_new.is_empty()
-        && existing.lines().any(|l| {
-            let nl: String = l
-                .trim()
-                .trim_start_matches(['-', '*', '>', ' '])
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .flat_map(|c| c.to_lowercase())
-                .collect();
-            nl == norm_new
-        });
+        let norm_new: String = bullet_line
+            .trim_start_matches(['-', '*', ' '])
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        let already_present = !norm_new.is_empty()
+            && existing.lines().any(|l| {
+                let nl: String = l
+                    .trim()
+                    .trim_start_matches(['-', '*', '>', ' '])
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                nl == norm_new
+            });
 
-    let heading = "## 项目关键记忆";
-    let (next_primary, inserted_line_num) = if already_present {
-        (existing.clone(), 1usize)
-    } else {
-        insert_bullet_into_memory_section(&existing, heading, &bullet_line)
-    };
+        let heading = "## 项目关键记忆";
+        let (next_primary, inserted_line_num) = if already_present {
+            (existing.to_string(), 1usize)
+        } else {
+            insert_bullet_into_memory_section(existing, heading, &bullet_line)
+        };
 
-    let mut staged: Vec<(PathBuf, String, MemoryLineDiff)> = Vec::new();
-    if !already_present {
-        staged.push((
-            target.clone(),
-            next_primary.clone(),
-            MemoryLineDiff {
-                path: target.display().to_string(),
-                label: clean_rel.clone(),
-                line_number: inserted_line_num,
-                old_line: String::new(),
-                new_line: bullet_line.clone(),
-            },
-        ));
-    }
-
-    if also_sync_all {
-        let sync_staged = crate::memory_sync::stage_canonical_rule_sync_from_body(
-            &root,
-            &clean_rel,
-            &next_primary,
-            &[],
-        )?;
-        staged.extend(sync_staged);
-    }
-
-    if staged.is_empty() {
-        return Ok(MemoryMutationResult {
-            ok: true,
-            dry_run,
-            undo_id: None,
-            changed_files: Vec::new(),
-            diffs: Vec::new(),
-            message: format!("{clean_rel} 及同步目标已包含相同内容，无需重复写入"),
-        });
-    }
-
-    let changed_files: Vec<String> = staged
-        .iter()
-        .map(|(p, _, _)| p.display().to_string())
-        .collect();
-    let diffs: Vec<MemoryLineDiff> = staged.iter().map(|(_, _, d)| d.clone()).collect();
-
-    if dry_run {
-        return Ok(MemoryMutationResult {
-            ok: true,
-            dry_run: true,
-            undo_id: None,
-            changed_files: changed_files.clone(),
-            diffs,
-            message: format!(
-                "演练预览：将写入 {clean_rel}{}",
-                if changed_files.len() > 1 {
-                    format!(" 并同步 {} 份规则文件", changed_files.len() - 1)
-                } else {
-                    String::new()
-                }
-            ),
-        });
-    }
-
-    // Validate confinement on every staged target before writing anything.
-    for (p, _, _) in &staged {
-        validate_writable_doc(p)?;
-        ensure_writable_memory_path_confined(project_path, p)?;
-    }
-
-    let mut backups: Vec<MemoryUndoFileRecord> = Vec::new();
-    for (seq, (p, content, _)) in staged.iter().enumerate() {
-        let mut bak_rec = create_file_backup(bak_dir, p, seq)?;
-        if let Err(err) = atomic_write_text(p, content) {
-            for prev in backups.iter().rev() {
-                let pt = PathBuf::from(&prev.target_path);
-                if prev.existed_before {
-                    if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
-                        let _ = atomic_write_text(&pt, &orig);
-                    }
-                } else {
-                    let _ = fs::remove_file(&pt);
-                }
-            }
-            return Err(err);
+        let mut staged: Vec<(PathBuf, Option<String>, String, MemoryLineDiff)> = Vec::new();
+        if !already_present {
+            staged.push((
+                target.clone(),
+                pre_raw,
+                next_primary.clone(),
+                MemoryLineDiff {
+                    path: target.display().to_string(),
+                    label: clean_rel.clone(),
+                    line_number: inserted_line_num,
+                    old_line: String::new(),
+                    new_line: bullet_line.clone(),
+                },
+            ));
         }
-        bak_rec.post_sha256 = Some(sha256_text(content));
-        backups.push(bak_rec);
+
+        if also_sync_all {
+            let sync_staged = crate::memory_sync::stage_canonical_rule_sync_from_body(
+                &root,
+                &clean_rel,
+                &next_primary,
+                &[],
+            )?;
+            staged.extend(sync_staged);
+        }
+
+        if staged.is_empty() {
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run,
+                undo_id: None,
+                changed_files: Vec::new(),
+                diffs: Vec::new(),
+                message: format!("{clean_rel} 及同步目标已包含相同内容，无需重复写入"),
+            });
+        }
+
+        let changed_files: Vec<String> = staged
+            .iter()
+            .map(|(p, _, _, _)| p.display().to_string())
+            .collect();
+        let diffs: Vec<MemoryLineDiff> = staged.iter().map(|(_, _, _, d)| d.clone()).collect();
+
+        if dry_run {
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run: true,
+                undo_id: None,
+                changed_files: changed_files.clone(),
+                diffs,
+                message: format!(
+                    "演练预览：将写入 {clean_rel}{}",
+                    if changed_files.len() > 1 {
+                        format!(" 并同步 {} 份规则文件", changed_files.len() - 1)
+                    } else {
+                        String::new()
+                    }
+                ),
+            });
+        }
+
+        // Validate confinement on every staged target before writing anything.
+        for (p, _, _, _) in &staged {
+            validate_writable_doc(p)?;
+            ensure_writable_memory_path_confined(project_path, p)?;
+        }
+
+        let mut backups: Vec<MemoryUndoFileRecord> = Vec::new();
+        for (seq, (p, orig_raw, content, _)) in staged.iter().enumerate() {
+            let mut bak_rec =
+                undo::create_file_backup_from_content(bak_dir, p, seq, orig_raw.as_deref())?;
+            if let Err(err) = atomic_write_text(p, content) {
+                undo::rollback_staged_writes_and_cleanup(&backups, Some(&bak_rec));
+                return Err(err);
+            }
+            bak_rec.post_sha256 = Some(sha256_text(content));
+            backups.push(bak_rec);
+        }
+
+        let summary = if changed_files.len() > 1 {
+            format!(
+                "批准候选记忆写入 {clean_rel} 并同步 {} 份规则",
+                changed_files.len() - 1
+            )
+        } else {
+            format!("批准候选记忆写入 {clean_rel}")
+        };
+        let undo_id = undo::record_undo_entry_unlocked_in(
+            bak_dir,
+            project_path,
+            "approve_candidate",
+            summary,
+            backups,
+            Some(candidate_id.to_string()),
+        )?;
+
+        Ok(MemoryMutationResult {
+            ok: true,
+            dry_run: false,
+            undo_id: Some(undo_id),
+            changed_files,
+            diffs,
+            message: format!("已写入 {clean_rel}"),
+        })
+    })?;
+    if !res.dry_run && !res.changed_files.is_empty() {
+        invalidate_memory_cache();
     }
-
-    let summary = if changed_files.len() > 1 {
-        format!(
-            "批准候选记忆写入 {clean_rel} 并同步 {} 份规则",
-            changed_files.len() - 1
-        )
-    } else {
-        format!("批准候选记忆写入 {clean_rel}")
-    };
-    let undo_id = record_undo_entry_with_candidate_in(
-        bak_dir,
-        project_path,
-        "approve_candidate",
-        summary,
-        backups,
-        Some(candidate_id.to_string()),
-    )?;
-    invalidate_memory_cache();
-
-    Ok(MemoryMutationResult {
-        ok: true,
-        dry_run: false,
-        undo_id: Some(undo_id),
-        changed_files,
-        diffs,
-        message: format!("已写入 {clean_rel}"),
-    })
+    Ok(res)
 }
 

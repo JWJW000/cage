@@ -15,7 +15,8 @@ pub use render::{
     init_repo_policy, preset_repo_policy_spec, render_repo_policy_toml, write_repo_policy_spec,
 };
 pub use rules::{
-    evaluate_mcp_tool_rule, parse_mcp_tool_rule, McpToolRuleAction, McpToolRuleMatch,
+    evaluate_mcp_tool_rule, evaluate_mcp_tool_rule_for_spec, evaluate_mcp_tool_rule_layers,
+    parse_mcp_tool_rule, McpToolRuleAction, McpToolRuleMatch,
 };
 pub(crate) use eval::inspect_repo_policy_bytes;
 pub(crate) use rules::is_hard_denied_allowed_write_path;
@@ -47,11 +48,21 @@ pub struct RepoPolicySpec {
     pub allowed_mcp_servers_enforced: bool,
     #[serde(default)]
     pub mcp_tool_rules: Vec<String>,
+    #[serde(skip)]
+    pub(crate) nested_mcp_tool_rule_layers: Vec<Vec<String>>,
     pub daily_budget_usd: Option<f64>,
     pub monthly_budget_usd: Option<f64>,
 }
 
 impl RepoPolicySpec {
+    pub fn has_mcp_tool_rules(&self) -> bool {
+        !self.mcp_tool_rules.is_empty()
+            || self
+                .nested_mcp_tool_rule_layers
+                .iter()
+                .any(|l| !l.is_empty())
+    }
+
     pub fn has_mcp_server_allowlist(&self) -> bool {
         self.allowed_mcp_servers_enforced || !self.allowed_mcp_servers.is_empty()
     }
@@ -173,6 +184,7 @@ impl RawCageToml {
             allowed_mcp_servers: allowed_mcp_clean,
             allowed_mcp_servers_enforced: allowed_mcp_enforced,
             mcp_tool_rules: dedup_non_empty(tool_rules),
+            nested_mcp_tool_rule_layers: Vec::new(),
             daily_budget_usd: bg.daily_usd.or(pol.daily_budget_usd).or(self.flat.daily_budget_usd),
             monthly_budget_usd: bg.monthly_usd.or(pol.monthly_budget_usd).or(self.flat.monthly_budget_usd),
         }
@@ -231,20 +243,30 @@ struct FileLockGuard {
 }
 
 #[cfg(unix)]
-fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Option<FileLockGuard> {
+fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Result<Option<FileLockGuard>> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     let lock_path = store_path.with_extension("lock");
     if !exclusive && !store_path.exists() && !lock_path.exists() {
-        return None;
+        return Ok(None);
     }
     if let Some(parent) = lock_path.parent() {
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return None;
+        match fs::symlink_metadata(parent) {
+            Ok(pmeta) => {
+                if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+                    return Err(crate::CageError::SafetyBlocked(format!(
+                        "信任库目录为符号链接或非常规目录：{}",
+                        parent.display()
+                    )));
+                }
             }
-        } else {
-            let _ = fs::create_dir_all(parent);
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if !exclusive {
+                    return Ok(None);
+                }
+                fs::create_dir_all(parent)?;
+            }
+            Err(e) => return Err(crate::CageError::Io(e)),
         }
         if let Ok(pmeta) = fs::symlink_metadata(parent) {
             if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
@@ -254,7 +276,10 @@ fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Option<FileLo
     }
     if let Ok(meta) = fs::symlink_metadata(&lock_path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
+            return Err(crate::CageError::SafetyBlocked(format!(
+                "信任库锁文件为符号链接或非常规文件：{}",
+                lock_path.display()
+            )));
         }
     }
     let file = fs::OpenOptions::new()
@@ -264,33 +289,61 @@ fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Option<FileLo
         .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .ok()?;
-    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        .open(&lock_path)?;
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     let op = if exclusive {
         libc::LOCK_EX
     } else {
         libc::LOCK_SH
     };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
-    if rc == 0 {
-        Some(FileLockGuard { _file: file })
-    } else {
-        None
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), op) };
+        if rc == 0 {
+            return Ok(Some(FileLockGuard { _file: file }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(crate::CageError::Io(err));
     }
 }
 
-fn load_trust_store_unlocked(path: &Path) -> TrustedPolicyStore {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<TrustedPolicyStore>(&s).ok())
-        .unwrap_or_default()
+const MAX_TRUST_STORE_BYTES: usize = 2 * 1024 * 1024;
+
+fn load_trust_store_strict_unlocked(path: &Path) -> Result<TrustedPolicyStore> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(crate::CageError::SafetyBlocked(format!(
+                    "拒绝读取符号链接或非常规信任库文件：{}",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TrustedPolicyStore::default());
+        }
+        Err(e) => return Err(crate::CageError::Io(e)),
+    }
+    let Some(raw) = crate::system::read_file_capped_nofollow(path, MAX_TRUST_STORE_BYTES) else {
+        return Err(crate::CageError::Command(format!(
+            "信任库文件不可读或超出 2 MiB 安全上限：{}",
+            path.display()
+        )));
+    };
+    serde_json::from_str::<TrustedPolicyStore>(&raw).map_err(|e| {
+        crate::CageError::Command(format!("解析信任库 {} 失败：{e}", path.display()))
+    })
 }
 
 pub(super) fn load_trust_store_at(path: &Path) -> TrustedPolicyStore {
     #[cfg(unix)]
-    let _guard = acquire_trust_store_lock(path, false);
-    load_trust_store_unlocked(path)
+    let _guard = match acquire_trust_store_lock(path, false) {
+        Ok(g) => g,
+        Err(_) => return TrustedPolicyStore::default(),
+    };
+    load_trust_store_strict_unlocked(path).unwrap_or_default()
 }
 
 pub(super) fn modify_trust_store_at<F>(path: &Path, mutator: F) -> Result<()>
@@ -301,8 +354,8 @@ where
         fs::create_dir_all(parent)?;
     }
     #[cfg(unix)]
-    let _guard = acquire_trust_store_lock(path, true);
-    let mut store = load_trust_store_unlocked(path);
+    let _guard = acquire_trust_store_lock(path, true)?;
+    let mut store = load_trust_store_strict_unlocked(path)?;
     mutator(&mut store);
     let json = serde_json::to_string_pretty(&store)?;
     crate::config::write_private_atomic_file(path, json.as_bytes())

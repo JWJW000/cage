@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn history_file_in(bak_dir: &Path) -> PathBuf {
+pub(crate) fn history_file_in(bak_dir: &Path) -> PathBuf {
     bak_dir.join("history.json")
 }
 
@@ -97,17 +97,7 @@ fn normalize_proj_key(p: &str) -> String {
         .unwrap_or_else(|_| trimmed.to_string())
 }
 
-pub(crate) fn record_undo_entry_in(
-    bak_dir: &Path,
-    project_path: &str,
-    action_kind: &str,
-    summary: String,
-    files: Vec<MemoryUndoFileRecord>,
-) -> Result<String> {
-    record_undo_entry_with_candidate_in(bak_dir, project_path, action_kind, summary, files, None)
-}
-
-pub(super) fn record_undo_entry_unlocked_in(
+pub(crate) fn record_undo_entry_unlocked_in(
     bak_dir: &Path,
     project_path: &str,
     action_kind: &str,
@@ -137,28 +127,7 @@ pub(super) fn record_undo_entry_unlocked_in(
     Ok(id)
 }
 
-pub(crate) fn record_undo_entry_with_candidate_in(
-    bak_dir: &Path,
-    project_path: &str,
-    action_kind: &str,
-    summary: String,
-    files: Vec<MemoryUndoFileRecord>,
-    candidate_id: Option<String>,
-) -> Result<String> {
-    let hist_path = history_file_in(bak_dir);
-    with_state_file_lock(&hist_path, || {
-        record_undo_entry_unlocked_in(
-            bak_dir,
-            project_path,
-            action_kind,
-            summary,
-            files,
-            candidate_id,
-        )
-    })
-}
-
-pub(super) fn create_file_backup_from_content(
+pub(crate) fn create_file_backup_from_content(
     bak_dir: &Path,
     target: &Path,
     seq: usize,
@@ -194,7 +163,7 @@ pub(super) fn create_file_backup_from_content(
     })
 }
 
-pub(crate) fn create_file_backup(
+fn create_file_backup(
     bak_dir: &Path,
     target: &Path,
     seq: usize,
@@ -207,6 +176,30 @@ pub(crate) fn create_file_backup(
     create_file_backup_from_content(bak_dir, target, seq, Some(&pre_raw))
 }
 
+
+pub(crate) fn rollback_staged_writes_and_cleanup(
+    written: &[MemoryUndoFileRecord],
+    failed_bak: Option<&MemoryUndoFileRecord>,
+) {
+    for prev in written.iter().rev() {
+        let pt = PathBuf::from(&prev.target_path);
+        if prev.existed_before {
+            if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
+                let _ = atomic_write_text(&pt, &orig);
+            }
+        } else {
+            let _ = fs::remove_file(&pt);
+        }
+        if !prev.backup_path.is_empty() {
+            let _ = fs::remove_file(&prev.backup_path);
+        }
+    }
+    if let Some(bak) = failed_bak {
+        if !bak.backup_path.is_empty() {
+            let _ = fs::remove_file(&bak.backup_path);
+        }
+    }
+}
 
 pub fn undo_memory_edit(undo_id: &str) -> Result<MemoryMutationResult> {
     let bak_dir = backup_base_dir()?;

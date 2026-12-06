@@ -45,7 +45,7 @@ pub struct GatewayRuntime {
     allowed_servers: Vec<String>,
     allowed_servers_enforced: bool,
     global_tool_rules: Vec<String>,
-    repo_tool_rules: Vec<String>,
+    repo_tool_rule_layers: Vec<Vec<String>>,
     interactive_approval: bool,
     approval_timeout_secs: u64,
     approval_sock_override: Option<PathBuf>,
@@ -77,8 +77,10 @@ impl GatewayRuntime {
                 rt.set_allowed_servers(repo_spec.allowed_mcp_servers);
             }
             if !repo_spec.mcp_tool_rules.is_empty() {
-                rt.repo_tool_rules = repo_spec.mcp_tool_rules;
+                rt.repo_tool_rule_layers.push(repo_spec.mcp_tool_rules);
             }
+            rt.repo_tool_rule_layers
+                .extend(repo_spec.nested_mcp_tool_rule_layers);
         }
         rt
     }
@@ -114,7 +116,11 @@ impl GatewayRuntime {
         approval_sock: Option<PathBuf>,
     ) {
         self.global_tool_rules = global_rules;
-        self.repo_tool_rules = repo_rules;
+        self.repo_tool_rule_layers = if repo_rules.is_empty() {
+            Vec::new()
+        } else {
+            vec![repo_rules]
+        };
         self.interactive_approval = approval_sock.is_some();
         self.approval_timeout_secs = 5;
         self.approval_sock_override = approval_sock;
@@ -174,7 +180,7 @@ impl GatewayRuntime {
             allowed_servers: Vec::new(),
             allowed_servers_enforced: false,
             global_tool_rules: Vec::new(),
-            repo_tool_rules: Vec::new(),
+            repo_tool_rule_layers: Vec::new(),
             interactive_approval: false,
             approval_timeout_secs: 60,
             approval_sock_override: None,
@@ -589,12 +595,12 @@ impl GatewayRuntime {
         }
 
         // Stage 0a: Per-Tool MCP Firewall ACL (global + repo monotonic deny / approve / allow)
-        if !self.global_tool_rules.is_empty() || !self.repo_tool_rules.is_empty() {
-            let acl = crate::policy::evaluate_mcp_tool_rule(
+        if !self.global_tool_rules.is_empty() || !self.repo_tool_rule_layers.is_empty() {
+            let acl = crate::policy::evaluate_mcp_tool_rule_layers(
                 server,
                 tool_name,
                 &self.global_tool_rules,
-                &self.repo_tool_rules,
+                &self.repo_tool_rule_layers,
             );
             match acl.action {
                 crate::policy::McpToolRuleAction::Deny => {

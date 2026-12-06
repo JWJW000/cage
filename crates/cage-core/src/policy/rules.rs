@@ -333,22 +333,66 @@ fn eval_single_mcp_rule_list(
     None
 }
 
-/// Evaluate per-tool MCP firewall ACLs monotonically: the stricter decision of global and repo rules wins.
+/// Evaluate per-tool MCP firewall ACLs monotonically: the stricter decision across global
+/// and every repo policy layer (root + nested `.cage.toml`) always wins.
 pub fn evaluate_mcp_tool_rule(
     server: &str,
     tool: &str,
     global_rules: &[String],
     repo_rules: &[String],
 ) -> McpToolRuleMatch {
-    let g_hit = eval_single_mcp_rule_list(server, tool, global_rules);
-    let r_hit = eval_single_mcp_rule_list(server, tool, repo_rules);
+    evaluate_mcp_tool_rule_slice_layers(server, tool, global_rules, &[repo_rules])
+}
 
+/// Evaluate per-tool MCP firewall ACLs monotonically across global rules and multiple
+/// layered repo rule lists (e.g. primary repo `.cage.toml` plus nested tightening layers).
+pub fn evaluate_mcp_tool_rule_layers(
+    server: &str,
+    tool: &str,
+    global_rules: &[String],
+    repo_layers: &[Vec<String>],
+) -> McpToolRuleMatch {
+    let slices: Vec<&[String]> = repo_layers.iter().map(Vec::as_slice).collect();
+    evaluate_mcp_tool_rule_slice_layers(server, tool, global_rules, &slices)
+}
+
+/// Evaluate per-tool MCP firewall ACLs monotonically against a resolved `RepoPolicySpec`
+/// (including any nested `.cage.toml` tightening layers).
+pub fn evaluate_mcp_tool_rule_for_spec(
+    server: &str,
+    tool: &str,
+    global_rules: &[String],
+    spec: &super::RepoPolicySpec,
+) -> McpToolRuleMatch {
+    let mut slices: Vec<&[String]> = Vec::with_capacity(1 + spec.nested_mcp_tool_rule_layers.len());
+    slices.push(spec.mcp_tool_rules.as_slice());
+    for layer in &spec.nested_mcp_tool_rule_layers {
+        slices.push(layer.as_slice());
+    }
+    evaluate_mcp_tool_rule_slice_layers(server, tool, global_rules, &slices)
+}
+
+fn evaluate_mcp_tool_rule_slice_layers(
+    server: &str,
+    tool: &str,
+    global_rules: &[String],
+    repo_layers: &[&[String]],
+) -> McpToolRuleMatch {
+    let g_hit = eval_single_mcp_rule_list(server, tool, global_rules);
     let (g_act, g_rule) = g_hit
         .map(|(a, r)| (a, Some(r)))
         .unwrap_or((McpToolRuleAction::Allow, None));
-    let (r_act, r_rule) = r_hit
-        .map(|(a, r)| (a, Some(r)))
-        .unwrap_or((McpToolRuleAction::Allow, None));
+
+    let mut r_act = McpToolRuleAction::Allow;
+    let mut r_rule: Option<String> = None;
+    for layer in repo_layers {
+        if let Some((act, matched)) = eval_single_mcp_rule_list(server, tool, layer) {
+            if r_rule.is_none() || act > r_act {
+                r_act = act;
+                r_rule = Some(matched);
+            }
+        }
+    }
 
     if r_act > g_act {
         McpToolRuleMatch {

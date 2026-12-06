@@ -40,11 +40,42 @@ fn read_head_and_tail(path: &Path, head_bytes: u64, tail_bytes: u64) -> Option<S
     Some(format!("{head_clean}\n{tail_clean}"))
 }
 
-/// Strip injected XML blocks case-insensitively, handling optional tag attributes
-/// (`<system-reminder type="...">`, `<SYSTEM_MESSAGE priority="high">`) and nested tags.
+fn read_head_only(path: &Path, head_bytes: u64) -> Option<(String, bool)> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path).ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    if len == 0 {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(len.min(head_bytes) as usize);
+    f.by_ref().take(head_bytes).read_to_end(&mut buf).ok()?;
+    let is_complete = len <= head_bytes;
+    let s = String::from_utf8_lossy(&buf);
+    if is_complete {
+        Some((s.into_owned(), true))
+    } else {
+        let clean = s.rfind('\n').map(|i| &s[..i]).unwrap_or(&s);
+        Some((clean.to_string(), false))
+    }
+}
+
+/// Strip injected XML blocks case-insensitively in linear time per tag, handling optional
+/// attributes (`<system-reminder type="...">`, `<SYSTEM_MESSAGE priority="high">`) and nested tags.
 pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
+    if !raw.contains('<') {
+        return raw.to_string();
+    }
     let mut out = raw.to_string();
-    let mut lower = out.to_ascii_lowercase();
     for tag in [
         "system-reminder",
         "user-prompt-submit-hook",
@@ -56,99 +87,99 @@ pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
         "SYSTEM_MESSAGE",
         "ADDITIONAL_METADATA",
     ] {
-        let open_prefix = format!("<{}", tag.to_ascii_lowercase());
-        let close_tag = format!("</{}>", tag.to_ascii_lowercase());
-        let mut search_from = 0usize;
-        while let Some(rel_s) = lower[search_from..].find(&open_prefix) {
-            let s = search_from + rel_s;
-            let after_name = s + open_prefix.len();
-            let valid_open = lower
-                .as_bytes()
-                .get(after_name)
-                .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace() || b == b'/');
-            if !valid_open {
-                search_from = after_name;
-                continue;
-            }
-            let Some(rel_gt) = lower[after_name..].find('>') else {
+        let tag_lc = tag.to_ascii_lowercase();
+        let open_prefix = format!("<{tag_lc}");
+        let close_tag = format!("</{tag_lc}>");
+        let lower = out.to_ascii_lowercase();
+        let bytes = lower.as_bytes();
+        let mut open_stack: Vec<usize> = Vec::new();
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut pos = 0usize;
+
+        while pos < lower.len() {
+            let Some(rel_lt) = lower[pos..].find('<') else {
                 break;
             };
-            let open_end = after_name + rel_gt + 1;
-            let is_self_closing_tag =
-                |bytes: &[u8], end: usize| bytes.get(end.saturating_sub(2)) == Some(&b'/');
-            if is_self_closing_tag(lower.as_bytes(), open_end) {
-                out.replace_range(s..open_end, " ");
-                lower.replace_range(s..open_end, " ");
-                search_from = s + 1;
+            let lt = pos + rel_lt;
+            if lower[lt..].starts_with(&close_tag) {
+                let close_end = lt + close_tag.len();
+                if let Some(open_start) = open_stack.pop() {
+                    ranges.push((open_start, close_end));
+                }
+                pos = close_end;
                 continue;
             }
-            let mut depth = 1usize;
-            let mut cur = open_end;
-            let mut matched_end: Option<usize> = None;
-            while cur < lower.len() {
-                let next_open = lower[cur..].find(&open_prefix).map(|r| cur + r);
-                let next_close = lower[cur..].find(&close_tag).map(|r| cur + r);
-                match (next_open, next_close) {
-                    (_, None) => break,
-                    (Some(o), Some(c)) if o < c => {
-                        let an = o + open_prefix.len();
-                        let ok = lower
-                            .as_bytes()
-                            .get(an)
-                            .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace() || b == b'/');
-                        if ok {
-                            if let Some(gt) = lower[an..].find('>') {
-                                let oe = an + gt + 1;
-                                if !is_self_closing_tag(lower.as_bytes(), oe) {
-                                    depth += 1;
-                                }
-                                cur = oe;
-                                continue;
-                            }
+            if lower[lt..].starts_with(&open_prefix) {
+                let after_name = lt + open_prefix.len();
+                let valid_open = bytes
+                    .get(after_name)
+                    .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace() || b == b'/');
+                if valid_open {
+                    if let Some(rel_gt) = lower[after_name..].find('>') {
+                        let open_end = after_name + rel_gt + 1;
+                        if bytes.get(open_end.saturating_sub(2)) == Some(&b'/') {
+                            ranges.push((lt, open_end));
+                        } else {
+                            open_stack.push(lt);
                         }
-                        cur = an;
+                        pos = open_end;
+                        continue;
                     }
-                    (_, Some(c)) => {
-                        depth -= 1;
-                        cur = c + close_tag.len();
-                        if depth == 0 {
-                            matched_end = Some(cur);
-                            break;
-                        }
-                    }
+                    break;
                 }
             }
-            if let Some(end) = matched_end {
-                out.replace_range(s..end, " ");
-                lower.replace_range(s..end, " ");
-                search_from = s + 1;
-            } else {
-                // Unclosed tag in ordinary user prose: leave intact and continue scanning later blocks.
-                search_from = open_end;
-            }
+            pos = lt + 1;
         }
+
+        if ranges.is_empty() {
+            continue;
+        }
+        ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    if e > last.1 {
+                        last.1 = e;
+                    }
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+
+        let mut next = String::with_capacity(out.len());
+        let mut cursor = 0usize;
+        for (s, e) in merged {
+            next.push_str(&out[cursor..s]);
+            next.push(' ');
+            cursor = e;
+        }
+        next.push_str(&out[cursor..]);
+        out = next;
     }
     out
 }
 
-fn path_matches_project(cwd: &str, project_path: &str) -> bool {
+fn path_matches_project_canon(cwd: &str, raw_p: &str, canon_p: Option<&str>) -> bool {
     let raw_c = cwd.trim().trim_end_matches('/');
-    let raw_p = project_path.trim().trim_end_matches('/');
     if raw_c.is_empty() || raw_p.is_empty() {
         return false;
     }
-    if raw_c == raw_p || raw_c.starts_with(&format!("{raw_p}/")) {
+    if raw_c == raw_p || (raw_c.len() > raw_p.len() && raw_c.starts_with(raw_p) && raw_c.as_bytes()[raw_p.len()] == b'/') {
         return true;
+    }
+    if let Some(np) = canon_p {
+        if raw_c == np || (raw_c.len() > np.len() && raw_c.starts_with(np) && raw_c.as_bytes()[np.len()] == b'/') {
+            return true;
+        }
     }
     let canon_c = std::fs::canonicalize(raw_c)
         .ok()
         .map(|p| p.display().to_string().trim_end_matches('/').to_string());
-    let canon_p = std::fs::canonicalize(raw_p)
-        .ok()
-        .map(|p| p.display().to_string().trim_end_matches('/').to_string());
     let nc = canon_c.as_deref().unwrap_or(raw_c);
-    let np = canon_p.as_deref().unwrap_or(raw_p);
-    nc == np || nc.starts_with(&format!("{np}/"))
+    let np = canon_p.unwrap_or(raw_p);
+    nc == np || (nc.len() > np.len() && nc.starts_with(np) && nc.as_bytes()[np.len()] == b'/')
 }
 
 pub(super) fn classify_candidate_line(line: &str, is_user: bool) -> Option<(&'static str, &'static str)> {
@@ -251,6 +282,10 @@ pub(super) struct RawSessionSnippet {
 pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) -> (usize, Vec<RawSessionSnippet>) {
     let mut snippets = Vec::new();
     let mut sessions_scanned = 0usize;
+    let raw_proj = project_path.trim().trim_end_matches('/');
+    let canon_proj = std::fs::canonicalize(raw_proj)
+        .ok()
+        .map(|p| p.display().to_string().trim_end_matches('/').to_string());
 
     // 1. Claude Code sessions (`~/.claude/projects/<encoded>/*.jsonl`)
     let claude_projects = home.join(".claude/projects");
@@ -342,9 +377,11 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
                 let Ok(v) = serde_json::from_str::<Value>(t) else {
                     continue;
                 };
-                if let Some(cwd) = v.get("cwd").and_then(|x| x.as_str()) {
-                    if path_matches_project(cwd, project_path) {
-                        matched_repo = true;
+                if !matched_repo {
+                    if let Some(cwd) = v.get("cwd").and_then(|x| x.as_str()) {
+                        if path_matches_project_canon(cwd, raw_proj, canon_proj.as_deref()) {
+                            matched_repo = true;
+                        }
                     }
                 }
                 let etype = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
@@ -434,11 +471,42 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
             if codex_matched_count >= 24 {
                 break;
             }
-            let Some(tail) = read_head_and_tail(&fp, 8_192, 180_000) else {
+            let Some((head_chunk, is_complete)) = read_head_only(&fp, 8_192) else {
                 continue;
             };
+            let mut head_saw_cwd = false;
             let mut matched_repo = false;
-            let mut local_snips = Vec::new();
+            for line in head_chunk.lines() {
+                let t = line.trim();
+                if !t.starts_with('{') || !t.contains("\"cwd\"") {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(t) {
+                    if let Some(cwd) = v
+                        .get("payload")
+                        .and_then(|p| p.get("cwd"))
+                        .and_then(|x| x.as_str())
+                    {
+                        head_saw_cwd = true;
+                        if path_matches_project_canon(cwd, raw_proj, canon_proj.as_deref()) {
+                            matched_repo = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if head_saw_cwd && !matched_repo {
+                continue;
+            }
+            let tail = if is_complete {
+                head_chunk
+            } else {
+                let Some(full) = read_head_and_tail(&fp, 8_192, 180_000) else {
+                    continue;
+                };
+                full
+            };
+            let mut raw_snips: Vec<(Option<String>, String, bool)> = Vec::new();
             let sess_name = fp
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -460,9 +528,11 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
                     .and_then(|x| x.as_str())
                     .map(|s| s.to_string());
                 if let Some(payload) = v.get("payload") {
-                    if let Some(cwd) = payload.get("cwd").and_then(|x| x.as_str()) {
-                        if path_matches_project(cwd, project_path) {
-                            matched_repo = true;
+                    if !matched_repo {
+                        if let Some(cwd) = payload.get("cwd").and_then(|x| x.as_str()) {
+                            if path_matches_project_canon(cwd, raw_proj, canon_proj.as_deref()) {
+                                matched_repo = true;
+                            }
                         }
                     }
                     if etype == "response_item"
@@ -472,9 +542,8 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
                         if let Some(arr) = payload.get("content").and_then(|c| c.as_array()) {
                             for blk in arr {
                                 if let Some(txt) = blk.get("text").and_then(|x| x.as_str()) {
-                                    let cleaned = strip_injected_xml_blocks(txt);
-                                    if !cleaned.trim().is_empty() {
-                                        local_snips.push((ts.clone(), cleaned, is_user));
+                                    if !txt.trim().is_empty() {
+                                        raw_snips.push((ts.clone(), txt.to_string(), is_user));
                                     }
                                 }
                             }
@@ -485,11 +554,11 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
                             Some("user_message" | "agent_message")
                         )
                     {
-                        let is_user = payload.get("type").and_then(|x| x.as_str()) == Some("user_message");
+                        let is_user =
+                            payload.get("type").and_then(|x| x.as_str()) == Some("user_message");
                         if let Some(txt) = payload.get("message").and_then(|x| x.as_str()) {
-                            let cleaned = strip_injected_xml_blocks(txt);
-                            if !cleaned.trim().is_empty() {
-                                local_snips.push((ts.clone(), cleaned, is_user));
+                            if !txt.trim().is_empty() {
+                                raw_snips.push((ts.clone(), txt.to_string(), is_user));
                             }
                         }
                     }
@@ -498,14 +567,17 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
             if matched_repo {
                 codex_matched_count += 1;
                 sessions_scanned += 1;
-                for (ts, txt, is_user) in local_snips {
-                    snippets.push(RawSessionSnippet {
-                        agent: "Codex CLI".into(),
-                        session_label: sess_name.clone(),
-                        timestamp: ts,
-                        text: txt,
-                        is_user,
-                    });
+                for (ts, raw_txt, is_user) in raw_snips {
+                    let cleaned = strip_injected_xml_blocks(&raw_txt);
+                    if !cleaned.trim().is_empty() {
+                        snippets.push(RawSessionSnippet {
+                            agent: "Codex CLI".into(),
+                            session_label: sess_name.clone(),
+                            timestamp: ts,
+                            text: cleaned,
+                            is_user,
+                        });
+                    }
                 }
             }
         }
@@ -523,57 +595,49 @@ pub(super) fn collect_project_session_snippets(home: &Path, project_path: &str) 
             .replace('_', "\\_");
         let queries = [
             format!(
-                "SELECT s.id AS sid, m.data AS data, m.time_created AS tc FROM session_v2 s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
+                "SELECT s.id AS sid, json_extract(m.data, '$.role') AS role, SUBSTR(COALESCE(json_extract(m.data, '$.text'), json_extract(m.data, '$.content'), ''), 1, 8000) AS body FROM session_v2 s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
             ),
             format!(
-                "SELECT s.id AS sid, m.data AS data, m.time_created AS tc FROM session s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
+                "SELECT s.id AS sid, json_extract(m.data, '$.role') AS role, SUBSTR(COALESCE(json_extract(m.data, '$.text'), json_extract(m.data, '$.content'), ''), 1, 8000) AS body FROM session s JOIN message m ON m.session_id = s.id WHERE s.directory = '{escaped_proj}' OR s.directory LIKE '{like_proj}/%' ESCAPE '\\' ORDER BY m.time_created DESC LIMIT 60;"
             ),
         ];
         for sql in &queries {
-            if let Ok(out) = std::process::Command::new("/usr/bin/sqlite3")
-                .arg("-readonly")
+            let mut cmd = std::process::Command::new("/usr/bin/sqlite3");
+            cmd.arg("-readonly")
                 .arg("-json")
                 .arg("-cmd")
                 .arg(".timeout 1500")
                 .arg(&oc_db)
-                .arg(sql)
-                .output()
+                .arg(sql);
+            if let Ok((stdout, truncated)) =
+                crate::system::run_cmd_stdout_capped(&mut cmd, 2 * 1024 * 1024, "opencode sqlite3: ")
             {
-                if out.status.success() {
-                    if out.stdout.iter().all(|b| b.is_ascii_whitespace()) {
-                        break;
-                    }
-                    if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&out.stdout) {
-                        let mut oc_sids: HashSet<String> = HashSet::new();
-                        for row in rows {
-                            let sid = row.get("sid").and_then(|v| v.as_str()).unwrap_or("opencode");
-                            let Some(data_str) = row.get("data").and_then(|v| v.as_str()) else {
-                                continue;
-                            };
-                            let Ok(dv) = serde_json::from_str::<Value>(data_str) else {
-                                continue;
-                            };
-                            let is_user = dv.get("role").and_then(|v| v.as_str()) == Some("user");
-                            let text = dv
-                                .get("text")
-                                .or_else(|| dv.get("content"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            let cleaned = strip_injected_xml_blocks(text);
-                            if !cleaned.trim().is_empty() {
-                                oc_sids.insert(sid.to_string());
-                                snippets.push(RawSessionSnippet {
-                                    agent: "OpenCode".into(),
-                                    session_label: sid.chars().take(12).collect(),
-                                    timestamp: None,
-                                    text: cleaned,
-                                    is_user,
-                                });
-                            }
+                if stdout.iter().all(|b| b.is_ascii_whitespace()) {
+                    break;
+                }
+                if truncated {
+                    break;
+                }
+                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&stdout) {
+                    let mut oc_sids: HashSet<String> = HashSet::new();
+                    for row in rows {
+                        let sid = row.get("sid").and_then(|v| v.as_str()).unwrap_or("opencode");
+                        let is_user = row.get("role").and_then(|v| v.as_str()) == Some("user");
+                        let text = row.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                        let cleaned = strip_injected_xml_blocks(text);
+                        if !cleaned.trim().is_empty() {
+                            oc_sids.insert(sid.to_string());
+                            snippets.push(RawSessionSnippet {
+                                agent: "OpenCode".into(),
+                                session_label: sid.chars().take(12).collect(),
+                                timestamp: None,
+                                text: cleaned,
+                                is_user,
+                            });
                         }
-                        sessions_scanned += oc_sids.len();
-                        break;
                     }
+                    sessions_scanned += oc_sids.len();
+                    break;
                 }
             }
         }

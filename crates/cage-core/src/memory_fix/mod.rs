@@ -193,6 +193,68 @@ pub(super) fn validate_writable_doc(path: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_forbidden_project_root(canon: &Path, home_canon: Option<&Path>) -> bool {
+    if canon.parent().is_none() {
+        return true;
+    }
+    if let Some(h) = home_canon {
+        if h == canon || h.starts_with(canon) {
+            return true;
+        }
+        for rel in [
+            ".claude",
+            ".codex",
+            ".gemini",
+            ".zcode",
+            ".pi",
+            ".agents",
+            ".agent",
+            ".cursor",
+            ".config",
+            ".config/cage",
+        ] {
+            let root = h.join(rel);
+            let canon_root = fs::canonicalize(&root).unwrap_or(root);
+            if canon == canon_root || canon.starts_with(&canon_root) {
+                return true;
+            }
+        }
+    }
+    if matches!(
+        canon.to_str(),
+        Some(
+            "/" | "/Users"
+                | "/home"
+                | "/tmp"
+                | "/private/tmp"
+                | "/var"
+                | "/private/var"
+                | "/private"
+                | "/Volumes"
+        )
+    ) {
+        return true;
+    }
+    for sys_prefix in [
+        "/etc",
+        "/private/etc",
+        "/usr",
+        "/System",
+        "/Library",
+        "/Applications",
+        "/opt",
+        "/root",
+    ] {
+        let p = Path::new(sys_prefix);
+        if canon == p || canon.starts_with(p) {
+            return true;
+        }
+    }
+    let tmp = std::env::temp_dir();
+    let canon_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    canon == tmp || canon == canon_tmp
+}
+
 /// Reject symlinks at every intermediate component under `root` and guarantee the target path
 /// remains strictly inside `root` (never permitting escapes into `~/.claude`, `~/.gemini`, etc.).
 pub(crate) fn ensure_repo_relative_memory_path_confined(
@@ -205,6 +267,8 @@ pub(crate) fn ensure_repo_relative_memory_path_confined(
         || clean.starts_with('/')
         || clean.starts_with('\\')
         || clean.contains('\0')
+        || clean.contains('\r')
+        || clean.contains('\n')
     {
         return Err(CageError::SafetyBlocked("无效的目标文档相对路径".into()));
     }
@@ -227,7 +291,7 @@ pub(crate) fn ensure_repo_relative_memory_path_confined(
     }
     let root_canon = fs::canonicalize(root)?;
     let home_canon = dirs::home_dir().and_then(|h| fs::canonicalize(&h).ok());
-    if root_canon.parent().is_none() || home_canon.as_ref().is_some_and(|h| h == &root_canon) {
+    if is_forbidden_project_root(&root_canon, home_canon.as_deref()) {
         return Err(CageError::SafetyBlocked(format!(
             "安全护栏：拒绝使用过宽的项目根目录 {}",
             root_canon.display()
@@ -407,10 +471,7 @@ pub(crate) fn ensure_writable_memory_path_confined(
     let proj_pb = PathBuf::from(project_path);
     if project_path != "__cage_global_memory__" && proj_pb.is_dir() {
         if let Ok(c) = fs::canonicalize(&proj_pb) {
-            // Refuse overly broad project roots (`/` or `$HOME`) so callers cannot defeat confinement.
-            let is_fs_root = c.parent().is_none();
-            let is_home_root = home_canon.as_ref().is_some_and(|h| h == &c);
-            if is_fs_root || is_home_root {
+            if is_forbidden_project_root(&c, home_canon.as_deref()) {
                 return Err(CageError::SafetyBlocked(format!(
                     "安全护栏：拒绝使用过宽的项目根目录 {}",
                     c.display()
@@ -670,8 +731,8 @@ pub use undo::{
     undo_memory_edit, undo_memory_edit_checked,
 };
 pub(crate) use undo::{
-    create_file_backup, record_undo_entry_in, record_undo_entry_with_candidate_in,
-    remove_memory_line_checked_in, undo_memory_edit_checked_in,
+    create_file_backup_from_content, history_file_in, record_undo_entry_unlocked_in,
+    remove_memory_line_checked_in, rollback_staged_writes_and_cleanup, undo_memory_edit_checked_in,
 };
 #[cfg(test)]
 pub(crate) use undo::undo_memory_edit_in;

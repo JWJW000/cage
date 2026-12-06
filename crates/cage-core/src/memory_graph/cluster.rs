@@ -10,6 +10,7 @@ use crate::memory::MemoryFact;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
 /// Graphify-style local deterministic pipeline:
 /// detect -> extract (symbols, imports, WHY/NOTE rationales) -> cluster (Label Propagation) -> analyze (God Nodes, bridges, doc blind spots).
@@ -27,7 +28,7 @@ pub(super) fn analyze_code_architecture_inner(
     virtual_targets: &HashSet<String>,
     facts: &[MemoryFact],
     update_cache: bool,
-) -> Option<(ArchitectureInsights, CodeGraphIndex)> {
+) -> Option<(ArchitectureInsights, Arc<CodeGraphIndex>)> {
     let root_canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let resolve_rel_owned: Option<HashSet<String>> = if virtual_targets.is_empty() {
         None
@@ -457,7 +458,7 @@ pub(super) fn analyze_code_architecture_inner(
         list.sort();
         list.dedup();
     }
-    let idx_entry = CodeGraphIndex {
+    let idx_entry = Arc::new(CodeGraphIndex {
         parsed_files: parsed_files.iter().map(|f| f.rel_path.clone()).collect(),
         config_files,
         file_symbols,
@@ -465,9 +466,9 @@ pub(super) fn analyze_code_architecture_inner(
         reverse_edges,
         labels,
         in_deg,
-    };
+    });
     if update_cache {
-        put_cached_code_graph(cache_key_for_root(root), idx_entry.clone());
+        put_cached_code_graph(cache_key_for_root(root), Arc::clone(&idx_entry));
     }
 
     Some((

@@ -349,15 +349,40 @@ pub fn peer_process_cwd(pid: u32) -> Option<PathBuf> {
 }
 
 fn is_broad_shared_ancestor(p: &Path) -> bool {
+    if p.parent().is_none() {
+        return true;
+    }
     if matches!(
         p.to_str(),
-        Some("/" | "/Users" | "/home" | "/tmp" | "/private/tmp" | "/var" | "/private/var")
+        Some(
+            "/" | "/Users"
+                | "/home"
+                | "/tmp"
+                | "/private/tmp"
+                | "/var"
+                | "/private/var"
+                | "/private"
+                | "/etc"
+                | "/private/etc"
+                | "/usr"
+                | "/System"
+                | "/Library"
+                | "/Applications"
+                | "/Volumes"
+                | "/opt"
+                | "/root"
+        )
     ) {
+        return true;
+    }
+    let tmp = std::env::temp_dir();
+    let canon_tmp = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    if p == tmp || p == canon_tmp {
         return true;
     }
     if let Some(home) = dirs::home_dir() {
         let canon_home = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
-        if p == home || p == canon_home {
+        if p == home || p == canon_home || home.starts_with(p) || canon_home.starts_with(p) {
             return true;
         }
     }
@@ -365,7 +390,8 @@ fn is_broad_shared_ancestor(p: &Path) -> bool {
 }
 
 /// Verify that a relayed `cwd` claim belongs to the connecting peer's actual workspace hierarchy
-/// (either equal, an ancestor workspace root, or a subdirectory), defeating cross-workspace DoS.
+/// (either equal, an ancestor workspace root, or a subdirectory within the same Git repository),
+/// defeating cross-workspace DoS from broad parent directories.
 pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
     let trimmed = claimed.trim();
     if trimmed.is_empty() {
@@ -380,10 +406,23 @@ pub fn claimed_cwd_matches_peer(claimed: &str, peer_cwd: &Path) -> bool {
         if canon_claimed == canon_peer {
             return true;
         }
-        if is_broad_shared_ancestor(&canon_claimed) {
+        if is_broad_shared_ancestor(&canon_claimed) || is_broad_shared_ancestor(&canon_peer) {
             return false;
         }
-        return canon_claimed.starts_with(&canon_peer) || canon_peer.starts_with(&canon_claimed);
+        if !(canon_claimed.starts_with(&canon_peer) || canon_peer.starts_with(&canon_claimed)) {
+            return false;
+        }
+        if let Some(claimed_git) = crate::system::resolve_git_toplevel(&canon_claimed) {
+            if !canon_peer.starts_with(&claimed_git) {
+                return false;
+            }
+        }
+        if let Some(peer_git) = crate::system::resolve_git_toplevel(&canon_peer) {
+            if !canon_claimed.starts_with(&peer_git) {
+                return false;
+            }
+        }
+        return true;
     }
     claimed_path == peer_cwd || claimed_path == canon_peer
 }

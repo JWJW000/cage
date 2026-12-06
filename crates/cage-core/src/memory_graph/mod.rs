@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) const MAX_GRAPH_CONFIG_BYTES: usize = 256 * 1024;
 pub(super) const MAX_GRAPH_SOURCE_BYTES: usize = 512_000;
@@ -216,25 +216,25 @@ pub(super) struct CodeGraphIndex {
 const CODE_GRAPH_TTL_SECS: u64 = 120;
 const CODE_GRAPH_MAX_ENTRIES: usize = 32;
 
-pub(super) static CODE_GRAPH_CACHE: OnceLock<
-    Mutex<HashMap<String, (std::time::Instant, CodeGraphIndex)>>,
-> = OnceLock::new();
+type CodeGraphCacheMap = HashMap<String, (std::time::Instant, Arc<CodeGraphIndex>)>;
 
-pub(super) fn get_cached_code_graph(key: &str) -> Option<CodeGraphIndex> {
+pub(super) static CODE_GRAPH_CACHE: OnceLock<Mutex<CodeGraphCacheMap>> = OnceLock::new();
+
+pub(super) fn get_cached_code_graph(key: &str) -> Option<Arc<CodeGraphIndex>> {
     let mut g = CODE_GRAPH_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .ok()?;
     if let Some((ts, idx)) = g.get(key) {
         if ts.elapsed().as_secs() < CODE_GRAPH_TTL_SECS {
-            return Some(idx.clone());
+            return Some(Arc::clone(idx));
         }
         g.remove(key);
     }
     None
 }
 
-pub(super) fn put_cached_code_graph(key: String, idx: CodeGraphIndex) {
+pub(super) fn put_cached_code_graph(key: String, idx: Arc<CodeGraphIndex>) {
     if let Ok(mut g) = CODE_GRAPH_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -273,7 +273,7 @@ pub(crate) fn invalidate_code_graph_cache_for_key(key: &str) {
 /// Returns the cached `file_symbols` map (`rel_path -> Vec<symbol>`) for symbol-level memory grounding (FM-8).
 pub(crate) fn lookup_cached_file_symbols(root: &Path) -> Option<HashMap<String, Vec<String>>> {
     let key = cache_key_for_root(root);
-    get_cached_code_graph(&key).map(|idx| idx.file_symbols)
+    get_cached_code_graph(&key).map(|idx| idx.file_symbols.clone())
 }
 
 pub(super) fn cache_key_for_root(root: &Path) -> String {

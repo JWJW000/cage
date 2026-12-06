@@ -193,7 +193,8 @@ pub(super) fn load_rust_workspace_crates(
         } else {
             format!("{dir}/src")
         };
-        if rel_set.iter().any(|p| p.starts_with(&format!("{src_dir}/"))) {
+        let src_prefix = format!("{src_dir}/");
+        if rel_set.iter().any(|p| p.starts_with(&src_prefix)) {
             map.insert(ident, src_dir);
         }
     }

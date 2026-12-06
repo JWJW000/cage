@@ -271,14 +271,7 @@ pub(super) fn apply_line_replacements_in(
             let mut bak_rec =
                 undo::create_file_backup_from_content(bak_dir, path, idx, Some(pre_raw))?;
             if let Err(err) = atomic_write_text(path, next_content) {
-                for prev in undo_files.iter().rev() {
-                    let target = PathBuf::from(&prev.target_path);
-                    if prev.existed_before {
-                        if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
-                            let _ = atomic_write_text(&target, &orig);
-                        }
-                    }
-                }
+                undo::rollback_staged_writes_and_cleanup(&undo_files, Some(&bak_rec));
                 return Err(err);
             }
             bak_rec.post_sha256 = Some(sha256_text(next_content));

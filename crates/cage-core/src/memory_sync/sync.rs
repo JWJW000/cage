@@ -1,12 +1,12 @@
 use super::{RuleSyncPlan, RuleSyncTargetPreview};
 use crate::memory::invalidate_memory_cache;
 use crate::memory_fix::{
-    atomic_write_text, backup_base_dir, create_file_backup,
-    ensure_repo_relative_memory_path_confined, read_confined_text_capped, record_undo_entry_in,
+    atomic_write_text, backup_base_dir, create_file_backup_from_content,
+    ensure_repo_relative_memory_path_confined, history_file_in, read_confined_text_capped,
+    record_undo_entry_unlocked_in, rollback_staged_writes_and_cleanup, with_state_file_lock,
     MemoryLineDiff, MemoryMutationResult,
 };
 use crate::{CageError, Result};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_SYNC_DOC_BYTES: usize = 2 * 1024 * 1024;
@@ -327,100 +327,107 @@ pub(super) fn apply_canonical_rule_sync_in(
     }
     let (canonical_rel, _) = pick_canonical_rel(&root, canonical_rel_path);
     let canonical_full = ensure_repo_relative_memory_path_confined(&root, &canonical_rel)?;
-    let Some(canonical_body) = read_confined_text_capped(&canonical_full, MAX_SYNC_DOC_BYTES)? else {
-        return Err(CageError::NotFound(format!(
-            "未找到主规则文件 {canonical_rel}，请先创建后再同步"
-        )));
-    };
-    if canonical_body.trim().is_empty() {
-        return Err(CageError::Command(format!(
-            "{canonical_rel} 内容为空，无需同步"
-        )));
-    }
+    let hist_path = history_file_in(bak_dir);
+    let res = with_state_file_lock(&hist_path, || {
+        let Some(canonical_body) = read_confined_text_capped(&canonical_full, MAX_SYNC_DOC_BYTES)? else {
+            return Err(CageError::NotFound(format!(
+                "未找到主规则文件 {canonical_rel}，请先创建后再同步"
+            )));
+        };
+        if canonical_body.trim().is_empty() {
+            return Err(CageError::Command(format!(
+                "{canonical_rel} 内容为空，无需同步"
+            )));
+        }
 
-    let staged = stage_canonical_rule_sync_from_body(&root, &canonical_rel, &canonical_body, target_ids)?;
-    if staged.is_empty() {
-        return Ok(MemoryMutationResult {
+        let staged = stage_canonical_rule_sync_from_body(&root, &canonical_rel, &canonical_body, target_ids)?;
+        if staged.is_empty() {
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run,
+                undo_id: None,
+                changed_files: vec![],
+                diffs: vec![],
+                message: format!("所选目标已与 {canonical_rel} 保持一致"),
+            });
+        }
+
+        let changed_files: Vec<String> = staged
+            .iter()
+            .map(|(full, _, _, _)| full.display().to_string())
+            .collect();
+        let diffs: Vec<MemoryLineDiff> = staged.iter().map(|(_, _, _, d)| d.clone()).collect();
+
+        if dry_run {
+            return Ok(MemoryMutationResult {
+                ok: true,
+                dry_run: true,
+                undo_id: None,
+                changed_files,
+                diffs,
+                message: format!(
+                    "演练预览：将从 {canonical_rel} 同步 {} 份 Agent 规则文件",
+                    staged.len()
+                ),
+            });
+        }
+
+        for (full, _, _, _) in &staged {
+            crate::memory_fix::ensure_writable_memory_path_confined(project_path, full)?;
+        }
+
+        let mut backups: Vec<crate::memory_fix::MemoryUndoFileRecord> = Vec::new();
+        for (seq, (full, orig_raw, next, _)) in staged.iter().enumerate() {
+            let mut bak =
+                create_file_backup_from_content(bak_dir, full, seq, orig_raw.as_deref())?;
+            if let Err(err) = atomic_write_text(full, next) {
+                rollback_staged_writes_and_cleanup(&backups, Some(&bak));
+                return Err(err);
+            }
+            bak.post_sha256 = Some(crate::memory_fix::sha256_text(next));
+            backups.push(bak);
+        }
+
+        let target_labels: Vec<&str> = diffs.iter().map(|d| d.label.as_str()).collect();
+        let summary = format!(
+            "从 {canonical_rel} 同步规则至 {}",
+            target_labels.join(" · ")
+        );
+        let undo_id = record_undo_entry_unlocked_in(
+            bak_dir,
+            project_path,
+            "sync_rules",
+            summary,
+            backups,
+            None,
+        )?;
+
+        Ok(MemoryMutationResult {
             ok: true,
-            dry_run,
-            undo_id: None,
-            changed_files: vec![],
-            diffs: vec![],
-            message: format!("所选目标已与 {canonical_rel} 保持一致"),
-        });
-    }
-
-    let changed_files: Vec<String> = staged
-        .iter()
-        .map(|(full, _, _)| full.display().to_string())
-        .collect();
-    let diffs: Vec<MemoryLineDiff> = staged.iter().map(|(_, _, d)| d.clone()).collect();
-
-    if dry_run {
-        return Ok(MemoryMutationResult {
-            ok: true,
-            dry_run: true,
-            undo_id: None,
+            dry_run: false,
+            undo_id: Some(undo_id),
             changed_files,
             diffs,
             message: format!(
-                "演练预览：将从 {canonical_rel} 同步 {} 份 Agent 规则文件",
+                "已从 {canonical_rel} 同步 {} 份规则文件（支持一键撤销）",
                 staged.len()
             ),
-        });
+        })
+    })?;
+    if !res.dry_run && !res.changed_files.is_empty() {
+        invalidate_memory_cache();
     }
-
-    for (full, _, _) in &staged {
-        crate::memory_fix::ensure_writable_memory_path_confined(project_path, full)?;
-    }
-
-    let mut backups: Vec<crate::memory_fix::MemoryUndoFileRecord> = Vec::new();
-    for (seq, (full, next, _)) in staged.iter().enumerate() {
-        let mut bak = create_file_backup(bak_dir, full, seq)?;
-        if let Err(err) = atomic_write_text(full, next) {
-            for prev in backups.iter().rev() {
-                let pt = PathBuf::from(&prev.target_path);
-                if prev.existed_before {
-                    if let Ok(orig) = fs::read_to_string(&prev.backup_path) {
-                        let _ = atomic_write_text(&pt, &orig);
-                    }
-                } else {
-                    let _ = fs::remove_file(&pt);
-                }
-            }
-            return Err(err);
-        }
-        bak.post_sha256 = Some(crate::memory_fix::sha256_text(next));
-        backups.push(bak);
-    }
-
-    let target_labels: Vec<&str> = diffs.iter().map(|d| d.label.as_str()).collect();
-    let summary = format!(
-        "从 {canonical_rel} 同步规则至 {}",
-        target_labels.join(" · ")
-    );
-    let undo_id = record_undo_entry_in(bak_dir, project_path, "sync_rules", summary, backups)?;
-    invalidate_memory_cache();
-
-    Ok(MemoryMutationResult {
-        ok: true,
-        dry_run: false,
-        undo_id: Some(undo_id),
-        changed_files,
-        diffs,
-        message: format!(
-            "已从 {canonical_rel} 同步 {} 份规则文件（支持一键撤销）",
-            staged.len()
-        ),
-    })
+    Ok(res)
 }
+
+pub(crate) type StagedSyncWrite = (PathBuf, Option<String>, String, MemoryLineDiff);
 
 pub(crate) fn stage_canonical_rule_sync_from_body(
     root: &Path,
     canonical_rel: &str,
     canonical_body: &str,
     target_ids: &[String],
-) -> Result<Vec<(PathBuf, String, MemoryLineDiff)>> {
+) -> Result<Vec<StagedSyncWrite>> {
     if crate::guard::redact_secrets_in_text(canonical_body) != canonical_body {
         return Err(CageError::SafetyBlocked(format!(
             "安全护栏：主规则文件 `{canonical_rel}` 包含疑似敏感密钥，已阻止同步扩散至其他 Agent 规则文件"
@@ -472,7 +479,7 @@ pub(crate) fn stage_canonical_rule_sync_from_body(
                 next.lines().count()
             ),
         };
-        staged.push((target_full, next, diff));
+        staged.push((target_full, existing, next, diff));
     }
     Ok(staged)
 }

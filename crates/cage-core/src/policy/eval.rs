@@ -1,5 +1,5 @@
 use super::rules::{
-    evaluate_mcp_tool_rule, is_hard_denied_allowed_write_path, is_rce_or_hijack_env_key,
+    evaluate_mcp_tool_rule_for_spec, is_hard_denied_allowed_write_path, is_rce_or_hijack_env_key,
     is_valid_env_key, parse_mcp_tool_rule, profile_strictness, sanitize_repo_relative_path,
     McpToolRuleAction,
 };
@@ -49,6 +49,7 @@ fn compute_effective_policy(
             eff.env_policy = Some("scrub".into());
             tightenings.push("强制环境变量脱敏 scrub".into());
         } else if norm == "inherit" {
+            high_risk.push("env_policy = inherit 将透传全部宿主环境变量与凭据".into());
             if trusted {
                 eff.env_policy = Some("inherit".into());
             } else {
@@ -512,6 +513,9 @@ fn is_genuine_git_root(dir: &Path) -> bool {
     if meta.is_dir() {
         return dot_git.join("HEAD").is_file() && dot_git.join("objects").is_dir();
     }
+    if meta.is_file() {
+        return crate::memory_sync::resolve_git_dir_pub(dir).is_some();
+    }
     false
 }
 
@@ -560,7 +564,7 @@ pub fn find_repo_policy_root(cwd: &Path) -> Option<PathBuf> {
         .find(|d| dir_has_valid_local_policy_file(d))
 }
 
-fn merge_tightening_only(
+pub(super) fn merge_tightening_only(
     base_root: &Path,
     base: &mut RepoPolicySpec,
     nested_root: &Path,
@@ -625,27 +629,27 @@ fn merge_tightening_only(
             base.allowed_mcp_servers_enforced = true;
         }
     }
-    for rule in &nested.mcp_tool_rules {
-        if let Some((action, _)) = parse_mcp_tool_rule(rule) {
-            if base.mcp_tool_rules.contains(rule) {
-                continue;
-            }
-            match action {
-                McpToolRuleAction::Deny => {
-                    base.mcp_tool_rules.insert(0, rule.clone());
+    let collect_tightening_layer = |rules: &[String]| -> Vec<String> {
+        let mut layer = Vec::new();
+        for rule in rules {
+            if let Some((action, _)) = parse_mcp_tool_rule(rule) {
+                if matches!(action, McpToolRuleAction::Deny | McpToolRuleAction::Approve)
+                    && !layer.contains(rule)
+                {
+                    layer.push(rule.clone());
                 }
-                McpToolRuleAction::Approve => {
-                    let insert_pos = base
-                        .mcp_tool_rules
-                        .iter()
-                        .position(|r| {
-                            matches!(parse_mcp_tool_rule(r), Some((McpToolRuleAction::Allow, _)))
-                        })
-                        .unwrap_or(base.mcp_tool_rules.len());
-                    base.mcp_tool_rules.insert(insert_pos, rule.clone());
-                }
-                McpToolRuleAction::Allow => {}
             }
+        }
+        layer
+    };
+    let primary_nested_layer = collect_tightening_layer(&nested.mcp_tool_rules);
+    if !primary_nested_layer.is_empty() {
+        base.nested_mcp_tool_rule_layers.push(primary_nested_layer);
+    }
+    for extra_layer in &nested.nested_mcp_tool_rule_layers {
+        let tightened = collect_tightening_layer(extra_layer);
+        if !tightened.is_empty() {
+            base.nested_mcp_tool_rule_layers.push(tightened);
         }
     }
     if let Some(nd) = nested.daily_budget_usd.filter(|v| v.is_finite() && *v > 0.0) {
@@ -805,11 +809,11 @@ pub fn evaluate_policy_check(
                 reason: format!("仓级策略 .cage.toml 未授权该 MCP 服务 · {server}"),
             });
         } else {
-            let m = evaluate_mcp_tool_rule(
+            let m = evaluate_mcp_tool_rule_for_spec(
                 server,
                 tool,
                 &cfg.mcp_tool_rules,
-                &report.effective_policy.mcp_tool_rules,
+                &report.effective_policy,
             );
             let (dec, rule_id, reason) = match m.action {
                 McpToolRuleAction::Deny => (

@@ -8,11 +8,12 @@ use crate::memory::ProjectMemoryDetail;
 use crate::{CageError, Result};
 use std::collections::{HashSet, VecDeque};
 use std::path::Path;
+use std::sync::Arc;
 
 fn load_or_build_code_graph_index(
     root: &Path,
     facts: &[crate::memory::MemoryFact],
-) -> Result<CodeGraphIndex> {
+) -> Result<Arc<CodeGraphIndex>> {
     let key = cache_key_for_root(root);
     if let Some(idx) = get_cached_code_graph(&key) {
         return Ok(idx);

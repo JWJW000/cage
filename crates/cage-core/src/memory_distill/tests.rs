@@ -354,3 +354,26 @@ fn phase7_hardens_distill_dlp_sync_title_redaction_and_0600_state() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn strip_injected_xml_blocks_is_linear_on_unclosed_and_nested_tags() {
+    let nested = "keep <system-reminder attr=\"1\">outer <system-reminder>inner</system-reminder> tail</system-reminder> end";
+    let cleaned = extract::strip_injected_xml_blocks(nested);
+    assert_eq!(cleaned.split_whitespace().collect::<Vec<_>>(), vec!["keep", "end"]);
+
+    let half_closed = "prefix <system-reminder> unclosed <system-reminder>inner</system-reminder> suffix";
+    let cleaned_half = extract::strip_injected_xml_blocks(half_closed);
+    assert!(cleaned_half.contains("prefix <system-reminder> unclosed"));
+    assert!(cleaned_half.contains("suffix"));
+    assert!(!cleaned_half.contains("inner"));
+
+    let adversarial = "<system-reminder>".repeat(5_000);
+    let started = std::time::Instant::now();
+    let out = extract::strip_injected_xml_blocks(&adversarial);
+    assert_eq!(out.len(), adversarial.len());
+    assert!(
+        started.elapsed().as_millis() < 500,
+        "strip_injected_xml_blocks took too long: {:?}",
+        started.elapsed()
+    );
+}

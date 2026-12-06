@@ -739,3 +739,65 @@ fn tui_phase8_approval_modal_targets_exact_id_handles_disconnects_and_cjk_width(
     assert!(!app.filter_mode);
     assert!(app.filter_query.is_empty());
 }
+
+#[test]
+fn phase21_alt_key_cancels_destructive_and_approval_modals() {
+    let mut app = AppState::from_parts(None, empty_collected_state());
+    let now = Utc::now();
+
+    app.help_modal = true;
+    assert!(handle_key_event_with_mods(&mut app, KeyCode::Char('y'), KeyModifiers::ALT).is_continue());
+    assert!(!app.help_modal);
+
+    app.confirm_kill = Some(KillTarget::Session {
+        pid: 999_999,
+        agent_name: "Claude".into(),
+        project_name: "demo".into(),
+        memory_bytes: 0,
+    });
+    assert!(handle_key_event_with_mods(&mut app, KeyCode::Char('y'), KeyModifiers::ALT).is_continue());
+    assert!(app.confirm_kill.is_none());
+    assert_eq!(app.toast, "Termination cancelled.");
+
+    app.confirm_restore = Some(CheckpointItem {
+        id: "ckpt-1".into(),
+        ref_name: "refs/cage/checkpoints/ckpt-1".into(),
+        commit_sha: "1111111".into(),
+        tree_sha: "0000000".into(),
+        head_sha: "abcdef1".into(),
+        branch: "main".into(),
+        label: "pre-edit".into(),
+        agent: "claude".into(),
+        created_at: now,
+        changed_files: 1,
+    });
+    assert!(handle_key_event_with_mods(&mut app, KeyCode::Char('y'), KeyModifiers::ALT).is_continue());
+    assert!(app.confirm_restore.is_none());
+    assert_eq!(app.toast, "Restore cancelled.");
+
+    app.confirm_prune = Some(5);
+    assert!(handle_key_event_with_mods(&mut app, KeyCode::Char('y'), KeyModifiers::ALT).is_continue());
+    assert!(app.confirm_prune.is_none());
+    assert_eq!(app.toast, "Prune cancelled.");
+
+    app.pending_approvals.push(PendingApprovalRequest {
+        request_id: "req-alt-1".into(),
+        agent: "claude".into(),
+        project: "demo".into(),
+        cwd: Some("/tmp/demo".into()),
+        tool_name: "Bash".into(),
+        summary: "rm -rf /tmp/foo".into(),
+        rule_verdict: Some("block".into()),
+        created_at: now,
+        expires_at: now + chrono::Duration::seconds(60),
+    });
+    app.approval_inspect_modal = Some(app.pending_approvals[0].clone());
+    assert!(handle_key_event_with_mods(&mut app, KeyCode::Char('A'), KeyModifiers::ALT).is_continue());
+    assert!(app.approval_inspect_modal.is_none());
+    assert_eq!(
+        app.pending_approvals.len(),
+        1,
+        "Alt+A must close approval modal without approving the pending request"
+    );
+    assert!(app.recently_resolved_approvals.is_empty());
+}

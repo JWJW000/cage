@@ -152,16 +152,25 @@ pub(super) fn handle_key_event_with_mods(
     }
 
     if app.help_modal {
-        match code {
-            KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
-                app.help_modal = false;
+        if modifiers.contains(KeyModifiers::ALT) {
+            app.help_modal = false;
+        } else {
+            match code {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
+                    app.help_modal = false;
+                }
+                _ => {}
             }
-            _ => {}
         }
         return ControlFlow::Continue(());
     }
 
     if let Some(target) = app.confirm_kill.clone() {
+        if modifiers.contains(KeyModifiers::ALT) {
+            app.confirm_kill = None;
+            app.toast = "Termination cancelled.".into();
+            return ControlFlow::Continue(());
+        }
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 let pid = match target {
@@ -181,6 +190,11 @@ pub(super) fn handle_key_event_with_mods(
     }
 
     if let Some(ckpt) = app.confirm_restore.clone() {
+        if modifiers.contains(KeyModifiers::ALT) {
+            app.confirm_restore = None;
+            app.toast = "Restore cancelled.".into();
+            return ControlFlow::Continue(());
+        }
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 app.confirm_restore = None;
@@ -196,6 +210,11 @@ pub(super) fn handle_key_event_with_mods(
     }
 
     if let Some(keep) = app.confirm_prune {
+        if modifiers.contains(KeyModifiers::ALT) {
+            app.confirm_prune = None;
+            app.toast = "Prune cancelled.".into();
+            return ControlFlow::Continue(());
+        }
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 app.confirm_prune = None;
@@ -215,6 +234,11 @@ pub(super) fn handle_key_event_with_mods(
         .as_ref()
         .map(|m| m.request_id.clone())
     {
+        if modifiers.contains(KeyModifiers::ALT) {
+            app.approval_inspect_modal = None;
+            app.toast = "Approval inspection closed.".into();
+            return ControlFlow::Continue(());
+        }
         match code {
             KeyCode::Char('A') | KeyCode::Char('y') | KeyCode::Char('Y') => {
                 app.approval_inspect_modal = None;

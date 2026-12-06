@@ -87,7 +87,10 @@ pub(crate) async fn prune_worktree_cmd(
     dry_run: bool,
 ) -> Result<WorktreePruneResult, String> {
     spawn_blocking_res("清理 Worktree 线程异常", move || {
-        core_prune_worktree(&worktree_path, force, dry_run)
+        let wt = expand_tilde_path(worktree_path.trim())
+            .display()
+            .to_string();
+        core_prune_worktree(&wt, force, dry_run)
     })
     .await
 }
@@ -105,7 +108,7 @@ pub(crate) async fn search_session_transcripts_cmd(
             &query,
             agent.as_deref(),
             project.as_deref(),
-            days.or(Some(30)),
+            days,
             limit.unwrap_or(18),
         )
     })
@@ -153,7 +156,11 @@ pub(crate) async fn export_session_transcript_cmd(
 
 #[tauri::command]
 pub(crate) async fn list_checkpoints_cmd(repo_path: String) -> Result<Vec<CheckpointItem>, String> {
-    spawn_blocking_res("读取影子快照列表异常", move || core_list_checkpoints(&repo_path)).await
+    spawn_blocking_res("读取影子快照列表异常", move || {
+        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        core_list_checkpoints(&repo)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -163,7 +170,8 @@ pub(crate) async fn create_checkpoint_cmd(
     agent: Option<String>,
 ) -> Result<CheckpointCreateResult, String> {
     spawn_blocking_res("创建影子快照异常", move || {
-        core_create_checkpoint(&repo_path, label.as_deref(), agent.as_deref(), false)
+        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        core_create_checkpoint(&repo, label.as_deref(), agent.as_deref(), false)
     })
     .await
 }
@@ -174,7 +182,8 @@ pub(crate) async fn diff_checkpoint_cmd(
     checkpoint_id: String,
 ) -> Result<CheckpointDiffResult, String> {
     spawn_blocking_res("比对影子快照异常", move || {
-        core_diff_checkpoint(&repo_path, &checkpoint_id)
+        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        core_diff_checkpoint(&repo, &checkpoint_id)
     })
     .await
 }
@@ -187,7 +196,8 @@ pub(crate) async fn restore_checkpoint_cmd(
     dry_run: bool,
 ) -> Result<CheckpointRestoreResult, String> {
     spawn_blocking_res("回滚影子快照异常", move || {
-        core_restore_checkpoint(&repo_path, &checkpoint_id, &files, dry_run)
+        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        core_restore_checkpoint(&repo, &checkpoint_id, &files, dry_run)
     })
     .await
 }
@@ -199,7 +209,8 @@ pub(crate) async fn prune_checkpoints_cmd(
     dry_run: bool,
 ) -> Result<CheckpointPruneResult, String> {
     spawn_blocking_res("清理影子快照异常", move || {
-        core_prune_checkpoints(&repo_path, keep, dry_run)
+        let repo = expand_tilde_path(repo_path.trim()).display().to_string();
+        core_prune_checkpoints(&repo, keep, dry_run)
     })
     .await
 }
@@ -302,9 +313,15 @@ pub(crate) async fn create_agent_worktree_cmd(
         .map_err(|e| e.to_string())?;
 
         if let Some((cmd, term_id)) = planned_launch {
-            let launch = launch_command_in_terminal(&term_id, Path::new(&res.worktree_path), &cmd)
-                .map_err(|e| e.to_string())?;
-            res.launched_terminal = Some(launch.terminal_name);
+            match launch_command_in_terminal(&term_id, Path::new(&res.worktree_path), &cmd) {
+                Ok(launch) => {
+                    res.launched_terminal = Some(launch.terminal_name);
+                }
+                Err(err) => {
+                    res.launched_terminal = None;
+                    res.message = format!("{}；但启动终端失败：{err}", res.message);
+                }
+            }
         }
         Ok(res)
     })

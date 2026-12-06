@@ -10,16 +10,39 @@ export type RunSerializedConfigMutation = <T>(
 ) => Promise<T>;
 
 export interface UseConfigSaverDeps {
+  currentConfig: CageConfig | null;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   showToast: (text: string, tone?: ToastMsg["tone"], undoId?: string) => void;
 }
 
-export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
+function diffConfigPatch(base: CageConfig | null, next: CageConfig): Partial<CageConfig> | null {
+  if (!base) return null;
+  const patch: Record<string, unknown> = {};
+  const keys = new Set([...Object.keys(base), ...Object.keys(next)]) as Set<keyof CageConfig>;
+  for (const key of keys) {
+    if (JSON.stringify(base[key]) !== JSON.stringify(next[key])) {
+      patch[key] = next[key];
+    }
+  }
+  return patch as Partial<CageConfig>;
+}
+
+export function useConfigSaver({ currentConfig, setStatus, showToast }: UseConfigSaverDeps) {
   const timerRef = useRef<number | null>(null);
   const writeSeqRef = useRef(0);
+  const mutationEpochRef = useRef(0);
   const inFlightCountRef = useRef(0);
   const inFlightPromiseRef = useRef<Promise<void> | null>(null);
-  const pendingDraftRef = useRef<CageConfig | null>(null);
+  const latestConfigRef = useRef<CageConfig | null>(currentConfig);
+  const pendingDraftRef = useRef<{
+    draft: CageConfig;
+    patch: Partial<CageConfig> | null;
+    mutationEpoch: number;
+  } | null>(null);
+
+  if (currentConfig && !pendingDraftRef.current) {
+    latestConfigRef.current = currentConfig;
+  }
 
   useEffect(() => {
     return () => {
@@ -28,7 +51,13 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
   }, []);
 
   const commitConfigSave = useCallback(
-    (draft: CageConfig, seq: number, toastOnSuccess: boolean): Promise<void> => {
+    (
+      draft: CageConfig,
+      patch: Partial<CageConfig> | null,
+      draftMutationEpoch: number,
+      seq: number,
+      toastOnSuccess: boolean
+    ): Promise<void> => {
       inFlightCountRef.current += 1;
       const prevFlight = inFlightPromiseRef.current;
       let savePromise: Promise<void> | null = null;
@@ -37,7 +66,17 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
           await prevFlight.catch(() => {});
         }
         try {
-          const saved = await invoke<CageConfig>("update_config", { config: draft });
+          let payload = draft;
+          if (patch && mutationEpochRef.current !== draftMutationEpoch) {
+            try {
+              const fresh = await invoke<CageConfig>("get_config");
+              payload = { ...fresh, ...patch };
+            } catch {
+              payload = draft;
+            }
+          }
+          const saved = await invoke<CageConfig>("update_config", { config: payload });
+          latestConfigRef.current = saved;
           if (writeSeqRef.current === seq) {
             setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
             if (toastOnSuccess) showToast("配置已保存");
@@ -47,6 +86,7 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
             showToast(`保存配置失败：${String(e)}`, "err");
             try {
               const fresh = await invoke<CageConfig>("get_config");
+              latestConfigRef.current = fresh;
               if (writeSeqRef.current === seq) {
                 setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
               }
@@ -69,7 +109,15 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
   const handleSaveConfig = useCallback(
     (next: CageConfig) => {
       const seq = ++writeSeqRef.current;
-      pendingDraftRef.current = next;
+      const existingPending = pendingDraftRef.current;
+      const base = latestConfigRef.current;
+      const delta = diffConfigPatch(base, next);
+      const mergedPatch =
+        existingPending?.patch && delta
+          ? { ...existingPending.patch, ...delta }
+          : (delta ?? existingPending?.patch ?? null);
+      const draftEpoch = existingPending?.mutationEpoch ?? mutationEpochRef.current;
+      pendingDraftRef.current = { draft: next, patch: mergedPatch, mutationEpoch: draftEpoch };
       setStatus((prev) => (prev ? { ...prev, config: next } : prev));
       if (timerRef.current) window.clearTimeout(timerRef.current);
       if (IS_DEMO) {
@@ -84,8 +132,15 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
       }
       timerRef.current = window.setTimeout(() => {
         timerRef.current = null;
+        const item = pendingDraftRef.current;
         pendingDraftRef.current = null;
-        void commitConfigSave(next, seq, true);
+        void commitConfigSave(
+          item?.draft ?? next,
+          item?.patch ?? mergedPatch,
+          item?.mutationEpoch ?? draftEpoch,
+          seq,
+          true
+        );
       }, 350);
     },
     [commitConfigSave, setStatus, showToast]
@@ -106,12 +161,12 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
         await inFlightPromiseRef.current;
         continue;
       }
-      const draft = pendingDraftRef.current;
+      const pending = pendingDraftRef.current;
       pendingDraftRef.current = null;
-      if (draft && !IS_DEMO && IS_TAURI) {
+      if (pending && !IS_DEMO && IS_TAURI) {
         const seq = ++writeSeqRef.current;
         flushedAny = true;
-        await commitConfigSave(draft, seq, false);
+        await commitConfigSave(pending.draft, pending.patch, pending.mutationEpoch, seq, false);
       }
     }
     if (!flushedAny) {
@@ -138,6 +193,7 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
         }
         const seq = ++writeSeqRef.current;
         const result = await fn();
+        mutationEpochRef.current += 1;
         applyResult?.(result, writeSeqRef.current === seq);
         return result;
       } finally {

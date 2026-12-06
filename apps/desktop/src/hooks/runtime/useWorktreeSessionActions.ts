@@ -361,6 +361,11 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      if (!query.trim()) {
+        setSessionSearch(null);
+        setSearchingSessions(false);
+        return;
+      }
       setSearchingSessions(true);
       try {
         const rep = await invoke<SessionSearchReport>("search_session_transcripts_cmd", {

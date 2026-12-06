@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { InspectorDrawer } from "../../components/ui/InspectorDrawer";
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import { MacToggle } from "../../components/ui/MacToggle";
@@ -352,10 +352,13 @@ export function CreateWorktreeDrawer({
   const [createTerminal, setCreateTerminal] = useState(defaultTerminal);
   const [creatingWorktree, setCreatingWorktree] = useState(false);
   const [createRepoTrust, setCreateRepoTrust] = useState<RepoTrustReport | null>(null);
+  const prevRepoOptionsCountRef = useRef(repoOptions.length);
 
   useEffect(() => {
+    const prevCount = prevRepoOptionsCountRef.current;
+    prevRepoOptionsCountRef.current = repoOptions.length;
     if (repoOptions.length === 0) {
-      if (createRepoPath) setCreateRepoPath("");
+      if (prevCount > 0 && createRepoPath) setCreateRepoPath("");
       return;
     }
     if (!createRepoPath || !repoOptions.some((o) => o.value === createRepoPath)) {

@@ -3,6 +3,7 @@ import { ChevronRight, History, Search } from "lucide-react";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type { SessionSearchReport } from "../../types";
 import { clickableRowProps } from "../../lib/a11y";
+import { IS_DEMO } from "../../lib/demoDlp";
 import { fmtLocalDateTime } from "../../utils";
 
 interface Props {
@@ -41,7 +42,7 @@ export function SessionsTab({
       autoLoadedRef.current = false;
       return;
     }
-    if (!sessionSearch && !autoLoadedRef.current && onSearchSessions) {
+    if (IS_DEMO && !sessionSearch && !autoLoadedRef.current && onSearchSessions) {
       autoLoadedRef.current = true;
       void onSearchSessions("", undefined, 30);
     }

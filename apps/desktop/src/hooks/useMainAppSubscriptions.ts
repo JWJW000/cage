@@ -267,6 +267,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     if (view === "memory" && selectedProjectPath) {
       loadProjectMemory(selectedProjectPath);
       if (!IS_DEMO && IS_TAURI && !isGlobalMemoryPath(selectedProjectPath)) {
+        setGitHookStatus((prev) => (prev && prev.project_path === selectedProjectPath ? prev : null));
         invoke<MemoryGitHookStatus>("get_memory_git_hook_status", {
           projectPath: selectedProjectPath,
         })

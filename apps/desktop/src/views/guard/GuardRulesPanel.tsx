@@ -46,11 +46,9 @@ export function GuardRulesPanel({
   const regexError = useMemo(() => {
     const p = newPattern.trim();
     if (!p) return null;
-    // Rust regex supports inline flags like `(?i)` / `(?m)` that JS `RegExp` rejects; strip before pre-checking.
-    const jsCheckable = p.replace(/^(?:\(\?[imsuxU-]+\))+/, "");
-    if (!jsCheckable) return null;
+    if (/\(\?[imsuxU-]+[:)]/.test(p)) return null;
     try {
-      new RegExp(jsCheckable);
+      new RegExp(p);
       return null;
     } catch (e) {
       return e instanceof Error ? e.message : "正则表达式语法无效";

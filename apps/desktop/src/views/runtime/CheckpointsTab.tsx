@@ -90,10 +90,10 @@ export function CheckpointsTab({
   }, [status.memory_overview.projects, worktreeRadar]);
 
   useEffect(() => {
-    if (!ckptRepo && ckptRepoOptions.length > 0) {
+    if (!ckptCustomPathMode && !ckptRepo && ckptRepoOptions.length > 0) {
       setCkptRepo(ckptRepoOptions[0].value);
     }
-  }, [ckptRepo, ckptRepoOptions]);
+  }, [ckptCustomPathMode, ckptRepo, ckptRepoOptions]);
 
   const reloadCheckpoints = async (repoPath: string) => {
     const trimmed = repoPath.trim();

@@ -4,6 +4,7 @@ import { RingGauge } from "../components/charts/RingGauge";
 import { SegmentedBar } from "../components/charts/SegmentedBar";
 import { MacPopUpButton } from "../components/ui/MacPopUpButton";
 import { SegmentedControl } from "../components/ui/SegmentedControl";
+import { IS_DEMO } from "../lib/demoDlp";
 import type {
   BatchFixItem,
   CageConfig,
@@ -170,7 +171,7 @@ interface Props {
 export function MemoryView({
   status,
   selectedProjectPath,
-  detail,
+  detail: rawDetail,
   loading,
   distilling,
   onSelectProject,
@@ -230,6 +231,11 @@ export function MemoryView({
   const [drawerAction, setDrawerAction] = useState<DrawerPendingAction | null>(null);
   const [batchModalOpen, setBatchModalOpen] = useState(false);
   const [undoModalOpen, setUndoModalOpen] = useState(false);
+
+  const detail =
+    !IS_DEMO && rawDetail && selectedProjectPath && rawDetail.summary.path !== selectedProjectPath
+      ? null
+      : rawDetail;
 
   useEffect(() => {
     setSelectedFact(null);

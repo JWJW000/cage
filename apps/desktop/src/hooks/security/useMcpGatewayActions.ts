@@ -50,7 +50,9 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
   mcpSecurityRef.current = mcpSecurity;
   const probeSeqRef = useRef(0);
   const inFlightPinKeysRef = useRef<Set<string>>(new Set());
+  const inFlightOpsRef = useRef<Set<string>>(new Set());
   const gatewayOpInFlightRef = useRef(false);
+  const manualGatewayRefreshSeqRef = useRef(0);
   const skillsScanSeqRef = useRef(0);
 
   const handleRegisterCageMcp = useCallback(
@@ -75,6 +77,10 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         );
         return;
       }
+      if (!IS_TAURI) return;
+      const opKey = `register-cage-mcp:${agentId}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       setRegisteringCageMcp(true);
       try {
         const results = await invoke<McpActionResult[]>("register_cage_mcp", {
@@ -92,6 +98,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
       } catch (e) {
         showToast(`注册 Cage MCP 失败：${String(e)}`, "err");
       } finally {
+        inFlightOpsRef.current.delete(opKey);
         setRegisteringCageMcp(false);
       }
     },
@@ -120,6 +127,10 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`${srv.enabled ? "已停用" : "已启用"} MCP 服务 ${srv.name}`);
         return;
       }
+      if (!IS_TAURI) return;
+      const opKey = `toggle-mcp:${srv.source_id}:${srv.name}:${dryRun}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<McpActionResult>("set_mcp_enabled", {
           sourceId: srv.source_id,
@@ -131,6 +142,8 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`切换 MCP 状态失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -146,12 +159,18 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         );
         return;
       }
+      if (!IS_TAURI) return;
+      const opKey = `sync-mcp:${fromId}:${toId}:${dryRun}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<McpSyncResult>("sync_mcp", { fromId, toId, dryRun });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`同步失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -175,12 +194,18 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast("已开启 Claude Code 按需加载");
         return;
       }
+      if (!IS_TAURI) return;
+      const opKey = `optimize-tool-search:${dryRun}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const msg = await invoke<string>("optimize_tool_search", { dryRun });
         showToast(msg);
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`优化配置失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -347,6 +372,10 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`已从 ${srv.source} 卸载 MCP「${srv.name}」`);
         return true;
       }
+      if (!IS_TAURI) return false;
+      const opKey = `uninstall-mcp:${srv.source_id}:${srv.name}:${dryRun}`;
+      if (inFlightOpsRef.current.has(opKey)) return false;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<McpUninstallResult>("uninstall_mcp", {
           sourceId: srv.source_id,
@@ -359,6 +388,8 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
       } catch (e) {
         showToast(`卸载 MCP 失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -394,6 +425,10 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         );
         return true;
       }
+      if (!IS_TAURI) return false;
+      const opKey = `uninstall-skill:${targetPath}:${dryRun}`;
+      if (inFlightOpsRef.current.has(opKey)) return false;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<SkillUninstallResult>("uninstall_skill", {
           path: targetPath,
@@ -405,6 +440,8 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
       } catch (e) {
         showToast(`卸载失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -507,6 +544,10 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`已将技能「${skillName}」同步至 ${targetList.length} 个目标`);
         return;
       }
+      if (!IS_TAURI) return;
+      const opKey = `sync-skill:${skillName}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<SkillSyncResult>("sync_skill_cross_agent", {
           skillName,
@@ -517,6 +558,8 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         await refresh(true);
       } catch (e) {
         showToast(`技能同步失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -714,6 +757,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
     }
     if (!IS_TAURI) return;
     const seq = ++gatewayRefreshSeqRef.current;
+    const manualSeq = ++manualGatewayRefreshSeqRef.current;
     setRefreshingGateway(true);
     try {
       const st = await invoke<McpGatewayStatus>("refresh_mcp_gateway_catalog_cmd", {
@@ -728,7 +772,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
       setGatewayError(String(e));
       showToast(`刷新 MCP 网关目录失败：${String(e)}`, "err");
     } finally {
-      if (gatewayRefreshSeqRef.current === seq) {
+      if (manualGatewayRefreshSeqRef.current === manualSeq) {
         setRefreshingGateway(false);
       }
     }

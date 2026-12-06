@@ -41,7 +41,7 @@ export interface BillingSettingsActionsDeps {
   setInstallingUpdate: Dispatch<SetStateAction<boolean>>;
   setCageCliPath: Dispatch<SetStateAction<string | null>>;
   setInstallingCli: Dispatch<SetStateAction<boolean>>;
-  setRefreshing: Dispatch<SetStateAction<boolean>>;
+  setRescanningCaches: Dispatch<SetStateAction<boolean>>;
   refresh: (silent?: boolean, force?: boolean) => Promise<void>;
   showToast: (text: string, tone?: ToastMsg["tone"], undoId?: string) => void;
 }
@@ -62,7 +62,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     setInstallingUpdate,
     setCageCliPath,
     setInstallingCli,
-    setRefreshing,
+    setRescanningCaches,
     refresh,
     showToast,
   } = deps;
@@ -245,7 +245,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     const opKey = "rescan-caches";
     if (inFlightRef.current.has(opKey)) return;
     inFlightRef.current.add(opKey);
-    setRefreshing(true);
+    setRescanningCaches(true);
     try {
       const report = await invoke<CleanerReport>("scan_dev_caches");
       setStatus((prev) => (prev ? { ...prev, cleaner: report } : prev));
@@ -254,9 +254,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       showToast(`扫描缓存失败：${String(e)}`, "err");
     } finally {
       inFlightRef.current.delete(opKey);
-      setRefreshing(false);
+      setRescanningCaches(false);
     }
-  }, [showToast]);
+  }, [setRescanningCaches, setStatus, showToast]);
 
   const handleInstallCli = useCallback(async () => {
     if (IS_DEMO) {

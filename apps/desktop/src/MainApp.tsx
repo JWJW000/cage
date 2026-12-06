@@ -119,6 +119,7 @@ export function MainApp({
   const [distilling, setDistilling] = useState(false);
 
   const [refreshing, setRefreshing] = useState(false);
+  const [rescanningCaches, setRescanningCaches] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [toast, setToast] = useState<ToastMsg | null>(null);
@@ -294,7 +295,7 @@ export function MainApp({
     runSerializedConfigMutation,
     snapshotConfigWriteSeq,
     hasPendingConfigSave,
-  } = useConfigSaver({ setStatus, showToast });
+  } = useConfigSaver({ currentConfig: status?.config ?? null, setStatus, showToast });
 
   const loadProjectMemory = useCallback(
     async (projectPath: string, forceRefresh = false) => {
@@ -308,6 +309,7 @@ export function MainApp({
         return;
       }
       if (!IS_TAURI) return;
+      setMemoryDetail((prev) => (prev && prev.summary.path === projectPath ? prev : null));
       setMemoryLoading(true);
       try {
         const d = await invoke<ProjectMemoryDetail>("get_project_memory", {
@@ -318,6 +320,7 @@ export function MainApp({
         setMemoryDetail(d);
       } catch (e) {
         if (memoryLoadSeqRef.current === seq) {
+          setMemoryDetail((prev) => (prev && prev.summary.path === projectPath ? prev : null));
           showToast(`读取项目记忆失败：${String(e)}`, "err");
         }
       } finally {
@@ -629,7 +632,7 @@ export function MainApp({
     setInstallingUpdate,
     setCageCliPath,
     setInstallingCli,
-    setRefreshing,
+    setRescanningCaches,
     refresh,
     showToast,
   });
@@ -767,7 +770,7 @@ export function MainApp({
           view={view}
           scrolled={scrolled}
           effectiveTheme={effectiveTheme}
-          refreshing={refreshing}
+          refreshing={refreshing || rescanningCaches}
           onThemeChange={setTheme}
           onRefresh={() => refresh(false)}
         />

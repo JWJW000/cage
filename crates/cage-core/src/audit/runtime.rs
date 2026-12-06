@@ -276,7 +276,7 @@ pub(crate) fn detect_telemetry_host(endpoint: &str) -> Option<&'static str> {
     None
 }
 
-fn has_likely_local_docker_daemon() -> bool {
+fn has_likely_local_docker_daemon(home_opt: Option<&Path>) -> bool {
     if std::env::var_os("DOCKER_HOST").is_some_and(|v| !v.is_empty())
         || std::env::var_os("DOCKER_CONTEXT").is_some_and(|v| !v.is_empty())
     {
@@ -287,7 +287,7 @@ fn has_likely_local_docker_daemon() -> bool {
             return true;
         }
     }
-    if let Some(home) = dirs::home_dir() {
+    if let Some(home) = home_opt {
         for rel in [
             ".docker/run/docker.sock",
             ".orbstack/run/docker.sock",
@@ -316,8 +316,11 @@ fn has_likely_local_docker_daemon() -> bool {
     false
 }
 
-pub(super) fn inspect_docker(findings: &mut Vec<AuditFinding>) -> DockerSummary {
-    if !has_likely_local_docker_daemon() {
+pub(super) fn inspect_docker(
+    home_opt: Option<&Path>,
+    findings: &mut Vec<AuditFinding>,
+) -> DockerSummary {
+    if !has_likely_local_docker_daemon(home_opt) {
         return DockerSummary {
             available: false,
             running_containers: 0,

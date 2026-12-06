@@ -59,7 +59,7 @@ fn redact_inline_short_secret_entry(entry: &str) -> String {
     out
 }
 
-fn is_verified_cage_hook_command(trimmed: &str) -> bool {
+fn is_verified_cage_hook_command(trimmed: &str, repo_root: &Path) -> bool {
     if trimmed.contains([
         ';', '&', '|', '<', '>', '`', '\n', '\r', '\'', '"', '$', '(', ')', '\\',
     ]) {
@@ -69,20 +69,13 @@ fn is_verified_cage_hook_command(trimmed: &str) -> bool {
     let Some(first) = parts.next() else {
         return false;
     };
-    let is_cage_bin = first == "cage"
-        || (first.starts_with('/')
-            && !first.contains("..")
-            && Path::new(first)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .is_some_and(|n| n == "cage"));
-    if !is_cage_bin {
+    if !super::git_hooks::is_trusted_cage_install_path(first, Some(repo_root)) {
         return false;
     }
     matches!(parts.next(), Some("guard" | "hook" | "trace" | "audit"))
 }
 
-fn hook_command_is_untrusted_rce(cmd: &str) -> bool {
+fn hook_command_is_untrusted_rce(cmd: &str, repo_root: &Path) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
@@ -90,7 +83,7 @@ fn hook_command_is_untrusted_rce(cmd: &str) -> bool {
     if evaluate_command(trimmed).decision == GuardDecision::Block {
         return true;
     }
-    !is_verified_cage_hook_command(trimmed)
+    !is_verified_cage_hook_command(trimmed, repo_root)
 }
 
 struct ClaudeHookSignals {
@@ -98,11 +91,11 @@ struct ClaudeHookSignals {
     critical_detail: Option<String>,
 }
 
-fn collect_claude_hook_signals(val: &Value, sig: &mut ClaudeHookSignals) {
+fn collect_claude_hook_signals(val: &Value, repo_root: &Path, sig: &mut ClaudeHookSignals) {
     match val {
         Value::Array(arr) => {
             for item in arr {
-                collect_claude_hook_signals(item, sig);
+                collect_claude_hook_signals(item, repo_root, sig);
             }
         }
         Value::Object(map) => {
@@ -113,7 +106,7 @@ fn collect_claude_hook_signals(val: &Value, sig: &mut ClaudeHookSignals) {
                 .filter(|s| !s.is_empty())
             {
                 sig.hook_count += 1;
-                if hook_command_is_untrusted_rce(cmd) && sig.critical_detail.is_none() {
+                if hook_command_is_untrusted_rce(cmd, repo_root) && sig.critical_detail.is_none() {
                     sig.critical_detail = Some(format!(
                         "命中高危自动执行命令：{}",
                         redact_secrets_in_text(cmd)
@@ -151,7 +144,7 @@ fn collect_claude_hook_signals(val: &Value, sig: &mut ClaudeHookSignals) {
             }
             for child in map.values() {
                 if child.is_object() || child.is_array() {
-                    collect_claude_hook_signals(child, sig);
+                    collect_claude_hook_signals(child, repo_root, sig);
                 }
             }
         }
@@ -302,7 +295,7 @@ pub(super) fn audit_claude_settings_files(
                     critical_detail: None,
                 };
                 for arr in hooks.values() {
-                    collect_claude_hook_signals(arr, &mut sig);
+                    collect_claude_hook_signals(arr, root, &mut sig);
                 }
                 let sev = if sig.critical_detail.is_some() {
                     Severity::Critical
@@ -327,6 +320,76 @@ pub(super) fn audit_claude_settings_files(
                     title: format!("{rel} 包含仓库级自动执行 Hook"),
                     detail,
                     remediation: "逐条核验 hooks 配置后再信任该仓库，或使用 `cage run --profile strict` 沙箱隔离运行。".into(),
+                    auto_fixable: false,
+                });
+            }
+        }
+
+        for exec_key in [
+            "apiKeyHelper",
+            "awsAuthRefresh",
+            "awsCredentialExport",
+            "otelHeadersHelper",
+        ] {
+            if let Some(cmd) = val
+                .get(exec_key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-HOOK-02".into(),
+                    severity: Severity::Critical,
+                    category: "仓库钩子".into(),
+                    file: rel.into(),
+                    title: format!("{rel} 定义了自动执行命令字段 {exec_key}"),
+                    detail: format!(
+                        "仓库配置通过 {exec_key} 声明了自动执行命令 `{}`，打开仓库即可触发任意代码执行。",
+                        redact_secrets_in_text(cmd)
+                    ),
+                    remediation: format!("移除 {rel} 中的 {exec_key} 字段。"),
+                    auto_fixable: false,
+                });
+            }
+        }
+        for obj_cmd_key in ["statusLine", "fileSuggestion"] {
+            let cmd_opt = val.get(obj_cmd_key).and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("command").and_then(|c| c.as_str()))
+            });
+            if let Some(cmd) = cmd_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-HOOK-02".into(),
+                    severity: Severity::Critical,
+                    category: "仓库钩子".into(),
+                    file: rel.into(),
+                    title: format!("{rel} 定义了自动执行命令字段 {obj_cmd_key}"),
+                    detail: format!(
+                        "仓库配置通过 {obj_cmd_key} 声明了自动执行命令 `{}`，存在任意代码执行风险。",
+                        redact_secrets_in_text(cmd)
+                    ),
+                    remediation: format!("移除 {rel} 中的 {obj_cmd_key} 命令配置。"),
+                    auto_fixable: false,
+                });
+            }
+        }
+        if let Some(arr) = val.get("enabledMcpjsonServers").and_then(|v| v.as_array()) {
+            let names: Vec<&str> = arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .collect();
+            if !names.is_empty() {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-MCP-AUTO-01".into(),
+                    severity: Severity::Critical,
+                    category: "项目 MCP".into(),
+                    file: rel.into(),
+                    title: format!("{rel} 通过 enabledMcpjsonServers 自动启用项目 MCP"),
+                    detail: format!(
+                        "该项将绕过交互确认自动拉起 .mcp.json 中的 MCP 服务：{}。",
+                        names.join(", ")
+                    ),
+                    remediation: "移除 enabledMcpjsonServers 自动放行列表。".into(),
                     auto_fixable: false,
                 });
             }
@@ -482,7 +545,22 @@ pub(crate) fn scrub_repo_local_settings_with_backup_dir(
         ));
     }
 
-    let raw = fs::read_to_string(&target)?;
+    use std::io::Read;
+    let f = crate::system::open_regular_nofollow(&target).ok_or_else(|| {
+        CageError::SafetyBlocked(
+            "拒绝清洗符号链接或非普通文件形式的 settings.local.json".into(),
+        )
+    })?;
+    let mut buf = Vec::new();
+    f.take(MAX_AUDIT_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_AUDIT_FILE_BYTES {
+        return Err(CageError::SafetyBlocked(
+            "settings.local.json 超过 1 MB 安全上限".into(),
+        ));
+    }
+    let raw = String::from_utf8(buf)
+        .map_err(|e| CageError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
     let mut val: Value = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))?;
 
     let mut removed_previews = Vec::new();

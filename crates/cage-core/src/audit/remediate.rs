@@ -96,7 +96,7 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        open_opts.custom_flags(libc::O_NOFOLLOW);
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = open_opts.open(&expanded).map_err(|e| {
         if e.raw_os_error() == Some(libc::ELOOP) {
@@ -179,7 +179,7 @@ fn open_gitignore_safely_for_append(gitignore: &Path) -> Result<(String, fs::Fil
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(gitignore).map_err(|e| {
         if e.raw_os_error() == Some(libc::ELOOP) {

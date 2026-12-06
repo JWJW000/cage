@@ -15,12 +15,43 @@ use crate::memory_fix::{
 use crate::memory_sync::{apply_canonical_rule_sync, preview_canonical_rule_sync};
 use crate::{CageError, Result};
 use serde_json::Value;
+use std::path::Path;
+
+fn enforce_repo_write_policy(project_path: &str, target_paths: &[&str]) -> Result<()> {
+    let Some((policy_root, eff, _)) =
+        crate::policy::load_effective_policy_for_cwd(Path::new(project_path))
+    else {
+        return Ok(());
+    };
+    if eff.sandbox_profile.as_deref() == Some("review") {
+        return Err(CageError::SafetyBlocked(
+            "仓库 .cage.toml 策略处于只读 review 模式，禁止通过 MCP 工具写入或修改项目文件".into(),
+        ));
+    }
+    for tp in target_paths {
+        if let Some(verdict) = crate::guard::check_repo_protected_write_for_policy(
+            tp,
+            Some(project_path),
+            &policy_root,
+            &eff.protected_write_paths,
+        ) {
+            return Err(CageError::SafetyBlocked(format!(
+                "仓库 .cage.toml 受保护路径策略阻断 MCP 写入 `{tp}`：{}",
+                verdict.reason
+            )));
+        }
+    }
+    Ok(())
+}
 
 pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
     match name {
         "refresh_project_memory" => {
             let project_path = require_str(args, "project_path")?;
             let write_graph = super::optional_bool(args, "write_graph_report", false)?;
+            if write_graph {
+                enforce_repo_write_policy(project_path, &[".cage-memory-graph.md"])?;
+            }
             let detail = refresh_project_memory_cache(project_path)?;
             let graph_note = if write_graph {
                 let exp = export_project_graph_report(project_path, true)?;
@@ -56,6 +87,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             let expected_old_line = super::optional_str_raw(args, "expected_old_line")?;
             let expected_file_sha256 = super::optional_str(args, "expected_file_sha256")?;
             let dry_run = super::optional_bool(args, "dry_run", true)?;
+            if !dry_run {
+                enforce_repo_write_policy(project_path, &[source_path])?;
+            }
             let res = replace_memory_line_checked(
                 project_path,
                 BatchFixItem {
@@ -81,6 +115,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             let expected_old_line = super::optional_str_raw(args, "expected_old_line")?;
             let expected_file_sha256 = super::optional_str(args, "expected_file_sha256")?;
             let dry_run = super::optional_bool(args, "dry_run", true)?;
+            if !dry_run {
+                enforce_repo_write_policy(project_path, &[source_path])?;
+            }
             let res = remove_memory_line_checked(
                 Some(project_path),
                 source_path,
@@ -126,6 +163,10 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             if items.is_empty() {
                 return Ok("No high-confidence deterministic memory fixes available.".into());
             }
+            if !dry_run {
+                let targets: Vec<&str> = items.iter().map(|i| i.source_path.as_str()).collect();
+                enforce_repo_write_policy(&detail.summary.path, &targets)?;
+            }
             let res = batch_apply_memory_fixes(&detail.summary.path, &items, dry_run)?;
             Ok(format_mutation_result_md("Batch Fix Memory", &res))
         }
@@ -135,6 +176,17 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             let loser_fact_id = require_str(args, "loser_fact_id")?;
             let custom_replacement = super::optional_str_raw(args, "custom_replacement")?;
             let dry_run = super::optional_bool(args, "dry_run", true)?;
+            if !dry_run {
+                let preview = resolve_memory_conflict(
+                    project_path,
+                    winner_fact_id,
+                    loser_fact_id,
+                    custom_replacement,
+                    true,
+                )?;
+                let targets: Vec<&str> = preview.changed_files.iter().map(String::as_str).collect();
+                enforce_repo_write_policy(project_path, &targets)?;
+            }
             let res = resolve_memory_conflict(
                 project_path,
                 winner_fact_id,
@@ -150,6 +202,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             let target_rel_path =
                 super::optional_str(args, "target_rel_path")?.unwrap_or("AGENTS.md");
             let dry_run = super::optional_bool(args, "dry_run", true)?;
+            if !dry_run {
+                enforce_repo_write_policy(project_path, &[target_rel_path])?;
+            }
             let res = promote_memory_to_doc(project_path, target_rel_path, content_line, None, dry_run)?;
             Ok(format_mutation_result_md("Promote Memory Rule", &res))
         }
@@ -195,6 +250,21 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                                 CageError::NotFound(format!("未找到待审核候选记忆: {cid}"))
                             })?
                     };
+                    if !dry_run {
+                        let preview = approve_memory_candidate_with_options(
+                            project_path,
+                            cid,
+                            target_rel,
+                            &line,
+                            also_sync,
+                            true,
+                        )?;
+                        let mut targets: Vec<&str> = vec![target_rel];
+                        for sf in &preview.synced_files {
+                            targets.push(sf.as_str());
+                        }
+                        enforce_repo_write_policy(project_path, &targets)?;
+                    }
                     let res = approve_memory_candidate_with_options(
                         project_path,
                         cid,
@@ -268,6 +338,13 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                 }
                 Ok(out)
             } else {
+                if !dry_run {
+                    let preview =
+                        apply_canonical_rule_sync(project_path, canonical_rel, &target_ids, true)?;
+                    let targets: Vec<&str> =
+                        preview.changed_files.iter().map(String::as_str).collect();
+                    enforce_repo_write_policy(project_path, &targets)?;
+                }
                 let res =
                     apply_canonical_rule_sync(project_path, canonical_rel, &target_ids, dry_run)?;
                 Ok(format_mutation_result_md("Sync Project Rules", &res))
@@ -319,6 +396,11 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                 "undo" => {
                     let uid = require_str(args, "undo_id")?;
                     let force = super::optional_bool(args, "force", false)?;
+                    if let Some(entry) = crate::memory_fix::find_undo_entry_by_id(uid) {
+                        let targets: Vec<&str> =
+                            entry.files.iter().map(|f| f.target_path.as_str()).collect();
+                        enforce_repo_write_policy(&entry.project_path, &targets)?;
+                    }
                     let res = undo_memory_edit_checked(uid, force)?;
                     Ok(format_mutation_result_md("Undo Memory Mutation", &res))
                 }

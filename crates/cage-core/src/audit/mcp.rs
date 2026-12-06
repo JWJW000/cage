@@ -253,12 +253,21 @@ fn analyze_json_mcp_entry(
         };
     let cmd = cmd_owned.as_str();
 
-    let (transport, display_cmd) = if let Some(u) = url {
-        ("http/sse".to_string(), u.to_string())
+    let cmd_with_args = if cmd.is_empty() {
+        String::new()
     } else if args.is_empty() {
-        ("stdio".to_string(), cmd.to_string())
+        cmd.to_string()
     } else {
-        ("stdio".to_string(), format!("{cmd} {}", args.join(" ")))
+        format!("{cmd} {}", args.join(" "))
+    };
+    let (transport, display_cmd) = if let Some(u) = url {
+        if cmd_with_args.is_empty() {
+            ("http/sse".to_string(), u.to_string())
+        } else {
+            ("http/sse".to_string(), format!("{u} | {cmd_with_args}"))
+        }
+    } else {
+        ("stdio".to_string(), cmd_with_args)
     };
 
     let mut merged_env = serde_json::Map::new();
@@ -380,23 +389,45 @@ fn evaluate_mcp_risks(
     }
 
     let is_broad_path = |raw_arg: &str| -> bool {
-        let mut s = raw_arg.trim();
+        let s = raw_arg.trim().replace('\\', "/");
         if s.is_empty() {
             return false;
         }
-        while let Some(stripped) = s.strip_suffix("/.") {
-            s = stripped;
+        let is_abs = s.starts_with('/');
+        let is_tilde = s == "~" || s.starts_with("~/");
+        let is_home_var = s == "$HOME"
+            || s.starts_with("$HOME/")
+            || s == "${HOME}"
+            || s.starts_with("${HOME}/");
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in s.split('/') {
+            match seg {
+                "" | "." => continue,
+                ".." => {
+                    if is_abs || stack.last().is_some_and(|p| *p != "..") {
+                        stack.pop();
+                    } else {
+                        stack.push("..");
+                    }
+                }
+                other => stack.push(other),
+            }
         }
-        let t = if s.chars().all(|c| c == '/') {
-            "/"
-        } else {
-            s.trim_end_matches('/')
-        };
-        t == "/"
-            || t == "~"
-            || t == "$HOME"
-            || t == "${HOME}"
-            || ((t.starts_with("/Users/") || t.starts_with("/home/")) && t.matches('/').count() <= 2)
+        if is_abs {
+            let norm = if stack.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", stack.join("/"))
+            };
+            let lower = norm.to_ascii_lowercase();
+            return lower == "/"
+                || ((lower.starts_with("/users/") || lower.starts_with("/home/"))
+                    && stack.len() <= 2);
+        }
+        if is_tilde || is_home_var {
+            return stack.len() <= 1;
+        }
+        false
     };
     let broad_root = args.iter().any(|a| {
         if is_broad_path(a) {

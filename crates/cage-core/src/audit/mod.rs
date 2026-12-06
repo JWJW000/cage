@@ -240,7 +240,7 @@ pub(crate) fn run_audit_runtime_parts_in(
                 );
             }
             let mut docker_findings = Vec::new();
-            let summary = inspect_docker(&mut docker_findings);
+            let summary = inspect_docker(home_ref, &mut docker_findings);
             (summary, docker_findings)
         });
         (

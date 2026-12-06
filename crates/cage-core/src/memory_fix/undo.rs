@@ -72,6 +72,13 @@ pub fn load_undo_history_for_project(project_path: &str) -> Vec<MemoryUndoEntry>
     load_undo_history_in(&bak_dir, project_path)
 }
 
+pub(crate) fn find_undo_entry_by_id(undo_id: &str) -> Option<MemoryUndoEntry> {
+    let bak_dir = backup_base_dir().ok()?;
+    load_all_history_in(&bak_dir)
+        .into_iter()
+        .find(|e| e.id == undo_id)
+}
+
 pub(super) fn load_undo_history_in(bak_dir: &Path, project_path: &str) -> Vec<MemoryUndoEntry> {
     let norm = normalize_proj_key(project_path);
     let mut list: Vec<MemoryUndoEntry> = load_all_history_in(bak_dir)

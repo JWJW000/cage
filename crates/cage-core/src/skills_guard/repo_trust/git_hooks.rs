@@ -7,7 +7,7 @@ use crate::skills_guard::{
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn is_trusted_cage_install_path(inner: &str, repo_root: Option<&Path>) -> bool {
+pub(super) fn is_trusted_cage_install_path(inner: &str, repo_root: Option<&Path>) -> bool {
     if inner == "cage" {
         return true;
     }
@@ -145,6 +145,54 @@ fn strip_trusted_cage_hook_blocks_in(text: &str, repo_root: Option<&Path>) -> St
     out_lines.join("\n")
 }
 
+fn resolve_commondir_checked(git_dir: &Path) -> (Option<PathBuf>, bool) {
+    let cm_file = git_dir.join("commondir");
+    let Ok(cm_meta) = fs::symlink_metadata(&cm_file) else {
+        return (None, false);
+    };
+    if cm_meta.file_type().is_symlink() {
+        return (None, true);
+    }
+    let Some(cm_raw) = crate::system::read_file_capped_nofollow(&cm_file, 4096) else {
+        return (None, false);
+    };
+    let cm_str = cm_raw.lines().next().unwrap_or("").trim();
+    if cm_str.is_empty() || cm_str.contains(['\0', '\r']) {
+        return (None, false);
+    }
+    let cm_p = PathBuf::from(cm_str);
+    let resolved_cm = if cm_p.is_absolute() {
+        cm_p
+    } else {
+        git_dir.join(cm_p)
+    };
+    match fs::symlink_metadata(&resolved_cm) {
+        Ok(m) if m.file_type().is_symlink() => (None, true),
+        Ok(m) if m.is_dir() => {
+            let mut ancestor_sym = false;
+            let mut probe = resolved_cm.as_path();
+            while let Some(parent) = probe.parent() {
+                if parent == git_dir || parent.as_os_str().is_empty() {
+                    break;
+                }
+                if fs::symlink_metadata(parent).is_ok_and(|pm| pm.file_type().is_symlink()) {
+                    ancestor_sym = true;
+                    break;
+                }
+                probe = parent;
+            }
+            if ancestor_sym {
+                (None, true)
+            } else if resolved_cm != git_dir {
+                (Some(resolved_cm), false)
+            } else {
+                (None, false)
+            }
+        }
+        _ => (None, false),
+    }
+}
+
 fn resolve_repo_git_dirs(root: &Path) -> (Vec<(String, PathBuf)>, bool) {
     let dot_git = root.join(".git");
     let Ok(meta) = fs::symlink_metadata(&dot_git) else {
@@ -154,7 +202,12 @@ fn resolve_repo_git_dirs(root: &Path) -> (Vec<(String, PathBuf)>, bool) {
         return (Vec::new(), true);
     }
     if meta.is_dir() {
-        return (vec![(".git".into(), dot_git)], false);
+        let mut dirs = vec![(".git".into(), dot_git.clone())];
+        let (cm_opt, cm_sym) = resolve_commondir_checked(&dot_git);
+        if let Some(cm) = cm_opt {
+            dirs.push((".git (commondir)".into(), cm));
+        }
+        return (dirs, cm_sym);
     }
     if !meta.is_file() {
         return (Vec::new(), false);
@@ -172,44 +225,54 @@ fn resolve_repo_git_dirs(root: &Path) -> (Vec<(String, PathBuf)>, bool) {
         if !gd_str.is_empty() && !gd_str.contains(['\0', '\r']) {
             let gd = PathBuf::from(gd_str);
             let resolved_gd = if gd.is_absolute() { gd } else { root.join(gd) };
-            if fs::symlink_metadata(&resolved_gd)
-                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-            {
-                dirs.push((".git".into(), resolved_gd.clone()));
-                let cm_file = resolved_gd.join("commondir");
-                if let Some(cm_raw) = crate::system::read_file_capped_nofollow(&cm_file, 4096) {
-                    let cm_str = cm_raw.lines().next().unwrap_or("").trim();
-                    if !cm_str.is_empty() && !cm_str.contains(['\0', '\r']) {
-                        let cm_p = PathBuf::from(cm_str);
-                        let resolved_cm = if cm_p.is_absolute() {
-                            cm_p
-                        } else {
-                            resolved_gd.join(cm_p)
-                        };
-                        if fs::symlink_metadata(&resolved_cm)
-                            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-                            && resolved_cm != resolved_gd
-                        {
-                            dirs.push((".git (commondir)".into(), resolved_cm));
-                        }
+            match fs::symlink_metadata(&resolved_gd) {
+                Ok(m) if m.file_type().is_symlink() => return (dirs, true),
+                Ok(m) if m.is_dir() => {
+                    dirs.push((".git".into(), resolved_gd.clone()));
+                    let (cm_opt, cm_sym) = resolve_commondir_checked(&resolved_gd);
+                    if let Some(cm) = cm_opt {
+                        dirs.push((".git (commondir)".into(), cm));
                     }
+                    return (dirs, cm_sym);
                 }
+                _ => {}
             }
         }
     }
     (dirs, false)
 }
 
+fn join_git_config_continuations(raw: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut current = String::new();
+    for line in raw.lines() {
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        let trailing_bs = line_no_cr.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_bs % 2 == 1 {
+            current.push_str(&line_no_cr[..line_no_cr.len() - 1]);
+        } else {
+            current.push_str(line_no_cr);
+            logical.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+    logical
+}
+
 fn audit_git_config_file(
     cfg_path: &Path,
     label_prefix: &str,
+    file_name: &str,
     checked_files: &mut usize,
     findings: &mut Vec<RepoTrustFinding>,
 ) {
+    use std::io::Read;
     let Ok(meta) = fs::symlink_metadata(cfg_path) else {
         return;
     };
-    let rel = format!("{label_prefix}/config");
+    let rel = format!("{label_prefix}/{file_name}");
     if meta.file_type().is_symlink() {
         *checked_files += 1;
         findings.push(RepoTrustFinding {
@@ -217,9 +280,9 @@ fn audit_git_config_file(
             severity: Severity::Critical,
             category: "Git 配置".into(),
             file: rel,
-            title: ".git/config 为符号链接".into(),
+            title: format!("{label_prefix}/{file_name} 为符号链接"),
             detail: "Git 配置文件通过符号链接指向外部文件，可能注入钩子或过滤器命令。".into(),
-            remediation: "移除符号链接并核验 .git/config 内容。".into(),
+            remediation: "移除符号链接并核验 Git 配置文件内容。".into(),
             auto_fixable: false,
         });
         return;
@@ -227,14 +290,51 @@ fn audit_git_config_file(
     if !meta.is_file() {
         return;
     }
-    let Some(raw) =
-        crate::system::read_file_capped_nofollow(cfg_path, MAX_AUDIT_FILE_BYTES as usize)
-    else {
+    *checked_files += 1;
+    let Some(f) = crate::system::open_regular_nofollow(cfg_path) else {
+        findings.push(RepoTrustFinding {
+            id: "TRUST-GITCFG-01".into(),
+            severity: Severity::Critical,
+            category: "Git 配置".into(),
+            file: rel,
+            title: format!("{label_prefix}/{file_name} 无法安全读取"),
+            detail: "Git 配置文件无法通过安全描述符打开，已按 fail-closed 拦截。".into(),
+            remediation: "人工核验 Git 配置文件权限与内容。".into(),
+            auto_fixable: false,
+        });
         return;
     };
-    *checked_files += 1;
+    let mut buf = Vec::new();
+    let cap = MAX_AUDIT_FILE_BYTES.saturating_add(1);
+    if f.take(cap).read_to_end(&mut buf).is_err() {
+        findings.push(RepoTrustFinding {
+            id: "TRUST-GITCFG-01".into(),
+            severity: Severity::Critical,
+            category: "Git 配置".into(),
+            file: rel,
+            title: format!("{label_prefix}/{file_name} 读取失败"),
+            detail: "无法读取 Git 配置文件内容，已按 fail-closed 拦截。".into(),
+            remediation: "人工核验 Git 配置文件。".into(),
+            auto_fixable: false,
+        });
+        return;
+    }
+    if buf.len() as u64 > MAX_AUDIT_FILE_BYTES {
+        buf.truncate(MAX_AUDIT_FILE_BYTES as usize);
+        findings.push(RepoTrustFinding {
+            id: "TRUST-OVERSIZE-01".into(),
+            severity: Severity::Critical,
+            category: "Git 配置".into(),
+            file: rel.clone(),
+            title: format!("{label_prefix}/{file_name} 超过 1 MB 审计上限"),
+            detail: "超大 Git 配置文件可能用于填充截断规避安全审计。".into(),
+            remediation: "精简 Git 配置文件至 1 MB 以内并人工核验。".into(),
+            auto_fixable: false,
+        });
+    }
+    let raw = String::from_utf8_lossy(&buf);
     let mut section = String::new();
-    for line in raw.lines() {
+    for line in join_git_config_continuations(&raw) {
         let mut rest = line.trim();
         if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
             continue;
@@ -278,7 +378,10 @@ fn audit_git_config_file(
         if val.is_empty() {
             continue;
         }
-        let sec_head = section.split_whitespace().next().unwrap_or("");
+        let sec_head = section
+            .split(|c: char| c.is_whitespace() || c == '.')
+            .next()
+            .unwrap_or("");
         if section == "core" && key == "fsmonitor" {
             if !matches!(
                 val.to_ascii_lowercase().as_str(),
@@ -341,10 +444,21 @@ fn audit_git_config_file(
                 auto_fixable: false,
             });
         } else if (section == "core"
-            && matches!(key.as_str(), "sshcommand" | "pager" | "editor" | "askpass"))
+            && matches!(
+                key.as_str(),
+                "sshcommand"
+                    | "pager"
+                    | "editor"
+                    | "askpass"
+                    | "worktree"
+                    | "gitproxy"
+                    | "alternaterefscommand"
+            ))
             || (sec_head == "credential" && key == "helper")
             || (sec_head == "diff" && matches!(key.as_str(), "external" | "textconv"))
             || (sec_head == "merge" && key == "driver")
+            || (sec_head == "gpg" && key == "program")
+            || (sec_head == "uploadpack" && key == "packobjectshook")
             || (sec_head == "alias" && val.starts_with('!'))
         {
             findings.push(RepoTrustFinding {
@@ -384,12 +498,15 @@ pub(super) fn audit_repo_git_hooks_and_config(
         });
     }
     for (git_label, git_dir) in git_dirs {
-        audit_git_config_file(
-            &git_dir.join("config"),
-            &git_label,
-            checked_files,
-            findings,
-        );
+        for cfg_name in ["config", "config.worktree"] {
+            audit_git_config_file(
+                &git_dir.join(cfg_name),
+                &git_label,
+                cfg_name,
+                checked_files,
+                findings,
+            );
+        }
         let git_hooks_dir = git_dir.join("hooks");
         let Ok(hooks_dir_meta) = fs::symlink_metadata(&git_hooks_dir) else {
             continue;

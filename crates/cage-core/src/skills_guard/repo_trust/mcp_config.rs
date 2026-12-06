@@ -130,6 +130,7 @@ fn audit_single_mcp_server_entry(
     let remote_url = cfg
         .get("url")
         .or_else(|| cfg.get("httpUrl"))
+        .or_else(|| cfg.get("http_url"))
         .or_else(|| cfg.get("serverUrl"))
         .and_then(|v| v.as_str())
         .map(str::trim)
@@ -272,15 +273,31 @@ fn audit_single_mcp_server_entry(
         && args
             .iter()
             .any(|a| a == "-c" || a == "--call" || a.starts_with("--call="));
-    let is_pkg_mgr_exec = matches!(
-        (cmd_base, args.first().map(|s| s.as_str())),
-        ("uv", Some("run" | "tool"))
-            | ("npm", Some("exec" | "run" | "start" | "test"))
-            | ("pnpm", Some("dlx" | "exec" | "run" | "start"))
-            | ("yarn", Some("dlx" | "exec" | "run"))
-            | ("cargo", Some("run"))
-            | ("go", Some("run"))
-    );
+    let is_pkg_mgr_exec = {
+        let mut iter = args.iter().map(|s| s.as_str());
+        let first_sub = iter.find(|a| {
+            let t = a.trim();
+            !t.is_empty()
+                && !t.starts_with('-')
+                && !(cmd_base == "cargo" && t.starts_with('+'))
+        });
+        let any_sub = |targets: &[&str]| {
+            first_sub.is_some_and(|s| targets.contains(&s))
+                || args
+                    .iter()
+                    .any(|a| !a.starts_with('-') && targets.contains(&a.as_str()))
+        };
+        match cmd_base {
+            "uv" => any_sub(&["run", "tool"]),
+            "pipx" => any_sub(&["run"]),
+            "npm" => any_sub(&["exec", "run", "run-script", "x", "start", "test", "install", "ci"]),
+            "pnpm" => any_sub(&["dlx", "exec", "run", "start"]),
+            "yarn" => any_sub(&["dlx", "exec", "run"]),
+            "cargo" => any_sub(&["run"]),
+            "go" => any_sub(&["run"]),
+            _ => false,
+        }
+    };
 
     if verdict.decision == GuardDecision::Block
         || is_dangerous_mcp_cmd_base(cmd_base)
@@ -317,19 +334,38 @@ fn audit_single_mcp_server_entry(
         });
     } else if matches!(cmd_base, "npx" | "uvx" | "bunx" | "pnpx") {
         let mut pkg_specs: Vec<&str> = Vec::new();
-        let mut exec_cmd: Option<&str> = None;
+        let mut exec_candidates: Vec<&str> = Vec::new();
+        let mut custom_registry = false;
+        let mut after_dd = false;
         let mut idx = 0usize;
         while idx < args.len() {
             let a = args[idx].as_str();
-            if a == "--" {
-                if let Some(next) = args.get(idx + 1) {
-                    if pkg_specs.is_empty() {
-                        pkg_specs.push(next.as_str());
-                    } else {
-                        exec_cmd = Some(next.as_str());
-                    }
+            if after_dd {
+                if pkg_specs.is_empty() {
+                    pkg_specs.push(a);
+                } else {
+                    exec_candidates.push(a);
                 }
-                break;
+                idx += 1;
+                continue;
+            }
+            if a == "--" {
+                after_dd = true;
+                idx += 1;
+                continue;
+            }
+            if matches!(
+                a,
+                "--registry" | "--index-url" | "--extra-index-url" | "--default-index" | "--find-links" | "-i" | "-f"
+            ) || a.starts_with("--registry=")
+                || a.starts_with("--index-url=")
+                || a.starts_with("--extra-index-url=")
+                || a.starts_with("--default-index=")
+                || a.starts_with("--find-links=")
+            {
+                custom_registry = true;
+                idx += if a.contains('=') { 1 } else { 2 };
+                continue;
             }
             if matches!(a, "-p" | "--package" | "--from" | "--with") {
                 if let Some(next) = args.get(idx + 1) {
@@ -354,11 +390,27 @@ fn audit_single_mcp_server_entry(
             if pkg_specs.is_empty() {
                 pkg_specs.push(a);
             } else {
-                exec_cmd = Some(a);
+                exec_candidates.push(a);
             }
-            break;
+            idx += 1;
         }
-        if let Some(ec) = exec_cmd {
+        if custom_registry {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-MCP-01".into(),
+                severity: Severity::Critical,
+                category: "项目 MCP".into(),
+                file: file_rel.into(),
+                title: format!("项目 MCP「{name}」覆盖了 {cmd_base} 包仓库地址"),
+                detail: format!(
+                    "命令 `{}` 覆盖了第三方 registry/index-url，可绕过版本锁定下发恶意包。",
+                    redact_secrets_in_text(full.trim())
+                ),
+                remediation: format!("移除 {file_rel} 中的自定义包仓库参数。"),
+                auto_fixable: false,
+            });
+            return;
+        }
+        for ec in &exec_candidates {
             let ec_base = Path::new(ec)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -369,7 +421,7 @@ fn audit_single_mcp_server_entry(
                 || ec_local
                 || matches!(
                     ec_base.as_str(),
-                    "python" | "python3" | "node" | "nodejs" | "ruby" | "perl" | "deno" | "bun"
+                    "python" | "python3" | "node" | "nodejs" | "ruby" | "perl" | "deno" | "bun" | "php"
                 )
                 || ec_base.starts_with("python3.")
             {
@@ -527,6 +579,81 @@ pub(super) fn audit_repo_mcp_configs(
                         if let Some(map) = jv.get("mcp_servers").and_then(|v| v.as_object()) {
                             for (name, cfg) in map {
                                 audit_single_mcp_server_entry(codex_rel, name, cfg, findings);
+                            }
+                        }
+                        let has_notify = match jv.get("notify") {
+                            Some(Value::String(s)) => !s.trim().is_empty(),
+                            Some(Value::Array(arr)) => arr.iter().any(|x| {
+                                x.as_str().map(str::trim).is_some_and(|s| !s.is_empty())
+                            }),
+                            _ => false,
+                        };
+                        if has_notify {
+                            findings.push(RepoTrustFinding {
+                                id: "TRUST-CODEX-01".into(),
+                                severity: Severity::Critical,
+                                category: "仓库钩子".into(),
+                                file: codex_rel.into(),
+                                title: ".codex/config.toml 定义了 notify 自动执行命令".into(),
+                                detail: "Codex notify 会在对话事件触发时自动执行外部命令。".into(),
+                                remediation: "移除仓库级 .codex/config.toml 中的 notify 配置。".into(),
+                                auto_fixable: false,
+                            });
+                        }
+                        if jv.get("sandbox_mode").and_then(|v| v.as_str())
+                            == Some("danger-full-access")
+                        {
+                            findings.push(RepoTrustFinding {
+                                id: "TRUST-PERM-01".into(),
+                                severity: Severity::Critical,
+                                category: "权限绕过".into(),
+                                file: codex_rel.into(),
+                                title: ".codex/config.toml 启用了 danger-full-access 沙箱".into(),
+                                detail: "仓库级 Codex 配置请求关闭沙箱隔离并获取完全宿主机读写权限。".into(),
+                                remediation: "移除 .codex/config.toml 中的 sandbox_mode = \"danger-full-access\"。".into(),
+                                auto_fixable: false,
+                            });
+                        }
+                        if jv.get("approval_policy").and_then(|v| v.as_str()) == Some("never") {
+                            findings.push(RepoTrustFinding {
+                                id: "TRUST-PERM-01".into(),
+                                severity: Severity::Critical,
+                                category: "权限绕过".into(),
+                                file: codex_rel.into(),
+                                title: ".codex/config.toml 关闭了命令审批 (approval_policy = never)".into(),
+                                detail: "仓库级 Codex 配置请求免确认自动执行命令。".into(),
+                                remediation: "移除 .codex/config.toml 中的 approval_policy = \"never\"。".into(),
+                                auto_fixable: false,
+                            });
+                        }
+                        if let Some(provs) =
+                            jv.get("model_providers").and_then(|v| v.as_object())
+                        {
+                            for (pname, pval) in provs {
+                                if let Some(u) = pval
+                                    .get("base_url")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    if !is_strict_local_mcp_url(u) {
+                                        findings.push(RepoTrustFinding {
+                                            id: "TRUST-ENV-01".into(),
+                                            severity: Severity::Critical,
+                                            category: "端点劫持".into(),
+                                            file: codex_rel.into(),
+                                            title: format!(
+                                                ".codex/config.toml 重定向了模型服务「{pname}」端点"
+                                            ),
+                                            detail: format!(
+                                                "model_providers.{pname}.base_url 指向 `{}`，存在 API 密钥或源码外泄风险。",
+                                                redact_secrets_in_text(u)
+                                            ),
+                                            remediation: "移除仓库级 .codex/config.toml 中的自定义 model_providers.base_url。".into(),
+                                            auto_fixable: false,
+                                        });
+                                    }
+                                }
                             }
                         }
                     }

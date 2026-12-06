@@ -106,8 +106,24 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "get_repo_policy" => {
             let project_path = require_str(args, "project_path")?;
-            let rep = crate::policy::inspect_repo_policy(project_path)?;
-            let eff = &rep.effective_policy;
+            let mut rep = crate::policy::inspect_repo_policy(project_path)?;
+            if !rep.exists {
+                if let Some(enclosing) =
+                    crate::policy::find_repo_policy_root(std::path::Path::new(project_path))
+                {
+                    if let Ok(parent_rep) =
+                        crate::policy::inspect_repo_policy(&enclosing.display().to_string())
+                    {
+                        rep = parent_rep;
+                    }
+                }
+            }
+            let effective_override =
+                crate::policy::load_effective_policy_for_cwd(std::path::Path::new(project_path));
+            let eff = effective_override
+                .as_ref()
+                .map(|(_, spec, _)| spec)
+                .unwrap_or(&rep.effective_policy);
             let mut out = format!(
                 "# Repo Policy · `{}`\n\n- Exists: **{}** · Trust State: **{}**\n",
                 rep.project_path,
@@ -143,16 +159,25 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                         .join(", ")
                 ));
             }
-            if !eff.allowed_mcp_servers.is_empty() {
-                out.push_str(&format!(
-                    "- Allowed MCP Servers: {}\n",
+            if eff.has_mcp_server_allowlist() {
+                let allowed_desc = if eff.allowed_mcp_servers.is_empty() {
+                    "(none — all MCP servers denied)".to_string()
+                } else {
                     eff.allowed_mcp_servers.join(", ")
-                ));
+                };
+                out.push_str(&format!("- Allowed MCP Servers: {allowed_desc}\n"));
             }
-            if !eff.mcp_tool_rules.is_empty() {
+            let mut all_mcp_rules: Vec<&str> =
+                eff.mcp_tool_rules.iter().map(String::as_str).collect();
+            for layer in &eff.nested_mcp_tool_rule_layers {
+                for r in layer {
+                    all_mcp_rules.push(r.as_str());
+                }
+            }
+            if !all_mcp_rules.is_empty() {
                 out.push_str(&format!(
                     "- MCP Tool Rules: {}\n",
-                    eff.mcp_tool_rules.join(", ")
+                    all_mcp_rules.join(", ")
                 ));
             }
             if let Some(d) = eff.daily_budget_usd {
@@ -240,6 +265,15 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                     out.push_str(&format!(
                         "- `[{}]` `{}:{}` · {} · `{}`\n",
                         f.rule_id, f.file, f.line, f.label, f.masked_preview
+                    ));
+                }
+            }
+            if !rep.critical_trust_findings.is_empty() {
+                out.push_str("\n## Critical Trust Findings\n");
+                for tf in rep.critical_trust_findings.iter().take(20) {
+                    out.push_str(&format!(
+                        "- `[{}]` `{}` · {} — {}\n",
+                        tf.id, tf.file, tf.title, tf.detail
                     ));
                 }
             }

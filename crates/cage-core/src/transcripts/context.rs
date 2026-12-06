@@ -614,7 +614,6 @@ pub(crate) fn resolve_session_context_in(
         allowed_roots.push(("opencode", oc_raw, oc_canon));
     }
 
-    // Direct path check with strict root confinement (SEC-16)
     let looks_like_path = Path::new(trimmed).is_absolute()
         || trimmed.contains('/')
         || trimmed.contains('\\');
@@ -629,7 +628,6 @@ pub(crate) fn resolve_session_context_in(
             )));
         }
         let canon = fs::canonicalize(p).map_err(|_| {
-            // If file doesn't exist under allowed roots, still block arbitrary paths cleanly
             CageError::SafetyBlocked(format!("拒绝读取未授权的会话文件路径：{trimmed}"))
         })?;
         let Some((agent_id, _, _)) = allowed_roots.iter().find(|(_, raw, r_canon)| {

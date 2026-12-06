@@ -132,7 +132,6 @@ pub(super) fn read_magpie_providers(path: &Path) -> std::result::Result<Vec<RawI
     Ok(out)
 }
 
-// --- 2. Alma reader (~/Library/Application Support/alma/chat_threads.db) ---
 pub(super) fn read_alma_db(path: &Path) -> std::result::Result<Vec<RawImportEntry>, String> {
     let rows = query_sqlite_readonly_json(
         path,
@@ -252,7 +251,6 @@ fn map_alma_preset(typ: &str) -> &str {
     }
 }
 
-// --- 3. CC Switch reader (~/.cc-switch/cc-switch.db or config.json) ---
 pub(super) fn read_cc_switch(path: &Path) -> std::result::Result<Vec<RawImportEntry>, String> {
     let mut raw_rows: Vec<(String, String, String, Value, String)> = Vec::new();
     if path.extension().and_then(|s| s.to_str()) == Some("db") {
@@ -550,7 +548,6 @@ fn parse_cc_switch_entry(
     }
 }
 
-// --- 4. Claude Code reader (~/.claude/settings.json) ---
 pub(super) fn read_claude_settings(path: &Path) -> std::result::Result<Vec<RawImportEntry>, String> {
     let raw = read_confined_import_text(path, MAX_IMPORT_FILE_BYTES)?;
     let val: Value = serde_json::from_str(&strip_json_comments(&raw))
@@ -601,7 +598,6 @@ pub(super) fn read_claude_settings(path: &Path) -> std::result::Result<Vec<RawIm
     Ok(vec![entry])
 }
 
-// --- 5. Codex reader (~/.codex/config.toml) ---
 pub(super) fn read_codex_config(path: &Path) -> std::result::Result<Vec<RawImportEntry>, String> {
     let raw = read_confined_import_text(path, MAX_IMPORT_FILE_BYTES)?;
     let val: toml::Value = raw
@@ -725,7 +721,6 @@ pub(super) fn read_codex_config(path: &Path) -> std::result::Result<Vec<RawImpor
     Ok(out)
 }
 
-// --- 6. OpenCode reader (~/.config/opencode/opencode.json + ~/.local/share/opencode/auth.json) ---
 pub(super) fn read_opencode_source(home: &Path, cfg_path: &Path, auth_path: &Path) -> RawImportSource {
     let cfg_present = std::fs::symlink_metadata(cfg_path).is_ok();
     let auth_present = std::fs::symlink_metadata(auth_path).is_ok();
@@ -844,7 +839,6 @@ pub(super) fn read_opencode_source(home: &Path, cfg_path: &Path, auth_path: &Pat
     }
 }
 
-// --- 7. Zero-config Local Engines Probe (Ollama 11434 + LM Studio 1234) ---
 pub(super) fn probe_local_engines_source() -> RawImportSource {
     let mut entries = Vec::new();
 
@@ -936,7 +930,6 @@ pub(super) fn probe_local_engines_source() -> RawImportSource {
     }
 }
 
-// --- 8. Shell Environment Variables (imported as `$ENV_VAR` reference, zero secret duplication!) ---
 pub(super) fn read_env_vars_source() -> RawImportSource {
     let mut entries = Vec::new();
     for preset in builtin_presets() {
@@ -955,7 +948,7 @@ pub(super) fn read_env_vars_source() -> RawImportSource {
                         protocol: preset.protocol.clone(),
                         base_url: preset.base_url.clone(),
                         endpoint_override: String::new(),
-                        api_key: format!("${env_var}"), // Reference only — never duplicates plaintext!
+                        api_key: format!("${env_var}"),
                         enabled: true,
                         use_proxy: false,
                         timeout_secs: 60,

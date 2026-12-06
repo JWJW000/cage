@@ -70,6 +70,7 @@ export function RuntimeView({
     setSelectedKey(null);
     if (tab !== "worktrees") {
       diffSeqRef.current += 1;
+      setDiffSessionKey((k) => k + 1);
       setActiveDiff(null);
       setLoadingDiff(false);
       setCreateWorktreeOpen(false);
@@ -383,18 +384,21 @@ export function RuntimeView({
         key={diffSessionKey}
         open={Boolean(activeDiff) && !selected && !createWorktreeOpen && !activeHandoff}
         activeDiff={activeDiff}
-        onUpdateDiff={(next) => {
-          const expectedSeq = diffSeqRef.current;
-          setActiveDiff((prev) =>
-            diffSeqRef.current === expectedSeq &&
-            prev &&
-            prev.worktree_path === next.worktree_path
-              ? next
-              : prev
-          );
-        }}
+        onUpdateDiff={(() => {
+          const openedSeq = diffSeqRef.current;
+          return (next) => {
+            setActiveDiff((prev) =>
+              diffSeqRef.current === openedSeq &&
+              prev &&
+              prev.worktree_path === next.worktree_path
+                ? next
+                : prev
+            );
+          };
+        })()}
         onClose={() => {
           diffSeqRef.current += 1;
+          setDiffSessionKey((k) => k + 1);
           setActiveDiff(null);
           setLoadingDiff(false);
         }}

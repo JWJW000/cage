@@ -34,10 +34,6 @@ pub(super) fn list_effective_mcp_specs_in(
     specs
 }
 
-// ============================================================================
-// Public Probing and Analysis APIs
-// ============================================================================
-
 pub fn probe_mcp_server(spec: &McpServerSpec) -> McpProbeResult {
     probe_mcp_server_with_timeout(
         spec,

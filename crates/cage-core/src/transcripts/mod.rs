@@ -191,7 +191,6 @@ pub(super) fn anonymize_home_paths(text: &str) -> String {
             out = out.replace(&hs, "~");
         }
     }
-    // Also anonymize generic `/Users/<name>/` patterns
     static RE_USER_PATH: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = RE_USER_PATH
         .get_or_init(|| regex::Regex::new(r"/(?:Users|home)/[A-Za-z0-9._-]+").unwrap());
@@ -333,7 +332,6 @@ pub(super) fn collect_transcript_files(
                 } else if meta.is_file()
                     && p.extension().and_then(|e| e.to_str()) == Some(ext)
                 {
-                    // Fast pre-cutoff mtime check BEFORE canonicalize/re-stat
                     let Some(mt) = meta.modified().ok().map(DateTime::<Utc>::from) else {
                         continue;
                     };
@@ -406,7 +404,6 @@ pub(super) fn extract_claude_content_text_and_tools(content: &Value, redact: boo
                         }
                     }
                 }
-                // Drop base64 image blocks cleanly
                 "image" => {}
                 _ => {}
             }

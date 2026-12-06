@@ -298,13 +298,7 @@ pub(super) fn draw_checkpoint_diff_modal(f: &mut Frame, modal: &mut CheckpointDi
                 lines.push(Line::from(Span::styled(safe, style)));
             }
         }
-        let visual_lines = wrapped_line_count(&lines, inner_w);
-        let max_scroll = visual_lines
-            .saturating_sub(inner_h.max(1))
-            .min(u16::MAX as usize) as u16;
-        if modal.scroll > max_scroll {
-            modal.scroll = max_scroll;
-        }
+        let visual_lines = clamp_modal_scroll(&mut modal.scroll, &lines, inner_w, inner_h);
         format!(
             " Checkpoint Diff — {} · L{}/{} · Esc/d Close ",
             rep.checkpoint_id,
@@ -324,13 +318,7 @@ pub(super) fn draw_checkpoint_diff_modal(f: &mut Frame, modal: &mut CheckpointDi
             redact_secrets_in_text(err),
             Style::default().fg(Color::Red),
         )));
-        let visual_lines = wrapped_line_count(&lines, inner_w);
-        let max_scroll = visual_lines
-            .saturating_sub(inner_h.max(1))
-            .min(u16::MAX as usize) as u16;
-        if modal.scroll > max_scroll {
-            modal.scroll = max_scroll;
-        }
+        clamp_modal_scroll(&mut modal.scroll, &lines, inner_w, inner_h);
         format!(" Checkpoint Diff Error — {} · Esc/d Close ", modal.checkpoint_id)
     };
 
@@ -508,13 +496,7 @@ pub(super) fn draw_diff_modal(f: &mut Frame, modal: &mut DiffModalState) {
                 lines.push(Line::from(""));
             }
         }
-        let visual_lines = wrapped_line_count(&lines, inner_w);
-        let max_scroll = visual_lines
-            .saturating_sub(inner_h.max(1))
-            .min(u16::MAX as usize) as u16;
-        if modal.scroll > max_scroll {
-            modal.scroll = max_scroll;
-        }
+        let visual_lines = clamp_modal_scroll(&mut modal.scroll, &lines, inner_w, inner_h);
         format!(
             " Diff Preview — {} · L{}/{} · Esc Close ",
             redact_secrets_in_text(&rep.branch),
@@ -540,13 +522,7 @@ pub(super) fn draw_diff_modal(f: &mut Frame, modal: &mut DiffModalState) {
             redact_secrets_in_text(err_msg),
             Style::default().fg(Color::Red),
         )));
-        let visual_lines = wrapped_line_count(&lines, inner_w);
-        let max_scroll = visual_lines
-            .saturating_sub(inner_h.max(1))
-            .min(u16::MAX as usize) as u16;
-        if modal.scroll > max_scroll {
-            modal.scroll = max_scroll;
-        }
+        clamp_modal_scroll(&mut modal.scroll, &lines, inner_w, inner_h);
         format!(
             " Diff Preview Error — {} · Esc/d Close ",
             redact_secrets_in_text(&modal.worktree_path)
@@ -565,6 +541,16 @@ pub(super) fn draw_diff_modal(f: &mut Frame, modal: &mut DiffModalState) {
     f.render_widget(widget, popup);
 }
 
+fn clamp_modal_scroll(scroll: &mut u16, lines: &[Line<'_>], inner_w: u16, inner_h: usize) -> usize {
+    let visual_lines = wrapped_line_count(lines, inner_w);
+    let max_scroll = visual_lines
+        .saturating_sub(inner_h.max(1))
+        .min(u16::MAX as usize) as u16;
+    if *scroll > max_scroll {
+        *scroll = max_scroll;
+    }
+    visual_lines
+}
 
 pub(super) fn centered_rect_min(percent_x: u16, percent_y: u16, min_w: u16, min_h: u16, r: Rect) -> Rect {
     let target_w = ((r.width as u32 * percent_x as u32) / 100) as u16;

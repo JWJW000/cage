@@ -37,7 +37,6 @@ pub(super) fn build_focused_snippet(text: &str, terms: &[String], max_chars: usi
         .filter_map(|t| lower.find(t.as_str()))
         .min()
         .unwrap_or(0);
-    // Walk back ~40 chars safely on char boundaries
     let chars: Vec<(usize, char)> = collapsed.char_indices().collect();
     let match_ci = chars
         .iter()
@@ -94,7 +93,6 @@ fn search_single_jsonl_file(
         if line.trim().is_empty() {
             continue;
         }
-        // Extract lightweight metadata from first lines without deserializing everything
         if project.is_empty() && (line.contains("\"cwd\"") || line.contains("\"session_meta\"")) {
             if let Ok(v) = serde_json::from_str::<Value>(line) {
                 if let Some(c) = v
@@ -118,7 +116,6 @@ fn search_single_jsonl_file(
             }
         }
 
-        // Fast raw-string pre-filter BEFORE JSON deserialization!
         lc_buf.clear();
         lc_buf.extend_from_slice(line.as_bytes());
         lc_buf.make_ascii_lowercase();
@@ -154,7 +151,6 @@ fn search_single_jsonl_file(
             }
         }
 
-        // Extract visible text from Claude or Codex entry
         let text = if let Some(msg) = v.get("message") {
             let (t, _) =
                 extract_claude_content_text_and_tools(msg.get("content").unwrap_or(&Value::Null), true);
@@ -308,6 +304,22 @@ pub(super) fn sqlite_tables(db_path: &Path) -> HashSet<String> {
     .collect()
 }
 
+fn build_sql_like_clause(col_expr: &str, terms: &[String]) -> String {
+    terms
+        .iter()
+        .take(6)
+        .map(|t| {
+            let esc = t
+                .replace('\'', "''")
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("{col_expr} LIKE '%{esc}%' ESCAPE '\\'")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 fn search_opencode_db(
     home: &Path,
     terms: &[String],
@@ -339,19 +351,7 @@ fn search_opencode_db(
         return Vec::new();
     };
 
-    let like_predicates: Vec<String> = terms
-        .iter()
-        .take(6)
-        .map(|t| {
-            let esc = t
-                .replace('\'', "''")
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            format!("lower(CAST(m.data AS TEXT)) LIKE '%{esc}%' ESCAPE '\\'")
-        })
-        .collect();
-    let like_clause = like_predicates.join(" OR ");
+    let like_clause = build_sql_like_clause("lower(CAST(m.data AS TEXT))", terms);
     let cutoff_clause = cutoff
         .map(|c| format!(" AND s.time_updated >= {}", c.timestamp_millis()))
         .unwrap_or_default();
@@ -435,19 +435,7 @@ fn search_cursor_db(
     if !tables.contains("cursorDiskKV") {
         return Vec::new();
     }
-    let like_predicates: Vec<String> = terms
-        .iter()
-        .take(6)
-        .map(|t| {
-            let esc = t
-                .replace('\'', "''")
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_");
-            format!("lower(substr(CAST(value AS TEXT), 1, 16000)) LIKE '%{esc}%' ESCAPE '\\'")
-        })
-        .collect();
-    let like_clause = like_predicates.join(" OR ");
+    let like_clause = build_sql_like_clause("lower(substr(CAST(value AS TEXT), 1, 16000))", terms);
     // Bounded metadata-first query so >1GB state.vscdb never OOMs stdout.
     let sql = format!(
         "SELECT key, substr(CAST(value AS TEXT), 1, 16001) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%' AND ({like_clause}) LIMIT 25;"

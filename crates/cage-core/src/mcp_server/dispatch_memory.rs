@@ -20,10 +20,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
     match name {
         "refresh_project_memory" => {
             let project_path = require_str(args, "project_path")?;
-            let write_graph = args
-                .get("write_graph_report")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let write_graph = super::optional_bool(args, "write_graph_report", false)?;
             let detail = refresh_project_memory_cache(project_path)?;
             let graph_note = if write_graph {
                 let exp = export_project_graph_report(project_path, true)?;
@@ -256,7 +253,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                     ));
                 }
             };
-            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let dry_run = super::optional_bool(args, "dry_run", true)?;
             if dry_run && target_ids.is_empty() {
                 let plan = preview_canonical_rule_sync(project_path, canonical_rel)?;
                 let mut out = format!(
@@ -321,7 +318,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                 }
                 "undo" => {
                     let uid = require_str(args, "undo_id")?;
-                    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let force = super::optional_bool(args, "force", false)?;
                     let res = undo_memory_edit_checked(uid, force)?;
                     Ok(format_mutation_result_md("Undo Memory Mutation", &res))
                 }

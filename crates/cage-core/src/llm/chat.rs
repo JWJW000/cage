@@ -338,7 +338,6 @@ pub(super) fn resolve_role_target<'a>(
     if let Some(found) = pick_ref(hub.default_model.as_ref()) {
         return Some(found);
     }
-    // Fallback to first enabled provider that actually has a model configured
     hub.providers.iter().find_map(|p| {
         if !p.enabled {
             return None;
@@ -405,10 +404,6 @@ pub fn chat_complete_for_role(role: &str, system: &str, user: &str) -> Result<Ll
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Connectivity Test & Online Model List Fetch
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmTestResult {
@@ -673,7 +668,6 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
     }
 
     let mut items: Vec<LlmModelItem> = parsed.into_iter().map(|id| make_model_item(&id)).collect();
-    // Preserve enabled state for existing models; if fetching many models (>12), keep first 6 + existing enabled
     let existing_enabled: HashSet<&str> = provider
         .models
         .iter()
@@ -732,7 +726,6 @@ pub(crate) fn parse_models_response(body: &str) -> Vec<String> {
             }
         }
     }
-    // Plain array fallback
     if let Some(arr) = v.as_array() {
         for item in arr {
             if let Some(s) = item.as_str() {

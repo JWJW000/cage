@@ -104,7 +104,6 @@ pub fn discover_local_sources(cfg: &CageConfig) -> Vec<LocalImportSource> {
                 .into_iter()
                 .map(|e| to_masked_candidate(&e, have))
                 .collect();
-            // Sort importable items first (just like Magpie's settle): new -> conflict -> same -> skip
             items.sort_by_key(|it| {
                 if it.skip_reason.is_some() {
                     4u8
@@ -164,7 +163,6 @@ pub fn import_local_sources(picks: &[LocalImportPick]) -> Result<LocalImportResu
         let mut p = entry.provider.clone();
         p.source_tag = format!("import:{}", pk.source_id);
 
-        // Deduplicate identical (host, api_key, protocol) already in Cage
         if cfg
             .llm_hub
             .providers
@@ -399,7 +397,6 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
     };
     let mut sources = Vec::new();
 
-    // 1. Magpie (~/.config/magpie/providers.json)
     let magpie_path = home.join(".config/magpie/providers.json");
     sources.push(read_source_wrapper(
         &home,
@@ -410,7 +407,6 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
         read_magpie_providers,
     ));
 
-    // 2. Alma (~/Library/Application Support/alma/chat_threads.db)
     let alma_path = dirs::config_dir()
         .unwrap_or_else(|| home.join("Library/Application Support"))
         .join("alma/chat_threads.db");
@@ -423,7 +419,6 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
         read_alma_db,
     ));
 
-    // 3. CC Switch (~/.cc-switch/cc-switch.db or config.json)
     let cc_db = home.join(".cc-switch/cc-switch.db");
     let cc_json = home.join(".cc-switch/config.json");
     let (cc_path, cc_is_sqlite) = if std::fs::symlink_metadata(&cc_db).is_ok() {
@@ -440,7 +435,6 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
         read_cc_switch,
     ));
 
-    // 4. Claude Code (~/.claude/settings.json)
     let claude_path = home.join(".claude/settings.json");
     sources.push(read_source_wrapper(
         &home,
@@ -451,7 +445,6 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
         read_claude_settings,
     ));
 
-    // 5. Codex (~/.codex/config.toml)
     let codex_path = home.join(".codex/config.toml");
     sources.push(read_source_wrapper(
         &home,
@@ -462,15 +455,12 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
         read_codex_config,
     ));
 
-    // 6. OpenCode (~/.config/opencode/opencode.json + ~/.local/share/opencode/auth.json)
     let oc_json = home.join(".config/opencode/opencode.json");
     let oc_auth = home.join(".local/share/opencode/auth.json");
     sources.push(read_opencode_source(&home, &oc_json, &oc_auth));
 
-    // 7. Local Engines (Ollama 11434 + LM Studio 1234)
     sources.push(probe_local_engines_source());
 
-    // 8. Shell Environment Variables
     sources.push(read_env_vars_source());
 
     for src in &mut sources {
@@ -542,11 +532,7 @@ fn read_source_wrapper(
 }
 
 pub(super) fn query_sqlite_readonly_json(db_path: &Path, sql: &str) -> std::result::Result<Vec<Value>, String> {
-    let meta = std::fs::symlink_metadata(db_path)
-        .map_err(|_| "SQLite 数据库不存在或不可访问".to_string())?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err("拒绝读取符号链接或非常规 SQLite 数据库".into());
-    }
+    let mut cmd = crate::cost::build_hardened_sqlite_readonly_cmd(db_path, sql)?;
     let sidecar_root = db_path
         .parent()
         .and_then(|p| std::fs::canonicalize(p).ok())
@@ -555,7 +541,6 @@ pub(super) fn query_sqlite_readonly_json(db_path: &Path, sql: &str) -> std::resu
         return Err("拒绝读取含符号链接旁路文件的 SQLite 数据库".into());
     }
 
-    let mut cmd = crate::cost::build_hardened_sqlite_readonly_cmd(db_path, sql)?;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -628,8 +613,6 @@ pub(super) fn query_sqlite_readonly_json(db_path: &Path, sql: &str) -> std::resu
     }
     serde_json::from_str::<Vec<Value>>(&text).map_err(|e| format!("解析 SQLite JSON 失败: {e}"))
 }
-
-// --- 1. Magpie reader (~/.config/magpie/providers.json) ---
 
 pub(super) fn parse_headers_value(val: Option<&Value>) -> Vec<LlmHeader> {
     let mut out = Vec::new();

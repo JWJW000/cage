@@ -177,12 +177,8 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "create_checkpoint" => {
             let project_path = require_str(args, "project_path")?;
-            let label = args.get("label").and_then(|v| v.as_str());
-            let agent = args
-                .get("agent")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .or(Some("mcp"));
+            let label = super::optional_str(args, "label")?;
+            let agent = super::optional_str(args, "agent")?.or(Some("mcp"));
             let res = crate::checkpoint::create_checkpoint(project_path, label, agent, true)?;
             Ok(format!(
                 "# Shadow Checkpoint {}\n\n- ID: `{}`\n- Branch: `{}` · Files: {} · Deduped: {}\n- Ref: `{}`\n- Label: {}\n",

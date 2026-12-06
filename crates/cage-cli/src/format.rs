@@ -140,7 +140,6 @@ pub fn print_status(snap: &StatusSnapshot) {
         );
     }
 
-    // Wave 5/6 summary line: Tool trace loop alerts, local `.cage.toml` policy, and latest shadow checkpoint
     let trace_rep = cage_core::trace::summarize_tool_traces(1, 20);
     let trace_summary = if !trace_rep.loop_alerts.is_empty() {
         format!(
@@ -190,7 +189,6 @@ pub fn print_status(snap: &StatusSnapshot) {
         }
     }
 
-    // Show top dev ports preview
     let dev_ports: Vec<&PortEntry> = snap.ports.iter().filter(|p| p.is_dev).take(5).collect();
     if !dev_ports.is_empty() {
         println!("\n  {}", "Active Dev Ports (top 5)".bold().underline());
@@ -211,7 +209,6 @@ pub fn print_status(snap: &StatusSnapshot) {
         }
     }
 
-    // Show top findings preview
     if !snap.audit.findings.is_empty() {
         println!("\n  {}", "Top Audit Findings".bold().underline());
         for f in snap.audit.findings.iter().take(4) {
@@ -454,7 +451,6 @@ pub fn print_audit(report: &AuditReport) {
     );
     println!("{}", "─".repeat(88).dimmed());
 
-    // Findings
     if report.findings.is_empty() {
         println!("  {} No security or hygiene issues detected.", "✓".green().bold());
     } else {
@@ -472,7 +468,6 @@ pub fn print_audit(report: &AuditReport) {
         }
     }
 
-    // MCP Servers
     println!(
         "\n  {}",
         format!("Configured MCP Servers ({})", report.mcp_servers.len())
@@ -499,7 +494,6 @@ pub fn print_audit(report: &AuditReport) {
         }
     }
 
-    // Live AI Processes
     println!(
         "\n  {}",
         format!("Live AI & MCP Processes ({})", report.ai_processes.len())

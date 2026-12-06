@@ -1063,9 +1063,6 @@ fn dir_size_with_age_opts(
         return walk_dir_size_single(path, min_age, now);
     }
 
-    // Expand up to 2 shallow levels when a cache root funnels through 1-2 wrapper dirs
-    // (e.g. `.cargo/registry/src/index.crates.io-*/*` or `pnpm/store/v3/files/*`) so
-    // large directory trees fan out cleanly across worker threads.
     let mut bytes = 0u64;
     let mut count = 0usize;
     let mut subdirs: Vec<PathBuf> = vec![path.to_path_buf()];

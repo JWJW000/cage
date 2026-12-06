@@ -256,7 +256,6 @@ pub(super) fn add_cage_git_exclude_if_applicable(target_path: &Path) {
     } else {
         repo_canon.join(p)
     };
-    // Reject symlinked `.git` / `common_dir` / `info` / `exclude`, and verify linked worktree ownership.
     if let Ok(meta) = fs::symlink_metadata(&common_dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return;

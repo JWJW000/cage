@@ -192,7 +192,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "verify_project_memory" => {
             let project_path = require_str(args, "project_path")?;
-            let fresh = args.get("fresh").and_then(|v| v.as_bool()).unwrap_or(false);
+            let fresh = super::optional_bool(args, "fresh", false)?;
             let detail = if fresh {
                 inspect_project_memory_fresh(project_path)?
             } else {

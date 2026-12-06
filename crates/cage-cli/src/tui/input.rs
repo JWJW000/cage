@@ -50,7 +50,6 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                 app.filter_mode = false;
                 exited_filter = true;
             }
-            // 0. Global Live Approval Strip action hitboxes
             if !app.pending_approvals.is_empty() {
                 if rect_contains(app.approval_allow_rect, mouse.column, mouse.row) {
                     app.resolve_top_approval(ApprovalDecision::Allow);
@@ -66,7 +65,6 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                 }
             }
 
-            // 1. Dynamic tab bar hit-test using exact rendered hitboxes recorded in draw_ui
             let tb = app.tab_bar_rect;
             if mouse.row >= tb.y && mouse.row < tb.y + tb.height {
                 for &(tab, start_x, end_x) in &app.tab_hitboxes {
@@ -81,7 +79,6 @@ pub(super) fn handle_mouse_event(app: &mut AppState, mouse: MouseEvent) -> bool 
                 return exited_filter;
             }
 
-            // 2. Dynamic table row click selection inside active tab's primary table
             let tr = app.main_table_rect;
             if tr.height > 3
                 && mouse.column >= tr.x
@@ -146,7 +143,6 @@ pub(super) fn handle_key_event_with_mods(
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> ControlFlow<()> {
-    // Ctrl+C always exits cleanly; ignore other Ctrl combos so terminal/tmux shortcuts never trigger actions.
     if modifiers.contains(KeyModifiers::CONTROL) {
         return if matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
             ControlFlow::Break(())
@@ -155,7 +151,6 @@ pub(super) fn handle_key_event_with_mods(
         };
     }
 
-    // Help overlay takes precedence
     if app.help_modal {
         match code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => {
@@ -166,7 +161,6 @@ pub(super) fn handle_key_event_with_mods(
         return ControlFlow::Continue(());
     }
 
-    // Modal kill confirmation takes precedence
     if let Some(target) = app.confirm_kill.clone() {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -186,7 +180,6 @@ pub(super) fn handle_key_event_with_mods(
         return ControlFlow::Continue(());
     }
 
-    // Modal checkpoint restore confirmation
     if let Some(ckpt) = app.confirm_restore.clone() {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -202,7 +195,6 @@ pub(super) fn handle_key_event_with_mods(
         return ControlFlow::Continue(());
     }
 
-    // Modal checkpoint prune confirmation
     if let Some(keep) = app.confirm_prune {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -218,7 +210,6 @@ pub(super) fn handle_key_event_with_mods(
         return ControlFlow::Continue(());
     }
 
-    // Modal live approval detail inspector
     if let Some(modal_req_id) = app
         .approval_inspect_modal
         .as_ref()
@@ -241,7 +232,6 @@ pub(super) fn handle_key_event_with_mods(
         return ControlFlow::Continue(());
     }
 
-    // Checkpoint diff modal intercepts navigation and closes on Esc/q/d
     if let Some(ref mut modal) = app.checkpoint_diff_modal {
         if modifiers.contains(KeyModifiers::ALT) {
             app.checkpoint_diff_modal = None;
@@ -274,7 +264,6 @@ pub(super) fn handle_key_event_with_mods(
         }
     }
 
-    // Diff preview modal intercepts navigation and closes on Esc/q/d
     if let Some(ref mut modal) = app.diff_modal {
         if modifiers.contains(KeyModifiers::ALT) {
             app.diff_modal = None;
@@ -310,7 +299,6 @@ pub(super) fn handle_key_event_with_mods(
         }
     }
 
-    // Inline `/` live filter input mode
     if app.filter_mode {
         match code {
             KeyCode::Esc => {
@@ -332,7 +320,7 @@ pub(super) fn handle_key_event_with_mods(
                 app.filter_query.pop();
                 app.clamp_selections();
             }
-            KeyCode::Char(ch) if !modifiers.contains(KeyModifiers::CONTROL) => {
+            KeyCode::Char(ch) => {
                 app.filter_query.push(ch);
                 app.clamp_selections();
             }

@@ -96,6 +96,30 @@ pub(super) fn annotate_turn_cache_waste(turns: &mut [ReplayTurn], cfg: &CageConf
     (total_wasted, hit_pct)
 }
 
+fn redact_replay_metadata(
+    project: &mut String,
+    source_path: &mut String,
+    full_sid: &mut String,
+    model: &mut Option<String>,
+    started_at: &mut Option<String>,
+    ended_at: &mut Option<String>,
+    turns: &mut [ReplayTurn],
+) {
+    *project = redact_secrets_in_text(project);
+    *source_path = redact_secrets_in_text(source_path);
+    *full_sid = redact_secrets_in_text(full_sid);
+    *model = model.take().map(|m| redact_secrets_in_text(&m));
+    *started_at = started_at.take().map(|s| redact_secrets_in_text(&s));
+    *ended_at = ended_at.take().map(|s| redact_secrets_in_text(&s));
+    for t in turns {
+        t.timestamp = t.timestamp.take().map(|s| redact_secrets_in_text(&s));
+        t.model = t.model.take().map(|s| redact_secrets_in_text(&s));
+        for tool in &mut t.tools_called {
+            *tool = redact_secrets_in_text(tool);
+        }
+    }
+}
+
 fn replay_claude_jsonl(
     path: &Path,
     cfg: &CageConfig,
@@ -322,8 +346,8 @@ fn replay_claude_jsonl(
     let (total_wasted_usd, cache_hit_pct) = annotate_turn_cache_waste(&mut turns, cfg);
     let total_cost_usd: f64 = turns.iter().map(|t| t.turn_cost_usd).sum();
     let total_turns = turns.len();
-    let started_at = turns.first().and_then(|t| t.timestamp.clone());
-    let ended_at = turns.last().and_then(|t| t.timestamp.clone());
+    let mut started_at = turns.first().and_then(|t| t.timestamp.clone());
+    let mut ended_at = turns.last().and_then(|t| t.timestamp.clone());
     if turns.len() > max_turns {
         turns.truncate(max_turns);
     }
@@ -339,28 +363,16 @@ fn replay_claude_jsonl(
     };
     let mut full_sid = format!("claude:{session_id}");
     if redact {
-        project = redact_secrets_in_text(&project);
-        source_path = redact_secrets_in_text(&source_path);
-        full_sid = redact_secrets_in_text(&full_sid);
-        last_model = last_model.map(|m| redact_secrets_in_text(&m));
-        for t in &mut turns {
-            t.timestamp = t.timestamp.take().map(|s| redact_secrets_in_text(&s));
-            t.model = t.model.take().map(|s| redact_secrets_in_text(&s));
-            for tool in &mut t.tools_called {
-                *tool = redact_secrets_in_text(tool);
-            }
-        }
+        redact_replay_metadata(
+            &mut project,
+            &mut source_path,
+            &mut full_sid,
+            &mut last_model,
+            &mut started_at,
+            &mut ended_at,
+            &mut turns,
+        );
     }
-    let started_at = if redact {
-        started_at.map(|s| redact_secrets_in_text(&s))
-    } else {
-        started_at
-    };
-    let ended_at = if redact {
-        ended_at.map(|s| redact_secrets_in_text(&s))
-    } else {
-        ended_at
-    };
 
     Ok(SessionReplayReport {
         session_id: full_sid,
@@ -570,8 +582,8 @@ fn replay_codex_jsonl(
     let (total_wasted_usd, cache_hit_pct) = annotate_turn_cache_waste(&mut turns, cfg);
     let total_cost_usd: f64 = turns.iter().map(|t| t.turn_cost_usd).sum();
     let total_turns = turns.len();
-    let started_at = turns.first().and_then(|t| t.timestamp.clone());
-    let ended_at = turns.last().and_then(|t| t.timestamp.clone());
+    let mut started_at = turns.first().and_then(|t| t.timestamp.clone());
+    let mut ended_at = turns.last().and_then(|t| t.timestamp.clone());
     if turns.len() > max_turns {
         turns.truncate(max_turns);
     }
@@ -587,28 +599,16 @@ fn replay_codex_jsonl(
     };
     let mut full_sid = format!("codex:{session_id}");
     if redact {
-        project = redact_secrets_in_text(&project);
-        source_path = redact_secrets_in_text(&source_path);
-        full_sid = redact_secrets_in_text(&full_sid);
-        cur_model = cur_model.map(|m| redact_secrets_in_text(&m));
-        for t in &mut turns {
-            t.timestamp = t.timestamp.take().map(|s| redact_secrets_in_text(&s));
-            t.model = t.model.take().map(|s| redact_secrets_in_text(&s));
-            for tool in &mut t.tools_called {
-                *tool = redact_secrets_in_text(tool);
-            }
-        }
+        redact_replay_metadata(
+            &mut project,
+            &mut source_path,
+            &mut full_sid,
+            &mut cur_model,
+            &mut started_at,
+            &mut ended_at,
+            &mut turns,
+        );
     }
-    let started_at = if redact {
-        started_at.map(|s| redact_secrets_in_text(&s))
-    } else {
-        started_at
-    };
-    let ended_at = if redact {
-        ended_at.map(|s| redact_secrets_in_text(&s))
-    } else {
-        ended_at
-    };
 
     Ok(SessionReplayReport {
         session_id: full_sid,
@@ -803,7 +803,6 @@ pub(crate) fn replay_session_transcript_in(
     })
     .collect();
 
-    // 1. Direct file path (confined to canonicalized agent transcript roots)
     let looks_like_path = Path::new(trimmed).is_absolute()
         || trimmed.contains('/')
         || trimmed.contains('\\');
@@ -838,12 +837,10 @@ pub(crate) fn replay_session_transcript_in(
         return replay_claude_jsonl(&canon, cfg, redact, anonymize_paths, limit);
     }
 
-    // 2. OpenCode canonical ID
     if let Some(raw_sid) = trimmed.strip_prefix("opencode:") {
         return replay_opencode_session(home, raw_sid, redact, anonymize_paths, limit);
     }
 
-    // 3. Locate matching Claude or Codex JSONL file by prefix/stem
     let (hint_agent, needle) = if let Some(rest) = trimmed.strip_prefix("claude:") {
         (Some("claude"), rest.trim())
     } else if let Some(rest) = trimmed.strip_prefix("codex:") {

@@ -94,6 +94,20 @@ fn resolve_git_pointer_path(base: &Path, raw: &str) -> Option<PathBuf> {
     })
 }
 
+fn push_git_commondir_protected_paths(extra: &mut Vec<PathBuf>, git_dir: &Path) {
+    let commondir_file = git_dir.join("commondir");
+    if let Some(mut cf) = crate::system::open_regular_nofollow(&commondir_file) {
+        use std::io::Read;
+        let mut cd_raw = String::new();
+        let _ = cf.by_ref().take(4096).read_to_string(&mut cd_raw);
+        if let Some(resolved_cd) =
+            resolve_git_pointer_path(git_dir, cd_raw.lines().next().unwrap_or(""))
+        {
+            push_git_protected_subpaths(extra, &resolved_cd);
+        }
+    }
+}
+
 fn resolve_worktree_git_protected_paths(workspace: &Path) -> WorktreeGitProtection {
     let dot_git = workspace.join(".git");
     let Ok(meta) = fs::symlink_metadata(&dot_git) else {
@@ -104,17 +118,7 @@ fn resolve_worktree_git_protected_paths(workspace: &Path) -> WorktreeGitProtecti
     };
     if meta.is_dir() && !meta.file_type().is_symlink() {
         let mut extra = Vec::new();
-        let commondir_file = dot_git.join("commondir");
-        if let Some(mut cf) = crate::system::open_regular_nofollow(&commondir_file) {
-            use std::io::Read;
-            let mut cd_raw = String::new();
-            let _ = cf.by_ref().take(4096).read_to_string(&mut cd_raw);
-            if let Some(resolved_cd) =
-                resolve_git_pointer_path(&dot_git, cd_raw.lines().next().unwrap_or(""))
-            {
-                push_git_protected_subpaths(&mut extra, &resolved_cd);
-            }
-        }
+        push_git_commondir_protected_paths(&mut extra, &dot_git);
         return WorktreeGitProtection {
             protect_dot_git: false,
             extra_paths: extra,
@@ -142,17 +146,7 @@ fn resolve_worktree_git_protected_paths(workspace: &Path) -> WorktreeGitProtecti
                 continue;
             };
             push_git_protected_subpaths(&mut extra, &resolved_gd);
-
-            let commondir_file = resolved_gd.join("commondir");
-            if let Some(mut cf) = crate::system::open_regular_nofollow(&commondir_file) {
-                let mut cd_raw = String::new();
-                let _ = cf.by_ref().take(4096).read_to_string(&mut cd_raw);
-                if let Some(resolved_cd) =
-                    resolve_git_pointer_path(&resolved_gd, cd_raw.lines().next().unwrap_or(""))
-                {
-                    push_git_protected_subpaths(&mut extra, &resolved_cd);
-                }
-            }
+            push_git_commondir_protected_paths(&mut extra, &resolved_gd);
             break;
         }
     }
@@ -281,7 +275,6 @@ pub(super) fn merge_repo_policy_into_sandbox(
 
         if let Some(ref ep_str) = repo_policy.env_policy {
             if ep_str.eq_ignore_ascii_case("scrub") {
-                // Scrub is monotonic tightening and always overrides Inherit
                 eff_env = SandboxEnvPolicy::Scrub;
             } else if ep_str.eq_ignore_ascii_case("inherit")
                 && trusted
@@ -292,13 +285,11 @@ pub(super) fn merge_repo_policy_into_sandbox(
             }
         }
 
-        // Always protect the enclosing repo's `.cage.toml` even when workspace is a subdirectory.
         let policy_toml = policy_root.join(".cage.toml");
         if !eff_denies.contains(&policy_toml) {
             eff_denies.push(policy_toml);
         }
 
-        // Protected write paths are ALWAYS enforced as kernel write denies (trusted or untrusted)
         for rel in &repo_policy.protected_write_paths {
             let clean = rel.trim().trim_end_matches('/');
             if !clean.is_empty() {
@@ -310,7 +301,6 @@ pub(super) fn merge_repo_policy_into_sandbox(
             }
         }
 
-        // Relaxations ONLY when trusted
         if trusted {
             if eff_profile != SandboxProfileKind::Review {
                 for allowed in &repo_policy.allowed_write_paths {
@@ -431,7 +421,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     let ws_str = normalize_sbpl_path(&ws_canon);
     let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
 
-    // Sensitive credential directories & files kernel-denied for read across ALL profiles.
     let always_denied_read_rels = [
         ".ssh",
         ".aws",
@@ -458,7 +447,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         ".claude.json",
         "Library/Keychains",
     ];
-    // Global agent hooks/settings & shell/git/launch persistence targets always protected from writes.
     let global_guardrail_write_rels = [
         ".claude/settings.json",
         ".claude/settings.local.json",
@@ -575,8 +563,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         }
     }
 
-    // Allowed write roots: strictly workspace + temp/device + safe agent runtime session dirs
-    // (`Review` profile excludes workspace, extra_write_paths, and agent runtime write dirs).
     let mut allowed_write_paths: Vec<String> = Vec::new();
     if profile != SandboxProfileKind::Review {
         for p in canonical_pair(workspace) {
@@ -591,7 +577,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
             allowed_write_paths.push(s);
         }
     }
-    // Agent session & cache subdirectories (never granting write to settings/hooks/auth files)
     let agent_rw_rels: &[&str] = match profile {
         SandboxProfileKind::Workspace => &[
             ".claude/projects",
@@ -624,7 +609,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     }
 
     let mut denied_workspace_writes: Vec<String> = Vec::new();
-    // Always protect `.cage.toml` against agent self-tampering across ALL profiles (including Workspace).
     push_unique_rel_paths(
         &mut denied_workspace_writes,
         workspace,
@@ -685,7 +669,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     sbpl.push_str(";; Generated by Cage native macOS Seatbelt sandbox\n");
     sbpl.push_str("(allow default)\n\n");
 
-    // 1. Deny all file writes and hardlinks globally, then carve out strictly allowed write subpaths
     sbpl.push_str("(deny file-write* file-link)\n");
     sbpl.push_str("(allow file-write* file-link\n");
     for p in &allowed_write_paths {
@@ -697,7 +680,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
     sbpl.push_str("(deny user-preference-write)\n");
     sbpl.push_str("(deny appleevent-send)\n\n");
 
-    // 2. Always deny writing or hardlinking credential stores and global guardrail configs (even when workspace == $HOME)
     sbpl.push_str("(deny file-write* file-link\n");
     for p in &denied_global_write_paths {
         sbpl.push_str(&sbpl_path_matcher(p));
@@ -753,9 +735,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         }
     }
 
-    // 3. Strict / Offline / Review: block persistence files (and entire workspace in Review),
-    // and block unlinking/renaming intermediate parent directories for ALL denied read/write/socket
-    // targets inside any writable root so protected files cannot be bypassed via parent directory rename.
     let ws_roots = canonical_pair(workspace);
     let mut all_parent_protect_targets: Vec<String> = Vec::new();
     all_parent_protect_targets.extend(denied_workspace_writes.iter().cloned());
@@ -793,7 +772,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         sbpl.push('\n');
     }
 
-    // 4. Deny reading, APFS-cloning (`cp -c`), or hardlinking sensitive credentials, keys, Cage config, and browser profiles
     sbpl.push_str("(deny file-read* file-clone file-link\n");
     for p in &denied_read_paths {
         sbpl.push_str(&sbpl_path_matcher(p));
@@ -842,10 +820,6 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         }
     }
 
-    // 5. Network & Unix socket hardening:
-    // - Always deny connecting to Cage's operator-only `approval-admin.sock`.
-    // - In Strict / Offline / Review, deny Docker daemon sockets & inherited SSH_AUTH_SOCK.
-    // - In Offline / Review, deny all outbound IP except localhost and block mDNSResponder socket.
     let network_mode = if matches!(
         profile,
         SandboxProfileKind::Offline | SandboxProfileKind::Review

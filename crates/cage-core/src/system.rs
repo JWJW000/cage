@@ -406,7 +406,6 @@ pub fn open_dir_in_app(bundle_id: &str, dir: &str) -> Result<String> {
     }
     let canon_str = canon.to_string_lossy().into_owned();
 
-    // Strict allowlist of bundle IDs
     let allowed = [
         "com.google.antigravity",
         "com.todesktop.230313mzl4w4u92",
@@ -653,10 +652,6 @@ end run
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// W4-S0: Safe Export Path Validation & Managed Process Termination
-// ---------------------------------------------------------------------------
-
 fn is_forbidden_export_target(canon_path: &Path) -> bool {
     let mut norm = canon_path.to_string_lossy().to_ascii_lowercase();
     if !norm.ends_with('/') {
@@ -809,7 +804,6 @@ pub(crate) fn validate_safe_export_path_in(
     let canon_temp = fs::canonicalize(temp_dir).unwrap_or_else(|_| temp_dir.to_path_buf());
     let canon_sys_tmp = fs::canonicalize("/tmp").ok();
 
-    // Walk upward from parent until the nearest existing ancestor directory (including dangling symlinks)
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     if let Some(fname) = abs_path.file_name() {
         tail.push(fname.to_os_string());
@@ -837,7 +831,6 @@ pub(crate) fn validate_safe_export_path_in(
         }
     };
 
-    // Check intermediate existing directory components for symlink escapes
     let mut prefix = PathBuf::new();
     for comp in ancestor.components() {
         prefix.push(comp);
@@ -1274,10 +1267,6 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         )))
     }
 }
-
-// ---------------------------------------------------------------------------
-// W4-F2: Multi-Terminal Discovery & Safe Command Dispatch
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TerminalLaunchResult {

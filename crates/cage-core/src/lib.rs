@@ -329,8 +329,6 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
             )
         });
 
-        // Branch B: overlap cost windows with hooks + MCP overview + local agent discovery,
-        // then recompute MCP monthly cost estimate from the real 30d turns count in O(N) memory.
         let h_cost_branch = s.spawn(move || {
             let (cost_tuple, (agent_hooks, mut mcp_overview, detected_agents)) =
                 std::thread::scope(|s2| {

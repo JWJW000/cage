@@ -99,8 +99,6 @@ pub(crate) fn try_ingest_hook_value_at(
     }
 
     let ev_lower = ev_name.to_ascii_lowercase();
-    // Never let lifecycle attention events short-circuit an active executable tool/command payload
-    // unless `explicit_hint` explicitly requested lifecycle ingestion or the event is PermissionRequest.
     if has_exec_fields
         && explicit_hint.is_none()
         && !matches!(ev_lower.as_str(), "permissionrequest" | "permission_request" | "approval_wait")

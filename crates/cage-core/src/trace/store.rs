@@ -181,7 +181,7 @@ pub(crate) fn append_tool_trace_sanitized_at(
     drop(file);
 
     if file_len > ROTATE_TRIGGER_BYTES {
-        if let Some(raw) = read_tail_utf8_nofollow(path, MAX_SUMMARY_READ_BYTES) {
+        if let Some((raw, _)) = read_tail_utf8_nofollow_with_flag(path, MAX_SUMMARY_READ_BYTES) {
             let valid_lines: Vec<&str> = raw
                 .lines()
                 .filter(|l| serde_json::from_str::<ToolTraceEvent>(l).is_ok())
@@ -240,33 +240,34 @@ fn read_tail_utf8_nofollow_with_flag(path: &Path, max_read: u64) -> Option<(Stri
     }
 }
 
-fn read_tail_utf8_nofollow(path: &Path, max_read: u64) -> Option<String> {
-    read_tail_utf8_nofollow_with_flag(path, max_read).map(|(s, _)| s)
-}
-
-pub fn read_tool_traces_at(path: &Path, limit: usize) -> Vec<ToolTraceEvent> {
+fn verified_trace_file_len(path: &Path) -> Option<u64> {
     if let Some(parent) = path.parent() {
         if let Ok(pmeta) = fs::symlink_metadata(parent) {
             if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return Vec::new();
+                return None;
             }
         }
     }
-    let Ok(meta) = fs::symlink_metadata(path) else {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    Some(meta.len())
+}
+
+pub fn read_tool_traces_at(path: &Path, limit: usize) -> Vec<ToolTraceEvent> {
+    let Some(file_len) = verified_trace_file_len(path) else {
         return Vec::new();
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Vec::new();
-    }
     #[cfg(unix)]
     let _lock = acquire_trace_lock(path, false).ok().flatten();
 
-    let max_read = if limit > 0 && meta.len() > TAIL_READ_THRESHOLD_BYTES {
+    let max_read = if limit > 0 && file_len > TAIL_READ_THRESHOLD_BYTES {
         ((limit as u64).saturating_mul(1024)).clamp(64 * 1024, 512 * 1024)
     } else {
         MAX_SUMMARY_READ_BYTES
     };
-    let Some(raw) = read_tail_utf8_nofollow(path, max_read) else {
+    let Some((raw, _)) = read_tail_utf8_nofollow_with_flag(path, max_read) else {
         return Vec::new();
     };
 
@@ -325,17 +326,7 @@ pub(super) fn read_scoped_traces_for_loop_check(
     window_secs: i64,
     per_partition_limit: usize,
 ) -> Vec<ToolTraceEvent> {
-    if let Some(parent) = path.parent() {
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
-                return Vec::new();
-            }
-        }
-    }
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return Vec::new();
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+    if verified_trace_file_len(path).unwrap_or(0) == 0 {
         return Vec::new();
     }
     #[cfg(unix)]

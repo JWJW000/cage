@@ -6,7 +6,6 @@ Audit, Non-Bypassable PermissionRequest Guard & Fast PreToolUse, Memory Root Gua
 & Clean JSON Schema, CLI Exit-Code & Dry-Run Purity, and Codex TOML Security/Comments."""
 
 import json
-import os
 from pathlib import Path
 import subprocess
 
@@ -40,7 +39,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             encoding="utf-8",
         )
 
-        # Even if nested policy tries to approve/allow github::*, parent deny MUST win (exit 2)!
         chk_deny = self.cage(
             ["policy", "check", str(sub), "--mcp", "github::delete_repo", "--json"]
         )
@@ -84,7 +82,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             f"Expected env_policy/inherit mention: {s_data['high_risk_relaxations']}",
         )
 
-        # policy trust WITHOUT --force must refuse high-risk relaxations
         refused = self.cage(["policy", "trust", str(ws), "--json"])
         self.assertNotEqual(
             refused.returncode,
@@ -92,7 +89,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             f"policy trust without --force must refuse env_policy=inherit: {refused.stdout}",
         )
 
-        # ci check must surface CAGE-POLICY-RELAX
         ci = self.cage(
             ["ci", "check", str(ws), "--skip", "secrets,trust,impact,memory", "--json"]
         )
@@ -104,7 +100,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             f"Expected CAGE-POLICY-RELAX finding in ci check: {ci_data}",
         )
 
-        # policy trust WITH --force succeeds
         forced = self.cage(["policy", "trust", str(ws), "--force", "--json"])
         self.assertEqual(forced.returncode, 0, forced.stderr)
 
@@ -157,7 +152,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             "init with mixed globstar cageignore",
         )
 
-        # 1. HEAD:.cageignore with mixed globstar `**/foo*bar.txt` ignores deeply nested matching path
         fake_secret_1 = _tok("sk-", "ant-", "api03-", "MIXEDGLOBALLOWED1234567890")
         make_dirty_worktree_files(
             repo,
@@ -172,7 +166,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
         )
         self.assertTrue(ok_glob.json()["passed"])
 
-        # 2. Staged .cageignore modification MUST NOT self-suppress newly staged secrets
         fake_secret_2 = _tok("ghp_", "SELFSUPPRESSBLOCK123456789012345")
         make_dirty_worktree_files(
             repo,
@@ -191,7 +184,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
         self.assertFalse(blocked_self.json()["passed"])
         self.assertNotIn(fake_secret_2, blocked_self.stdout)
 
-        # Reset index cleanly and verify >512 KB staged file triggers CAGE-GATE-OVERSIZE block
         subprocess.run(
             ["git", "-C", str(repo), "reset", "--hard", "HEAD"],
             check=True,
@@ -204,7 +196,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             capture_output=True,
             env=clean_env(self.home),
         )
-        # Stage a >512 KB binary blob (bypasses git diff text hunks -> blob cap triggers CAGE-GATE-OVERSIZE)
         big_bin = repo / "big_blob.bin"
         big_bin.write_bytes(b"\x00" + (b"A" * 600_000))
         subprocess.run(
@@ -340,7 +331,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
         ws = self.make_git_workspace("t5_p16_guard_hook")
         commit_git_repo(ws, {"README.md": "ok\n"}, "init")
 
-        # 1. PermissionRequest carrying a deterministic Block command MUST block (non-bypassable)
         perm_payload = json.dumps(
             {
                 "hook_event_name": "PermissionRequest",
@@ -356,10 +346,8 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             f"PermissionRequest with deterministic Block command must exit 2: {blk.stdout} {blk.stderr}",
         )
 
-        # Clear any attention events so we can assert clean PreToolUse creates 0 attention events
         self.cage(["attention", "clear", "--json"])
 
-        # 2. Clean PreToolUse allows with exit 0 and writes 0 attention events
         clean_payload = json.dumps(
             {
                 "hook_event_name": "PreToolUse",
@@ -380,7 +368,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
         )
 
     def test_t5_p16_09_memory_fix_rejects_broad_root_and_clean_repo_emits_valid_mutation_json(self):
-        # 1. Broad / forbidden root (/tmp) must be rejected for --fix
         bad_root = self.cage(["memory", "/tmp", "--fix", "--json"])
         self.assertNotEqual(
             bad_root.returncode,
@@ -388,7 +375,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             f"memory /tmp --fix must be rejected: {bad_root.stdout}",
         )
 
-        # 2. Clean repo with 0 fixable items must emit valid MemoryMutationResult JSON
         ws = self.make_git_workspace("t5_p16_mem_clean")
         commit_git_repo(ws, {"AGENTS.md": "# Project Rules\nKeep code clean.\n"}, "init")
         clean_fix = self.cage(["memory", str(ws), "--fix", "--json"])
@@ -403,7 +389,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
         ws = self.make_git_workspace("t5_p16_cli_purity")
         commit_git_repo(ws, {"README.md": "ok\n"}, "init")
 
-        # 1. Unknown source filter on mcp probe returns exit 1
         bad_probe = self.cage(["mcp", "probe", "--source", "nonexistent-source-xyz", "--json"])
         self.assertNotEqual(
             bad_probe.returncode,
@@ -411,7 +396,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             f"mcp probe with unknown --source must exit non-zero: {bad_probe.stdout}",
         )
 
-        # 2. gate uninstall --dry-run does not mutate installed hook file
         inst = self.cage(["gate", "install", "--path", str(ws), "--json"])
         self.assertEqual(inst.returncode, 0, inst.stderr)
         hook_path = ws / ".git" / "hooks" / "pre-commit"
@@ -423,7 +407,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
         self.assertTrue(hook_path.is_file(), "gate uninstall --dry-run must NOT delete hook file")
         self.assertEqual(hook_path.read_text(encoding="utf-8"), before_hook)
 
-        # 3. llm import --dry-run must NOT create or mutate ~/.config/cage/config.json
         cfg_file = self.home / ".config" / "cage" / "config.json"
         existed_before = cfg_file.exists()
         before_cfg = cfg_file.read_text(encoding="utf-8") if existed_before else None
@@ -434,7 +417,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
         else:
             self.assertFalse(cfg_file.exists(), "llm import --dry-run must not create config.json")
 
-        # 4. worktrees create with unknown --terminal fails BEFORE creating worktree on disk
         bad_wt = self.cage(
             [
                 "worktrees",
@@ -477,7 +459,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             encoding="utf-8",
         )
 
-        # 1. audit catches Codex MCP plaintext secret/cleartext endpoint without leaking secret
         aud = self.cage(["audit", "--json"])
         self.assertEqual(aud.returncode, 0, aud.stderr)
         self.assertNotIn(secret_tok, aud.stdout)
@@ -487,7 +468,6 @@ class TestTier5Phase16Hardening(IsolatedE2ETestCase):
             f"Expected Codex MCP audit finding for dual transport/header secret: {findings}",
         )
 
-        # 2. mcp disable preserves user comments in ~/.codex/config.toml
         dis = self.cage(["mcp", "disable", "demo", "--source", "codex", "--json"])
         self.assertEqual(dis.returncode, 0, dis.stderr)
         updated_toml = codex_toml.read_text(encoding="utf-8")

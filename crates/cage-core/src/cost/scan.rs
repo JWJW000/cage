@@ -666,22 +666,34 @@ pub(super) fn confined_cost_dir(scan: &CostScanPaths, dir: &Path) -> Option<Path
     confined_cost_dir_with_home(scan, canon_home.as_deref(), dir)
 }
 
+fn confined_cost_path_with_home(
+    scan: &CostScanPaths,
+    canon_home: Option<&Path>,
+    path: &Path,
+    want_dir: bool,
+) -> Option<PathBuf> {
+    if let Some(home) = scan.home_dir.as_deref() {
+        let ch = canon_home?;
+        crate::system::confined_non_symlink_under(home, path, want_dir)
+            .or_else(|| crate::system::confined_non_symlink_under(ch, path, want_dir))
+    } else {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        let kind_ok = if want_dir { meta.is_dir() } else { meta.is_file() };
+        if meta.file_type().is_symlink() || !kind_ok {
+            return None;
+        }
+        std::fs::canonicalize(path)
+            .ok()
+            .filter(|c| if want_dir { c.is_dir() } else { c.is_file() })
+    }
+}
+
 fn confined_cost_dir_with_home(
     scan: &CostScanPaths,
     canon_home: Option<&Path>,
     dir: &Path,
 ) -> Option<PathBuf> {
-    if let Some(home) = scan.home_dir.as_deref() {
-        let ch = canon_home?;
-        crate::system::confined_non_symlink_under(home, dir, true)
-            .or_else(|| crate::system::confined_non_symlink_under(ch, dir, true))
-    } else {
-        let meta = std::fs::symlink_metadata(dir).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return None;
-        }
-        std::fs::canonicalize(dir).ok().filter(|c| c.is_dir())
-    }
+    confined_cost_path_with_home(scan, canon_home, dir, true)
 }
 
 fn confined_cost_file_with_home(
@@ -689,17 +701,7 @@ fn confined_cost_file_with_home(
     canon_home: Option<&Path>,
     file_path: &Path,
 ) -> Option<PathBuf> {
-    if let Some(home) = scan.home_dir.as_deref() {
-        let ch = canon_home?;
-        crate::system::confined_non_symlink_under(home, file_path, false)
-            .or_else(|| crate::system::confined_non_symlink_under(ch, file_path, false))
-    } else {
-        let meta = std::fs::symlink_metadata(file_path).ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return None;
-        }
-        std::fs::canonicalize(file_path).ok().filter(|c| c.is_file())
-    }
+    confined_cost_path_with_home(scan, canon_home, file_path, false)
 }
 
 pub(crate) fn load_events_from_scan_with_cache(
@@ -970,7 +972,6 @@ pub(crate) fn load_events_from_scan_with_cache(
                 let next_idx = AtomicUsize::new(0);
                 let db_slice = valid_dbs.as_slice();
                 let next_ref = &next_idx;
-                let mut results: Vec<Vec<UsageEvent>> = vec![Vec::new(); valid_dbs.len()];
                 let slot_mutexes: Vec<Mutex<Vec<UsageEvent>>> = (0..valid_dbs.len())
                     .map(|_| Mutex::new(Vec::new()))
                     .collect();
@@ -997,12 +998,10 @@ pub(crate) fn load_events_from_scan_with_cache(
                         });
                     }
                 });
-                for (i, slot) in slot_mutexes.into_iter().enumerate() {
-                    if let Ok(v) = slot.into_inner() {
-                        results[i] = v;
-                    }
-                }
-                results
+                slot_mutexes
+                    .into_iter()
+                    .map(|slot| slot.into_inner().unwrap_or_default())
+                    .collect()
             } else {
                 valid_dbs
                     .iter()

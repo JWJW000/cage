@@ -178,7 +178,6 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
             }
         }
 
-        // Wait up to 800ms for graceful shutdown before escalating if --force.
         let mut exited = false;
         let liveness_refresh = ProcessRefreshKind::nothing();
         for _ in 0..8 {

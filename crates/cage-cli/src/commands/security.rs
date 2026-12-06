@@ -252,11 +252,12 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 if buf.trim().is_empty() {
                     process::exit(0);
                 }
-                let maybe_perm = buf.contains("PermissionRequest")
-                    || buf.contains("permission_request")
-                    || buf.contains("approval_wait")
-                    || buf.contains("permissionrequest");
-                let ev_name = if maybe_perm {
+                let has_ci = |needle: &[u8]| {
+                    buf.as_bytes()
+                        .windows(needle.len())
+                        .any(|w| w.eq_ignore_ascii_case(needle))
+                };
+                let ev_name = if has_ci(b"permission") || has_ci(b"approval_wait") {
                     extract_hook_event_name(&buf, None)
                 } else {
                     None

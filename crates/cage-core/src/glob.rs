@@ -1,7 +1,3 @@
-/// Unified zero-recursion glob matching engine shared across `git_gate`, `audit`, `diet`, `cost`, and `policy`.
-///
-/// All matchers run in polynomial time $O(|P| \cdot |T|)$ without recursion, preventing catastrophic
-/// backtracking on adversarial repeated `**` patterns and avoiding single-`*` backtrack clobbering.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct GlobOptions {
     pub case_insensitive: bool,
@@ -34,7 +30,6 @@ fn char_eq(a: char, b: char, case_insensitive: bool) -> bool {
     }
 }
 
-/// Flat glob matcher where `*` matches any character sequence (including `/`) and optionally `?` matches any single char.
 pub(crate) fn glob_match_flat(pattern: &str, text: &str, opts: GlobOptions) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -68,8 +63,6 @@ pub(crate) fn glob_match_flat(pattern: &str, text: &str, opts: GlobOptions) -> b
     pi == p.len()
 }
 
-/// Segment-level path glob matcher (used by `.gitignore` matching):
-/// `**` matches zero or more path segments; other segments are matched with `glob_match_flat`.
 pub(crate) fn glob_match_path_segments(pattern: &str, t_segs: &[&str], opts: GlobOptions) -> bool {
     let mut p_segs: Vec<&str> = Vec::new();
     for seg in pattern.split('/').filter(|s| !s.is_empty()) {
@@ -108,15 +101,10 @@ pub(crate) fn glob_match_path_segments(pattern: &str, t_segs: &[&str], opts: Glo
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PathToken {
-    /// `**/` — matches zero or more complete directory prefixes (empty or ending with `/`).
     GlobStarDir,
-    /// `**` (not followed by `/`) — matches zero or more characters including `/`.
     GlobStarAny,
-    /// `*` — matches zero or more non-`/` characters.
     Star,
-    /// `?` — matches one non-`/` character.
     AnyNonSlash,
-    /// Exact literal character.
     Lit(char),
 }
 
@@ -154,8 +142,6 @@ fn tokenize_path_pattern(pattern: &str, opts: GlobOptions) -> Vec<PathToken> {
     tokens
 }
 
-/// Path-aware glob matcher using 1D DP (`*` does not cross `/`, `**/` matches 0+ dir levels,
-/// `**` matches 0+ chars including `/`). Guaranteed $O(|P| \cdot |T|)$ with zero recursion.
 pub(crate) fn glob_match_path(pattern: &str, text: &str, opts: GlobOptions) -> bool {
     let tokens = tokenize_path_pattern(pattern, opts);
     let t: Vec<char> = text.chars().collect();
@@ -227,7 +213,6 @@ mod tests {
     #[test]
     fn glob_match_path_handles_mixed_globstar_and_single_star_without_backtrack_bugs() {
         let opts = GlobOptions::EXACT_STAR_ONLY;
-        // Previously false-negative when single `*` clobbered outer `**` state
         assert!(glob_match_path("**/foo*bar", "x/foo1/foo2bar", opts));
         assert!(glob_match_path("**/foo*bar", "foo1bar", opts));
         assert!(!glob_match_path("**/foo*bar", "x/foo1/baz2bar", opts));

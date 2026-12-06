@@ -3,10 +3,6 @@ use super::{DocChunk, MemoryTopicDigest};
 use crate::memory::RawSourceDoc;
 use std::collections::HashSet;
 
-// ---------------------------------------------------------------------------
-// 1. Automatic Business / Domain Topic Digests (Replaces Flat .md File Walls)
-// ---------------------------------------------------------------------------
-
 pub(crate) fn extract_project_topics(raw_docs: &[RawSourceDoc]) -> Vec<MemoryTopicDigest> {
     let mut ranked_docs: Vec<&RawSourceDoc> = raw_docs.iter().collect();
     ranked_docs.sort_by(|a, b| {
@@ -29,8 +25,6 @@ pub(crate) fn extract_project_topics(raw_docs: &[RawSourceDoc]) -> Vec<MemoryTop
             .any(|s| s.text.lines().next().map(|l| l.trim().starts_with("##")).unwrap_or(false));
         let per_doc_limit = if is_core_memory_doc(doc) { 8 } else { 2 };
 
-        // Rank sections within doc so major business/delivery/architecture sections across the
-        // ENTIRE document surface instead of getting cut off by early repetitive sub-bullets!
         let mut scored_secs: Vec<(i32, DocChunk)> = Vec::new();
         for sec in sections {
             let first_line = sec.text.lines().next().unwrap_or("").trim();
@@ -48,7 +42,6 @@ pub(crate) fn extract_project_topics(raw_docs: &[RawSourceDoc]) -> Vec<MemoryTop
             }
             let mut s_score: i32 = if heading_level == 2 { 30 } else { 18 };
             let lc = clean_title.to_ascii_lowercase();
-            // Boost high-signal business, delivery, data, ops, and architecture domains
             if [
                 "交付", "对账", "需求", "清单", "补量", "追新", "调度", "数据", "模型", "存储",
                 "通道", "出版", "事故", "复盘", "攻坚", "排期", "架构", "运维", "安全", "核心",
@@ -59,7 +52,6 @@ pub(crate) fn extract_project_topics(raw_docs: &[RawSourceDoc]) -> Vec<MemoryTop
             {
                 s_score += 24;
             }
-            // Mildly demote repetitive numbered rule/date items so one group doesn't monopolize all slots
             if clean_title.starts_with("红线 ") || clean_title.starts_with("202") {
                 s_score -= 14;
             }
@@ -142,7 +134,6 @@ pub(super) fn clean_heading_title(raw: &str) -> String {
         }
     }
     let mut cur = s.trim();
-    // Strip exact YYYY-MM-DD date prefix (without eating numbers like "75w" or "446"!)
     let bytes = cur.as_bytes();
     if bytes.len() >= 10
         && bytes[0..4].iter().all(|b| b.is_ascii_digit())
@@ -153,7 +144,6 @@ pub(super) fn clean_heading_title(raw: &str) -> String {
     {
         cur = cur[10..].trim_start_matches([' ', '·', '-', ':', '：']);
     }
-    // Strip Chinese chapter prefix like "一、" / "六、"
     if let Some((prefix, rest)) = cur.split_once('、') {
         if prefix.chars().count() <= 2
             && prefix.chars().all(|c| {
@@ -166,7 +156,6 @@ pub(super) fn clean_heading_title(raw: &str) -> String {
             cur = rest.trim();
         }
     }
-    // Strip numeric section prefix like "6.3 " or "1.2.1 " (must end with space!)
     if let Some((prefix, rest)) = cur.split_once(' ') {
         if !prefix.is_empty()
             && prefix.chars().all(|c| c.is_ascii_digit() || c == '.')
@@ -241,8 +230,4 @@ fn build_section_preview(section_text: &str, max_chars: usize) -> String {
     }
     truncate_chars(&parts.join(" "), max_chars)
 }
-
-// ---------------------------------------------------------------------------
-// 2. Bilingual Full-Project Section Chunking & Precision Recall
-// ---------------------------------------------------------------------------
 

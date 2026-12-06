@@ -203,7 +203,6 @@ pub(crate) fn classify_process_with_sys(
         return ("Chrome DevTools".to_string(), true);
     }
 
-    // Heuristic: common dev port ranges are likely developer workloads unless clearly system.
     let dev_port_hint = matches!(port, 3000..=3999 | 4000..=4999 | 5000..=5999 | 8000..=8999 | 9000..=9999);
     ("Other".to_string(), dev_port_hint)
 }

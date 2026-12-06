@@ -418,8 +418,6 @@ monthly_usd = 9999.0
         ));
         let _ = fs::remove_dir_all(&base);
 
-        // 1. Nested `approve:github::*` MUST NOT shadow parent `deny:github::*` that appears after `allow:github::get_*`
-        //    (both for a trusted parent with active `allow:` + `deny:` rules and an untrusted parent).
         let repo = base.join("mono_repo");
         fs::create_dir_all(repo.join(".git/objects")).unwrap();
         fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
@@ -435,13 +433,11 @@ monthly_usd = 9999.0
             "[mcp]\ntool_rules = [\"approve:github::*\"]\n",
         )
         .unwrap();
-        // Untrusted parent: `allow:github::get_*` is stripped, so `deny:github::*` wins for both
         let (_, eff_untrusted, _) = load_effective_policy_for_cwd(&sub).unwrap();
         assert_eq!(
             evaluate_mcp_tool_rule_for_spec("github", "delete_repo", &[], &eff_untrusted).action,
             McpToolRuleAction::Deny
         );
-        // Trusted parent: `allow:github::get_*` + `deny:github::*`, merged with nested `approve:github::*`
         let store_mono = base.join("mono-trusted.json");
         let cfg_mono = CageConfig::default();
         trust_repo_policy_with(repo.to_str().unwrap(), true, &store_mono, &cfg_mono).unwrap();
@@ -466,7 +462,6 @@ monthly_usd = 9999.0
             "nested approve wildcard must tighten parent allow"
         );
 
-        // 2. `env_policy = "inherit"` is flagged as high_risk and requires --force to trust
         let inh_repo = base.join("inherit_repo");
         fs::create_dir_all(&inh_repo).unwrap();
         fs::write(
@@ -488,7 +483,6 @@ monthly_usd = 9999.0
         let forced = trust_repo_policy_with(inh_repo.to_str().unwrap(), true, &store, &cfg).unwrap();
         assert_eq!(forced.trust_state, "trusted");
 
-        // 3. Linked git worktree (`.git` file pointing to valid gitdir) is a genuine git root
         let outer = base.join("wt_outer");
         let main_git = outer.join("main_repo/.git");
         let wt_gitdir = main_git.join("worktrees/wt1");
@@ -505,12 +499,10 @@ monthly_usd = 9999.0
         fs::create_dir_all(&wt_dir).unwrap();
         let wt_dot_git = wt_dir.join(".git");
         fs::write(&wt_dot_git, format!("gitdir: {}\n", wt_gitdir.display())).unwrap();
-        // Without bidirectional `gitdir` backlink, forged `.git` file must NOT be treated as genuine
         assert!(
             load_effective_policy_for_cwd(&wt_dir).is_some(),
             "forged .git file without backlink must not spoof git root boundary"
         );
-        // With genuine worktree backlink (`gitdir` file pointing back to `<wt>/.git`), boundary holds
         let wt_dot_git_canon = fs::canonicalize(&wt_dot_git).unwrap();
         fs::write(
             wt_gitdir.join("gitdir"),
@@ -522,7 +514,6 @@ monthly_usd = 9999.0
             "linked worktree must stop parent .cage.toml inheritance"
         );
 
-        // 4. Corrupt trust store fails closed on write instead of silently wiping existing records
         let corrupt_store = base.join("corrupt-trusted.json");
         fs::write(&corrupt_store, "{not valid json").unwrap();
         assert!(

@@ -989,23 +989,11 @@ pub fn get_mcp_overview_with_turns(
             &owned_cfg
         }
     };
-    let monthly_turns = match monthly_turns_opt {
-        Some(t) if t >= 20 => t as f64,
-        Some(_) => 400.0,
-        None => {
-            let rpt = crate::cost::analyze_costs(Some(30));
-            if rpt.total.turns >= 20 {
-                rpt.total.turns as f64
-            } else {
-                400.0
-            }
-        }
+    let monthly_turns_raw = match monthly_turns_opt {
+        Some(t) => t,
+        None => crate::cost::analyze_costs(Some(30)).total.turns,
     };
     let tool_search_enabled = claude_tool_search_enabled();
-    let eff_factor = if tool_search_enabled { 0.30 } else { 1.0 };
-    // Weighted blended rate: ~85% cache-read ($0.30/M) + ~15% cache-write/uncached ($3.75/M) ≈ $0.82/M;
-    // when cache discount is disabled, full input rate ($3.00/M).
-    let per_million_usd = if cfg.disable_cache_discount { 3.0 } else { 0.82 };
 
     let mut measured_server_count = 0usize;
     let mut idle_bloat_count = 0usize;
@@ -1023,7 +1011,6 @@ pub fn get_mcp_overview_with_turns(
             s.tokens_measured = true;
             measured_server_count += 1;
         }
-        // Only attribute 14d call counts / idle_bloat for sources whose JSONL transcripts we actually scan.
         let usage_supported = s.source_id.starts_with("claude") || s.source_id == "codex";
         if usage_supported {
             if let Some(ref map) = usage_14d {
@@ -1035,17 +1022,11 @@ pub fn get_mcp_overview_with_turns(
                 }
             }
         }
-        if s.enabled {
-            s.monthly_usd_est =
-                ((s.estimated_tokens as f64 * eff_factor) * monthly_turns / 1_000_000.0)
-                    * per_million_usd;
-        }
     }
 
     let enabled_servers: Vec<&ManagedMcpServer> = servers.iter().filter(|s| s.enabled).collect();
     let enabled_count = enabled_servers.len();
 
-    // Deduplicate by server name for realistic single-session context tax
     let mut seen = std::collections::HashSet::new();
     let mut total_raw_tokens = 0u32;
     let mut has_playwright = false;
@@ -1070,13 +1051,11 @@ pub fn get_mcp_overview_with_turns(
     } else {
         total_raw_tokens
     };
-    let monthly_overhead_usd =
-        ((effective_tokens as f64) * monthly_turns / 1_000_000.0) * per_million_usd;
     let pinned_count = crate::mcp_security::count_pinned_mcp_servers();
 
     let skills = discover_skills_and_rules();
 
-    McpOverview {
+    let mut overview = McpOverview {
         servers,
         enabled_count,
         total_raw_tokens,
@@ -1085,10 +1064,12 @@ pub fn get_mcp_overview_with_turns(
         duplicate_browser_warning: has_playwright && has_chrome_dt,
         skills,
         measured_server_count,
-        monthly_overhead_usd,
+        monthly_overhead_usd: 0.0,
         idle_bloat_count,
         pinned_count,
-    }
+    };
+    recompute_mcp_overview_monthly_cost(&mut overview, monthly_turns_raw, cfg);
+    overview
 }
 
 pub(crate) fn recompute_mcp_overview_monthly_cost(

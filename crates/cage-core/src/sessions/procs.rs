@@ -423,7 +423,6 @@ pub(super) fn scan_running_agent_procs() -> Vec<RunningAgentProc> {
         return Vec::new();
     }
 
-    // Phase 2: fetch cwd & memory ONLY for the handful of matched coding-agent PIDs.
     let pids: Vec<Pid> = matched.iter().map(|(p, _, _)| *p).collect();
     let phase2 = ProcessRefreshKind::nothing()
         .with_cwd(UpdateKind::Always)

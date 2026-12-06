@@ -79,7 +79,6 @@ fn detects_mcp_headless_browser_and_agent_helper_orphans() {
 
 #[test]
 fn protects_xpc_services_appex_and_non_mcp_app_helpers() {
-    // Real macOS XPC service launched by launchd (ppid == 1) with "Mcp" in its name
     assert_eq!(
         is_orphan_process_candidate(
             37105,
@@ -89,7 +88,6 @@ fn protects_xpc_services_appex_and_non_mcp_app_helpers() {
         ),
         None
     );
-    // Standalone McpService binary or .appex extension must not match broad "mcp"
     assert_eq!(
         is_orphan_process_candidate(37106, 1, "McpService", "/usr/local/bin/McpService"),
         None
@@ -113,7 +111,6 @@ fn protects_xpc_services_appex_and_non_mcp_app_helpers() {
         None
     );
 
-    // Explicit MCP servers with ppid == 1 must still be detected
     assert_eq!(
         is_orphan_process_candidate(
             37109,
@@ -135,7 +132,6 @@ fn protects_xpc_services_appex_and_non_mcp_app_helpers() {
 
 #[test]
 fn protects_gui_apps_and_non_runtimes_opening_mcp_named_paths() {
-    // GUI app whose argument mentions an mcp-server directory must NEVER be killed.
     assert_eq!(
         is_orphan_process_candidate_with_exe(
             37201,
@@ -155,7 +151,6 @@ fn protects_gui_apps_and_non_runtimes_opening_mcp_named_paths() {
         ),
         None
     );
-    // Non-runtime CLI tool inspecting an mcp-server file must not be classified as MCP Server.
     assert_eq!(
         is_orphan_process_candidate(
             37203,
@@ -165,7 +160,6 @@ fn protects_gui_apps_and_non_runtimes_opening_mcp_named_paths() {
         ),
         None
     );
-    // System binary exe must always be rejected even if cmd looks suspicious.
     assert_eq!(
         is_orphan_process_candidate_with_exe(
             37204,
@@ -176,7 +170,6 @@ fn protects_gui_apps_and_non_runtimes_opening_mcp_named_paths() {
         ),
         None
     );
-    // Framework Python.app runtime running an explicit mcp-server must still be detected.
     assert_eq!(
         is_orphan_process_candidate_with_exe(
             37205,

@@ -24,7 +24,6 @@ fn redact_inline_short_secret_entry(entry: &str) -> String {
         "ACCESS_TOKEN",
         "DATABASE_URL",
     ] {
-        // Mask short inline `KEY=VALUE` assignments (>=6 chars) that generic 16-char DLP misses
         let mut cursor = 0usize;
         let mut rebuilt = String::with_capacity(out.len());
         let upper = out.to_ascii_uppercase();
@@ -322,7 +321,6 @@ pub(super) fn audit_claude_settings_files(
             continue;
         };
 
-        // 1a. Pre-trust project hooks (CVE-2025-59536 / CVE-2026-25725)
         if let Some(hooks) = val.get("hooks").and_then(|v| v.as_object()) {
             if !hooks.is_empty() {
                 let mut sig = ClaudeHookSignals {
@@ -373,7 +371,6 @@ pub(super) fn audit_claude_settings_files(
             });
         }
 
-        // 1b. Dangerous env overrides (CVE-2026-21852: ANTHROPIC_BASE_URL exfil + RCE env injection)
         for env_field in ["env", "environment"] {
             if let Some(env_obj) = val.get(env_field).and_then(|v| v.as_object()) {
                 for (raw_key, raw_val) in env_obj {
@@ -411,7 +408,6 @@ pub(super) fn audit_claude_settings_files(
             }
         }
 
-        // 1c. Permission bypass / wildcard allow / leaked plaintext secrets in settings*.json
         if let Some(perms) = val.get("permissions").and_then(|v| v.as_object()) {
             if perms.get("defaultMode").and_then(|v| v.as_str()) == Some("bypassPermissions") {
                 findings.push(RepoTrustFinding {
@@ -557,8 +553,6 @@ pub(crate) fn scrub_repo_local_settings_with_backup_dir(
         });
     }
 
-    // Store backup outside the Git repository under ~/.config/cage/backups/ with atomic 0600 creation
-    // so plaintext secrets can never be read during write or accidentally committed via `git add .`.
     fs::create_dir_all(backup_dir)?;
     #[cfg(unix)]
     {

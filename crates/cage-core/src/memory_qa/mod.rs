@@ -128,7 +128,6 @@ pub fn query_project_memory(
     let total_docs_scanned = raw_docs.len();
     let (mut hits, total_chunks_scanned) = search_raw_docs_for_query(&raw_docs, q, 12);
 
-    // Filter out / demote QA hits that overlap dismissed or hallucinated/conflict facts (FM-6).
     if let Some(ref detail) = detail_anchor {
         let mut canon_cache: HashMap<String, String> = HashMap::new();
         let mut canonical_key = |raw: &str| -> String {
@@ -318,7 +317,6 @@ fn parse_qa_answer_json(raw: &str) -> Result<(String, Vec<String>)> {
         }
     }
 
-    // Graceful fallback: if LLM responded with clean plain markdown text instead of JSON
     if !trimmed.is_empty() && !trimmed.starts_with('{') {
         return Ok((redact_secrets_in_text(trimmed), Vec::new()));
     }

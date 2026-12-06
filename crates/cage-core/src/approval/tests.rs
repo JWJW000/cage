@@ -294,14 +294,12 @@ fn rejects_symlinked_socket_parent_and_does_not_leak_admin_token_to_custom_socke
     assert!(!claimed_cwd_matches_peer("/Users", &real_dir));
     assert!(claimed_cwd_matches_peer(&real_dir.display().to_string(), &real_dir));
 
-    // Peer sitting in broad shared ancestor (`/tmp`) must not claim arbitrary workspace under `/tmp`
     assert!(!claimed_cwd_matches_peer(
         &real_dir.display().to_string(),
         Path::new("/tmp")
     ));
     assert!(claimed_cwd_matches_peer("/tmp", Path::new("/tmp")));
 
-    // Peer sitting in non-git parent directory must not claim a nested Git repository
     let workspace_parent = base.join("workspace_parent");
     let victim_repo = workspace_parent.join("victim_repo");
     let victim_sub = victim_repo.join("src");

@@ -55,10 +55,6 @@ pub(super) fn read_existing_ignore_patterns(root: &Path) -> Vec<String> {
     patterns
 }
 
-fn wildcard_glob_match(pat: &str, text: &str) -> bool {
-    crate::glob::glob_match_flat(pat, text, crate::glob::GlobOptions::EXACT_STAR_ONLY)
-}
-
 pub(super) fn pattern_matches_rel_single(raw_pattern: &str, rel: &str) -> bool {
     let mut p = raw_pattern.trim();
     if let Some(unescaped) = p.strip_prefix("\\#") {
@@ -77,10 +73,15 @@ pub(super) fn pattern_matches_rel_single(raw_pattern: &str, rel: &str) -> bool {
 fn pattern_matches_rel_plain(p: &str, rel: &str) -> bool {
     if p.contains('*') {
         if p.contains('/') {
-            return wildcard_glob_match(p, rel);
+            return crate::glob::glob_match_flat(
+                p,
+                rel,
+                crate::glob::GlobOptions::EXACT_STAR_ONLY,
+            );
         }
         let fname = rel.rsplit('/').next().unwrap_or(rel);
-        return wildcard_glob_match(p, rel) || wildcard_glob_match(p, fname);
+        return crate::glob::glob_match_flat(p, rel, crate::glob::GlobOptions::EXACT_STAR_ONLY)
+            || crate::glob::glob_match_flat(p, fname, crate::glob::GlobOptions::EXACT_STAR_ONLY);
     }
     rel == p || rel.starts_with(&format!("{p}/"))
 }

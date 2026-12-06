@@ -158,7 +158,6 @@ pub(crate) fn parse_lsof_fields(raw: &str) -> Vec<(u32, String, String, u16)> {
 }
 
 pub(super) fn parse_host_port(name: &str) -> Option<(String, u16)> {
-    // Examples: "*:3000", "127.0.0.1:5173", "[::1]:8080", "localhost:5432"
     let first = name.split_whitespace().next().unwrap_or(name);
     let cleaned = first.split("->").next().unwrap_or(first);
     if let Some(rest) = cleaned.strip_prefix('[') {

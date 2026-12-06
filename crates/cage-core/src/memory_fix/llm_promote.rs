@@ -453,7 +453,6 @@ pub(super) fn promote_memory_to_doc_in(
         let pre_raw = read_confined_text_capped(&target, 2 * 1024 * 1024)?;
         let existing = pre_raw.as_deref().unwrap_or("");
 
-        // Idempotency guard: prevent duplicate bullets when promoting/approving an already-present rule.
         let norm_new: String = bullet_line
             .trim_start_matches(['-', '*', ' '])
             .chars()
@@ -670,7 +669,6 @@ pub(crate) fn promote_candidate_with_optional_sync_in(
             });
         }
 
-        // Validate confinement on every staged target before writing anything.
         for (p, _, _, _) in &staged {
             validate_writable_doc(p)?;
             ensure_writable_memory_path_confined(project_path, p)?;

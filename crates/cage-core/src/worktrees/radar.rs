@@ -595,8 +595,6 @@ pub fn prune_worktree(
         })
     };
 
-    // Fast scoped path: when target (or its parent) belongs to a single Git repo, inspect ONLY that repo
-    // instead of scanning every repository across the workstation.
     let scoped_found = if !extra_roots.is_empty()
         && extra_roots.iter().any(|r| git_common_dir(r).is_some())
     {

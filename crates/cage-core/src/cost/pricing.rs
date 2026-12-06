@@ -1,12 +1,9 @@
 use super::parsers_cli::normalize_model_name;
 use super::{CostReport, ModelRates, TokenBucket};
 use crate::config::CageConfig;
+use crate::glob::{glob_match_flat, GlobOptions};
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use std::path::{Path, PathBuf};
-
-pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
-    crate::glob::glob_match_flat(pattern, text, crate::glob::GlobOptions::EXACT_STAR_ONLY)
-}
 
 pub fn lookup_model_rates_with_config(model: &str, cfg: &CageConfig) -> ModelRates {
     if cfg.custom_model_pricing.is_empty() {
@@ -27,7 +24,9 @@ pub fn lookup_model_rates_with_config(model: &str, cfg: &CageConfig) -> ModelRat
         let tier = if has_provider_prefix {
             if raw_lc == pat_raw {
                 Some(3u8)
-            } else if pat_raw.contains('*') && glob_match(&pat_raw, &raw_lc) {
+            } else if pat_raw.contains('*')
+                && glob_match_flat(&pat_raw, &raw_lc, GlobOptions::EXACT_STAR_ONLY)
+            {
                 Some(2u8)
             } else if !pat_raw.contains('*') && raw_lc.starts_with(&pat_raw) {
                 Some(1u8)
@@ -39,7 +38,8 @@ pub fn lookup_model_rates_with_config(model: &str, cfg: &CageConfig) -> ModelRat
         } else if raw_lc == pat_raw || norm_lc == pat_raw {
             Some(3u8)
         } else if pat_raw.contains('*')
-            && (glob_match(&pat_raw, &raw_lc) || glob_match(&pat_raw, &norm_lc))
+            && (glob_match_flat(&pat_raw, &raw_lc, GlobOptions::EXACT_STAR_ONLY)
+                || glob_match_flat(&pat_raw, &norm_lc, GlobOptions::EXACT_STAR_ONLY))
         {
             Some(2u8)
         } else if !pat_raw.contains('*')

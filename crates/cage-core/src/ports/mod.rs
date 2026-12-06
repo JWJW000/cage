@@ -22,7 +22,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-/// Collect the current process PID and all its ancestor PIDs up to PID 1 (bounded to 64 hops).
 pub(crate) fn collect_ancestor_pids(sys: &System) -> HashSet<u32> {
     let mut ancestors = HashSet::new();
     let mut cur = std::process::id();
@@ -92,7 +91,6 @@ pub(super) fn scan_ports_with_start_times(dev_only: bool) -> Result<Vec<(PortEnt
     let raw = run_lsof_listen()?;
     let listeners = parse_lsof_fields(&raw);
 
-    // Deduplicate by (port, pid) so dual-stack IPv4+IPv6 listeners appear once cleanly.
     let mut dedup: BTreeMap<(u16, u32), (String, String)> = BTreeMap::new();
     for (pid, proc_name, addr, port) in listeners {
         dedup.entry((port, pid)).or_insert((proc_name, addr));

@@ -69,8 +69,6 @@ fn read_head_only(path: &Path, head_bytes: u64) -> Option<(String, bool)> {
     }
 }
 
-/// Strip injected XML blocks case-insensitively in linear time per tag, handling optional
-/// attributes (`<system-reminder type="...">`, `<SYSTEM_MESSAGE priority="high">`) and nested tags.
 pub(crate) fn strip_injected_xml_blocks(raw: &str) -> String {
     if !raw.contains('<') {
         return raw.to_string();

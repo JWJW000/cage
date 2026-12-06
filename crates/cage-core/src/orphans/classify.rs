@@ -194,7 +194,6 @@ pub(crate) fn is_orphan_process_candidate_detailed(
         return None;
     }
 
-    // Protect Cage itself without substring-matching "cage" on arbitrary cmd flags/markers
     if n == "cage"
         || n == "cage-desktop"
         || c.contains("/cage ")
@@ -223,8 +222,6 @@ pub(crate) fn is_orphan_process_candidate_detailed(
     let is_explicit_mcp_bin =
         is_explicit_mcp_binary_name(&n) || is_explicit_mcp_binary_name(exe_base);
 
-    // Protect active desktop GUI app main processes; never let arbitrary argv substrings
-    // (e.g. a workspace directory named "my-mcp-server") bypass .app/Contents/MacOS protection.
     let is_app_bundle_exe = exe_path_ref.contains(".app/contents/macos/")
         || (exe_lower.is_none() && c.contains(".app/contents/macos/"));
     let is_framework_python_app = exe_path_ref.contains("python.app/contents/macos/python");

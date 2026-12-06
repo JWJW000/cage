@@ -494,7 +494,6 @@ pub(super) fn measure_worktree_bloat_bytes(wt_dir: &Path) -> u64 {
     total
 }
 
-/// Match a pre-canonicalized path to the LONGEST matching worktree root (handles nested `.claude/worktrees/<wt>`).
 pub(super) fn longest_matching_worktree_idx_canon(
     canon: &Path,
     wt_roots: &[PathBuf],

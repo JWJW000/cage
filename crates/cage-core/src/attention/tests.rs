@@ -73,7 +73,6 @@ fn ingests_permission_request_with_tool_name_and_stop_events() {
 fn infers_cursor_stop_without_hook_event_name_and_respects_stop_hint() {
     let path = temp_jsonl_path("cursor-stop.jsonl");
 
-    // Cursor stop payload without hook_event_name (with conversation_id + status/loop_count)
     let cursor_no_event = r#"{"conversation_id":"conv-2","status":"completed","loop_count":0,"workspace_roots":["/tmp/cur2"]}"#;
     let ev1 = try_ingest_hook_payload_at(cursor_no_event, None, &path)
         .unwrap()
@@ -82,7 +81,6 @@ fn infers_cursor_stop_without_hook_event_name_and_respects_stop_hint() {
     assert_eq!(ev1.project, "cur2");
     assert_eq!(ev1.event_type, AttentionKind::TaskCompleted);
 
-    // Cursor stop payload via explicit `cage hook stop` hint (even without status/loop_count)
     let cursor_hint = r#"{"conversation_id":"conv-3","workspace_roots":["/tmp/cur3"]}"#;
     let ev2 = try_ingest_hook_payload_at(cursor_hint, Some("stop"), &path)
         .unwrap()
@@ -91,7 +89,6 @@ fn infers_cursor_stop_without_hook_event_name_and_respects_stop_hint() {
     assert_eq!(ev2.project, "cur3");
     assert_eq!(ev2.event_type, AttentionKind::TaskCompleted);
 
-    // Unrelated empty or shell payloads without event_hint must not record attention events
     assert!(try_ingest_hook_payload_at("{}", None, &path)
         .unwrap()
         .is_none());
@@ -187,7 +184,6 @@ fn gap5_concurrent_append_ack_clear_and_reads_never_drop_events_or_corrupt_jsonl
     let writer_count = 8usize;
     let events_per_writer = 15usize;
 
-    // Phase 1: pure concurrent appends across 8 threads -> zero lost writes
     std::thread::scope(|sc| {
         for w in 0..writer_count {
             let p = path.clone();
@@ -219,7 +215,6 @@ fn gap5_concurrent_append_ack_clear_and_reads_never_drop_events_or_corrupt_jsonl
     let ids: HashSet<String> = all.iter().map(|e| e.id.clone()).collect();
     assert_eq!(ids.len(), writer_count * events_per_writer);
 
-    // Phase 2: concurrent readers, ackers, and writers do not corrupt JSONL or drop new unacked events
     let pre_ids: Vec<String> = all.iter().take(20).map(|e| e.id.clone()).collect();
     std::thread::scope(|sc| {
         for idx in 0..4usize {

@@ -283,24 +283,23 @@ pub fn parse_mcp_tool_rule(raw: &str) -> Option<(McpToolRuleAction, String)> {
     Some((action, pattern.to_string()))
 }
 
-fn glob_match_ci(pattern: &str, text: &str) -> bool {
-    crate::glob::glob_match_flat(pattern, text, crate::glob::GlobOptions::CI_STAR_QUESTION)
-}
-
 fn eval_single_mcp_rule_list(
     server: &str,
     tool: &str,
     rules: &[String],
 ) -> Option<(McpToolRuleAction, String)> {
     let target = format!("{server}::{tool}");
+    let opts = crate::glob::GlobOptions::CI_STAR_QUESTION;
     for raw in rules {
         let Some((action, pat)) = parse_mcp_tool_rule(raw) else {
             continue;
         };
         let matched = if pat.contains("::") {
-            glob_match_ci(&pat, &target)
+            crate::glob::glob_match_flat(&pat, &target, opts)
         } else {
-            glob_match_ci(&pat, server) || glob_match_ci(&pat, tool) || glob_match_ci(&pat, &target)
+            crate::glob::glob_match_flat(&pat, server, opts)
+                || crate::glob::glob_match_flat(&pat, tool, opts)
+                || crate::glob::glob_match_flat(&pat, &target, opts)
         };
         if matched {
             return Some((action, raw.trim().to_string()));

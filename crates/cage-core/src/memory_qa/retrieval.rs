@@ -35,7 +35,6 @@ pub(super) fn search_raw_docs_for_query(
             .then(a.2.source_label.cmp(&b.2.source_label))
     });
 
-    // Diversify slightly so a single huge doc doesn't crowd out other high-signal docs
     let mut per_doc_count: HashMap<String, usize> = HashMap::new();
     let mut hits = Vec::new();
     for (score, matched, ch) in scored {
@@ -99,8 +98,6 @@ pub(super) fn redact_secrets_preserving_lines(text: &str) -> String {
 }
 
 pub(super) fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
-    // Redact the full document up front while preserving newline counts so no multi-line secret
-    // (e.g. PEM key) can be split across chunks or shift subsequent source line numbers.
     let safe_content = redact_secrets_preserving_lines(&doc.content);
     let lines: Vec<&str> = safe_content.lines().collect();
     let mut sections = Vec::new();
@@ -193,7 +190,6 @@ pub(super) fn split_doc_into_chunks(doc: &RawSourceDoc) -> Vec<DocChunk> {
             out.push(sec);
             continue;
         }
-        // Sub-chunk large sections by lines with small 2-line overlap
         let lines: Vec<&str> = sec.text.lines().collect();
         let mut i = 0usize;
         while i < lines.len() {
@@ -262,7 +258,6 @@ pub(super) fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
         });
     };
 
-    // Strip common conversational filler phrases from Chinese queries before segmenting
     let mut cleaned = query.to_string();
     for filler in [
         "是什么", "有哪些", "有没有", "怎么看", "为什么", "在哪里", "指的是", "对应的", "相应的",
@@ -340,7 +335,6 @@ pub(super) fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
                 push(&lc, true, w, false, gid, 0);
             }
         } else {
-            // Split CJK run on single-char particle stopwords like 的/和/与/中/给
             let sub_runs: Vec<String> = seg
                 .split(['的', '了', '和', '与', '及', '或', '给', '在', '中', '里', '把', '被', '是'])
                 .map(|s| s.trim().to_string())
@@ -394,7 +388,6 @@ pub(super) fn extract_query_terms(query: &str) -> Vec<QueryTerm> {
         }
     }
 
-    // Fallback if aggressive stopword stripping removed everything
     if terms.is_empty() {
         for word in query.split_whitespace() {
             if word.chars().count() >= 2 {
@@ -500,7 +493,6 @@ pub(super) fn score_chunk(chunk: &DocChunk, terms: &[QueryTerm]) -> (u32, Vec<St
         score = score.saturating_add(36);
     }
 
-    // Prioritize core memory files (`PROJECT_MEMORY.md`, `AGENTS.md`, `CLAUDE.md`) over stale plans
     if chunk.is_core_memory {
         score = (score * 135) / 100;
     } else if chunk.source_kind == "instruction" {
@@ -518,8 +510,6 @@ pub(super) fn score_chunk(chunk: &DocChunk, terms: &[QueryTerm]) -> (u32, Vec<St
     (score, clean_matched)
 }
 
-/// For short ASCII acronyms like `sa` or `oa` (len <= 3), require non-ASCII-alphabetic boundaries
-/// so `sa` matches `SA`, `SA补量`, `SA_nonOA`, `paper-sa-wisdata` — and NEVER matches `usage` or `message`!
 fn contains_term(haystack_lc: &str, term: &QueryTerm) -> bool {
     if !term.is_ascii || term.text.len() > 3 {
         return haystack_lc.contains(&term.text);

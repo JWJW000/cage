@@ -760,7 +760,6 @@ fn phase13_project_confinement_blocks_global_claude_and_allows_project_claude_me
         }
     }
 
-    // Broad shared roots (`/tmp`, `/Users`, temp_dir) and newline-injected rel paths must be rejected
     assert!(matches!(
         ensure_repo_relative_memory_path_confined(Path::new("/tmp"), "AGENTS.md"),
         Err(CageError::SafetyBlocked(_))

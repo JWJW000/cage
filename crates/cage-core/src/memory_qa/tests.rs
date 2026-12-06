@@ -40,7 +40,6 @@ fn bilingual_recall_matches_sa_backfill_and_avoids_substring_false_positives() {
     );
     assert!(!hits.is_empty());
     assert_eq!(hits[0].source_label, "PROJECT_MEMORY.md");
-    // README with "usage / message / sample" must NEVER false-match "sa"!
     assert!(!hits.iter().any(|h| h.source_label == "README.md"));
 
     let topics = extract_project_topics(&docs);
@@ -91,8 +90,6 @@ fn phase7_hardens_qa_dlp_redaction_and_bilingual_ranking() {
         },
     ];
 
-    // Finding 12: long leading Chinese prose MUST NOT truncate trailing ASCII keyword `postgresql`,
-    // and overlapping CJK n-grams in `## 项目架构设计` MUST NOT outrank PostgreSQL + 连接池!
     let long_q = "项目架构设计背景与整体模块边界治理说明中的 postgresql 连接池参数是什么";
     let terms = extract_query_terms(long_q);
     assert!(
@@ -106,7 +103,6 @@ fn phase7_hardens_qa_dlp_redaction_and_bilingual_ranking() {
         "DB.md matching postgresql + 连接池 must outrank generic CJK heading: {hits:?}"
     );
 
-    // Finding 5: snippets, topics, and parsed AI answers MUST all redact raw secrets
     assert!(
         !hits[0].snippet.contains("QaSecretLeak11223344556677889900"),
         "Q&A hit snippet leaked raw secret: {}",

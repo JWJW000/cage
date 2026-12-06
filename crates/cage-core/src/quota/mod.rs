@@ -112,24 +112,37 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
     let now = Utc::now();
     let mut quotas = Vec::new();
 
-    let codex_quotas = (*CODEX_RATE_LIMIT_CACHE.get_or_load(
-        std::time::Duration::from_secs(5),
-        force,
-        || parse_codex_rate_limits(&home, now),
-    ))
-    .clone();
-    quotas.extend(codex_quotas);
+    let (codex_quotas, live_claude, snap) = std::thread::scope(|s| {
+        let h_codex = s.spawn(|| {
+            (*CODEX_RATE_LIMIT_CACHE.get_or_load(
+                std::time::Duration::from_secs(5),
+                force,
+                || parse_codex_rate_limits(&home, now),
+            ))
+            .clone()
+        });
+        let h_claude = s.spawn(|| {
+            (*CLAUDE_OAUTH_QUOTA_CACHE.get_or_load(
+                std::time::Duration::from_secs(60),
+                force,
+                || probe_claude_oauth_direct(&home, now),
+            ))
+            .clone()
+        });
+        let h_events = s.spawn(|| crate::cost::load_usage_events_shared(cfg, force));
+        (
+            h_codex.join().unwrap_or_default(),
+            h_claude.join().unwrap_or_default(),
+            h_events
+                .join()
+                .unwrap_or_else(|_| crate::cost::load_usage_events_shared(cfg, force)),
+        )
+    });
 
-    let live_claude = (*CLAUDE_OAUTH_QUOTA_CACHE.get_or_load(
-        std::time::Duration::from_secs(60),
-        force,
-        || probe_claude_oauth_direct(&home, now),
-    ))
-    .clone();
+    quotas.extend(codex_quotas);
     let has_live_claude_5h = live_claude.iter().any(|q| q.window_label == "5h");
     quotas.extend(live_claude);
 
-    let snap = crate::cost::load_usage_events_shared(cfg, force);
     quotas.extend(collect_local_window_quotas(
         &snap.events,
         cfg,

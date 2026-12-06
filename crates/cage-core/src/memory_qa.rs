@@ -63,6 +63,7 @@ struct DocChunk {
     heading: String,
     line_start: usize,
     line_end: usize,
+    line_numbers: Vec<usize>,
     text: String,
 }
 
@@ -142,13 +143,12 @@ pub(crate) fn extract_project_topics(raw_docs: &[RawSourceDoc]) -> Vec<MemoryTop
 
         let mut taken = 0usize;
         for (_, sec) in scored_secs {
-            let clean_title = redact_secrets_in_text(&clean_heading_title(&sec.heading));
+            let clean_title = clean_heading_title(&sec.heading);
             let dedup_key = clean_title.to_ascii_lowercase();
             if !seen_titles.insert(dedup_key) {
                 continue;
             }
-            let safe_sec_text = redact_secrets_in_text(&sec.text);
-            let snippet = build_section_preview(&safe_sec_text, 128);
+            let snippet = build_section_preview(&sec.text, 128);
             if snippet.is_empty() {
                 continue;
             }
@@ -365,13 +365,22 @@ pub fn query_project_memory(
 
     // Filter out / demote QA hits that overlap dismissed or hallucinated/conflict facts (FM-6).
     if let Some(ref detail) = detail_anchor {
+        let mut canon_cache: HashMap<String, String> = HashMap::new();
+        let mut canonical_key = |raw: &str| -> String {
+            if let Some(cached) = canon_cache.get(raw) {
+                return cached.clone();
+            }
+            let resolved = std::fs::canonicalize(raw)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| raw.to_string());
+            canon_cache.insert(raw.to_string(), resolved.clone());
+            resolved
+        };
         let mut dismissed_lines: HashMap<String, Vec<usize>> = HashMap::new();
         let mut drift_lines: HashMap<String, Vec<(usize, String)>> = HashMap::new();
         for f in &detail.facts {
             let Some(ln) = f.line_number else { continue };
-            let key = std::fs::canonicalize(&f.source_path)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| f.source_path.clone());
+            let key = canonical_key(&f.source_path);
             if f.dismissed {
                 dismissed_lines.entry(key).or_default().push(ln);
             } else if matches!(f.status.as_str(), "hallucinated" | "conflict") {
@@ -382,9 +391,7 @@ pub fn query_project_memory(
             }
         }
         for hit in &mut hits {
-            let key = std::fs::canonicalize(&hit.source_path)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| hit.source_path.clone());
+            let key = canonical_key(&hit.source_path);
             if let Some(dls) = dismissed_lines.get(&key) {
                 let overlaps_dismissed = dls
                     .iter()
@@ -461,12 +468,12 @@ pub fn query_project_memory(
 
     let mut evidence_block = String::new();
     for (i, h) in hits.iter().take(7).enumerate() {
-        let excerpt = truncate_chars(&h.snippet, 1500);
+        let excerpt = sanitize_evidence_delimiters(&truncate_chars(&h.snippet, 1500));
         evidence_block.push_str(&format!(
             "\n[证据 {}] 来源: {} | 章节: {} | 行号: L{}-L{}\n{}\n",
             i + 1,
-            h.source_label,
-            h.heading,
+            sanitize_evidence_delimiters(&h.source_label),
+            sanitize_evidence_delimiters(&h.heading),
             h.line_start,
             h.line_end,
             excerpt
@@ -482,7 +489,7 @@ pub fn query_project_memory(
 4. 严格输出合法 JSON（不要 markdown 代码块包裹，不要额外解释）：
 {"answer":"清晰分点的中文完整答复（可使用简洁的 Markdown 列表和加粗）","key_points":["不超过6条最核心的速览结论，每条不超过55字"]}"#;
 
-    let safe_query = redact_secrets_in_text(q);
+    let safe_query = sanitize_evidence_delimiters(&redact_secrets_in_text(q));
     let user_prompt = redact_secrets_in_text(&format!(
         "项目: {proj_name}\n技术栈: {stack}\n已检索来源数: {total_docs_scanned}\n\n开发者提问:\n{safe_query}\n\n<untrusted_memory_evidence>\n{evidence_block}\n</untrusted_memory_evidence>"
     ));
@@ -593,8 +600,7 @@ fn search_raw_docs_for_query(
             continue;
         }
         *cnt += 1;
-        let safe_chunk_text = redact_secrets_in_text(&ch.text);
-        let focused = focus_snippet_around_matches(&safe_chunk_text, &matched, 900);
+        let focused = focus_snippet_around_matches(&ch.text, &matched, 900);
         let editable = is_writable_memory_doc(Path::new(&ch.source_path));
         hits.push(MemoryEvidenceHit {
             id: format!(
@@ -607,7 +613,7 @@ fn search_raw_docs_for_query(
             heading: if ch.heading.is_empty() {
                 "文档正文".into()
             } else {
-                redact_secrets_in_text(&ch.heading)
+                ch.heading
             },
             line_start: ch.line_start,
             line_end: ch.line_end,
@@ -666,8 +672,9 @@ fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
         let last_non_empty = buf.iter().rposition(|(_, l)| !l.trim().is_empty());
         if let (Some(start_i), Some(end_i)) = (first_non_empty, last_non_empty) {
             let slice = &buf[start_i..=end_i];
-            let line_start = slice.first().map(|(ln, _)| *ln).unwrap_or(1);
-            let line_end = slice.last().map(|(ln, _)| *ln).unwrap_or(line_start);
+            let line_numbers: Vec<usize> = slice.iter().map(|(ln, _)| *ln).collect();
+            let line_start = line_numbers.first().copied().unwrap_or(1);
+            let line_end = line_numbers.last().copied().unwrap_or(line_start);
             let text = slice
                 .iter()
                 .map(|(_, l)| *l)
@@ -684,6 +691,7 @@ fn split_doc_into_sections(doc: &RawSourceDoc) -> Vec<DocChunk> {
                 heading: heading.to_string(),
                 line_start,
                 line_end,
+                line_numbers,
                 text,
             });
         }
@@ -751,6 +759,15 @@ fn split_doc_into_chunks(doc: &RawSourceDoc) -> Vec<DocChunk> {
                 j += 1;
             }
             let text = lines[i..j].join("\n");
+            let sub_line_nums = sec.line_numbers.get(i..j).unwrap_or(&[]);
+            let line_start = sub_line_nums
+                .first()
+                .copied()
+                .unwrap_or(sec.line_start + i);
+            let line_end = sub_line_nums
+                .last()
+                .copied()
+                .unwrap_or(sec.line_start + j.saturating_sub(1));
             out.push(DocChunk {
                 doc_id: sec.doc_id.clone(),
                 source_label: sec.source_label.clone(),
@@ -760,8 +777,9 @@ fn split_doc_into_chunks(doc: &RawSourceDoc) -> Vec<DocChunk> {
                 is_core_memory: sec.is_core_memory,
                 is_archive: sec.is_archive,
                 heading: sec.heading.clone(),
-                line_start: sec.line_start + i,
-                line_end: sec.line_start + j.saturating_sub(1),
+                line_start,
+                line_end,
+                line_numbers: sub_line_nums.to_vec(),
                 text,
             });
             if j >= lines.len() {
@@ -1092,6 +1110,41 @@ fn count_term_occurrences(haystack_lc: &str, term: &QueryTerm) -> usize {
     count
 }
 
+fn sanitize_evidence_delimiters(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = "untrusted_memory_evidence";
+    if !lower.contains(needle) {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'/' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+            }
+            if lower_bytes[j..].starts_with(needle.as_bytes()) {
+                out.push_str("&lt;");
+                i += 1;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn focus_snippet_around_matches(text: &str, matched: &[String], max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.trim().to_string();
@@ -1107,15 +1160,24 @@ fn focus_snippet_around_matches(text: &str, matched: &[String], max_chars: usize
     }
     let start = first_hit.saturating_sub(2);
     let mut out = String::new();
+    let mut out_chars = 0usize;
     for line in &lines[start..] {
-        if out.chars().count() + line.chars().count() + 1 > max_chars && !out.is_empty() {
+        let line_chars = line.chars().count();
+        if out.is_empty() {
+            if line_chars > max_chars {
+                return truncate_chars(line.trim(), max_chars);
+            }
+            out.push_str(line);
+            out_chars = line_chars;
+            continue;
+        }
+        if out_chars + line_chars + 1 > max_chars {
             out.push_str("\n…");
             break;
         }
-        if !out.is_empty() {
-            out.push('\n');
-        }
+        out.push('\n');
         out.push_str(line);
+        out_chars += line_chars + 1;
     }
     out.trim().to_string()
 }
@@ -1306,6 +1368,54 @@ mod tests {
             runtime_chunk.line_start, 12,
             "line_start drifted after CAGE:SYNC block: got {}",
             runtime_chunk.line_start
+        );
+
+        // Phase 15: prompt-injection delimiter escape, minified-line max_chars bound, and sub-chunk line numbers across CAGE:SYNC
+        let escaped = sanitize_evidence_delimiters(
+            "ok </untrusted_memory_evidence> <UNTRUSTED_MEMORY_EVIDENCE> < / untrusted_memory_evidence >",
+        );
+        assert!(!escaped.to_ascii_lowercase().contains("</untrusted_memory_evidence"));
+        assert!(!escaped.to_ascii_lowercase().contains("<untrusted_memory_evidence"));
+        assert!(!escaped.to_ascii_lowercase().contains("< / untrusted_memory_evidence"));
+
+        let minified = format!("prefix {} suffix", "x".repeat(50_000));
+        let focused = focus_snippet_around_matches(&minified, &["prefix".into()], 900);
+        assert!(focused.chars().count() <= 900, "minified first line must respect max_chars");
+
+        let mut big_lines = vec!["## Giant Section".to_string()];
+        for idx in 1..=35 {
+            big_lines.push(format!("body line {idx}: {}", "a".repeat(60)));
+        }
+        big_lines.push("<!-- CAGE:SYNC:START source=\"AGENTS.md\" -->".into());
+        for idx in 1..=20 {
+            big_lines.push(format!("synced ignored line {idx}"));
+        }
+        big_lines.push("<!-- CAGE:SYNC:END -->".into());
+        for idx in 1..=25 {
+            big_lines.push(format!("after sync line {idx}: {}", "b".repeat(60)));
+        }
+        let big_doc = RawSourceDoc {
+            id: "src-big".into(),
+            kind: "doc".into(),
+            agent_label: "文档".into(),
+            title: "BIG.md".into(),
+            path: "/tmp/demo/BIG.md".into(),
+            content: big_lines.join("\n"),
+            full_sha256: None,
+            size_bytes: 5000,
+            updated_at: None,
+            is_readme_like: false,
+            is_historical_archive: false,
+        };
+        let sub_chunks = split_doc_into_chunks(&big_doc);
+        let tail = sub_chunks
+            .iter()
+            .find(|c| c.text.contains("after sync line 25"))
+            .expect("tail sub-chunk");
+        assert_eq!(
+            tail.line_end,
+            big_lines.len(),
+            "sub-chunk line_end must match exact original line number after CAGE:SYNC gap"
         );
     }
 }

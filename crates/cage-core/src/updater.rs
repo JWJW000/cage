@@ -223,13 +223,22 @@ fn resolve_github_token() -> Option<String> {
         }
     }
     for gh_bin in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "gh"] {
-        if let Ok(out) = Command::new(gh_bin).args(["auth", "token"]).output() {
-            if out.status.success() {
-                let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !tok.is_empty() {
-                    return Some(tok);
+        match Command::new(gh_bin)
+            .args(["auth", "token"])
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(out) => {
+                if out.status.success() {
+                    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !tok.is_empty() {
+                        return Some(tok);
+                    }
                 }
+                break;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => break,
         }
     }
     None
@@ -674,13 +683,17 @@ pub(crate) fn parse_release_payload(
 
 /// Check GitHub Releases (`JWJW000/cage`) for a newer version of Cage (direct-first, supports private repos via `gh auth token`).
 pub fn check_for_updates() -> Result<AppUpdateInfo> {
-    let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
     let token = resolve_github_token();
+    check_for_updates_with_token(token.as_deref())
+}
+
+fn check_for_updates_with_token(token: Option<&str>) -> Result<AppUpdateInfo> {
+    let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
 
     let (code, body) = curl_get_direct(
         &url,
         "application/vnd.github+json",
-        token.as_deref(),
+        token,
         None,
         15,
         MAX_CURL_JSON_BYTES as u64,
@@ -1207,6 +1220,14 @@ fn check_cli_exe_replaceable(current_exe: &Path) -> Result<()> {
             )));
         }
     }
+    if let Some(parent) = current_exe.parent() {
+        if parent.exists() && !is_dir_writable(parent) {
+            return Err(CageError::SafetyBlocked(format!(
+                "当前 CLI 所在目录不可写（{}），无法执行原地更新",
+                parent.display()
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -1258,7 +1279,8 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// Download the latest verified macOS app archive from GitHub Release, verify its SHA256 digest,
 /// back up the current `Cage.app`, and atomically swap in the new version (or open in Finder in dev mode).
 pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
-    let info = check_for_updates()?;
+    let token = resolve_github_token();
+    let info = check_for_updates_with_token(token.as_deref())?;
     if !info.has_update {
         return Ok(AppUpdateInstallResult {
             dry_run,
@@ -1324,7 +1346,6 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
     ensure_private_dir(&run_dir)?;
     let mut run_dir_guard = TempPathGuard::new(run_dir.clone());
     let archive_path = run_dir.join(&safe_asset_name);
-    let token = resolve_github_token();
 
     let code = curl_download_asset_direct(
         &download_url,
@@ -1734,12 +1755,19 @@ pub fn install_latest_cli_update(
         let mut src = fs::File::open(&new_bin)?;
         let mut dst = open_exclusive_nofollow(&tmp_next)?;
         std::io::copy(&mut src, &mut dst)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            dst.set_permissions(fs::Permissions::from_mode(0o755))?;
+        }
         dst.sync_all()?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp_next, fs::Permissions::from_mode(0o755))?;
+    let cur_meta = fs::symlink_metadata(&current_exe)?;
+    if cur_meta.file_type().is_symlink() || !cur_meta.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "当前 CLI 入口已变更为符号链接或非常规文件（{}），已中止替换",
+            current_exe.display()
+        )));
     }
     fs::rename(&tmp_next, &current_exe)?;
     stage_guard.disarm();
@@ -1992,6 +2020,17 @@ mod tests {
             fs::create_dir_all(&ext_dir).unwrap();
             std::os::unix::fs::symlink(&ext_dir, &sym_dir).unwrap();
             assert!(ensure_private_dir(&sym_dir).is_err());
+
+            // Read-only parent dir must fail check_cli_exe_replaceable early (before download)
+            let ro_dir = root.join("ro_bin");
+            fs::create_dir_all(&ro_dir).unwrap();
+            let fake_cli = ro_dir.join("cage");
+            fs::write(&fake_cli, b"bin").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_res = check_cli_exe_replaceable(&fake_cli);
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(ro_res.is_err(), "read-only CLI dir must fail check_cli_exe_replaceable");
 
             let _ = fs::remove_dir_all(&root);
         }

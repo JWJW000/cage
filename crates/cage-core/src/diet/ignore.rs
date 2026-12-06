@@ -113,9 +113,11 @@ fn pattern_matches_rel_plain(p: &str, rel: &str) -> bool {
 
 fn pattern_matches_rel_core(raw_pattern: &str, rel: &str) -> bool {
     let rel = rel.trim_start_matches("./");
-    let mut p = raw_pattern
-        .trim()
+    let raw = raw_pattern.trim();
+    let root_anchored = raw.starts_with('/') || raw.starts_with("./");
+    let mut p = raw
         .trim_start_matches("./")
+        .trim_start_matches('/')
         .trim_end_matches('/');
     let mut has_leading_globstar = false;
     while let Some(rest) = p.strip_prefix("**/") {
@@ -125,7 +127,8 @@ fn pattern_matches_rel_core(raw_pattern: &str, rel: &str) -> bool {
     if p.is_empty() {
         return false;
     }
-    if has_leading_globstar {
+    let match_any_depth = has_leading_globstar || (!root_anchored && !p.contains('/'));
+    if match_any_depth {
         if pattern_matches_rel_plain(p, rel) {
             return true;
         }
@@ -315,6 +318,7 @@ pub fn apply_claudeignore_diet(
         .map(|l| {
             l.trim()
                 .trim_start_matches("./")
+                .trim_start_matches('/')
                 .trim_end_matches('/')
                 .to_string()
         })

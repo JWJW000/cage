@@ -131,6 +131,22 @@ fn mcp_source_to_agent(source_id: &str) -> Option<&'static str> {
     }
 }
 
+fn skill_source_to_agents(source: &str) -> &'static [&'static str] {
+    let s = source.to_ascii_lowercase();
+    if s.contains(".agents") || s.contains("shared-agents") || s.contains("agents/skills") {
+        return &["claude", "codex", "cursor", "gemini", "opencode", "antigravity"];
+    }
+    match mcp_source_to_agent(source) {
+        Some("claude") => &["claude"],
+        Some("codex") => &["codex"],
+        Some("cursor") => &["cursor"],
+        Some("antigravity") => &["antigravity"],
+        Some("opencode") => &["opencode"],
+        Some("gemini") => &["gemini"],
+        _ => &[],
+    }
+}
+
 fn grade_for_tokens(tokens: usize, has_over_budget: bool) -> String {
     if tokens < 8_000 && !has_over_budget {
         "A"
@@ -368,35 +384,49 @@ fn analyze_context_diet_with_mcp_and_owners(
     let existing_ignores = read_existing_ignore_patterns(root);
     let mut large_files: Vec<DietLargeFile> = Vec::new();
     let mut walked = 0usize;
+    let mut vendor_dir_walked: HashMap<String, usize> = HashMap::new();
+    const MAX_VENDOR_DIR_ENTRIES: usize = 256;
 
-    let walker = WalkDir::new(root)
+    let mut walker = WalkDir::new(root)
         .max_depth(4)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            if e.depth() == 0 {
-                return true;
-            }
-            if e.file_type().is_dir() {
-                if let Some(name) = e.file_name().to_str() {
-                    return !should_skip_walk_dir(name);
+        .into_iter();
+
+    while let Some(next) = walker.next() {
+        let Ok(entry) = next else {
+            continue;
+        };
+        if entry.depth() > 0 && entry.file_type().is_dir() {
+            if let Some(name) = entry.file_name().to_str() {
+                if should_skip_walk_dir(name) {
+                    walker.skip_current_dir();
+                    continue;
                 }
             }
-            true
-        });
-
-    for entry in walker.flatten() {
-        walked += 1;
-        if walked > MAX_WALK_ENTRIES {
-            break;
-        }
-        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
-            continue;
         }
         let Ok(rel_path) = entry.path().strip_prefix(root) else {
             continue;
         };
         let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if !rel.is_empty() && is_generated_or_vendor_prefix(&rel) {
+            let top = rel.split('/').next().unwrap_or("").to_string();
+            let vc = vendor_dir_walked.entry(top).or_insert(0);
+            *vc += 1;
+            if *vc > MAX_VENDOR_DIR_ENTRIES {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
+                }
+                continue;
+            }
+        } else {
+            walked += 1;
+            if walked > MAX_WALK_ENTRIES {
+                break;
+            }
+        }
+        if !entry.file_type().is_file() && !entry.file_type().is_symlink() {
+            continue;
+        }
         if is_instruction_relpath(&rel) && !is_generated_or_vendor_prefix(&rel) {
             inspect_instruction(entry.path(), rel, "repo");
             continue;
@@ -521,7 +551,7 @@ fn analyze_context_diet_with_mcp_and_owners(
                 if canon_to_inst_idx.contains_key(&canon) {
                     continue;
                 }
-                if let Some(aid) = mcp_source_to_agent(&sk.source) {
+                for &aid in skill_source_to_agents(&sk.source) {
                     if per_agent_seen_skills
                         .entry(aid)
                         .or_default()

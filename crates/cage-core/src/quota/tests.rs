@@ -556,3 +556,43 @@ fn phase10b_local_5h_burn_eta_clamps_within_window_and_never_overflows() {
         "Monday 00:10 UTC with 15% prior 7d spend must NOT trigger false burn-rate alert"
     );
 }
+
+#[test]
+fn phase15_codex_walk_orders_newest_date_dirs_first() {
+    let home = TempHome::new("codex_sort_desc");
+    let old_dir = home.path.join(".codex/sessions/2025/01/01");
+    let new_dir = home.path.join(".codex/sessions/2026/12/06");
+    std::fs::create_dir_all(&old_dir).unwrap();
+    std::fs::create_dir_all(&new_dir).unwrap();
+    let old_line = serde_json::json!({
+        "type": "event_msg",
+        "timestamp": "2025-01-01T10:00:00Z",
+        "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "plan_type": "plus",
+                "primary": { "used_percent": 11.0, "resets_in_seconds": 7200, "window_minutes": 300 }
+            }
+        }
+    });
+    let new_line = serde_json::json!({
+        "type": "event_msg",
+        "timestamp": "2026-12-06T10:00:00Z",
+        "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "plan_type": "pro",
+                "primary": { "used_percent": 77.0, "resets_in_seconds": 7200, "window_minutes": 300 }
+            }
+        }
+    });
+    std::fs::write(old_dir.join("rollout-old.jsonl"), format!("{old_line}\n")).unwrap();
+    std::fs::write(new_dir.join("rollout-new.jsonl"), format!("{new_line}\n")).unwrap();
+    let now = DateTime::parse_from_rfc3339("2026-12-06T10:05:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let quotas = parse_codex_rate_limits(&home.path, now);
+    assert_eq!(quotas.len(), 1);
+    assert_eq!(quotas[0].plan, "pro");
+    assert!((quotas[0].used_pct - 77.0).abs() < 0.01);
+}

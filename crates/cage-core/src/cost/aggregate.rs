@@ -278,9 +278,10 @@ pub(crate) fn aggregate_events(
     days: Option<u32>,
     cfg: &CageConfig,
 ) -> CostReport {
+    let today = Local::now().date_naive();
     let cutoff: Option<NaiveDate> = days.map(|d| {
-        let now = Local::now().date_naive();
-        now.checked_sub_signed(Duration::days(d.saturating_sub(1) as i64))
+        today
+            .checked_sub_signed(Duration::days(d.saturating_sub(1) as i64))
             .unwrap_or(NaiveDate::MIN)
     });
 
@@ -294,7 +295,7 @@ pub(crate) fn aggregate_events(
 
     for ev in events {
         if let Some(min_date) = cutoff {
-            if ev.date < min_date {
+            if ev.date < min_date || ev.date > today {
                 continue;
             }
         }
@@ -631,7 +632,8 @@ pub(crate) fn compute_active_5h_block(
         sparkline[idx] += c;
     }
 
-    let elapsed_min = (((now_ms.min(end_ms) - cur_actual_start_ms) / 60_000).max(1)) as f64;
+    let elapsed_secs = ((now_ms.min(end_ms) - cur_actual_start_ms) / 1_000).max(0);
+    let elapsed_min = ((elapsed_secs / 60).max(1)) as f64;
     let usd_per_hour = if active {
         cost_usd / (elapsed_min / 60.0)
     } else {
@@ -649,7 +651,7 @@ pub(crate) fn compute_active_5h_block(
     };
 
     let ratio = cost_usd / limit;
-    let status = if ratio >= 0.90 || (active && projected_usd >= limit) {
+    let status = if ratio >= 0.90 || (active && elapsed_secs >= 300 && projected_usd >= limit) {
         "exceeds"
     } else if ratio >= 0.70 {
         "warning"

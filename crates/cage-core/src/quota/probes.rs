@@ -30,6 +30,7 @@ pub(super) fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<Su
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = WalkDir::new(&sessions_dir)
         .follow_links(false)
         .max_depth(6)
+        .sort_by(|a, b| b.file_name().cmp(a.file_name()))
         .into_iter()
         .take(MAX_CODEX_WALK_ENTRIES)
         .filter_map(|e| e.ok())

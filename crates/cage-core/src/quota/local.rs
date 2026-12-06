@@ -7,7 +7,44 @@ use crate::cost::{
     compute_active_5h_block, event_cost_usd_with_config, run_sqlite_json, UsageEvent,
 };
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Instant, SystemTime};
+
+type CursorPlanCacheEntry = (Instant, Option<SystemTime>, Option<String>);
+static CURSOR_PLAN_CACHE: OnceLock<Mutex<HashMap<PathBuf, CursorPlanCacheEntry>>> = OnceLock::new();
+
+fn cached_cursor_membership_plan(db_path: &Path) -> Option<String> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(30);
+    let mtime = std::fs::metadata(db_path).ok().and_then(|m| m.modified().ok());
+    let cache = CURSOR_PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((loaded_at, cached_mtime, cached_plan)) = guard.get(db_path) {
+            if loaded_at.elapsed() < TTL && *cached_mtime == mtime {
+                return cached_plan.clone();
+            }
+        }
+    }
+    let rows = run_sqlite_json(
+        db_path,
+        "SELECT CAST(value AS TEXT) AS val FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType' LIMIT 1",
+    );
+    let plan = rows
+        .first()
+        .and_then(|r| r.get("val"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_matches('"').to_string());
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 8 && !guard.contains_key(db_path) {
+            guard.clear();
+        }
+        guard.insert(db_path.to_path_buf(), (Instant::now(), mtime, plan.clone()));
+    }
+    plan
+}
 
 fn next_utc_monday_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
     let days_ahead = match now.weekday().num_days_from_monday() {
@@ -155,17 +192,7 @@ pub(super) fn collect_cursor_local_quota(
     ]
     .into_iter()
     .find_map(|rel| crate::system::resolve_confined_home_sqlite_db(home, Path::new(rel)))?;
-    let rows = run_sqlite_json(
-        &db_path,
-        "SELECT CAST(value AS TEXT) AS val FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType' LIMIT 1",
-    );
-    let plan = rows
-        .first()
-        .and_then(|r| r.get("val"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.trim_matches('"').to_string())?;
+    let plan = cached_cursor_membership_plan(&db_path)?;
 
     let (month_start, reset_at) = utc_month_bounds(now);
     let cursor_cost: f64 = events

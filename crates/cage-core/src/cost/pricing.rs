@@ -119,6 +119,22 @@ pub fn default_cache_rates_for_pattern(model_pattern: &str, input_per_m: f64) ->
     (round6(clean_input * 0.1), round6(clean_input * 1.25))
 }
 
+fn has_model_token(model: &str, token: &str) -> bool {
+    let bytes = model.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = model[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 pub(super) fn lookup_model_rates(model: &str) -> ModelRates {
     let m = normalize_model_name(model).to_ascii_lowercase();
 
@@ -154,11 +170,20 @@ pub(super) fn lookup_model_rates(model: &str) -> ModelRates {
         return ModelRates { input: 0.27, cache_write: 0.27, cache_read: 0.07, output: 1.10, estimated: false };
     }
 
-    if m.contains("gpt-6") || m.contains("gpt-5") || m.contains("codex-1") || m.contains("o3") {
-        return ModelRates { input: 2.0, cache_write: 2.0, cache_read: 0.50, output: 8.0, estimated: false };
+    if m.contains("gpt-5-nano") {
+        return ModelRates { input: 0.05, cache_write: 0.05, cache_read: 0.005, output: 0.40, estimated: false };
+    }
+    if m.contains("gpt-5-mini") {
+        return ModelRates { input: 0.25, cache_write: 0.25, cache_read: 0.025, output: 2.00, estimated: false };
+    }
+    if m.contains("o3-mini") {
+        return ModelRates { input: 1.10, cache_write: 1.10, cache_read: 0.55, output: 4.40, estimated: false };
     }
     if m.contains("o4-mini") || m.contains("gpt-4.1-mini") || m.contains("gpt-4o-mini") {
         return ModelRates { input: 0.40, cache_write: 0.40, cache_read: 0.10, output: 1.60, estimated: false };
+    }
+    if m.contains("gpt-6") || m.contains("gpt-5") || m.contains("codex-1") || has_model_token(&m, "o3") {
+        return ModelRates { input: 2.0, cache_write: 2.0, cache_read: 0.50, output: 8.0, estimated: false };
     }
     if m.contains("gpt-4") {
         return ModelRates { input: 2.50, cache_write: 2.50, cache_read: 1.25, output: 10.0, estimated: false };

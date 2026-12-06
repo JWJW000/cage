@@ -260,4 +260,26 @@ fn phase9_hardening_escaped_ignore_roundtrip_globs_symlink_owners_and_global_con
     let evil_glob = format!("{}secret.txt", "**/".repeat(10_000));
     assert!(pattern_matches_rel_single(&evil_glob, "a/b/c/secret.txt"));
     assert!(!pattern_matches_rel_single(&evil_glob, "a/b/c/other.txt"));
+
+    // Phase 15: root-anchored /build/ vs nested unanchored dist/ & apply_claudeignore_diet dedup
+    let anchored_pats = vec!["/build/".into(), "dist/".into()];
+    assert!(is_rel_ignored_by_patterns(&anchored_pats, "build/app.js"));
+    assert!(!is_rel_ignored_by_patterns(&anchored_pats, "packages/web/build/app.js"));
+    assert!(is_rel_ignored_by_patterns(&anchored_pats, "packages/web/dist/bundle.js"));
+    assert!(is_rel_ignored_by_patterns(&anchored_pats, "dist/bundle.js"));
+
+    let p15_repo = std::env::temp_dir().join(format!(
+        "cage-diet-p15-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&p15_repo);
+    fs::create_dir_all(&p15_repo).unwrap();
+    fs::write(p15_repo.join(".claudeignore"), "/dist/\n").unwrap();
+    let dedup_res = apply_claudeignore_diet(&p15_repo.display().to_string(), &["dist/".into()], false).unwrap();
+    assert!(
+        dedup_res.added_patterns.is_empty(),
+        "/dist/ in .claudeignore must deduplicate dist/"
+    );
+    let _ = fs::remove_dir_all(&p15_repo);
 }

@@ -83,14 +83,19 @@ pub fn default_cache_rates_for_pattern(model_pattern: &str, input_per_m: f64) ->
     } else {
         0.0
     };
+    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
     let clean_pat = model_pattern.trim();
     if !clean_pat.contains('*') {
         let builtin = lookup_model_rates(clean_pat);
-        if !builtin.estimated {
-            return (builtin.cache_read, builtin.cache_write);
+        if !builtin.estimated && builtin.input > 0.0 {
+            let read_ratio = builtin.cache_read / builtin.input;
+            let write_ratio = builtin.cache_write / builtin.input;
+            return (
+                round6(clean_input * read_ratio),
+                round6(clean_input * write_ratio),
+            );
         }
     }
-    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
     (round6(clean_input * 0.1), round6(clean_input * 1.25))
 }
 

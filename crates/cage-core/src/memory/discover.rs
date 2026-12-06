@@ -486,16 +486,11 @@ pub(super) fn build_repo_truth_with_options(
     let (ls_files_out, git_activity, renamed_paths) = if is_git {
         std::thread::scope(|s| {
             let h_ls = s.spawn(|| {
-                crate::system::safe_git_cmd(root)
-                    .args([
-                        "ls-files",
-                        "--cached",
-                        "--others",
-                        "--exclude-standard",
-                    ])
-                    .output()
+                let mut cmd = crate::system::safe_git_cmd(root);
+                cmd.args(["ls-files", "--cached", "--others", "--exclude-standard"]);
+                crate::system::run_cmd_stdout_capped(&mut cmd, 8 * 1024 * 1024, "git ls-files")
                     .ok()
-                    .filter(|o| o.status.success())
+                    .map(|(stdout, _truncated)| stdout)
             });
             let h_act = s.spawn(|| sample_git_activity(root, include_detail_git));
             let h_ren = s.spawn(|| {
@@ -516,14 +511,17 @@ pub(super) fn build_repo_truth_with_options(
     };
     let (git_branch, last_commit_dt, hot_dirs) = git_activity;
 
-    if let Some(out) = ls_files_out {
+    if let Some(stdout) = ls_files_out {
         used_git_index = true;
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
+        for line in String::from_utf8_lossy(&stdout).lines() {
             let rel_s = line.trim().replace('\\', "/");
             if rel_s.is_empty() {
                 continue;
             }
             file_count += 1;
+            if file_count > 15_000 {
+                break;
+            }
             if let Some(bn) = rel_s.rsplit('/').next() {
                 basenames.insert(bn.to_string());
                 if bn == "package.json" && pkg_json_paths.len() < 16 {

@@ -168,7 +168,7 @@ pub(crate) struct UsageEvent {
 
 pub(crate) struct SharedUsageSnapshot {
     home: PathBuf,
-    roots_key: (Vec<String>, Vec<String>),
+    roots_key: (Vec<String>, Vec<String>, Option<PathBuf>),
     pub(crate) events: Vec<UsageEvent>,
     pub(crate) files_scanned: usize,
 }
@@ -188,15 +188,20 @@ pub(crate) fn load_usage_events_shared(
     let Some(home) = dirs::home_dir() else {
         return std::sync::Arc::new(SharedUsageSnapshot {
             home: PathBuf::new(),
-            roots_key: (Vec::new(), Vec::new()),
+            roots_key: (Vec::new(), Vec::new(), None),
             events: Vec::new(),
             files_scanned: 0,
         });
     };
-    let roots_key = (cfg.memory_watch_roots.clone(), cfg.trusted_dirs.clone());
+    let cwd_opt = std::env::current_dir().ok();
+    let roots_key = (
+        cfg.memory_watch_roots.clone(),
+        cfg.trusted_dirs.clone(),
+        cwd_opt.clone(),
+    );
     let ttl = std::time::Duration::from_secs(5);
     let load_snapshot = || {
-        let extra_roots: Vec<PathBuf> = std::env::current_dir().ok().into_iter().collect();
+        let extra_roots: Vec<PathBuf> = cwd_opt.iter().cloned().collect();
         let scan = CostScanPaths::from_home_with_config(&home, cfg, &extra_roots);
         let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
         SharedUsageSnapshot {

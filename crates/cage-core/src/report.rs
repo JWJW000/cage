@@ -56,6 +56,45 @@ fn escape_md_cell(raw: &str) -> String {
     out
 }
 
+fn escape_md_code_span(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut max_bt_run = 0usize;
+    let mut cur_bt_run = 0usize;
+    for c in raw.chars() {
+        match c {
+            '|' => {
+                cur_bt_run = 0;
+                cleaned.push_str("\\|");
+            }
+            '\r' | '\n' => {
+                cur_bt_run = 0;
+                cleaned.push(' ');
+            }
+            c if c.is_control() => {
+                cur_bt_run = 0;
+            }
+            '`' => {
+                cur_bt_run += 1;
+                max_bt_run = max_bt_run.max(cur_bt_run);
+                cleaned.push('`');
+            }
+            c => {
+                cur_bt_run = 0;
+                cleaned.push(c);
+            }
+        }
+    }
+    let fence = "`".repeat(max_bt_run + 1);
+    let needs_pad = cleaned.starts_with('`')
+        || cleaned.ends_with('`')
+        || (cleaned.starts_with(' ') && cleaned.ends_with(' ') && !cleaned.trim().is_empty());
+    if needs_pad {
+        format!("{fence} {cleaned} {fence}")
+    } else {
+        format!("{fence}{cleaned}{fence}")
+    }
+}
+
 /// Generate a standalone offline Markdown or self-contained HTML security & AI cost report.
 pub fn generate_weekly_report(
     days: u32,
@@ -277,8 +316,8 @@ fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
         md.push_str("## Top 项目消耗\n\n| 项目 | 消耗 | 轮数 | 缓存节省 |\n| --- | ---: | ---: | ---: |\n");
         for p in cost.by_project.iter().take(10) {
             md.push_str(&format!(
-                "| `{}` | {} | {} | {} |\n",
-                escape_md_cell(&p.project),
+                "| {} | {} | {} | {} |\n",
+                escape_md_code_span(&p.project),
                 fmt_money(p.usage.cost_usd, cfg),
                 p.usage.turns,
                 fmt_money(p.usage.cache_savings_usd, cfg)
@@ -291,10 +330,10 @@ fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
         md.push_str("## 高耗能会话诊断\n\n| 项目 | Agent | 模型 | 消耗 | 轮数 | 诊断 |\n| --- | --- | --- | ---: | ---: | --- |\n");
         for s in cost.top_sessions.iter().take(10) {
             md.push_str(&format!(
-                "| `{}` | {} | `{}` | {} | {} | {} |\n",
-                escape_md_cell(&s.project),
+                "| {} | {} | {} | {} | {} | {} |\n",
+                escape_md_code_span(&s.project),
                 escape_md_cell(&s.source),
-                escape_md_cell(&s.model),
+                escape_md_code_span(&s.model),
                 fmt_money(s.cost_usd, cfg),
                 s.turns,
                 escape_md_cell(&s.diagnosis_code)
@@ -307,10 +346,10 @@ fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
         md.push_str("## 重点安全体检项\n\n| 级别 | 标题 | 目标 |\n| --- | --- | --- |\n");
         for (sev, title, target) in top_findings {
             md.push_str(&format!(
-                "| {} | {} | `{}` |\n",
+                "| {} | {} | {} |\n",
                 escape_md_cell(sev),
                 escape_md_cell(title),
-                escape_md_cell(target)
+                escape_md_code_span(target)
             ));
         }
         md.push('\n');
@@ -503,6 +542,18 @@ mod tests {
         assert_eq!(
             escaped,
             "foo\\\\\\|bar &lt;img src=x&gt; \\[click\\](https://evil) next"
+        );
+        assert_eq!(
+            escape_md_code_span("/repo/<demo>[1]|a"),
+            "`/repo/<demo>[1]\\|a`"
+        );
+        assert_eq!(
+            escape_md_code_span("has `tick` inside"),
+            "``has `tick` inside``"
+        );
+        assert!(
+            md.contains("| `<script>alert(1)</script>` |"),
+            "markdown code spans must not double-escape angle brackets into literal &lt;: {md}"
         );
     }
 

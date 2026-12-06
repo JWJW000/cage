@@ -596,3 +596,24 @@ fn phase15_codex_walk_orders_newest_date_dirs_first() {
     assert_eq!(quotas[0].plan, "pro");
     assert!((quotas[0].used_pct - 77.0).abs() < 0.01);
 }
+
+#[test]
+fn phase23_refresh_cached_quotas_recomputes_reset_countdown_and_burn_rate() {
+    let t0 = DateTime::parse_from_rfc3339("2026-12-06T10:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let t1 = t0 + chrono::Duration::minutes(30);
+    let mut items = vec![SubscriptionQuota {
+        provider: "Claude Code".into(),
+        plan: "Max".into(),
+        window_label: "5h".into(),
+        used_pct: 50.0,
+        remaining_pct: 50.0,
+        reset_at_iso: (t0 + chrono::Duration::hours(1)).to_rfc3339(),
+        reset_in_secs: 3600,
+        burn_rate_status: "ok".into(),
+        source: "oauth".into(),
+    }];
+    refresh_cached_quotas_for_now(&mut items, t1);
+    assert_eq!(items[0].reset_in_secs, 1800);
+}

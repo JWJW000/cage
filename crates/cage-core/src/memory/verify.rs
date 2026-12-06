@@ -490,11 +490,15 @@ pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
     for &sfx in suffixes {
         let cand_rel = format!("{norm}{sfx}");
         if !sfx.is_empty() {
-            let slash_cand = format!("/{cand_rel}");
-            if truth.rel_paths.contains(&cand_rel)
-                || truth.rel_paths.iter().any(|p| p.ends_with(&slash_cand))
-            {
+            if truth.rel_paths.contains(&cand_rel) {
                 return true;
+            }
+            let cand_base = cand_rel.rsplit('/').next().unwrap_or(&cand_rel);
+            if truth.basenames.contains(cand_base) {
+                let slash_cand = format!("/{cand_rel}");
+                if truth.rel_paths.iter().any(|p| p.ends_with(&slash_cand)) {
+                    return true;
+                }
             }
         }
         if let Some((root, canon_root)) = root_pair {
@@ -506,7 +510,20 @@ pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
             if check_confined(root.join(&cand_rel)) {
                 return true;
             }
-            for sub in ["frontend", "backend", "apps/desktop", "apps/web", "apps/admin", "apps/site", "src-tauri", "core"] {
+            for sub in [
+                "frontend",
+                "backend",
+                "apps/desktop",
+                "apps/web",
+                "apps/admin",
+                "apps/site",
+                "src-tauri",
+                "core",
+            ] {
+                let top_seg = sub.split('/').next().unwrap_or(sub);
+                if !truth.top_dirs_all.is_empty() && !truth.top_dirs_all.contains(top_seg) {
+                    continue;
+                }
                 if check_confined(root.join(sub).join(&cand_rel)) {
                     return true;
                 }

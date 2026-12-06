@@ -58,8 +58,8 @@ pub(super) fn analyze_cache_waste_from_events(
     days: u32,
     cfg: &CageConfig,
 ) -> CacheWasteReport {
-    let min_date = Local::now()
-        .date_naive()
+    let today = Local::now().date_naive();
+    let min_date = today
         .checked_sub_signed(Duration::days(days.saturating_sub(1) as i64))
         .unwrap_or(NaiveDate::MIN);
     let mut by_session: HashMap<(String, String), Vec<&UsageEvent>> = HashMap::new();
@@ -68,7 +68,7 @@ pub(super) fn analyze_cache_waste_from_events(
     let mut total_cache_read = 0u64;
 
     for ev in events {
-        if ev.date < min_date {
+        if ev.date < min_date || ev.date > today {
             continue;
         }
         let (cost, _, _, _) = event_cost_usd_with_config(ev, cfg);
@@ -328,6 +328,7 @@ pub(crate) fn aggregate_events(
         let m_entry = by_model_map
             .entry((ev.source.clone(), ev.model.clone()))
             .or_insert_with(|| (rates.estimated, TokenBucket::default()));
+        m_entry.0 |= rates.estimated;
         m_entry.1.add(&bucket);
 
         by_project_map

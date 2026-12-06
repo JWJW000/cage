@@ -87,10 +87,45 @@ pub(super) fn compute_burn_rate_status(
     compute_burn_rate_status_with_elapsed(used_pct, elapsed_secs, reset_in_secs)
 }
 
-static CLAUDE_OAUTH_QUOTA_CACHE: crate::cache::SingleFlightTtlCache<Vec<SubscriptionQuota>> =
-    crate::cache::SingleFlightTtlCache::new();
-static CODEX_RATE_LIMIT_CACHE: crate::cache::SingleFlightTtlCache<Vec<SubscriptionQuota>> =
-    crate::cache::SingleFlightTtlCache::new();
+static CLAUDE_OAUTH_QUOTA_CACHE: crate::cache::SingleFlightTtlCache<(
+    PathBuf,
+    Vec<SubscriptionQuota>,
+)> = crate::cache::SingleFlightTtlCache::new();
+static CODEX_RATE_LIMIT_CACHE: crate::cache::SingleFlightTtlCache<(
+    PathBuf,
+    Vec<SubscriptionQuota>,
+)> = crate::cache::SingleFlightTtlCache::new();
+
+fn window_minutes_from_label(label: &str) -> Option<u64> {
+    let t = label.trim();
+    if let Some(d) = t.strip_suffix('d').and_then(|s| s.parse::<u64>().ok()) {
+        return Some(d.saturating_mul(1440));
+    }
+    if let Some(h) = t.strip_suffix('h').and_then(|s| s.parse::<u64>().ok()) {
+        return Some(h.saturating_mul(60));
+    }
+    if let Some(m) = t.strip_suffix('m').and_then(|s| s.parse::<u64>().ok()) {
+        return Some(m);
+    }
+    None
+}
+
+fn refresh_cached_quotas_for_now(items: &mut [SubscriptionQuota], now: DateTime<Utc>) {
+    for q in items.iter_mut() {
+        if let Ok(reset_dt) = DateTime::parse_from_rfc3339(&q.reset_at_iso) {
+            let reset_in_secs = reset_dt
+                .with_timezone(&Utc)
+                .signed_duration_since(now)
+                .num_seconds()
+                .max(0) as u64;
+            q.reset_in_secs = reset_in_secs;
+            if let Some(window_mins) = window_minutes_from_label(&q.window_label) {
+                q.burn_rate_status =
+                    compute_burn_rate_status(q.used_pct, window_mins, reset_in_secs);
+            }
+        }
+    }
+}
 
 pub fn invalidate_quota_cache() {
     CLAUDE_OAUTH_QUOTA_CACHE.invalidate();
@@ -103,8 +138,8 @@ pub fn collect_subscription_quotas(cfg: &CageConfig) -> Vec<SubscriptionQuota> {
 }
 
 /// Cached, single-flight quota collection:
-/// - Reuses 5s TTL single-flight cache for Codex session rate limits
-/// - Reuses 60s TTL single-flight cache for the Anthropic OAuth HTTPS probe (avoiding repeated `/usr/bin/curl` on 8s/20s ticks)
+/// - Reuses 5s TTL single-flight cache for Codex session rate limits (keyed by `$HOME`)
+/// - Reuses 60s TTL single-flight cache for the Anthropic OAuth HTTPS probe (keyed by `$HOME`)
 /// - Reuses shared 5s single-flight `UsageEvent` snapshot instead of duplicating the 17-tool disk scan
 pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<SubscriptionQuota> {
     let Some(home) = dirs::home_dir() else {
@@ -113,22 +148,36 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
     let now = Utc::now();
     let mut quotas = Vec::new();
 
-    let (codex_quotas, live_claude, snap) = std::thread::scope(|s| {
+    let (mut codex_quotas, mut live_claude, snap) = std::thread::scope(|s| {
         let h_codex = s.spawn(|| {
-            (*CODEX_RATE_LIMIT_CACHE.get_or_load(
+            let load = || (home.clone(), parse_codex_rate_limits(&home, now));
+            let entry = CODEX_RATE_LIMIT_CACHE.get_or_load(
                 std::time::Duration::from_secs(5),
                 force,
-                || parse_codex_rate_limits(&home, now),
-            ))
-            .clone()
+                load,
+            );
+            if entry.0 != home {
+                return CODEX_RATE_LIMIT_CACHE
+                    .get_or_load(std::time::Duration::from_secs(5), true, load)
+                    .1
+                    .clone();
+            }
+            entry.1.clone()
         });
         let h_claude = s.spawn(|| {
-            (*CLAUDE_OAUTH_QUOTA_CACHE.get_or_load(
+            let load = || (home.clone(), probe_claude_oauth_direct(&home, now));
+            let entry = CLAUDE_OAUTH_QUOTA_CACHE.get_or_load(
                 std::time::Duration::from_secs(60),
                 force,
-                || probe_claude_oauth_direct(&home, now),
-            ))
-            .clone()
+                load,
+            );
+            if entry.0 != home {
+                return CLAUDE_OAUTH_QUOTA_CACHE
+                    .get_or_load(std::time::Duration::from_secs(60), true, load)
+                    .1
+                    .clone();
+            }
+            entry.1.clone()
         });
         let h_events = s.spawn(|| crate::cost::load_usage_events_shared(cfg, force));
         (
@@ -139,6 +188,9 @@ pub fn collect_subscription_quotas_cached(cfg: &CageConfig, force: bool) -> Vec<
                 .unwrap_or_else(|_| crate::cost::load_usage_events_shared(cfg, force)),
         )
     });
+
+    refresh_cached_quotas_for_now(&mut codex_quotas, now);
+    refresh_cached_quotas_for_now(&mut live_claude, now);
 
     quotas.extend(codex_quotas);
     let has_live_claude_5h = live_claude.iter().any(|q| q.window_label == "5h");

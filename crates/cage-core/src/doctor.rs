@@ -304,24 +304,39 @@ pub fn run_doctor_with_options(
                             }
                         }
                     }
-                    if let Ok(rd) = fs::read_dir(&dir) {
-                        for entry in rd.take(256).flatten() {
-                            let fp = entry.path();
-                            if let Ok(meta) = fs::symlink_metadata(&fp) {
-                                let ft = meta.file_type();
-                                if ft.is_socket() {
-                                    continue;
-                                }
-                                if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
-                                    unsafe_entries += 1;
-                                } else if meta.permissions().mode() & 0o077 != 0 {
-                                    let is_dir = ft.is_dir();
-                                    let target_mode = if is_dir { 0o700 } else { 0o600 };
-                                    if fix && fchmod_nofollow(&fp, is_dir, target_mode) {
+                    for entry in walkdir::WalkDir::new(&dir)
+                        .min_depth(1)
+                        .max_depth(3)
+                        .follow_links(false)
+                        .into_iter()
+                        .flatten()
+                        .take(512)
+                    {
+                        let fp = entry.path();
+                        if let Ok(meta) = fs::symlink_metadata(fp) {
+                            let ft = meta.file_type();
+                            if ft.is_symlink() {
+                                unsafe_entries += 1;
+                            } else if ft.is_socket() {
+                                if meta.permissions().mode() & 0o077 != 0 {
+                                    if fix
+                                        && fs::set_permissions(fp, fs::Permissions::from_mode(0o600))
+                                            .is_ok()
+                                    {
                                         fixed_items += 1;
                                     } else {
                                         loose_items += 1;
                                     }
+                                }
+                            } else if !ft.is_file() && !ft.is_dir() {
+                                unsafe_entries += 1;
+                            } else if meta.permissions().mode() & 0o077 != 0 {
+                                let is_dir = ft.is_dir();
+                                let target_mode = if is_dir { 0o700 } else { 0o600 };
+                                if fix && fchmod_nofollow(fp, is_dir, target_mode) {
+                                    fixed_items += 1;
+                                } else {
+                                    loose_items += 1;
                                 }
                             }
                         }
@@ -541,7 +556,8 @@ pub fn run_doctor_with_options(
     });
 
     let mut dup_fixed = false;
-    if !gw_status.duplicate_direct_servers.is_empty()
+    if !gw_fixed
+        && !gw_status.duplicate_direct_servers.is_empty()
         && fix
         && migrate_client_to_gateway("all", false, false).is_ok()
     {

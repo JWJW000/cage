@@ -381,29 +381,29 @@ pub(super) struct ClaudeUsageFields {
 #[derive(Deserialize)]
 pub(super) struct ClaudeMessageFields<'a> {
     #[serde(default, borrow)]
-    id: Option<std::borrow::Cow<'a, str>>,
+    id: LenientStr<'a>,
     #[serde(default, borrow)]
-    model: Option<std::borrow::Cow<'a, str>>,
+    model: LenientStr<'a>,
     #[serde(default)]
-    usage: Option<ClaudeUsageFields>,
+    usage: LenientObj<ClaudeUsageFields>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct ClaudeJsonlLine<'a> {
     #[serde(default, borrow)]
-    cwd: Option<std::borrow::Cow<'a, str>>,
-    #[serde(default, borrow)]
-    timestamp: Option<std::borrow::Cow<'a, str>>,
+    cwd: LenientStr<'a>,
+    #[serde(default)]
+    timestamp: FlexibleTimestamp,
     #[serde(default, borrow, rename = "sessionId")]
-    session_id: Option<std::borrow::Cow<'a, str>>,
+    session_id: LenientStr<'a>,
     #[serde(default, borrow)]
-    message: Option<ClaudeMessageFields<'a>>,
+    message: LenientObj<ClaudeMessageFields<'a>>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct ClaudeCwdOnlyLine<'a> {
     #[serde(default, borrow)]
-    cwd: Option<std::borrow::Cow<'a, str>>,
+    cwd: LenientStr<'a>,
 }
 
 pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
@@ -472,10 +472,10 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             }
         }
 
-        let Some(msg) = obj.message else {
+        let Some(msg) = obj.message.0 else {
             continue;
         };
-        let Some(usage) = msg.usage else {
+        let Some(usage) = msg.usage.0 else {
             continue;
         };
 
@@ -493,16 +493,19 @@ pub(super) fn parse_claude_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             continue;
         }
 
-        let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
+        let timestamp = obj
+            .timestamp
+            .0
             .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
         let date = date_cache.date_naive(timestamp);
 
-        let msg_id_opt = msg.id.filter(|s| !s.is_empty()).map(|s| s.into_owned());
+        let msg_id_opt = msg.id.0.filter(|s| !s.is_empty()).map(|s| s.into_owned());
         let dedup_id = msg_id_opt.as_ref().map(|id| format!("claude:{id}"));
         let key = msg_id_opt.unwrap_or_else(|| format!("line-{cur_idx}"));
 
         let session_id = obj
             .session_id
+            .0
             .filter(|s| !s.is_empty())
             .map(|s| s.into_owned())
             .unwrap_or_else(|| file_session_id.clone());
@@ -563,29 +566,29 @@ pub(super) struct CodexTotalUsage {
 #[derive(Deserialize)]
 pub(super) struct CodexTokenInfo {
     #[serde(default)]
-    total_token_usage: Option<CodexTotalUsage>,
+    total_token_usage: LenientObj<CodexTotalUsage>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CodexPayload<'a> {
     #[serde(default, borrow, rename = "type")]
-    kind: Option<std::borrow::Cow<'a, str>>,
+    kind: LenientStr<'a>,
     #[serde(default, borrow)]
-    model: Option<std::borrow::Cow<'a, str>>,
+    model: LenientStr<'a>,
     #[serde(default, borrow)]
-    cwd: Option<std::borrow::Cow<'a, str>>,
+    cwd: LenientStr<'a>,
     #[serde(default)]
-    info: Option<CodexTokenInfo>,
+    info: LenientObj<CodexTokenInfo>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct CodexJsonlLine<'a> {
     #[serde(default, borrow, rename = "type")]
-    kind: Option<std::borrow::Cow<'a, str>>,
+    kind: LenientStr<'a>,
+    #[serde(default)]
+    timestamp: FlexibleTimestamp,
     #[serde(default, borrow)]
-    timestamp: Option<std::borrow::Cow<'a, str>>,
-    #[serde(default, borrow)]
-    payload: Option<CodexPayload<'a>>,
+    payload: LenientObj<CodexPayload<'a>>,
 }
 
 pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
@@ -633,7 +636,7 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         };
 
         let typ = obj.kind.as_deref().unwrap_or("");
-        let Some(payload) = obj.payload else {
+        let Some(payload) = obj.payload.0 else {
             continue;
         };
 
@@ -652,7 +655,7 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
         }
 
         if typ == "event_msg" && payload.kind.as_deref() == Some("token_count") {
-            let Some(total_usage) = payload.info.and_then(|i| i.total_token_usage) else {
+            let Some(total_usage) = payload.info.0.and_then(|i| i.total_token_usage.0) else {
                 continue;
             };
 
@@ -664,7 +667,7 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             {
                 continue;
             }
-            if tot_in < prev_total_in || tot_out < prev_total_out {
+            if tot_in < prev_total_in || tot_cached < prev_total_cached || tot_out < prev_total_out {
                 prev_total_in = 0;
                 prev_total_cached = 0;
                 prev_total_out = 0;
@@ -673,11 +676,7 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             let d_in_raw = tot_in.saturating_sub(prev_total_in);
             let d_cached = tot_cached.saturating_sub(prev_total_cached);
             let d_out = tot_out.saturating_sub(prev_total_out);
-            let d_non_cached_in = if d_in_raw >= d_cached {
-                d_in_raw - d_cached
-            } else {
-                d_in_raw
-            };
+            let d_non_cached_in = d_in_raw.saturating_sub(d_cached);
 
             prev_total_in = tot_in;
             prev_total_cached = tot_cached;
@@ -687,7 +686,9 @@ pub(super) fn parse_codex_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
                 continue;
             }
 
-            let timestamp = parse_timestamp_utc(obj.timestamp.as_deref())
+            let timestamp = obj
+                .timestamp
+                .0
                 .unwrap_or_else(|| *cached_mtime.get_or_insert_with(|| file_mtime_utc(path)));
             let date = date_cache.date_naive(timestamp);
 
@@ -1878,9 +1879,64 @@ pub(super) struct GeminiMessage<'a> {
     #[serde(default, borrow)]
     model: LenientStr<'a>,
     #[serde(default)]
-    timestamp: Option<Value>,
+    timestamp: FlexibleTimestamp,
     #[serde(default, rename = "tokens")]
-    token_counts: Option<GeminiTokens>,
+    token_counts: LenientObj<GeminiTokens>,
+}
+
+pub(super) struct LenientVec<T>(pub(super) Vec<T>);
+
+impl<T> Default for LenientVec<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for LenientVec<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = LenientVec<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("optional json array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<LenientObj<T>>()? {
+                    if let Some(v) = item.0 {
+                        out.push(v);
+                    }
+                }
+                Ok(LenientVec(out))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LenientVec(Vec::new()))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(LenientVec(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V(std::marker::PhantomData))
+    }
 }
 
 #[derive(Deserialize)]
@@ -1890,7 +1946,7 @@ pub(super) struct GeminiSessionFile<'a> {
     #[serde(default, borrow, rename = "projectHash")]
     project_hash: LenientStr<'a>,
     #[serde(default, borrow)]
-    messages: Option<Vec<GeminiMessage<'a>>>,
+    messages: LenientVec<GeminiMessage<'a>>,
 }
 
 pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
@@ -1900,9 +1956,7 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
     let Ok(obj) = serde_json::from_str::<GeminiSessionFile>(&txt) else {
         return;
     };
-    let Some(messages) = obj.messages else {
-        return;
-    };
+    let messages = obj.messages.0;
     if messages.is_empty() {
         return;
     }
@@ -1930,7 +1984,7 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
         if msg.kind.as_deref() != Some("gemini") {
             continue;
         }
-        let Some(tokens) = msg.token_counts else {
+        let Some(tokens) = msg.token_counts.0 else {
             continue;
         };
         let raw_in = tokens.input.0.unwrap_or(0);
@@ -1949,7 +2003,7 @@ pub(super) fn parse_gemini_cli_json(path: &Path, out: &mut Vec<UsageEvent>) {
             .as_deref()
             .map(split_model_names)
             .unwrap_or_else(|| ("gemini-2.5-pro".into(), None));
-        let timestamp = parse_any_timestamp_utc(msg.timestamp.as_ref(), path);
+        let timestamp = msg.timestamp.0.unwrap_or_else(|| file_mtime_utc(path));
         let date = timestamp.with_timezone(&Local).date_naive();
 
         out.push(UsageEvent {

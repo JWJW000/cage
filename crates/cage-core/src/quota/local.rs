@@ -4,7 +4,7 @@ use super::{
 };
 use crate::config::CageConfig;
 use crate::cost::{
-    compute_active_5h_block, event_cost_usd_with_config, run_sqlite_json, UsageEvent,
+    compute_active_5h_block, event_cost_usd_with_config, run_sqlite_json_checked, UsageEvent,
 };
 use chrono::{DateTime, Datelike, Duration, TimeZone, Utc};
 use std::collections::HashMap;
@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
-type CursorPlanMtimes = (Option<SystemTime>, Option<SystemTime>);
-type CursorPlanCacheEntry = (Instant, CursorPlanMtimes, Option<String>);
+type FileStamp = Option<(SystemTime, u64)>;
+type CursorPlanStats = (FileStamp, FileStamp);
+type CursorPlanCacheEntry = (Instant, CursorPlanStats, Option<String>);
 static CURSOR_PLAN_CACHE: OnceLock<Mutex<HashMap<PathBuf, CursorPlanCacheEntry>>> = OnceLock::new();
 
 pub(super) fn invalidate_cursor_plan_cache() {
@@ -24,31 +25,34 @@ pub(super) fn invalidate_cursor_plan_cache() {
     }
 }
 
-fn sqlite_db_and_wal_mtimes(db_path: &Path) -> CursorPlanMtimes {
-    let db_mtime = std::fs::metadata(db_path).ok().and_then(|m| m.modified().ok());
+fn file_mtime_and_len(path: &Path) -> FileStamp {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+fn sqlite_db_and_wal_stats(db_path: &Path) -> CursorPlanStats {
+    let db_stat = file_mtime_and_len(db_path);
     let mut wal_os = db_path.as_os_str().to_os_string();
     wal_os.push("-wal");
-    let wal_mtime = std::fs::metadata(Path::new(&wal_os))
-        .ok()
-        .and_then(|m| m.modified().ok());
-    (db_mtime, wal_mtime)
+    let wal_stat = file_mtime_and_len(Path::new(&wal_os));
+    (db_stat, wal_stat)
 }
 
 fn cached_cursor_membership_plan(db_path: &Path) -> Option<String> {
     const TTL: std::time::Duration = std::time::Duration::from_secs(30);
-    let mtime = sqlite_db_and_wal_mtimes(db_path);
+    let stats = sqlite_db_and_wal_stats(db_path);
     let cache = CURSOR_PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((loaded_at, cached_mtime, cached_plan)) = guard.get(db_path) {
-            if loaded_at.elapsed() < TTL && *cached_mtime == mtime {
+        if let Some((loaded_at, cached_stats, cached_plan)) = guard.get(db_path) {
+            if loaded_at.elapsed() < TTL && *cached_stats == stats {
                 return cached_plan.clone();
             }
         }
     }
-    let rows = run_sqlite_json(
+    let rows = run_sqlite_json_checked(
         db_path,
         "SELECT CAST(value AS TEXT) AS val FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType' LIMIT 1",
-    );
+    )?;
     let plan = rows
         .first()
         .and_then(|r| r.get("val"))
@@ -60,7 +64,7 @@ fn cached_cursor_membership_plan(db_path: &Path) -> Option<String> {
         if guard.len() >= 8 && !guard.contains_key(db_path) {
             guard.clear();
         }
-        guard.insert(db_path.to_path_buf(), (Instant::now(), mtime, plan.clone()));
+        guard.insert(db_path.to_path_buf(), (Instant::now(), stats, plan.clone()));
     }
     plan
 }

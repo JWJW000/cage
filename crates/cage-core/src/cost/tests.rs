@@ -1496,3 +1496,87 @@ fn phase21_opencode_legacy_session_message_sqlite_fallback() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase23_cost_lenient_parsers_codex_cached_reset_proportional_cache_rates_and_future_waste_filter()
+{
+    // Proportional cache scaling when user overrides a known model's input price
+    let (cr_scaled, cw_scaled) = default_cache_rates_for_pattern("claude-sonnet-4-5", 0.6);
+    assert!(
+        (cr_scaled - 0.06).abs() < 1e-6 && (cw_scaled - 0.75).abs() < 1e-6,
+        "expected (0.06, 0.75), got ({cr_scaled}, {cw_scaled})"
+    );
+
+    let base = std::env::temp_dir().join(format!("cage_cost_p23_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Codex cached_input_tokens reset + numeric timestamp + non-string cwd
+    let codex_file = base.join("codex.jsonl");
+    let now_ts = Utc::now().timestamp();
+    let codex_lines = format!(
+        "{}\n{}\n",
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": now_ts,
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 1000, "cached_input_tokens": 800, "output_tokens": 100 } }
+            }
+        }),
+        serde_json::json!({
+            "type": "event_msg",
+            "timestamp": now_ts + 1,
+            "payload": {
+                "type": "token_count",
+                "info": { "total_token_usage": { "input_tokens": 1200, "cached_input_tokens": 300, "output_tokens": 200 } }
+            }
+        })
+    );
+    std::fs::write(&codex_file, codex_lines).unwrap();
+    let mut codex_evs = Vec::new();
+    parsers_cli::parse_codex_jsonl(&codex_file, &mut codex_evs);
+    assert_eq!(codex_evs.len(), 2);
+    // Second event had tot_cached (300) < prev_total_cached (800) => cumulative reset => full 1200 (900 non-cached + 300 cached)
+    assert_eq!(codex_evs[1].input_tokens, 900);
+    assert_eq!(codex_evs[1].cache_read_tokens, 300);
+
+    // Claude JSONL with numeric timestamp and non-string sessionId must still parse usage
+    let claude_file = base.join("claude.jsonl");
+    let claude_line = serde_json::json!({
+        "cwd": 12345,
+        "timestamp": now_ts,
+        "sessionId": 999,
+        "message": {
+            "id": 42,
+            "model": "claude-sonnet-4-5",
+            "usage": { "input_tokens": 500, "output_tokens": 250 }
+        }
+    });
+    std::fs::write(&claude_file, format!("{claude_line}\n")).unwrap();
+    let mut claude_evs = Vec::new();
+    parsers_cli::parse_claude_jsonl(&claude_file, &mut claude_evs);
+    assert_eq!(claude_evs.len(), 1);
+    assert_eq!(claude_evs[0].input_tokens, 500);
+
+    // Future-dated event must be excluded from cache waste analysis
+    let tomorrow = Local::now().date_naive() + Duration::days(2);
+    let future_ev = UsageEvent {
+        session_id: "s-future".into(),
+        source: "Claude Code".into(),
+        model: "claude-sonnet-4-5".into(),
+        raw_model: None,
+        project: "/tmp/p".into(),
+        timestamp: Utc::now() + Duration::days(2),
+        date: tomorrow,
+        input_tokens: 100_000,
+        cache_write_tokens: 100_000,
+        cache_read_tokens: 0,
+        output_tokens: 1_000,
+        dedup_id: None,
+    };
+    let waste = aggregate::analyze_cache_waste_from_events(&[future_ev], 7, &CageConfig::default());
+    assert_eq!(waste.total_cost_usd, 0.0);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

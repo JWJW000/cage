@@ -421,7 +421,10 @@ static MEMORY_DETAIL_CACHE: std::sync::OnceLock<
     std::sync::Mutex<HashMap<String, CachedProjectDetail>>,
 > = std::sync::OnceLock::new();
 
+static MEMORY_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn invalidate_memory_cache() {
+    MEMORY_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
         .get_or_init(|| std::sync::Mutex::new(None))
         .lock()
@@ -439,6 +442,7 @@ pub fn invalidate_memory_cache() {
 
 pub(crate) use discover::collect_repo_rel_paths;
 pub(crate) fn invalidate_project_memory_cache(project_key: &str) {
+    MEMORY_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut g) = MEMORY_DETAIL_CACHE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()
@@ -449,6 +453,15 @@ pub(crate) fn invalidate_project_memory_cache(project_key: &str) {
 }
 
 fn overview_cache_key(extra_dirs: &[PathBuf]) -> String {
+    let home_str = dirs::home_dir()
+        .map(|h| {
+            fs::canonicalize(&h)
+                .unwrap_or(h)
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default();
+    let watch_roots = crate::config::load_config().memory_watch_roots;
     let mut parts: Vec<String> = extra_dirs
         .iter()
         .map(|p| {
@@ -460,33 +473,61 @@ fn overview_cache_key(extra_dirs: &[PathBuf]) -> String {
         .collect();
     parts.sort();
     parts.dedup();
-    parts.join("|")
+    format!("{home_str}||{}||{}", watch_roots.join(","), parts.join("|"))
 }
 
 fn file_mtime_nanos(p: &Path) -> u128 {
-    fs::metadata(p)
-        .and_then(|m| m.modified())
+    fs::symlink_metadata(p)
         .ok()
+        .filter(|m| !m.file_type().is_symlink())
+        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0)
 }
 
+fn resolve_validated_git_common_dir(git_dir: &Path) -> PathBuf {
+    // Only worktree gitdirs (`<repo>/.git/worktrees/<name>`) legitimately carry a `commondir` pointer.
+    let is_worktree_gitdir = git_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("worktrees");
+    if !is_worktree_gitdir {
+        return git_dir.to_path_buf();
+    }
+    let Some(rel_raw) = crate::system::read_file_capped_nofollow(&git_dir.join("commondir"), 1024)
+    else {
+        return git_dir.to_path_buf();
+    };
+    let r = rel_raw.trim();
+    if r.is_empty() || r.contains('\0') {
+        return git_dir.to_path_buf();
+    }
+    let p = Path::new(r);
+    let cand = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        git_dir.join(p)
+    };
+    let Ok(canon_cand) = fs::canonicalize(&cand) else {
+        return git_dir.to_path_buf();
+    };
+    let expected_common = git_dir.parent().and_then(|p| p.parent());
+    if let Some(exp) = expected_common {
+        if let Ok(canon_exp) = fs::canonicalize(exp) {
+            if canon_cand == canon_exp && canon_cand.is_dir() {
+                return canon_cand;
+            }
+        }
+    }
+    git_dir.to_path_buf()
+}
+
 fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) -> Vec<String> {
     let mut parts = Vec::with_capacity(28);
     if let Some(git_dir) = crate::memory_sync::resolve_git_dir_pub(root) {
-        let git_common_dir = crate::system::read_file_capped_nofollow(&git_dir.join("commondir"), 1024)
-            .map(|rel| {
-                let r = rel.trim();
-                let p = Path::new(r);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    git_dir.join(p)
-                }
-            })
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| git_dir.clone());
+        let git_common_dir = resolve_validated_git_common_dir(&git_dir);
         let git_head = git_dir.join("HEAD");
         if let Some(head_txt) = crate::system::read_file_capped_nofollow(&git_head, 4096) {
             let trimmed = head_txt.trim();
@@ -547,22 +588,32 @@ fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) 
     }
     for sub in ["docs", ".cursor/rules", ".agent/rules"] {
         let dir = root.join(sub);
-        if let Ok(rd) = fs::read_dir(&dir) {
-            let mut sub_entries: Vec<(String, u128)> = rd
+        if fs::symlink_metadata(&dir)
+            .ok()
+            .is_some_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        {
+            let mut sub_entries: Vec<(String, u128)> = Vec::new();
+            for entry in walkdir::WalkDir::new(&dir)
+                .min_depth(1)
+                .max_depth(3)
+                .follow_links(false)
+                .into_iter()
                 .flatten()
-                .take(40)
-                .map(|e| {
-                    (
-                        e.file_name().to_string_lossy().into_owned(),
-                        file_mtime_nanos(&e.path()),
-                    )
-                })
-                .collect();
-            sub_entries.sort_by(|a, b| a.0.cmp(&b.0));
-            for (name, mt) in sub_entries {
+                .take(64)
+            {
+                let ep = entry.path();
+                let mt = file_mtime_nanos(ep);
                 if mt > 0 {
-                    parts.push(format!("{sub}/{name}:{mt}"));
+                    let rel = ep
+                        .strip_prefix(&dir)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| entry.file_name().to_string_lossy().into_owned());
+                    sub_entries.push((rel, mt));
                 }
+            }
+            sub_entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (rel, mt) in sub_entries {
+                parts.push(format!("{sub}/{rel}:{mt}"));
             }
         }
     }
@@ -579,12 +630,11 @@ pub(super) fn project_docs_fingerprint(root: &Path) -> String {
 
 pub(super) fn project_cache_fingerprint(root: &Path) -> String {
     let mut parts = collect_repo_docs_fingerprint_parts(root, true);
-    let canon_str = fs::canonicalize(root)
-        .unwrap_or_else(|_| root.to_path_buf())
-        .display()
-        .to_string();
+    let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let canon_str = canon.display().to_string();
     let project_id = stable_hash(&canon_str);
-    if let Some(cfg_dir) = dirs::home_dir().map(|h| h.join(".config").join("cage")) {
+    if let Some(home) = dirs::home_dir() {
+        let cfg_dir = home.join(".config").join("cage");
         parts.push(format!(
             "st:{}",
             file_mtime_nanos(&cfg_dir.join("memory-state.json"))
@@ -601,6 +651,21 @@ pub(super) fn project_cache_fingerprint(root: &Path) -> String {
             "cand:{}",
             file_mtime_nanos(&cfg_dir.join("memory_candidates_state.json"))
         ));
+        if let Some(claude_projects) =
+            crate::system::confined_non_symlink_under(&home, &home.join(".claude/projects"), true)
+        {
+            for cand in sources::claude_project_dir_candidates(root, &canon) {
+                let mem_dir = claude_projects.join(&cand).join("memory");
+                let dir_mt = file_mtime_nanos(&mem_dir);
+                if dir_mt > 0 {
+                    parts.push(format!("cmem:{cand}:{dir_mt}"));
+                    let main_mt = file_mtime_nanos(&mem_dir.join("MEMORY.md"));
+                    if main_mt > 0 {
+                        parts.push(format!("cmem-md:{cand}:{main_mt}"));
+                    }
+                }
+            }
+        }
     }
     stable_hash(&parts.join("|"))
 }
@@ -674,6 +739,7 @@ pub(crate) fn stable_hash(input: &str) -> String {
 
 /// Fast parallel overview across all discovered projects on this Mac (plus Global Agent Memory).
 pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
+    let gen_before = MEMORY_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let projects_paths = discover_project_roots(extra_dirs);
     let mut summaries = Vec::new();
 
@@ -741,11 +807,13 @@ pub fn get_memory_overview(extra_dirs: &[PathBuf]) -> MemoryOverview {
         total_conflicts,
     };
     let cache_key = overview_cache_key(extra_dirs);
-    if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
-        .get_or_init(|| std::sync::Mutex::new(None))
-        .lock()
-    {
-        *g = Some((cache_key, std::time::Instant::now(), overview.clone()));
+    if MEMORY_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen_before {
+        if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+        {
+            *g = Some((cache_key, std::time::Instant::now(), overview.clone()));
+        }
     }
     overview
 }
@@ -791,22 +859,25 @@ pub fn inspect_project_memory(project_path: &str) -> Result<ProjectMemoryDetail>
         }
     }
 
+    let gen_before = MEMORY_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst);
     let detail = inspect_project_memory_internal(&canon, true);
-    if let Ok(mut g) = MEMORY_DETAIL_CACHE
-        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-        .lock()
-    {
-        if g.len() > 24 {
-            g.clear();
+    if MEMORY_CACHE_GEN.load(std::sync::atomic::Ordering::SeqCst) == gen_before {
+        if let Ok(mut g) = MEMORY_DETAIL_CACHE
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+        {
+            if g.len() > 24 {
+                g.clear();
+            }
+            g.insert(
+                key,
+                CachedProjectDetail {
+                    fingerprint: fp,
+                    built_at: std::time::Instant::now(),
+                    detail: detail.clone(),
+                },
+            );
         }
-        g.insert(
-            key,
-            CachedProjectDetail {
-                fingerprint: fp,
-                built_at: std::time::Instant::now(),
-                detail: detail.clone(),
-            },
-        );
     }
     Ok(detail)
 }

@@ -167,7 +167,8 @@ pub(crate) fn safe_git_cmd(dir: &Path) -> Command {
 }
 
 pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
-    let out = safe_git_cmd(dir)
+    let canon_dir = fs::canonicalize(dir).ok()?;
+    let out = safe_git_cmd(&canon_dir)
         .args(["rev-parse", "--show-toplevel"])
         .output()
         .ok()?;
@@ -178,8 +179,12 @@ pub(crate) fn resolve_git_toplevel(dir: &Path) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
-    let p = PathBuf::from(&raw);
-    Some(fs::canonicalize(&p).unwrap_or(p))
+    let canon_top = fs::canonicalize(&raw).ok()?;
+    if canon_dir == canon_top || canon_dir.starts_with(&canon_top) {
+        Some(canon_top)
+    } else {
+        None
+    }
 }
 
 /// Discover all active `filter.*.{clean,smudge,process}` keys across all Git config scopes
@@ -573,8 +578,16 @@ pub fn set_autostart(enabled: bool, exe_path: Option<&Path>) -> Result<String> {
         let _ = Command::new("/bin/launchctl")
             .args(["bootout", &domain_target])
             .output();
-        if plist.exists() {
-            fs::remove_file(&plist)?;
+        verify_no_symlink_ancestors(&plist)?;
+        if let Ok(meta) = fs::symlink_metadata(&plist) {
+            if meta.file_type().is_symlink() {
+                return Err(CageError::SafetyBlocked(
+                    "拒绝删除符号链接形式的启动项配置文件".into(),
+                ));
+            }
+            if meta.is_file() {
+                fs::remove_file(&plist)?;
+            }
         }
         invalidate_autostart_cache();
         return Ok("已关闭登录自启动".into());
@@ -1249,6 +1262,7 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         )));
     }
 
+    let expected_exe = proc_info.exe().map(Path::to_path_buf);
     let is_managed = is_agent_or_ai
         || crate::orphans::is_orphan_process_candidate_detailed(
             pid,
@@ -1296,6 +1310,11 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         }
     }
     let fresh_name = fresh.name().to_string_lossy().to_string();
+    if fresh_name != name || fresh.exe() != expected_exe.as_deref() {
+        return Err(CageError::NotFound(format!(
+            "进程 PID {pid} 身份已变化（疑似 PID 复用），已取消终止"
+        )));
+    }
     let fresh_cmd = fresh
         .cmd()
         .iter()
@@ -1303,6 +1322,7 @@ pub fn safe_kill_managed_pid(pid: u32) -> Result<String> {
         .collect::<Vec<_>>()
         .join(" ");
     if crate::ports::is_protected_system_process(&fresh_name)
+        || fresh.exe().is_some_and(crate::ports::is_system_exe_path)
         || crate::ports::is_self_or_cage_process(pid, &fresh_name, &fresh_cmd, fresh.exe())
     {
         return Err(CageError::SafetyBlocked(format!(
@@ -1879,7 +1899,7 @@ pub fn open_regular_nofollow(path: &Path) -> Option<fs::File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).ok()?;
     if !file.metadata().ok()?.is_file() {

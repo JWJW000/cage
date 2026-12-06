@@ -1154,9 +1154,12 @@ pub(crate) fn extract_tar_archive_safely(
     if !tar_status.success() {
         return Err(CageError::Command("解压更新归档失败".into()));
     }
+    verify_tree_symlinks_confined(stage_dir, allow_symlinks)
+}
 
-    let canon_stage = fs::canonicalize(stage_dir)?;
-    for entry in WalkDir::new(stage_dir).follow_links(false) {
+fn verify_tree_symlinks_confined(root: &Path, allow_symlinks: bool) -> Result<()> {
+    let canon_root = fs::canonicalize(root)?;
+    for entry in WalkDir::new(root).follow_links(false) {
         let entry = entry.map_err(|e| CageError::Command(format!("校验解压目录失败: {e}")))?;
         let ft = entry.file_type();
         if ft.is_symlink() {
@@ -1173,7 +1176,7 @@ pub(crate) fn extract_tar_archive_safely(
             }
             match fs::canonicalize(entry.path()) {
                 Ok(resolved) => {
-                    if !resolved.starts_with(&canon_stage) {
+                    if !resolved.starts_with(&canon_root) {
                         return Err(CageError::SafetyBlocked(
                             "解压产物符号链接逃逸解压目录，已中止安装".into(),
                         ));
@@ -1469,6 +1472,7 @@ pub fn install_latest_update(dry_run: bool) -> Result<AppUpdateInstallResult> {
                 "解压产物缺少 Cage.app 核心文件或包含非法软链，已中止替换".into(),
             ));
         }
+        verify_tree_symlinks_confined(&staged_app, true)?;
 
         // Clear quarantine attribute without following symlinks (-s)
         let _ = Command::new("/usr/bin/xattr")

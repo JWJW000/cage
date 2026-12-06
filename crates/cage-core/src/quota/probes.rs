@@ -38,8 +38,6 @@ pub(super) fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<Su
             !e.file_type().is_symlink()
                 && e.file_type().is_file()
                 && e.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
-                && crate::system::confined_non_symlink_under(&sessions_dir, e.path(), false)
-                    .is_some()
         })
         .map(|e| {
             let mtime = e
@@ -60,6 +58,9 @@ pub(super) fn parse_codex_rate_limits(home: &Path, now: DateTime<Utc>) -> Vec<Su
     )> = None;
 
     for (file_mtime, path) in files.into_iter().take(25) {
+        if crate::system::confined_non_symlink_under(&sessions_dir, &path, false).is_none() {
+            continue;
+        }
         let Some(mut file) = open_regular_nofollow(&path) else {
             continue;
         };

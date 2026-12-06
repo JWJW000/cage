@@ -67,7 +67,8 @@ pub(super) fn resolve_git_root(path: &str) -> Result<PathBuf> {
             raw.display()
         )));
     }
-    let out = safe_git_cmd(&raw)
+    let canon_raw = fs::canonicalize(&raw).map_err(CageError::Io)?;
+    let out = safe_git_cmd(&canon_raw)
         .args(["rev-parse", "--show-toplevel"])
         .output()?;
     if !out.status.success() {
@@ -77,7 +78,15 @@ pub(super) fn resolve_git_root(path: &str) -> Result<PathBuf> {
         )));
     }
     let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    fs::canonicalize(root).map_err(CageError::Io)
+    let canon_root = fs::canonicalize(root).map_err(CageError::Io)?;
+    if canon_raw != canon_root && !canon_raw.starts_with(&canon_root) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全拦截：Git 仓库根目录 `{}` 不包含目标目录 `{}`（疑似恶意 core.worktree 重定向）",
+            canon_root.display(),
+            canon_raw.display()
+        )));
+    }
+    Ok(canon_root)
 }
 
 pub(super) fn validate_checkpoint_id(id: &str) -> Result<String> {
@@ -98,14 +107,7 @@ pub(super) fn validate_checkpoint_id(id: &str) -> Result<String> {
 }
 
 #[cfg(unix)]
-pub(super) struct RepoLockGuard {
-    _file: fs::File,
-}
-
-#[cfg(unix)]
-pub(super) fn acquire_repo_lock(root: &Path) -> Result<RepoLockGuard> {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::os::unix::io::AsRawFd;
+pub(super) fn acquire_repo_lock(root: &Path) -> Result<crate::system::AdvisoryFileLock> {
     let git_dir = safe_git_cmd(root)
         .args(["rev-parse", "--git-common-dir"])
         .output()
@@ -118,33 +120,7 @@ pub(super) fn acquire_repo_lock(root: &Path) -> Result<RepoLockGuard> {
         })
         .unwrap_or_else(|| root.join(".git"));
     let lock_path = git_dir.join("cage-checkpoint.lock");
-    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(CageError::SafetyBlocked(format!(
-                "安全拦截：快照锁文件不是普通文件 {}",
-                lock_path.display()
-            )));
-        }
-    }
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)?;
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    loop {
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc == 0 {
-            return Ok(RepoLockGuard { _file: file });
-        }
-        let err = std::io::Error::last_os_error();
-        if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(CageError::Io(err));
-        }
-    }
+    crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)
 }
 
 pub(super) fn validate_relative_file_path(
@@ -452,62 +428,28 @@ pub(super) fn build_working_tree_sha(
     }
 
     if !to_remove.is_empty() {
-        let mut child = safe_git_cmd_with_filters(root, &disabled_filters)
-            .env("GIT_INDEX_FILE", idx_path)
-            .args([
-                "--literal-pathspecs",
-                "rm",
-                "--cached",
-                "-q",
-                "--ignore-unmatch",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            for p in &to_remove {
-                stdin.write_all(p.as_bytes())?;
-                stdin.write_all(&[0])?;
-            }
-        }
-        let rm_out = child.wait_with_output()?;
-        if !rm_out.status.success() {
-            return Err(CageError::Command(format!(
-                "更新影子快照删除索引失败：{}",
-                String::from_utf8_lossy(&rm_out.stderr).trim()
-            )));
-        }
+        let mut cmd = safe_git_cmd_with_filters(root, &disabled_filters);
+        cmd.env("GIT_INDEX_FILE", idx_path).args([
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "-q",
+            "--ignore-unmatch",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]);
+        run_git_with_nul_pathspecs(&mut cmd, &to_remove, "更新影子快照删除索引失败：")?;
     }
 
     if !to_add.is_empty() {
-        let mut child = safe_git_cmd_with_filters(root, &disabled_filters)
-            .env("GIT_INDEX_FILE", idx_path)
-            .args([
-                "--literal-pathspecs",
-                "add",
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            for p in &to_add {
-                stdin.write_all(p.as_bytes())?;
-                stdin.write_all(&[0])?;
-            }
-        }
-        let add_out = child.wait_with_output()?;
-        if !add_out.status.success() {
-            return Err(CageError::Command(format!(
-                "构建影子快照索引失败：{}",
-                String::from_utf8_lossy(&add_out.stderr).trim()
-            )));
-        }
+        let mut cmd = safe_git_cmd_with_filters(root, &disabled_filters);
+        cmd.env("GIT_INDEX_FILE", idx_path).args([
+            "--literal-pathspecs",
+            "add",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ]);
+        run_git_with_nul_pathspecs(&mut cmd, &to_add, "构建影子快照索引失败：")?;
     }
 
     let tree_out = safe_git_cmd_with_filters(root, &disabled_filters)
@@ -526,38 +468,65 @@ pub(super) fn build_working_tree_sha(
     ))
 }
 
+fn run_git_with_nul_pathspecs(
+    cmd: &mut std::process::Command,
+    paths: &[String],
+    err_prefix: &str,
+) -> Result<()> {
+    use std::io::Read;
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdin = child.stdin.take();
+    let stderr = child.stderr.take();
+    let (write_res, err_bytes) = std::thread::scope(|s| {
+        let writer = s.spawn(move || -> std::io::Result<()> {
+            if let Some(mut pipe) = stdin {
+                for p in paths {
+                    if let Err(e) = pipe.write_all(p.as_bytes()).and_then(|_| pipe.write_all(&[0])) {
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            return Ok(());
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(())
+        });
+        let mut buf = Vec::new();
+        if let Some(err_pipe) = stderr {
+            let _ = err_pipe.take(64 * 1024).read_to_end(&mut buf);
+        }
+        let w = writer.join().unwrap_or(Ok(()));
+        (w, buf)
+    });
+    let status = child.wait()?;
+    if !status.success() {
+        return Err(CageError::Command(format!(
+            "{err_prefix}{}",
+            String::from_utf8_lossy(&err_bytes).trim()
+        )));
+    }
+    write_res?;
+    Ok(())
+}
 
 pub(super) fn run_git_restore_worktree(root: &Path, commit_sha: &str, paths: &[String]) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
     }
-    let mut child = safe_git_worktree_cmd(root)?
-        .args([
-            "--literal-pathspecs",
-            "restore",
-            "--source",
-            commit_sha,
-            "--worktree",
-            "--pathspec-from-file=-",
-            "--pathspec-file-nul",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        for f in paths {
-            stdin.write_all(f.as_bytes())?;
-            stdin.write_all(&[0])?;
-        }
-    }
-    let out = child.wait_with_output()?;
-    if !out.status.success() {
-        return Err(CageError::Command(format!(
-            "从快照恢复文件失败：{}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    Ok(())
+    let mut cmd = safe_git_worktree_cmd(root)?;
+    cmd.args([
+        "--literal-pathspecs",
+        "restore",
+        "--source",
+        commit_sha,
+        "--worktree",
+        "--pathspec-from-file=-",
+        "--pathspec-file-nul",
+    ]);
+    run_git_with_nul_pathspecs(&mut cmd, paths, "从快照恢复文件失败：")
 }
 

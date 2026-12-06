@@ -97,7 +97,7 @@ jobs:
           BASE_REF=""
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_REF" ]; then
             BASE_REF="origin/$PR_BASE_REF"
-          elif [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+          elif [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$EVENT_BEFORE^{{commit}}" 2>/dev/null; then
             BASE_REF="$EVENT_BEFORE"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             BASE_REF="HEAD~1"

@@ -587,3 +587,46 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase20_blocks_core_worktree_hijack_in_resolve_git_root_and_toplevel() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_ckpt_p20_wt_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("secret.txt"), "keep\n").unwrap();
+
+        let repo = base.join("evil_repo");
+        fs::create_dir_all(&repo).unwrap();
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "core.worktree", &victim.display().to_string()])
+            .status()
+            .unwrap()
+            .success());
+
+        assert!(
+            crate::system::resolve_git_toplevel(&repo).is_none(),
+            "resolve_git_toplevel must refuse core.worktree pointing outside target dir"
+        );
+        let err = create_checkpoint(&repo.display().to_string(), Some("hijack"), Some("user"), false);
+        assert!(
+            matches!(err, Err(crate::CageError::SafetyBlocked(_))),
+            "create_checkpoint must reject core.worktree hijack, got {err:?}"
+        );
+        assert_eq!(fs::read_to_string(victim.join("secret.txt")).unwrap(), "keep\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }

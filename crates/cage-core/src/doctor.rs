@@ -138,7 +138,7 @@ fn fchmod_nofollow(path: &Path, is_dir: bool, mode: u32) -> bool {
     let flags = if is_dir {
         libc::O_NOFOLLOW | libc::O_DIRECTORY
     } else {
-        libc::O_NOFOLLOW
+        libc::O_NOFOLLOW | libc::O_NONBLOCK
     };
     opts.custom_flags(flags);
     let Ok(file) = opts.open(path) else {
@@ -195,7 +195,7 @@ fn read_pin_store_safe(home: &Path, path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let Ok(f) = opts.open(path) else {
         return false;

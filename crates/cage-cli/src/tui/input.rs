@@ -300,6 +300,13 @@ pub(super) fn handle_key_event_with_mods(
     }
 
     if app.filter_mode {
+        if modifiers.contains(KeyModifiers::ALT) {
+            app.filter_mode = false;
+            app.filter_query.clear();
+            app.clamp_selections();
+            app.toast = "Filter cleared.".into();
+            return ControlFlow::Continue(());
+        }
         match code {
             KeyCode::Esc => {
                 app.filter_mode = false;

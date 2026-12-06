@@ -768,16 +768,41 @@ impl AppState {
         self.ack_in_flight = Some(event_id.clone());
         let tx = self.attention_ack_tx.clone();
         self.toast = format!("Acknowledging attention event {event_id}...");
-        std::thread::spawn(move || {
-            let res = cage_core::attention::acknowledge_attention_event(&event_id)
+        let spawn_id = event_id.clone();
+        if let Err(err) = std::thread::Builder::new().spawn(move || {
+            struct AckUnwindGuard {
+                tx: Option<AttentionAckTx>,
+                event_id: String,
+            }
+            impl Drop for AckUnwindGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.tx.take() {
+                        let _ = tx.send((
+                            self.event_id.clone(),
+                            Err("attention ack worker panicked".into()),
+                            None,
+                        ));
+                    }
+                }
+            }
+            let mut guard = AckUnwindGuard {
+                tx: Some(tx),
+                event_id: spawn_id.clone(),
+            };
+            let res = cage_core::attention::acknowledge_attention_event(&spawn_id)
                 .map_err(|e| e.to_string());
             let refreshed = if matches!(res, Ok(true)) {
                 Some(cage_core::attention::read_attention_events(50))
             } else {
                 None
             };
-            let _ = tx.send((event_id, res, refreshed));
-        });
+            if let Some(tx) = guard.tx.take() {
+                let _ = tx.send((spawn_id, res, refreshed));
+            }
+        }) {
+            self.ack_in_flight = None;
+            self.toast = format!("Ack worker spawn failed: {err}");
+        }
     }
 
     pub(super) fn poll_attention_ack_rx(&mut self) -> bool {
@@ -876,7 +901,21 @@ impl AppState {
         let dir = cwd.display().to_string();
         let tx = self.ckpt_action_tx.clone();
         self.toast = "Creating shadow checkpoint...".into();
-        std::thread::spawn(move || {
+        if let Err(err) = std::thread::Builder::new().spawn(move || {
+            struct CreateCkptUnwindGuard {
+                tx: Option<CheckpointActionTx>,
+            }
+            impl Drop for CreateCkptUnwindGuard {
+                fn drop(&mut self) {
+                    if let Some(tx) = self.tx.take() {
+                        let _ = tx.send(CheckpointActionResult::Created {
+                            toast: "Create checkpoint worker panicked".into(),
+                            checkpoints: None,
+                        });
+                    }
+                }
+            }
+            let mut guard = CreateCkptUnwindGuard { tx: Some(tx) };
             let res = match create_checkpoint(&dir, Some("tui-manual"), Some("tui"), true) {
                 Ok(out) => {
                     let toast = if out.deduplicated {
@@ -895,8 +934,13 @@ impl AppState {
                     checkpoints: None,
                 },
             };
-            let _ = tx.send(res);
-        });
+            if let Some(tx) = guard.tx.take() {
+                let _ = tx.send(res);
+            }
+        }) {
+            self.checkpoint_creating = false;
+            self.toast = format!("Create checkpoint worker spawn failed: {err}");
+        }
     }
 
     pub(super) fn spawn_diff_checkpoint(&mut self) {

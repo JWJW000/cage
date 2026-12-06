@@ -1,5 +1,5 @@
 use crate::cli::{AttentionCommands, Cli, Commands, OrphansCommands, PresetCommands, SessionCommands};
-use crate::commands::{print_json, validate_terminal_id};
+use crate::commands::{emit_cli_err, emit_cli_msg_err, print_json, validate_terminal_id};
 use crate::{format, tui};
 use cage_core::approval::{list_pending_approvals, send_approval_resolution, ApprovalDecision};
 use cage_core::attention::{
@@ -59,10 +59,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             format::print_kill_result(&res);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
                 return;
             }
@@ -75,10 +72,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         format::print_ports(&entries, all);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error scanning ports: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             }
         }
         Commands::Update {
@@ -95,10 +89,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             println!("{}", res.message);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             } else {
                 match check_for_updates() {
@@ -122,10 +113,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
         }
@@ -179,10 +167,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     }
                     process::exit(1);
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
             AttentionCommands::Clear { acknowledged, json } => {
                 match clear_attention_events(acknowledged) {
@@ -196,10 +181,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             println!("Cleared {count} attention event(s)");
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             AttentionCommands::Pending { json } => match list_pending_approvals() {
@@ -221,10 +203,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
             AttentionCommands::Approve {
                 request_id,
@@ -286,10 +265,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             process::exit(1);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, eff_json),
                 }
             } else if cleanup || dry_run || !pids.is_empty() {
                 let eff_dry = dry_run || !cleanup;
@@ -310,10 +286,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             process::exit(1);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             } else {
                 let orphans = scan_orphan_processes();
@@ -342,6 +315,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         limit,
                         json: sub_json,
                     } => {
+                        let eff_json = sub_json || json;
                         if let Some(ref ag) = agent {
                             let ag_lc = ag.trim().to_ascii_lowercase();
                             if !ag_lc.is_empty()
@@ -350,10 +324,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     "all" | "claude" | "codex" | "opencode" | "gemini" | "cursor"
                                 )
                             {
-                                eprintln!(
-                                    "Error: unsupported agent filter `{ag}` (expected: all | claude | codex | opencode | gemini | cursor)"
+                                emit_cli_msg_err(
+                                    "INVALID_ARGUMENT",
+                                    format!("unsupported agent filter `{ag}` (expected: all | claude | codex | opencode | gemini | cursor)"),
+                                    eff_json,
                                 );
-                                process::exit(1);
                             }
                         }
                         let rep = search_session_transcripts(
@@ -363,7 +338,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             days.or(Some(30)),
                             limit,
                         );
-                        if sub_json || json {
+                        if eff_json {
                             print_json(&rep);
                         } else if rep.hits.is_empty() {
                             println!(
@@ -430,10 +405,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 }
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, sub_json || json),
                     },
                     SessionCommands::Export {
                         session_id,
@@ -443,12 +415,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         out,
                         json: sub_json,
                     } => {
+                        let eff_json = sub_json || json;
                         let fmt_lc = fmt.trim().to_ascii_lowercase();
                         if !matches!(fmt_lc.as_str(), "md" | "markdown" | "html" | "htm") {
-                            eprintln!(
-                                "Error: unsupported export format `{fmt}` (expected: md | html)"
+                            emit_cli_msg_err(
+                                "INVALID_ARGUMENT",
+                                format!("unsupported export format `{fmt}` (expected: md | html)"),
+                                eff_json,
                             );
-                            process::exit(1);
                         }
                         match export_session_transcript(
                             &session_id,
@@ -458,7 +432,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             out.as_deref(),
                         ) {
                             Ok(res) => {
-                                if sub_json || json {
+                                if eff_json {
                                     print_json(&res);
                                 } else if let Some(ref p) = res.written_path {
                                     println!("Exported {} transcript to {p} ({})", res.format, res.summary);
@@ -466,10 +440,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     println!("{}", res.content);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         }
                     }
                     SessionCommands::Handoff {
@@ -479,6 +450,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         write,
                         json: sub_json,
                     } => {
+                        let eff_json = sub_json || json;
                         let target_lc = target.trim().to_ascii_lowercase();
                         if !matches!(
                             target_lc.as_str(),
@@ -491,19 +463,21 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 | "opencode"
                                 | "generic"
                         ) {
-                            eprintln!(
-                                "Error: unsupported handoff target `{target}` (expected: claude | codex | gemini | opencode | generic)"
+                            emit_cli_msg_err(
+                                "INVALID_ARGUMENT",
+                                format!("unsupported handoff target `{target}` (expected: claude | codex | gemini | opencode | generic)"),
+                                eff_json,
                             );
-                            process::exit(1);
                         }
                         let write_path: Option<PathBuf> = match write {
                             Some(Some(p)) if !p.as_os_str().is_empty() => Some(p),
                             Some(_) => match default_handoff_path(&session_ref) {
                                 Some(p) => Some(p),
-                                None => {
-                                    eprintln!("Error: unable to determine default handoff path");
-                                    process::exit(1);
-                                }
+                                None => emit_cli_msg_err(
+                                    "IO_ERROR",
+                                    "unable to determine default handoff path",
+                                    eff_json,
+                                ),
                             },
                             None => None,
                         };
@@ -514,16 +488,13 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             write_path.as_deref(),
                         ) {
                             Ok(rep) => {
-                                if sub_json || json {
+                                if eff_json {
                                     print_json(&rep);
                                 } else {
                                     format::print_session_handoff(&rep);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         }
                     }
                     SessionCommands::Resume {
@@ -532,24 +503,18 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         dry_run,
                         json: sub_json,
                     } => {
+                        let eff_json = sub_json || json;
                         let eff_term = match terminal {
                             Some(ref t) => match validate_terminal_id(t) {
                                 Ok(valid) => Some(valid),
-                                Err(err) => {
-                                    eprintln!("Error: {err}");
-                                    process::exit(1);
-                                }
+                                Err(err) => emit_cli_msg_err("INVALID_ARGUMENT", err, eff_json),
                             },
                             None => None,
                         };
                         let plan = match build_resume_command(&session_ref) {
                             Ok(p) => p,
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         };
-                        let eff_json = sub_json || json;
                         if dry_run {
                             if eff_json {
                                 print_json(&plan);
@@ -583,10 +548,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     format::print_resume_plan(&plan, Some(&launch_res));
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         }
                     }
                 }
@@ -601,10 +563,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             println!("{msg}");
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
                 return;
             }
@@ -660,10 +619,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     .cloned()
                 {
                     Some(found) => Some(found),
-                    None => {
-                        eprintln!("Error: launch preset '{pname}' not found");
-                        process::exit(1);
-                    }
+                    None => emit_cli_msg_err(
+                        "NOT_FOUND",
+                        format!("launch preset '{pname}' not found"),
+                        json,
+                    ),
                 }
             } else {
                 None
@@ -674,19 +634,13 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 .unwrap_or_else(|| "workspace".to_string());
             let kind = match SandboxProfileKind::parse(&eff_profile_str) {
                 Ok(k) => k,
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             };
 
             let eff_env_policy = if let Some(ref pol) = env_policy {
                 match SandboxEnvPolicy::parse(pol) {
                     Ok(p) => Some(p),
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             } else if let Some(ref p) = loaded_preset {
                 if p.env_policy.trim().is_empty() {
@@ -694,10 +648,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 } else {
                     match SandboxEnvPolicy::parse(&p.env_policy) {
                         Ok(pol) => Some(pol),
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
             } else {
@@ -787,10 +738,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 &command,
             ) {
                 Ok(code) => process::exit(code),
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             }
         }
         Commands::Clean {
@@ -808,10 +756,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             format::print_clean_result(&res);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             } else if all || dry_run {
                 let rep = scan_caches();
@@ -829,10 +774,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             format::print_clean_result(&res);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             } else {
                 let rep = scan_caches();
@@ -865,18 +807,12 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             } => {
                 let prof_kind = match SandboxProfileKind::parse(&profile) {
                     Ok(k) => k,
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 };
                 let eff_env = match env_policy {
                     Some(ref pol) => match SandboxEnvPolicy::parse(pol) {
                         Ok(p) => p.as_str().to_string(),
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     },
                     None => SandboxEnvPolicy::default_for_profile(prof_kind)
                         .as_str()
@@ -884,20 +820,18 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 };
                 let eff_term = match validate_terminal_id(&terminal) {
                     Ok(t) => t,
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_msg_err("INVALID_ARGUMENT", err, json),
                 };
                 let eff_agent = agent.trim().to_ascii_lowercase();
                 if !matches!(
                     eff_agent.as_str(),
                     "claude" | "codex" | "opencode" | "gemini" | "aider" | "zsh"
                 ) {
-                    eprintln!(
-                        "Error: unsupported agent '{agent}' (expected: claude | codex | opencode | gemini | aider | zsh)"
+                    emit_cli_msg_err(
+                        "INVALID_ARGUMENT",
+                        format!("unsupported agent '{agent}' (expected: claude | codex | opencode | gemini | aider | zsh)"),
+                        json,
                     );
-                    process::exit(1);
                 }
                 let preset = LaunchPreset {
                     name,
@@ -911,12 +845,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 };
                 let mut cfg = load_config();
                 if let Err(err) = upsert_launch_preset(&mut cfg, preset.clone()) {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
+                    emit_cli_err(err, json);
                 }
                 if let Err(err) = save_config(&cfg) {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
+                    emit_cli_err(err, json);
                 }
                 if json {
                     let saved = cfg
@@ -934,8 +866,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 let removed = delete_launch_preset(&mut cfg, &name);
                 if removed {
                     if let Err(err) = save_config(&cfg) {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
+                        emit_cli_err(err, json);
                     }
                     if json {
                         print_json(&serde_json::json!({
@@ -1006,9 +937,6 @@ fn handle_attention_resolution(
             }
             process::exit(1);
         }
-        Err(err) => {
-            eprintln!("Error: {err}");
-            process::exit(1);
-        }
+        Err(err) => emit_cli_err(err, json),
     }
 }

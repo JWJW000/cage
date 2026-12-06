@@ -743,4 +743,15 @@ fn tui_phase8_approval_modal_targets_exact_id_handles_disconnects_and_cjk_width(
         handle_key_event_with_mods(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).is_break(),
         "Ctrl+C must still exit cleanly"
     );
+
+    assert!(handle_key_event(&mut app, KeyCode::Char('/')).is_continue());
+    assert!(app.filter_mode);
+    assert!(handle_key_event(&mut app, KeyCode::Char('a')).is_continue());
+    assert_eq!(app.filter_query, "a");
+    assert!(
+        handle_key_event_with_mods(&mut app, KeyCode::Char('q'), KeyModifiers::ALT).is_continue(),
+        "Alt+<char> in filter_mode must exit filter_mode instead of appending or quitting"
+    );
+    assert!(!app.filter_mode);
+    assert!(app.filter_query.is_empty());
 }

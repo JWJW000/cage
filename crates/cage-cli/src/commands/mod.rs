@@ -26,6 +26,19 @@ pub(crate) fn emit_cli_err(err: cage_core::CageError, json: bool) -> ! {
     process::exit(1);
 }
 
+pub(crate) fn emit_cli_msg_err(code: &str, msg: impl std::fmt::Display, json: bool) -> ! {
+    if json {
+        print_json(&serde_json::json!({
+            "ok": false,
+            "error_code": code,
+            "message": msg.to_string(),
+        }));
+    } else {
+        eprintln!("Error: {msg}");
+    }
+    process::exit(1);
+}
+
 pub(crate) fn validate_terminal_id(raw: &str) -> Result<String, String> {
     let norm = raw.trim().to_ascii_lowercase();
     match norm.as_str() {

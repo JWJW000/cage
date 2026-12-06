@@ -1,5 +1,5 @@
 use crate::cli::{CheckpointCommands, Commands, WorktreeCommands};
-use crate::commands::{print_json, shell_quote_cli_arg, validate_terminal_id};
+use crate::commands::{emit_cli_err, emit_cli_msg_err, print_json, shell_quote_cli_arg, validate_terminal_id};
 use crate::format;
 use cage_core::checkpoint::{
     create_checkpoint, diff_checkpoint, list_checkpoints, prune_checkpoints, restore_checkpoint,
@@ -39,10 +39,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     println!("{}", res.message);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, sub_json || json),
                         }
                         return;
                     }
@@ -60,10 +57,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     format::print_worktree_diff(&rep);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, sub_json || json),
                         }
                         return;
                     }
@@ -85,10 +79,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     process::exit(2);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, sub_json || json),
                         }
                         return;
                     }
@@ -106,10 +97,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     format::print_worktree_discard(&res);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, sub_json || json),
                         }
                         return;
                     }
@@ -126,33 +114,25 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         dry_run,
                         json: sub_json,
                     } => {
+                        let eff_json = sub_json || json;
                         let eff_terminal = match terminal {
                             Some(ref t) => match validate_terminal_id(t) {
                                 Ok(valid) => Some(valid),
-                                Err(err) => {
-                                    eprintln!("Error: {err}");
-                                    process::exit(1);
-                                }
+                                Err(err) => emit_cli_msg_err("INVALID_ARGUMENT", err, eff_json),
                             },
                             None => None,
                         };
                         let eff_profile = match profile {
                             Some(ref p) => match SandboxProfileKind::parse(p) {
                                 Ok(kind) => Some(kind),
-                                Err(err) => {
-                                    eprintln!("Error: {err}");
-                                    process::exit(1);
-                                }
+                                Err(err) => emit_cli_err(err, eff_json),
                             },
                             None => None,
                         };
                         let eff_agent_tokens = match agent {
                             Some(ref a) => match parse_safe_worktree_agent_tokens(a) {
                                 Ok(toks) => Some(toks),
-                                Err(msg) => {
-                                    eprintln!("Error: {msg}");
-                                    process::exit(1);
-                                }
+                                Err(msg) => emit_cli_msg_err("INVALID_ARGUMENT", msg, eff_json),
                             },
                             None => None,
                         };
@@ -166,7 +146,6 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             .or_else(|| path.clone())
                             .or_else(|| cwd.clone())
                             .unwrap_or_else(|| PathBuf::from("."));
-                        let eff_json = sub_json || json;
 
                         let opts = WorktreeCreateOptions {
                             repo_path: repo_dir.display().to_string(),
@@ -200,10 +179,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                         format::print_worktree_create(&res, true);
                                     }
                                 }
-                                Err(err) => {
-                                    eprintln!("Error: {err}");
-                                    process::exit(1);
-                                }
+                                Err(err) => emit_cli_err(err, eff_json),
                             }
                             return;
                         }
@@ -216,10 +192,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 } else {
                                     term_id.trim()
                                 };
-                                eprintln!(
-                                    "Error: 未检测到可用的终端应用（{label}），已中止创建 worktree"
+                                emit_cli_msg_err(
+                                    "NOT_FOUND",
+                                    format!("未检测到可用的终端应用（{label}），已中止创建 worktree"),
+                                    eff_json,
                                 );
-                                process::exit(1);
                             }
                             Some(term_id)
                         } else {
@@ -252,13 +229,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                         Ok(launch_res) => {
                                             res.launched_terminal = Some(launch_res.terminal_name);
                                         }
-                                        Err(err) => {
-                                            eprintln!(
-                                                "Error launching terminal for created worktree `{}`: {err}",
-                                                res.worktree_path
-                                            );
-                                            process::exit(1);
-                                        }
+                                        Err(err) => emit_cli_err(err, eff_json),
                                     }
                                 }
                                 if eff_json {
@@ -267,10 +238,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     format::print_worktree_create(&res, false);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         }
                         return;
                     }
@@ -320,10 +288,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             CheckpointCommands::Create {
@@ -358,10 +323,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             CheckpointCommands::Diff {
@@ -392,10 +354,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             CheckpointCommands::Restore {
@@ -424,10 +383,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             CheckpointCommands::Prune {
@@ -450,10 +406,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
         },

@@ -1,5 +1,5 @@
 use crate::cli::{Commands, CostCommands, PricingCommands};
-use crate::commands::print_json;
+use crate::commands::{emit_cli_err, emit_cli_msg_err, print_json};
 use crate::format;
 use cage_core::config::{
     delete_model_pricing_override, load_config, upsert_model_pricing_override, ModelPricingOverride,
@@ -10,7 +10,6 @@ use cage_core::cost::{
 };
 use cage_core::quota::collect_subscription_quotas;
 use cage_core::report::generate_weekly_report;
-use std::process;
 
 pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
     match cmd {
@@ -63,10 +62,7 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                                     format::print_pricing_overrides(&updated.custom_model_pricing);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         }
                     }
                     PricingCommands::Remove { pattern, json: sub_json } => {
@@ -88,10 +84,7 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                                     println!("No pricing override matched: {pattern}");
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         }
                     }
                 }
@@ -160,15 +153,13 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                     "csv" => export_cost_csv(&report),
                     "json" => match export_cost_json(&report) {
                         Ok(s) => format!("{s}\n"),
-                        Err(err) => {
-                            eprintln!("Export error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     },
-                    other => {
-                        eprintln!("Unsupported export format: {other} (expected: csv | json)");
-                        process::exit(1);
-                    }
+                    other => emit_cli_msg_err(
+                        "INVALID_ARGUMENT",
+                        format!("Unsupported export format: {other} (expected: csv | json)"),
+                        json,
+                    ),
                 };
                 if let Some(out_path) = output {
                     let safe_out = match cage_core::system::validate_safe_cli_export_path(
@@ -176,17 +167,13 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         &[fmt_norm.as_str()],
                     ) {
                         Ok(p) => p,
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     };
                     if let Err(err) = cage_core::system::write_private_export_file(
                         &safe_out,
                         payload.as_bytes(),
                     ) {
-                        eprintln!("Error writing {}: {err}", safe_out.display());
-                        process::exit(1);
+                        emit_cli_err(err, json);
                     }
                     if json {
                         print_json(&serde_json::json!({
@@ -232,8 +219,11 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
         } => {
             let fmt_norm = format.trim().to_ascii_lowercase();
             if !matches!(fmt_norm.as_str(), "md" | "markdown" | "html" | "htm") {
-                eprintln!("Error: unsupported report format `{format}` (expected: md | html)");
-                process::exit(1);
+                emit_cli_msg_err(
+                    "INVALID_ARGUMENT",
+                    format!("unsupported report format `{format}` (expected: md | html)"),
+                    json,
+                );
             }
             match generate_weekly_report(days, &fmt_norm, out.as_deref()) {
                 Ok(res) => {
@@ -245,10 +235,7 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         println!("{}", res.content);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             }
         }
         _ => unreachable!("routed to wrong command module"),

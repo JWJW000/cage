@@ -1,5 +1,5 @@
 use crate::cli::{AgentCommands, Commands, GatewayCommands, LlmCommands, McpCommands, SkillCommands};
-use crate::commands::{emit_cli_err, print_json};
+use crate::commands::{emit_cli_err, emit_cli_msg_err, print_json};
 use crate::format;
 use cage_core::agents::{discover_local_agents, uninstall_agent};
 use cage_core::config::load_config;
@@ -51,10 +51,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         format::print_mcp_action(&res);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
             McpCommands::Enable {
                 name,
@@ -69,10 +66,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         format::print_mcp_action(&res);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
             McpCommands::Sync {
                 from,
@@ -87,10 +81,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         format::print_mcp_sync(&res);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
             McpCommands::Uninstall {
                 name,
@@ -105,10 +96,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         println!("{}", res.message);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
             McpCommands::Serve => {
                 if let Err(err) = serve_stdio() {
@@ -140,10 +128,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 }
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
             }
@@ -173,11 +158,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     })
                     .collect();
                 if (name.is_some() || source.is_some()) && specs.is_empty() {
-                    eprintln!(
-                        "No MCP server matched filter (name={:?}, source={:?}).",
-                        name, source
+                    emit_cli_msg_err(
+                        "NOT_FOUND",
+                        format!("No MCP server matched filter (name={:?}, source={:?}).", name, source),
+                        json,
                     );
-                    process::exit(1);
                 }
                 let probes: Vec<_> = std::thread::scope(|sc| {
                     let handles: Vec<_> = specs
@@ -341,10 +326,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 }
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, eff_json),
                     }
                     return;
                 }
@@ -372,10 +354,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     format::print_gateway_register_results(&results);
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, eff_json),
                         }
                     }
                     return;
@@ -400,10 +379,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 );
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error refreshing gateway catalog: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                     return;
                 }
@@ -443,10 +419,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }
                 let pol_lc = policy.trim().to_ascii_lowercase();
                 if !matches!(pol_lc.as_str(), "block" | "warn") {
-                    eprintln!(
-                        "Error: unsupported MCP gateway policy `{policy}` (expected: block | warn)"
+                    emit_cli_msg_err(
+                        "INVALID_ARGUMENT",
+                        format!("unsupported MCP gateway policy `{policy}` (expected: block | warn)"),
+                        json,
                     );
-                    process::exit(1);
                 }
                 let pol = GatewaySecurityPolicy::parse(&pol_lc);
                 if let Err(err) = serve_gateway_stdio(source.as_deref(), pol) {
@@ -487,10 +464,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         println!("{}", res.message);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
         },
         Commands::Skills { action } => match action {
@@ -572,10 +546,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         println!("{}", res.message);
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             },
         },
         Commands::Llm { action } => match action {

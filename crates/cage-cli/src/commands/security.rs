@@ -1,5 +1,5 @@
 use crate::cli::{CiCommands, Commands, GateCommands, GuardCommands, PolicyCommands, TraceCommands};
-use crate::commands::print_json;
+use crate::commands::{emit_cli_err, emit_cli_msg_err, print_json};
 use crate::format;
 use cage_core::audit::{fix_audit_finding, run_audit};
 use cage_core::ci::{
@@ -98,10 +98,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             process::exit(2);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
                 return;
             }
@@ -121,10 +118,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
                 return;
             }
@@ -151,10 +145,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
                 return;
             }
@@ -311,11 +302,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     if a != "all" && hooks.is_empty() {
                         let valid: Vec<&str> =
                             all_hooks.iter().map(|h| h.agent_id.as_str()).collect();
-                        eprintln!(
-                            "Unknown agent `{a}` (expected `all` or one of: {})",
-                            valid.join(", ")
+                        emit_cli_msg_err(
+                            "NOT_FOUND",
+                            format!(
+                                "Unknown agent `{a}` (expected `all` or one of: {})",
+                                valid.join(", ")
+                            ),
+                            json,
                         );
-                        process::exit(1);
                     }
                     if json {
                         print_json(&hooks);
@@ -343,22 +337,39 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 json,
             } => {
                 if agent == "all" {
-                    let mut results = Vec::new();
+                    let mut json_results: Vec<serde_json::Value> = Vec::new();
+                    let mut text_messages: Vec<String> = Vec::new();
                     let mut had_error = false;
                     for a in ["claude", "codex", "cursor", "gemini"] {
                         match install_agent_hook(a, dry_run, bin.as_deref()) {
-                            Ok(r) => results.push(r),
+                            Ok(r) => {
+                                if json {
+                                    if let Ok(v) = serde_json::to_value(&r) {
+                                        json_results.push(v);
+                                    }
+                                } else {
+                                    text_messages.push(r.message);
+                                }
+                            }
                             Err(err) => {
                                 had_error = true;
-                                eprintln!("Error installing guard hook ({a}): {err}");
+                                if json {
+                                    let mut ev = err.to_error_json();
+                                    if let Some(obj) = ev.as_object_mut() {
+                                        obj.insert("agent_id".into(), serde_json::json!(a));
+                                    }
+                                    json_results.push(ev);
+                                } else {
+                                    eprintln!("Error installing guard hook ({a}): {err}");
+                                }
                             }
                         }
                     }
                     if json {
-                        print_json(&results);
+                        print_json(&json_results);
                     } else {
-                        for r in &results {
-                            println!("{}", r.message);
+                        for msg in &text_messages {
+                            println!("{msg}");
                         }
                     }
                     if had_error {
@@ -373,10 +384,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 format::print_hook_install(&res);
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error installing guard hook: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
             }
@@ -386,22 +394,39 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 json,
             } => {
                 if agent == "all" {
-                    let mut results = Vec::new();
+                    let mut json_results: Vec<serde_json::Value> = Vec::new();
+                    let mut text_messages: Vec<String> = Vec::new();
                     let mut had_error = false;
                     for a in ["claude", "codex", "cursor", "gemini"] {
                         match uninstall_agent_hook(a, dry_run) {
-                            Ok(r) => results.push(r),
+                            Ok(r) => {
+                                if json {
+                                    if let Ok(v) = serde_json::to_value(&r) {
+                                        json_results.push(v);
+                                    }
+                                } else {
+                                    text_messages.push(r.message);
+                                }
+                            }
                             Err(err) => {
                                 had_error = true;
-                                eprintln!("Error uninstalling guard hook ({a}): {err}");
+                                if json {
+                                    let mut ev = err.to_error_json();
+                                    if let Some(obj) = ev.as_object_mut() {
+                                        obj.insert("agent_id".into(), serde_json::json!(a));
+                                    }
+                                    json_results.push(ev);
+                                } else {
+                                    eprintln!("Error uninstalling guard hook ({a}): {err}");
+                                }
                             }
                         }
                     }
                     if json {
-                        print_json(&results);
+                        print_json(&json_results);
                     } else {
-                        for r in &results {
-                            println!("{}", r.message);
+                        for msg in &text_messages {
+                            println!("{msg}");
                         }
                     }
                     if had_error {
@@ -416,10 +441,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 println!("{}", r.message);
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error uninstalling guard hook: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
             }
@@ -555,10 +577,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 process::exit(2);
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Gate error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
                 GateCommands::Install {
@@ -576,10 +595,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 println!("{} ({})", res.message, res.hook_path);
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
                 GateCommands::Uninstall {
@@ -596,10 +612,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 println!("{} ({})", res.message, res.hook_path);
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
                 GateCommands::Status { path, json } => {
@@ -617,10 +630,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 );
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_cli_err(err, json),
                     }
                 }
             }
@@ -650,10 +660,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             println!("Runaway loop circuit breaker reset.");
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, eff_json),
                 }
                 return;
             }
@@ -760,10 +767,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                     );
                                 }
                             }
-                            Err(err) => {
-                                eprintln!("Error: {err}");
-                                process::exit(1);
-                            }
+                            Err(err) => emit_cli_err(err, json),
                         }
                     } else if json {
                         print_json(&rep);
@@ -804,10 +808,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                 }
-                Err(err) => {
-                    eprintln!("Error: {err}");
-                    process::exit(1);
-                }
+                Err(err) => emit_cli_err(err, json),
             }
         }
         Commands::Policy { action } => match action {
@@ -835,10 +836,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             PolicyCommands::Init {
@@ -860,10 +858,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             PolicyCommands::Trust { path, force, json } => {
@@ -880,10 +875,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             PolicyCommands::Revoke { path, json } => {
@@ -896,10 +888,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             println!("Revoked .cage.toml trust for {}.", rep.project_path);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             PolicyCommands::Check {
@@ -940,10 +929,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             process::exit(2);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
         },
@@ -964,14 +950,16 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 } else {
                     fmt.trim().to_ascii_lowercase()
                 };
+                let eff_json = eff_fmt == "json";
                 if !matches!(
                     eff_fmt.as_str(),
                     "json" | "sarif" | "markdown" | "md" | "github-annotations" | "annotations" | "text"
                 ) {
-                    eprintln!(
-                        "Unsupported CI format: {eff_fmt} (expected: text | json | sarif | markdown | github-annotations)"
+                    emit_cli_msg_err(
+                        "INVALID_ARGUMENT",
+                        format!("Unsupported CI format: {eff_fmt} (expected: text | json | sarif | markdown | github-annotations)"),
+                        eff_json,
                     );
-                    process::exit(1);
                 }
                 match run_ci_check(&CiCheckOptions {
                     repo_path: dir.display().to_string(),
@@ -1022,12 +1010,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 }
                                 buf
                             }
-                            other => {
-                                eprintln!(
-                                    "Unsupported CI format: {other} (expected: text | json | sarif | markdown | github-annotations)"
-                                );
-                                process::exit(1);
-                            }
+                            other => emit_cli_msg_err(
+                                "INVALID_ARGUMENT",
+                                format!("Unsupported CI format: {other} (expected: text | json | sarif | markdown | github-annotations)"),
+                                eff_json,
+                            ),
                         };
 
                         if let Some(out_path) = out {
@@ -1042,16 +1029,12 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 allowed_exts,
                             ) {
                                 Ok(p) => p,
-                                Err(err) => {
-                                    eprintln!("Error: {err}");
-                                    process::exit(1);
-                                }
+                                Err(err) => emit_cli_err(err, eff_json),
                             };
                             if let Some(parent) = safe_out.parent() {
                                 if !parent.as_os_str().is_empty() {
                                     if let Err(err) = std::fs::create_dir_all(parent) {
-                                        eprintln!("Error creating directory {}: {err}", parent.display());
-                                        process::exit(1);
+                                        emit_cli_err(cage_core::CageError::Io(err), eff_json);
                                     }
                                 }
                             }
@@ -1059,8 +1042,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 &safe_out,
                                 rendered.as_bytes(),
                             ) {
-                                eprintln!("Error writing {}: {err}", safe_out.display());
-                                process::exit(1);
+                                emit_cli_err(err, eff_json);
                             }
                             if eff_fmt == "json" {
                                 println!("{rendered}");
@@ -1084,10 +1066,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             process::exit(2);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, eff_json),
                 }
             }
             CiCommands::Init {
@@ -1108,10 +1087,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
         },

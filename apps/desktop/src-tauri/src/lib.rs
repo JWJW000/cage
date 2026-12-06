@@ -825,8 +825,31 @@ mod tests {
         assert!(build_sandbox_cli_command("strict", "claude", None, &["bad\npath".into()], &[]).is_err());
     }
 
+    static APPROVAL_WORKER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct AtomicRestoreGuard {
+        target: &'static std::sync::atomic::AtomicUsize,
+        prev: usize,
+    }
+    impl AtomicRestoreGuard {
+        fn swap(target: &'static std::sync::atomic::AtomicUsize, val: usize) -> Self {
+            Self {
+                target,
+                prev: target.swap(val, Ordering::SeqCst),
+            }
+        }
+    }
+    impl Drop for AtomicRestoreGuard {
+        fn drop(&mut self) {
+            self.target.store(self.prev, Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn approval_broker_and_socket_listener_roundtrip_allow_deny_timeout_and_replay() {
+        let _worker_lock = APPROVAL_WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use cage_core::approval::{
             generate_request_id, request_interactive_approval_at, send_approval_resolution_at,
         };
@@ -1017,6 +1040,9 @@ mod tests {
 
     #[test]
     fn open_folder_and_approval_broker_enforce_l02_and_i01_hardening() {
+        let _worker_lock = APPROVAL_WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let base = PathBuf::from(format!("/tmp/cg_tauri_m5_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let dir = base.join("proj");
@@ -1191,14 +1217,17 @@ mod tests {
         assert!(clamped.rule_verdict.as_deref().unwrap().chars().count() <= 128);
 
         // Even if hook worker pool is completely saturated, OperatorAdmin socket STILL answers List immediately!
-        let prev_hook = approval_bridge::ACTIVE_HOOK_WORKERS
-            .swap(approval_bridge::MAX_HOOK_WORKERS, Ordering::SeqCst);
-        let listed_under_saturation = cage_core::approval::list_pending_approvals_with_token_at(
-            &admin_sock,
-            Some(tok.as_str()),
-        )
-        .unwrap();
-        approval_bridge::ACTIVE_HOOK_WORKERS.store(prev_hook, Ordering::SeqCst);
+        let listed_under_saturation = {
+            let _sat = AtomicRestoreGuard::swap(
+                &approval_bridge::ACTIVE_HOOK_WORKERS,
+                approval_bridge::MAX_HOOK_WORKERS,
+            );
+            cage_core::approval::list_pending_approvals_with_token_at(
+                &admin_sock,
+                Some(tok.as_str()),
+            )
+            .unwrap()
+        };
         assert!(
             listed_under_saturation.iter().any(|r| r.request_id == "list-req-1"),
             "admin socket must not be starved by hook socket worker saturation"
@@ -1241,6 +1270,9 @@ mod tests {
 
     #[test]
     fn phase8_approval_bridge_clamps_timestamps_rejects_ok_trace_and_masks_ipc_config() {
+        let _worker_lock = APPROVAL_WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let broker = Arc::new(ApprovalBroker::new());
         let now = Utc::now();
         let req = PendingApprovalRequest {
@@ -1393,8 +1425,10 @@ mod tests {
             "forged cross-workspace cwd relay must be rejected"
         );
 
-        let prev_req = approval_bridge::ACTIVE_REQUEST_WORKERS
-            .swap(approval_bridge::MAX_PENDING_REQUEST_WORKERS, Ordering::SeqCst);
+        let _sat = AtomicRestoreGuard::swap(
+            &approval_bridge::ACTIVE_REQUEST_WORKERS,
+            approval_bridge::MAX_PENDING_REQUEST_WORKERS,
+        );
         let req_when_full = ApprovalWireMessage::Request {
             payload: PendingApprovalRequest {
                 request_id: "sat-req-1".into(),
@@ -1419,7 +1453,7 @@ mod tests {
             resp_full.contains("concurrency limit"),
             "Request must be bounded below MAX_HOOK_WORKERS: {resp_full}"
         );
-        approval_bridge::ACTIVE_REQUEST_WORKERS.store(prev_req, Ordering::SeqCst);
+        drop(_sat);
 
         let _ = fs::remove_dir_all(&base);
     }

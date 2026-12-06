@@ -749,3 +749,93 @@ fn phase19_worktrees_block_symlink_parent_discard_preserve_0600_and_disable_filt
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase21_rename_diff_multi_star_include_and_bare_repo_worktree_prune() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_wt_p21_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "t@t.local"]);
+    run_git(&repo, &["config", "user.name", "T"]);
+    fs::write(repo.join("src/old_mod.rs"), "pub fn alpha() -> i32 { 42 }\npub fn beta() -> i32 { 7 }\n").unwrap();
+    fs::write(repo.join("src/extra.rs"), "pub fn extra() {}\n").unwrap();
+    fs::write(repo.join(".worktreeinclude"), "*.env.*\n").unwrap();
+    fs::write(repo.join("app.env.staging"), "PORT=4000\n").unwrap();
+    fs::write(repo.join(".gitignore"), "*.env.*\n").unwrap();
+    run_git(&repo, &["add", "src", ".worktreeinclude", ".gitignore"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+    // Rename + modify another file so batched diff path runs too
+    run_git(&repo, &["mv", "src/old_mod.rs", "src/new_mod.rs"]);
+    fs::write(repo.join("src/extra.rs"), "pub fn extra() { let _ = 1; }\n").unwrap();
+    let diff_rep = inspect_worktree_diff(&repo.display().to_string(), None, false).unwrap();
+    let renamed = diff_rep
+        .files
+        .iter()
+        .find(|f| f.path == "src/new_mod.rs")
+        .expect("renamed file present");
+    assert_eq!(renamed.status, "R");
+    assert!(
+        renamed.patch.contains("rename from src/old_mod.rs")
+            && renamed.patch.contains("rename to src/new_mod.rs"),
+        "rename diff must preserve rename header:\n{}",
+        renamed.patch
+    );
+
+    // Multi-star `.worktreeinclude` (`*.env.*`) copies `app.env.staging`
+    let created = create_agent_worktree(&WorktreeCreateOptions {
+        repo_path: repo.display().to_string(),
+        branch: "feat/p21-multistar".into(),
+        copy_env: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        PathBuf::from(&created.worktree_path).join("app.env.staging").is_file(),
+        "multi-star glob *.env.* must copy app.env.staging"
+    );
+
+    // Bare repo linked worktree: merged status + prune must work without CWD inside target
+    let bare = base.join("bare.git");
+    run_git(&base, &["clone", "--bare", "-q", repo.to_str().unwrap(), bare.to_str().unwrap()]);
+    let wt1 = base.join("bare-wt1");
+    run_git(&bare, &["worktree", "add", "-q", wt1.to_str().unwrap(), "-b", "feat/bare-merged"]);
+    let wt1_canon = fs::canonicalize(&wt1).unwrap();
+    let radar = scan_worktrees_from_inputs(std::slice::from_ref(&wt1_canon), &[], &[], false, Utc::now());
+    let found = radar
+        .repos
+        .iter()
+        .flat_map(|r| r.worktrees.iter())
+        .find(|w| w.path == wt1_canon.display().to_string())
+        .expect("bare linked worktree discovered");
+    assert!(!found.is_main);
+    assert!(found.is_merged, "bare linked worktree at main HEAD must report merged");
+    let pruned = prune_worktree(&wt1_canon.display().to_string(), false, false).unwrap();
+    assert!(pruned.ok);
+    assert!(!wt1_canon.exists(), "pruned bare linked worktree must be removed");
+
+    let _ = fs::remove_dir_all(&base);
+}

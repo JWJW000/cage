@@ -773,3 +773,88 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase21_case_sensitive_flags_and_codex_compaction_reset_cost() {
+        assert_eq!(
+            classify_running_agent("python3", "python3 -q -m aider"),
+            Some(("aider", "Aider"))
+        );
+        assert_eq!(
+            classify_running_agent("python3", "python3 -W ignore -m aider"),
+            Some(("aider", "Aider"))
+        );
+        assert_eq!(
+            classify_running_agent("node", "node -c /usr/local/bin/claude.js"),
+            Some(("claude", "Claude Code"))
+        );
+        assert_eq!(
+            classify_running_agent("node", "node -C development /usr/local/bin/claude.js"),
+            Some(("claude", "Claude Code"))
+        );
+        assert!(classify_running_agent("node", "node -C claude.js /tmp/app.js").is_none());
+
+        let base = std::env::temp_dir().join(format!(
+            "cage_sess_p21_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let codex_dir = base.join(".codex/sessions/2026/12/07");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let now = Utc::now();
+        let t1 = (now - Duration::seconds(20)).to_rfc3339();
+        let t2 = (now - Duration::seconds(10)).to_rfc3339();
+        let rollout = codex_dir.join("rollout-reset.jsonl");
+        fs::write(
+            &rollout,
+            [
+                serde_json::json!({
+                    "timestamp": t1,
+                    "type": "session_meta",
+                    "payload": { "id": "cdx-reset-1", "cwd": "/tmp/reset-proj" }
+                }),
+                serde_json::json!({
+                    "timestamp": t1,
+                    "type": "turn_context",
+                    "payload": { "model": "gpt-5-codex" }
+                }),
+                serde_json::json!({
+                    "timestamp": t1,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": { "total_token_usage": { "input_tokens": 2000, "cached_input_tokens": 500, "output_tokens": 300 } }
+                    }
+                }),
+                serde_json::json!({
+                    "timestamp": t2,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": { "total_token_usage": { "input_tokens": 800, "cached_input_tokens": 200, "output_tokens": 100 } }
+                    }
+                }),
+            ]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let rep = scan_live_sessions_in(&base, now, 60, &[], &[]);
+        let s = rep
+            .sessions
+            .iter()
+            .find(|s| s.id == "codex:cdx-reset-1")
+            .expect("codex session");
+        assert_eq!(s.turns, 2, "compaction reset must count post-reset turn");
+        assert!(s.session_cost_usd > 0.0);
+
+        let _ = fs::remove_dir_all(&base);
+    }

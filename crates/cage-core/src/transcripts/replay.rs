@@ -476,14 +476,14 @@ fn replay_codex_jsonl(
                     }
                     let text =
                         sanitize_turn_text(&parts.join("\n"), redact, anonymize, MAX_TURN_TEXT_CHARS);
-                    if !text.is_empty() {
+                    let turn_role = if role == "user" { "user" } else { "assistant" };
+                    let is_adj_dup = turns
+                        .last()
+                        .is_some_and(|last| last.role == turn_role && last.text == text);
+                    if !text.is_empty() && !is_adj_dup {
                         turns.push(ReplayTurn {
                             turn_index: turns.len() + 1,
-                            role: if role == "user" {
-                                "user".into()
-                            } else {
-                                "assistant".into()
-                            },
+                            role: turn_role.into(),
                             timestamp: ts,
                             model: if role == "user" {
                                 None
@@ -526,6 +526,51 @@ fn replay_codex_jsonl(
                                 cache_waste_hint: None,
                             });
                         }
+                    }
+                }
+            }
+            "event_msg"
+                if matches!(
+                    payload.get("type").and_then(|x| x.as_str()),
+                    Some("user_message" | "agent_message")
+                ) =>
+            {
+                let ptype = payload.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                let role = if ptype == "user_message" {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                if let Some(raw_text) = payload
+                    .get("message")
+                    .or_else(|| payload.get("text"))
+                    .and_then(|x| x.as_str())
+                {
+                    let text = sanitize_turn_text(raw_text, redact, anonymize, MAX_TURN_TEXT_CHARS);
+                    let is_adj_dup = turns
+                        .last()
+                        .is_some_and(|last| last.role == role && last.text == text);
+                    if !text.is_empty() && !is_adj_dup {
+                        turns.push(ReplayTurn {
+                            turn_index: turns.len() + 1,
+                            role: role.into(),
+                            timestamp: ts,
+                            model: if role == "user" {
+                                None
+                            } else {
+                                cur_model.clone()
+                            },
+                            text,
+                            tools_called: Vec::new(),
+                            input_tokens: 0,
+                            cache_read_tokens: 0,
+                            cache_write_tokens: 0,
+                            output_tokens: 0,
+                            turn_cost_usd: 0.0,
+                            cache_waste_tag: None,
+                            cache_waste_usd: 0.0,
+                            cache_waste_hint: None,
+                        });
                     }
                 }
             }

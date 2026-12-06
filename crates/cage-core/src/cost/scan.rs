@@ -570,8 +570,21 @@ where
     let mtime = meta.as_ref().and_then(|m| m.modified().ok());
     let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let extra_meta = extra_sidecar.and_then(|ep| std::fs::metadata(ep).ok());
-    let extra_mtime = extra_meta.as_ref().and_then(|m| m.modified().ok());
-    let extra_len = extra_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let extra_wal_meta = extra_sidecar
+        .filter(|ep| !ep.to_string_lossy().ends_with("-wal"))
+        .and_then(|ep| std::fs::metadata(format!("{}-wal", ep.display())).ok());
+    let extra_mtime = match (
+        extra_meta.as_ref().and_then(|m| m.modified().ok()),
+        extra_wal_meta.as_ref().and_then(|m| m.modified().ok()),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let extra_len = extra_meta
+        .as_ref()
+        .map(|m| m.len())
+        .unwrap_or(0)
+        .saturating_add(extra_wal_meta.as_ref().map(|m| m.len()).unwrap_or(0));
 
     if let Ok(mut guard) = cache.lock() {
         if let Some(entry) = guard.get_mut(p) {

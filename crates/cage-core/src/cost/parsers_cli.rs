@@ -1594,7 +1594,7 @@ pub(super) fn parse_openmausbot_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
 pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -> bool {
     let Some(tables) = run_sqlite_json_checked(
         db_path,
-        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2','session_message','message')",
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session_v2','session','session_message','message')",
     ) else {
         return false;
     };
@@ -1603,6 +1603,96 @@ pub(super) fn parse_opencode_sqlite(db_path: &Path, out: &mut Vec<UsageEvent>) -
         .filter_map(|r| r.get("name").and_then(|v| v.as_str()))
         .collect();
     if !table_names.contains("session_v2") {
+        if !table_names.contains("message") {
+            return true;
+        }
+        let legacy_sql = if table_names.contains("session") {
+            "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, s.directory \
+             FROM message m LEFT JOIN session s ON s.id = m.session_id \
+             WHERE json_extract(m.data, '$.role') = 'assistant'"
+        } else {
+            "SELECT m.id, m.session_id, m.time_created, m.time_updated, m.data, NULL AS directory \
+             FROM message m WHERE json_extract(m.data, '$.role') = 'assistant'"
+        };
+        let Some(rows) = run_sqlite_json_checked(db_path, legacy_sql) else {
+            return false;
+        };
+        for row in rows {
+            let Some(data_str) = row.get("data").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Ok(obj) = serde_json::from_str::<Value>(data_str) else {
+                continue;
+            };
+            let Some(tokens) = obj.get("tokens").and_then(|v| v.as_object()) else {
+                continue;
+            };
+            let input_tokens = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
+            let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
+            let cache = tokens.get("cache").and_then(|v| v.as_object());
+            let cache_read = cache
+                .and_then(|c| c.get("read"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let cache_write = cache
+                .and_then(|c| c.get("write"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            if input_tokens == 0 && output == 0 && cache_read == 0 && cache_write == 0 {
+                continue;
+            }
+            let (model, raw_model) = obj
+                .get("modelID")
+                .or_else(|| obj.get("model"))
+                .and_then(|v| v.as_str())
+                .map(split_model_names)
+                .unwrap_or_else(|| ("unknown".into(), None));
+            let session_id = row
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| obj.get("sessionID").and_then(|v| v.as_str()))
+                .unwrap_or("opencode-session")
+                .to_string();
+            let project = row
+                .get("directory")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    obj.get("path")
+                        .and_then(|p| p.get("cwd").or_else(|| p.get("root")))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                })
+                .map(short_project_name)
+                .unwrap_or_else(|| "OpenCode".into());
+            let ts_val = obj
+                .get("time")
+                .and_then(|t| t.get("completed").or_else(|| t.get("created")))
+                .or_else(|| row.get("time_updated"))
+                .or_else(|| row.get("time_created"));
+            let timestamp = parse_any_timestamp_utc(ts_val, db_path);
+            let date = timestamp.with_timezone(&Local).date_naive();
+            let dedup_id = row
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("opencode:{s}"));
+            out.push(UsageEvent {
+                session_id,
+                source: "OpenCode".to_string(),
+                model,
+                raw_model,
+                project,
+                timestamp,
+                date,
+                input_tokens,
+                cache_write_tokens: cache_write,
+                cache_read_tokens: cache_read,
+                output_tokens: output,
+                dedup_id,
+            });
+        }
         return true;
     }
     let msg_count_expr = if table_names.contains("session_message") {

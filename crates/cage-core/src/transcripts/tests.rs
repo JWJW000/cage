@@ -744,3 +744,64 @@ fn phase19_codex_replay_downward_reset_and_early_token_count() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase21_codex_event_msg_search_replay_and_adjacent_dedup() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_tr_p21_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let codex_dir = home.join(".codex/sessions/2026/12/07");
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    let lines = [
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:00Z",
+            "type": "session_meta",
+            "payload": { "id": "cdx-evmsg-1", "cwd": "/tmp/evmsg-repo" }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:01Z",
+            "type": "event_msg",
+            "payload": { "type": "user_message", "message": "Investigate quantum_flux_needle failure" }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:02Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{ "text": "Investigate quantum_flux_needle failure" }]
+            }
+        }),
+        serde_json::json!({
+            "timestamp": "2026-12-07T10:00:03Z",
+            "type": "event_msg",
+            "payload": { "type": "agent_message", "text": "Fixed quantum_flux_needle root cause" }
+        }),
+    ];
+    fs::write(
+        codex_dir.join("rollout-evmsg.jsonl"),
+        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let search = search_session_transcripts_in(&home, "quantum_flux_needle", Some("codex"), None, None, 10);
+    assert_eq!(search.hits.len(), 1, "event_msg rollout must be searchable");
+    assert_eq!(search.hits[0].matched_turns, 2, "adjacent duplicate user_message/response_item must dedup");
+
+    let replay = replay_session_transcript_in(&home, &CageConfig::default(), "codex:cdx-evmsg-1", true, false, 50)
+        .expect("replay succeeds");
+    assert_eq!(replay.turns.len(), 2, "replay must include event_msg turns and dedup adjacent duplicate");
+    assert_eq!(replay.turns[0].role, "user");
+    assert_eq!(replay.turns[1].role, "assistant");
+    assert!(replay.turns[1].text.contains("Fixed quantum_flux_needle"));
+
+    let _ = fs::remove_dir_all(&base);
+}

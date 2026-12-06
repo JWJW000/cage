@@ -67,6 +67,7 @@ fn ensure_git_info_exclude(common_dir: &Path, entries: &[&str]) -> Result<()> {
     } else {
         fs::create_dir(&info_dir)?;
     }
+    let _lock = crate::system::AdvisoryFileLock::acquire_exclusive(&info_dir.join(".exclude.lock"))?;
     let exclude_path = info_dir.join("exclude");
     let mut existing = match fs::symlink_metadata(&exclude_path) {
         Ok(m) => {
@@ -104,15 +105,39 @@ fn ensure_git_info_exclude(common_dir: &Path, entries: &[&str]) -> Result<()> {
     }
     if changed {
         use std::io::Write;
+        static EXCLUDE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = EXCLUDE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = info_dir.join(format!(".exclude.cage.{}.{seq}.tmp", std::process::id()));
         let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.mode(0o644).custom_flags(libc::O_NOFOLLOW);
         }
-        let mut f = opts.open(&exclude_path)?;
-        f.write_all(existing.as_bytes())?;
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(existing.as_bytes())?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CageError::Io(e));
+        }
+        if let Ok(m) = fs::symlink_metadata(&exclude_path) {
+            if m.file_type().is_symlink() || !m.is_file() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝写入符号链接形态的 Git exclude 文件：{}",
+                    exclude_path.display()
+                )));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, &exclude_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(CageError::Io(e));
+        }
     }
     Ok(())
 }
@@ -159,11 +184,11 @@ fn collect_worktreeinclude_candidates(main_repo: &Path) -> Vec<String> {
         };
         for entry in rd.flatten() {
             let fname = entry.file_name().to_string_lossy().to_string();
-            let matches = if let Some((prefix, suffix)) = file_pat.split_once('*') {
-                fname.starts_with(prefix) && fname.ends_with(suffix)
-            } else {
-                fname == file_pat
-            };
+            let matches = crate::glob::glob_match_flat(
+                &file_pat,
+                &fname,
+                crate::glob::GlobOptions::EXACT_STAR_ONLY,
+            );
             if matches {
                 let rel = if dir_rel.as_os_str().is_empty() {
                     fname

@@ -278,12 +278,12 @@ pub fn inspect_worktree_diff(
         "(unborn)".to_string()
     };
 
-    let mut tracked_entries: Vec<(String, String)> = Vec::new();
+    let mut tracked_entries: Vec<(String, String, Option<String>)> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
 
     fn parse_diff_name_status_z(
         stdout: &[u8],
-        tracked_entries: &mut Vec<(String, String)>,
+        tracked_entries: &mut Vec<(String, String, Option<String>)>,
         seen_paths: &mut HashSet<String>,
     ) {
         let mut iter = stdout.split(|&b| b == 0);
@@ -300,20 +300,26 @@ pub fn inspect_worktree_diff(
                 _ => "M",
             }
             .to_string();
-            let path = if st_char == 'R' || st_char == 'C' {
-                let _old = iter.next();
+            let (old_path, path) = if st_char == 'R' || st_char == 'C' {
+                let Some(old_bytes) = iter.next() else {
+                    break;
+                };
                 let Some(new_bytes) = iter.next() else {
                     break;
                 };
-                String::from_utf8_lossy(new_bytes).into_owned()
+                let old_s = String::from_utf8_lossy(old_bytes).into_owned();
+                (
+                    (!old_s.is_empty()).then_some(old_s),
+                    String::from_utf8_lossy(new_bytes).into_owned(),
+                )
             } else {
                 let Some(p_bytes) = iter.next() else {
                     break;
                 };
-                String::from_utf8_lossy(p_bytes).into_owned()
+                (None, String::from_utf8_lossy(p_bytes).into_owned())
             };
             if !path.is_empty() && seen_paths.insert(path.clone()) {
-                tracked_entries.push((status, path));
+                tracked_entries.push((status, path, old_path));
             }
         }
     }
@@ -373,7 +379,7 @@ pub fn inspect_worktree_diff(
         }
     }
 
-    let changed_paths: Vec<String> = tracked_entries.iter().map(|(_, p)| p.clone()).collect();
+    let changed_paths: Vec<String> = tracked_entries.iter().map(|(_, p, _)| p.clone()).collect();
     let total_files = tracked_entries.len() + untracked_files.len();
 
     let mut files: Vec<WorktreeDiffFile> = Vec::new();
@@ -384,7 +390,11 @@ pub fn inspect_worktree_diff(
 
     const MAX_PER_FILE_DIFF_STDOUT: usize = MAX_DIFF_FILE_BYTES * 4;
     const MAX_BATCH_DIFF_STDOUT: usize = MAX_DIFF_TOTAL_BYTES * 4;
-    let run_file_diff = |extra_args: &[&str], rel_path: &str, label: &str| -> Result<(String, bool)> {
+    let run_file_diff = |extra_args: &[&str],
+                         rel_path: &str,
+                         old_path: Option<&str>,
+                         label: &str|
+     -> Result<(String, bool)> {
         let mut cmd = git_safe_worktree_cmd(&wt_canon)?;
         cmd.args([
             "-c",
@@ -398,13 +408,17 @@ pub fn inspect_worktree_diff(
             "-M",
         ]);
         cmd.args(extra_args);
-        cmd.args(["--", rel_path]);
+        cmd.arg("--");
+        if let Some(old_p) = old_path {
+            cmd.arg(old_p);
+        }
+        cmd.arg(rel_path);
         let (bytes, capped) =
             crate::system::run_cmd_stdout_capped(&mut cmd, MAX_PER_FILE_DIFF_STDOUT, label)?;
         Ok((String::from_utf8_lossy(&bytes).into_owned(), capped))
     };
 
-    let target_tracked: Vec<(String, String)> =
+    let target_tracked: Vec<(String, String, Option<String>)> =
         tracked_entries.into_iter().take(MAX_DIFF_FILES).collect();
 
     let (mut batched_patches, batch_truncated, batch_last_path) =
@@ -423,8 +437,16 @@ pub fn inspect_worktree_diff(
                 eff_base.as_str(),
                 "--",
             ]);
-            for (_, rp) in &target_tracked {
-                cmd.arg(rp);
+            let mut batch_spec_seen: HashSet<&str> = HashSet::new();
+            for (_, rp, old_p) in &target_tracked {
+                if let Some(op) = old_p.as_deref() {
+                    if batch_spec_seen.insert(op) {
+                        cmd.arg(op);
+                    }
+                }
+                if batch_spec_seen.insert(rp.as_str()) {
+                    cmd.arg(rp);
+                }
             }
             match crate::system::run_cmd_stdout_capped(&mut cmd, MAX_BATCH_DIFF_STDOUT, "git diff") {
                 Ok((bytes, capped)) => {
@@ -437,7 +459,7 @@ pub fn inspect_worktree_diff(
             (HashMap::new(), false, None)
         };
 
-    for (status, rel_path) in target_tracked {
+    for (status, rel_path, old_path) in target_tracked {
         if total_bytes >= MAX_DIFF_TOTAL_BYTES {
             truncated_total = true;
             break;
@@ -449,10 +471,11 @@ pub fn inspect_worktree_diff(
         {
             (chunk, false)
         } else if validated_base.is_some() || has_head {
-            run_file_diff(&[eff_base.as_str()], &rel_path, "git diff")?
+            run_file_diff(&[eff_base.as_str()], &rel_path, old_path.as_deref(), "git diff")?
         } else {
-            let (mut combined, c1) = run_file_diff(&["--cached"], &rel_path, "git diff --cached")?;
-            let (wt_patch, c2) = run_file_diff(&[], &rel_path, "git diff")?;
+            let (mut combined, c1) =
+                run_file_diff(&["--cached"], &rel_path, old_path.as_deref(), "git diff --cached")?;
+            let (wt_patch, c2) = run_file_diff(&[], &rel_path, old_path.as_deref(), "git diff")?;
             combined.push_str(&wt_patch);
             (combined, c1 || c2)
         };

@@ -80,6 +80,7 @@ fn search_single_jsonl_file(
     let mut score = 0u32;
     let mut best_snippet = String::new();
     let mut best_line_score = 0u32;
+    let mut last_matched_clean = String::new();
 
     let mut line_buf = Vec::new();
     let mut lc_buf: Vec<u8> = Vec::new();
@@ -168,11 +169,28 @@ fn search_single_jsonl_file(
                 buf.push(args.to_string());
             }
             buf.join("\n")
+        } else if v.get("type").and_then(|x| x.as_str()) == Some("event_msg") {
+            let p = v.get("payload").unwrap_or(&Value::Null);
+            if matches!(
+                p.get("type").and_then(|x| x.as_str()),
+                Some("user_message" | "agent_message")
+            ) {
+                p.get("message")
+                    .or_else(|| p.get("text"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                continue;
+            }
         } else {
             continue;
         };
 
         let cleaned = redact_secrets_in_text(&strip_injected_xml_blocks(&text));
+        if !cleaned.is_empty() && cleaned == last_matched_clean {
+            continue;
+        }
         let lc_clean = cleaned.to_ascii_lowercase();
         let hit_terms = terms
             .iter()
@@ -181,6 +199,7 @@ fn search_single_jsonl_file(
         if hit_terms == 0 {
             continue;
         }
+        last_matched_clean = cleaned.clone();
         matched_turns += 1;
         let line_score = hit_terms * 10 + if hit_terms as usize == terms.len() { 25 } else { 0 };
         score = score.saturating_add(line_score);

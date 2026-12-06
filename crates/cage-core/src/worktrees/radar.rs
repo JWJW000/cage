@@ -111,6 +111,14 @@ fn inspect_single_repo_worktrees(
     let main_on_default = default_branch
         .as_deref()
         .is_some_and(|b| porcelain[0].branch == b);
+    let wt_is_main_flags: Vec<bool> = porcelain
+        .iter()
+        .map(|wt| {
+            fs::symlink_metadata(wt.path.join(".git"))
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+        })
+        .collect();
 
     let mut per_wt_data: Vec<(Vec<String>, bool, Option<i64>, u64)> = if porcelain.len() == 1 {
         let wt = &porcelain[0];
@@ -118,13 +126,21 @@ fn inspect_single_repo_worktrees(
             vec![(Vec::new(), false, None, 0u64)]
         } else {
             let dirty = collect_dirty_files(&wt.path);
+            let merged = if wt_is_main_flags[0] {
+                false
+            } else {
+                default_branch
+                    .as_deref()
+                    .map(|b| is_head_merged_into(&wt.path, b))
+                    .unwrap_or(false)
+            };
             let last_ts = last_commit_epoch(&wt.path);
             let bloat = if include_bloat {
                 measure_worktree_bloat_bytes(&wt.path)
             } else {
                 0
             };
-            vec![(dirty, false, last_ts, bloat)]
+            vec![(dirty, merged, last_ts, bloat)]
         }
     } else {
         std::thread::scope(|s| {
@@ -133,13 +149,14 @@ fn inspect_single_repo_worktrees(
                 .enumerate()
                 .map(|(idx, wt)| {
                     let def_br = default_branch.as_deref();
+                    let wt_is_main = wt_is_main_flags[idx];
                     let shares_main_head = idx > 0 && !main_head.is_empty() && wt.head == main_head;
                     s.spawn(move || {
                         if !wt.path.is_dir() {
                             return (Vec::new(), false, None, 0u64);
                         }
                         let dirty = collect_dirty_files(&wt.path);
-                        let merged = if idx == 0 {
+                        let merged = if wt_is_main {
                             false
                         } else if shares_main_head && main_on_default {
                             true
@@ -184,9 +201,7 @@ fn inspect_single_repo_worktrees(
     for (idx, (wt, (dirty_files, is_merged, last_ts, bloat_bytes))) in
         porcelain.iter().zip(per_wt_data).enumerate()
     {
-        let is_main = fs::symlink_metadata(wt.path.join(".git"))
-            .map(|m| !m.file_type().is_symlink() && m.is_dir())
-            .unwrap_or(false);
+        let is_main = wt_is_main_flags[idx];
         let name = wt
             .path
             .file_name()
@@ -592,7 +607,7 @@ pub fn prune_worktree(
             repo.worktrees
                 .iter()
                 .find(|w| w.path == target_str || w.path == raw_str)
-                .map(|w| (repo.main_worktree_path.clone(), w.clone()))
+                .map(|w| (repo.main_worktree_path.clone(), repo.common_dir.clone(), w.clone()))
         })
     };
 
@@ -626,7 +641,7 @@ pub fn prune_worktree(
         find_in_report(&report)
     });
 
-    let Some((main_path, wt)) = found else {
+    let Some((main_path, common_dir, wt)) = found else {
         return Err(CageError::NotFound(if !target_exists {
             format!("工作区路径不存在且未登记为可清理的 Git Worktree：{target_str}")
         } else {
@@ -656,8 +671,19 @@ pub fn prune_worktree(
         });
     }
 
+    let git_exec_dir = if main_path == target_str || main_path == raw_str || !Path::new(&main_path).is_dir() {
+        let cd = PathBuf::from(&common_dir);
+        if cd.is_dir() {
+            cd
+        } else {
+            PathBuf::from(&main_path)
+        }
+    } else {
+        PathBuf::from(&main_path)
+    };
+
     if !target_exists || wt.is_prunable {
-        let prune_out = git_safe_cmd(Path::new(&main_path))
+        let prune_out = git_safe_cmd(&git_exec_dir)
             .args(["worktree", "prune"])
             .output()?;
         if !prune_out.status.success() {
@@ -681,14 +707,14 @@ pub fn prune_worktree(
     args.push("--");
     args.push(&target_str);
 
-    let out = git_safe_cmd(Path::new(&main_path)).args(&args).output()?;
+    let out = git_safe_cmd(&git_exec_dir).args(&args).output()?;
     if !out.status.success() {
         return Err(CageError::Command(format!(
             "移除 worktree 失败：{}",
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    let _ = git_safe_cmd(Path::new(&main_path))
+    let _ = git_safe_cmd(&git_exec_dir)
         .args(["worktree", "prune"])
         .output();
 

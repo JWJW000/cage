@@ -244,19 +244,8 @@ pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
         return None;
     }
 
-    let top_out = git_safe_cmd(&dir_canon)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()?;
-    if !top_out.status.success() {
-        return None;
-    }
-    let top_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
-    if top_raw.is_empty() {
-        return None;
-    }
-    let top_canon = fs::canonicalize(PathBuf::from(top_raw)).ok()?;
-    if top_canon == dir_canon {
+    let top_canon = crate::system::resolve_git_toplevel(&dir_canon)?;
+    if top_canon == dir_canon || !dir_canon.starts_with(&top_canon) {
         return None;
     }
     git_common_dir(&top_canon)
@@ -434,15 +423,14 @@ pub(super) fn detect_default_branch_fast(common_dir: &Path, main_dir: &Path) -> 
         }
     }
     let packed_refs = common_dir.join("packed-refs");
-    if let Ok(meta) = fs::metadata(&packed_refs) {
-        if meta.is_file() && meta.len() <= 512 * 1024 {
-            if let Ok(text) = fs::read_to_string(&packed_refs) {
-                for cand in ["main", "master"] {
-                    let suffix = format!(" refs/heads/{cand}");
-                    if text.lines().any(|l| !l.starts_with('#') && l.trim_end().ends_with(&suffix)) {
-                        return Some(cand.into());
-                    }
-                }
+    if let Some(text) = crate::system::read_file_capped_nofollow(&packed_refs, 512 * 1024) {
+        for cand in ["main", "master"] {
+            let suffix = format!(" refs/heads/{cand}");
+            if text
+                .lines()
+                .any(|l| !l.starts_with('#') && l.trim_end().ends_with(&suffix))
+            {
+                return Some(cand.into());
             }
         }
     }

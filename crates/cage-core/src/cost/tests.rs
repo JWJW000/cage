@@ -1449,3 +1449,50 @@ fn phase19_claude_fork_dedup_codex_reset_opencode_schema_and_ide_cached_input() 
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase21_opencode_legacy_session_message_sqlite_fallback() {
+    if parsers_cli::find_sqlite3_bin().is_none() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!(
+        "cage_cost_p21_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let db = base.join("opencode_legacy.db");
+    let now_ms = Utc::now().timestamp_millis();
+    let data_json = serde_json::json!({
+        "role": "assistant",
+        "modelID": "claude-sonnet-4-5",
+        "tokens": { "input": 1200, "output": 350, "cache": { "read": 400, "write": 50 } },
+        "time": { "created": now_ms, "completed": now_ms }
+    })
+    .to_string()
+    .replace('\'', "''");
+    exec_sqlite(
+        &db,
+        &format!(
+            "CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT); \
+             CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT); \
+             INSERT INTO session VALUES ('oc-leg-1', '/work/legacy-app'); \
+             INSERT INTO message VALUES ('m1', 'oc-leg-1', {now_ms}, {now_ms}, '{data_json}');"
+        ),
+    );
+    let mut evs = Vec::new();
+    assert!(parsers_cli::parse_opencode_sqlite(&db, &mut evs));
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].source, "OpenCode");
+    assert_eq!(evs[0].project, "legacy-app");
+    assert_eq!(evs[0].input_tokens, 1200);
+    assert_eq!(evs[0].output_tokens, 350);
+    assert_eq!(evs[0].cache_read_tokens, 400);
+    assert_eq!(evs[0].cache_write_tokens, 50);
+
+    let _ = std::fs::remove_dir_all(&base);
+}

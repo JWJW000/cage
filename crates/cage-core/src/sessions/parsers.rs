@@ -562,7 +562,11 @@ pub(super) fn parse_codex_session_file(
     let mut first_ts: Option<DateTime<Utc>> = None;
     let mut last_ts: Option<DateTime<Utc>> = None;
     let mut turns: u32 = 0;
-    let mut last_total_tokens_seen: u64 = 0;
+    let mut prev_total_inp: u64 = 0;
+    let mut prev_total_cr: u64 = 0;
+    let mut prev_total_out: u64 = 0;
+    let mut cum_input_denom: u64 = 0;
+    let mut cum_cache_read: u64 = 0;
     let mut context_tokens: u64 = 0;
     let mut context_limit: Option<u64> = None;
     let mut awaiting_tool_output = false;
@@ -669,32 +673,45 @@ pub(super) fn parse_codex_session_file(
                                     .and_then(|x| x.as_u64())
                                     .unwrap_or(0);
                                 let out = tu.get("output_tokens").and_then(|x| x.as_u64()).unwrap_or(0);
-                                let tot_tok = tu
-                                    .get("total_tokens")
-                                    .and_then(|x| x.as_u64())
-                                    .unwrap_or_else(|| inp.saturating_add(out));
-                                if tot_tok > last_total_tokens_seen {
-                                    last_total_tokens_seen = tot_tok;
+                                if inp < prev_total_inp || out < prev_total_out {
+                                    prev_total_inp = 0;
+                                    prev_total_cr = 0;
+                                    prev_total_out = 0;
+                                }
+                                let d_inp = inp.saturating_sub(prev_total_inp);
+                                let d_cr = cr.saturating_sub(prev_total_cr);
+                                let d_out = out.saturating_sub(prev_total_out);
+                                if d_inp > 0 || d_cr > 0 || d_out > 0 {
+                                    prev_total_inp = inp;
+                                    prev_total_cr = cr;
+                                    prev_total_out = out;
                                     turns = turns.saturating_add(1);
-                                }
-                                let (uncached, input_denom) = if inp >= cr {
-                                    (inp - cr, inp)
-                                } else {
-                                    (inp, inp.saturating_add(cr))
-                                };
-                                let rates = lookup_model_rates_with_config(
-                                    model.as_deref().unwrap_or("gpt-5-codex"),
-                                    cfg,
-                                );
-                                let usd = (uncached as f64 * rates.input
-                                    + cr as f64 * if cfg.disable_cache_discount { rates.input } else { rates.cache_read }
-                                    + out as f64 * rates.output)
-                                    / 1_000_000.0;
-                                if usd > session_cost_usd {
-                                    session_cost_usd = usd;
-                                }
-                                if let Some(pct) = cr.saturating_mul(100).checked_div(input_denom) {
-                                    cache_hit_pct = pct.min(100) as u8;
+                                    let (uncached, input_denom) = if d_inp >= d_cr {
+                                        (d_inp - d_cr, d_inp)
+                                    } else {
+                                        (d_inp, d_inp.saturating_add(d_cr))
+                                    };
+                                    let rates = lookup_model_rates_with_config(
+                                        model.as_deref().unwrap_or("gpt-5-codex"),
+                                        cfg,
+                                    );
+                                    let delta_usd = (uncached as f64 * rates.input
+                                        + d_cr as f64
+                                            * if cfg.disable_cache_discount {
+                                                rates.input
+                                            } else {
+                                                rates.cache_read
+                                            }
+                                        + d_out as f64 * rates.output)
+                                        / 1_000_000.0;
+                                    session_cost_usd += delta_usd;
+                                    cum_input_denom = cum_input_denom.saturating_add(input_denom);
+                                    cum_cache_read = cum_cache_read.saturating_add(d_cr);
+                                    if let Some(pct) =
+                                        cum_cache_read.saturating_mul(100).checked_div(cum_input_denom)
+                                    {
+                                        cache_hit_pct = pct.min(100) as u8;
+                                    }
                                 }
                             }
                         }

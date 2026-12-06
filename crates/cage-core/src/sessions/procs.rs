@@ -12,7 +12,7 @@ fn basename(tok: &str) -> &str {
 }
 
 fn direct_agent_from_name(base: &str) -> Option<(&'static str, &'static str)> {
-    match base {
+    match base.to_ascii_lowercase().as_str() {
         "claude" => Some(("claude", "Claude Code")),
         "codex" => Some(("codex", "Codex CLI")),
         "opencode" => Some(("opencode", "OpenCode")),
@@ -26,6 +26,8 @@ fn match_agent_entrypoint(tok: &str) -> Option<(&'static str, &'static str)> {
     if tok.is_empty() {
         return None;
     }
+    let lower = tok.to_ascii_lowercase();
+    let tok = lower.as_str();
     for (pkg, agent) in [
         ("@anthropic-ai/claude-code", ("claude", "Claude Code")),
         ("@openai/codex", ("codex", "Codex CLI")),
@@ -65,7 +67,7 @@ fn unwrap_env_args(args: &[String]) -> Option<(&str, &str, &[String])> {
             i += 1;
             break;
         }
-        if matches!(tok, "-u" | "--unset" | "-p" | "-c" | "--chdir" | "-a" | "--argv0") {
+        if matches!(tok, "-u" | "--unset" | "-P" | "-C" | "--chdir" | "-a" | "--argv0") {
             i += 2;
             continue;
         }
@@ -91,31 +93,35 @@ fn is_python_aider_args(args: &[String]) -> bool {
             return false;
         }
         if tok == "-m" {
-            return args
-                .get(i + 1)
-                .is_some_and(|m| m == "aider" || m.starts_with("aider."));
+            return args.get(i + 1).is_some_and(|m| {
+                let ml = m.to_ascii_lowercase();
+                ml == "aider" || ml.starts_with("aider.")
+            });
         }
         if let Some(mod_name) = tok.strip_prefix("-m") {
-            return mod_name == "aider" || mod_name.starts_with("aider.");
+            let ml = mod_name.to_ascii_lowercase();
+            return ml == "aider" || ml.starts_with("aider.");
         }
-        if matches!(tok, "-w" | "-x" | "-q" | "--check-hash-based-pycs") {
+        if matches!(tok, "-W" | "-X" | "-Q" | "--check-hash-based-pycs") {
             i += 2;
             continue;
         }
         if tok.starts_with('-') {
             if !tok.starts_with("--")
-                && !tok.starts_with("-w")
-                && !tok.starts_with("-x")
+                && !tok.starts_with("-W")
+                && !tok.starts_with("-X")
+                && !tok.starts_with("-Q")
                 && tok.ends_with('m')
             {
-                return args
-                    .get(i + 1)
-                    .is_some_and(|m| m == "aider" || m.starts_with("aider."));
+                return args.get(i + 1).is_some_and(|m| {
+                    let ml = m.to_ascii_lowercase();
+                    ml == "aider" || ml.starts_with("aider.")
+                });
             }
             i += 1;
             continue;
         }
-        return basename(tok) == "aider";
+        return basename(tok).eq_ignore_ascii_case("aider");
     }
     false
 }
@@ -198,7 +204,7 @@ fn classify_node_style(args: &[String]) -> Option<(&'static str, &'static str)> 
         "--import",
         "--loader",
         "--experimental-loader",
-        "-c",
+        "-C",
         "--conditions",
         "--env-file",
         "--env-file-if-exists",
@@ -221,7 +227,7 @@ fn classify_node_style(args: &[String]) -> Option<(&'static str, &'static str)> 
 fn classify_pkg_manager(mgr: &str, args: &[String]) -> Option<(&'static str, &'static str)> {
     const VALUE_FLAGS: &[&str] = &[
         "--prefix",
-        "-c",
+        "-C",
         "--dir",
         "--cwd",
         "--userconfig",
@@ -229,7 +235,8 @@ fn classify_pkg_manager(mgr: &str, args: &[String]) -> Option<(&'static str, &'s
         "-w",
     ];
     let (tok, rest) = first_positional_arg(args, VALUE_FLAGS, &[], false)?;
-    match (mgr, tok) {
+    let tok_lc = tok.to_ascii_lowercase();
+    match (mgr, tok_lc.as_str()) {
         ("npm", "exec" | "x") | ("pnpm", "dlx" | "exec") | ("yarn", "dlx" | "exec") => {
             classify_npx_style(rest)
         }
@@ -240,7 +247,7 @@ fn classify_pkg_manager(mgr: &str, args: &[String]) -> Option<(&'static str, &'s
 fn classify_bun(args: &[String]) -> Option<(&'static str, &'static str)> {
     const VALUE_FLAGS: &[&str] = &["-r", "--preload", "--cwd", "--config", "-c", "--env-file"];
     let (tok, rest) = first_positional_arg(args, VALUE_FLAGS, &["-e", "--eval", "-p", "--print"], true)?;
-    match tok {
+    match tok.to_ascii_lowercase().as_str() {
         "x" => classify_npx_style(rest),
         "run" => classify_node_style(rest),
         "install" | "i" | "add" | "remove" | "rm" | "update" | "upgrade" | "pm" | "link"
@@ -251,7 +258,7 @@ fn classify_bun(args: &[String]) -> Option<(&'static str, &'static str)> {
 
 fn classify_deno(args: &[String]) -> Option<(&'static str, &'static str)> {
     let (tok, rest) = first_positional_arg(args, &[], &[], false)?;
-    if tok == "run" {
+    if tok.eq_ignore_ascii_case("run") {
         classify_node_style(rest)
     } else {
         None
@@ -313,7 +320,7 @@ pub(crate) fn classify_running_agent_argv(
         }
     }
 
-    let tokens: Vec<String> = argv.iter().map(|s| s.trim().to_ascii_lowercase()).collect();
+    let tokens: Vec<String> = argv.iter().map(|s| s.trim().to_string()).collect();
     let arg0_base = Path::new(&arg0_lower)
         .file_name()
         .and_then(|s| s.to_str())
@@ -342,11 +349,11 @@ pub(crate) fn classify_running_agent_argv(
     }
 
     let mut runner_base = if is_js_or_script_runner(arg0_base) || arg0_base.starts_with("python") {
-        arg0_base
+        arg0_base.to_string()
     } else if is_js_or_script_runner(exe_base) || exe_base.starts_with("python") {
-        exe_base
+        exe_base.to_string()
     } else {
-        arg0_base
+        arg0_base.to_string()
     };
     let mut raw_cmd = tokens[0].as_str();
     let mut args = &tokens[1..];
@@ -356,21 +363,23 @@ pub(crate) fn classify_running_agent_argv(
             break;
         }
         let (next_base, next_raw, next_args) = unwrap_env_args(args)?;
-        runner_base = next_base;
+        runner_base = next_base.to_ascii_lowercase();
         raw_cmd = next_raw;
         args = next_args;
     }
 
-    if let Some(agent) = direct_agent_from_name(runner_base).or_else(|| match_agent_entrypoint(raw_cmd)) {
+    if let Some(agent) =
+        direct_agent_from_name(&runner_base).or_else(|| match_agent_entrypoint(raw_cmd))
+    {
         return Some(agent);
     }
     if runner_base.starts_with("python") {
         return is_python_aider_args(args).then_some(("aider", "Aider"));
     }
-    match runner_base {
+    match runner_base.as_str() {
         "node" | "nodejs" => classify_node_style(args),
         "npx" | "pnpx" | "bunx" => classify_npx_style(args),
-        "npm" | "pnpm" | "yarn" => classify_pkg_manager(runner_base, args),
+        "npm" | "pnpm" | "yarn" => classify_pkg_manager(&runner_base, args),
         "bun" => classify_bun(args),
         "deno" => classify_deno(args),
         _ => None,

@@ -1,14 +1,14 @@
 use super::parsers_cli::{
     bytes_as_cow_str, bytes_contains, normalize_non_cached_input, open_cost_file_nofollow,
     parse_any_timestamp_utc, read_bounded_line, read_bounded_line_bytes,
-    read_cost_file_capped_nofollow, run_sqlite_json, run_sqlite_json_checked, split_model_names,
+    read_cost_file_capped_nofollow, run_sqlite_json_checked, split_model_names,
     FlexibleTimestamp,
     LenientStr, LenientU64, LocalDateCache, MAX_COST_JSON_BYTES, MAX_COST_LINE_BYTES,
 };
 use super::pricing::{file_mtime_utc, parse_timestamp_utc, short_project_name};
 use super::scan::{
-    confined_cost_dir, confined_cost_sqlite_db, maybe_cached_parse_file, CachedJsonlFile,
-    CostScanPaths,
+    confined_cost_dir, confined_cost_sqlite_db, maybe_cached_parse_file,
+    maybe_cached_parse_file_checked, CachedJsonlFile, CostScanPaths,
 };
 use super::UsageEvent;
 use chrono::{DateTime, Local, Utc};
@@ -535,53 +535,58 @@ pub(super) fn parse_antigravity(
 ) {
     let mut ag_meta: HashMap<String, AntigravityConvMeta> = HashMap::new();
     let mut ag_db_sidecar: Option<PathBuf> = None;
+    let mut ag_db_ok = true;
 
     if let Some(db_path) = scan.antigravity_db.as_deref() {
         if let Some(canon_db) = confined_cost_sqlite_db(scan, db_path) {
             *files_scanned += 1;
             let sql = "SELECT conversation_id, last_modified_time, workspace_uris, agent_name, project_id FROM conversation_summaries";
-            for row in run_sqlite_json(&canon_db, sql) {
-                let Some(cid) = row
-                    .get("conversation_id")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                else {
-                    continue;
-                };
-                let project = row
-                    .get("workspace_uris")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| {
-                        serde_json::from_str::<Vec<String>>(s)
-                            .ok()
-                            .and_then(|arr| arr.into_iter().next())
-                            .or_else(|| Some(s.to_string()))
-                    })
-                    .and_then(|uri| strip_file_uri_project(&uri))
-                    .or_else(|| {
-                        row.get("project_id")
-                            .and_then(|v| v.as_str())
-                            .filter(|s| !s.is_empty())
-                            .map(|s| s.to_string())
-                    });
-                let timestamp = row
-                    .get("last_modified_time")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| parse_timestamp_utc(Some(s)));
-                let model_hint = row
-                    .get("agent_name")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| looks_like_model_name(s))
-                    .map(|s| s.trim().to_string());
+            if let Some(rows) = run_sqlite_json_checked(&canon_db, sql) {
+                for row in rows {
+                    let Some(cid) = row
+                        .get("conversation_id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let project = row
+                        .get("workspace_uris")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| {
+                            serde_json::from_str::<Vec<String>>(s)
+                                .ok()
+                                .and_then(|arr| arr.into_iter().next())
+                                .or_else(|| Some(s.to_string()))
+                        })
+                        .and_then(|uri| strip_file_uri_project(&uri))
+                        .or_else(|| {
+                            row.get("project_id")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                        });
+                    let timestamp = row
+                        .get("last_modified_time")
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| parse_timestamp_utc(Some(s)));
+                    let model_hint = row
+                        .get("agent_name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| looks_like_model_name(s))
+                        .map(|s| s.trim().to_string());
 
-                ag_meta.insert(
-                    cid.to_string(),
-                    AntigravityConvMeta {
-                        project,
-                        timestamp,
-                        model_hint,
-                    },
-                );
+                    ag_meta.insert(
+                        cid.to_string(),
+                        AntigravityConvMeta {
+                            project,
+                            timestamp,
+                            model_hint,
+                        },
+                    );
+                }
+            } else {
+                ag_db_ok = false;
             }
             ag_db_sidecar = Some(canon_db);
         }
@@ -595,7 +600,7 @@ pub(super) fn parse_antigravity(
                          ag_sidecar: Option<&Path>,
                          seen_keys: &mut HashSet<String>,
                          out: &mut Vec<UsageEvent>| {
-        let parsed = maybe_cached_parse_file(cache, use_cache, canon_p, ag_sidecar, |cp, local_out| {
+        let parsed = maybe_cached_parse_file_checked(cache, use_cache, canon_p, ag_sidecar, |cp, local_out| {
             let mut tmp_seen: HashSet<String> = HashSet::new();
             if is_json {
                 if let Some(txt) = read_cost_file_capped_nofollow(cp, MAX_COST_JSON_BYTES) {
@@ -625,6 +630,7 @@ pub(super) fn parse_antigravity(
                     }
                 }
             }
+            ag_db_ok
         });
         for ev in parsed {
             let dk = format!(
@@ -1364,13 +1370,15 @@ fn parse_magpie_line_bytes(
 }
 
 pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
-    let Some(file) = open_cost_file_nofollow(path) else {
+    use std::io::{Seek, SeekFrom};
+    let Some(mut file) = open_cost_file_nofollow(path) else {
         return;
     };
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if (512 * 1024..=128 * 1024 * 1024).contains(&file_len) {
         let mut buf = Vec::with_capacity(file_len as usize);
         if file
+            .by_ref()
             .take(128 * 1024 * 1024 + 1)
             .read_to_end(&mut buf)
             .is_ok()
@@ -1434,7 +1442,9 @@ pub(super) fn parse_magpie_usage_jsonl(path: &Path, out: &mut Vec<UsageEvent>) {
             }
             return;
         }
-        return;
+        if file.seek(SeekFrom::Start(0)).is_err() {
+            return;
+        }
     }
 
     let mut reader = BufReader::with_capacity(128 * 1024, file);

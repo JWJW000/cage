@@ -155,7 +155,8 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                         _ => "json".to_string(),
                     }
                 });
-                let payload = match fmt.trim().to_ascii_lowercase().as_str() {
+                let fmt_norm = fmt.trim().to_ascii_lowercase();
+                let payload = match fmt_norm.as_str() {
                     "csv" => export_cost_csv(&report),
                     "json" => match export_cost_json(&report) {
                         Ok(s) => format!("{s}\n"),
@@ -170,7 +171,6 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                     }
                 };
                 if let Some(out_path) = output {
-                    let fmt_norm = fmt.trim().to_ascii_lowercase();
                     let safe_out = match cage_core::system::validate_safe_cli_export_path(
                         &out_path,
                         &[fmt_norm.as_str()],
@@ -198,6 +198,11 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
                     } else {
                         println!("Exported {} bytes to {}", payload.len(), safe_out.display());
                     }
+                } else if json && fmt_norm == "csv" {
+                    print_json(&serde_json::json!({
+                        "format": fmt_norm,
+                        "content": payload,
+                    }));
                 } else {
                     print!("{payload}");
                 }
@@ -224,21 +229,28 @@ pub(crate) fn run(cmd: Commands, _cwd: Option<&std::path::Path>) {
             format,
             out,
             json,
-        } => match generate_weekly_report(days, &format, out.as_deref()) {
-            Ok(res) => {
-                if json {
-                    print_json(&res);
-                } else if let Some(ref p) = res.written_path {
-                    println!("Saved {} report to {p} ({})", res.format, res.summary);
-                } else {
-                    println!("{}", res.content);
-                }
-            }
-            Err(err) => {
-                eprintln!("Error: {err}");
+        } => {
+            let fmt_norm = format.trim().to_ascii_lowercase();
+            if !matches!(fmt_norm.as_str(), "md" | "markdown" | "html" | "htm") {
+                eprintln!("Error: unsupported report format `{format}` (expected: md | html)");
                 process::exit(1);
             }
-        },
+            match generate_weekly_report(days, &fmt_norm, out.as_deref()) {
+                Ok(res) => {
+                    if json {
+                        print_json(&res);
+                    } else if let Some(ref p) = res.written_path {
+                        println!("Saved {} report to {p} ({})", res.format, res.summary);
+                    } else {
+                        println!("{}", res.content);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    process::exit(1);
+                }
+            }
+        }
         _ => unreachable!("routed to wrong command module"),
     }
 }

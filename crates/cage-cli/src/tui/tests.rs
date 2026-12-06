@@ -734,4 +734,13 @@ fn tui_phase8_approval_modal_targets_exact_id_handles_disconnects_and_cjk_width(
         !rendered.contains("TuiToastLeakTest1234567890abcdef"),
         "TUI toast footer must redact secret tokens"
     );
+
+    assert!(
+        handle_key_event_with_mods(&mut app, KeyCode::Char('q'), KeyModifiers::CONTROL).is_continue(),
+        "Ctrl+Q must be ignored instead of quitting"
+    );
+    assert!(
+        handle_key_event_with_mods(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL).is_break(),
+        "Ctrl+C must still exit cleanly"
+    );
 }

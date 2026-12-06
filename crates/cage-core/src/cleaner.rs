@@ -420,6 +420,18 @@ pub fn clean_caches(ids: &[String], dry_run: bool) -> Result<CleanResult> {
     let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("无法获取用户主目录".into()))?;
     let canon_home = fs::canonicalize(&home)?;
     let requested: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+    let known: HashSet<&str> = CACHE_SPECS.iter().map(|s| s.id).collect();
+    let unknown: Vec<&str> = ids
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !known.contains(id))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(CageError::Command(format!(
+            "未知的缓存 ID：{}",
+            unknown.join(", ")
+        )));
+    }
     let running = collect_running_procs();
 
     let mut freed_bytes = 0u64;

@@ -146,9 +146,13 @@ pub(super) fn handle_key_event_with_mods(
     code: KeyCode,
     modifiers: KeyModifiers,
 ) -> ControlFlow<()> {
-    // Ctrl+C always exits cleanly
-    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
-        return ControlFlow::Break(());
+    // Ctrl+C always exits cleanly; ignore other Ctrl combos so terminal/tmux shortcuts never trigger actions.
+    if modifiers.contains(KeyModifiers::CONTROL) {
+        return if matches!(code, KeyCode::Char('c') | KeyCode::Char('C')) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        };
     }
 
     // Help overlay takes precedence

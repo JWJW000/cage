@@ -342,6 +342,20 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         limit,
                         json: sub_json,
                     } => {
+                        if let Some(ref ag) = agent {
+                            let ag_lc = ag.trim().to_ascii_lowercase();
+                            if !ag_lc.is_empty()
+                                && !matches!(
+                                    ag_lc.as_str(),
+                                    "all" | "claude" | "codex" | "opencode" | "gemini" | "cursor"
+                                )
+                            {
+                                eprintln!(
+                                    "Error: unsupported agent filter `{ag}` (expected: all | claude | codex | opencode | gemini | cursor)"
+                                );
+                                process::exit(1);
+                            }
+                        }
                         let rep = search_session_transcripts(
                             &query,
                             agent.as_deref(),
@@ -428,27 +442,36 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         anonymize_paths,
                         out,
                         json: sub_json,
-                    } => match export_session_transcript(
-                        &session_id,
-                        &fmt,
-                        !no_redact,
-                        anonymize_paths,
-                        out.as_deref(),
-                    ) {
-                        Ok(res) => {
-                            if sub_json || json {
-                                print_json(&res);
-                            } else if let Some(ref p) = res.written_path {
-                                println!("Exported {} transcript to {p} ({})", res.format, res.summary);
-                            } else {
-                                println!("{}", res.content);
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
+                    } => {
+                        let fmt_lc = fmt.trim().to_ascii_lowercase();
+                        if !matches!(fmt_lc.as_str(), "md" | "markdown" | "html" | "htm") {
+                            eprintln!(
+                                "Error: unsupported export format `{fmt}` (expected: md | html)"
+                            );
                             process::exit(1);
                         }
-                    },
+                        match export_session_transcript(
+                            &session_id,
+                            &fmt_lc,
+                            !no_redact,
+                            anonymize_paths,
+                            out.as_deref(),
+                        ) {
+                            Ok(res) => {
+                                if sub_json || json {
+                                    print_json(&res);
+                                } else if let Some(ref p) = res.written_path {
+                                    println!("Exported {} transcript to {p} ({})", res.format, res.summary);
+                                } else {
+                                    println!("{}", res.content);
+                                }
+                            }
+                            Err(err) => {
+                                eprintln!("Error: {err}");
+                                process::exit(1);
+                            }
+                        }
+                    }
                     SessionCommands::Handoff {
                         session_ref,
                         target,
@@ -456,6 +479,23 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         write,
                         json: sub_json,
                     } => {
+                        let target_lc = target.trim().to_ascii_lowercase();
+                        if !matches!(
+                            target_lc.as_str(),
+                            "claude"
+                                | "claude-code"
+                                | "codex"
+                                | "codex-cli"
+                                | "gemini"
+                                | "gemini-cli"
+                                | "opencode"
+                                | "generic"
+                        ) {
+                            eprintln!(
+                                "Error: unsupported handoff target `{target}` (expected: claude | codex | gemini | opencode | generic)"
+                            );
+                            process::exit(1);
+                        }
                         let write_path: Option<PathBuf> = match write {
                             Some(Some(p)) if !p.as_os_str().is_empty() => Some(p),
                             Some(_) => match default_handoff_path(&session_ref) {
@@ -582,14 +622,19 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     report.stalled_count
                 );
                 for s in &report.sessions {
+                    let safe_proj = cage_core::guard::redact_secrets_in_text(&s.project_name);
+                    let safe_tool = s
+                        .last_tool
+                        .as_deref()
+                        .map(cage_core::guard::redact_secrets_in_text);
                     println!(
                         "  [{:16}] {:12} {:18} ctx={:>3}% cost=${:.2} tool={} idle={}s",
                         s.state,
                         s.agent_name,
-                        s.project_name,
+                        safe_proj,
                         s.context_pct,
                         s.session_cost_usd,
-                        s.last_tool.as_deref().unwrap_or("-"),
+                        safe_tool.as_deref().unwrap_or("-"),
                         s.idle_secs
                     );
                 }

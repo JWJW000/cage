@@ -312,6 +312,7 @@ pub(super) fn draw_checkpoint_diff_modal(f: &mut Frame, modal: &mut CheckpointDi
             visual_lines.max(1)
         )
     } else if modal.loading {
+        modal.scroll = 0;
         lines.push(Line::from(Span::styled(
             "Loading checkpoint diff...",
             Style::default().fg(Color::Yellow),
@@ -323,6 +324,13 @@ pub(super) fn draw_checkpoint_diff_modal(f: &mut Frame, modal: &mut CheckpointDi
             redact_secrets_in_text(err),
             Style::default().fg(Color::Red),
         )));
+        let visual_lines = wrapped_line_count(&lines, inner_w);
+        let max_scroll = visual_lines
+            .saturating_sub(inner_h.max(1))
+            .min(u16::MAX as usize) as u16;
+        if modal.scroll > max_scroll {
+            modal.scroll = max_scroll;
+        }
         format!(" Checkpoint Diff Error — {} · Esc/d Close ", modal.checkpoint_id)
     };
 
@@ -514,6 +522,7 @@ pub(super) fn draw_diff_modal(f: &mut Frame, modal: &mut DiffModalState) {
             visual_lines.max(1)
         )
     } else if modal.loading {
+        modal.scroll = 0;
         lines.push(Line::from(Span::styled(
             "Loading worktree diff...",
             Style::default().fg(Color::Yellow),
@@ -531,6 +540,13 @@ pub(super) fn draw_diff_modal(f: &mut Frame, modal: &mut DiffModalState) {
             redact_secrets_in_text(err_msg),
             Style::default().fg(Color::Red),
         )));
+        let visual_lines = wrapped_line_count(&lines, inner_w);
+        let max_scroll = visual_lines
+            .saturating_sub(inner_h.max(1))
+            .min(u16::MAX as usize) as u16;
+        if modal.scroll > max_scroll {
+            modal.scroll = max_scroll;
+        }
         format!(
             " Diff Preview Error — {} · Esc/d Close ",
             redact_secrets_in_text(&modal.worktree_path)

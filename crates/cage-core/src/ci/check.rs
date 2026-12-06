@@ -657,6 +657,17 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .collect();
+    let unknown_skips: Vec<&str> = skip_set
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !matches!(*s, "secrets" | "trust" | "policy" | "impact" | "memory"))
+        .collect();
+    if !unknown_skips.is_empty() {
+        return Err(CageError::Command(format!(
+            "未知的 --skip 检查项：{}（支持：secrets, trust, policy, impact, memory）",
+            unknown_skips.join(", ")
+        )));
+    }
     let (fail_on_norm, fail_rank) = parse_fail_on(&opts.fail_on)?;
     let base_ref = opts
         .base_ref

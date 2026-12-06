@@ -154,7 +154,7 @@ fn probe_mcp_server_inner(
             tools: Vec::new(),
             schema_bundle_sha256: String::new(),
             pin_status: McpPinStatus::Unpinned,
-            error: Some(err),
+            error: Some(crate::guard::redact_secrets_in_text(&err)),
         },
     };
 

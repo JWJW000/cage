@@ -332,6 +332,7 @@ pub(super) struct AppState {
     pub(super) attention_ack_rx: AttentionAckRx,
     pub(super) recently_resolved_approvals: std::collections::HashMap<String, Instant>,
     pub(super) refreshing: bool,
+    pub(super) refresh_is_manual: bool,
     pub(super) pending_refresh_dirty: bool,
     pub(super) last_refresh: Instant,
     pub(super) last_slow_refresh: Instant,
@@ -403,6 +404,7 @@ impl AppState {
             attention_ack_rx,
             recently_resolved_approvals: std::collections::HashMap::new(),
             refreshing: false,
+            refresh_is_manual: false,
             pending_refresh_dirty: false,
             last_refresh: now,
             last_slow_refresh: now,
@@ -479,6 +481,7 @@ impl AppState {
                 if let Some(ref mut modal) = self.diff_modal {
                     if modal.worktree_path == path {
                         modal.loading = false;
+                        modal.scroll = 0;
                         match res {
                             Ok(rep) => {
                                 modal.report = Some(rep);
@@ -525,6 +528,7 @@ impl AppState {
         self.fast_refresh_rx = None;
         self.refresh_rx = Some(rx);
         self.refreshing = true;
+        self.refresh_is_manual = manual;
         self.last_refresh = Instant::now();
         self.last_slow_refresh = Instant::now();
         if manual {
@@ -565,12 +569,16 @@ impl AppState {
                     self.refresh_rx = None;
                     self.fast_refresh_rx = None;
                     self.refreshing = false;
+                    let was_manual = self.refresh_is_manual;
+                    self.refresh_is_manual = false;
                     let now = Instant::now();
                     self.last_refresh = now;
                     self.last_slow_refresh = now;
                     self.last_updated_local = Local::now().format("%H:%M:%S").to_string();
                     self.clamp_selections();
-                    self.toast = format!("Updated {}", self.last_updated_local);
+                    if was_manual {
+                        self.toast = format!("Updated {}", self.last_updated_local);
+                    }
                     changed = true;
                     if self.pending_refresh_dirty {
                         self.trigger_async_refresh(true, false);
@@ -711,6 +719,7 @@ impl AppState {
                     if let Some(ref mut modal) = self.checkpoint_diff_modal {
                         if modal.checkpoint_id == checkpoint_id {
                             modal.loading = false;
+                            modal.scroll = 0;
                             match result {
                                 Ok(rep) => {
                                     modal.report = Some(rep);

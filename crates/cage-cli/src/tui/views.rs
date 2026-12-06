@@ -251,8 +251,8 @@ fn draw_overview(f: &mut Frame, area: Rect, app: &AppState) {
             ),
             Span::raw(format!(
                 " {}::{} ×{} — {} ",
-                top.server,
-                top.tool,
+                redact_secrets_in_text(&top.server),
+                redact_secrets_in_text(&top.tool),
                 top.repeat_count,
                 redact_secrets_in_text(&top.detail)
             )),
@@ -1033,8 +1033,8 @@ fn draw_guard(f: &mut Frame, area: Rect, app: &mut AppState) {
             ),
             Span::raw(format!(
                 " {}::{} ×{} — {} ",
-                top.server,
-                top.tool,
+                redact_secrets_in_text(&top.server),
+                redact_secrets_in_text(&top.tool),
                 top.repeat_count,
                 redact_secrets_in_text(&top.detail)
             )),

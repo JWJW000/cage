@@ -14,7 +14,7 @@ fn main() {
     let cmd = match cli.command {
         Some(c) => c,
         None => {
-            if io::stdout().is_terminal() {
+            if io::stdin().is_terminal() && io::stdout().is_terminal() {
                 Commands::Tui
             } else {
                 Commands::Status { json: false }

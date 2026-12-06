@@ -715,7 +715,8 @@ pub fn print_mcp_probe_results(probes: &[McpProbeResult]) {
             risk_count
         );
         if let Some(ref err) = p.error {
-            println!("      {}", truncate(err, 84).dimmed());
+            let safe_err = cage_core::guard::redact_secrets_in_text(err);
+            println!("      {}", truncate(&safe_err, 84).dimmed());
         }
     }
     println!();
@@ -1207,15 +1208,15 @@ pub fn print_approval_resolution(
         if let Some(r) = reason {
             println!("  Reason: {}", r.dimmed());
         }
+        println!();
     } else {
         eprintln!(
-            "\n  {} Failed to resolve approval request_id={} ({})",
+            "\n  {} Failed to resolve approval request_id={} ({})\n",
             "[ERR]".red().bold(),
             request_id,
             decision
         );
     }
-    println!();
 }
 
 pub fn print_cleaner_report(report: &CleanerReport) {

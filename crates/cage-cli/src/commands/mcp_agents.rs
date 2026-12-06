@@ -127,13 +127,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     if json {
                         print_json(&st);
                     } else {
-                        println!("CLI binary: {} (found={})", st.cli_bin, st.cli_found);
-                        for t in &st.targets {
-                            println!(
-                                "{:12} {:14} registered={:<5} enabled={:<5} {}",
-                                t.agent_id, t.label, t.registered, t.enabled, t.config_path
-                            );
-                        }
+                        format::print_gateway_clients_status(&st);
                     }
                 } else {
                     match register_cage_mcp_multi(&agent, dry_run) {
@@ -456,7 +450,14 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     }
                     return;
                 }
-                let pol = GatewaySecurityPolicy::parse(&policy);
+                let pol_lc = policy.trim().to_ascii_lowercase();
+                if !matches!(pol_lc.as_str(), "block" | "warn") {
+                    eprintln!(
+                        "Error: unsupported MCP gateway policy `{policy}` (expected: block | warn)"
+                    );
+                    process::exit(1);
+                }
+                let pol = GatewaySecurityPolicy::parse(&pol_lc);
                 if let Err(err) = serve_gateway_stdio(source.as_deref(), pol) {
                     eprintln!("cage mcp gateway error: {err}");
                     process::exit(1);

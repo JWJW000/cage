@@ -38,12 +38,15 @@ pub fn run_tui(cwd: Option<PathBuf>) -> io::Result<()> {
         ));
     }
 
+    let ui_tid = std::thread::current().id();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_raw_mode();
-        let mut out = io::stdout();
-        let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
-        prev_hook(info);
+        if std::thread::current().id() == ui_tid {
+            let _ = disable_raw_mode();
+            let mut out = io::stdout();
+            let _ = execute!(out, DisableMouseCapture, LeaveAlternateScreen);
+            prev_hook(info);
+        }
     }));
 
     let mut app = AppState::new(cwd);

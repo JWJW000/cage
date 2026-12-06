@@ -12,8 +12,7 @@ use cage_core::git_gate::{run_pre_commit_gate, scan_git_diff_secrets};
 use cage_core::guard::{
     claude_hook_status, evaluate_claude_hook_payload, evaluate_command_in_cwd,
     evaluate_hook_payload_with_event, evaluate_permission_request_hook, install_agent_hook,
-    install_claude_hook, list_agent_hooks, list_guard_rules, read_guard_events,
-    uninstall_agent_hook, uninstall_claude_hook, GuardDecision,
+    list_agent_hooks, list_guard_rules, read_guard_events, uninstall_agent_hook, GuardDecision,
 };
 use cage_core::memory_sync::{
     get_pre_commit_git_hook_status, install_pre_commit_git_hook,
@@ -343,21 +342,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 bin,
                 json,
             } => {
-                if agent == "claude" && bin.is_some() {
-                    match install_claude_hook(dry_run, bin.as_deref()) {
-                        Ok(res) => {
-                            if json {
-                                print_json(&res);
-                            } else {
-                                format::print_hook_install(&res);
-                            }
-                        }
-                        Err(err) => {
-                            eprintln!("Error installing guard hook: {err}");
-                            process::exit(1);
-                        }
-                    }
-                } else if agent == "all" {
+                if agent == "all" {
                     let mut results = Vec::new();
                     let mut had_error = false;
                     for a in ["claude", "codex", "cursor", "gemini"] {
@@ -423,12 +408,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         process::exit(1);
                     }
                 } else {
-                    let res = if agent == "claude" {
-                        uninstall_claude_hook(dry_run)
-                    } else {
-                        uninstall_agent_hook(&agent, dry_run)
-                    };
-                    match res {
+                    match uninstall_agent_hook(&agent, dry_run) {
                         Ok(r) => {
                             if json {
                                 print_json(&r);
@@ -469,8 +449,8 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             e.timestamp.to_rfc3339(),
                             e.decision,
                             e.rule_id.as_deref().unwrap_or("-"),
-                            e.tool_name,
-                            e.excerpt
+                            cage_core::guard::redact_secrets_in_text(&e.tool_name),
+                            cage_core::guard::redact_secrets_in_text(&e.excerpt)
                         );
                     }
                 }
@@ -697,10 +677,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         println!(
                             "  [{}] {}/{} × {} — {}",
                             a.severity.to_ascii_uppercase(),
-                            a.server,
-                            a.tool,
+                            cage_core::guard::redact_secrets_in_text(&a.server),
+                            cage_core::guard::redact_secrets_in_text(&a.tool),
                             a.repeat_count,
-                            a.detail
+                            cage_core::guard::redact_secrets_in_text(&a.detail)
                         );
                     }
                 }
@@ -709,8 +689,8 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         "  {} [{}] {}/{} · {} ms · ~{} tok",
                         ev.timestamp.format("%H:%M:%S"),
                         ev.status,
-                        ev.server,
-                        ev.tool,
+                        cage_core::guard::redact_secrets_in_text(&ev.server),
+                        cage_core::guard::redact_secrets_in_text(&ev.tool),
                         ev.latency_ms,
                         ev.response_tokens_est
                     );

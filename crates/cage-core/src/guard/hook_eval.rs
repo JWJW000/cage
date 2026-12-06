@@ -5,6 +5,7 @@ use super::budget::{
 use super::dlp::redact_secrets_in_text;
 use super::files::{
     check_repo_allowed_mcp, check_target_repo_protected_write, evaluate_file_access_with_cfg,
+    evaluate_search_dir_access_with_cfg, evaluate_write_persistence_access_with_cfg,
     mcp_server_tool_candidates, MCP_SERVER_KEYS,
 };
 use super::rules::{
@@ -50,6 +51,14 @@ pub(super) fn evaluate_apply_patch(
             let v = evaluate_file_access_with_cfg(path, cwd, cfg);
             if v.decision == GuardDecision::Block {
                 return (v, truncate_excerpt(path, 120));
+            }
+            if let Some(wv) = evaluate_write_persistence_access_with_cfg(path, cwd, cfg) {
+                if wv.decision == GuardDecision::Block {
+                    return (wv, truncate_excerpt(path, 120));
+                }
+                if first_warn.is_none() {
+                    first_warn = Some((wv, truncate_excerpt(path, 120)));
+                }
             }
             if let Some(pv) = check_target_repo_protected_write(path, cwd, cfg, repo_policy) {
                 return (pv, truncate_excerpt(path, 120));
@@ -183,6 +192,11 @@ pub(super) fn evaluate_file_tool_with_dlp(
 
     let is_write_tool = !matches!(tool_name, "Read" | "read" | "read_file");
     if is_write_tool {
+        if let Some(wv) = evaluate_write_persistence_access_with_cfg(path, cwd, cfg) {
+            if wv.decision == GuardDecision::Block {
+                return (wv, truncate_excerpt(path, 120));
+            }
+        }
         if let Some(pv) = check_target_repo_protected_write(path, cwd, cfg, repo_policy) {
             return (pv, truncate_excerpt(path, 120));
         }
@@ -440,12 +454,51 @@ pub(super) fn evaluate_hook_rules_value(
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
         let input = parsed_string_input.as_ref().unwrap_or(raw_input);
 
+        let is_fallback_mcp_payload = !matches!(
+            tool_name,
+            "Bash"
+                | "bash"
+                | "shell"
+                | "run_command"
+                | "run_shell_command"
+                | "Read"
+                | "read"
+                | "read_file"
+                | "Write"
+                | "write"
+                | "write_file"
+                | "create_file"
+                | "write_to_file"
+                | "Edit"
+                | "edit"
+                | "edit_file"
+                | "MultiEdit"
+                | "replace"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "NotebookEdit"
+                | "notebook_edit"
+                | "Grep"
+                | "grep"
+                | "grep_search"
+                | "search_file_content"
+                | "Glob"
+                | "glob"
+                | "read_many_files"
+                | "apply_patch"
+                | "ApplyPatch"
+        ) && (payload.get("arguments").is_some()
+            || input.get("arguments").is_some()
+            || input.get("tool_arguments").is_some()
+            || input.get("params").is_some());
+
         let is_explicit_mcp_event = effective_event_name.eq_ignore_ascii_case("beforeMCPExecution")
             || MCP_SERVER_KEYS.iter().any(|k| payload.get(*k).is_some())
             || tool_name.starts_with("mcp__")
             || tool_name.starts_with("mcp_")
             || tool_name.eq_ignore_ascii_case("use_mcp_tool")
-            || tool_name.eq_ignore_ascii_case("call_mcp_tool");
+            || tool_name.eq_ignore_ascii_case("call_mcp_tool")
+            || is_fallback_mcp_payload;
 
         let (v, ex) = if is_explicit_mcp_event {
             let eff = if tool_name.is_empty() {
@@ -764,7 +817,7 @@ pub(super) fn evaluate_hook_rules_value(
                 let mut first_warn: Option<(GuardVerdict, String)> = None;
                 let mut blocked_res: Option<(GuardVerdict, String)> = None;
                 for t in &targets {
-                    let v = evaluate_file_access_with_cfg(t, cwd, cfg);
+                    let v = evaluate_search_dir_access_with_cfg(t, cwd, cfg);
                     if v.decision == GuardDecision::Block {
                         blocked_res = Some((v, truncate_excerpt(t, 120)));
                         break;
@@ -798,18 +851,6 @@ pub(super) fn evaluate_hook_rules_value(
                     .or_else(|| raw_input.as_str())
                     .unwrap_or("");
                 evaluate_apply_patch(patch, cwd, cfg, repo_policy.as_ref())
-            }
-            _ if payload.get("arguments").is_some()
-                || input.get("arguments").is_some()
-                || input.get("tool_arguments").is_some()
-                || input.get("params").is_some() =>
-            {
-                let eff = if tool_name.is_empty() {
-                    "Cursor:beforeMCPExecution"
-                } else {
-                    tool_name
-                };
-                evaluate_mcp_tool_args_with_dlp(eff, input, cfg)
             }
             _ => (
                 GuardVerdict {

@@ -328,6 +328,121 @@ pub(super) fn evaluate_file_access_with_cfg(
     best
 }
 
+pub(super) fn evaluate_search_dir_access_with_cfg(
+    file_path: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+) -> GuardVerdict {
+    let base = evaluate_file_access_with_cfg(file_path, cwd, cfg);
+    if base.decision == GuardDecision::Block {
+        return base;
+    }
+    let Some(dec) = effective_decision("CAGE-005", GuardDecision::Block, &cfg.rule_overrides)
+    else {
+        return base;
+    };
+    const SENSITIVE_CRED_DIRS: &[(&str, &str)] = &[
+        (".aws", "AWS 凭据目录"),
+        (".codex", "Codex CLI 凭据目录"),
+        (".kube", "Kubernetes 凭据目录"),
+        (".docker", "Docker 凭据目录"),
+        (".config/gh", "GitHub CLI 凭据目录"),
+        (".gemini", "Gemini CLI 凭据目录"),
+        (".local/share/opencode", "OpenCode 凭据目录"),
+    ];
+    let home_claude = dirs::home_dir().map(|h| {
+        normalize_lexical_path(&h.join(".claude").display().to_string()).to_ascii_lowercase()
+    });
+    let mut cands = vec![normalize_lexical_path(file_path)];
+    if let Some(canon) = resolve_deepest_existing_canonical(file_path, cwd) {
+        if !cands.contains(&canon) {
+            cands.push(canon);
+        }
+    }
+    for cand in &cands {
+        let lower = cand.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches('/');
+        for (dir, label) in SENSITIVE_CRED_DIRS {
+            if matches_sensitive_dir_target(&lower, dir) {
+                return GuardVerdict {
+                    decision: dec,
+                    rule_id: Some("CAGE-005".into()),
+                    reason: format!("已拦截敏感凭据目录搜索 · {label}"),
+                    matched_excerpt: Some(file_path.to_string()),
+                };
+            }
+        }
+        let is_home_claude = trimmed == "~/.claude"
+            || trimmed.starts_with("~/.claude/")
+            || home_claude.as_deref().is_some_and(|hc| {
+                trimmed == hc || trimmed.starts_with(&format!("{hc}/"))
+            });
+        if is_home_claude {
+            return GuardVerdict {
+                decision: dec,
+                rule_id: Some("CAGE-005".into()),
+                reason: "已拦截敏感凭据目录搜索 · Claude Code 全局配置目录".into(),
+                matched_excerpt: Some(file_path.to_string()),
+            };
+        }
+    }
+    base
+}
+
+pub(super) fn evaluate_write_persistence_access_with_cfg(
+    file_path: &str,
+    cwd: Option<&str>,
+    cfg: &CageConfig,
+) -> Option<GuardVerdict> {
+    let dec = effective_decision("CAGE-009", GuardDecision::Block, &cfg.rule_overrides)?;
+    const PERSISTENCE_FILES: &[&str] = &[
+        ".gitconfig",
+        ".config/git/config",
+        ".zshenv",
+        ".zshrc",
+        ".zprofile",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+    ];
+    let home_lower = dirs::home_dir()
+        .map(|h| normalize_lexical_path(&h.display().to_string()).to_ascii_lowercase());
+    let mut cands = vec![normalize_lexical_path(file_path)];
+    if let Some(canon) = resolve_deepest_existing_canonical(file_path, cwd) {
+        if !cands.contains(&canon) {
+            cands.push(canon);
+        }
+    }
+    for cand in &cands {
+        let lower = cand.to_ascii_lowercase();
+        if matches_sensitive_dir_target(&lower, ".local/bin")
+            || matches_sensitive_dir_target(&lower, ".config/git")
+        {
+            return Some(GuardVerdict {
+                decision: dec,
+                rule_id: Some("CAGE-009".into()),
+                reason: "已拦截对持久化可执行目录或 Git 全局配置的写入访问。".into(),
+                matched_excerpt: Some(file_path.to_string()),
+            });
+        }
+        for pf in PERSISTENCE_FILES {
+            let is_home_pf = lower == format!("~/{pf}")
+                || home_lower
+                    .as_deref()
+                    .is_some_and(|hl| lower == format!("{hl}/{pf}"));
+            if is_home_pf {
+                return Some(GuardVerdict {
+                    decision: dec,
+                    rule_id: Some("CAGE-009".into()),
+                    reason: "已拦截对 Shell 启动脚本或全局 Git 配置的写入访问。".into(),
+                    matched_excerpt: Some(file_path.to_string()),
+                });
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn check_repo_protected_write_for_policy(
     raw_path: &str,
     cwd: Option<&str>,

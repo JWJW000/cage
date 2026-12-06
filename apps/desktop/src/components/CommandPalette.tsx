@@ -64,6 +64,9 @@ export function CommandPalette({ open, onClose, actions, placeholder, emptyText 
       <div
         ref={boxRef}
         className="palette-box"
+        role="dialog"
+        aria-modal="true"
+        aria-label="命令面板"
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing || e.keyCode === 229) return;

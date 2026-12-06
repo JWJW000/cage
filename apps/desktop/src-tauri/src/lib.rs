@@ -213,6 +213,21 @@ pub fn run() {
                         seen.retain(|id| current_stalled.contains(id));
                     }
 
+                    let active_session_ids: HashSet<String> = live_sess
+                        .sessions
+                        .iter()
+                        .map(|s| s.id.clone())
+                        .collect();
+                    if let Ok(mut seen) = LAST_SESSION_COST_NOTIFIED
+                        .get_or_init(|| Mutex::new(HashSet::new()))
+                        .lock()
+                    {
+                        seen.retain(|id| active_session_ids.contains(id));
+                        if seen.len() > 256 {
+                            seen.clear();
+                        }
+                    }
+
                     // Proactive stalled-session & single-session cost alerts (notifications spawned off-thread)
                     for s in &live_sess.sessions {
                         if s.state == "stalled"
@@ -247,9 +262,6 @@ pub fn run() {
                             let lock = LAST_SESSION_COST_NOTIFIED
                                 .get_or_init(|| Mutex::new(HashSet::new()));
                             if let Ok(mut seen) = lock.lock() {
-                                if seen.len() > 256 {
-                                    seen.clear();
-                                }
                                 if seen.insert(s.id.clone()) {
                                     let spent =
                                         format_money_for_cfg(&summary.config, s.session_cost_usd);

@@ -32,9 +32,11 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
     showToast,
   } = deps;
   const manualTraceSeqRef = useRef(0);
+  const checkCmdSeqRef = useRef(0);
 
   const handleCheckCommand = useCallback(
     async (command: string) => {
+      const seq = ++checkCmdSeqRef.current;
       if (IS_DEMO) {
         const maskToken = (raw: string) =>
           raw.length <= 8 ? "••••" : `${raw.slice(0, 4)}••••${raw.slice(-4)}`;
@@ -125,9 +127,13 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
       }
       try {
         const v = await invoke<GuardVerdict>("check_guard_command", { command });
-        setGuardVerdict(v);
+        if (checkCmdSeqRef.current === seq) {
+          setGuardVerdict(v);
+        }
       } catch (e) {
-        showToast(`模拟检测失败：${String(e)}`, "err");
+        if (checkCmdSeqRef.current === seq) {
+          showToast(`模拟检测失败：${String(e)}`, "err");
+        }
       }
     },
     [showToast, status?.guard_rules]
@@ -436,7 +442,25 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
             ? `已自动修复 ${rep.fixed_count} 项 · 当前 ${rep.score} 分`
             : `环境体检 ${rep.score} 分 · ${rep.healthy_count}/${rep.checks.length} 正常`
         );
-        if (fix) await refresh(true, false);
+        if (fix) {
+          await refresh(true, false);
+          if (rep.fixed_count > 0) {
+            const appliedIds = new Set(
+              rep.checks.filter((c) => c.fix_applied).map((c) => c.id)
+            );
+            setDoctorReport((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    fixed_count: Math.max(prev.fixed_count, rep.fixed_count),
+                    checks: prev.checks.map((c) =>
+                      appliedIds.has(c.id) ? { ...c, fix_applied: true } : c
+                    ),
+                  }
+                : rep
+            );
+          }
+        }
       } catch (e) {
         showToast(`环境体检失败：${String(e)}`, "err");
       } finally {

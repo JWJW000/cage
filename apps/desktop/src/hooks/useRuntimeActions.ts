@@ -1,4 +1,4 @@
-import type { Dispatch, SetStateAction } from "react";
+import type { Dispatch, MutableRefObject, SetStateAction } from "react";
 import type { ToastMsg, ViewId } from "../lib/viewRegistry";
 import type { RuntimeTab } from "../views/RuntimeView";
 import type {
@@ -22,6 +22,7 @@ export interface RuntimeActionsDeps {
   pendingApprovals: PendingApprovalRequest[];
   worktreeRadar: WorktreeRadarReport | null;
   selectedProjectPath: string;
+  approvalEventEpochRef: MutableRefObject<number>;
   flushPendingConfigSave: () => Promise<void>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setOrphans: Dispatch<SetStateAction<OrphanProcess[]>>;

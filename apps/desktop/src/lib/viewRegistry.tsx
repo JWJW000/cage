@@ -23,10 +23,15 @@ function createPrefetchableView<P extends object>(loader: () => Promise<Componen
   let promise: Promise<{ default: ComponentType<P> }> | null = null;
   const prefetch = () => {
     if (!promise) {
-      promise = loader().then((comp) => {
-        resolved = comp;
-        return { default: comp };
-      });
+      promise = loader()
+        .then((comp) => {
+          resolved = comp;
+          return { default: comp };
+        })
+        .catch((err) => {
+          promise = null;
+          throw err;
+        });
     }
     return promise;
   };

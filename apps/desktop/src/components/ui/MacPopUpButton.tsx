@@ -88,6 +88,8 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
       <button
         type="button"
         className="popup-trigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
         style={{ minWidth, maxWidth: "min(340px, 60vw)" }}
         onClick={() => setOpen((o) => !o)}
       >
@@ -98,6 +100,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
       {open && (
         <div
           ref={menuRef}
+          role="listbox"
           className={`popup-menu ${flipUp ? "flip-up" : ""} ${alignRight ? "align-right" : ""}`}
           style={{ maxHeight: maxMenuHeight }}
         >
@@ -106,6 +109,8 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
             return (
               <button
                 type="button"
+                role="option"
+                aria-selected={active}
                 key={opt.value}
                 ref={active ? selectedItemRef : undefined}
                 className="popup-item"

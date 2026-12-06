@@ -53,6 +53,7 @@ export function CheckpointsTab({
   const [restorePreview, setRestorePreview] = useState<CheckpointRestoreResult | null>(null);
   const [previewingRestoreId, setPreviewingRestoreId] = useState<string | null>(null);
   const [confirmRestoreFile, setConfirmRestoreFile] = useState<string | null>(null);
+  const [confirmBatchRestore, setConfirmBatchRestore] = useState(false);
   const [selectedCkptFiles, setSelectedCkptFiles] = useState<string[]>([]);
   const [restoringCkptId, setRestoringCkptId] = useState<string | null>(null);
 
@@ -65,8 +66,10 @@ export function CheckpointsTab({
 
   useEffect(() => {
     if (clearDiffToken > 0) {
+      ckptDiffSeqRef.current += 1;
       setActiveCkptDiff(null);
       setSelectedCkptFiles([]);
+      setConfirmBatchRestore(false);
     }
   }, [clearDiffToken]);
 
@@ -439,69 +442,93 @@ export function CheckpointsTab({
                   <button
                     type="button"
                     className="btn ghost sm"
-                    onClick={() =>
+                    onClick={() => {
+                      setConfirmBatchRestore(false);
                       setSelectedCkptFiles((prev) =>
                         prev.length === activeCkptDiff.changed_files.length
                           ? []
                           : [...activeCkptDiff.changed_files]
-                      )
-                    }
+                      );
+                    }}
                   >
                     {selectedCkptFiles.length === activeCkptDiff.changed_files.length
                       ? "取消全选"
                       : "全选"}
                   </button>
-                  {selectedCkptFiles.length > 0 && (
-                    <button
-                      type="button"
-                      className="btn danger sm"
-                      disabled={anyRestoreBusy}
-                      onClick={async () => {
-                        const targetRepo = ckptRepo.trim();
-                        const targetCkptId = activeCkptDiff.checkpoint_id;
-                        if (!targetRepo || anyRestoreBusy) return;
-                        setRestoringCkptId(targetCkptId);
-                        try {
-                          const res = await onRestoreCheckpoint(
-                            targetRepo,
-                            targetCkptId,
-                            selectedCkptFiles,
-                            false
-                          );
-                          if (res?.ok && ckptRepoRef.current.trim() === targetRepo) {
-                            setSelectedCkptFiles([]);
-                            setConfirmRestoreFile(null);
-                            const seq = ++ckptDiffSeqRef.current;
-                            const refreshed = await onDiffCheckpoint?.(
-                              targetRepo,
-                              targetCkptId
-                            );
-                            if (
-                              refreshed &&
-                              ckptDiffSeqRef.current === seq &&
-                              ckptRepoRef.current.trim() === targetRepo
-                            ) {
-                              setActiveCkptDiff(refreshed);
+                  {selectedCkptFiles.length > 0 &&
+                    (confirmBatchRestore ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn ghost sm"
+                          disabled={anyRestoreBusy}
+                          onClick={() => setConfirmBatchRestore(false)}
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          className="btn danger sm"
+                          disabled={anyRestoreBusy}
+                          onClick={async () => {
+                            const targetRepo = ckptRepo.trim();
+                            const targetCkptId = activeCkptDiff.checkpoint_id;
+                            if (!targetRepo || anyRestoreBusy) return;
+                            setRestoringCkptId(targetCkptId);
+                            try {
+                              const res = await onRestoreCheckpoint(
+                                targetRepo,
+                                targetCkptId,
+                                selectedCkptFiles,
+                                false
+                              );
+                              if (res?.ok && ckptRepoRef.current.trim() === targetRepo) {
+                                setSelectedCkptFiles([]);
+                                setConfirmRestoreFile(null);
+                                setConfirmBatchRestore(false);
+                                const seq = ++ckptDiffSeqRef.current;
+                                const refreshed = await onDiffCheckpoint?.(
+                                  targetRepo,
+                                  targetCkptId
+                                );
+                                if (
+                                  refreshed &&
+                                  ckptDiffSeqRef.current === seq &&
+                                  ckptRepoRef.current.trim() === targetRepo
+                                ) {
+                                  setActiveCkptDiff(refreshed);
+                                }
+                                await reloadCheckpoints(targetRepo);
+                              }
+                            } finally {
+                              setRestoringCkptId(null);
                             }
-                            await reloadCheckpoints(targetRepo);
-                          }
-                        } finally {
-                          setRestoringCkptId(null);
-                        }
-                      }}
-                    >
-                      恢复选中文件 · {selectedCkptFiles.length}
-                    </button>
-                  )}
+                          }}
+                        >
+                          确认恢复 · {selectedCkptFiles.length}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn danger sm"
+                        disabled={anyRestoreBusy}
+                        onClick={() => setConfirmBatchRestore(true)}
+                      >
+                        恢复选中文件 · {selectedCkptFiles.length}
+                      </button>
+                    ))}
                 </>
               )}
               <button
                 type="button"
                 className="btn ghost sm"
                 onClick={() => {
+                  ckptDiffSeqRef.current += 1;
                   setActiveCkptDiff(null);
                   setSelectedCkptFiles([]);
                   setConfirmRestoreFile(null);
+                  setConfirmBatchRestore(false);
                 }}
               >
                 收起
@@ -519,11 +546,12 @@ export function CheckpointsTab({
                       <input
                         type="checkbox"
                         checked={checked}
-                        onChange={() =>
+                        onChange={() => {
+                          setConfirmBatchRestore(false);
                           setSelectedCkptFiles((prev) =>
                             prev.includes(fp) ? prev.filter((x) => x !== fp) : [...prev, fp]
-                          )
-                        }
+                          );
+                        }}
                       />
                       <span className="mono truncate" style={{ fontSize: 11.5 }}>
                         {fp}

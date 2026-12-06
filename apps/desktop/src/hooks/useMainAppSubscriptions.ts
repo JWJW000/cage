@@ -32,6 +32,7 @@ export interface UseMainAppSubscriptionsDeps {
   viewRef: MutableRefObject<ViewId>;
   traceHoursRef: MutableRefObject<number>;
   traceSeqRef: MutableRefObject<number>;
+  approvalEventEpochRef: MutableRefObject<number>;
   notifyFilterRef: MutableRefObject<string | undefined>;
   doctorLoadedRef: MutableRefObject<boolean>;
   refresh: (silent?: boolean, forceMemory?: boolean) => Promise<void>;
@@ -71,6 +72,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     viewRef,
     traceHoursRef,
     traceSeqRef,
+    approvalEventEpochRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,
@@ -143,7 +145,11 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
         setAttentionEvents((prev) =>
           prev.some((x) => x.id === ev.payload.id) ? prev : [ev.payload, ...prev].slice(0, 20)
         );
-        showToast(`${ev.payload.agent} · ${ev.payload.message}`, "info");
+        const nf = notifyFilterRef.current;
+        const isUrgent = ev.payload.event_type === "approval_wait";
+        if (nf !== "off" && (nf !== "urgent_only" || isUrgent)) {
+          showToast(`${ev.payload.agent} · ${ev.payload.message}`, "info");
+        }
       }),
       listen<number>("cage://attention-changed", () => {
         const seq = ++attentionSeqRef.current;
@@ -166,6 +172,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
         );
       }),
       listen<PendingApprovalRequest>("cage://approval-request", (ev) => {
+        approvalEventEpochRef.current += 1;
         setPendingApprovals((prev) =>
           prev.some((x) => x.request_id === ev.payload.request_id)
             ? prev
@@ -176,6 +183,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
         }
       }),
       listen<{ request_id: string }>("cage://approval-resolved", (ev) => {
+        approvalEventEpochRef.current += 1;
         setPendingApprovals((prev) =>
           prev.filter((x) => x.request_id !== ev.payload.request_id)
         );
@@ -226,6 +234,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
       unsubs.forEach((u) => u());
     };
   }, [
+    approvalEventEpochRef,
     notifyFilterRef,
     setAttentionEvents,
     setLoopAlerts,

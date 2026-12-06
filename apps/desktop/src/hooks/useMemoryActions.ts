@@ -888,7 +888,35 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       inFlightRef.current.add(opKey);
       const targetProj = selectedProjectPath;
       try {
-        const res = await invoke<MemoryMutationResult>("undo_memory_mutation", { undoId });
+        let res: MemoryMutationResult;
+        try {
+          res = await invoke<MemoryMutationResult>("undo_memory_mutation", {
+            undoId,
+            force: false,
+          });
+        } catch (err) {
+          const msg = String(err);
+          const isHashConflict =
+            msg.includes("哈希") ||
+            msg.includes("已被修改") ||
+            msg.includes("已被后续修改") ||
+            msg.includes("已变化") ||
+            msg.includes("冲突") ||
+            msg.toLowerCase().includes("modified") ||
+            msg.toLowerCase().includes("force");
+          if (
+            isHashConflict &&
+            typeof window !== "undefined" &&
+            window.confirm("目标文件在撤销点之后已被修改，仍要强制恢复该历史版本吗？")
+          ) {
+            res = await invoke<MemoryMutationResult>("undo_memory_mutation", {
+              undoId,
+              force: true,
+            });
+          } else {
+            throw err;
+          }
+        }
         showToast(res.message);
         if (targetProj && selectedProjectPathRef.current === targetProj) {
           await loadProjectMemory(targetProj);

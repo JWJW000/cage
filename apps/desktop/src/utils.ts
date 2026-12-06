@@ -40,6 +40,23 @@ export function fmtTokens(n: number): string {
   return String(n);
 }
 
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+export function fmtLocalTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 19);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
+export function fmtLocalDateTime(iso: string, includeSeconds = false): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return iso.slice(0, includeSeconds ? 19 : 16).replace("T", " ");
+  }
+  const base = `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return includeSeconds ? `${base}:${pad2(d.getSeconds())}` : base;
+}
+
 export function fmtMoney(officialUsd: number, cfg?: CageConfig | null): string {
   const mult = cfg ? Math.max(0.01, cfg.group_multiplier) : 1.0;
   const isCny = cfg ? cfg.currency.toUpperCase() === "CNY" : true;

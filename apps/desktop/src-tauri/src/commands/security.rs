@@ -167,19 +167,31 @@ pub(crate) async fn get_agent_hooks() -> Result<Vec<AgentHookInfo>, String> {
 
 #[tauri::command]
 pub(crate) async fn install_guard(dry_run: bool) -> Result<HookInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || install_claude_hook(dry_run, None))
-        .await
-        .map_err(|e| format!("安装护栏钩子线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = install_claude_hook(dry_run, None);
+        if !dry_run && res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("安装护栏钩子线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
 #[tauri::command]
 pub(crate) async fn uninstall_guard(dry_run: bool) -> Result<HookInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || uninstall_claude_hook(dry_run))
-        .await
-        .map_err(|e| format!("卸载护栏钩子线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = uninstall_claude_hook(dry_run);
+        if !dry_run && res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("卸载护栏钩子线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -188,10 +200,16 @@ pub(crate) async fn install_hook_for_agent(
     agent_id: String,
     dry_run: bool,
 ) -> Result<HookInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || install_agent_hook(&agent_id, dry_run, None))
-        .await
-        .map_err(|e| format!("安装护栏钩子线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = install_agent_hook(&agent_id, dry_run, None);
+        if !dry_run && res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("安装护栏钩子线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -200,10 +218,16 @@ pub(crate) async fn uninstall_hook_for_agent(
     agent_id: String,
     dry_run: bool,
 ) -> Result<HookInstallResult, String> {
-    tauri::async_runtime::spawn_blocking(move || uninstall_agent_hook(&agent_id, dry_run))
-        .await
-        .map_err(|e| format!("卸载护栏钩子线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = uninstall_agent_hook(&agent_id, dry_run);
+        if !dry_run && res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("卸载护栏钩子线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -262,10 +286,16 @@ pub(crate) async fn get_guard_events(limit: usize) -> Result<Vec<GuardEvent>, St
 
 #[tauri::command]
 pub(crate) async fn fix_audit_permissions(target: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || fix_file_permissions(&target))
-        .await
-        .map_err(|e| format!("修复权限线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = fix_file_permissions(&target);
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("修复权限线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -482,7 +512,7 @@ pub(crate) async fn probe_mcp_servers(cwd: Option<String>) -> Result<McpSecurity
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(expand_tilde_path);
         let pin_path = default_pin_store_path();
         probe_all_mcp_servers_with_options(
             cwd_pb.as_deref(),
@@ -506,15 +536,19 @@ pub(crate) async fn pin_mcp_server(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(expand_tilde_path);
         let pin_path = default_pin_store_path();
-        pin_mcp_server_with_options(
+        let res = pin_mcp_server_with_options(
             &source,
             &server_name,
             cwd_pb.as_deref(),
             Duration::from_secs(5),
             pin_path.as_deref(),
-        )
+        );
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
     })
     .await
     .map_err(|e| format!("锁定 MCP 工具签名异常: {e}"))?
@@ -533,14 +567,18 @@ pub(crate) async fn unpin_mcp_server(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .map(expand_tilde_path);
         let pin_path = default_pin_store_path();
-        core_unpin_mcp_server_with_options(
+        let res = core_unpin_mcp_server_with_options(
             &source,
             &server_name,
             cwd_pb.as_deref(),
             pin_path.as_deref(),
-        )
+        );
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
     })
     .await
     .map_err(|e| format!("解除 MCP 工具锁定失败: {e}"))?
@@ -550,10 +588,16 @@ pub(crate) async fn unpin_mcp_server(
 
 #[tauri::command]
 pub(crate) async fn auto_fix_audit_finding(id: String, target: String) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || fix_audit_finding(&id, &target))
-        .await
-        .map_err(|e| format!("自动修复审计项异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = fix_audit_finding(&id, &target);
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("自动修复审计项异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -723,7 +767,11 @@ pub(crate) async fn init_repo_policy_cmd(
     auto_trust: bool,
 ) -> Result<RepoPolicyReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        core_init_repo_policy(&project_path, &preset, force, auto_trust)
+        let res = core_init_repo_policy(&project_path, &preset, force, auto_trust);
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
     })
     .await
     .map_err(|e| format!("初始化仓级策略异常: {e}"))?
@@ -739,7 +787,11 @@ pub(crate) async fn write_repo_policy_cmd(
     auto_trust: bool,
 ) -> Result<RepoPolicyReport, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        core_write_repo_policy_spec(&project_path, &spec, force, auto_trust)
+        let res = core_write_repo_policy_spec(&project_path, &spec, force, auto_trust);
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
     })
     .await
     .map_err(|e| format!("保存仓级策略异常: {e}"))?
@@ -752,19 +804,31 @@ pub(crate) async fn trust_repo_policy_cmd(
     project_path: String,
     force: bool,
 ) -> Result<RepoPolicyReport, String> {
-    tauri::async_runtime::spawn_blocking(move || core_trust_repo_policy(&project_path, force))
-        .await
-        .map_err(|e| format!("信任仓级策略异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = core_trust_repo_policy(&project_path, force);
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("信任仓级策略异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
 #[tauri::command]
 pub(crate) async fn revoke_repo_policy_cmd(project_path: String) -> Result<RepoPolicyReport, String> {
-    tauri::async_runtime::spawn_blocking(move || core_revoke_repo_policy(&project_path))
-        .await
-        .map_err(|e| format!("撤销仓级策略信任异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = core_revoke_repo_policy(&project_path);
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("撤销仓级策略信任异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -793,6 +857,7 @@ pub(crate) async fn check_repo_policy_cmd(
 pub(crate) async fn reset_tool_trace_loop_cmd(cwd: Option<String>) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         cage_core::trace::record_loop_reset_marker(cwd.as_deref(), None)?;
+        cage_core::doctor::invalidate_doctor_cache();
         Ok::<bool, cage_core::CageError>(true)
     })
     .await
@@ -806,10 +871,16 @@ pub(crate) async fn register_mcp_gateway_cmd(
     agent_id: String,
     dry_run: bool,
 ) -> Result<Vec<McpActionResult>, String> {
-    tauri::async_runtime::spawn_blocking(move || core_register_gateway_multi(&agent_id, dry_run))
-        .await
-        .map_err(|e| format!("接入 MCP 网关线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = core_register_gateway_multi(&agent_id, dry_run);
+        if !dry_run && res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("接入 MCP 网关线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -828,7 +899,11 @@ pub(crate) async fn migrate_mcp_gateway_cmd(
     rollback: bool,
 ) -> Result<cage_core::mcp_gateway::GatewayMigrateResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        cage_core::mcp_gateway::migrate_client_to_gateway(&agent_id, dry_run, rollback)
+        let res = cage_core::mcp_gateway::migrate_client_to_gateway(&agent_id, dry_run, rollback);
+        if !dry_run && res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
     })
     .await
     .map_err(|e| format!("迁移 MCP 网关线程异常: {e}"))?

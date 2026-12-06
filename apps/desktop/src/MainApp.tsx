@@ -245,7 +245,9 @@ export function MainApp({
   const configSaveTimer = useRef<number | null>(null);
   const configWriteSeqRef = useRef(0);
   const configSaveInFlightCountRef = useRef(0);
+  const inFlightConfigSaveRef = useRef<Promise<void> | null>(null);
   const pendingConfigDraftRef = useRef<CageConfig | null>(null);
+  const approvalEventEpochRef = useRef(0);
   const memoryLoadSeqRef = useRef(0);
   const memoryLoadingSeqRef = useRef(0);
   const traceSeqRef = useRef(0);
@@ -296,24 +298,48 @@ export function MainApp({
       window.clearTimeout(configSaveTimer.current);
       configSaveTimer.current = null;
     }
+    if (inFlightConfigSaveRef.current) {
+      await inFlightConfigSaveRef.current;
+    }
     const draft = pendingConfigDraftRef.current;
     pendingConfigDraftRef.current = null;
     if (draft && !IS_DEMO && IS_TAURI) {
       const seq = ++configWriteSeqRef.current;
       configSaveInFlightCountRef.current += 1;
-      try {
-        const saved = await invoke<CageConfig>("update_config", { config: draft });
-        if (configWriteSeqRef.current === seq) {
-          setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+      const savePromise = (async () => {
+        try {
+          const saved = await invoke<CageConfig>("update_config", { config: draft });
+          if (configWriteSeqRef.current === seq) {
+            setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+          }
+        } catch (e) {
+          if (configWriteSeqRef.current === seq) {
+            showToast(`保存配置失败：${String(e)}`, "err");
+            try {
+              const fresh = await invoke<CageConfig>("get_config");
+              if (configWriteSeqRef.current === seq) {
+                setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
+              }
+            } catch {
+              // keep last known state if reload fails
+            }
+          }
+        } finally {
+          configSaveInFlightCountRef.current = Math.max(0, configSaveInFlightCountRef.current - 1);
         }
-      } catch {
+      })();
+      inFlightConfigSaveRef.current = savePromise;
+      try {
+        await savePromise;
       } finally {
-        configSaveInFlightCountRef.current = Math.max(0, configSaveInFlightCountRef.current - 1);
+        if (inFlightConfigSaveRef.current === savePromise) {
+          inFlightConfigSaveRef.current = null;
+        }
       }
     } else {
       configWriteSeqRef.current += 1;
     }
-  }, []);
+  }, [showToast]);
 
   const loadProjectMemory = useCallback(
     async (projectPath: string, forceRefresh = false) => {
@@ -367,6 +393,7 @@ export function MainApp({
       if (!silent) setRefreshing(true);
       const seqBefore = configWriteSeqRef.current;
       const traceSeqBefore = traceSeqRef.current;
+      const approvalEpochBefore = approvalEventEpochRef.current;
       try {
         const bundle = await invoke<DashboardBundle>("get_dashboard_bundle", { forceRefresh });
         setStatus((prev) =>
@@ -379,7 +406,9 @@ export function MainApp({
         );
         setLicense(bundle.license);
         setAttentionEvents(bundle.attention_events);
-        setPendingApprovals(bundle.pending_approvals ?? []);
+        if (approvalEventEpochRef.current === approvalEpochBefore) {
+          setPendingApprovals(bundle.pending_approvals ?? []);
+        }
         setOrphans(bundle.orphans);
         setLiveSessions(bundle.live_sessions);
         setQuotas(bundle.quotas);
@@ -590,6 +619,7 @@ export function MainApp({
     pendingApprovals,
     worktreeRadar,
     selectedProjectPath,
+    approvalEventEpochRef,
     flushPendingConfigSave,
     setStatus,
     setOrphans,
@@ -636,6 +666,7 @@ export function MainApp({
     configSaveTimer,
     configWriteSeqRef,
     configSaveInFlightCountRef,
+    inFlightConfigSaveRef,
     pendingConfigDraftRef,
     flushPendingConfigSave,
     setStatus,
@@ -660,6 +691,7 @@ export function MainApp({
     viewRef,
     traceHoursRef,
     traceSeqRef,
+    approvalEventEpochRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,

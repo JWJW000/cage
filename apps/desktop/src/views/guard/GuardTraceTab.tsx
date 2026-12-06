@@ -3,7 +3,7 @@ import { Activity, AlertTriangle, RefreshCw } from "lucide-react";
 import { MacPopUpButton } from "../../components/ui/MacPopUpButton";
 import { SegmentedControl } from "../../components/ui/SegmentedControl";
 import type { CageConfig, StatusSnapshot, ToolTraceReport } from "../../types";
-import { fmtTokens } from "../../utils";
+import { fmtLocalTime, fmtTokens } from "../../utils";
 
 interface GuardTraceTabProps {
   status: StatusSnapshot;
@@ -371,7 +371,7 @@ export function GuardTraceTab({
                     )}
                   </div>
                   <span className="muted mono" style={{ fontSize: 10.5, flexShrink: 0 }}>
-                    {ev.timestamp.slice(11, 19)}
+                    {fmtLocalTime(ev.timestamp)}
                   </span>
                 </div>
               ))

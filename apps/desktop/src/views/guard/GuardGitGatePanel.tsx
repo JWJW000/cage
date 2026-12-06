@@ -101,6 +101,7 @@ export function GuardGitGatePanel({
               value={diffScope}
               onChange={async (next) => {
                 setDiffScope(next);
+                setScopedSecretsReport(null);
                 if (selectedWorkspace && onScanStagedSecrets) {
                   const targetWs = selectedWorkspace;
                   const seq = ++scopedScanSeqRef.current;

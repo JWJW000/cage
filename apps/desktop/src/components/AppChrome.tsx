@@ -225,7 +225,7 @@ export function AppTopbar({
       <div className="topbar-right">
         <button
           className="icon-btn"
-          title={effectiveTheme === "dark" ? "切换浅色陶瓷主题" : "切换深色石墨主题"}
+          title={effectiveTheme === "dark" ? "切换浅色主题" : "切换深色主题"}
           onClick={() => onThemeChange(effectiveTheme === "dark" ? "light" : "dark")}
         >
           {effectiveTheme === "dark" ? <Sun size={14} /> : <Moon size={14} />}

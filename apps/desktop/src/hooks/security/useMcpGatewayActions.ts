@@ -48,6 +48,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
   const probeSeqRef = useRef(0);
   const inFlightPinKeysRef = useRef<Set<string>>(new Set());
   const gatewayOpInFlightRef = useRef(false);
+  const gatewayRefreshSeqRef = useRef(0);
 
   const handleRegisterCageMcp = useCallback(
     async (agentId: string) => {
@@ -696,19 +697,24 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
       return;
     }
     if (!IS_TAURI) return;
+    const seq = ++gatewayRefreshSeqRef.current;
     setRefreshingGateway(true);
     try {
       const st = await invoke<McpGatewayStatus>("refresh_mcp_gateway_catalog_cmd", {
         sourceFilter: null,
       });
+      if (gatewayRefreshSeqRef.current !== seq) return;
       setMcpGateway(st);
       setGatewayError(null);
       showToast(`已刷新 ${st.upstream_server_count} 个上游 · 共 ${st.total_upstream_tools} 个工具`);
     } catch (e) {
+      if (gatewayRefreshSeqRef.current !== seq) return;
       setGatewayError(String(e));
       showToast(`刷新 MCP 网关目录失败：${String(e)}`, "err");
     } finally {
-      setRefreshingGateway(false);
+      if (gatewayRefreshSeqRef.current === seq) {
+        setRefreshingGateway(false);
+      }
     }
   }, [showToast]);
 

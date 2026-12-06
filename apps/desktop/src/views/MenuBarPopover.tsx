@@ -68,6 +68,7 @@ export function MenuBarPopover({
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
   const manualRefreshSeqRef = useRef(0);
+  const approvalEventEpochRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -136,12 +137,17 @@ export function MenuBarPopover({
       }
       if (!isTauri) return;
       const seq = ++loadSeqRef.current;
+      const approvalEpochBefore = approvalEventEpochRef.current;
       const manualSeq = quiet ? 0 : ++manualRefreshSeqRef.current;
       if (!quiet) setRefreshing(true);
       try {
         const pop = await invoke<TrayPopoverState>("get_tray_popover_state");
         if (!mountedRef.current || loadSeqRef.current !== seq) return;
-        setState(pop);
+        setState((prev) =>
+          prev && approvalEventEpochRef.current !== approvalEpochBefore
+            ? { ...pop, pending_approvals: prev.pending_approvals }
+            : pop
+        );
         if (pop.quotas) {
           setQuotas(pop.quotas);
         } else {
@@ -191,6 +197,7 @@ export function MenuBarPopover({
         if (document.visibilityState === "visible") loadPopover(true);
       }),
       listen<PendingApprovalRequest>("cage://approval-request", (ev) => {
+        approvalEventEpochRef.current += 1;
         setState((prev) => {
           if (!prev) return prev;
           const existing = prev.pending_approvals ?? [];
@@ -202,6 +209,7 @@ export function MenuBarPopover({
         });
       }),
       listen<{ request_id: string }>("cage://approval-resolved", (ev) => {
+        approvalEventEpochRef.current += 1;
         setState((prev) => {
           if (!prev) return prev;
           return {
@@ -272,6 +280,7 @@ export function MenuBarPopover({
         allow,
         reason: null,
       });
+      approvalEventEpochRef.current += 1;
       setState((prev) =>
         prev
           ? {

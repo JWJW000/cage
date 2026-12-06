@@ -145,6 +145,7 @@ export function RuntimeView({
     setCreateWorktreeOpen(false);
     setActiveHandoff(null);
     setLoadingHandoff(false);
+    onCloseReplay?.();
   };
 
   const openDiffDrawer = async (wtPath: string) => {

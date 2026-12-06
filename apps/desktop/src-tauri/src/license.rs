@@ -45,18 +45,21 @@ fn license_file_path() -> Option<PathBuf> {
 }
 
 pub fn load_license() -> LicenseState {
-    let path = match license_file_path() {
-        Some(p) => p,
-        None => return LicenseState::default(),
+    let Some(path) = license_file_path() else {
+        return LicenseState::default();
     };
-    let text = match cage_core::system::read_file_capped_nofollow(&path, MAX_LICENSE_FILE_BYTES) {
+    load_license_from(&path)
+}
+
+fn load_license_from(path: &Path) -> LicenseState {
+    let text = match cage_core::system::read_file_capped_nofollow(path, MAX_LICENSE_FILE_BYTES) {
         Some(t) => t,
         None => return LicenseState::default(),
     };
     let mut state: LicenseState = serde_json::from_str(&text).unwrap_or_default();
     if state.active {
         if let Some(grace) = state.offline_grace_until {
-            if Utc::now() > grace && state.plan != "pro_eval" {
+            if Utc::now() > grace {
                 state.active = false;
                 state.message = "Offline verification grace window expired; click Re-verify when online.".into();
             }
@@ -529,6 +532,20 @@ mod tests {
             assert!(activate_license_at(Some(&sym), "CAGE-EVAL-2026").is_err());
             assert_eq!(fs::read_to_string(&victim).unwrap(), "KEEP");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn expired_pro_eval_license_deactivates_after_grace_window() {
+        let dir = std::env::temp_dir().join(format!("cage-lic-exp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("license.json");
+        let mut eval = activate_license_at(Some(&path), "CAGE-EVAL-2026").unwrap();
+        eval.offline_grace_until = Some(Utc::now() - Duration::days(1));
+        save_license_to(&path, &eval).unwrap();
+        let loaded = load_license_from(&path);
+        assert!(!loaded.active, "expired pro_eval license must become inactive");
         let _ = fs::remove_dir_all(&dir);
     }
 }

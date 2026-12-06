@@ -262,7 +262,7 @@ pub(crate) async fn undo_memory_mutation(
     undo_id: String,
     force: Option<bool>,
 ) -> Result<MemoryMutationResult, String> {
-    let allow_force = force.unwrap_or(true);
+    let allow_force = force.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || undo_memory_edit_checked(&undo_id, allow_force))
         .await
         .map_err(|e| format!("撤销记忆修改线程异常: {e}"))?

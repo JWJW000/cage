@@ -477,6 +477,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
           allow,
           reason: reason ?? null,
         });
+        deps.approvalEventEpochRef.current += 1;
         setPendingApprovals((prev) => prev.filter((p) => p.request_id !== requestId));
         if (resolved) {
           showToast(allow ? `已放行 · ${agentLabel}` : `已拒绝 · ${agentLabel}`);

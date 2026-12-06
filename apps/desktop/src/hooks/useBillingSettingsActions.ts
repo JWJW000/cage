@@ -32,6 +32,7 @@ export interface BillingSettingsActionsDeps {
   configSaveTimer: MutableRefObject<number | null>;
   configWriteSeqRef: MutableRefObject<number>;
   configSaveInFlightCountRef: MutableRefObject<number>;
+  inFlightConfigSaveRef: MutableRefObject<Promise<void> | null>;
   pendingConfigDraftRef: MutableRefObject<CageConfig | null>;
   flushPendingConfigSave: () => Promise<void>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
@@ -57,6 +58,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     configSaveTimer,
     configWriteSeqRef,
     configSaveInFlightCountRef,
+    inFlightConfigSaveRef,
     pendingConfigDraftRef,
     flushPendingConfigSave,
     setStatus,
@@ -255,36 +257,52 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         }, 350);
         return;
       }
-      configSaveTimer.current = window.setTimeout(async () => {
+      configSaveTimer.current = window.setTimeout(() => {
         configSaveTimer.current = null;
         pendingConfigDraftRef.current = null;
         configSaveInFlightCountRef.current += 1;
-        try {
-          const saved = await invoke<CageConfig>("update_config", { config: next });
-          if (configWriteSeqRef.current === seq) {
-            setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
-            showToast("配置已保存");
-          }
-        } catch (e) {
-          if (configWriteSeqRef.current === seq) {
-            showToast(`保存配置失败：${String(e)}`, "err");
-            invoke<CageConfig>("get_config")
-              .then((fresh) => {
+        let savePromise: Promise<void> | null = null;
+        savePromise = (async () => {
+          try {
+            const saved = await invoke<CageConfig>("update_config", { config: next });
+            if (configWriteSeqRef.current === seq) {
+              setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
+              showToast("配置已保存");
+            }
+          } catch (e) {
+            if (configWriteSeqRef.current === seq) {
+              showToast(`保存配置失败：${String(e)}`, "err");
+              try {
+                const fresh = await invoke<CageConfig>("get_config");
                 if (configWriteSeqRef.current === seq) {
                   setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
                 }
-              })
-              .catch(() => {});
+              } catch {
+                // ignore fallback load failure
+              }
+            }
+          } finally {
+            configSaveInFlightCountRef.current = Math.max(
+              0,
+              configSaveInFlightCountRef.current - 1
+            );
+            if (savePromise && inFlightConfigSaveRef.current === savePromise) {
+              inFlightConfigSaveRef.current = null;
+            }
           }
-        } finally {
-          configSaveInFlightCountRef.current = Math.max(
-            0,
-            configSaveInFlightCountRef.current - 1
-          );
-        }
+        })();
+        inFlightConfigSaveRef.current = savePromise;
       }, 350);
     },
-    [configSaveInFlightCountRef, configSaveTimer, configWriteSeqRef, pendingConfigDraftRef, setStatus, showToast]
+    [
+      configSaveInFlightCountRef,
+      configSaveTimer,
+      configWriteSeqRef,
+      inFlightConfigSaveRef,
+      pendingConfigDraftRef,
+      setStatus,
+      showToast,
+    ]
   );
 
 

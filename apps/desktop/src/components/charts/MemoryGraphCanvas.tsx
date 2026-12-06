@@ -865,12 +865,15 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
 
   // Edges adapted for current layout (in radial mode root connects directly to sources)
   const renderEdges = useMemo(() => {
-    if (layout === "flow") {
-      return filteredGraph.edges.filter(
-        (e) => geometry.pos.has(e.from) && geometry.pos.has(e.to)
-      );
-    }
     const out: { edge: GraphEdge; origIdx: number }[] = [];
+    if (layout === "flow") {
+      filteredGraph.edges.forEach((e, idx) => {
+        if (geometry.pos.has(e.from) && geometry.pos.has(e.to)) {
+          out.push({ edge: e, origIdx: idx });
+        }
+      });
+      return out;
+    }
     filteredGraph.edges.forEach((e, idx) => {
       if (e.kind === "contains" && e.from.startsWith("group:")) {
         if (geometry.pos.has("root") && geometry.pos.has(e.to)) {
@@ -1177,10 +1180,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
               )}
 
               {/* Edges */}
-              {(layout === "flow"
-                ? (renderEdges as GraphEdge[]).map((edge, idx) => ({ edge, origIdx: idx }))
-                : (renderEdges as { edge: GraphEdge; origIdx: number }[])
-              ).map(({ edge: e, origIdx }, idx) => {
+              {renderEdges.map(({ edge: e, origIdx }, idx) => {
                 const a = geometry.pos.get(e.from);
                 const b = geometry.pos.get(e.to);
                 if (!a || !b) return null;

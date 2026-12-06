@@ -82,6 +82,8 @@ export function LlmHubPanel({
   const hubRef = useRef(hub);
   hubRef.current = hub;
   const discoverSeqRef = useRef(0);
+  const fetchModelsSeqRef = useRef(0);
+  const testProviderSeqRef = useRef(0);
   const importModalOpenRef = useRef(false);
   importModalOpenRef.current = importModalOpen;
 
@@ -89,6 +91,8 @@ export function LlmHubPanel({
     return () => {
       importModalOpenRef.current = false;
       discoverSeqRef.current += 1;
+      fetchModelsSeqRef.current += 1;
+      testProviderSeqRef.current += 1;
     };
   }, []);
 
@@ -150,67 +154,124 @@ export function LlmHubPanel({
     mutateHub(() => nextHub);
   };
 
+  const clearRefIf = (
+    ref: LlmModelRef | null,
+    providerId: string,
+    modelId?: string
+  ): LlmModelRef | null => {
+    if (!ref || ref.provider_id !== providerId) return ref;
+    if (modelId === undefined || ref.model_id === modelId) return null;
+    return ref;
+  };
+
   const updateProvider = (id: string, patch: Partial<LlmProviderConfig>) => {
+    mutateHub((cur) => {
+      const nextProviders = cur.providers.map((p) => (p.id === id ? { ...p, ...patch } : p));
+      if (patch.enabled === false) {
+        return {
+          ...cur,
+          providers: nextProviders,
+          default_model: clearRefIf(cur.default_model, id),
+          audit_model: clearRefIf(cur.audit_model, id),
+          fallback_model: clearRefIf(cur.fallback_model, id),
+        };
+      }
+      return {
+        ...cur,
+        providers: nextProviders,
+      };
+    });
+  };
+
+  const handleToggleModelEnabled = (providerId: string, modelId: string, enabled: boolean) => {
     mutateHub((cur) => ({
       ...cur,
-      providers: cur.providers.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+      providers: cur.providers.map((p) =>
+        p.id === providerId
+          ? {
+              ...p,
+              models: p.models.map((x) => (x.id === modelId ? { ...x, enabled } : x)),
+            }
+          : p
+      ),
+      default_model: enabled ? cur.default_model : clearRefIf(cur.default_model, providerId, modelId),
+      audit_model: enabled ? cur.audit_model : clearRefIf(cur.audit_model, providerId, modelId),
+      fallback_model: enabled
+        ? cur.fallback_model
+        : clearRefIf(cur.fallback_model, providerId, modelId),
+    }));
+  };
+
+  const handleRemoveModel = (providerId: string, modelId: string) => {
+    mutateHub((cur) => ({
+      ...cur,
+      providers: cur.providers.map((p) =>
+        p.id === providerId
+          ? { ...p, models: p.models.filter((x) => x.id !== modelId) }
+          : p
+      ),
+      default_model: clearRefIf(cur.default_model, providerId, modelId),
+      audit_model: clearRefIf(cur.audit_model, providerId, modelId),
+      fallback_model: clearRefIf(cur.fallback_model, providerId, modelId),
     }));
   };
 
   const handleAddFromPreset = (preset: LlmPresetDef) => {
-    const existingIds = new Set(hub.providers.map((p) => p.id));
-    let newId = preset.id;
-    let n = 2;
-    while (existingIds.has(newId)) {
-      newId = `${preset.id}-${n}`;
-      n += 1;
-    }
-    const existingNames = new Set(hub.providers.map((p) => p.name.toLowerCase()));
-    let newName = preset.name;
-    let k = 2;
-    while (existingNames.has(newName.toLowerCase())) {
-      newName = `${preset.name} · ${k}`;
-      k += 1;
-    }
-    const created: LlmProviderConfig = {
-      id: newId,
-      name: newName,
-      preset: preset.id,
-      protocol: preset.protocol,
-      base_url: preset.base_url,
-      endpoint_override: "",
-      api_key: "",
-      enabled: true,
-      use_proxy: false,
-      timeout_secs: preset.group === "local" ? 180 : 60,
-      custom_headers: [],
-      models: preset.default_models.map(inferModelItem),
-      source_tag: "manual",
-      website: preset.website,
-    };
-    const nextDefault =
-      hub.default_model ??
-      (created.models[0] ? { provider_id: created.id, model_id: created.models[0].id } : null);
-    updateHub({
-      ...hub,
-      providers: [...hub.providers, created],
-      default_model: nextDefault,
+    let createdId = preset.id;
+    mutateHub((cur) => {
+      const existingIds = new Set(cur.providers.map((p) => p.id));
+      let newId = preset.id;
+      let n = 2;
+      while (existingIds.has(newId)) {
+        newId = `${preset.id}-${n}`;
+        n += 1;
+      }
+      const existingNames = new Set(cur.providers.map((p) => p.name.toLowerCase()));
+      let newName = preset.name;
+      let k = 2;
+      while (existingNames.has(newName.toLowerCase())) {
+        newName = `${preset.name} · ${k}`;
+        k += 1;
+      }
+      createdId = newId;
+      const created: LlmProviderConfig = {
+        id: newId,
+        name: newName,
+        preset: preset.id,
+        protocol: preset.protocol,
+        base_url: preset.base_url,
+        endpoint_override: "",
+        api_key: "",
+        enabled: true,
+        use_proxy: false,
+        timeout_secs: preset.group === "local" ? 180 : 60,
+        custom_headers: [],
+        models: preset.default_models.map(inferModelItem),
+        source_tag: "manual",
+        website: preset.website,
+      };
+      const nextDefault =
+        cur.default_model ??
+        (created.models[0] ? { provider_id: created.id, model_id: created.models[0].id } : null);
+      return {
+        ...cur,
+        providers: [...cur.providers, created],
+        default_model: nextDefault,
+      };
     });
-    setSelectedId(created.id);
+    setSelectedId(createdId);
     setShowKey(false);
     setPresetModalOpen(false);
   };
 
   const handleDeleteProvider = (id: string) => {
-    const nextProviders = hub.providers.filter((p) => p.id !== id);
-    const clearIf = (ref: LlmModelRef | null) => (ref?.provider_id === id ? null : ref);
-    updateHub({
-      ...hub,
-      providers: nextProviders,
-      default_model: clearIf(hub.default_model),
-      audit_model: clearIf(hub.audit_model),
-      fallback_model: clearIf(hub.fallback_model),
-    });
+    mutateHub((cur) => ({
+      ...cur,
+      providers: cur.providers.filter((p) => p.id !== id),
+      default_model: clearRefIf(cur.default_model, id),
+      audit_model: clearRefIf(cur.audit_model, id),
+      fallback_model: clearRefIf(cur.fallback_model, id),
+    }));
     setConfirmDeleteId(null);
   };
 
@@ -218,26 +279,27 @@ export function LlmHubPanel({
     if (!activeProvider) return;
     const raw = newModelInput.trim();
     if (!raw) return;
+    const targetId = activeProvider.id;
     const ids = raw
       .split(",")
       .map((s) => s.trim())
       .filter(Boolean);
-    const existing = new Set(activeProvider.models.map((m) => m.id));
-    const additions = ids.filter((id) => !existing.has(id)).map(inferModelItem);
-    if (additions.length === 0) {
-      setNewModelInput("");
-      return;
-    }
-    const nextModels = [...additions, ...activeProvider.models];
-    const nextDefault =
-      hub.default_model ??
-      { provider_id: activeProvider.id, model_id: additions[0].id };
-    updateHub({
-      ...hub,
-      providers: hub.providers.map((p) =>
-        p.id === activeProvider.id ? { ...p, models: nextModels } : p
-      ),
-      default_model: nextDefault,
+    mutateHub((cur) => {
+      const prov = cur.providers.find((p) => p.id === targetId);
+      if (!prov) return cur;
+      const existing = new Set(prov.models.map((m) => m.id));
+      const additions = ids.filter((id) => !existing.has(id)).map(inferModelItem);
+      if (additions.length === 0) return cur;
+      const nextModels = [...additions, ...prov.models];
+      const nextDefault =
+        cur.default_model ?? { provider_id: targetId, model_id: additions[0].id };
+      return {
+        ...cur,
+        providers: cur.providers.map((p) =>
+          p.id === targetId ? { ...p, models: nextModels } : p
+        ),
+        default_model: nextDefault,
+      };
     });
     setNewModelInput("");
   };
@@ -246,9 +308,11 @@ export function LlmHubPanel({
     const target = providerOverride ?? activeProvider;
     if (!target) return;
     const targetId = target.id;
+    const seq = ++fetchModelsSeqRef.current;
     setFetchingModels(true);
     try {
       const res = await onFetchModels(target);
+      if (fetchModelsSeqRef.current !== seq) return;
       if (res?.ok && res.models.length > 0) {
         mutateHub((cur) => {
           if (!cur.providers.some((p) => p.id === targetId)) return cur;
@@ -266,7 +330,9 @@ export function LlmHubPanel({
         });
       }
     } finally {
-      setFetchingModels(false);
+      if (fetchModelsSeqRef.current === seq) {
+        setFetchingModels(false);
+      }
     }
   };
 
@@ -275,9 +341,11 @@ export function LlmHubPanel({
     if (!target) return;
     const targetId = target.id;
     const targetKey = modelId ? `${targetId}::${modelId}` : targetId;
+    const seq = ++testProviderSeqRef.current;
     setTestingTarget(targetKey);
     try {
       const res = await onTestProvider(target, modelId);
+      if (testProviderSeqRef.current !== seq) return;
       if (res) {
         setTestResults((prev) => ({ ...prev, [targetId]: res }));
         if (res.ok && res.model_id) {
@@ -302,7 +370,9 @@ export function LlmHubPanel({
         }
       }
     } finally {
-      setTestingTarget(null);
+      if (testProviderSeqRef.current === seq) {
+        setTestingTarget(null);
+      }
     }
   };
 
@@ -427,7 +497,7 @@ export function LlmHubPanel({
             </span>
             <MacPopUpButton
               value={encodeRef(hub.default_model)}
-              onChange={(v) => updateHub({ ...hub, default_model: decodeRef(v) })}
+              onChange={(v) => mutateHub((cur) => ({ ...cur, default_model: decodeRef(v) }))}
               options={[
                 { value: "", label: "未指定" },
                 ...allEnabledModelOptions,
@@ -441,7 +511,7 @@ export function LlmHubPanel({
             </span>
             <MacPopUpButton
               value={encodeRef(hub.audit_model)}
-              onChange={(v) => updateHub({ ...hub, audit_model: decodeRef(v) })}
+              onChange={(v) => mutateHub((cur) => ({ ...cur, audit_model: decodeRef(v) }))}
               options={[
                 { value: "", label: "跟随默认" },
                 ...allEnabledModelOptions,
@@ -455,7 +525,7 @@ export function LlmHubPanel({
             </span>
             <MacPopUpButton
               value={encodeRef(hub.fallback_model)}
-              onChange={(v) => updateHub({ ...hub, fallback_model: decodeRef(v) })}
+              onChange={(v) => mutateHub((cur) => ({ ...cur, fallback_model: decodeRef(v) }))}
               options={[
                 { value: "", label: "不使用" },
                 ...allEnabledModelOptions,
@@ -584,8 +654,11 @@ export function LlmHubPanel({
               setModelQuery={setModelQuery}
               fetchingModels={fetchingModels}
               testingTarget={testingTarget}
+              mutateHub={mutateHub}
               updateHub={updateHub}
               updateProvider={updateProvider}
+              onToggleModelEnabled={handleToggleModelEnabled}
+              onRemoveModel={handleRemoveModel}
               onTestClick={handleTestClick}
               onDismissTestResult={(pid) =>
                 setTestResults((prev) => {

@@ -22,7 +22,7 @@ import type {
   RepoTrustReport,
   RuleSyncPlan,
 } from "../../types";
-import { fmtBytes } from "../../utils";
+import { fmtBytes, fmtLocalDateTime } from "../../utils";
 import { CAT_META, repoTrustCategoryLabel } from "./shared";
 import { WorkspaceDietCard } from "./WorkspaceDietCard";
 import { RepoPolicyCard } from "./RepoPolicyCard";
@@ -798,7 +798,7 @@ export function MemorySourcesTab({
                     <div className="truncate" style={{ fontWeight: 500 }}>{ev.title}</div>
                     <div className="muted mono" style={{ fontSize: 11 }}>
                       {ev.actor}
-                      {ev.commit_hash ? ` · ${ev.commit_hash}` : ""} · {ev.timestamp.slice(0, 16).replace("T", " ")}
+                      {ev.commit_hash ? ` · ${ev.commit_hash}` : ""} · {fmtLocalDateTime(ev.timestamp)}
                     </div>
                   </div>
                 </div>

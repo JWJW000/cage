@@ -7,6 +7,7 @@ use cage_core::report::{generate_weekly_report, WeeklyReportResult};
 use crate::license::LicenseState;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tauri::AppHandle;
 
 #[tauri::command]
 pub(crate) async fn get_cost(days: Option<u32>) -> Result<CostReport, String> {
@@ -108,9 +109,10 @@ pub(crate) struct ModelPricingOverrideInput {
 
 #[tauri::command]
 pub(crate) async fn upsert_model_pricing_override(
+    app: AppHandle,
     override_entry: ModelPricingOverrideInput,
 ) -> Result<CageConfig, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let cfg = tauri::async_runtime::spawn_blocking(move || {
         let (default_cache_read, default_cache_write) = default_cache_rates_for_pattern(
             &override_entry.model_pattern,
             override_entry.input_per_m,
@@ -136,13 +138,18 @@ pub(crate) async fn upsert_model_pricing_override(
     })
     .await
     .map_err(|e| format!("保存自定义定价失败: {e}"))?
-    .map_err(|e: cage_core::CageError| e.to_string())
+    .map_err(|e: cage_core::CageError| e.to_string())?;
+    crate::tray::request_tray_summary_refresh(app);
+    Ok(cfg)
 }
 
 
 #[tauri::command]
-pub(crate) async fn delete_model_pricing_override(model_pattern: String) -> Result<CageConfig, String> {
-    tauri::async_runtime::spawn_blocking(move || -> Result<CageConfig, String> {
+pub(crate) async fn delete_model_pricing_override(
+    app: AppHandle,
+    model_pattern: String,
+) -> Result<CageConfig, String> {
+    let cfg = tauri::async_runtime::spawn_blocking(move || -> Result<CageConfig, String> {
         core_delete_model_pricing_override(&model_pattern).map_err(|e| e.to_string())?;
         cage_core::sessions::invalidate_sessions_cache();
         let cfg = load_config();
@@ -155,7 +162,9 @@ pub(crate) async fn delete_model_pricing_override(model_pattern: String) -> Resu
         Ok(cfg.masked_for_output())
     })
     .await
-    .map_err(|e| format!("删除自定义定价失败: {e}"))?
+    .map_err(|e| format!("删除自定义定价失败: {e}"))??;
+    crate::tray::request_tray_summary_refresh(app);
+    Ok(cfg)
 }
 
 

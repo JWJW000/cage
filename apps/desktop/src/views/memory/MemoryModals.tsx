@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, History, RotateCcw, Wand2, X } from "lucide-react";
 import { ESCAPE_PRIORITY, useEscapeLayer } from "../../components/ui/escapeStack";
 import type { BatchFixItem, MemoryFact, MemoryUndoEntry } from "../../types";
+import { fmtLocalDateTime } from "../../utils";
 import { UNDO_KIND_LABEL } from "./shared";
 
 interface Props {
@@ -85,7 +86,7 @@ export function MemoryModals({
             if (e.target === e.currentTarget) onCloseBatch();
           }}
         >
-          <div className="modal-sheet">
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="批量修复">
             <div className="modal-header">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <Wand2 size={15} style={{ color: "var(--accent)" }} />
@@ -167,7 +168,7 @@ export function MemoryModals({
             if (e.target === e.currentTarget) onCloseUndo();
           }}
         >
-          <div className="modal-sheet">
+          <div className="modal-sheet" role="dialog" aria-modal="true" aria-label="撤销记录">
             <div className="modal-header">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <History size={15} style={{ color: "var(--accent)" }} />
@@ -197,7 +198,7 @@ export function MemoryModals({
                             <strong className="truncate" style={{ fontSize: 12.5 }}>{entry.summary}</strong>
                           </div>
                           <div className="muted mono" style={{ fontSize: 11 }}>
-                            {entry.timestamp.slice(0, 19).replace("T", " ")} · {entry.files.length} 个文件
+                            {fmtLocalDateTime(entry.timestamp, true)} · {entry.files.length} 个文件
                           </div>
                         </div>
                         {entry.undone ? (

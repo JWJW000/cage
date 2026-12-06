@@ -360,11 +360,14 @@ export function CreateWorktreeDrawer({
     setCreateRepoTrust(null);
     if (!open || !createRepoPath || !onAuditRepoTrust) return;
     let cancelled = false;
-    onAuditRepoTrust(createRepoPath).then((rep) => {
-      if (!cancelled) setCreateRepoTrust(rep);
-    });
+    const timer = window.setTimeout(() => {
+      onAuditRepoTrust(createRepoPath).then((rep) => {
+        if (!cancelled) setCreateRepoTrust(rep);
+      });
+    }, 300);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [open, createRepoPath, onAuditRepoTrust]);
 

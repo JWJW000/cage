@@ -22,7 +22,7 @@ use cage_core::quota::collect_subscription_quotas_cached;
 use cage_core::sandbox::{SandboxEnvPolicy, SandboxProfileKind};
 use cage_core::sessions::{build_resume_command as core_build_resume_command, focus_live_session as core_focus_live_session, generate_session_handoff as core_generate_session_handoff, scan_live_sessions_cached, terminate_live_session as core_terminate_live_session, LiveSessionsReport, ResumePlan, SessionHandoffReport};
 use cage_core::trace::summarize_tool_traces as core_summarize_tool_traces;
-use cage_core::system::{autostart_status, detect_installed_apps, launch_command_in_terminal, list_available_terminals, open_dir_in_app, safe_kill_managed_pid, send_macos_notification_with_sound, set_autostart, InstalledApp, TerminalLaunchResult};
+use cage_core::system::{autostart_status, detect_installed_apps, launch_command_in_terminal, list_available_terminals, open_dir_in_app, resolve_preferred_terminal, safe_kill_managed_pid, send_macos_notification_with_sound, set_autostart, InstalledApp, TerminalLaunchResult};
 use cage_core::updater::{check_for_updates, install_latest_update, spawn_relaunch_helper, AppUpdateInfo, AppUpdateInstallResult};
 use cage_core::{collect_status, collect_status_fresh, collect_tray_summary, StatusSnapshot, TraySummary};
 use std::fs;
@@ -54,6 +54,18 @@ pub(crate) async fn get_dashboard_bundle(
         let cwd = std::env::current_dir().ok();
         let cfg = load_config();
         let approval_online = Some(APPROVAL_LISTENER_ONLINE.load(Ordering::Relaxed));
+        if fresh {
+            cage_core::cost::invalidate_cost_events_cache();
+            cage_core::ports::invalidate_ports_cache();
+            cage_core::orphans::invalidate_orphans_cache();
+            cage_core::quota::invalidate_quota_cache();
+            cage_core::cleaner::invalidate_cleaner_cache();
+            cage_core::memory::invalidate_memory_cache();
+            cage_core::system::invalidate_apps_cache();
+            cage_core::system::invalidate_autostart_cache();
+            cage_core::doctor::invalidate_doctor_cache();
+            cage_core::sessions::invalidate_sessions_cache();
+        }
         let (
             status,
             license_state,
@@ -66,13 +78,7 @@ pub(crate) async fn get_dashboard_bundle(
         ) = std::thread::scope(|s| {
             let cfg_ref = &cfg;
             let cwd_ref = cwd.as_deref();
-            let h_status = s.spawn(move || {
-                if fresh {
-                    collect_status_fresh(cwd_ref)
-                } else {
-                    collect_status(cwd_ref)
-                }
-            });
+            let h_status = s.spawn(move || collect_status(cwd_ref));
             let h_lic = s.spawn(license::load_license);
             let h_attn = s.spawn(|| list_attention_events(Some(20)));
             let h_orphans = s.spawn(|| {
@@ -92,7 +98,7 @@ pub(crate) async fn get_dashboard_bundle(
                     },
                 )
             });
-            let h_quotas = s.spawn(move || collect_subscription_quotas_cached(cfg_ref, fresh));
+            let h_quotas = s.spawn(move || collect_subscription_quotas_cached(cfg_ref, false));
             let h_trace = s.spawn(|| core_summarize_tool_traces(24, 60));
             let h_doc = s.spawn(move || {
                 cage_core::doctor::run_doctor_cached(
@@ -256,10 +262,13 @@ pub(crate) async fn open_in_app(bundle_id: String, path: String) -> Result<Strin
 pub(crate) async fn open_local_url(port: u16) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let url = format!("http://localhost:{port}");
-        Command::new("/usr/bin/open")
+        let status = Command::new("/usr/bin/open")
             .arg(&url)
-            .spawn()
+            .status()
             .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        if !status.success() {
+            return Err(format!("打开浏览器失败（退出码 {:?}）", status.code()));
+        }
         Ok(format!("已在默认浏览器打开 {url}"))
     })
     .await
@@ -367,8 +376,10 @@ pub(crate) async fn open_folder(path: String) -> Result<String, String> {
         } else {
             cmd.arg("-R").arg(&canon);
         }
-        cmd.spawn()
-            .map_err(|e| format!("无法打开路径: {e}"))?;
+        let status = cmd.status().map_err(|e| format!("无法打开路径: {e}"))?;
+        if !status.success() {
+            return Err(format!("打开路径失败（退出码 {:?}）", status.code()));
+        }
         Ok(format!("已打开 {path}"))
     })
     .await
@@ -488,10 +499,16 @@ pub(crate) async fn test_notification() -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) async fn install_cage_cli_to_path() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(core_install_cage_cli_to_path)
-        .await
-        .map_err(|e| format!("安装 CLI 线程异常: {e}"))?
-        .map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(|| {
+        let res = core_install_cage_cli_to_path();
+        if res.is_ok() {
+            cage_core::doctor::invalidate_doctor_cache();
+        }
+        res
+    })
+    .await
+    .map_err(|e| format!("安装 CLI 线程异常: {e}"))?
+    .map_err(|e| e.to_string())
 }
 
 
@@ -603,10 +620,13 @@ pub(crate) fn validate_external_https_url(url: &str) -> Result<String, String> {
 pub(crate) async fn open_external_url(url: String) -> Result<String, String> {
     let safe_url = validate_external_https_url(&url)?;
     tauri::async_runtime::spawn_blocking(move || {
-        Command::new("/usr/bin/open")
+        let status = Command::new("/usr/bin/open")
             .arg(&safe_url)
-            .spawn()
+            .status()
             .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        if !status.success() {
+            return Err(format!("打开链接失败（退出码 {:?}）", status.code()));
+        }
         Ok("已在默认浏览器打开链接".into())
     })
     .await
@@ -1171,14 +1191,26 @@ pub(crate) async fn create_agent_worktree_cmd(
     terminal: Option<String>,
 ) -> Result<WorktreeCreateResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<WorktreeCreateResult, String> {
-        // Validate agent/profile BEFORE mutating git worktree on disk so invalid inputs leave zero orphans.
-        let planned_cmd = if let Some(ag) = agent
+        // Validate agent/profile and terminal BEFORE mutating git worktree on disk so invalid inputs leave zero orphans.
+        let planned_launch = if let Some(ag) = agent
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
             let prof = profile.as_deref().unwrap_or("strict");
-            Some(build_sandbox_cli_command(prof, ag, None, &[], &[])?)
+            let cmd = build_sandbox_cli_command(prof, ag, None, &[], &[])?;
+            let cfg = load_config();
+            let term_id = terminal
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(cfg.preferred_terminal.as_str())
+                .to_string();
+            if resolve_preferred_terminal(&term_id).is_none() {
+                let label = if term_id.is_empty() { "auto" } else { term_id.as_str() };
+                return Err(format!("未检测到可用的终端应用（{label}）"));
+            }
+            Some((cmd, term_id))
         } else {
             None
         };
@@ -1194,14 +1226,8 @@ pub(crate) async fn create_agent_worktree_cmd(
         })
         .map_err(|e| e.to_string())?;
 
-        if let Some(cmd) = planned_cmd {
-            let cfg = load_config();
-            let term_id = terminal
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(cfg.preferred_terminal.as_str());
-            let launch = launch_command_in_terminal(term_id, Path::new(&res.worktree_path), &cmd)
+        if let Some((cmd, term_id)) = planned_launch {
+            let launch = launch_command_in_terminal(&term_id, Path::new(&res.worktree_path), &cmd)
                 .map_err(|e| e.to_string())?;
             res.launched_terminal = Some(launch.terminal_name);
         }

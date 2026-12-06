@@ -41,8 +41,11 @@ interface Props {
   setModelQuery: (val: string) => void;
   fetchingModels: boolean;
   testingTarget: string | null;
+  mutateHub: (updater: (cur: LlmHubConfig) => LlmHubConfig) => void;
   updateHub: (nextHub: LlmHubConfig) => void;
   updateProvider: (id: string, patch: Partial<LlmProviderConfig>) => void;
+  onToggleModelEnabled: (providerId: string, modelId: string, enabled: boolean) => void;
+  onRemoveModel: (providerId: string, modelId: string) => void;
   onTestClick: (modelId?: string, providerOverride?: LlmProviderConfig) => void;
   onDismissTestResult: (providerId: string) => void;
   onFetchClick: (providerOverride?: LlmProviderConfig) => void;
@@ -99,8 +102,11 @@ export function LlmProviderDetailPane({
   setModelQuery,
   fetchingModels,
   testingTarget,
+  mutateHub,
   updateHub,
   updateProvider,
+  onToggleModelEnabled,
+  onRemoveModel,
   onTestClick,
   onDismissTestResult,
   onFetchClick,
@@ -317,6 +323,7 @@ export function LlmProviderDetailPane({
               setBaseUrlDraftOverride(val === activeProvider.base_url ? null : val);
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Enter") commitConnectionDraft();
             }}
           />
@@ -365,6 +372,7 @@ export function LlmProviderDetailPane({
                 setClearSavedKey(false);
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Enter") commitConnectionDraft();
               }}
             />
@@ -471,7 +479,7 @@ export function LlmProviderDetailPane({
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                       <button
                         className="btn ghost sm"
-                        disabled={testingTarget !== null}
+                        disabled={testingTarget !== null || needsKeyForOriginChange}
                         onClick={() => onTestClick(m.id, effectiveProvider)}
                         title="测试此模型连通与延迟"
                       >
@@ -485,13 +493,13 @@ export function LlmProviderDetailPane({
                         <button
                           className="btn ghost sm"
                           onClick={() =>
-                            updateHub({
-                              ...hub,
+                            mutateHub((cur) => ({
+                              ...cur,
                               default_model: {
                                 provider_id: activeProvider.id,
                                 model_id: m.id,
                               },
-                            })
+                            }))
                           }
                         >
                           设为默认
@@ -499,22 +507,12 @@ export function LlmProviderDetailPane({
                       )}
                       <MacToggle
                         checked={m.enabled}
-                        onChange={(v) =>
-                          updateProvider(activeProvider.id, {
-                            models: activeProvider.models.map((x) =>
-                              x.id === m.id ? { ...x, enabled: v } : x
-                            ),
-                          })
-                        }
+                        onChange={(v) => onToggleModelEnabled(activeProvider.id, m.id, v)}
                       />
                       <button
                         className="icon-btn"
                         title="移除模型"
-                        onClick={() =>
-                          updateProvider(activeProvider.id, {
-                            models: activeProvider.models.filter((x) => x.id !== m.id),
-                          })
-                        }
+                        onClick={() => onRemoveModel(activeProvider.id, m.id)}
                       >
                         <X size={12} />
                       </button>

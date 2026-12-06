@@ -21,7 +21,7 @@ pub fn commit_worktree(
     }
 
     if stage_all {
-        let add_out = git_safe_cmd(&wt_canon).args(["add", "-A"]).output()?;
+        let add_out = git_safe_worktree_cmd(&wt_canon)?.args(["add", "-A"]).output()?;
         if !add_out.status.success() {
             return Err(CageError::Command(format!(
                 "暂存工作区变更失败：{}",
@@ -201,6 +201,11 @@ pub(super) fn validate_worktree_relative_path(wt_canon: &Path, raw: &str) -> Res
         cur.push(seg);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
+                if idx + 1 < comps.len() {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝穿过符号链接父目录操作文件：`{normalized}`"
+                    )));
+                }
                 let resolved = fs::canonicalize(&cur).map_err(|_| {
                     CageError::SafetyBlocked(format!(
                         "拒绝通过悬空符号链接丢弃文件：`{normalized}`"
@@ -209,11 +214,6 @@ pub(super) fn validate_worktree_relative_path(wt_canon: &Path, raw: &str) -> Res
                 if !resolved.starts_with(wt_canon) {
                     return Err(CageError::SafetyBlocked(format!(
                         "拒绝通过越界符号链接操作：`{normalized}`"
-                    )));
-                }
-                if idx + 1 < comps.len() && path_enters_git_metadata(wt_canon, &resolved) {
-                    return Err(CageError::SafetyBlocked(format!(
-                        "禁止通过符号链接操作 `.git` 元数据目录：`{normalized}`"
                     )));
                 }
             }
@@ -329,14 +329,14 @@ pub fn discard_worktree_changes(
                 .unwrap_or(false);
 
         if in_head {
-            let st = git_safe_cmd(&wt_canon)
+            let st = git_safe_worktree_cmd(&wt_canon)?
                 .args(["restore", "--source=HEAD", "--staged", "--worktree", "--", rel])
                 .status()?;
             if !st.success() {
                 let _ = git_safe_cmd(&wt_canon)
                     .args(["reset", "-q", "HEAD", "--", rel])
                     .status();
-                let out = git_safe_cmd(&wt_canon)
+                let out = git_safe_worktree_cmd(&wt_canon)?
                     .args(["checkout", "HEAD", "--", rel])
                     .output()?;
                 if !out.status.success() {

@@ -201,6 +201,9 @@ pub(super) fn is_repo_trust_sensitive_path(path: &str) -> bool {
     matches!(
         lower.as_str(),
         ".mcp.json"
+            | ".cursor/mcp.json"
+            | ".vscode/mcp.json"
+            | ".codex/config.toml"
             | "agents.md"
             | "claude.md"
             | "gemini.md"

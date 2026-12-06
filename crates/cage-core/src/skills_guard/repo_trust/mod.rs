@@ -170,7 +170,7 @@ fn audit_repo_instructions_and_skills(
             });
             continue;
         };
-        for ent in WalkDir::new(&canon_d).max_depth(3).into_iter().flatten() {
+        for ent in WalkDir::new(&canon_d).max_depth(5).into_iter().flatten() {
             let p = ent.path();
             if ent.file_type().is_file() || ent.path_is_symlink() {
                 let rel = p

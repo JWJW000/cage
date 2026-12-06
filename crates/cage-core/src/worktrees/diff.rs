@@ -324,7 +324,7 @@ pub fn inspect_worktree_diff(
     }
 
     if validated_base.is_some() || has_head {
-        let ns_out = git_safe_cmd(&wt_canon)
+        let ns_out = git_safe_worktree_cmd(&wt_canon)?
             .args([
                 "diff",
                 "--name-status",
@@ -348,7 +348,7 @@ pub fn inspect_worktree_diff(
                 args.push(f);
             }
             args.extend(["--name-status", "-M", "-z", "--"]);
-            let ns_out = git_safe_cmd(&wt_canon).args(&args).output()?;
+            let ns_out = git_safe_worktree_cmd(&wt_canon)?.args(&args).output()?;
             if ns_out.status.success() {
                 parse_diff_name_status_z(&ns_out.stdout, &mut tracked_entries, &mut seen_paths);
             }
@@ -390,7 +390,7 @@ pub fn inspect_worktree_diff(
     const MAX_PER_FILE_DIFF_STDOUT: usize = MAX_DIFF_FILE_BYTES * 4;
     const MAX_BATCH_DIFF_STDOUT: usize = MAX_DIFF_TOTAL_BYTES * 4;
     let run_file_diff = |extra_args: &[&str], rel_path: &str, label: &str| -> Result<(String, bool)> {
-        let mut cmd = git_safe_cmd(&wt_canon);
+        let mut cmd = git_safe_worktree_cmd(&wt_canon)?;
         cmd.args([
             "-c",
             "core.quotePath=false",
@@ -416,7 +416,7 @@ pub fn inspect_worktree_diff(
 
     let (mut batched_patches, batch_truncated, batch_last_path) =
         if (validated_base.is_some() || has_head) && target_tracked.len() > 1 {
-            let mut cmd = git_safe_cmd(&wt_canon);
+            let mut cmd = git_safe_worktree_cmd(&wt_canon)?;
             cmd.args([
                 "-c",
                 "core.quotePath=false",

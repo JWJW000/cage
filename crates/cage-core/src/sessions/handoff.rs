@@ -102,19 +102,13 @@ fn collect_live_git_context(project_path: &Path) -> (Option<String>, Vec<String>
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let status_lines = Command::new("git")
-        .current_dir(project_path)
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain=v1",
-        ])
-        .output()
+    let status_lines = crate::system::safe_git_worktree_cmd(project_path)
         .ok()
+        .and_then(|mut cmd| {
+            cmd.args(["-c", "core.quotePath=false", "status", "--porcelain=v1"])
+                .output()
+                .ok()
+        })
         .filter(|o| o.status.success())
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)

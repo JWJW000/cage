@@ -59,6 +59,29 @@ fn redact_inline_short_secret_entry(entry: &str) -> String {
     out
 }
 
+fn is_verified_cage_hook_command(trimmed: &str) -> bool {
+    if trimmed.contains([
+        ';', '&', '|', '<', '>', '`', '\n', '\r', '\'', '"', '$', '(', ')', '\\',
+    ]) {
+        return false;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let is_cage_bin = first == "cage"
+        || (first.starts_with('/')
+            && !first.contains("..")
+            && Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n == "cage"));
+    if !is_cage_bin {
+        return false;
+    }
+    matches!(parts.next(), Some("guard" | "hook" | "trace" | "audit"))
+}
+
 fn hook_command_is_untrusted_rce(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
@@ -67,56 +90,7 @@ fn hook_command_is_untrusted_rce(cmd: &str) -> bool {
     if evaluate_command(trimmed).decision == GuardDecision::Block {
         return true;
     }
-    let first = trimmed.split_whitespace().next().unwrap_or("");
-    let first_base = Path::new(first)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(first)
-        .to_ascii_lowercase();
-    if first_base == "cage" {
-        return false;
-    }
-    if first.starts_with("./")
-        || first.starts_with("../")
-        || (!first.starts_with('/') && first.contains('/'))
-    {
-        return true;
-    }
-    if matches!(
-        first_base.as_str(),
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "fish"
-            | "ksh"
-            | "csh"
-            | "tcsh"
-            | "python"
-            | "python3"
-            | "node"
-            | "nodejs"
-            | "deno"
-            | "bun"
-            | "ruby"
-            | "perl"
-            | "php"
-            | "lua"
-            | "pwsh"
-            | "osascript"
-            | "curl"
-            | "wget"
-            | "nc"
-            | "ncat"
-            | "socat"
-            | "eval"
-            | "exec"
-            | "env"
-            | "sudo"
-    ) || first_base.starts_with("python3.")
-    {
-        return true;
-    }
-    trimmed.contains("$(") || trimmed.contains('`') || trimmed.contains('|')
+    !is_verified_cage_hook_command(trimmed)
 }
 
 struct ClaudeHookSignals {

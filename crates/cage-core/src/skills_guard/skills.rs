@@ -16,7 +16,7 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
     let mut out = Vec::new();
     let dir_canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
 
-    for ent in WalkDir::new(&dir_canon).max_depth(4).into_iter().flatten() {
+    for ent in WalkDir::new(&dir_canon).max_depth(6).into_iter().flatten() {
         let p = ent.path();
         if ent.path_is_symlink() {
             let escapes = fs::canonicalize(p)
@@ -249,7 +249,7 @@ pub(crate) fn scan_skills_security_in(home: &Path) -> SkillsSecurityReport {
                 continue;
             }
             let name = ent.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if matches!(name.as_str(), ".git" | ".DS_Store") {
                 continue;
             }
             let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());

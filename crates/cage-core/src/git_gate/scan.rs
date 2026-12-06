@@ -3,7 +3,7 @@ use super::helpers::{
     scan_blob_bytes_for_secrets, unquote_git_diff_path, validate_git_base_ref,
 };
 use super::ignore::{
-    is_forbidden_credential_file, is_known_media_asset, is_lockfile, load_cageignore_patterns,
+    is_forbidden_credential_file, is_known_media_asset, is_lockfile,
     load_cageignore_patterns_for_mode, matches_cageignore, read_confined_repo_file_bytes_capped,
     read_git_blob_capped, run_git_diff_capped,
 };
@@ -552,7 +552,11 @@ pub(crate) fn scan_working_tree_secrets(
     untracked_files: &[String],
 ) -> Result<StagedSecretsReport> {
     let root = resolve_gate_repo_root(repo_root)?;
-    let ignore_patterns = load_cageignore_patterns(&root);
+    let ignore_patterns = load_cageignore_patterns_for_mode(
+        &root,
+        true,
+        base_ref.map(str::trim).filter(|s| !s.is_empty()),
+    );
 
     let has_head = safe_git_cmd(&root)
         .args(["rev-parse", "--verify", "HEAD"])

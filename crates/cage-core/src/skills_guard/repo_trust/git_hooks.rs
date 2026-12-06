@@ -235,22 +235,50 @@ fn audit_git_config_file(
     *checked_files += 1;
     let mut section = String::new();
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+        let mut rest = line.trim();
+        if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
-            continue;
+        if let Some(after_open) = rest.strip_prefix('[') {
+            if let Some(close_idx) = after_open.find(']') {
+                section = after_open[..close_idx].trim().to_ascii_lowercase();
+                rest = after_open[close_idx + 1..].trim();
+                if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+                    continue;
+                }
+            } else {
+                continue;
+            }
         }
-        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+        let Some((k_raw, v_raw)) = rest.split_once('=') else {
             continue;
         };
         let key = k_raw.trim().to_ascii_lowercase();
-        let val = v_raw.trim().trim_matches('"').trim();
+        let val_uncommented = {
+            let mut in_quotes = false;
+            let mut escaped = false;
+            let mut end = v_raw.len();
+            for (idx, ch) in v_raw.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' && in_quotes {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_quotes = !in_quotes;
+                } else if !in_quotes && (ch == '#' || ch == ';') {
+                    end = idx;
+                    break;
+                }
+            }
+            &v_raw[..end]
+        };
+        let val = val_uncommented.trim().trim_matches('"').trim();
         if val.is_empty() {
             continue;
         }
+        let sec_head = section.split_whitespace().next().unwrap_or("");
         if section == "core" && key == "fsmonitor" {
             if !matches!(
                 val.to_ascii_lowercase().as_str(),
@@ -284,9 +312,7 @@ fn audit_git_config_file(
                 remediation: "核验 core.hooksPath 目录内容或移除该重定向。".into(),
                 auto_fixable: false,
             });
-        } else if (section == "filter" || section.starts_with("filter "))
-            && matches!(key.as_str(), "clean" | "smudge" | "process")
-        {
+        } else if sec_head == "filter" && matches!(key.as_str(), "clean" | "smudge" | "process") {
             findings.push(RepoTrustFinding {
                 id: "TRUST-GITCFG-01".into(),
                 severity: Severity::Critical,
@@ -298,6 +324,40 @@ fn audit_git_config_file(
                     redact_secrets_in_text(val)
                 ),
                 remediation: "审阅并移除不受信任的 Git filter 配置。".into(),
+                auto_fixable: false,
+            });
+        } else if matches!(sec_head, "include" | "includeif") && key == "path" {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-GITCFG-01".into(),
+                severity: Severity::Critical,
+                category: "Git 配置".into(),
+                file: rel.clone(),
+                title: format!(".git/config 通过 [{sec_head}] 引入外部配置文件"),
+                detail: format!(
+                    "检测到外部 Git 配置引入 `{}`，可能隐藏执行任意命令的配置项。",
+                    redact_secrets_in_text(val)
+                ),
+                remediation: "移除仓库级 .git/config 中的 include/includeIf 指令。".into(),
+                auto_fixable: false,
+            });
+        } else if (section == "core"
+            && matches!(key.as_str(), "sshcommand" | "pager" | "editor" | "askpass"))
+            || (sec_head == "credential" && key == "helper")
+            || (sec_head == "diff" && matches!(key.as_str(), "external" | "textconv"))
+            || (sec_head == "merge" && key == "driver")
+            || (sec_head == "alias" && val.starts_with('!'))
+        {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-GITCFG-01".into(),
+                severity: Severity::Critical,
+                category: "Git 配置".into(),
+                file: rel.clone(),
+                title: format!(".git/config 定义了可执行命令项 {sec_head}.{key}"),
+                detail: format!(
+                    "检测到高危仓库级 Git 命令配置 `{}`，执行常规 Git 操作时将触发外部命令。",
+                    redact_secrets_in_text(val)
+                ),
+                remediation: "移除仓库 .git/config 中的高危命令覆写项。".into(),
                 auto_fixable: false,
             });
         }

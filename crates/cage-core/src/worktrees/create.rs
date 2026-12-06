@@ -438,11 +438,11 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
 
     let wt_path_str = pre.wt_path.display().to_string();
     let add_out = if pre.branch_exists {
-        git_safe_cmd(&pre.main_repo_canon)
+        git_safe_worktree_cmd(&pre.main_repo_canon)?
             .args(["worktree", "add", "--", &wt_path_str, &pre.branch])
             .output()?
     } else if let Some(ref b_ref) = pre.base_ref {
-        git_safe_cmd(&pre.main_repo_canon)
+        git_safe_worktree_cmd(&pre.main_repo_canon)?
             .args([
                 "worktree",
                 "add",
@@ -454,7 +454,7 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
             ])
             .output()?
     } else {
-        git_safe_cmd(&pre.main_repo_canon)
+        git_safe_worktree_cmd(&pre.main_repo_canon)?
             .args(["worktree", "add", "-b", &pre.branch, "--", &wt_path_str])
             .output()?
     };
@@ -493,23 +493,27 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
                 let Some(src_file) = crate::system::open_regular_nofollow(&src_canon) else {
                     continue;
                 };
-                if src_file
-                    .metadata()
-                    .map(|m| m.len() > MAX_COPY_ENV_BYTES)
-                    .unwrap_or(true)
-                {
+                let Ok(src_meta) = src_file.metadata() else {
+                    continue;
+                };
+                if src_meta.len() > MAX_COPY_ENV_BYTES {
                     continue;
                 }
                 let mut dst_opts = fs::OpenOptions::new();
                 dst_opts.write(true).create_new(true);
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::OpenOptionsExt;
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                     let fname = Path::new(&dst_clean_rel)
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
-                    let mode = if fname.starts_with(".env") { 0o600 } else { 0o644 };
+                    let src_mode = src_meta.permissions().mode();
+                    let mode = if fname.starts_with(".env") || (src_mode & 0o077) == 0 {
+                        0o600
+                    } else {
+                        (src_mode & 0o644) | 0o600
+                    };
                     dst_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
                 }
                 let mut dst_file = match dst_opts.open(&dst) {

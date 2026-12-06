@@ -15,6 +15,45 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+fn canonicalize_trust_stage_rel(rel: &str) -> String {
+    let lower = rel.to_ascii_lowercase();
+    match lower.as_str() {
+        "agents.md" => return "AGENTS.md".into(),
+        "claude.md" => return "CLAUDE.md".into(),
+        "gemini.md" => return "GEMINI.md".into(),
+        ".mcp.json"
+        | ".cursor/mcp.json"
+        | ".vscode/mcp.json"
+        | ".codex/config.toml"
+        | ".cursorrules"
+        | ".windsurfrules"
+        | ".github/copilot-instructions.md" => return lower,
+        _ => {}
+    }
+    if lower.starts_with(".claude/settings") {
+        return lower;
+    }
+    for prefix in [
+        ".claude/commands/",
+        ".claude/rules/",
+        ".claude/skills/",
+        ".agents/skills/",
+        ".codex/skills/",
+        ".cursor/rules/",
+        ".git/hooks/",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let orig_rest = &rel[prefix.len()..];
+            if rest.ends_with("/skill.md") {
+                let dir_part = &orig_rest[..orig_rest.len() - "skill.md".len()];
+                return format!("{prefix}{dir_part}SKILL.md");
+            }
+            return format!("{prefix}{orig_rest}");
+        }
+    }
+    rel.to_string()
+}
+
 pub(super) fn scan_fast_broken_memory_refs(root: &Path, deleted_or_renamed: &[String]) -> Vec<BrokenMemoryRef> {
     if deleted_or_renamed.is_empty() {
         return Vec::new();
@@ -304,11 +343,17 @@ fn audit_staged_repo_trust_report_resolved(
             });
             continue;
         }
-        let dest = stage.path.join(rel_path);
+        let canonical_rel = canonicalize_trust_stage_rel(&entry.rel);
+        let dest = stage.path.join(&canonical_rel);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
         fs::write(&dest, &bytes)?;
+        #[cfg(unix)]
+        if entry.mode == "100755" {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o700));
+        }
     }
 
     let mut report = audit_repo_trust(&stage.path.display().to_string())?;

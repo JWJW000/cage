@@ -221,7 +221,9 @@ fn analyze_json_mcp_entry(
         .get("url")
         .or_else(|| cfg.get("serverUrl"))
         .or_else(|| cfg.get("httpUrl"))
-        .and_then(|v| v.as_str());
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let (cmd_owned, args): (String, Vec<String>) =
         if let Some(arr) = cfg.get("command").and_then(|v| v.as_array()) {
             let parts: Vec<String> = arr

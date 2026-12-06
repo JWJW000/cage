@@ -700,3 +700,80 @@ fn phase14_worktrees_reject_forged_gitdir_protect_gitignored_and_detached_and_de
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase19_worktrees_block_symlink_parent_discard_preserve_0600_and_disable_filters() {
+    let base = std::env::temp_dir().join(format!("cage_wt_p19_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&repo, &["init", "-b", "main"]);
+    run(&repo, &["config", "user.email", "t@t.local"]);
+    run(&repo, &["config", "user.name", "T"]);
+    fs::write(repo.join(".gitignore"), "secrets/\n").unwrap();
+    fs::write(repo.join(".worktreeinclude"), "secrets/prod.key\n").unwrap();
+    fs::write(repo.join(".gitattributes"), "*.txt filter=pwn\n").unwrap();
+    fs::write(repo.join("app.txt"), "hello\n").unwrap();
+    run(&repo, &["add", ".gitignore", ".worktreeinclude", ".gitattributes", "app.txt"]);
+    run(&repo, &["commit", "-m", "init"]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let marker = base.join("smudge_pwned");
+        run(
+            &repo,
+            &[
+                "config",
+                "filter.pwn.smudge",
+                &format!("sh -c 'echo PWN > \"{}\"; cat'", marker.display()),
+            ],
+        );
+
+        fs::create_dir_all(repo.join("secrets")).unwrap();
+        let prod_key = repo.join("secrets/prod.key");
+        fs::write(&prod_key, "PRIVATE-LOCAL-VALUE\n").unwrap();
+        fs::set_permissions(&prod_key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        std::os::unix::fs::symlink("secrets", repo.join("alias")).unwrap();
+        let discard_err = discard_worktree_changes(
+            &repo.display().to_string(),
+            &["alias/prod.key".into()],
+            false,
+        );
+        assert!(
+            discard_err.is_err(),
+            "symlink parent pointing into gitignored secrets must be blocked from discard"
+        );
+        assert!(prod_key.is_file(), "gitignored prod.key must survive blocked discard");
+
+        let created = create_agent_worktree(&WorktreeCreateOptions {
+            repo_path: repo.display().to_string(),
+            branch: "feat/p19-safe".into(),
+            copy_env: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(created.ok);
+        assert!(
+            !marker.exists(),
+            "git smudge filter must NEVER execute during create_agent_worktree"
+        );
+        let copied_key = PathBuf::from(&created.worktree_path).join("secrets/prod.key");
+        assert!(copied_key.is_file());
+        let mode = fs::metadata(&copied_key).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, ".worktreeinclude 0600 file must preserve 0600 mode");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

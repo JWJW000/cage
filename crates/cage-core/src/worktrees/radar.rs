@@ -184,7 +184,9 @@ fn inspect_single_repo_worktrees(
     for (idx, (wt, (dirty_files, is_merged, last_ts, bloat_bytes))) in
         porcelain.iter().zip(per_wt_data).enumerate()
     {
-        let is_main = idx == 0;
+        let is_main = fs::symlink_metadata(wt.path.join(".git"))
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false);
         let name = wt
             .path
             .file_name()

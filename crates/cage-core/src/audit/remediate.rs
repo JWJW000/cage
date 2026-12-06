@@ -285,14 +285,10 @@ pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
         .unwrap_or(true);
     let has_exact_env = is_path_gitignored(&ctx.existing, ".env", ".env")
         && is_path_gitignored(&ctx.existing, "sub/.env", ".env")
-        && (ctx.target_lower != ".env"
-            || target_ignored
-            || ctx.existing.lines().any(|l| l.trim() == ".env"));
+        && (ctx.target_lower != ".env" || target_ignored);
     let has_env_wildcard = is_path_gitignored(&ctx.existing, ".env.local", ".env.local")
         && is_path_gitignored(&ctx.existing, "sub/.env.local", ".env.local")
-        && (ctx.target_lower == ".env"
-            || target_ignored
-            || ctx.existing.lines().any(|l| l.trim() == ".env.*"));
+        && (ctx.target_lower == ".env" || target_ignored);
     let has_example_negation = ctx
         .existing
         .lines()
@@ -328,14 +324,10 @@ pub fn fix_gitignore_keys(target: &str) -> Result<String> {
         .unwrap_or(true);
     let has_pem = is_path_gitignored(&ctx.existing, "a.pem", "a.pem")
         && is_path_gitignored(&ctx.existing, "sub/a.pem", "a.pem")
-        && (!ctx.target_lower.ends_with(".pem")
-            || target_ignored
-            || ctx.existing.lines().any(|l| l.trim() == "*.pem"));
+        && (!ctx.target_lower.ends_with(".pem") || target_ignored);
     let has_key = is_path_gitignored(&ctx.existing, "a.key", "a.key")
         && is_path_gitignored(&ctx.existing, "sub/a.key", "a.key")
-        && (!ctx.target_lower.ends_with(".key")
-            || target_ignored
-            || ctx.existing.lines().any(|l| l.trim() == "*.key"));
+        && (!ctx.target_lower.ends_with(".key") || target_ignored);
     if has_pem && has_key {
         return Ok(format!(
             "Key patterns already ignored in {}",

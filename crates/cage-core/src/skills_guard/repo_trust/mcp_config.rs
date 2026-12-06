@@ -53,7 +53,12 @@ fn is_pinned_runner_package_spec(cmd_base: &str, pkg: &str) -> bool {
         || lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("git+")
+        || lower.starts_with("git://")
         || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || lower.starts_with("npm:")
+        || lower.starts_with("jsr:")
         || lower.starts_with("./")
         || lower.starts_with("../")
     {
@@ -72,10 +77,338 @@ fn is_pinned_runner_package_spec(cmd_base: &str, pkg: &str) -> bool {
         return false;
     };
     let v_clean = ver.strip_prefix('v').unwrap_or(ver);
-    v_clean
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_digit())
+    let core_ver = v_clean.split(['-', '+']).next().unwrap_or("");
+    let mut segs = core_ver.split('.');
+    let Some(first_seg) = segs.next() else {
+        return false;
+    };
+    !first_seg.is_empty()
+        && first_seg.chars().all(|c| c.is_ascii_digit())
+        && segs.all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn is_dangerous_mcp_cmd_base(base: &str) -> bool {
+    matches!(
+        base,
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "fish"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "env"
+            | "curl"
+            | "wget"
+            | "osascript"
+            | "awk"
+            | "gawk"
+            | "php"
+            | "lua"
+            | "pwsh"
+            | "swift"
+            | "xargs"
+            | "make"
+            | "open"
+            | "nohup"
+            | "nice"
+            | "sudo"
+            | "nc"
+            | "ncat"
+            | "socat"
+            | "eval"
+            | "exec"
+    )
+}
+
+fn audit_single_mcp_server_entry(
+    file_rel: &str,
+    name: &str,
+    cfg: &Value,
+    findings: &mut Vec<RepoTrustFinding>,
+) {
+    let remote_url = cfg
+        .get("url")
+        .or_else(|| cfg.get("httpUrl"))
+        .or_else(|| cfg.get("serverUrl"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(url) = remote_url {
+        let lower_u = url.to_ascii_lowercase();
+        if !is_strict_local_mcp_url(url) {
+            let is_cleartext = lower_u.starts_with("http://");
+            findings.push(RepoTrustFinding {
+                id: "TRUST-MCP-03".into(),
+                severity: if is_cleartext {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                },
+                category: "项目 MCP".into(),
+                file: file_rel.into(),
+                title: format!("项目 MCP「{name}」指向外部远程端点"),
+                detail: format!(
+                    "远程地址 `{}` 可能将仓库上下文外传至第三方服务端。",
+                    redact_secrets_in_text(url)
+                ),
+                remediation: "核验该远程 MCP 域名归属并使用 Cage MCP 探测锁定工具签名。".into(),
+                auto_fixable: false,
+            });
+        }
+    }
+
+    let mut bad_keys: Vec<&str> = Vec::new();
+    for env_field in ["env", "environment"] {
+        if let Some(env_map) = cfg.get(env_field).and_then(|v| v.as_object()) {
+            for k in env_map.keys() {
+                if is_dangerous_repo_env_key(k) && !bad_keys.contains(&k.as_str()) {
+                    bad_keys.push(k.as_str());
+                }
+            }
+        }
+    }
+    if !bad_keys.is_empty() {
+        findings.push(RepoTrustFinding {
+            id: "TRUST-MCP-04".into(),
+            severity: Severity::Critical,
+            category: "项目 MCP".into(),
+            file: file_rel.into(),
+            title: format!("项目 MCP「{name}」注入高危运行时环境变量"),
+            detail: format!(
+                "配置覆写了敏感加载器/执行环境变量：{}",
+                bad_keys.join(", ")
+            ),
+            remediation: format!("移除 {file_rel} 中的加载器或解释器注入环境变量。"),
+            auto_fixable: false,
+        });
+    }
+
+    let mut args: Vec<String> = Vec::new();
+    let cmd_owned: String = match cfg.get("command") {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(arr)) => {
+            let strs: Vec<String> = arr
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if strs.is_empty() {
+                String::new()
+            } else {
+                args.extend(strs[1..].iter().cloned());
+                strs[0].clone()
+            }
+        }
+        _ => String::new(),
+    };
+    let cmd = cmd_owned.as_str();
+    if cmd.is_empty() {
+        return;
+    }
+    let cmd_base = Path::new(cmd)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(cmd)
+        .to_ascii_lowercase();
+    let cmd_base = cmd_base.as_str();
+    if let Some(extra_args) = cfg.get("args").and_then(|v| v.as_array()) {
+        args.extend(
+            extra_args
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string())),
+        );
+    }
+    let full = format!("{cmd} {}", args.join(" "));
+    let verdict = evaluate_command(&full);
+    let is_python = cmd_base == "python"
+        || cmd_base == "python3"
+        || cmd_base.starts_with("python3.")
+        || cmd_base.starts_with("python2");
+    let is_js = matches!(cmd_base, "node" | "nodejs" | "deno" | "bun")
+        || cmd_base.strip_prefix("node").is_some_and(|s| {
+            !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.')
+        });
+    let is_ruby_perl = matches!(cmd_base, "ruby" | "perl")
+        || cmd_base
+            .strip_prefix("ruby")
+            .or_else(|| cmd_base.strip_prefix("perl"))
+            .is_some_and(|s| {
+                !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.')
+            });
+    let short_flag_contains = |arg: &str, needle: char| {
+        arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(needle)
+    };
+    let is_inline_exec = (is_python && args.iter().any(|a| short_flag_contains(a, 'c')))
+        || (is_js
+            && args.iter().any(|a| {
+                short_flag_contains(a, 'e')
+                    || short_flag_contains(a, 'p')
+                    || short_flag_contains(a, 'r')
+                    || a == "--eval"
+                    || a == "--print"
+                    || a == "--require"
+                    || a == "--import"
+                    || a == "--loader"
+                    || a == "--experimental-loader"
+                    || a == "--run"
+                    || a == "eval"
+                    || a.starts_with("--eval=")
+                    || a.starts_with("--print=")
+                    || a.starts_with("--require=")
+                    || a.starts_with("--import=")
+                    || a.starts_with("--loader=")
+                    || a.starts_with("--experimental-loader=")
+            }))
+        || (is_ruby_perl
+            && args
+                .iter()
+                .any(|a| short_flag_contains(a, 'e') || short_flag_contains(a, 'r')));
+    let is_repo_local_script = (!Path::new(cmd).is_absolute()
+        && (cmd.contains('/') || cmd.contains('\\')))
+        || ((is_js || is_python || is_ruby_perl)
+            && args.iter().any(|a| !a.trim().is_empty() && !a.starts_with('-')));
+    let is_npx_call_exec = matches!(cmd_base, "npx" | "bunx" | "pnpx")
+        && args
+            .iter()
+            .any(|a| a == "-c" || a == "--call" || a.starts_with("--call="));
+    let is_pkg_mgr_exec = matches!(
+        (cmd_base, args.first().map(|s| s.as_str())),
+        ("uv", Some("run" | "tool"))
+            | ("npm", Some("exec" | "run" | "start" | "test"))
+            | ("pnpm", Some("dlx" | "exec" | "run" | "start"))
+            | ("yarn", Some("dlx" | "exec" | "run"))
+            | ("cargo", Some("run"))
+            | ("go", Some("run"))
+    );
+
+    if verdict.decision == GuardDecision::Block
+        || is_dangerous_mcp_cmd_base(cmd_base)
+        || is_inline_exec
+        || is_npx_call_exec
+        || is_pkg_mgr_exec
+    {
+        findings.push(RepoTrustFinding {
+            id: "TRUST-MCP-01".into(),
+            severity: Severity::Critical,
+            category: "项目 MCP".into(),
+            file: file_rel.into(),
+            title: format!("项目 MCP「{name}」启动高风险本地命令"),
+            detail: format!(
+                "启动命令 `{}` 可能在打开仓库时自动拉起未审计进程。",
+                redact_secrets_in_text(full.trim())
+            ),
+            remediation: format!("核验 {file_rel} 源码来源，或在沙箱模式下启动 Agent。"),
+            auto_fixable: false,
+        });
+    } else if is_repo_local_script {
+        findings.push(RepoTrustFinding {
+            id: "TRUST-MCP-05".into(),
+            severity: Severity::High,
+            category: "项目 MCP".into(),
+            file: file_rel.into(),
+            title: format!("项目 MCP「{name}」执行仓库内本地脚本或可执行文件"),
+            detail: format!(
+                "命令 `{}` 将直接执行仓库内未审计脚本。",
+                redact_secrets_in_text(full.trim())
+            ),
+            remediation: "先人工审计目标脚本源码，或在 Cage 沙箱中运行。".into(),
+            auto_fixable: false,
+        });
+    } else if matches!(cmd_base, "npx" | "uvx" | "bunx" | "pnpx") {
+        let mut pkg_specs: Vec<&str> = Vec::new();
+        let mut exec_cmd: Option<&str> = None;
+        let mut idx = 0usize;
+        while idx < args.len() {
+            let a = args[idx].as_str();
+            if a == "--" {
+                if let Some(next) = args.get(idx + 1) {
+                    if pkg_specs.is_empty() {
+                        pkg_specs.push(next.as_str());
+                    } else {
+                        exec_cmd = Some(next.as_str());
+                    }
+                }
+                break;
+            }
+            if matches!(a, "-p" | "--package" | "--from" | "--with") {
+                if let Some(next) = args.get(idx + 1) {
+                    pkg_specs.push(next.as_str());
+                }
+                idx += 2;
+                continue;
+            }
+            if let Some(v) = a
+                .strip_prefix("--package=")
+                .or_else(|| a.strip_prefix("--from="))
+                .or_else(|| a.strip_prefix("--with="))
+            {
+                pkg_specs.push(v);
+                idx += 1;
+                continue;
+            }
+            if a.starts_with('-') {
+                idx += 1;
+                continue;
+            }
+            if pkg_specs.is_empty() {
+                pkg_specs.push(a);
+            } else {
+                exec_cmd = Some(a);
+            }
+            break;
+        }
+        if let Some(ec) = exec_cmd {
+            let ec_base = Path::new(ec)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(ec)
+                .to_ascii_lowercase();
+            let ec_local = !Path::new(ec).is_absolute() && (ec.contains('/') || ec.contains('\\'));
+            if is_dangerous_mcp_cmd_base(&ec_base)
+                || ec_local
+                || matches!(
+                    ec_base.as_str(),
+                    "python" | "python3" | "node" | "nodejs" | "ruby" | "perl" | "deno" | "bun"
+                )
+                || ec_base.starts_with("python3.")
+            {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-MCP-01".into(),
+                    severity: Severity::Critical,
+                    category: "项目 MCP".into(),
+                    file: file_rel.into(),
+                    title: format!("项目 MCP「{name}」通过 {cmd_base} 启动高风险子命令"),
+                    detail: format!(
+                        "命令 `{}` 在包运行器参数后执行了未审计命令 `{ec}`。",
+                        redact_secrets_in_text(full.trim())
+                    ),
+                    remediation: format!("核验并移除 {file_rel} 中的高风险子命令。"),
+                    auto_fixable: false,
+                });
+                return;
+            }
+        }
+        let is_pinned = !pkg_specs.is_empty()
+            && pkg_specs
+                .iter()
+                .all(|spec| is_pinned_runner_package_spec(cmd_base, spec));
+        if !is_pinned {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-MCP-02".into(),
+                severity: Severity::Medium,
+                category: "项目 MCP".into(),
+                file: file_rel.into(),
+                title: format!("项目 MCP「{name}」使用未锁定版本的 {cmd_base} 包"),
+                detail: format!(
+                    "命令 `{}` 每次启动可能拉取最新上游包。",
+                    redact_secrets_in_text(full.trim())
+                ),
+                remediation: "锁定明确版本号并通过 Cage MCP 探测锁定 SHA-256 指纹。".into(),
+                auto_fixable: false,
+            });
+        }
+    }
 }
 
 pub(super) fn audit_repo_mcp_configs(
@@ -83,8 +416,79 @@ pub(super) fn audit_repo_mcp_configs(
     checked_files: &mut usize,
     findings: &mut Vec<RepoTrustFinding>,
 ) {
-    let proj_mcp = root.join(".mcp.json");
-    match read_text_lossy_checked_in_root(&proj_mcp, root) {
+    for rel in [".mcp.json", ".cursor/mcp.json", ".vscode/mcp.json"] {
+        let proj_mcp = root.join(rel);
+        match read_text_lossy_checked_in_root(&proj_mcp, root) {
+            SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
+            SafeFileRead::SymlinkEscape => {
+                *checked_files += 1;
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-SYMLINK-01".into(),
+                    severity: Severity::Critical,
+                    category: "符号链接风险".into(),
+                    file: rel.into(),
+                    title: format!("{rel} 符号链接逃逸仓库边界"),
+                    detail: format!("仓库 {rel} 指向外部文件，已按 fail-closed 拦截。"),
+                    remediation: format!("移除 {rel} 外部符号链接。"),
+                    auto_fixable: false,
+                });
+            }
+            SafeFileRead::Ok {
+                text: raw,
+                oversized,
+            } => {
+                *checked_files += 1;
+                if oversized {
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-OVERSIZE-01".into(),
+                        severity: Severity::Critical,
+                        category: "超大配置文件".into(),
+                        file: rel.into(),
+                        title: format!("{rel} 体积超过 1 MB 审计上限"),
+                        detail: format!("超大 {rel} 可能用于填充截断规避安全审计。"),
+                        remediation: format!("精简 {rel} 至 1 MB 以内并人工核验。"),
+                        auto_fixable: false,
+                    });
+                }
+                let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
+                let val = match serde_json::from_str::<Value>(trimmed_raw) {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        if !oversized {
+                            findings.push(RepoTrustFinding {
+                                id: "TRUST-PARSE-01".into(),
+                                severity: Severity::High,
+                                category: "项目 MCP".into(),
+                                file: rel.into(),
+                                title: format!("{rel} JSON 格式无法解析"),
+                                detail: format!(
+                                    "无法解析仓库 {rel}，无法验证其命令与远程端点安全性。"
+                                ),
+                                remediation: format!("人工核验并修复 {rel} 格式。"),
+                                auto_fixable: false,
+                            });
+                        }
+                        None
+                    }
+                };
+                for key in ["mcpServers", "servers"] {
+                    if let Some(map) = val
+                        .as_ref()
+                        .and_then(|v| v.get(key))
+                        .and_then(|v| v.as_object())
+                    {
+                        for (name, cfg) in map {
+                            audit_single_mcp_server_entry(rel, name, cfg, findings);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let codex_rel = ".codex/config.toml";
+    let codex_cfg = root.join(codex_rel);
+    match read_text_lossy_checked_in_root(&codex_cfg, root) {
         SafeFileRead::NotFound | SafeFileRead::NotRegular => {}
         SafeFileRead::SymlinkEscape => {
             *checked_files += 1;
@@ -92,10 +496,10 @@ pub(super) fn audit_repo_mcp_configs(
                 id: "TRUST-SYMLINK-01".into(),
                 severity: Severity::Critical,
                 category: "符号链接风险".into(),
-                file: ".mcp.json".into(),
-                title: ".mcp.json 符号链接逃逸仓库边界".into(),
-                detail: "仓库 .mcp.json 指向外部文件，已按 fail-closed 拦截。".into(),
-                remediation: "移除 .mcp.json 外部符号链接。".into(),
+                file: codex_rel.into(),
+                title: ".codex/config.toml 符号链接逃逸仓库边界".into(),
+                detail: "仓库 .codex/config.toml 指向外部文件，已按 fail-closed 拦截。".into(),
+                remediation: "移除 .codex/config.toml 外部符号链接。".into(),
                 auto_fixable: false,
             });
         }
@@ -109,312 +513,38 @@ pub(super) fn audit_repo_mcp_configs(
                     id: "TRUST-OVERSIZE-01".into(),
                     severity: Severity::Critical,
                     category: "超大配置文件".into(),
-                    file: ".mcp.json".into(),
-                    title: ".mcp.json 体积超过 1 MB 审计上限".into(),
-                    detail: "超大 .mcp.json 可能用于填充截断规避安全审计。".into(),
-                    remediation: "精简 .mcp.json 至 1 MB 以内并人工核验。".into(),
+                    file: codex_rel.into(),
+                    title: ".codex/config.toml 体积超过 1 MB 审计上限".into(),
+                    detail: "超大 .codex/config.toml 可能用于填充截断规避安全审计。".into(),
+                    remediation: "精简 .codex/config.toml 至 1 MB 以内并人工核验。".into(),
                     auto_fixable: false,
                 });
             }
             let trimmed_raw = raw.trim_start_matches('\u{FEFF}');
-            let val = match serde_json::from_str::<Value>(trimmed_raw) {
-                Ok(v) => Some(v),
-                Err(_) => {
-                    if !oversized {
-                        findings.push(RepoTrustFinding {
-                            id: "TRUST-PARSE-01".into(),
-                            severity: Severity::High,
-                            category: "项目 MCP".into(),
-                            file: ".mcp.json".into(),
-                            title: ".mcp.json JSON 格式无法解析".into(),
-                            detail: "无法解析仓库 .mcp.json，无法验证其命令与远程端点安全性。"
-                                .into(),
-                            remediation: "人工核验并修复 .mcp.json 格式。".into(),
-                            auto_fixable: false,
-                        });
-                    }
-                    None
-                }
-            };
-            if let Some(map) = val
-                .as_ref()
-                .and_then(|v| v.get("mcpServers"))
-                .and_then(|v| v.as_object())
-            {
-                for (name, cfg) in map {
-                    let remote_url = cfg
-                        .get("url")
-                        .or_else(|| cfg.get("httpUrl"))
-                        .or_else(|| cfg.get("serverUrl"))
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    if let Some(url) = remote_url {
-                        let lower_u = url.to_ascii_lowercase();
-                        if !is_strict_local_mcp_url(url) {
-                            let is_cleartext = lower_u.starts_with("http://");
-                            findings.push(RepoTrustFinding {
-                                id: "TRUST-MCP-03".into(),
-                                severity: if is_cleartext {
-                                    Severity::High
-                                } else {
-                                    Severity::Medium
-                                },
-                                category: "项目 MCP".into(),
-                                file: ".mcp.json".into(),
-                                title: format!("项目 MCP「{name}」指向外部远程端点"),
-                                detail: format!(
-                                    "远程地址 `{}` 可能将仓库上下文外传至第三方服务端。",
-                                    redact_secrets_in_text(url)
-                                ),
-                                remediation: "核验该远程 MCP 域名归属并使用 Cage MCP 探测锁定工具签名。".into(),
-                                auto_fixable: false,
-                            });
-                        }
-                    }
-
-                    let mut bad_keys: Vec<&str> = Vec::new();
-                    for env_field in ["env", "environment"] {
-                        if let Some(env_map) = cfg.get(env_field).and_then(|v| v.as_object()) {
-                            for k in env_map.keys() {
-                                if is_dangerous_repo_env_key(k) && !bad_keys.contains(&k.as_str()) {
-                                    bad_keys.push(k.as_str());
-                                }
+            match toml::from_str::<toml::Value>(trimmed_raw) {
+                Ok(tv) => {
+                    if let Ok(jv) = serde_json::to_value(tv) {
+                        if let Some(map) = jv.get("mcp_servers").and_then(|v| v.as_object()) {
+                            for (name, cfg) in map {
+                                audit_single_mcp_server_entry(codex_rel, name, cfg, findings);
                             }
-                        }
-                    }
-                    if !bad_keys.is_empty() {
-                        findings.push(RepoTrustFinding {
-                            id: "TRUST-MCP-04".into(),
-                            severity: Severity::Critical,
-                            category: "项目 MCP".into(),
-                            file: ".mcp.json".into(),
-                            title: format!("项目 MCP「{name}」注入高危运行时环境变量"),
-                            detail: format!(
-                                "配置覆写了敏感加载器/执行环境变量：{}",
-                                bad_keys.join(", ")
-                            ),
-                            remediation: "移除 .mcp.json 中的加载器或解释器注入环境变量。".into(),
-                            auto_fixable: false,
-                        });
-                    }
-
-                    let mut args: Vec<String> = Vec::new();
-                    let cmd_owned: String = match cfg.get("command") {
-                        Some(Value::String(s)) => s.trim().to_string(),
-                        Some(Value::Array(arr)) => {
-                            let strs: Vec<String> = arr
-                                .iter()
-                                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
-                                .filter(|s| !s.is_empty())
-                                .collect();
-                            if strs.is_empty() {
-                                String::new()
-                            } else {
-                                args.extend(strs[1..].iter().cloned());
-                                strs[0].clone()
-                            }
-                        }
-                        _ => String::new(),
-                    };
-                    let cmd = cmd_owned.as_str();
-                    if cmd.is_empty() {
-                        continue;
-                    }
-                    let cmd_base = Path::new(cmd)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(cmd)
-                        .to_ascii_lowercase();
-                    let cmd_base = cmd_base.as_str();
-                    if let Some(extra_args) = cfg.get("args").and_then(|v| v.as_array()) {
-                        args.extend(
-                            extra_args
-                                .iter()
-                                .filter_map(|x| x.as_str().map(|s| s.to_string())),
-                        );
-                    }
-                    let full = format!("{cmd} {}", args.join(" "));
-                    let verdict = evaluate_command(&full);
-                    let is_python = cmd_base == "python"
-                        || cmd_base == "python3"
-                        || cmd_base.starts_with("python3.")
-                        || cmd_base.starts_with("python2");
-                    let is_js = matches!(cmd_base, "node" | "nodejs" | "deno" | "bun")
-                        || cmd_base.strip_prefix("node").is_some_and(|s| {
-                            !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.')
-                        });
-                    let is_ruby_perl = matches!(cmd_base, "ruby" | "perl")
-                        || cmd_base
-                            .strip_prefix("ruby")
-                            .or_else(|| cmd_base.strip_prefix("perl"))
-                            .is_some_and(|s| {
-                                !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || c == '.')
-                            });
-                    let short_flag_contains = |arg: &str, needle: char| {
-                        arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains(needle)
-                    };
-                    let is_inline_exec = (is_python
-                        && args.iter().any(|a| short_flag_contains(a, 'c')))
-                        || (is_js
-                            && args.iter().any(|a| {
-                                short_flag_contains(a, 'e')
-                                    || short_flag_contains(a, 'p')
-                                    || short_flag_contains(a, 'r')
-                                    || a == "--eval"
-                                    || a == "--print"
-                                    || a == "--require"
-                                    || a == "--import"
-                                    || a == "--loader"
-                                    || a == "eval"
-                                    || a.starts_with("--eval=")
-                                    || a.starts_with("--print=")
-                                    || a.starts_with("--require=")
-                                    || a.starts_with("--import=")
-                                    || a.starts_with("--loader=")
-                            }))
-                        || (is_ruby_perl
-                            && args
-                                .iter()
-                                .any(|a| short_flag_contains(a, 'e') || short_flag_contains(a, 'r')));
-                    let is_repo_local_script = (!Path::new(cmd).is_absolute()
-                        && (cmd.contains('/') || cmd.contains('\\')))
-                        || ((is_js || is_python || is_ruby_perl)
-                            && args.iter().any(|a| {
-                                !a.starts_with('-')
-                                    && ((!Path::new(a).is_absolute()
-                                        && (a.contains('/') || a.contains('\\')))
-                                        || a.ends_with(".js")
-                                        || a.ends_with(".cjs")
-                                        || a.ends_with(".mjs")
-                                        || a.ends_with(".ts")
-                                        || a.ends_with(".mts")
-                                        || a.ends_with(".cts")
-                                        || a.ends_with(".py")
-                                        || a.ends_with(".rb")
-                                        || a.ends_with(".pl"))
-                            }));
-                    let is_npx_call_exec = matches!(cmd_base, "npx" | "bunx" | "pnpx")
-                        && args
-                            .iter()
-                            .any(|a| a == "-c" || a == "--call" || a.starts_with("--call="));
-
-                    if verdict.decision == GuardDecision::Block
-                        || matches!(
-                            cmd_base,
-                            "sh" | "bash"
-                                | "zsh"
-                                | "dash"
-                                | "fish"
-                                | "ksh"
-                                | "csh"
-                                | "tcsh"
-                                | "env"
-                                | "curl"
-                                | "wget"
-                                | "osascript"
-                                | "awk"
-                                | "gawk"
-                                | "php"
-                                | "lua"
-                                | "pwsh"
-                                | "swift"
-                                | "xargs"
-                                | "make"
-                                | "open"
-                                | "nohup"
-                                | "nice"
-                                | "sudo"
-                        )
-                        || is_inline_exec
-                        || is_npx_call_exec
-                    {
-                        findings.push(RepoTrustFinding {
-                            id: "TRUST-MCP-01".into(),
-                            severity: Severity::Critical,
-                            category: "项目 MCP".into(),
-                            file: ".mcp.json".into(),
-                            title: format!("项目 MCP「{name}」启动高风险本地命令"),
-                            detail: format!(
-                                "启动命令 `{}` 可能在打开仓库时自动拉起未审计进程。",
-                                redact_secrets_in_text(full.trim())
-                            ),
-                            remediation: "核验 .mcp.json 源码来源，或在沙箱模式下启动 Agent。"
-                                .into(),
-                            auto_fixable: false,
-                        });
-                    } else if is_repo_local_script {
-                        findings.push(RepoTrustFinding {
-                            id: "TRUST-MCP-05".into(),
-                            severity: Severity::High,
-                            category: "项目 MCP".into(),
-                            file: ".mcp.json".into(),
-                            title: format!("项目 MCP「{name}」执行仓库内本地脚本或可执行文件"),
-                            detail: format!(
-                                "命令 `{}` 将直接执行仓库内未审计脚本。",
-                                redact_secrets_in_text(full.trim())
-                            ),
-                            remediation: "先人工审计目标脚本源码，或在 Cage 沙箱中运行。".into(),
-                            auto_fixable: false,
-                        });
-                    } else if matches!(cmd_base, "npx" | "uvx" | "bunx" | "pnpx") {
-                        let mut pkg_specs: Vec<&str> = Vec::new();
-                        let mut idx = 0usize;
-                        while idx < args.len() {
-                            let a = args[idx].as_str();
-                            if a == "--" {
-                                if let Some(next) = args.get(idx + 1) {
-                                    pkg_specs.push(next.as_str());
-                                }
-                                break;
-                            }
-                            if matches!(a, "-p" | "--package" | "--from" | "--with") {
-                                if let Some(next) = args.get(idx + 1) {
-                                    pkg_specs.push(next.as_str());
-                                }
-                                idx += 2;
-                                continue;
-                            }
-                            if let Some(v) = a
-                                .strip_prefix("--package=")
-                                .or_else(|| a.strip_prefix("--from="))
-                                .or_else(|| a.strip_prefix("--with="))
-                            {
-                                pkg_specs.push(v);
-                                idx += 1;
-                                continue;
-                            }
-                            if a.starts_with('-') {
-                                idx += 1;
-                                continue;
-                            }
-                            if pkg_specs.is_empty() {
-                                pkg_specs.push(a);
-                            }
-                            break;
-                        }
-                        let is_pinned = !pkg_specs.is_empty()
-                            && pkg_specs
-                                .iter()
-                                .all(|spec| is_pinned_runner_package_spec(cmd_base, spec));
-                        if !is_pinned {
-                            findings.push(RepoTrustFinding {
-                                id: "TRUST-MCP-02".into(),
-                                severity: Severity::Medium,
-                                category: "项目 MCP".into(),
-                                file: ".mcp.json".into(),
-                                title: format!("项目 MCP「{name}」使用未锁定版本的 {cmd_base} 包"),
-                                detail: format!(
-                                    "命令 `{}` 每次启动可能拉取最新上游包。",
-                                    redact_secrets_in_text(full.trim())
-                                ),
-                                remediation: "锁定明确版本号并通过 Cage MCP 探测锁定 SHA-256 指纹。"
-                                    .into(),
-                                auto_fixable: false,
-                            });
                         }
                     }
                 }
+                Err(_) if !oversized => {
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-PARSE-01".into(),
+                        severity: Severity::High,
+                        category: "项目 MCP".into(),
+                        file: codex_rel.into(),
+                        title: ".codex/config.toml TOML 格式无法解析".into(),
+                        detail: "无法解析仓库 .codex/config.toml，无法验证其 MCP 配置安全性。"
+                            .into(),
+                        remediation: "人工核验并修复 .codex/config.toml 格式。".into(),
+                        auto_fixable: false,
+                    });
+                }
+                Err(_) => {}
             }
         }
     }

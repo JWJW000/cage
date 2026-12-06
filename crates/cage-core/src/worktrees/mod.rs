@@ -132,6 +132,13 @@ pub(super) fn git_safe_cmd(dir: &Path) -> Command {
     cmd
 }
 
+pub(super) fn git_safe_worktree_cmd(dir: &Path) -> Result<Command> {
+    let mut cmd = crate::system::safe_git_worktree_cmd(dir)?;
+    cmd.env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["-c", "diff.external=", "-c", "core.pager=cat"]);
+    Ok(cmd)
+}
+
 pub(super) fn canonical_path_buf(p: &Path) -> PathBuf {
     crate::system::canonicalize_deepest_existing(p).unwrap_or_else(|| p.to_path_buf())
 }
@@ -360,7 +367,10 @@ pub(super) fn parse_porcelain_z(stdout: &[u8], include_rename_old: bool) -> Vec<
 }
 
 pub(super) fn collect_dirty_files(wt_dir: &Path) -> Vec<String> {
-    let Ok(out) = git_safe_cmd(wt_dir)
+    let Ok(mut cmd) = git_safe_worktree_cmd(wt_dir) else {
+        return Vec::new();
+    };
+    let Ok(out) = cmd
         .args(["status", "--porcelain=v1", "-z", "-unormal"])
         .output()
     else {
@@ -373,7 +383,10 @@ pub(super) fn collect_dirty_files(wt_dir: &Path) -> Vec<String> {
 }
 
 pub(super) fn collect_discard_targets(wt_dir: &Path) -> Vec<String> {
-    let Ok(out) = git_safe_cmd(wt_dir)
+    let Ok(mut cmd) = git_safe_worktree_cmd(wt_dir) else {
+        return Vec::new();
+    };
+    let Ok(out) = cmd
         .args(["status", "--porcelain=v1", "-z", "-uall"])
         .output()
     else {
@@ -473,11 +486,14 @@ pub(super) fn measure_worktree_bloat_bytes(wt_dir: &Path) -> u64 {
     let mut total = 0u64;
     for sub in ["target", "node_modules", ".venv", ".next", "dist"] {
         let p = wt_dir.join(sub);
-        if !p.is_dir() {
+        let is_real_dir = fs::symlink_metadata(&p)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false);
+        if !is_real_dir {
             continue;
         }
         // Prefer native `du -sk` for fast size accounting on large Rust `target/` or `node_modules/`.
-        if let Ok(out) = Command::new("du").args(["-sk"]).arg(&p).output() {
+        if let Ok(out) = Command::new("du").args(["-sk", "--"]).arg(&p).output() {
             if out.status.success() {
                 if let Some(kb) = String::from_utf8_lossy(&out.stdout)
                     .split_whitespace()

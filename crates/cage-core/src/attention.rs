@@ -1063,7 +1063,6 @@ mod tests {
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "keep-me-unacked");
 
-        // Phase 15: log exceeding MAX_ATTENTION_READ_BYTES (4 MiB) must read from TAIL so newest events survive rotation!
         let tail_path = dir.join("over4mb.jsonl");
         {
             let mut f = OpenOptions::new()

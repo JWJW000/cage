@@ -38,6 +38,19 @@ fn push_oversize_finding_if_needed(
     }
 }
 
+fn scan_capped_blob_for_secrets(
+    rel: &str,
+    bytes: &[u8],
+    truncated: bool,
+    seen_file_line: &mut HashSet<(String, usize, String)>,
+    findings: &mut Vec<StagedSecretFinding>,
+) {
+    scan_blob_bytes_for_secrets(rel, bytes, seen_file_line, findings);
+    if truncated {
+        push_oversize_finding_if_needed(rel, seen_file_line, findings);
+    }
+}
+
 /// Scan staged index diff (or `base_ref...HEAD`) for leaked API keys, tokens, DB URIs,
 /// multi-line PEM private keys, and forbidden credential files.
 /// Respects inline `cage-allow-secret` opt-out comments and `.cageignore` patterns.
@@ -346,10 +359,7 @@ pub fn scan_git_diff_secrets(
             read_confined_repo_file_bytes_capped(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
         };
         if let Some((bytes, truncated)) = blob_opt {
-            scan_blob_bytes_for_secrets(rel, &bytes, &mut seen_file_line, &mut findings);
-            if truncated {
-                push_oversize_finding_if_needed(rel, &mut seen_file_line, &mut findings);
-            }
+            scan_capped_blob_for_secrets(rel, &bytes, truncated, &mut seen_file_line, &mut findings);
         }
     }
 
@@ -359,10 +369,7 @@ pub fn scan_git_diff_secrets(
         else {
             continue;
         };
-        scan_blob_bytes_for_secrets(&rel, &bytes, &mut seen_file_line, &mut findings);
-        if truncated {
-            push_oversize_finding_if_needed(&rel, &mut seen_file_line, &mut findings);
-        }
+        scan_capped_blob_for_secrets(&rel, &bytes, truncated, &mut seen_file_line, &mut findings);
     }
 
     Ok(StagedSecretsReport {
@@ -639,10 +646,7 @@ pub(crate) fn scan_working_tree_secrets(
         if let Some((bytes, truncated)) =
             read_confined_repo_file_bytes_capped(&root, rel, MAX_UNTRACKED_SCAN_BYTES)
         {
-            scan_blob_bytes_for_secrets(rel, &bytes, &mut seen_file_line, &mut findings);
-            if truncated {
-                push_oversize_finding_if_needed(rel, &mut seen_file_line, &mut findings);
-            }
+            scan_capped_blob_for_secrets(rel, &bytes, truncated, &mut seen_file_line, &mut findings);
         }
     }
 
@@ -659,10 +663,7 @@ pub(crate) fn scan_working_tree_secrets(
         else {
             continue;
         };
-        scan_blob_bytes_for_secrets(rel, &bytes, &mut seen_file_line, &mut findings);
-        if truncated {
-            push_oversize_finding_if_needed(rel, &mut seen_file_line, &mut findings);
-        }
+        scan_capped_blob_for_secrets(rel, &bytes, truncated, &mut seen_file_line, &mut findings);
     }
 
     Ok(StagedSecretsReport {

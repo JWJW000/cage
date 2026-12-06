@@ -150,10 +150,6 @@ export function LlmHubPanel({
     });
   };
 
-  const updateHub = (nextHub: LlmHubConfig) => {
-    mutateHub(() => nextHub);
-  };
-
   const clearRefIf = (
     ref: LlmModelRef | null,
     providerId: string,
@@ -655,7 +651,6 @@ export function LlmHubPanel({
               fetchingModels={fetchingModels}
               testingTarget={testingTarget}
               mutateHub={mutateHub}
-              updateHub={updateHub}
               updateProvider={updateProvider}
               onToggleModelEnabled={handleToggleModelEnabled}
               onRemoveModel={handleRemoveModel}

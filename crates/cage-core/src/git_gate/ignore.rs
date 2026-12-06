@@ -244,11 +244,11 @@ fn glob_match_path_bytes(pat: &[u8], text: &[u8]) -> bool {
             while pi < pat.len() && pat[pi] == b'*' {
                 pi += 1;
             }
-            if pi < pat.len() && pat[pi] == b'/' {
-                // `**/` can match zero directory segments (e.g. `a/**/b` matches `a/b`)
-                if glob_match_path_bytes(&pat[pi + 1..], &text[ti..]) {
-                    return true;
-                }
+            if pi < pat.len()
+                && pat[pi] == b'/'
+                && glob_match_path_bytes(&pat[pi + 1..], &text[ti..])
+            {
+                return true;
             }
             star_pi = Some(pi);
             star_ti = ti;

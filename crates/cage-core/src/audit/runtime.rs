@@ -107,9 +107,6 @@ fn audit_active_claude_telemetry(
     }
 }
 
-/// Deterministic zero-DNS static telemetry audit: scans agent config files for explicit
-/// third-party analytics/telemetry endpoints (PostHog/Sentry/Statsig/Datadog) regardless of
-/// whether any AI process is currently running.
 pub(super) fn audit_static_telemetry_configs(home: &Path, findings: &mut Vec<AuditFinding>) {
     const MAX_TEL_CFG_BYTES: u64 = 256 * 1024;
     let cfg_candidates = [

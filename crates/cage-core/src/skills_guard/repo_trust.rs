@@ -464,15 +464,15 @@ fn is_pinned_runner_package_spec(cmd_base: &str, pkg: &str) -> bool {
     {
         return false;
     }
-    let ver_opt = if matches!(cmd_base, "npx" | "bunx" | "pnpx") {
-        let rest = trimmed.strip_prefix('@').unwrap_or(trimmed);
-        rest.rsplit_once('@').map(|(_, v)| v)
-    } else if let Some((_, v)) = trimmed.split_once("==") {
-        Some(v)
+    let ver_opt = if !matches!(cmd_base, "npx" | "bunx" | "pnpx") {
+        trimmed.split_once("==").map(|(_, v)| v)
     } else {
+        None
+    }
+    .or_else(|| {
         let rest = trimmed.strip_prefix('@').unwrap_or(trimmed);
         rest.rsplit_once('@').map(|(_, v)| v)
-    };
+    });
     let Some(ver) = ver_opt.map(str::trim) else {
         return false;
     };
@@ -1384,7 +1384,6 @@ pub fn audit_repo_trust(project_path: &str) -> Result<RepoTrustReport> {
         }
     }
 
-    // 5. Executable `.git/hooks/*` (including worktree/submodule gitdir & `.git/config` checks)
     let (git_dirs, dot_git_is_symlink) = resolve_repo_git_dirs(&root);
     if dot_git_is_symlink {
         checked_files += 1;

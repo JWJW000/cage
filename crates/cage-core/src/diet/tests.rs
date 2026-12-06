@@ -261,7 +261,6 @@ fn phase9_hardening_escaped_ignore_roundtrip_globs_symlink_owners_and_global_con
     assert!(pattern_matches_rel_single(&evil_glob, "a/b/c/secret.txt"));
     assert!(!pattern_matches_rel_single(&evil_glob, "a/b/c/other.txt"));
 
-    // Phase 15: root-anchored /build/ vs nested unanchored dist/ & apply_claudeignore_diet dedup
     let anchored_pats = vec!["/build/".into(), "dist/".into()];
     assert!(is_rel_ignored_by_patterns(&anchored_pats, "build/app.js"));
     assert!(!is_rel_ignored_by_patterns(&anchored_pats, "packages/web/build/app.js"));

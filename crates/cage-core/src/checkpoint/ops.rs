@@ -17,6 +17,12 @@ use std::sync::atomic::Ordering;
 
 /// Capture the entire working tree (tracked + non-ignored untracked files) into a hidden Git ref
 /// `refs/cage/checkpoints/<id>` using an isolated temporary `GIT_INDEX_FILE`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DedupPolicy {
+    ReuseUnchanged,
+    AlwaysCreate,
+}
+
 /// Leaves the user's real Git index, stash, and commit history 100% untouched.
 pub fn create_checkpoint(
     repo_path: &str,
@@ -27,14 +33,19 @@ pub fn create_checkpoint(
     let root = resolve_git_root(repo_path)?;
     #[cfg(unix)]
     let _repo_lock = acquire_repo_lock(&root)?;
-    create_checkpoint_locked(&root, label, agent, dedup_if_unchanged)
+    let policy = if dedup_if_unchanged {
+        DedupPolicy::ReuseUnchanged
+    } else {
+        DedupPolicy::AlwaysCreate
+    };
+    create_checkpoint_locked(&root, label, agent, policy)
 }
 
 fn create_checkpoint_locked(
     root: &Path,
     label: Option<&str>,
     agent: Option<&str>,
-    dedup_if_unchanged: bool,
+    dedup: DedupPolicy,
 ) -> Result<CheckpointCreateResult> {
     let root_str = root.display().to_string();
 
@@ -49,7 +60,7 @@ fn create_checkpoint_locked(
 
     let tree_sha = build_working_tree_sha(root, "cage_ckpt_idx", has_head)?;
 
-    if dedup_if_unchanged {
+    if dedup == DedupPolicy::ReuseUnchanged {
         if let Ok(existing) = list_checkpoints(&root_str) {
             if let Some(latest) = existing.first() {
                 if latest.tree_sha == tree_sha {
@@ -422,12 +433,11 @@ pub fn restore_checkpoint(
         });
     }
 
-    // Fail-closed: create dedicated non-auto safety checkpoint BEFORE touching any file on disk
     let safety_ckpt = create_checkpoint_locked(
         &root,
         Some(&format!("pre-restore:{clean_id}")),
         Some("cage"),
-        false,
+        DedupPolicy::AlwaysCreate,
     )
     .map_err(|e| CageError::Command(format!("创建回滚前安全快照失败，已中止回滚：{e}")))?;
     let safety_id = Some(safety_ckpt.checkpoint.id);

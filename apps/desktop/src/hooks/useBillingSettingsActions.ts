@@ -278,7 +278,6 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
                   setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
                 }
               } catch {
-                // ignore fallback load failure
               }
             }
           } finally {

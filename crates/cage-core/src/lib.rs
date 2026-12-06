@@ -208,18 +208,24 @@ pub fn collect_status_fresh(cwd: Option<&Path>) -> StatusSnapshot {
     collect_status_with_options(cwd, true)
 }
 
+/// Invalidate all shared TTL caches synchronously before parallel scans.
+pub fn invalidate_all_caches() {
+    cost::invalidate_cost_events_cache();
+    ports::invalidate_ports_cache();
+    orphans::invalidate_orphans_cache();
+    sessions::invalidate_sessions_cache();
+    quota::invalidate_quota_cache();
+    cleaner::invalidate_cleaner_cache();
+    memory::invalidate_memory_cache();
+    system::invalidate_apps_cache();
+    system::invalidate_autostart_cache();
+    doctor::invalidate_doctor_cache();
+}
+
 fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusSnapshot {
     let cfg = config::load_config();
     if force_fresh {
-        cost::invalidate_cost_events_cache();
-        ports::invalidate_ports_cache();
-        orphans::invalidate_orphans_cache();
-        quota::invalidate_quota_cache();
-        cleaner::invalidate_cleaner_cache();
-        memory::invalidate_memory_cache();
-        system::invalidate_apps_cache();
-        system::invalidate_autostart_cache();
-        doctor::invalidate_doctor_cache();
+        invalidate_all_caches();
     }
 
     // Dependency-driven single-scope DAG: overlap Stage 2 (audit, memory, MCP, agents)

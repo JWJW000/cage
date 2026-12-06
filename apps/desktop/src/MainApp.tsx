@@ -321,7 +321,6 @@ export function MainApp({
                 setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
               }
             } catch {
-              // keep last known state if reload fails
             }
           }
         } finally {

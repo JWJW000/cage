@@ -2021,7 +2021,6 @@ mod tests {
             std::os::unix::fs::symlink(&ext_dir, &sym_dir).unwrap();
             assert!(ensure_private_dir(&sym_dir).is_err());
 
-            // Read-only parent dir must fail check_cli_exe_replaceable early (before download)
             let ro_dir = root.join("ro_bin");
             fs::create_dir_all(&ro_dir).unwrap();
             let fake_cli = ro_dir.join("cage");

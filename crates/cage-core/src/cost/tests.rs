@@ -1292,7 +1292,6 @@ fn phase15_cost_pricing_mini_nano_o3_boundaries_5h_burn_guard_and_future_date_fi
     assert!(o3_mini.input < o3_full.input);
     assert!(fake_o3.estimated, "foo3-7b must not match o3 flagship rates");
 
-    // 5h block < 5 min elapsed must NOT set status="exceeds" from noisy early projection
     let now = DateTime::parse_from_rfc3339("2026-12-06T10:02:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -1307,7 +1306,7 @@ fn phase15_cost_pricing_mini_nano_o3_boundaries_5h_burn_guard_and_future_date_fi
         project: "demo".into(),
         timestamp: ev_ts,
         date: Local::now().date_naive(),
-        input_tokens: 100_000, // $0.30 in 1 min => projected $90 > $20 limit, ratio 1.5%
+        input_tokens: 100_000,
         cache_write_tokens: 0,
         cache_read_tokens: 0,
         output_tokens: 0,
@@ -1316,7 +1315,6 @@ fn phase15_cost_pricing_mini_nano_o3_boundaries_5h_burn_guard_and_future_date_fi
     let blk = compute_active_5h_block(std::slice::from_ref(&ev), now, &CageConfig::default());
     assert_eq!(blk.status, "ok", "1-minute spend should not falsely alert exceeds");
 
-    // Future-dated event must be skipped when days=Some(...)
     let mut future_ev = ev.clone();
     future_ev.date = Local::now().date_naive() + Duration::days(3);
     let rep = aggregate::aggregate_events(&[ev, future_ev], 1, Some(7), &CageConfig::default());

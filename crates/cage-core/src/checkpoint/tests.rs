@@ -430,7 +430,6 @@ use std::process::Command;
         git(&["add", "a.txt"]);
         git(&["commit", "-q", "-m", "init"]);
 
-        // 1) [include] git config filter must be discovered & neutralized by collect_git_filter_disable_args
         let marker = base.join("included_filter_ran.txt");
         let inc_cfg = base.join("extra.gitconfig");
         fs::write(
@@ -449,7 +448,6 @@ use std::process::Command;
         let c1 = create_checkpoint(&repo_s, Some("base"), Some("user"), false).unwrap();
         assert!(!marker.exists(), "included git filter must not execute during checkpoint");
 
-        // 2) pre-restore:* safety checkpoint must NOT deduplicate onto an existing identical auto:* checkpoint
         fs::write(repo.join("a.txt"), "v2\n").unwrap();
         let auto_ck = create_checkpoint(&repo_s, Some("auto:same-tree"), Some("Claude"), false).unwrap();
         let restored = restore_checkpoint(&repo_s, &c1.checkpoint.id, &[], false).unwrap();
@@ -461,7 +459,6 @@ use std::process::Command;
         );
         assert!(!marker.exists(), "included git filter must not execute during restore");
 
-        // 3) Staged >25 MiB file must be rejected by MAX_SNAPSHOT_FILE_BYTES
         let big_file = repo.join("big.bin");
         let f = fs::File::create(&big_file).unwrap();
         f.set_len(26 * 1024 * 1024).unwrap();
@@ -474,7 +471,6 @@ use std::process::Command;
         );
         git(&["rm", "-q", "-f", "big.bin"]);
 
-        // 4) Filter subsection containing '=' cannot be overridden by -c key=value -> fail closed
         fs::write(
             &inc_cfg,
             "[filter \"bad=name\"]\n\tclean = cat\n",

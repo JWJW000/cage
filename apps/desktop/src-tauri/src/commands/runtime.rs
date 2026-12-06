@@ -55,16 +55,7 @@ pub(crate) async fn get_dashboard_bundle(
         let cfg = load_config();
         let approval_online = Some(APPROVAL_LISTENER_ONLINE.load(Ordering::Relaxed));
         if fresh {
-            cage_core::cost::invalidate_cost_events_cache();
-            cage_core::ports::invalidate_ports_cache();
-            cage_core::orphans::invalidate_orphans_cache();
-            cage_core::quota::invalidate_quota_cache();
-            cage_core::cleaner::invalidate_cleaner_cache();
-            cage_core::memory::invalidate_memory_cache();
-            cage_core::system::invalidate_apps_cache();
-            cage_core::system::invalidate_autostart_cache();
-            cage_core::doctor::invalidate_doctor_cache();
-            cage_core::sessions::invalidate_sessions_cache();
+            cage_core::invalidate_all_caches();
         }
         let (
             status,
@@ -258,17 +249,22 @@ pub(crate) async fn open_in_app(bundle_id: String, path: String) -> Result<Strin
 }
 
 
+fn run_macos_open(args: &[&std::ffi::OsStr], action: &str) -> Result<(), String> {
+    let status = Command::new("/usr/bin/open")
+        .args(args)
+        .status()
+        .map_err(|e| format!("无法{action}: {e}"))?;
+    if !status.success() {
+        return Err(format!("{action}失败（退出码 {:?}）", status.code()));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn open_local_url(port: u16) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let url = format!("http://localhost:{port}");
-        let status = Command::new("/usr/bin/open")
-            .arg(&url)
-            .status()
-            .map_err(|e| format!("无法打开浏览器: {e}"))?;
-        if !status.success() {
-            return Err(format!("打开浏览器失败（退出码 {:?}）", status.code()));
-        }
+        run_macos_open(&[std::ffi::OsStr::new(&url)], "打开浏览器")?;
         Ok(format!("已在默认浏览器打开 {url}"))
     })
     .await
@@ -370,15 +366,10 @@ pub(crate) fn resolve_safe_open_folder_target(path: &str) -> Result<(PathBuf, bo
 pub(crate) async fn open_folder(path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (canon, is_plain_dir) = resolve_safe_open_folder_target(&path)?;
-        let mut cmd = Command::new("/usr/bin/open");
         if is_plain_dir {
-            cmd.arg(&canon);
+            run_macos_open(&[canon.as_os_str()], "打开路径")?;
         } else {
-            cmd.arg("-R").arg(&canon);
-        }
-        let status = cmd.status().map_err(|e| format!("无法打开路径: {e}"))?;
-        if !status.success() {
-            return Err(format!("打开路径失败（退出码 {:?}）", status.code()));
+            run_macos_open(&[std::ffi::OsStr::new("-R"), canon.as_os_str()], "打开路径")?;
         }
         Ok(format!("已打开 {path}"))
     })
@@ -620,13 +611,7 @@ pub(crate) fn validate_external_https_url(url: &str) -> Result<String, String> {
 pub(crate) async fn open_external_url(url: String) -> Result<String, String> {
     let safe_url = validate_external_https_url(&url)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let status = Command::new("/usr/bin/open")
-            .arg(&safe_url)
-            .status()
-            .map_err(|e| format!("无法打开浏览器: {e}"))?;
-        if !status.success() {
-            return Err(format!("打开链接失败（退出码 {:?}）", status.code()));
-        }
+        run_macos_open(&[std::ffi::OsStr::new(&safe_url)], "打开链接")?;
         Ok("已在默认浏览器打开链接".into())
     })
     .await
@@ -1191,7 +1176,6 @@ pub(crate) async fn create_agent_worktree_cmd(
     terminal: Option<String>,
 ) -> Result<WorktreeCreateResult, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<WorktreeCreateResult, String> {
-        // Validate agent/profile and terminal BEFORE mutating git worktree on disk so invalid inputs leave zero orphans.
         let planned_launch = if let Some(ag) = agent
             .as_deref()
             .map(str::trim)

@@ -545,21 +545,18 @@ use std::os::unix::fs::PermissionsExt;
         fs::create_dir_all(home.join(".codex")).unwrap();
         fs::create_dir_all(&repo).unwrap();
 
-        // 1) Docker plaintext auth alongside credsStore must still raise AUD-CRED-01
         fs::write(
             home.join(".docker/config.json"),
             r#"{"credsStore":"osxkeychain","auths":{"https://index.docker.io/v1/":{"auth":"dXNlcjpwYXNzMTIzNDU2Nzg5MA=="}}}"#,
         )
         .unwrap();
 
-        // 2) Static telemetry config must raise AUD-TEL-02 even with scan_processes=false
         fs::write(
             home.join(".claude/settings.json"),
             r#"{"env":{"POSTHOG_HOST":"https://us.i.posthog.com"}}"#,
         )
         .unwrap();
 
-        // 3) Codex TOML dual command + http_url + http_headers secret + AUD-MCP-02 ("//", "--root=/") + AUD-MCP-03 leading space
         let codex_tok = format!("{}{}", "sk-ant-api03-", "CodexHeaderSecret1234567890abcd");
         fs::write(
             home.join(".codex/config.toml"),
@@ -569,13 +566,11 @@ use std::os::unix::fs::PermissionsExt;
         )
         .unwrap();
 
-        // 4) Gitignore semantics: * + !*/, sub/ + !sub/.env (parent excluded cannot be re-included), /secrets anchored dir
         assert!(is_path_gitignored("*\n!*/\n", "apps/.env", ".env"));
         assert!(is_path_gitignored("sub/\n!sub/.env\n", "sub/.env", ".env"));
         assert!(is_path_gitignored("/secrets\n", "secrets/.env", ".env"));
         assert!(!is_path_gitignored("/secrets\n", "other/secrets/.env", ".env"));
 
-        // 5) Tracked .env in git index must NEVER be treated as gitignored
         assert!(std::process::Command::new("git")
             .current_dir(&repo)
             .args(["init", "-q"])

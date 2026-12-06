@@ -42,7 +42,6 @@ interface Props {
   fetchingModels: boolean;
   testingTarget: string | null;
   mutateHub: (updater: (cur: LlmHubConfig) => LlmHubConfig) => void;
-  updateHub: (nextHub: LlmHubConfig) => void;
   updateProvider: (id: string, patch: Partial<LlmProviderConfig>) => void;
   onToggleModelEnabled: (providerId: string, modelId: string, enabled: boolean) => void;
   onRemoveModel: (providerId: string, modelId: string) => void;
@@ -103,7 +102,6 @@ export function LlmProviderDetailPane({
   fetchingModels,
   testingTarget,
   mutateHub,
-  updateHub,
   updateProvider,
   onToggleModelEnabled,
   onRemoveModel,
@@ -651,7 +649,7 @@ export function LlmProviderDetailPane({
               <div style={{ fontWeight: 500 }}>推理强度</div>
               <SegmentedControl
                 value={hub.reasoning_effort}
-                onChange={(v) => updateHub({ ...hub, reasoning_effort: v })}
+                onChange={(v) => mutateHub((cur) => ({ ...cur, reasoning_effort: v }))}
                 options={[
                   { value: "off", label: "关闭" },
                   { value: "low", label: "低" },
@@ -665,7 +663,7 @@ export function LlmProviderDetailPane({
               <div style={{ fontWeight: 500 }}>故障降级</div>
               <SegmentedControl
                 value={hub.failover_policy}
-                onChange={(v) => updateHub({ ...hub, failover_policy: v })}
+                onChange={(v) => mutateHub((cur) => ({ ...cur, failover_policy: v }))}
                 options={[
                   { value: "errors_429_5xx", label: "429 / 5xx / 超时" },
                   { value: "any_error", label: "任意错误" },
@@ -688,7 +686,7 @@ export function LlmProviderDetailPane({
                   onChange={(e) => {
                     const v = parseFloat(e.target.value);
                     if (!Number.isNaN(v) && v >= 0 && v <= 2) {
-                      updateHub({ ...hub, temperature: v });
+                      mutateHub((cur) => ({ ...cur, temperature: v }));
                     }
                   }}
                 />
@@ -706,7 +704,7 @@ export function LlmProviderDetailPane({
                   onChange={(e) => {
                     const v = parseInt(e.target.value, 10);
                     if (!Number.isNaN(v) && v >= 256) {
-                      updateHub({ ...hub, max_tokens: v });
+                      mutateHub((cur) => ({ ...cur, max_tokens: v }));
                     }
                   }}
                 />

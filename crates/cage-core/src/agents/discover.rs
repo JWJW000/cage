@@ -277,16 +277,16 @@ pub(super) fn is_agent_running(spec: &AgentSpec, procs: &[RunningProc]) -> bool 
     procs.iter().any(|p| proc_matches_agent(p, spec))
 }
 
+const SCRIPT_RUNNERS: &[&str] = &[
+    "node", "nodejs", "bun", "deno", "python", "python3", "ruby", "npx", "env",
+];
+
 fn needle_matches_token_or_path(proc: &RunningProc, argv0: &str, argv0_base: &str, needle: &str) -> bool {
     let nl = needle.to_ascii_lowercase();
     if nl.contains('/') || nl.ends_with(".app") || nl.starts_with('@') {
         return argv0.contains(&nl)
             || proc.argv.iter().take(3).any(|a| a.contains(&nl));
     }
-    let is_runner = matches!(
-        argv0_base,
-        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "ruby" | "npx" | "env"
-    );
     if argv0_base == nl
         || proc.name == nl
         || argv0.contains(&format!("/{nl}.app/"))
@@ -294,7 +294,7 @@ fn needle_matches_token_or_path(proc: &RunningProc, argv0: &str, argv0_base: &st
     {
         return true;
     }
-    if is_runner {
+    if SCRIPT_RUNNERS.contains(&argv0_base) {
         return proc.argv.iter().skip(1).take(3).any(|tok| {
             let base = tok.rsplit('/').next().unwrap_or(tok);
             base == nl || tok.contains(&format!("/{nl}/")) || tok.contains(&format!("/{nl}@"))
@@ -318,7 +318,7 @@ pub(super) fn proc_matches_agent(proc: &RunningProc, spec: &AgentSpec) -> bool {
             if argv0_base == bl || (argv0.is_empty() && proc.name == bl) {
                 return true;
             }
-            if matches!(argv0_base, "node" | "bun" | "deno" | "python" | "python3" | "ruby") {
+            if SCRIPT_RUNNERS.contains(&argv0_base) {
                 if let Some(arg1) = proc.argv.get(1) {
                     let arg1_base = arg1.rsplit('/').next().unwrap_or("");
                     if arg1_base == bl {

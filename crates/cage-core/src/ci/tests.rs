@@ -335,8 +335,6 @@ fn adversarial_hardening_blocks_diff_header_spoof_annotation_injection_and_fail_
         .iter()
         .any(|f| f.engine == "impact" && f.rule_id == "CAGE-CI-BLOCKED"));
 
-    // Phase 15 CI hardening checks:
-    // 1) Mutually exclusive --staged + --base rejected
     assert!(run_ci_check(&CiCheckOptions {
         repo_path: base.display().to_string(),
         base_ref: Some("HEAD".into()),
@@ -346,7 +344,6 @@ fn adversarial_hardening_blocks_diff_header_spoof_annotation_injection_and_fail_
     })
     .is_err());
 
-    // 2) Subdirectory repo_path resolves git toplevel and still audits repo root
     let sub_rep = run_ci_check(&CiCheckOptions {
         repo_path: base.join("src").display().to_string(),
         base_ref: None,
@@ -358,14 +355,12 @@ fn adversarial_hardening_blocks_diff_header_spoof_annotation_injection_and_fail_
     assert!(!sub_rep.passed);
     assert!(sub_rep.findings.iter().any(|f| f.engine == "trust"));
 
-    // 3) Workflow template quotes numeric branch names, pins tag, uses env: & RUNNER_TEMP
     let wf_num = init_ci_workflow(&base.display().to_string(), "1.0", true).unwrap();
     assert!(wf_num.yaml.contains(r#"branches: ["1.0"]"#));
     assert!(wf_num.yaml.contains(&format!(r#"--tag "v{}""#, env!("CARGO_PKG_VERSION"))));
     assert!(wf_num.yaml.contains("RUNNER_TEMP"));
     assert!(wf_num.yaml.contains("EVENT_BEFORE: ${{ github.event.before }}"));
 
-    // 4) Annotation line=0 clamped to line=1, and canonicalized prefix stripped in normalize_rel_uri
     let zero_line_rep = CiCheckReport {
         generated_at: Utc::now(),
         repo_path: base.display().to_string(),

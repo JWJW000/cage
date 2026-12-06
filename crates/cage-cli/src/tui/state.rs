@@ -152,19 +152,8 @@ pub(super) fn collect_fast_state(cwd: Option<&Path>) -> FastCollectedState {
 }
 
 pub(super) fn collect_all_state(cwd: Option<&Path>, fresh: bool) -> CollectedState {
-    // Invalidate all shared caches BEFORE spawning parallel threads so sibling
-    // threads inside `std::thread::scope` never race against mid-flight invalidations.
     if fresh {
-        cage_core::cost::invalidate_cost_events_cache();
-        cage_core::ports::invalidate_ports_cache();
-        cage_core::orphans::invalidate_orphans_cache();
-        cage_core::sessions::invalidate_sessions_cache();
-        cage_core::quota::invalidate_quota_cache();
-        cage_core::cleaner::invalidate_cleaner_cache();
-        cage_core::memory::invalidate_memory_cache();
-        cage_core::doctor::invalidate_doctor_cache();
-        cage_core::system::invalidate_apps_cache();
-        cage_core::system::invalidate_autostart_cache();
+        cage_core::invalidate_all_caches();
     }
     let cfg = cage_core::config::load_config();
     let cwd_str = cwd.map(|p| p.display().to_string());

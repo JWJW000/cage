@@ -80,7 +80,7 @@ export interface McpSkillsViewProps {
   onRegisterCageMcp: (agentId: string) => Promise<void>;
   mcpSecurity: McpSecurityReport | null;
   probingMcp: boolean;
-  pinningKey: string | null;
+  pinningKeys: Set<string>;
   onProbeMcpServers: () => Promise<void>;
   onPinMcpServer: (srv: ManagedMcpServer) => Promise<void>;
   onUnpinMcpServer: (srv: ManagedMcpServer) => Promise<void>;

@@ -69,6 +69,9 @@ export function useCheckpointActions(deps: RuntimeActionsDeps) {
         return item;
       }
       if (!IS_TAURI) return null;
+      const opKey = `ckpt-create:${repoPath}`;
+      if (inFlightOpsRef.current.has(opKey)) return null;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<CheckpointCreateResult>("create_checkpoint_cmd", {
           repoPath,
@@ -80,6 +83,8 @@ export function useCheckpointActions(deps: RuntimeActionsDeps) {
       } catch (e) {
         showToast(`创建影子快照失败：${String(e)}`, "err");
         return null;
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [showToast]

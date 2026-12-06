@@ -33,7 +33,7 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
     setRegisteringCageMcp,
     setMcpSecurity,
     setProbingMcp,
-    setPinningKey,
+    setPinningKeys,
     setSkillsSecurity,
     setScanningSkills,
     setMcpGateway,
@@ -278,7 +278,11 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
       );
       inFlightPinKeysRef.current.add(key);
-      setPinningKey(key);
+      setPinningKeys((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
       try {
         await invoke<McpPinRecord>("pin_mcp_server", {
           source: srv.source_id || srv.source,
@@ -291,11 +295,14 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`锁定工具定义失败：${String(e)}`, "err");
       } finally {
         inFlightPinKeysRef.current.delete(key);
-        const remaining = inFlightPinKeysRef.current.values().next().value as string | undefined;
-        setPinningKey(remaining ?? null);
+        setPinningKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
     },
-    [handleProbeMcpServers, mcpSecurity, showToast]
+    [handleProbeMcpServers, mcpSecurity, setPinningKeys, showToast]
   );
 
   const handleUnpinMcpServer = useCallback(
@@ -323,7 +330,11 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         (p) => p.server_name === srv.name && (p.source_id === srv.source_id || p.source === srv.source)
       );
       inFlightPinKeysRef.current.add(key);
-      setPinningKey(key);
+      setPinningKeys((prev) => {
+        const next = new Set(prev);
+        next.add(key);
+        return next;
+      });
       try {
         await invoke<boolean>("unpin_mcp_server", {
           source: srv.source_id || srv.source,
@@ -336,11 +347,14 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`解除锁定失败：${String(e)}`, "err");
       } finally {
         inFlightPinKeysRef.current.delete(key);
-        const remaining = inFlightPinKeysRef.current.values().next().value as string | undefined;
-        setPinningKey(remaining ?? null);
+        setPinningKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(key);
+          return next;
+        });
       }
     },
-    [handleProbeMcpServers, mcpSecurity, showToast]
+    [handleProbeMcpServers, mcpSecurity, setPinningKeys, showToast]
   );
 
   const handleUninstallMcp = useCallback(
@@ -478,21 +492,27 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         showToast(`已卸载「${agent.name}」`);
         return true;
       }
-      try {
-        const res = await invoke<AgentUninstallResult>("uninstall_agent", {
-          agentId: agent.id,
-          removeConfig,
-          dryRun,
-        });
-        showToast(res.message, dryRun ? "info" : "ok");
-        if (!dryRun) await refresh(true);
-        return true;
-      } catch (e) {
-        showToast(`卸载 Agent 失败：${String(e)}`, "err");
-        return false;
-      }
+      return runDedupedTauriOp(
+        `uninstall-agent:${agent.id}:${dryRun ? "dry" : "real"}`,
+        false,
+        async () => {
+          try {
+            const res = await invoke<AgentUninstallResult>("uninstall_agent", {
+              agentId: agent.id,
+              removeConfig,
+              dryRun,
+            });
+            showToast(res.message, dryRun ? "info" : "ok");
+            if (!dryRun) await refresh(true);
+            return true;
+          } catch (e) {
+            showToast(`卸载 Agent 失败：${String(e)}`, "err");
+            return false;
+          }
+        }
+      );
     },
-    [refresh, showToast]
+    [refresh, runDedupedTauriOp, setStatus, showToast]
   );
 
   const handleScanSkillsSecurity = useCallback(async () => {

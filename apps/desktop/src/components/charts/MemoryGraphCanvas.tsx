@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -101,10 +102,6 @@ function nodeFillColor(node: GraphNode, isSelected: boolean): string {
   if (node.status === "stale") return "var(--amber-soft)";
   if (node.kind === "group") return "var(--bg-surface)";
   return "var(--bg-elevated)";
-}
-
-function sanitizeSvgId(id: string): string {
-  return id.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
 function resolveVerticalCollisions(
@@ -869,6 +866,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
     };
   }, [filteredGraph]);
 
+  const svgInstancePrefix = useId().replace(/[^a-zA-Z0-9_-]/g, "_");
   const renderNodes = useMemo(() => {
     const hasGroups = filteredGraph.nodes.some((n) => n.kind === "group");
     return filteredGraph.nodes.filter((n) => {
@@ -877,6 +875,14 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
       return geometry.pos.has(n.id);
     });
   }, [filteredGraph.nodes, geometry.pos, layout]);
+
+  const nodeClipIdMap = useMemo(() => {
+    const map = new Map<string, string>();
+    renderNodes.forEach((node, idx) => {
+      map.set(node.id, `mg-c-${svgInstancePrefix}-${idx}`);
+    });
+    return map;
+  }, [renderNodes, svgInstancePrefix]);
 
   const renderEdges = useMemo(() => {
     const out: { edge: GraphEdge; origIdx: number }[] = [];
@@ -1134,9 +1140,10 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
 
               {renderNodes.map((node) => {
                 const box = geometry.pos.get(node.id);
-                if (!box) return null;
+                const clipKey = nodeClipIdMap.get(node.id);
+                if (!box || !clipKey) return null;
                 return (
-                  <clipPath key={`clip-${node.id}`} id={`mg-c-${sanitizeSvgId(node.id)}`}>
+                  <clipPath key={clipKey} id={clipKey}>
                     <rect x={box.x + 12} y={box.y} width={Math.max(24, box.w - 20)} height={box.h} />
                   </clipPath>
                 );
@@ -1443,7 +1450,7 @@ export const MemoryGraphCanvas = memo(function MemoryGraphCanvas({
                   node.kind === "project" || node.category === "rename_target"
                     ? "var(--accent)"
                     : statusColor(node.status);
-                const clipId = `url(#mg-c-${sanitizeSvgId(node.id)})`;
+                const clipId = `url(#${nodeClipIdMap.get(node.id) ?? ""})`;
 
                 const catMeta = node.kind === "fact" ? CAT_SHORT[node.category] : null;
                 const isGhostCode = node.kind === "code" && node.status === "hallucinated";

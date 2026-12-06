@@ -86,7 +86,7 @@ export function MainApp({
   const [scanningSkills, setScanningSkills] = useState(false);
   const [mcpSecurity, setMcpSecurity] = useState<McpSecurityReport | null>(null);
   const [probingMcp, setProbingMcp] = useState(false);
-  const [pinningKey, setPinningKey] = useState<string | null>(null);
+  const [pinningKeys, setPinningKeys] = useState<Set<string>>(() => new Set());
   const [costWindow, setCostWindow] = useState<string>("30");
   const [allCostReport, setAllCostReport] = useState<CostReport | null>(null);
   const [loadingAllCost, setLoadingAllCost] = useState(false);
@@ -245,6 +245,8 @@ export function MainApp({
   const toastTimer = useRef<number | null>(null);
   const approvalEventEpochRef = useRef(0);
   const attentionEventEpochRef = useRef(0);
+  const guardEventEpochRef = useRef(0);
+  const loopAlertEpochRef = useRef(0);
   const memoryLoadSeqRef = useRef(0);
   const memoryLoadingSeqRef = useRef(0);
   const traceSeqRef = useRef(0);
@@ -353,13 +355,22 @@ export function MainApp({
       const traceSeqBefore = traceSeqRef.current;
       const approvalEpochBefore = approvalEventEpochRef.current;
       const attentionEpochBefore = attentionEventEpochRef.current;
+      const guardEpochBefore = guardEventEpochRef.current;
+      const loopEpochBefore = loopAlertEpochRef.current;
       try {
         const bundle = await invoke<DashboardBundle>("get_dashboard_bundle", { forceRefresh });
-        setStatus((prev) =>
-          prev && hasPendingConfigSave(seqBefore)
-            ? { ...bundle.status, config: prev.config }
-            : bundle.status
-        );
+        setStatus((prev) => {
+          if (!prev) return bundle.status;
+          const keepConfig = hasPendingConfigSave(seqBefore);
+          const keepGuardEvents = guardEventEpochRef.current !== guardEpochBefore;
+          if (!keepConfig && !keepGuardEvents) return bundle.status;
+          return {
+            ...bundle.status,
+            config: keepConfig ? prev.config : bundle.status.config,
+            guard_rules: keepConfig ? prev.guard_rules : bundle.status.guard_rules,
+            guard_events: keepGuardEvents ? prev.guard_events : bundle.status.guard_events,
+          };
+        });
         setLicense(bundle.license);
         if (attentionEventEpochRef.current === attentionEpochBefore) {
           setAttentionEvents(bundle.attention_events);
@@ -371,7 +382,9 @@ export function MainApp({
         setLiveSessions(bundle.live_sessions);
         setQuotas(bundle.quotas);
         if (traceSeqRef.current === traceSeqBefore) {
-          setLoopAlerts(bundle.tool_trace.loop_alerts ?? []);
+          if (loopAlertEpochRef.current === loopEpochBefore) {
+            setLoopAlerts(bundle.tool_trace.loop_alerts ?? []);
+          }
           if (traceHoursRef.current === 24) {
             setToolTrace(bundle.tool_trace);
           }
@@ -513,7 +526,7 @@ export function MainApp({
     setRegisteringCageMcp,
     setMcpSecurity,
     setProbingMcp,
-    setPinningKey,
+    setPinningKeys,
     setGuardVerdict,
     setSkillsSecurity,
     setScanningSkills,
@@ -650,6 +663,8 @@ export function MainApp({
     gatewayRefreshSeqRef,
     approvalEventEpochRef,
     attentionEventEpochRef,
+    guardEventEpochRef,
+    loopAlertEpochRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,
@@ -1027,7 +1042,7 @@ export function MainApp({
                       onRegisterCageMcp={handleRegisterCageMcp}
                       mcpSecurity={mcpSecurity}
                       probingMcp={probingMcp}
-                      pinningKey={pinningKey}
+                      pinningKeys={pinningKeys}
                       onProbeMcpServers={handleProbeMcpServers}
                       onPinMcpServer={handlePinMcpServer}
                       onUnpinMcpServer={handleUnpinMcpServer}

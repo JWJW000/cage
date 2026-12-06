@@ -40,7 +40,7 @@ export function useConfigSaver({ currentConfig, setStatus, showToast }: UseConfi
     mutationEpoch: number;
   } | null>(null);
 
-  if (currentConfig && !pendingDraftRef.current) {
+  if (currentConfig && !pendingDraftRef.current && inFlightCountRef.current === 0) {
     latestConfigRef.current = currentConfig;
   }
 
@@ -112,10 +112,7 @@ export function useConfigSaver({ currentConfig, setStatus, showToast }: UseConfi
       const existingPending = pendingDraftRef.current;
       const base = latestConfigRef.current;
       const delta = diffConfigPatch(base, next);
-      const mergedPatch =
-        existingPending?.patch && delta
-          ? { ...existingPending.patch, ...delta }
-          : (delta ?? existingPending?.patch ?? null);
+      const mergedPatch = delta ?? existingPending?.patch ?? null;
       const draftEpoch = existingPending?.mutationEpoch ?? mutationEpochRef.current;
       pendingDraftRef.current = { draft: next, patch: mergedPatch, mutationEpoch: draftEpoch };
       setStatus((prev) => (prev ? { ...prev, config: next } : prev));

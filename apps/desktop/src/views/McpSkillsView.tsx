@@ -33,7 +33,7 @@ export function McpSkillsView({
   onRegisterCageMcp,
   mcpSecurity,
   probingMcp,
-  pinningKey,
+  pinningKeys,
   onProbeMcpServers,
   onPinMcpServer,
   onUnpinMcpServer,
@@ -256,7 +256,7 @@ export function McpSkillsView({
         activeMcp={activeMcp}
         activeMcpProbe={activeMcpProbe}
         config={status.config}
-        pinningKey={pinningKey}
+        pinningKeys={pinningKeys}
         onClose={() => selectItem(null)}
         onToggleMcp={onToggleMcp}
         onUninstallMcp={onUninstallMcp}

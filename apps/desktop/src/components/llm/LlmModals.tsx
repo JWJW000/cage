@@ -292,7 +292,7 @@ export function LlmLocalImportModal({
             </button>
             <button
               className="btn primary sm"
-              disabled={selectedPickCount === 0 || importingLocal}
+              disabled={selectedPickCount === 0 || importingLocal || scanningLocal}
               onClick={onConfirmImport}
             >
               <Download size={12} className={importingLocal ? "spin" : ""} />

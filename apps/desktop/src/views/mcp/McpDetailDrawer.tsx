@@ -13,7 +13,7 @@ interface McpDetailDrawerProps {
   activeMcp: ManagedMcpServer | null;
   activeMcpProbe: McpProbeResult | undefined;
   config: StatusSnapshot["config"];
-  pinningKey: string | null;
+  pinningKeys: Set<string>;
   onClose: () => void;
   onToggleMcp: (srv: ManagedMcpServer, dryRun: boolean) => void;
   onUninstallMcp: (srv: ManagedMcpServer, dryRun: boolean) => Promise<boolean>;
@@ -25,7 +25,7 @@ export function McpDetailDrawer({
   activeMcp,
   activeMcpProbe,
   config,
-  pinningKey,
+  pinningKeys,
   onClose,
   onToggleMcp,
   onUninstallMcp,
@@ -163,7 +163,7 @@ export function McpDetailDrawer({
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 4 }}>
           <button
             className="btn primary sm"
-            disabled={pinningKey === activeMcpKey}
+            disabled={activeMcpKey !== null && pinningKeys.has(activeMcpKey)}
             onClick={() => onPinMcpServer(activeMcp)}
           >
             <Lock size={11} />
@@ -179,7 +179,7 @@ export function McpDetailDrawer({
             activeMcpProbe?.pin_status.status === "tampered") && (
             <button
               className="btn ghost sm"
-              disabled={pinningKey === activeMcpKey}
+              disabled={activeMcpKey !== null && pinningKeys.has(activeMcpKey)}
               onClick={() => onUnpinMcpServer(activeMcp)}
             >
               <Unlock size={11} /> 解除锁定

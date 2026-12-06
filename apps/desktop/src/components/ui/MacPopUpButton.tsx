@@ -19,9 +19,10 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
   const [flipUp, setFlipUp] = useState(false);
   const [alignRight, setAlignRight] = useState(false);
   const [maxMenuHeight, setMaxMenuHeight] = useState(260);
+  const [highlightedIdx, setHighlightedIdx] = useState<number>(-1);
   const wrapRef = useRef<HTMLDivElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const selectedItemRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useLayoutEffect(() => {
     if (!open || !wrapRef.current) return;
@@ -33,13 +34,22 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
     const avail = shouldFlip ? spaceAbove : spaceBelow;
     setMaxMenuHeight(Math.max(110, Math.min(260, Math.floor(avail))));
     setAlignRight(rect.left + 260 > window.innerWidth - 12);
-  }, [open]);
+    const initIdx = Math.max(
+      0,
+      options.findIndex((o) => o.value === value)
+    );
+    setHighlightedIdx(initIdx);
+  }, [open, options, value]);
 
   useEscapeLayer(open, ESCAPE_PRIORITY.POPUP, () => setOpen(false));
 
   useEffect(() => {
+    if (!open || highlightedIdx < 0) return;
+    itemRefs.current[highlightedIdx]?.scrollIntoView({ block: "nearest" });
+  }, [open, highlightedIdx]);
+
+  useEffect(() => {
     if (!open) return;
-    selectedItemRef.current?.scrollIntoView({ block: "nearest" });
     const onOutside = (e: MouseEvent) => {
       if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
         setOpen(false);
@@ -47,36 +57,42 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
     };
     const onNav = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || options.length === 0) return;
-      const curIdx = Math.max(
-        0,
-        options.findIndex((o) => o.value === value)
-      );
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        const next = options[(curIdx + 1) % options.length];
-        if (next) onChange(next.value);
+        setHighlightedIdx((prev) => {
+          const base = prev >= 0 ? prev : Math.max(0, options.findIndex((o) => o.value === value));
+          return (base + 1) % options.length;
+        });
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        const prev = options[(curIdx - 1 + options.length) % options.length];
-        if (prev) onChange(prev.value);
+        setHighlightedIdx((prev) => {
+          const base = prev >= 0 ? prev : Math.max(0, options.findIndex((o) => o.value === value));
+          return (base - 1 + options.length) % options.length;
+        });
       } else if (e.key === "Home") {
         e.preventDefault();
-        onChange(options[0].value);
+        setHighlightedIdx(0);
       } else if (e.key === "End") {
         e.preventDefault();
-        onChange(options[options.length - 1].value);
-      } else if (e.key === "Enter") {
+        setHighlightedIdx(options.length - 1);
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
         const activeEl = document.activeElement as HTMLElement | null;
         if (
           activeEl &&
           wrapRef.current?.contains(activeEl) &&
           activeEl.getAttribute("role") === "option"
         ) {
-          e.preventDefault();
           activeEl.click();
           return;
         }
-        e.preventDefault();
+        const picked =
+          highlightedIdx >= 0 && highlightedIdx < options.length
+            ? options[highlightedIdx]
+            : options.find((o) => o.value === value);
+        if (picked && picked.value !== value) {
+          onChange(picked.value);
+        }
         setOpen(false);
       }
     };
@@ -89,7 +105,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
       window.removeEventListener("keydown", onNav);
       window.removeEventListener("resize", onResize);
     };
-  }, [open, onChange, options, value]);
+  }, [highlightedIdx, open, onChange, options, value]);
 
   const current = options.find((o) => o.value === value)?.label ?? value;
 
@@ -114,16 +130,21 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
           className={`popup-menu ${flipUp ? "flip-up" : ""} ${alignRight ? "align-right" : ""}`}
           style={{ maxHeight: maxMenuHeight }}
         >
-          {options.map((opt) => {
+          {options.map((opt, idx) => {
             const active = opt.value === value;
+            const highlighted = idx === highlightedIdx;
             return (
               <button
                 type="button"
                 role="option"
                 aria-selected={active}
+                data-highlighted={highlighted ? "true" : undefined}
                 key={opt.value}
-                ref={active ? selectedItemRef : undefined}
-                className="popup-item"
+                ref={(el) => {
+                  itemRefs.current[idx] = el;
+                }}
+                className={`popup-item${highlighted ? " highlighted" : ""}`}
+                onMouseEnter={() => setHighlightedIdx(idx)}
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);

@@ -19,7 +19,7 @@ interface Props {
   liveSessions: LiveSessionsReport | null;
   runningDoctor: boolean;
   onRunDoctor?: (fix: boolean) => Promise<void> | void;
-  onQuickSnapshot?: () => void;
+  onQuickSnapshot?: () => Promise<void> | void;
   onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings", subTab?: string) => void;
   onAckAttention?: (id: string) => void;
   onFocusAttention?: (ev: AttentionEvent) => void;
@@ -48,6 +48,7 @@ export function OverviewAlertsSection({
   const [resolvingIds, setResolvingIds] = useState<Record<string, boolean>>({});
   const [expandedApprovalId, setExpandedApprovalId] = useState<string | null>(null);
   const [denyReasons, setDenyReasons] = useState<Record<string, string>>({});
+  const [creatingSnapshot, setCreatingSnapshot] = useState(false);
 
   const handleResolveClick = async (requestId: string, allow: boolean, reason?: string) => {
     if (!onResolveApproval || resolvingIds[requestId]) return;
@@ -140,9 +141,18 @@ export function OverviewAlertsSection({
                 <button
                   type="button"
                   className="btn primary sm"
-                  onClick={onQuickSnapshot}
+                  disabled={creatingSnapshot}
+                  onClick={async () => {
+                    if (creatingSnapshot) return;
+                    setCreatingSnapshot(true);
+                    try {
+                      await onQuickSnapshot();
+                    } finally {
+                      setCreatingSnapshot(false);
+                    }
+                  }}
                 >
-                  立即快照
+                  {creatingSnapshot ? "快照中..." : "立即快照"}
                 </button>
               )}
             </div>

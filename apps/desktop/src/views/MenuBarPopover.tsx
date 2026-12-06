@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   AlertTriangle,
   Moon,
@@ -110,12 +111,18 @@ export function MenuBarPopover({
           setConfirmOrphans(false);
           return;
         }
-        window.blur();
+        if (isTauri) {
+          void getCurrentWindow().hide().catch(() => {
+            window.blur();
+          });
+        } else {
+          window.blur();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [confirmOrphans]);
+  }, [confirmOrphans, isTauri]);
 
   const noticeTimerRef = useRef<number | null>(null);
 

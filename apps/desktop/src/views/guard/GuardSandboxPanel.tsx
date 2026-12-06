@@ -171,6 +171,9 @@ export function GuardSandboxPanel({
             onChange={(next) => {
               setSandboxProfile(next);
               setEnvPolicy(next === "workspace" ? "inherit" : "scrub");
+              if (next === "offline" || next === "review") {
+                setActivePassEnv([]);
+              }
             }}
             options={[
               { value: "workspace", label: "工作区" },
@@ -312,6 +315,41 @@ export function GuardSandboxPanel({
           </div>
         )}
 
+        {activePassEnv.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span className="muted" style={{ fontSize: 12 }}>透传变量 · {activePassEnv.length}</span>
+            {activePassEnv.map((envKey) => (
+              <span
+                key={envKey}
+                className="tag amber mono"
+                style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <span>{envKey}</span>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  style={{ width: 14, height: 14, fontSize: 11, lineHeight: 1 }}
+                  title={`移除透传变量 ${envKey}`}
+                  aria-label={`移除透传变量 ${envKey}`}
+                  onClick={() =>
+                    setActivePassEnv((prev) => prev.filter((k) => k !== envKey))
+                  }
+                >
+                  ×
+                </button>
+              </span>
+            ))}
+            <button
+              type="button"
+              className="btn ghost sm"
+              style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+              onClick={() => setActivePassEnv([])}
+            >
+              清空透传
+            </button>
+          </div>
+        )}
+
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 4, borderTop: "1px solid var(--hairline)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span className="muted" style={{ fontSize: 12 }}>快捷启动预设</span>
@@ -443,6 +481,7 @@ export function GuardSandboxPanel({
                     });
                     if (ok !== false) {
                       setPresetNameDraft("");
+                      setActivePassEnv([]);
                     }
                   } finally {
                     setSavingPreset(false);

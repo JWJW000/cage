@@ -35,6 +35,8 @@ export interface UseMainAppSubscriptionsDeps {
   gatewayRefreshSeqRef: MutableRefObject<number>;
   approvalEventEpochRef: MutableRefObject<number>;
   attentionEventEpochRef: MutableRefObject<number>;
+  guardEventEpochRef: MutableRefObject<number>;
+  loopAlertEpochRef: MutableRefObject<number>;
   notifyFilterRef: MutableRefObject<string | undefined>;
   doctorLoadedRef: MutableRefObject<boolean>;
   refresh: (silent?: boolean, forceMemory?: boolean) => Promise<void>;
@@ -77,6 +79,8 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
     gatewayRefreshSeqRef,
     approvalEventEpochRef,
     attentionEventEpochRef,
+    guardEventEpochRef,
+    loopAlertEpochRef,
     notifyFilterRef,
     doctorLoadedRef,
     refresh,
@@ -168,6 +172,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
           .catch(() => {});
       }),
       listen<GuardEvent>("cage://guard-event", (ev) => {
+        guardEventEpochRef.current += 1;
         setStatus((prev) =>
           prev
             ? {
@@ -195,6 +200,7 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
         );
       }),
       listen<LoopAlert>("cage://loop-alert", (ev) => {
+        loopAlertEpochRef.current += 1;
         setLoopAlerts((prev) => {
           const key = `${ev.payload.kind}:${ev.payload.server}:${ev.payload.tool}`;
           return [ev.payload, ...prev.filter((x) => `${x.kind}:${x.server}:${x.tool}` !== key)].slice(
@@ -242,6 +248,8 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
   }, [
     approvalEventEpochRef,
     attentionEventEpochRef,
+    guardEventEpochRef,
+    loopAlertEpochRef,
     notifyFilterRef,
     setAttentionEvents,
     setLoopAlerts,
@@ -409,7 +417,11 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
           setRuntimeSubTab(sub as RuntimeTab);
         } else if (target === "settings" && sub && ["general", "billing", "llm"].includes(sub)) {
           setSettingsTab(sub as SettingsTab);
-        } else if (target === "memory" && sub) {
+        } else if (
+          target === "memory" &&
+          sub &&
+          ["qa", "board", "drift", "graph", "sources"].includes(sub)
+        ) {
           setMemoryRequestedSubTab(sub as MemorySubTab);
         }
         setView(target);
@@ -438,9 +450,21 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey)) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
       const key = e.key.toLowerCase();
       if (key === "k") {
+        if (e.ctrlKey && !e.metaKey) {
+          const target = e.target as HTMLElement | null;
+          if (
+            target &&
+            (target.tagName === "INPUT" ||
+              target.tagName === "TEXTAREA" ||
+              target.isContentEditable)
+          ) {
+            return;
+          }
+        }
         e.preventDefault();
         setPaletteOpen((v) => !v);
       } else if (key === "r") {

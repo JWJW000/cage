@@ -30,7 +30,7 @@ export interface SecurityActionsDeps {
   setRegisteringCageMcp: Dispatch<SetStateAction<boolean>>;
   setMcpSecurity: Dispatch<SetStateAction<McpSecurityReport | null>>;
   setProbingMcp: Dispatch<SetStateAction<boolean>>;
-  setPinningKey: Dispatch<SetStateAction<string | null>>;
+  setPinningKeys: Dispatch<SetStateAction<Set<string>>>;
   setGuardVerdict: Dispatch<SetStateAction<GuardVerdict | null>>;
   setSkillsSecurity: Dispatch<SetStateAction<SkillsSecurityReport | null>>;
   setScanningSkills: Dispatch<SetStateAction<boolean>>;

@@ -343,10 +343,16 @@ export function SettingsGeneralTab({
           <div className="list-row">
             <div>
               <div style={{ fontWeight: 500 }}>当前方案</div>
-              {license?.active && (
+              {license?.active ? (
                 <div className="muted mono" style={{ fontSize: 11.5, marginTop: 2 }}>
                   {license.masked_key} · {license.instance_id ?? "本机"}
                 </div>
+              ) : (
+                (license?.masked_key || (license?.plan && license.plan !== "free" && license.message)) && (
+                  <div className="muted" style={{ fontSize: 11.5, marginTop: 2 }}>
+                    {[license?.masked_key, license?.message].filter(Boolean).join(" · ")}
+                  </div>
+                )
               )}
             </div>
             <span className={`tag ${license?.active ? "emerald" : "muted"}`}>

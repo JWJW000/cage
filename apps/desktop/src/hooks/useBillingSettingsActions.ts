@@ -69,6 +69,8 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
 
   const allCostSeqRef = useRef(0);
   const inFlightRef = useRef<Set<string>>(new Set());
+  const statusRef = useRef(status);
+  statusRef.current = status;
 
   const handleCheckUpdate = useCallback(
     async (silent = false) => {
@@ -426,7 +428,8 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
   const handleImportLocalLlm = useCallback(
     async (picks: LocalImportPick[]): Promise<LocalImportResult | null> => {
       if (IS_DEMO) {
-        if (!status) return null;
+        const curStatus = statusRef.current;
+        if (!curStatus) return null;
         const mod = await loadDemoData();
         const added: LlmProviderConfig[] = [];
         for (const pk of picks) {
@@ -458,10 +461,10 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
           });
         }
         const nextCfg: CageConfig = {
-          ...status.config,
+          ...curStatus.config,
           llm_hub: {
-            ...status.config.llm_hub,
-            providers: [...status.config.llm_hub.providers, ...added],
+            ...curStatus.config.llm_hub,
+            providers: [...curStatus.config.llm_hub.providers, ...added],
           },
         };
         setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
@@ -500,7 +503,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         inFlightRef.current.delete(opKey);
       }
     },
-    [runSerializedConfigMutation, showToast, status]
+    [runSerializedConfigMutation, setStatus, showToast]
   );
 
 

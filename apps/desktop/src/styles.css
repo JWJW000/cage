@@ -931,7 +931,8 @@ html, body, #root {
   text-align: left;
 }
 
-.popup-item:hover {
+.popup-item:hover,
+.popup-item.highlighted {
   background: var(--accent);
   color: var(--accent-fg);
 }

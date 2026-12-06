@@ -208,8 +208,12 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       const updated = await invoke<ProjectMemoryDetail>("distill_project_memory", {
         projectPath: targetProj,
       });
-      if (selectedProjectPathRef.current === targetProj && memoryLoadSeqRef.current === loadSeq) {
-        setMemoryDetail(updated);
+      if (selectedProjectPathRef.current === targetProj) {
+        if (memoryLoadSeqRef.current === loadSeq) {
+          setMemoryDetail(updated);
+        } else {
+          void loadProjectMemory(targetProj);
+        }
       }
       showToast("AI 深度提炼与语义验真已完成，结果已缓存到本地");
     } catch (e) {
@@ -221,7 +225,15 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
         setDistilling(false);
       }
     }
-  }, [memoryLoadSeqRef, selectedProjectPath, selectedProjectPathRef, setDistilling, setMemoryDetail, showToast]);
+  }, [
+    loadProjectMemory,
+    memoryLoadSeqRef,
+    selectedProjectPath,
+    selectedProjectPathRef,
+    setDistilling,
+    setMemoryDetail,
+    showToast,
+  ]);
 
 
   const handleRemoveMemoryLine = useCallback(

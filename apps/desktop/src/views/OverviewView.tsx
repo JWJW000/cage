@@ -40,7 +40,7 @@ interface Props {
   doctorReport?: DoctorReport | null;
   runningDoctor?: boolean;
   onRunDoctor?: (fix: boolean) => Promise<void> | void;
-  onQuickSnapshot?: () => void;
+  onQuickSnapshot?: () => Promise<void> | void;
   onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings", subTab?: string) => void;
   onAutoFix: (id: string, target: string) => void;
   onAckAttention?: (id: string) => void;

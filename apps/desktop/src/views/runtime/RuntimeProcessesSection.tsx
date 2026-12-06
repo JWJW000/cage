@@ -334,37 +334,40 @@ export function RuntimeProcessesSection({
                       >
                         {c.ports || c.status}
                       </span>
-                      <span
-                        className="row-actions-hover"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {running ? (
-                          <>
-                            <button
-                              className="icon-btn"
-                              title="重启容器"
-                              disabled={busyContainerId !== null}
-                              onClick={() => runContainerAction(c.id, "restart")}
-                            >
-                              <RotateCw size={13} />
-                            </button>
-                            {confirmStopContainerId === c.id ? (
-                              <>
-                                <button
-                                  className="btn danger sm"
-                                  disabled={busyContainerId !== null}
-                                  onClick={() => runContainerAction(c.id, "stop")}
-                                >
-                                  确认停止
-                                </button>
-                                <button
-                                  className="btn ghost sm"
-                                  onClick={() => setConfirmStopContainerId(null)}
-                                >
-                                  取消
-                                </button>
-                              </>
-                            ) : (
+                      {running && confirmStopContainerId === c.id ? (
+                        <span
+                          style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <button
+                            className="btn danger sm"
+                            disabled={busyContainerId !== null}
+                            onClick={() => runContainerAction(c.id, "stop")}
+                          >
+                            确认停止
+                          </button>
+                          <button
+                            className="btn ghost sm"
+                            onClick={() => setConfirmStopContainerId(null)}
+                          >
+                            取消
+                          </button>
+                        </span>
+                      ) : (
+                        <span
+                          className="row-actions-hover"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {running ? (
+                            <>
+                              <button
+                                className="icon-btn"
+                                title="重启容器"
+                                disabled={busyContainerId !== null}
+                                onClick={() => runContainerAction(c.id, "restart")}
+                              >
+                                <RotateCw size={13} />
+                              </button>
                               <button
                                 className="icon-btn"
                                 style={{ color: "var(--coral)" }}
@@ -375,20 +378,20 @@ export function RuntimeProcessesSection({
                               >
                                 <Square size={12} />
                               </button>
-                            )}
-                          </>
-                        ) : (
-                          <button
-                            className="icon-btn"
-                            style={{ color: "var(--emerald)" }}
-                            title="启动容器"
-                            disabled={busyContainerId !== null}
-                            onClick={() => runContainerAction(c.id, "start")}
-                          >
-                            <Play size={13} />
-                          </button>
-                        )}
-                      </span>
+                            </>
+                          ) : (
+                            <button
+                              className="icon-btn"
+                              style={{ color: "var(--emerald)" }}
+                              title="启动容器"
+                              disabled={busyContainerId !== null}
+                              onClick={() => runContainerAction(c.id, "start")}
+                            >
+                              <Play size={13} />
+                            </button>
+                          )}
+                        </span>
+                      )}
                       <ChevronRight size={14} className="row-chevron" />
                     </div>
                   </div>

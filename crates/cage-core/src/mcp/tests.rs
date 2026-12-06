@@ -292,11 +292,125 @@ fn toml_editor_preserves_comments_enabled_tools_multiline_and_headers() {
             json!({"mcpServers":{"s1":{"command":"node","enabled":false}}}).to_string(),
         )
         .unwrap();
-        toggle_mcp_at_path_for_source(&cfg_path, "cursor", "Cursor", false, "s1", true, false)
-            .unwrap();
+        toggle_mcp_at_path_for_source_in(
+            &cfg_path,
+            "cursor",
+            "Cursor",
+            false,
+            "s1",
+            true,
+            false,
+            Some(&fake_home),
+        )
+        .unwrap();
         let after: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
         assert_eq!(after["mcpServers"]["s1"]["enabled"], json!(true));
 
         let _ = fs::remove_dir_all(&base);
     }
+}
+
+#[test]
+fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_path() {
+    let base = std::env::temp_dir().join(format!("cage_mcp_p14_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let fake_home = base.join("home");
+    fs::create_dir_all(fake_home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(fake_home.join(".cursor")).unwrap();
+    fs::create_dir_all(fake_home.join(".codex")).unwrap();
+
+    // 1. Fresh Antigravity install with ~/.gemini/config/ dir selects ~/.gemini/config/mcp_config.json
+    let sources = default_sources_in(&fake_home);
+    let agy = sources.iter().find(|s| s.id == "antigravity").unwrap();
+    assert!(
+        agy.path.ends_with(".gemini/config/mcp_config.json"),
+        "expected fresh Antigravity path under .gemini/config/, got {}",
+        agy.path.display()
+    );
+
+    // 2. `disabled: true` in JSON mcpServers is recognized as disabled and cleared on re-enable
+    let cursor_cfg = fake_home.join(".cursor/mcp.json");
+    fs::write(
+        &cursor_cfg,
+        json!({
+            "mcpServers": {
+                "off_srv": { "command": "node", "args": ["a.js"], "disabled": true },
+                "on_srv": { "command": "node", "args": ["b.js"] }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let specs = list_mcp_server_specs_in(Some(&fake_home), None);
+    let off = specs.iter().find(|s| s.name == "off_srv").unwrap();
+    assert!(!off.enabled, "disabled: true must be detected as disabled");
+    let cursor_src = sources.iter().find(|s| s.id == "cursor").unwrap();
+    let extracted = extract_normalized_entries(cursor_src).unwrap();
+    assert!(
+        !extracted.iter().any(|(n, _)| n == "off_srv"),
+        "disabled: true server must not be synced"
+    );
+    toggle_mcp_at_path_for_source_in(
+        &cursor_cfg,
+        "cursor",
+        "Cursor",
+        false,
+        "off_srv",
+        true,
+        false,
+        Some(&fake_home),
+    )
+    .unwrap();
+    let after_en: Value = serde_json::from_str(&fs::read_to_string(&cursor_cfg).unwrap()).unwrap();
+    assert!(after_en["mcpServers"]["off_srv"].get("disabled").is_none());
+
+    // 3. Quoted TOML key `[mcp_servers."my.srv/v1"]` preserves comments on toggle & remove
+    let codex_cfg = fake_home.join(".codex/config.toml");
+    let toml_src = "# Keep user comment\n[mcp_servers.\"my.srv/v1\"]\nhttp_url = \"https://mcp.example.com/v1\"\nhttp_headers = { Authorization = \"Bearer tok\" }\nenabled = true\n";
+    fs::write(&codex_cfg, toml_src).unwrap();
+    let toggled = set_toml_mcp_enabled_preserving_comments(toml_src, "my.srv/v1", false);
+    assert!(toggled.contains("# Keep user comment"), "quoted TOML toggle dropped comment: {toggled}");
+    assert!(toggled.contains("enabled = false"));
+    let removed = remove_toml_mcp_section_preserving_comments(toml_src, "my.srv/v1");
+    assert!(removed.contains("# Keep user comment"));
+    assert!(!removed.contains("my.srv/v1"));
+
+    // 4. Codex -> JSON normalizes http_url/http_headers and omits enabled; JSON -> Codex preserves comments
+    let codex_src = sources.iter().find(|s| s.id == "codex").unwrap();
+    let codex_entries = extract_normalized_entries(codex_src).unwrap();
+    let (_, norm_v) = codex_entries.iter().find(|(n, _)| n == "my.srv/v1").unwrap();
+    assert_eq!(norm_v["url"], "https://mcp.example.com/v1");
+    assert_eq!(norm_v["headers"]["Authorization"], "Bearer tok");
+    assert!(norm_v.get("enabled").is_none());
+    assert!(norm_v.get("http_url").is_none());
+
+    manage::sync_mcp_between_paths_in(cursor_src, codex_src, false, Some(&fake_home)).unwrap();
+    let synced_toml = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(
+        synced_toml.contains("# Keep user comment"),
+        "JSON -> Codex sync must preserve user comments: {synced_toml}"
+    );
+    let parsed_synced: toml::Value = synced_toml.parse().unwrap();
+    assert!(parsed_synced["mcp_servers"].get("on_srv").is_some());
+
+    // 5. Symlinked target config is rejected by register_named_mcp_server_in
+    #[cfg(unix)]
+    {
+        let outside = base.join("outside.json");
+        fs::write(&outside, "{}").unwrap();
+        let sym_claude = fake_home.join(".claude.json");
+        std::os::unix::fs::symlink(&outside, &sym_claude).unwrap();
+        let err = register_named_mcp_server_in(
+            &fake_home,
+            "claude",
+            "cage",
+            &["mcp", "serve"],
+            "Cage",
+            false,
+        );
+        assert!(err.is_err(), "symlinked ~/.claude.json must be rejected");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }

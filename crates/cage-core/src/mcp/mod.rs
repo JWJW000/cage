@@ -10,11 +10,11 @@ pub use discover::{
     claude_tool_search_enabled, enable_claude_tool_search, get_mcp_overview,
     get_mcp_overview_with_turns, list_mcp_server_specs, list_mcp_server_specs_in, list_mcp_servers,
 };
-pub(crate) use discover::list_mcp_servers_in;
+use discover::list_mcp_servers_in_opts;
 pub use manage::{sync_mcp_servers, toggle_mcp_server, uninstall_mcp_server};
 #[cfg(test)]
 pub(crate) use manage::{toggle_mcp_at_path, uninstall_mcp_at_path};
-pub(crate) use manage::toggle_mcp_at_path_for_source;
+pub(crate) use manage::toggle_mcp_at_path_for_source_in;
 pub use register::{
     get_cage_mcp_status, register_cage_mcp_multi, register_cage_mcp_server, CageMcpStatusOverview,
     CageMcpTargetStatus,
@@ -178,7 +178,13 @@ pub(super) fn default_sources() -> Vec<SourceSpec> {
 pub(super) fn default_sources_in(home: &Path) -> Vec<SourceSpec> {
     let agy_config = home.join(".gemini").join("config").join("mcp_config.json");
     let agy_legacy = home.join(".gemini").join("antigravity").join("mcp_config.json");
-    let agy_path = if agy_config.exists() { agy_config } else { agy_legacy };
+    let agy_path = if agy_config.exists()
+        || (!agy_legacy.exists() && home.join(".gemini").join("config").is_dir())
+    {
+        agy_config
+    } else {
+        agy_legacy
+    };
 
     vec![
         SourceSpec {
@@ -369,20 +375,84 @@ pub(super) fn opencode_entry_to_normalized(cfg: &Value) -> Value {
     cfg.clone()
 }
 
+pub(super) fn is_json_mcp_entry_enabled(cfg: &Value) -> bool {
+    cfg.get("enabled").and_then(|v| v.as_bool()) != Some(false)
+        && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true)
+}
+
+pub(super) fn read_regular_config_nofollow(path: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝读取符号链接或非普通配置文件：{}",
+            path.display()
+        )));
+    }
+    crate::system::read_file_capped_nofollow(path, 8 * 1024 * 1024).ok_or_else(|| {
+        CageError::SafetyBlocked(format!(
+            "配置文件不可读、为符号链接或超出 8 MiB 安全上限：{}",
+            path.display()
+        ))
+    })
+}
+
+pub(super) fn validate_writable_config_path(path: &Path, create_parents: bool) -> Result<()> {
+    if create_parents {
+        crate::system::ensure_non_symlink_parent_dirs(path)?;
+    } else if let Some(parent) = path.parent() {
+        crate::system::verify_no_symlink_ancestors(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝覆盖符号链接或非普通配置文件：{}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn codex_entry_to_normalized_json(cfg: &toml::Value) -> Option<Value> {
+    let jv = serde_json::to_value(cfg).ok()?;
+    let obj = jv.as_object()?;
+    let mut out = serde_json::Map::new();
+    for (k, v) in obj {
+        match k.as_str() {
+            "enabled" | "disabled" => continue,
+            "http_url" => {
+                if !obj.contains_key("url") {
+                    out.insert("url".into(), v.clone());
+                }
+            }
+            "http_headers" => {
+                if !obj.contains_key("headers") {
+                    out.insert("headers".into(), v.clone());
+                }
+            }
+            _ => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Some(Value::Object(out))
+}
+
 pub(super) fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(String, Value)>> {
     let mut list = Vec::new();
-    let text = fs::read_to_string(&spec.path)?;
+    let text = read_regular_config_nofollow(&spec.path)?;
     if spec.is_toml {
         let doc: toml::Value = text
             .parse()
             .map_err(|e| CageError::Command(format!("Invalid source TOML: {e}")))?;
         if let Some(tbl) = doc.get("mcp_servers").and_then(|v| v.as_table()) {
             for (name, cfg) in tbl {
-                let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                    && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true);
                 if !enabled {
                     continue;
                 }
-                if let Ok(jv) = serde_json::to_value(cfg) {
+                if let Some(jv) = codex_entry_to_normalized_json(cfg) {
                     list.push((name.clone(), jv));
                 }
             }
@@ -392,7 +462,7 @@ pub(super) fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(Strin
         if spec.id == "opencode" {
             if let Some(map) = doc.get("mcp").and_then(|v| v.as_object()) {
                 for (name, cfg) in map {
-                    if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                    if !is_json_mcp_entry_enabled(cfg) {
                         continue;
                     }
                     list.push((name.clone(), opencode_entry_to_normalized(cfg)));
@@ -405,7 +475,7 @@ pub(super) fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(Strin
                 .and_then(|v| v.as_object())
             {
                 for (name, cfg) in map {
-                    if cfg.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                    if !is_json_mcp_entry_enabled(cfg) {
                         continue;
                     }
                     list.push((name.clone(), cfg.clone()));
@@ -413,6 +483,9 @@ pub(super) fn extract_normalized_entries(spec: &SourceSpec) -> Result<Vec<(Strin
             }
         } else if let Some(map) = doc.get("mcpServers").and_then(|v| v.as_object()) {
             for (name, cfg) in map {
+                if !is_json_mcp_entry_enabled(cfg) {
+                    continue;
+                }
                 list.push((name.clone(), cfg.clone()));
             }
         }
@@ -482,8 +555,10 @@ fn toml_key_segment_matches(seg: &str, server_name: &str) -> bool {
     if trimmed == server_name {
         return true;
     }
-    if let Ok(toml::Value::String(decoded)) = trimmed.parse::<toml::Value>() {
-        return decoded == server_name;
+    if let Ok(toml::Value::Table(tbl)) = format!("k = {trimmed}").parse::<toml::Value>() {
+        if let Some(toml::Value::String(decoded)) = tbl.get("k") {
+            return decoded == server_name;
+        }
     }
     false
 }
@@ -797,7 +872,37 @@ pub(super) fn json_server_to_toml(val: &Value) -> Option<toml::Value> {
     }
 }
 
-pub(super) fn create_backup(path: &Path) -> Result<String> {
+pub(super) fn append_toml_mcp_table_preserving_comments(
+    text: &str,
+    name: &str,
+    tval: &toml::Value,
+) -> Option<String> {
+    let mut wrapper_mcp = toml::map::Map::new();
+    wrapper_mcp.insert(name.to_string(), tval.clone());
+    let mut wrapper_root = toml::map::Map::new();
+    wrapper_root.insert("mcp_servers".to_string(), toml::Value::Table(wrapper_mcp));
+    let section = toml::to_string_pretty(&toml::Value::Table(wrapper_root)).ok()?;
+    let mut out = text.trim_end().to_string();
+    if !out.is_empty() {
+        out.push_str("\n\n");
+    }
+    out.push_str(section.trim_end());
+    out.push('\n');
+    if out.parse::<toml::Value>().is_ok() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+pub(super) fn create_backup_in(path: &Path, home_opt: Option<&Path>) -> Result<String> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝备份符号链接或非普通文件：{}",
+            path.display()
+        )));
+    }
     static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let stamp = Utc::now().format("%Y%m%d%H%M%S%3f");
@@ -821,8 +926,8 @@ pub(super) fn create_backup(path: &Path) -> Result<String> {
     } else {
         format!("{parent_tag}_{fname}")
     };
-    let raw = fs::read(path)?;
-    if let Some(home) = dirs::home_dir() {
+    let raw = read_regular_config_nofollow(path)?.into_bytes();
+    if let Some(home) = home_opt {
         let cfg_dir = home.join(".config");
         let cage_dir = cfg_dir.join("cage");
         let bak_dir = cage_dir.join("backups");

@@ -4,8 +4,9 @@ use crate::audit::Severity;
 use crate::mcp::McpServerSpec;
 use crate::mcp_security::{
     compute_bundle_sha256_with_instructions, curl_post_direct, expand_env_value,
-    extract_jsonrpc_response, measure_probe_tokens, parse_tools_from_result, scan_text_poisoning,
-    verify_mcp_pins_at, McpPinStatus, McpProbeResult, McpToolInfo,
+    extract_jsonrpc_response, is_jsonrpc_response, is_jsonrpc_response_for_id,
+    measure_probe_tokens, parse_tools_from_result, scan_text_poisoning, verify_mcp_pins_at,
+    McpPinStatus, McpProbeResult, McpToolInfo,
 };
 use crate::mcp_server::{read_bounded_line, MAX_MCP_FRAME_BYTES};
 use chrono::Utc;
@@ -29,6 +30,15 @@ pub(super) struct PersistentStdioClient {
 
 impl Drop for PersistentStdioClient {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -52,6 +62,11 @@ impl PersistentStdioClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         for (k, v) in &spec.env {
             cmd.env(k, expand_env_value(v));
         }
@@ -146,7 +161,7 @@ impl PersistentStdioClient {
                     trimmed.to_string()
                 };
                 if let Ok(val) = serde_json::from_str::<Value>(&payload) {
-                    if val.get("id").is_none_or(Value::is_null) {
+                    if !is_jsonrpc_response(&val) {
                         continue;
                     }
                     if tx.send(val).is_err() {
@@ -322,8 +337,8 @@ impl PersistentStdioClient {
             }
             match self.rx.recv_timeout(rem) {
                 Ok(val) => {
-                    // Ignore server notifications (such as notifications/progress) while waiting for matching id
-                    if val.get("id").and_then(|v| v.as_u64()) == Some(req_id) {
+                    // Ignore unsolicited server requests/notifications while waiting for matching response id
+                    if is_jsonrpc_response_for_id(&val, req_id) {
                         if let Some(err) = val.get("error") {
                             let msg = err
                                 .get("message")

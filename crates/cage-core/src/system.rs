@@ -39,7 +39,7 @@ fn escape_xml_text(raw: &str) -> String {
     out
 }
 
-fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
+pub(crate) fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };

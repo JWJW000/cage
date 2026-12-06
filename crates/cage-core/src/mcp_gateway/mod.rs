@@ -140,11 +140,42 @@ pub fn default_gateway_vault_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config/cage/gateway-upstreams.json"))
 }
 
+pub fn try_load_gateway_vault_at(path: &Path) -> Result<GatewayVaultStore> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(GatewayVaultStore::default());
+        }
+        Err(e) => return Err(crate::CageError::Io(e)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(crate::CageError::SafetyBlocked(format!(
+            "Gateway Vault 路径为符号链接或非普通文件：{}",
+            path.display()
+        )));
+    }
+    let raw = crate::system::read_file_capped_nofollow(path, 4 * 1024 * 1024).ok_or_else(|| {
+        crate::CageError::Command(format!(
+            "Gateway Vault 不可读或超出 4 MiB 安全上限：{}",
+            path.display()
+        ))
+    })?;
+    if raw.trim().is_empty() {
+        return Err(crate::CageError::Command(format!(
+            "Gateway Vault 文件为空或已损坏：{}",
+            path.display()
+        )));
+    }
+    serde_json::from_str::<GatewayVaultStore>(&raw).map_err(|e| {
+        crate::CageError::Command(format!(
+            "Gateway Vault JSON 已损坏 ({}): {e}",
+            path.display()
+        ))
+    })
+}
+
 pub fn load_gateway_vault_at(path: &Path) -> GatewayVaultStore {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<GatewayVaultStore>(&raw).ok())
-        .unwrap_or_default()
+    try_load_gateway_vault_at(path).unwrap_or_default()
 }
 
 pub fn save_gateway_vault_at(path: &Path, store: &GatewayVaultStore) -> Result<()> {

@@ -309,6 +309,6 @@ pub use probe::{
     probe_all_mcp_servers_with_options, probe_mcp_server, probe_mcp_server_with_timeout,
 };
 pub(crate) use probe_http::{curl_post_direct, extract_jsonrpc_response};
-pub(crate) use probe_stdio::{expand_env_value, parse_tools_from_result};
-#[cfg(test)]
-use probe_stdio::is_jsonrpc_response_for_id;
+pub(crate) use probe_stdio::{
+    expand_env_value, is_jsonrpc_response, is_jsonrpc_response_for_id, parse_tools_from_result,
+};

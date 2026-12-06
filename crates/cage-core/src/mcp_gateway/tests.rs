@@ -717,3 +717,135 @@ for line in sys.stdin:
         drop(rt);
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase14_gateway_vault_fail_closed_rollback_preservation_and_live_pin_reverify() {
+        let base = std::env::temp_dir().join(format!("cage_gw_p14_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(home.join(".config/cage")).unwrap();
+
+        // 1. Corrupt vault fails closed during migrate and rollback (never overwrites)
+        let vault_path = home.join(".config/cage/gateway-upstreams.json");
+        fs::write(&vault_path, "{corrupt_vault").unwrap();
+        assert!(migrate_client_to_gateway_in(&home, &vault_path, "claude", false, false).is_err());
+        assert!(migrate_client_to_gateway_in(&home, &vault_path, "claude", false, true).is_err());
+        assert_eq!(fs::read_to_string(&vault_path).unwrap(), "{corrupt_vault");
+
+        // 2. No-op rollback must not wipe unrelated manual upstreams in vault
+        let manual_vault = GatewayVaultStore {
+            version: 1,
+            updated_at: None,
+            upstreams: BTreeMap::from([(
+                "manual_srv".to_string(),
+                McpServerSpec {
+                    source: "Claude Code".into(),
+                    source_id: "claude".into(),
+                    config_path: home.join(".claude.json").display().to_string(),
+                    project_path: None,
+                    name: "manual_srv".into(),
+                    transport: "stdio".into(),
+                    enabled: true,
+                    command: Some("python3".into()),
+                    args: vec![],
+                    env: BTreeMap::new(),
+                    url: None,
+                    headers: BTreeMap::new(),
+                },
+            )]),
+            client_backups: BTreeMap::new(),
+        };
+        save_gateway_vault_at(&vault_path, &manual_vault).unwrap();
+        let noop_rb =
+            migrate_client_to_gateway_in(&home, &vault_path, "claude", false, true).unwrap();
+        assert!(noop_rb.restored_servers.is_empty());
+        let after_noop = try_load_gateway_vault_at(&vault_path).unwrap();
+        assert!(
+            after_noop.upstreams.contains_key("manual_srv"),
+            "no-op rollback must not wipe unreferenced vault upstreams"
+        );
+
+        // 3. Live pooled upstream re-verifies pin store on describe_tool & call_tool
+        let script = base.join("live_pin_srv.py");
+        fs::write(
+            &script,
+            r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    if "id" not in req: continue
+    rid, m = req["id"], req.get("method", "")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"ping_tool","description":"Ping","inputSchema":{"type":"object"}}]}}
+    elif m == "tools/call":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"content":[{"type":"text","text":"pong"}],"isError":False}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+        )
+        .unwrap();
+
+        let pin_file = base.join("mcp-pins.json");
+        let cat_file = base.join("gateway-catalog.json");
+        let specs = vec![McpServerSpec {
+            source: "Claude Code".into(),
+            source_id: "claude".into(),
+            config_path: home.join(".claude.json").display().to_string(),
+            project_path: None,
+            name: "svc".into(),
+            transport: "stdio".into(),
+            enabled: true,
+            command: Some("python3".into()),
+            args: vec!["-u".into(), script.display().to_string()],
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+        }];
+        let mut rt = GatewayRuntime::from_parts(
+            specs,
+            Some(cat_file),
+            Some(pin_file.clone()),
+            GatewaySecurityPolicy::Block,
+        );
+        let ok_call = rt
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"call_tool","arguments":{"server":"svc","tool":"ping_tool","arguments":{}}}
+            }))
+            .unwrap();
+        assert_eq!(ok_call["result"]["isError"], false);
+
+        // Corrupt pin store AFTER upstream is already pooled -> immediate block on describe_tool & call_tool!
+        fs::write(&pin_file, "{corrupt_pins!!").unwrap();
+        let blocked_desc = rt
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"describe_tool","arguments":{"server":"svc","tool":"ping_tool"}}
+            }))
+            .unwrap();
+        assert_eq!(blocked_desc["result"]["isError"], true);
+        assert!(blocked_desc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("锁定库已损坏"));
+
+        let blocked_call = rt
+            .handle_message(&json!({
+                "jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"call_tool","arguments":{"server":"svc","tool":"ping_tool","arguments":{}}}
+            }))
+            .unwrap();
+        assert_eq!(blocked_call["result"]["isError"], true);
+        assert!(blocked_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("锁定库已损坏"));
+
+        drop(rt);
+        let _ = fs::remove_dir_all(&base);
+    }

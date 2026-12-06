@@ -1,12 +1,13 @@
 use super::{
-    atomic_write_text, create_backup, extract_normalized_entries, json_server_to_toml,
-    normalized_to_opencode_entry, remove_toml_mcp_section_preserving_comments, resolve_source,
-    set_toml_mcp_enabled_preserving_comments, McpActionResult, McpSyncResult, McpUninstallResult,
-    SourceSpec,
+    append_toml_mcp_table_preserving_comments, atomic_write_text, create_backup_in,
+    extract_normalized_entries, is_json_mcp_entry_enabled, json_server_to_toml,
+    normalized_to_opencode_entry, read_regular_config_nofollow,
+    remove_toml_mcp_section_preserving_comments, resolve_source,
+    set_toml_mcp_enabled_preserving_comments, validate_writable_config_path, McpActionResult,
+    McpSyncResult, McpUninstallResult, SourceSpec,
 };
 use crate::{CageError, Result};
 use serde_json::{json, Value};
-use std::fs;
 use std::path::Path;
 
 /// Enable or disable an MCP server losslessly (JSON moves between `mcpServers` and `_cage_disabled_mcpServers`;
@@ -18,7 +19,16 @@ pub fn toggle_mcp_server(
     dry_run: bool,
 ) -> Result<McpActionResult> {
     let spec = resolve_source(source_id)?;
-    toggle_mcp_at_path_for_source(&spec.path, spec.id, spec.label, spec.is_toml, name, enable, dry_run)
+    toggle_mcp_at_path_for_source_in(
+        &spec.path,
+        spec.id,
+        spec.label,
+        spec.is_toml,
+        name,
+        enable,
+        dry_run,
+        dirs::home_dir().as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -30,10 +40,20 @@ pub(crate) fn toggle_mcp_at_path(
     enable: bool,
     dry_run: bool,
 ) -> Result<McpActionResult> {
-    toggle_mcp_at_path_for_source(path, "cursor", source_label, is_toml, name, enable, dry_run)
+    toggle_mcp_at_path_for_source_in(
+        path,
+        "cursor",
+        source_label,
+        is_toml,
+        name,
+        enable,
+        dry_run,
+        None,
+    )
 }
 
-pub(crate) fn toggle_mcp_at_path_for_source(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn toggle_mcp_at_path_for_source_in(
     path: &Path,
     source_id: &str,
     source_label: &str,
@@ -41,6 +61,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
     name: &str,
     enable: bool,
     dry_run: bool,
+    backup_home: Option<&Path>,
 ) -> Result<McpActionResult> {
     if !path.exists() {
         return Err(CageError::NotFound(format!(
@@ -48,9 +69,10 @@ pub(crate) fn toggle_mcp_at_path_for_source(
             path.display()
         )));
     }
+    validate_writable_config_path(path, false)?;
 
     if is_toml {
-        let text = fs::read_to_string(path)?;
+        let text = read_regular_config_nofollow(path)?;
         let doc: toml::Value = text
             .parse()
             .map_err(|e| CageError::Command(format!("Invalid TOML in {}: {e}", path.display())))?;
@@ -80,7 +102,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
             });
         }
 
-        let backup = create_backup(path)?;
+        let backup = create_backup_in(path, backup_home)?;
         let updated = set_toml_mcp_enabled_preserving_comments(&text, name, enable);
         if let Err(e) = updated.parse::<toml::Value>() {
             return Err(CageError::Command(format!("更新后的 TOML 配置不合法：{e}")));
@@ -98,7 +120,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
     }
 
     // JSON config path
-    let text = fs::read_to_string(path)?;
+    let text = read_regular_config_nofollow(path)?;
     let mut root: Value = serde_json::from_str(&text)?;
     let obj = root
         .as_object_mut()
@@ -134,7 +156,10 @@ pub(crate) fn toggle_mcp_at_path_for_source(
             });
         }
         entry.insert("enabled".into(), json!(enable));
-        let backup = create_backup(path)?;
+        if enable {
+            entry.remove("disabled");
+        }
+        let backup = create_backup_in(path, backup_home)?;
         let pretty = serde_json::to_string_pretty(&root)?;
         atomic_write_text(path, &format!("{pretty}\n"))?;
         return Ok(McpActionResult {
@@ -174,9 +199,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
                 .get("mcpServers")
                 .and_then(|v| v.as_object())
                 .and_then(|m| m.get(name))
-                .and_then(|v| v.get("enabled"))
-                .and_then(|v| v.as_bool())
-                == Some(false);
+                .is_some_and(|v| !is_json_mcp_entry_enabled(v));
         if inline_disabled {
             if dry_run {
                 return Ok(McpActionResult {
@@ -198,9 +221,12 @@ pub(crate) fn toggle_mcp_at_path_for_source(
                 .and_then(|m| m.get_mut(name))
                 .and_then(|v| v.as_object_mut())
             {
-                entry_obj.insert("enabled".into(), json!(true));
+                if entry_obj.contains_key("enabled") {
+                    entry_obj.insert("enabled".into(), json!(true));
+                }
+                entry_obj.remove("disabled");
             }
-            let backup = create_backup(path)?;
+            let backup = create_backup_in(path, backup_home)?;
             let pretty = serde_json::to_string_pretty(&root)?;
             atomic_write_text(path, &format!("{pretty}\n"))?;
             return Ok(McpActionResult {
@@ -249,11 +275,20 @@ pub(crate) fn toggle_mcp_at_path_for_source(
         });
     }
 
-    let removed = obj
+    let mut removed = obj
         .get_mut(from_key)
         .and_then(|v| v.as_object_mut())
         .and_then(|m| m.remove(name))
         .ok_or_else(|| CageError::NotFound(format!("MCP server '{name}' disappeared")))?;
+
+    if enable {
+        if let Some(entry_obj) = removed.as_object_mut() {
+            if entry_obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                entry_obj.insert("enabled".into(), json!(true));
+            }
+            entry_obj.remove("disabled");
+        }
+    }
 
     obj.entry(to_key)
         .or_insert_with(|| json!({}))
@@ -261,7 +296,7 @@ pub(crate) fn toggle_mcp_at_path_for_source(
         .ok_or_else(|| CageError::Command(format!("`{to_key}` is not a JSON object")))?
         .insert(name.to_string(), removed);
 
-    let backup = create_backup(path)?;
+    let backup = create_backup_in(path, backup_home)?;
     let pretty = serde_json::to_string_pretty(&root)?;
     atomic_write_text(path, &format!("{pretty}\n"))?;
 
@@ -288,9 +323,18 @@ pub fn uninstall_mcp_server(
     dry_run: bool,
 ) -> Result<McpUninstallResult> {
     let spec = resolve_source(source_id)?;
-    uninstall_mcp_at_path(&spec.path, spec.id, spec.label, spec.is_toml, name, dry_run)
+    uninstall_mcp_at_path_in(
+        &spec.path,
+        spec.id,
+        spec.label,
+        spec.is_toml,
+        name,
+        dry_run,
+        dirs::home_dir().as_deref(),
+    )
 }
 
+#[cfg(test)]
 pub(crate) fn uninstall_mcp_at_path(
     path: &Path,
     source_id: &str,
@@ -298,6 +342,18 @@ pub(crate) fn uninstall_mcp_at_path(
     is_toml: bool,
     name: &str,
     dry_run: bool,
+) -> Result<McpUninstallResult> {
+    uninstall_mcp_at_path_in(path, source_id, source_label, is_toml, name, dry_run, None)
+}
+
+pub(crate) fn uninstall_mcp_at_path_in(
+    path: &Path,
+    source_id: &str,
+    source_label: &str,
+    is_toml: bool,
+    name: &str,
+    dry_run: bool,
+    backup_home: Option<&Path>,
 ) -> Result<McpUninstallResult> {
     if name.trim().is_empty() {
         return Err(CageError::SafetyBlocked("MCP 服务名称不能为空".into()));
@@ -308,9 +364,10 @@ pub(crate) fn uninstall_mcp_at_path(
             path.display()
         )));
     }
+    validate_writable_config_path(path, false)?;
 
     if is_toml {
-        let text = fs::read_to_string(path)?;
+        let text = read_regular_config_nofollow(path)?;
         let doc: toml::Value = text
             .parse()
             .map_err(|e| CageError::Command(format!("TOML 解析失败 ({}): {e}", path.display())))?;
@@ -339,7 +396,7 @@ pub(crate) fn uninstall_mcp_at_path(
                 ),
             });
         }
-        let backup = create_backup(path)?;
+        let backup = create_backup_in(path, backup_home)?;
         let updated = remove_toml_mcp_section_preserving_comments(&text, name);
         if let Err(e) = updated.parse::<toml::Value>() {
             return Err(CageError::Command(format!("移除后的 TOML 配置不合法：{e}")));
@@ -358,7 +415,7 @@ pub(crate) fn uninstall_mcp_at_path(
     }
 
     // JSON config path (Standard mcpServers / OpenCode mcp / ZCode mcp.servers / _cage_disabled_mcpServers)
-    let text = fs::read_to_string(path)?;
+    let text = read_regular_config_nofollow(path)?;
     let mut root: Value = serde_json::from_str(&text)?;
     let obj = root
         .as_object_mut()
@@ -423,7 +480,7 @@ pub(crate) fn uninstall_mcp_at_path(
         });
     }
 
-    let backup = create_backup(path)?;
+    let backup = create_backup_in(path, backup_home)?;
     if source_id == "zcode" {
         if let Some(servers) = obj
             .get_mut("mcp")
@@ -471,13 +528,23 @@ pub fn sync_mcp_servers(from_id: &str, to_id: &str, dry_run: bool) -> Result<Mcp
     if from_spec.id == to_spec.id {
         return Err(CageError::Command("Source and target cannot be the same".into()));
     }
-    sync_mcp_between_paths(&from_spec, &to_spec, dry_run)
+    sync_mcp_between_paths_in(&from_spec, &to_spec, dry_run, dirs::home_dir().as_deref())
 }
 
+#[cfg(test)]
 pub(super) fn sync_mcp_between_paths(
     from_spec: &SourceSpec,
     to_spec: &SourceSpec,
     dry_run: bool,
+) -> Result<McpSyncResult> {
+    sync_mcp_between_paths_in(from_spec, to_spec, dry_run, None)
+}
+
+pub(super) fn sync_mcp_between_paths_in(
+    from_spec: &SourceSpec,
+    to_spec: &SourceSpec,
+    dry_run: bool,
+    backup_home: Option<&Path>,
 ) -> Result<McpSyncResult> {
     if !from_spec.path.exists() {
         return Err(CageError::NotFound(format!(
@@ -493,12 +560,18 @@ pub(super) fn sync_mcp_between_paths(
     let mut skipped_existing = Vec::new();
 
     if to_spec.is_toml {
-        let mut doc: toml::Value = if to_spec.path.exists() {
-            fs::read_to_string(&to_spec.path)?
+        validate_writable_config_path(&to_spec.path, false)?;
+        let existing_text = if to_spec.path.exists() {
+            read_regular_config_nofollow(&to_spec.path)?
+        } else {
+            String::new()
+        };
+        let mut doc: toml::Value = if existing_text.trim().is_empty() {
+            toml::Value::Table(toml::map::Map::new())
+        } else {
+            existing_text
                 .parse()
                 .map_err(|e| CageError::Command(format!("Invalid target TOML: {e}")))?
-        } else {
-            toml::Value::Table(toml::map::Map::new())
         };
 
         let existing_names: Vec<String> = doc
@@ -540,30 +613,36 @@ pub(super) fn sync_mcp_between_paths(
             });
         }
 
-        if let Some(parent) = to_spec.path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        validate_writable_config_path(&to_spec.path, true)?;
         let backup = if to_spec.path.exists() {
-            Some(create_backup(&to_spec.path)?)
+            Some(create_backup_in(&to_spec.path, backup_home)?)
         } else {
             None
         };
 
-        let root_tbl = doc
-            .as_table_mut()
-            .ok_or_else(|| CageError::Command("Target TOML root is not a table".into()))?;
-        let mcp_tbl = root_tbl
-            .entry("mcp_servers")
-            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
-            .as_table_mut()
-            .ok_or_else(|| CageError::Command("Target `mcp_servers` is not a table".into()))?;
-
-        for (name, tval) in toml_candidates {
-            mcp_tbl.insert(name, tval);
+        let mut preserved = Some(existing_text.clone());
+        for (name, tval) in &toml_candidates {
+            if let Some(cur) = preserved.take() {
+                preserved = append_toml_mcp_table_preserving_comments(&cur, name, tval);
+            }
         }
-
-        let rendered = toml::to_string_pretty(&doc)
-            .map_err(|e| CageError::Command(format!("Failed to serialize TOML: {e}")))?;
+        let rendered = if let Some(out) = preserved {
+            out
+        } else {
+            let root_tbl = doc
+                .as_table_mut()
+                .ok_or_else(|| CageError::Command("Target TOML root is not a table".into()))?;
+            let mcp_tbl = root_tbl
+                .entry("mcp_servers")
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+                .as_table_mut()
+                .ok_or_else(|| CageError::Command("Target `mcp_servers` is not a table".into()))?;
+            for (name, tval) in toml_candidates {
+                mcp_tbl.insert(name, tval);
+            }
+            toml::to_string_pretty(&doc)
+                .map_err(|e| CageError::Command(format!("Failed to serialize TOML: {e}")))?
+        };
         atomic_write_text(&to_spec.path, &rendered)?;
 
         return Ok(McpSyncResult {
@@ -579,8 +658,9 @@ pub(super) fn sync_mcp_between_paths(
     }
 
     // Target is JSON
+    validate_writable_config_path(&to_spec.path, false)?;
     let mut root: Value = if to_spec.path.exists() {
-        let t = fs::read_to_string(&to_spec.path)?;
+        let t = read_regular_config_nofollow(&to_spec.path)?;
         if t.trim().is_empty() {
             json!({})
         } else {
@@ -639,11 +719,9 @@ pub(super) fn sync_mcp_between_paths(
         });
     }
 
-    if let Some(parent) = to_spec.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    validate_writable_config_path(&to_spec.path, true)?;
     let backup = if to_spec.path.exists() {
-        Some(create_backup(&to_spec.path)?)
+        Some(create_backup_in(&to_spec.path, backup_home)?)
     } else {
         None
     };

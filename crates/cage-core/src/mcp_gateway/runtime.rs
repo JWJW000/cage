@@ -468,11 +468,15 @@ impl GatewayRuntime {
             self.ensure_upstream_connected(&skey)?;
         }
 
-        // Gate describe_tool against tampered pin stores (both live pool AND cold catalog hits)
-        // and poisoned tool/instructions descriptions so hostile schemas are never injected into the LLM context!
+        // Re-verify live pooled upstreams AND cold catalog hits against the current pin store on disk
+        // so post-connect pin changes or pin-store corruption are detected immediately.
         let mut is_pinned = false;
         let pin_status = if let Some(client) = self.pool.get(&skey) {
-            client.pin_status().clone()
+            if self.pin_store_path.is_some() {
+                self.verify_catalog_server_pin(&skey, client.catalog())
+            } else {
+                client.pin_status().clone()
+            }
         } else if let Some(srv) = self.catalog.servers.get(&skey) {
             self.verify_catalog_server_pin(&skey, srv)
         } else {
@@ -549,6 +553,11 @@ impl GatewayRuntime {
         let skey = server.to_ascii_lowercase();
         let serialized_args = tool_args.to_string();
         let args_fp = crate::trace::fingerprint_text(&serialized_args);
+        let safe_args_excerpt = {
+            let mut cloned = tool_args.clone();
+            redact_json_value_in_place(&mut cloned);
+            redact_secrets_in_text(&cloned.to_string())
+        };
 
         // Stage 0: Repo `.cage.toml` allowed_mcp_servers enforcement
         if !self.is_server_allowed(&skey) {
@@ -624,8 +633,7 @@ impl GatewayRuntime {
                         .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
                         .unwrap_or("Workspace")
                         .to_string();
-                    let summary_raw = redact_secrets_in_text(&serialized_args);
-                    let summary: String = summary_raw.chars().take(160).collect();
+                    let summary: String = safe_args_excerpt.chars().take(160).collect();
                     let req = crate::approval::PendingApprovalRequest {
                         request_id: crate::approval::generate_request_id(),
                         agent: "MCP Gateway".into(),
@@ -786,7 +794,7 @@ impl GatewayRuntime {
                             tool_name,
                             latency_ms: started.elapsed().as_millis() as u64,
                             args_fp,
-                            serialized_args,
+                            serialized_args: safe_args_excerpt,
                         },
                         result_val,
                         active_loop_alert,
@@ -825,7 +833,12 @@ impl GatewayRuntime {
                 .pool
                 .get(&skey)
                 .ok_or_else(|| format!("上游 `{server}` 未连接"))?;
-            match client.pin_status() {
+            let current_pin_status = if self.pin_store_path.is_some() {
+                self.verify_catalog_server_pin(&skey, client.catalog())
+            } else {
+                client.pin_status().clone()
+            };
+            match current_pin_status {
                 McpPinStatus::Tampered {
                     pinned_sha256,
                     current_sha256,
@@ -852,7 +865,7 @@ impl GatewayRuntime {
                     ))
                 }
                 McpPinStatus::Pinned | McpPinStatus::Unpinned => {
-                    let is_pinned = matches!(client.pin_status(), McpPinStatus::Pinned);
+                    let is_pinned = matches!(current_pin_status, McpPinStatus::Pinned);
                     let cat = client.catalog();
                     let tool_entry = cat.tools.iter().find(|t| t.name == tool_name);
                     if tool_entry.is_none()
@@ -964,7 +977,7 @@ impl GatewayRuntime {
                 tool_name,
                 latency_ms,
                 args_fp,
-                serialized_args,
+                serialized_args: safe_args_excerpt,
             },
             result_val,
             active_loop_alert,

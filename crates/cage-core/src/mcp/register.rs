@@ -1,12 +1,11 @@
 use super::{
-    append_toml_mcp_section_preserving_comments, atomic_write_text, create_backup,
-    default_sources_in, list_mcp_servers_in, remove_toml_mcp_section_preserving_comments,
-    McpActionResult,
+    append_toml_mcp_section_preserving_comments, atomic_write_text, create_backup_in,
+    default_sources_in, list_mcp_servers_in_opts, read_regular_config_nofollow,
+    remove_toml_mcp_section_preserving_comments, validate_writable_config_path, McpActionResult,
 };
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
 use std::path::Path;
 
 /// Register Cage's built-in local Code-Graph & Verified-Memory MCP Server (`cage mcp serve`)
@@ -40,6 +39,7 @@ pub(crate) fn register_named_mcp_server_in(
         .unwrap_or_else(|| "cage".to_string());
 
     if dry_run {
+        validate_writable_config_path(&spec.path, false)?;
         return Ok(McpActionResult {
             source: spec.label.into(),
             name: server_name.into(),
@@ -55,18 +55,16 @@ pub(crate) fn register_named_mcp_server_in(
         });
     }
 
-    if let Some(parent) = spec.path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    validate_writable_config_path(&spec.path, true)?;
     let backup = if spec.path.exists() {
-        Some(create_backup(&spec.path)?)
+        Some(create_backup_in(&spec.path, Some(home))?)
     } else {
         None
     };
 
     if spec.is_toml {
         let existing = if spec.path.is_file() {
-            fs::read_to_string(&spec.path)?
+            read_regular_config_nofollow(&spec.path)?
         } else {
             String::new()
         };
@@ -83,7 +81,7 @@ pub(crate) fn register_named_mcp_server_in(
         atomic_write_text(&spec.path, &updated)?;
     } else {
         let mut root: Value = if spec.path.is_file() {
-            let raw = fs::read_to_string(&spec.path)?;
+            let raw = read_regular_config_nofollow(&spec.path)?;
             if raw.trim().is_empty() {
                 json!({})
             } else {
@@ -207,7 +205,7 @@ pub(crate) fn get_named_mcp_status_in(
             targets: Vec::new(),
         };
     };
-    let servers = list_mcp_servers_in(home_dir);
+    let servers = list_mcp_servers_in_opts(home_dir, false);
     let priority_ids = ["claude", "codex", "cursor", "opencode", "gemini", "antigravity"];
     let mut targets = Vec::new();
     for spec in default_sources_in(home_dir) {

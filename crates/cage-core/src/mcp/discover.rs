@@ -1,6 +1,7 @@
 use super::{
-    atomic_write_text, create_backup, default_sources_in,
-    skills::discover_skills_and_rules, ManagedMcpServer, McpOverview, McpServerSpec, SourceSpec,
+    atomic_write_text, create_backup_in, default_sources_in, is_json_mcp_entry_enabled,
+    read_regular_config_nofollow, skills::discover_skills_and_rules,
+    validate_writable_config_path, ManagedMcpServer, McpOverview, McpServerSpec, SourceSpec,
 };
 use crate::{CageError, Result};
 use serde_json::{json, Map, Value};
@@ -19,15 +20,19 @@ pub fn list_mcp_servers() -> Vec<ManagedMcpServer> {
 }
 
 pub(crate) fn list_mcp_servers_in(home: &Path) -> Vec<ManagedMcpServer> {
+    list_mcp_servers_in_opts(home, true)
+}
+
+pub(super) fn list_mcp_servers_in_opts(home: &Path, probe_health: bool) -> Vec<ManagedMcpServer> {
     let mut out = Vec::new();
     for spec in default_sources_in(home) {
         if !spec.path.exists() {
             continue;
         }
         if spec.is_toml {
-            collect_toml_mcp(&spec, &mut out);
+            collect_toml_mcp(&spec, probe_health, &mut out);
         } else {
-            collect_json_mcp(&spec, &mut out);
+            collect_json_mcp(&spec, probe_health, &mut out);
         }
     }
     out.sort_by(|a, b| a.source.cmp(&b.source).then(a.name.cmp(&b.name)));
@@ -102,16 +107,9 @@ fn canonical_dir_str(path: &Path) -> String {
 }
 
 fn collect_json_mcp_specs(src: &SourceSpec, cwd: Option<&Path>, out: &mut Vec<McpServerSpec>) {
-    let text = if src.id == "project-mcp" {
-        match crate::system::read_file_capped_nofollow(&src.path, 4 * 1024 * 1024) {
-            Some(t) => t,
-            None => return,
-        }
-    } else {
-        match fs::read_to_string(&src.path) {
-            Ok(t) => t,
-            Err(_) => return,
-        }
+    let text = match read_regular_config_nofollow(&src.path) {
+        Ok(t) => t,
+        Err(_) => return,
     };
     let val: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
@@ -130,7 +128,7 @@ fn collect_json_mcp_specs(src: &SourceSpec, cwd: Option<&Path>, out: &mut Vec<Mc
             .and_then(|v| v.as_object())
         {
             for (name, cfg) in map {
-                let entry_enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                let entry_enabled = is_json_mcp_entry_enabled(cfg);
                 out.push(json_entry_to_spec(
                     src.label,
                     src.id,
@@ -150,7 +148,7 @@ fn collect_json_mcp_specs(src: &SourceSpec, cwd: Option<&Path>, out: &mut Vec<Mc
         if let Some(map) = val.get(key).and_then(|v| v.as_object()) {
             for (name, cfg) in map {
                 let entry_enabled = if enabled {
-                    cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                    is_json_mcp_entry_enabled(cfg)
                 } else {
                     false
                 };
@@ -190,7 +188,7 @@ fn collect_json_mcp_specs(src: &SourceSpec, cwd: Option<&Path>, out: &mut Vec<Mc
                     if let Some(map) = proj_val.get(key).and_then(|v| v.as_object()) {
                         for (name, cfg) in map {
                             let entry_enabled = if enabled {
-                                cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                                is_json_mcp_entry_enabled(cfg)
                             } else {
                                 false
                             };
@@ -317,7 +315,7 @@ fn json_entry_to_spec(
 }
 
 fn collect_toml_mcp_specs(src: &SourceSpec, out: &mut Vec<McpServerSpec>) {
-    let text = match fs::read_to_string(&src.path) {
+    let text = match read_regular_config_nofollow(&src.path) {
         Ok(t) => t,
         Err(_) => return,
     };
@@ -330,7 +328,8 @@ fn collect_toml_mcp_specs(src: &SourceSpec, out: &mut Vec<McpServerSpec>) {
             let enabled = cfg
                 .get("enabled")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(true)
+                && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true);
             let url = cfg
                 .get("url")
                 .or_else(|| cfg.get("http_url"))
@@ -399,8 +398,8 @@ fn collect_toml_mcp_specs(src: &SourceSpec, out: &mut Vec<McpServerSpec>) {
     }
 }
 
-fn collect_json_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
-    let text = match fs::read_to_string(&spec.path) {
+fn collect_json_mcp(spec: &SourceSpec, probe_health: bool, out: &mut Vec<ManagedMcpServer>) {
+    let text = match read_regular_config_nofollow(&spec.path) {
         Ok(t) => t,
         Err(_) => return,
     };
@@ -416,8 +415,14 @@ fn collect_json_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
             .and_then(|v| v.as_object())
         {
             for (name, cfg) in map {
-                let entry_enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-                out.push(json_entry_to_managed(spec, name, cfg, entry_enabled));
+                let entry_enabled = is_json_mcp_entry_enabled(cfg);
+                out.push(json_entry_to_managed_opts(
+                    spec,
+                    name,
+                    cfg,
+                    entry_enabled,
+                    probe_health,
+                ));
             }
         }
         return;
@@ -428,21 +433,38 @@ fn collect_json_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
         if let Some(map) = val.get(key).and_then(|v| v.as_object()) {
             for (name, cfg) in map {
                 let entry_enabled = if enabled {
-                    cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true)
+                    is_json_mcp_entry_enabled(cfg)
                 } else {
                     false
                 };
-                out.push(json_entry_to_managed(spec, name, cfg, entry_enabled));
+                out.push(json_entry_to_managed_opts(
+                    spec,
+                    name,
+                    cfg,
+                    entry_enabled,
+                    probe_health,
+                ));
             }
         }
     }
 }
 
+#[cfg(test)]
 pub(super) fn json_entry_to_managed(
     spec: &SourceSpec,
     name: &str,
     cfg: &Value,
     enabled: bool,
+) -> ManagedMcpServer {
+    json_entry_to_managed_opts(spec, name, cfg, enabled, true)
+}
+
+fn json_entry_to_managed_opts(
+    spec: &SourceSpec,
+    name: &str,
+    cfg: &Value,
+    enabled: bool,
+    probe_health: bool,
 ) -> ManagedMcpServer {
     let url = cfg
         .get("url")
@@ -500,6 +522,8 @@ pub(super) fn json_entry_to_managed(
     let (tool_count_est, estimated_tokens) = estimate_mcp_token_tax(name, &command_or_url, &args);
     let health = if !enabled {
         "disabled".to_string()
+    } else if !probe_health {
+        "unknown".to_string()
     } else {
         probe_mcp_health(&transport, &command_or_url, cmd)
     };
@@ -524,8 +548,8 @@ pub(super) fn json_entry_to_managed(
     }
 }
 
-fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
-    let text = match fs::read_to_string(&spec.path) {
+fn collect_toml_mcp(spec: &SourceSpec, probe_health: bool, out: &mut Vec<ManagedMcpServer>) {
+    let text = match read_regular_config_nofollow(&spec.path) {
         Ok(t) => t,
         Err(_) => return,
     };
@@ -538,7 +562,8 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
             let enabled = cfg
                 .get("enabled")
                 .and_then(|v| v.as_bool())
-                .unwrap_or(true);
+                .unwrap_or(true)
+                && cfg.get("disabled").and_then(|v| v.as_bool()) != Some(true);
             let url = cfg
                 .get("url")
                 .or_else(|| cfg.get("http_url"))
@@ -574,6 +599,8 @@ fn collect_toml_mcp(spec: &SourceSpec, out: &mut Vec<ManagedMcpServer>) {
             let (tool_count_est, estimated_tokens) = estimate_mcp_token_tax(name, &command_or_url, &args);
             let health = if !enabled {
                 "disabled".to_string()
+            } else if !probe_health {
+                "unknown".to_string()
             } else {
                 probe_mcp_health(&transport, &command_or_url, cmd)
             };
@@ -706,12 +733,17 @@ fn find_executable_in_path(target: &str) -> bool {
 
 fn probe_mcp_health(transport: &str, cmd_or_url: &str, bin: &str) -> String {
     if transport == "http/sse" {
+        if !is_local_http_endpoint(&cmd_or_url.to_ascii_lowercase()) {
+            return "unknown".to_string();
+        }
         if let Some(host_port) = extract_host_port(cmd_or_url) {
             let ok = host_port
                 .to_socket_addrs()
                 .ok()
-                .and_then(|mut it| it.next())
-                .map(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok())
+                .map(|it| {
+                    it.take(2)
+                        .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok())
+                })
                 .unwrap_or(false);
             return if ok { "online" } else { "offline" }.to_string();
         }
@@ -821,20 +853,20 @@ pub fn enable_claude_tool_search(dry_run: bool) -> Result<String> {
     let home = dirs::home_dir().ok_or_else(|| CageError::NotFound("Home directory unavailable".into()))?;
     let path = home.join(".claude").join("settings.json");
     if dry_run {
+        validate_writable_config_path(&path, false)?;
         return Ok("安全演练：将在 ~/.claude/settings.json 开启按需加载工具".into());
     }
 
+    validate_writable_config_path(&path, true)?;
     let mut root: Value = if path.exists() {
-        let t = fs::read_to_string(&path)?;
+        let t = read_regular_config_nofollow(&path)?;
         if t.trim().is_empty() { json!({}) } else { serde_json::from_str(&t)? }
     } else {
         json!({})
     };
 
     if path.exists() {
-        let _ = create_backup(&path);
-    } else if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        let _ = create_backup_in(&path, Some(&home));
     }
 
     let obj = root

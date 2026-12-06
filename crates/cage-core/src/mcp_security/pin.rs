@@ -81,55 +81,9 @@ fn legacy_scoped_pin_key(source_id: &str, scope_path: Option<&str>, server_name:
 }
 
 
-struct PinStoreLockGuard {
-    #[cfg(unix)]
-    _file: fs::File,
-}
-
-fn acquire_pin_store_lock(store_path: &Path) -> Result<PinStoreLockGuard> {
+fn acquire_pin_store_lock(store_path: &Path) -> Result<crate::system::AdvisoryFileLock> {
     let lock_path = store_path.with_file_name("mcp-pins.lock");
-    crate::system::ensure_non_symlink_parent_dirs(&lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        if let Ok(meta) = fs::symlink_metadata(&lock_path) {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(CageError::SafetyBlocked(format!(
-                    "MCP pin lock at {} is a symlink or non-regular file",
-                    lock_path.display()
-                )));
-            }
-        }
-        let lf = fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)?;
-        if !lf.metadata()?.is_file() {
-            return Err(CageError::SafetyBlocked(format!(
-                "MCP pin lock at {} is not a regular file",
-                lock_path.display()
-            )));
-        }
-        loop {
-            let rc = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
-                return Err(CageError::Io(std::io::Error::last_os_error()));
-            }
-        }
-        Ok(PinStoreLockGuard { _file: lf })
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(PinStoreLockGuard {})
-    }
+    crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)
 }
 
 pub fn try_load_pin_store_at(store_path: &Path) -> Result<McpPinStore> {

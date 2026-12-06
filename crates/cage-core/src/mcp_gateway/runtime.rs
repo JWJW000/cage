@@ -594,7 +594,8 @@ impl GatewayRuntime {
             return Err(reason);
         }
 
-        // Stage 0a: Per-Tool MCP Firewall ACL (global + repo monotonic deny / approve / allow)
+        // Stage 0a: Per-Tool MCP Firewall ACL — evaluate deterministic Deny first, defer interactive Approve until after loop-breaker & Block-DLP
+        let mut pending_approve_rule: Option<String> = None;
         if !self.global_tool_rules.is_empty() || !self.repo_tool_rule_layers.is_empty() {
             let acl = crate::policy::evaluate_mcp_tool_rule_layers(
                 server,
@@ -632,71 +633,10 @@ impl GatewayRuntime {
                     return Err(reason);
                 }
                 crate::policy::McpToolRuleAction::Approve => {
-                    let rule_desc = acl.matched_rule.as_deref().unwrap_or("approve_rule");
-                    let timeout_secs = self.approval_timeout_secs.clamp(5, 120);
-                    let now = Utc::now();
-                    let project_name = self
-                        .cwd
-                        .as_deref()
-                        .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
-                        .unwrap_or("Workspace")
-                        .to_string();
-                    let summary: String = safe_args_excerpt.chars().take(160).collect();
-                    let req = crate::approval::PendingApprovalRequest {
-                        request_id: crate::approval::generate_request_id(),
-                        agent: "MCP Gateway".into(),
-                        project: project_name,
-                        cwd: self.cwd.clone(),
-                        tool_name: format!("{server}::{tool_name}"),
-                        summary: if summary.is_empty() || summary == "{}" {
-                            format!("请求调用 MCP 工具 `{server}::{tool_name}`")
-                        } else {
-                            summary
-                        },
-                        rule_verdict: Some(format!("命中 MCP 工具审批规则 · {rule_desc}")),
-                        created_at: now,
-                        expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
-                    };
-                    let approved = if self.interactive_approval {
-                        let timeout = Duration::from_secs(timeout_secs);
-                        let resp = match self.approval_sock_override.as_deref() {
-                            Some(sp) => crate::approval::request_interactive_approval_at(sp, &req, timeout),
-                            None => crate::approval::request_interactive_approval(&req, timeout),
-                        };
-                        matches!(
-                            resp,
-                            Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
-                        )
-                    } else {
-                        false
-                    };
-                    if !approved {
-                        let reason = format!(
-                            "Cage Gateway 工具审批未通过 · `{server}::{tool_name}` 需要桌面端显式放行"
-                        );
-                        let _ = append_guard_event(&GuardEvent {
-                            timestamp: Utc::now(),
-                            tool_name: format!("Gateway:{server}:{tool_name}"),
-                            decision: GuardDecision::Block,
-                            rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
-                            reason: reason.clone(),
-                            excerpt: format!("acl_approve_denied:{server}::{tool_name}"),
-                        });
-                        self.record_trace_event(crate::trace::ToolTraceEvent {
-                            timestamp: Utc::now(),
-                            source: "gateway".into(),
-                            agent: "MCP Gateway".into(),
-                            server: server.to_string(),
-                            tool: tool_name.to_string(),
-                            status: "blocked".into(),
-                            latency_ms: 0,
-                            response_tokens_est: 0,
-                            args_fingerprint: args_fp,
-                            excerpt: reason.clone(),
-                            cwd: self.cwd.clone(),
-                        });
-                        return Err(reason);
-                    }
+                    pending_approve_rule = Some(
+                        acl.matched_rule
+                            .unwrap_or_else(|| "approve_rule".to_string()),
+                    );
                 }
                 crate::policy::McpToolRuleAction::Allow => {}
             }
@@ -747,6 +687,7 @@ impl GatewayRuntime {
             }
         }
 
+        // Stage 0c: Deterministic DLP check before prompting interactive Desktop approval.
         let dlp_hits = scan_json_value_dlp_hits(&tool_args, &serialized_args);
         if !dlp_hits.is_empty() {
             let labels: Vec<String> = dlp_hits
@@ -786,6 +727,74 @@ impl GatewayRuntime {
                 return Err(reason);
             }
             redact_json_value_in_place(&mut tool_args);
+        }
+
+        // Stage 0d: Interactive Desktop approval for `Approve` ACL rules (only after deterministic blocks clear).
+        if let Some(rule_desc) = pending_approve_rule {
+            let timeout_secs = self.approval_timeout_secs.clamp(5, 120);
+            let now = Utc::now();
+            let project_name = self
+                .cwd
+                .as_deref()
+                .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
+                .unwrap_or("Workspace")
+                .to_string();
+            let summary: String = safe_args_excerpt.chars().take(160).collect();
+            let req = crate::approval::PendingApprovalRequest {
+                request_id: crate::approval::generate_request_id(),
+                agent: "MCP Gateway".into(),
+                project: project_name,
+                cwd: self.cwd.clone(),
+                tool_name: format!("{server}::{tool_name}"),
+                summary: if summary.is_empty() || summary == "{}" {
+                    format!("请求调用 MCP 工具 `{server}::{tool_name}`")
+                } else {
+                    summary
+                },
+                rule_verdict: Some(format!("命中 MCP 工具审批规则 · {rule_desc}")),
+                created_at: now,
+                expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
+            };
+            let approved = if self.interactive_approval {
+                let timeout = Duration::from_secs(timeout_secs);
+                let resp = match self.approval_sock_override.as_deref() {
+                    Some(sp) => crate::approval::request_interactive_approval_at(sp, &req, timeout),
+                    None => crate::approval::request_interactive_approval(&req, timeout),
+                };
+                matches!(
+                    resp,
+                    Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
+                )
+            } else {
+                false
+            };
+            if !approved {
+                let reason = format!(
+                    "Cage Gateway 工具审批未通过 · `{server}::{tool_name}` 需要桌面端显式放行"
+                );
+                let _ = append_guard_event(&GuardEvent {
+                    timestamp: Utc::now(),
+                    tool_name: format!("Gateway:{server}:{tool_name}"),
+                    decision: GuardDecision::Block,
+                    rule_id: Some("CAGE-GW-TOOL-APPROVE".into()),
+                    reason: reason.clone(),
+                    excerpt: format!("acl_approve_denied:{server}::{tool_name}"),
+                });
+                self.record_trace_event(crate::trace::ToolTraceEvent {
+                    timestamp: Utc::now(),
+                    source: "gateway".into(),
+                    agent: "MCP Gateway".into(),
+                    server: server.to_string(),
+                    tool: tool_name.to_string(),
+                    status: "blocked".into(),
+                    latency_ms: 0,
+                    response_tokens_est: 0,
+                    args_fingerprint: args_fp,
+                    excerpt: reason.clone(),
+                    cwd: self.cwd.clone(),
+                });
+                return Err(reason);
+            }
         }
 
         if skey == "cage" {

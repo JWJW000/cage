@@ -401,14 +401,22 @@ pub(super) fn build_agent_uninstall_plan_in(
     if !protected {
         if hook_installed {
             if let Some(hid) = spec.hook_agent_id {
-                program_items.push(UninstallActionItem {
-                    kind: "guard_hook".into(),
-                    label: format!("移除 Cage 主动护栏钩子 ({hid})"),
-                    path: spec
+                let hook_path = match hid {
+                    "claude" => "~/.claude/settings.json".to_string(),
+                    "cursor" => "~/.cursor/hooks.json".to_string(),
+                    "codex" => "~/.codex/hooks.json".to_string(),
+                    "gemini" => "~/.gemini/settings.json".to_string(),
+                    "opencode" => "~/.config/opencode/plugins/cage-guard.ts".to_string(),
+                    _ => spec
                         .mcp_rel_paths
                         .first()
                         .map(|r| format!("~/{r}"))
                         .unwrap_or_else(|| hid.to_string()),
+                };
+                program_items.push(UninstallActionItem {
+                    kind: "guard_hook".into(),
+                    label: format!("移除 Cage 主动护栏钩子 ({hid})"),
+                    path: hook_path,
                     size_bytes: 0,
                     is_program: true,
                     is_symlink: false,

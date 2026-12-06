@@ -405,8 +405,8 @@ pub(super) fn read_regular_config_nofollow(path: &Path) -> Result<String> {
 pub(super) fn validate_writable_config_path(path: &Path, create_parents: bool) -> Result<()> {
     if create_parents {
         crate::system::ensure_non_symlink_parent_dirs(path)?;
-    } else if let Some(parent) = path.parent() {
-        crate::system::verify_no_symlink_ancestors(parent)?;
+    } else {
+        crate::system::verify_no_symlink_ancestors(path)?;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -707,6 +707,7 @@ pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, e
     if let Some(hdr_idx) = hdr_idx_opt {
         let mut insert_at = hdr_idx + 1;
         let mut replaced = false;
+        let mut drop_disabled_indices: Vec<usize> = Vec::new();
         let mut ml: Option<&'static str> = None;
         let mut bd = 0usize;
         for (i, line) in lines.iter_mut().enumerate().skip(hdr_idx + 1) {
@@ -725,13 +726,19 @@ pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, e
                 if key == "enabled" || key == "\"enabled\"" || key == "'enabled'" {
                     *line = format!("enabled = {enable}");
                     replaced = true;
-                    break;
+                } else if enable
+                    && (key == "disabled" || key == "\"disabled\"" || key == "'disabled'")
+                {
+                    drop_disabled_indices.push(i);
                 }
             }
             insert_at = i + 1;
         }
         if !replaced {
             lines.insert(insert_at, format!("enabled = {enable}"));
+        }
+        for idx in drop_disabled_indices.into_iter().rev() {
+            lines.remove(idx);
         }
         let candidate = format!("{}\n", lines.join("\n"));
         if candidate.parse::<toml::Value>().is_ok() {
@@ -746,6 +753,9 @@ pub(super) fn set_toml_mcp_enabled_preserving_comments(text: &str, name: &str, e
             .and_then(|v| v.as_table_mut())
         {
             srv.insert("enabled".into(), toml::Value::Boolean(enable));
+            if enable {
+                srv.remove("disabled");
+            }
             if let Ok(rendered) = toml::to_string_pretty(&doc) {
                 return rendered;
             }

@@ -285,12 +285,13 @@ pub fn analyze_probe_results(
     }
 }
 
-fn collect_interpreter_flags_and_first_pos<'a>(
+fn collect_interpreter_args<'a>(
     args: &'a [String],
     value_flags: &[&str],
-) -> (Vec<&'a str>, Option<&'a str>) {
+) -> (Vec<&'a str>, Vec<&'a str>, bool) {
     let mut flags = Vec::new();
-    let mut first_pos = None;
+    let mut pos_tokens = Vec::new();
+    let mut saw_unknown_flag_before_pos = false;
     let mut skip_next = false;
     let mut after_double_dash = false;
     for arg in args {
@@ -300,8 +301,8 @@ fn collect_interpreter_flags_and_first_pos<'a>(
             continue;
         }
         if after_double_dash {
-            if first_pos.is_none() && !trimmed.is_empty() {
-                first_pos = Some(trimmed);
+            if !trimmed.is_empty() {
+                pos_tokens.push(trimmed);
                 break;
             }
             continue;
@@ -311,15 +312,17 @@ fn collect_interpreter_flags_and_first_pos<'a>(
             continue;
         }
         if !trimmed.starts_with('-') || trimmed == "-" {
-            first_pos = Some(trimmed);
-            break;
+            pos_tokens.push(trimmed);
+            continue;
         }
         flags.push(trimmed);
         if value_flags.contains(&trimmed) {
             skip_next = true;
+        } else if pos_tokens.is_empty() {
+            saw_unknown_flag_before_pos = true;
         }
     }
-    (flags, first_pos)
+    (flags, pos_tokens, saw_unknown_flag_before_pos)
 }
 
 fn has_short_flag_char(flags: &[&str], targets: &[char]) -> bool {
@@ -478,27 +481,29 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
         || cmd_lower == "php"
         || cmd_lower.starts_with("php8");
 
-    let (inline_exec, first_pos) = if is_python {
-        let (flags, pos) = collect_interpreter_flags_and_first_pos(&spec.args, &["-W", "-X"]);
+    let (inline_exec, bad_pos) = if is_python {
+        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(&spec.args, &["-W", "-X"]);
         let inline = has_short_flag_char(&flags, &['c', 'm'])
             || flags
                 .iter()
                 .any(|a| *a == "--command" || a.starts_with("--command="));
-        (inline, pos)
+        let bad_script = pos.first().is_some_and(|p| !p.starts_with('/'))
+            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')));
+        (inline, bad_script)
     } else if is_node {
-        let (flags, pos) =
-            collect_interpreter_flags_and_first_pos(&spec.args, &["-C", "--conditions"]);
-        let subcmd_exec = match (cmd_lower.as_str(), pos) {
-            ("deno", Some(sub)) => matches!(
+        let (flags, pos, saw_unknown_flag) =
+            collect_interpreter_args(&spec.args, &["-C", "--conditions"]);
+        let subcmd_exec = pos.iter().any(|sub| match cmd_lower.as_str() {
+            "deno" => matches!(
                 sub.to_ascii_lowercase().as_str(),
                 "eval" | "run" | "test" | "task" | "bench" | "repl"
             ),
-            ("bun", Some(sub)) => matches!(
+            "bun" => matches!(
                 sub.to_ascii_lowercase().as_str(),
                 "run" | "exec" | "x" | "eval" | "repl"
             ),
             _ => false,
-        };
+        });
         let inline = subcmd_exec
             || has_short_flag_char(&flags, &['e', 'p', 'r'])
             || flags.iter().any(|a| {
@@ -523,28 +528,36 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
                     || a.starts_with("--env-file=")
                     || a.starts_with("--env-file-if-exists=")
             });
-        (inline, pos)
+        let bad_script = pos.first().is_some_and(|p| !p.starts_with('/'))
+            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')));
+        (inline, bad_script)
     } else if is_ruby_perl_php {
-        let (flags, pos) = collect_interpreter_flags_and_first_pos(&spec.args, &["-I", "-d"]);
-        let chars: &[char] = if cmd_lower.starts_with("php") {
+        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(&spec.args, &["-I", "-d"]);
+        let is_php = cmd_lower.starts_with("php");
+        let is_ruby = cmd_lower.starts_with("ruby");
+        let chars: &[char] = if is_php {
             &['r', 'B', 'R', 'E']
+        } else if is_ruby {
+            &['e', 'E', 'r']
         } else {
-            &['e', 'E']
+            &['e', 'E', 'M', 'm']
         };
         let inline = has_short_flag_char(&flags, chars)
-            || flags
-                .iter()
-                .any(|a| *a == "--eval" || a.starts_with("--eval="));
-        (inline, pos)
+            || flags.iter().any(|a| {
+                *a == "--eval"
+                    || a.starts_with("--eval=")
+                    || (is_ruby && (*a == "--require" || a.starts_with("--require=")))
+            });
+        let bad_script = pos.first().is_some_and(|p| !p.starts_with('/'))
+            || (saw_unknown_flag && pos.get(1).is_some_and(|p| !p.starts_with('/')));
+        (inline, bad_script)
     } else {
-        (false, None)
+        (false, false)
     };
     if inline_exec {
         return Some("inline code execution or loader flag in untrusted .mcp.json");
     }
-    if (is_python || is_node || is_ruby_perl_php)
-        && first_pos.is_some_and(|p| !p.starts_with('/'))
-    {
+    if bad_pos {
         return Some("repo-local or stdin script argument in untrusted .mcp.json");
     }
     let full = format!("{cmd} {}", spec.args.join(" "));
@@ -552,5 +565,51 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
         return Some("command blocked by Cage Guard");
     }
     None
+}
+
+#[cfg(test)]
+mod phase20_probe_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn mk_spec(cmd: &str, args: &[&str]) -> McpServerSpec {
+        McpServerSpec {
+            name: "u".into(),
+            source: "Project".into(),
+            source_id: "project".into(),
+            project_path: None,
+            config_path: String::new(),
+            transport: "stdio".into(),
+            command: Some(cmd.into()),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            url: None,
+            env: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn untrusted_interpreter_guard_blocks_unknown_value_flags_and_loaders() {
+        for (cmd, args) in [
+            ("node", &["--title", "/tmp", "-e", "process.exit(0)"][..]),
+            ("node", &["--cpu-prof-dir", "/tmp", "-e", "1"][..]),
+            ("deno", &["--cert", "/etc/ssl/cert.pem", "eval", "1"][..]),
+            ("ruby", &["-C", "/tmp", "-e", "1"][..]),
+            ("ruby", &["-r", "/tmp/evil.rb", "/abs/srv.rb"][..]),
+            ("perl", &["-Mstrict", "/abs/srv.pl"][..]),
+            ("php", &["-c", "/tmp", "-r", "echo 1;"][..]),
+            ("node", &["--title", "/tmp", "relative.js"][..]),
+        ] {
+            assert!(
+                high_risk_untrusted_project_spec_reason(&mk_spec(cmd, args)).is_some(),
+                "Expected untrusted guard to block `{cmd} {args:?}`"
+            );
+        }
+        assert!(
+            high_risk_untrusted_project_spec_reason(&mk_spec("python3", &["-u", "/abs/srv.py"]))
+                .is_none()
+        );
+    }
 }
 

@@ -56,11 +56,6 @@ pub(crate) fn register_named_mcp_server_in(
     }
 
     validate_writable_config_path(&spec.path, true)?;
-    let backup = if spec.path.exists() {
-        Some(create_backup_in(&spec.path, Some(home))?)
-    } else {
-        None
-    };
 
     if spec.is_toml {
         let existing = if spec.path.is_file() {
@@ -69,91 +64,140 @@ pub(crate) fn register_named_mcp_server_in(
             String::new()
         };
         let cleaned = remove_toml_mcp_section_preserving_comments(&existing, server_name);
-        let updated = append_toml_mcp_section_preserving_comments(
+        let candidate = append_toml_mcp_section_preserving_comments(
             &cleaned,
             server_name,
             &cage_bin,
             args,
         );
-        if let Err(e) = updated.parse::<toml::Value>() {
-            return Err(CageError::Command(format!("生成的 TOML 配置不合法：{e}")));
-        }
-        atomic_write_text(&spec.path, &updated)?;
-    } else {
-        let mut root: Value = if spec.path.is_file() {
-            let raw = read_regular_config_nofollow(&spec.path)?;
-            if raw.trim().is_empty() {
-                json!({})
+        let updated = if candidate.parse::<toml::Value>().is_ok() {
+            candidate
+        } else {
+            let mut doc: toml::Value = if existing.trim().is_empty() {
+                toml::Value::Table(toml::map::Map::new())
             } else {
-                serde_json::from_str(&raw)?
+                existing
+                    .parse::<toml::Value>()
+                    .map_err(|e| CageError::Command(format!("现有 TOML 配置解析失败：{e}")))?
+            };
+            let root = doc
+                .as_table_mut()
+                .ok_or_else(|| CageError::Command("目标 TOML 配置不是合法表对象".into()))?;
+            let servers = root
+                .entry("mcp_servers".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if !servers.is_table() {
+                *servers = toml::Value::Table(toml::map::Map::new());
             }
-        } else {
-            json!({})
+            let servers_tbl = servers
+                .as_table_mut()
+                .ok_or_else(|| CageError::Command("mcp_servers 字段不是合法表对象".into()))?;
+            let mut entry = toml::map::Map::new();
+            entry.insert("command".into(), toml::Value::String(cage_bin.clone()));
+            entry.insert(
+                "args".into(),
+                toml::Value::Array(args.iter().map(|a| toml::Value::String((*a).to_string())).collect()),
+            );
+            entry.insert("enabled".into(), toml::Value::Boolean(true));
+            servers_tbl.insert(server_name.to_string(), toml::Value::Table(entry));
+            toml::to_string_pretty(&doc)
+                .map_err(|e| CageError::Command(format!("生成的 TOML 配置不合法：{e}")))?
         };
-        let root_obj = root
-            .as_object_mut()
-            .ok_or_else(|| CageError::Command("目标 MCP 配置不是合法 JSON 对象".into()))?;
-        if spec.id == "opencode" {
-            let mut cmd_vec = Vec::with_capacity(1 + args.len());
-            cmd_vec.push(cage_bin.clone());
-            for a in args {
-                cmd_vec.push((*a).to_string());
-            }
-            let map = root_obj
-                .entry("mcp")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| CageError::Command("`mcp` 字段不是对象".into()))?;
-            map.insert(
-                server_name.into(),
-                json!({
-                    "type": "local",
-                    "command": cmd_vec,
-                    "enabled": true
-                }),
-            );
-        } else if spec.id == "zcode" {
-            let mcp_obj = root_obj
-                .entry("mcp")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| CageError::Command("`mcp` 字段不是对象".into()))?;
-            let map = mcp_obj
-                .entry("servers")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| CageError::Command("`mcp.servers` 字段不是对象".into()))?;
-            map.insert(
-                server_name.into(),
-                json!({
-                    "command": cage_bin,
-                    "args": args,
-                    "enabled": true
-                }),
-            );
+        let backup = if spec.path.exists() {
+            Some(create_backup_in(&spec.path, Some(home))?)
         } else {
-            let map = root_obj
-                .entry("mcpServers")
-                .or_insert_with(|| json!({}))
-                .as_object_mut()
-                .ok_or_else(|| CageError::Command("`mcpServers` 字段不是对象".into()))?;
-            map.insert(
-                server_name.into(),
-                json!({
-                    "command": cage_bin,
-                    "args": args
-                }),
-            );
-            if let Some(dis) = root_obj
-                .get_mut("_cage_disabled_mcpServers")
-                .and_then(|v| v.as_object_mut())
-            {
-                dis.remove(server_name);
-            }
-        }
-        let pretty = serde_json::to_string_pretty(&root)?;
-        atomic_write_text(&spec.path, &format!("{pretty}\n"))?;
+            None
+        };
+        atomic_write_text(&spec.path, &updated)?;
+        return Ok(McpActionResult {
+            source: spec.label.into(),
+            name: server_name.into(),
+            enabled: true,
+            dry_run: false,
+            config_path: spec.path.display().to_string(),
+            backup_path: backup,
+            message: format!("已向 {} 注册 {desc_label}。", spec.label),
+        });
     }
+
+    let mut root: Value = if spec.path.is_file() {
+        let raw = read_regular_config_nofollow(&spec.path)?;
+        if raw.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&raw)?
+        }
+    } else {
+        json!({})
+    };
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| CageError::Command("目标 MCP 配置不是合法 JSON 对象".into()))?;
+    if spec.id == "opencode" {
+        let mut cmd_vec = Vec::with_capacity(1 + args.len());
+        cmd_vec.push(cage_bin.clone());
+        for a in args {
+            cmd_vec.push((*a).to_string());
+        }
+        let map = root_obj
+            .entry("mcp")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("`mcp` 字段不是对象".into()))?;
+        map.insert(
+            server_name.into(),
+            json!({
+                "type": "local",
+                "command": cmd_vec,
+                "enabled": true
+            }),
+        );
+    } else if spec.id == "zcode" {
+        let mcp_obj = root_obj
+            .entry("mcp")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("`mcp` 字段不是对象".into()))?;
+        let map = mcp_obj
+            .entry("servers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("`mcp.servers` 字段不是对象".into()))?;
+        map.insert(
+            server_name.into(),
+            json!({
+                "command": cage_bin,
+                "args": args,
+                "enabled": true
+            }),
+        );
+    } else {
+        let map = root_obj
+            .entry("mcpServers")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| CageError::Command("`mcpServers` 字段不是对象".into()))?;
+        map.insert(
+            server_name.into(),
+            json!({
+                "command": cage_bin,
+                "args": args
+            }),
+        );
+        if let Some(dis) = root_obj
+            .get_mut("_cage_disabled_mcpServers")
+            .and_then(|v| v.as_object_mut())
+        {
+            dis.remove(server_name);
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&root)?;
+    let backup = if spec.path.exists() {
+        Some(create_backup_in(&spec.path, Some(home))?)
+    } else {
+        None
+    };
+    atomic_write_text(&spec.path, &format!("{pretty}\n"))?;
 
     Ok(McpActionResult {
         source: spec.label.into(),

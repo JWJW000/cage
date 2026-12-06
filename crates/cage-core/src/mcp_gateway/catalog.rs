@@ -195,12 +195,9 @@ fn synthetic_secret_context_prefix(key: &str) -> Option<String> {
     {
         return Some("DB_PASSWORD=".to_string()); // cage-allow-secret
     }
-    if lower.contains("credential") {
-        return Some("api_key=".to_string());
-    }
     if [
+        "credential",
         "secret",
-        "token",
         "api_key",
         "apikey",
         "authorization",
@@ -210,6 +207,9 @@ fn synthetic_secret_context_prefix(key: &str) -> Option<String> {
     .iter()
     .any(|kw| lower.contains(kw))
     {
+        return Some("api_key=".to_string());
+    }
+    if lower.contains("token") && !lower.ends_with("tokens") {
         return Some(format!("{key}="));
     }
     None

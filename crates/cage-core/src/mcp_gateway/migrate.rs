@@ -222,6 +222,7 @@ pub(crate) fn migrate_client_to_gateway_in(
     }
 
     let mut failed_keys_to_reconcile: Vec<(String, String)> = Vec::new();
+    let mut gateway_reg_errors: Vec<String> = Vec::new();
     for plan in planned {
         for spec in plan.specs {
             let name = spec.name.clone();
@@ -249,8 +250,14 @@ pub(crate) fn migrate_client_to_gateway_in(
                 }
             }
         }
-        if register_gateway_client_in(home, &plan.source_id, dry_run).is_ok() {
-            gateway_registered = true;
+        match register_gateway_client_in(home, &plan.source_id, dry_run) {
+            Ok(_) => {
+                gateway_registered = true;
+            }
+            Err(err) => {
+                skipped_servers.push(format!("{}::cage-gateway", plan.source_id));
+                gateway_reg_errors.push(format!("{}: {err}", plan.source_id));
+            }
         }
     }
 
@@ -278,7 +285,13 @@ pub(crate) fn migrate_client_to_gateway_in(
         save_gateway_vault_at(vault_path, &vault)?;
     }
 
-    let msg = if migrated_servers.is_empty() {
+    let msg = if !gateway_reg_errors.is_empty() && !gateway_registered {
+        format!(
+            "已迁移 {} 个直连 MCP 至 Vault，但接入 cage-gateway 失败：{}",
+            migrated_servers.len(),
+            gateway_reg_errors.join("；")
+        )
+    } else if migrated_servers.is_empty() {
         if gateway_registered {
             "客户端已接入 cage-gateway，无可迁移的直连 MCP 服务".to_string()
         } else {

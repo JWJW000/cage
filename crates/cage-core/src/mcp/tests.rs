@@ -413,3 +413,64 @@ fn phase14_mcp_disabled_flag_quoted_toml_sync_comments_symlinks_and_antigravity_
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase20_mcp_parent_symlink_check_codex_disabled_reenable_and_inline_table_fallback() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_mcp_p20_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. Immediate parent symlink must be rejected even when create_parents=false
+    #[cfg(unix)]
+    {
+        let real_dir = base.join("real_cursor");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(real_dir.join("mcp.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&real_dir, home.join(".cursor")).unwrap();
+        let err = validate_writable_config_path(&home.join(".cursor/mcp.json"), false);
+        assert!(
+            err.is_err(),
+            "symlinked immediate parent dir ~/.cursor must be rejected when create_parents=false"
+        );
+    }
+
+    // 2. Re-enabling a Codex TOML entry with `disabled = true` removes `disabled`
+    let toml_dis = "[mcp_servers.alpha]\ncommand = \"/usr/bin/true\"\ndisabled = true\n";
+    let reenabled = set_toml_mcp_enabled_preserving_comments(toml_dis, "alpha", true);
+    let parsed: toml::Value = reenabled.parse().unwrap();
+    let alpha = parsed["mcp_servers"]["alpha"].as_table().unwrap();
+    assert_eq!(alpha.get("enabled").and_then(|v| v.as_bool()), Some(true));
+    assert!(
+        alpha.get("disabled").is_none(),
+        "disabled = true must be cleared when enabling Codex MCP server: {reenabled}"
+    );
+
+    // 3. Registering in Codex config.toml with inline `mcp_servers = {}` succeeds via toml::Value fallback
+    let codex_dir = home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    fs::write(codex_dir.join("config.toml"), "model = \"gpt-5\"\nmcp_servers = {}\n").unwrap();
+    let reg = register_named_mcp_server_in(
+        &home,
+        "codex",
+        "cage",
+        &["mcp", "serve"],
+        "Cage",
+        false,
+    )
+    .expect("inline mcp_servers = {} should succeed via toml::Value fallback");
+    assert!(reg.enabled);
+    let after: toml::Value = fs::read_to_string(codex_dir.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(after["mcp_servers"].get("cage").is_some());
+
+    let _ = fs::remove_dir_all(&base);
+}

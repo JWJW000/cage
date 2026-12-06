@@ -895,3 +895,26 @@ for line in sys.stdin:
             let _ = fs::remove_dir_all(&dir);
         }
     }
+
+    #[test]
+    fn phase20_gateway_dlp_covers_secret_webhook_access_key_and_raw_authorization() {
+        for (k, v) in [
+            ("secret", "Zz88Yy77Xx66Ww55Vv44Uu33"),
+            ("webhook_secret", "WhSec_AbCdEfGhIjKlMnOpQrSt12"),
+            ("access_key", "Ak_99887766554433221100aabb"),
+            ("authorization", "RawOpaqueAuthSecret9988776655"),
+        ] {
+            let obj = json!({ k: v });
+            let hits = super::catalog::scan_json_value_dlp_hits(&obj, &obj.to_string());
+            assert!(!hits.is_empty(), "key `{k}` must trigger Gateway DLP");
+            let mut red = obj.clone();
+            super::catalog::redact_json_value_in_place(&mut red);
+            assert!(
+                !red[k].as_str().unwrap().contains(v),
+                "key `{k}` must be redacted: {red}"
+            );
+        }
+        let benign = json!({ "max_tokens": "4096", "prompt_tokens": "12345678901234567890" });
+        let benign_hits = super::catalog::scan_json_value_dlp_hits(&benign, &benign.to_string());
+        assert!(benign_hits.is_empty(), "token counter keys must not false-positive: {benign_hits:?}");
+    }

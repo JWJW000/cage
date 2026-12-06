@@ -111,6 +111,9 @@ fn run_macos_open(args: &[&std::ffi::OsStr], action: &str) -> Result<(), String>
 
 #[tauri::command]
 pub(crate) async fn open_local_url(port: u16) -> Result<String, String> {
+    if port == 0 {
+        return Err("无效端口号：0".into());
+    }
     spawn_blocking_res("打开浏览器线程异常", move || {
         let url = format!("http://localhost:{port}");
         run_macos_open(&[std::ffi::OsStr::new(&url)], "打开浏览器")?;

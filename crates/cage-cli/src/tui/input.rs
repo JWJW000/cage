@@ -165,44 +165,27 @@ pub(super) fn handle_key_event_with_mods(
         return ControlFlow::Continue(());
     }
 
-    if let Some(target) = app.confirm_kill.clone() {
+    if let Some(modal_req_id) = app
+        .approval_inspect_modal
+        .as_ref()
+        .map(|m| m.request_id.clone())
+    {
         if modifiers.contains(KeyModifiers::ALT) {
-            app.confirm_kill = None;
-            app.toast = "Termination cancelled.".into();
+            app.approval_inspect_modal = None;
+            app.toast = "Approval inspection closed.".into();
             return ControlFlow::Continue(());
         }
         match code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let pid = match target {
-                    KillTarget::Port(ref p) => p.pid,
-                    KillTarget::Session { pid, .. } => pid,
-                };
-                app.confirm_kill = None;
-                app.spawn_kill_managed_pid(pid);
+            KeyCode::Char('A') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.approval_inspect_modal = None;
+                app.resolve_approval_by_id(&modal_req_id, ApprovalDecision::Allow);
             }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
-                app.confirm_kill = None;
-                app.toast = "Termination cancelled.".into();
+            KeyCode::Char('D') | KeyCode::Char('n') | KeyCode::Char('N') => {
+                app.approval_inspect_modal = None;
+                app.resolve_approval_by_id(&modal_req_id, ApprovalDecision::Deny);
             }
-            _ => {}
-        }
-        return ControlFlow::Continue(());
-    }
-
-    if let Some(ckpt) = app.confirm_restore.clone() {
-        if modifiers.contains(KeyModifiers::ALT) {
-            app.confirm_restore = None;
-            app.toast = "Restore cancelled.".into();
-            return ControlFlow::Continue(());
-        }
-        match code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                app.confirm_restore = None;
-                app.spawn_restore_checkpoint(ckpt);
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
-                app.confirm_restore = None;
-                app.toast = "Restore cancelled.".into();
+            KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('q') => {
+                app.approval_inspect_modal = None;
             }
             _ => {}
         }
@@ -229,27 +212,44 @@ pub(super) fn handle_key_event_with_mods(
         return ControlFlow::Continue(());
     }
 
-    if let Some(modal_req_id) = app
-        .approval_inspect_modal
-        .as_ref()
-        .map(|m| m.request_id.clone())
-    {
+    if let Some(ckpt) = app.confirm_restore.clone() {
         if modifiers.contains(KeyModifiers::ALT) {
-            app.approval_inspect_modal = None;
-            app.toast = "Approval inspection closed.".into();
+            app.confirm_restore = None;
+            app.toast = "Restore cancelled.".into();
             return ControlFlow::Continue(());
         }
         match code {
-            KeyCode::Char('A') | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                app.approval_inspect_modal = None;
-                app.resolve_approval_by_id(&modal_req_id, ApprovalDecision::Allow);
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                app.confirm_restore = None;
+                app.spawn_restore_checkpoint(ckpt);
             }
-            KeyCode::Char('D') | KeyCode::Char('n') | KeyCode::Char('N') => {
-                app.approval_inspect_modal = None;
-                app.resolve_approval_by_id(&modal_req_id, ApprovalDecision::Deny);
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                app.confirm_restore = None;
+                app.toast = "Restore cancelled.".into();
             }
-            KeyCode::Esc | KeyCode::Char('v') | KeyCode::Char('q') => {
-                app.approval_inspect_modal = None;
+            _ => {}
+        }
+        return ControlFlow::Continue(());
+    }
+
+    if let Some(target) = app.confirm_kill.clone() {
+        if modifiers.contains(KeyModifiers::ALT) {
+            app.confirm_kill = None;
+            app.toast = "Termination cancelled.".into();
+            return ControlFlow::Continue(());
+        }
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                let pid = match target {
+                    KillTarget::Port(ref p) => p.pid,
+                    KillTarget::Session { pid, .. } => pid,
+                };
+                app.confirm_kill = None;
+                app.spawn_kill_managed_pid(pid);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
+                app.confirm_kill = None;
+                app.toast = "Termination cancelled.".into();
             }
             _ => {}
         }

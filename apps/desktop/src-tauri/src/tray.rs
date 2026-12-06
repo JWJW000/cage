@@ -478,7 +478,12 @@ pub(crate) fn toggle_popover_window(
             width: wa.size.width as i32,
             height: wa.size.height as i32,
         };
-        let outer = pop.outer_size().ok().filter(|s| s.width > 0 && s.height > 0);
+        let cur_scale = pop.scale_factor().unwrap_or(scale).max(1.0);
+        let outer = pop
+            .outer_size()
+            .ok()
+            .filter(|s| s.width > 0 && s.height > 0)
+            .map(|s| s.to_logical::<f64>(cur_scale).to_physical::<u32>(scale));
         let fallback = tauri::LogicalSize::new(360.0, 480.0).to_physical::<u32>(scale);
         let win_w = outer.map(|s| s.width).unwrap_or(fallback.width) as i32;
         let win_h = outer.map(|s| s.height).unwrap_or(fallback.height) as i32;

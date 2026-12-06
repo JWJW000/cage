@@ -673,7 +673,12 @@ fn draw_worktrees(f: &mut Frame, area: Rect, app: &mut AppState) {
         .collect();
     let wt_title = format!(" Worktrees · {} · [Enter/d] Diff ", items.len());
     if items.is_empty() {
-        render_empty_table_state(f, rows[1], wt_title, "No Git worktrees discovered");
+        let msg = if app.filter_query.is_empty() {
+            "No Git worktrees discovered".to_string()
+        } else {
+            format!("No worktrees match filter \"{}\"", app.filter_query)
+        };
+        render_empty_table_state(f, rows[1], wt_title, &msg);
         return;
     }
 
@@ -745,16 +750,14 @@ fn draw_ports(f: &mut Frame, area: Rect, app: &mut AppState) {
     app.main_table_rect = rows_split[0];
 
     if ports.is_empty() {
-        render_empty_table_state(
-            f,
-            rows_split[0],
-            title,
-            if app.show_all_ports {
-                "No listening ports found"
-            } else {
-                "No dev ports listening · press [a] for all"
-            },
-        );
+        let msg = if !app.filter_query.is_empty() {
+            format!("No ports match filter \"{}\"", app.filter_query)
+        } else if app.show_all_ports {
+            "No listening ports found".to_string()
+        } else {
+            "No dev ports listening · press [a] for all".to_string()
+        };
+        render_empty_table_state(f, rows_split[0], title, &msg);
     } else {
         let header = Row::new(["PORT", "PID", "FRAMEWORK", "PROCESS", "RAM", "REPO / DIR"])
             .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
@@ -1060,7 +1063,12 @@ fn draw_guard(f: &mut Frame, area: Rect, app: &mut AppState) {
         );
         let events = app.filtered_trace_events();
         if events.is_empty() {
-            render_empty_table_state(f, top_rect, t_title, "No tool trace events recorded");
+            let msg = if app.filter_query.is_empty() {
+                "No tool trace events recorded".to_string()
+            } else {
+                format!("No trace events match filter \"{}\"", app.filter_query)
+            };
+            render_empty_table_state(f, top_rect, t_title, &msg);
         } else {
             let t_header = Row::new(["TIME", "STATUS", "SERVER", "TOOL", "MS", "TOK", "EXCERPT"])
                 .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD));
@@ -1107,7 +1115,12 @@ fn draw_guard(f: &mut Frame, area: Rect, app: &mut AppState) {
         );
         let events = app.filtered_guard_events();
         if events.is_empty() {
-            render_empty_table_state(f, top_rect, g_title, "No guard interceptions recorded");
+            let msg = if app.filter_query.is_empty() {
+                "No guard interceptions recorded".to_string()
+            } else {
+                format!("No guard events match filter \"{}\"", app.filter_query)
+            };
+            render_empty_table_state(f, top_rect, g_title, &msg);
         } else {
             let g_header = Row::new(["TIME", "DECISION", "RULE", "TOOL", "EXCERPT / REASON"])
                 .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
@@ -1260,12 +1273,12 @@ fn draw_checkpoints(f: &mut Frame, area: Rect, app: &mut AppState) {
     let items = app.filtered_checkpoints();
     let title = format!(" Snapshots · {} · [n] New  [Enter/d] Diff  [R] Restore  [p] Prune ", items.len());
     if items.is_empty() {
-        render_empty_table_state(
-            f,
-            rows[1],
-            title,
-            "No shadow checkpoints yet · press [n] to create one",
-        );
+        let msg = if app.filter_query.is_empty() {
+            "No shadow checkpoints yet · press [n] to create one".to_string()
+        } else {
+            format!("No checkpoints match filter \"{}\"", app.filter_query)
+        };
+        render_empty_table_state(f, rows[1], title, &msg);
         return;
     }
 

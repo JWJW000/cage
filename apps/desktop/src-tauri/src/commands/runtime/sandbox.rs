@@ -103,7 +103,7 @@ pub(crate) async fn launch_sandbox_terminal(
         let cfg = load_config();
         let should_ckpt =
             checkpoint.unwrap_or(!cfg.auto_checkpoint_mode.eq_ignore_ascii_case("off"));
-        if should_ckpt && !profile.eq_ignore_ascii_case("review") {
+        if should_ckpt && !profile.trim().eq_ignore_ascii_case("review") {
             let _ = cage_core::checkpoint::maybe_auto_checkpoint(
                 &ws.display().to_string(),
                 "sandbox",

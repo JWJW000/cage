@@ -526,7 +526,16 @@ pub(crate) async fn unpin_mcp_server(
 #[tauri::command]
 pub(crate) async fn auto_fix_audit_finding(id: String, target: String) -> Result<String, String> {
     spawn_blocking_invalidating_doctor("自动修复审计项异常", true, move || {
-        fix_audit_finding(&id, &target)
+        let clean_id = id.trim();
+        let resolved_target = if matches!(
+            clean_id,
+            "AUD-PERM-01" | "AUD-SSH-01" | "AUD-ENV-01" | "AUD-KEY-01"
+        ) {
+            expand_trimmed_path(&target)
+        } else {
+            target.trim().to_string()
+        };
+        fix_audit_finding(clean_id, &resolved_target)
     })
     .await
 }

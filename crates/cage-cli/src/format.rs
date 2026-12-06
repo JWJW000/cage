@@ -60,13 +60,44 @@ fn bar(ratio: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    ratatui::text::Span::raw(&*ch.encode_utf8(&mut buf)).width()
+}
+
+fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
+fn truncate(s: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if str_display_width(s) <= max_width {
+        return s.to_string();
+    }
+    let limit = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let cw = char_display_width(ch);
+        if used + cw > limit {
+            break;
+        }
+        out.push(ch);
+        used += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn pad_right_width(s: &str, width: usize) -> String {
+    let truncated = truncate(s, width);
+    let pad = width.saturating_sub(str_display_width(&truncated));
+    if pad == 0 {
+        truncated
     } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('…');
-        out
+        format!("{truncated}{}", " ".repeat(pad))
     }
 }
 
@@ -399,8 +430,8 @@ pub fn print_cost(report: &CostReport, by_project: bool) {
         for row in report.by_project.iter().take(12) {
             let b = bar(row.usage.cost_usd / max_cost, 16);
             println!(
-                "  {:<24} {} {:>10}  ({} turns)",
-                truncate(&row.project, 24),
+                "  {} {} {:>10}  ({} turns)",
+                pad_right_width(&row.project, 24),
                 b.cyan(),
                 format_usd(row.usage.cost_usd).yellow(),
                 row.usage.turns
@@ -1286,8 +1317,8 @@ pub fn print_launch_presets(presets: &[LaunchPreset]) {
     }
     for p in presets {
         println!(
-            "  {:<18} agent={:<10} profile={:<10} env={:<8} term={}",
-            truncate(&p.name, 18).bold(),
+            "  {} agent={:<10} profile={:<10} env={:<8} term={}",
+            pad_right_width(&p.name, 18).bold(),
             p.agent.cyan(),
             p.sandbox_profile.yellow(),
             p.env_policy,
@@ -1324,4 +1355,26 @@ pub fn print_gateway_clients_status(overview: &CageMcpStatusOverview) {
         );
     }
     println!();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase23_cjk_display_width_truncate_and_pad_right_stay_within_columns() {
+        let s = "项目管理与安全控制面板";
+        let t = truncate(s, 10);
+        assert!(
+            str_display_width(&t) <= 10,
+            "truncated CJK display width {} exceeded 10: {t:?}",
+            str_display_width(&t)
+        );
+        assert!(t.ends_with('…'));
+
+        let padded = pad_right_width("中文abc", 12);
+        assert_eq!(str_display_width(&padded), 12);
+        assert_eq!(pad_right_width("abcdef", 4), "abc…");
+        assert_eq!(str_display_width(&pad_right_width(s, 10)), 10);
+    }
 }

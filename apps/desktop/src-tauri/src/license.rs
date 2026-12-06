@@ -61,10 +61,18 @@ fn load_license_from(path: &Path) -> LicenseState {
     };
     let mut state: LicenseState = serde_json::from_str(&text).unwrap_or_default();
     if state.active {
-        if let Some(grace) = state.offline_grace_until {
-            if Utc::now() > grace {
-                state.active = false;
-                state.message = "Offline verification grace window expired; click Re-verify when online.".into();
+        if state.plan.trim().is_empty() || state.plan.trim().eq_ignore_ascii_case("free") {
+            state.active = false;
+            state.message = "License file is invalid; activate a valid Pro key.".into();
+        } else {
+            match state.offline_grace_until {
+                Some(grace) if Utc::now() <= grace => {}
+                _ => {
+                    state.active = false;
+                    state.message =
+                        "Offline verification grace window expired; click Re-verify when online."
+                            .into();
+                }
             }
         }
     }
@@ -83,12 +91,23 @@ fn save_license(state: &LicenseState) -> Result<(), String> {
 }
 
 pub fn deactivate_license() -> Result<LicenseState, String> {
-    if let (Some(home), Some(path)) = (dirs::home_dir(), license_file_path()) {
-        if let Some(safe_path) = cage_core::system::confined_non_symlink_under(&home, &path, false)
-        {
-            if fs::symlink_metadata(&safe_path).is_ok() {
-                let _ = fs::remove_file(safe_path);
-            }
+    let (Some(home), Some(path)) = (dirs::home_dir(), license_file_path()) else {
+        return Ok(LicenseState::default());
+    };
+    deactivate_license_in(&home, &path)
+}
+
+fn deactivate_license_in(home: &Path, path: &Path) -> Result<LicenseState, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LicenseState::default()),
+        Err(e) => return Err(format!("Failed to inspect license file: {e}")),
+        Ok(_) => {}
+    }
+    let safe_path = cage_core::system::confined_non_symlink_under(home, path, false)
+        .ok_or_else(|| "License file path is unsafe; refusing to deactivate.".to_string())?;
+    if let Err(e) = fs::remove_file(&safe_path) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("Failed to remove license file: {e}"));
         }
     }
     Ok(LicenseState::default())
@@ -234,8 +253,12 @@ pub fn activate_license(raw_key: &str) -> Result<LicenseState, String> {
 
 fn activate_license_at(save_path: Option<&Path>, raw_key: &str) -> Result<LicenseState, String> {
     let key = raw_key.trim();
-    if key.len() < 8 {
+    let char_count = key.chars().count();
+    if char_count < 8 {
         return Err("License key is too short.".into());
+    }
+    if char_count > 256 {
+        return Err("License key is too long.".into());
     }
     if key.chars().any(|c| c.is_control()) {
         return Err("License key contains invalid characters.".into());
@@ -549,6 +572,31 @@ mod tests {
         save_license_to(&path, &eval).unwrap();
         let loaded = load_license_from(&path);
         assert!(!loaded.active, "expired pro_eval license must become inactive");
+
+        // Missing grace window or active=true with plan="free" must deactivate
+        eval.offline_grace_until = None;
+        save_license_to(&path, &eval).unwrap();
+        assert!(!load_license_from(&path).active, "missing offline_grace_until must deactivate");
+
+        eval.offline_grace_until = Some(Utc::now() + Duration::days(10));
+        eval.plan = "free".into();
+        save_license_to(&path, &eval).unwrap();
+        assert!(!load_license_from(&path).active, "active=true with plan=free must deactivate");
+
+        // Key length boundaries (chars, max 256)
+        assert!(activate_license_at(Some(&path), "你好世界").is_err());
+        assert!(activate_license_at(Some(&path), &"A".repeat(257)).is_err());
+
+        // Deactivate rejects symlink target instead of silently succeeding
+        #[cfg(unix)]
+        {
+            let sym = dir.join("sym_license.json");
+            std::os::unix::fs::symlink(&path, &sym).unwrap();
+            assert!(deactivate_license_in(&dir, &sym).is_err());
+        }
+        assert!(deactivate_license_in(&dir, &path).is_ok());
+        assert!(!path.exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -70,6 +70,7 @@ pub(super) struct DiffModalState {
 
 #[derive(Debug, Clone)]
 pub(super) struct CheckpointDiffModalState {
+    pub(super) request_seq: u64,
     pub(super) checkpoint_id: String,
     pub(super) report: Option<CheckpointDiffResult>,
     pub(super) error: Option<String>,
@@ -83,6 +84,7 @@ pub(super) enum CheckpointActionResult {
         checkpoints: Option<Vec<CheckpointItem>>,
     },
     Diff {
+        request_seq: u64,
         checkpoint_id: String,
         result: Result<CheckpointDiffResult, String>,
     },
@@ -365,6 +367,7 @@ pub(super) struct AppState {
     pub(super) approval_inspect_modal: Option<PendingApprovalRequest>,
     pub(super) diff_modal: Option<DiffModalState>,
     pub(super) checkpoint_diff_modal: Option<CheckpointDiffModalState>,
+    pub(super) ckpt_diff_seq: u64,
     pub(super) diff_rx: Option<DiffRx>,
     pub(super) refresh_rx: Option<RefreshRx>,
     pub(super) fast_refresh_rx: Option<FastRefreshRx>,
@@ -440,6 +443,7 @@ impl AppState {
             approval_inspect_modal: None,
             diff_modal: None,
             checkpoint_diff_modal: None,
+            ckpt_diff_seq: 0,
             diff_rx: None,
             refresh_rx: None,
             fast_refresh_rx: None,
@@ -767,11 +771,13 @@ impl AppState {
                     }
                 }
                 CheckpointActionResult::Diff {
+                    request_seq,
                     checkpoint_id,
                     result,
                 } => {
                     if let Some(ref mut modal) = self.checkpoint_diff_modal {
-                        if modal.checkpoint_id == checkpoint_id {
+                        if modal.request_seq == request_seq && modal.checkpoint_id == checkpoint_id
+                        {
                             modal.loading = false;
                             modal.scroll = 0;
                             match result {
@@ -984,7 +990,10 @@ impl AppState {
         };
         let ckpt_id = ckpt.id.clone();
         let dir = cwd.display().to_string();
+        self.ckpt_diff_seq = self.ckpt_diff_seq.wrapping_add(1);
+        let req_seq = self.ckpt_diff_seq;
         self.checkpoint_diff_modal = Some(CheckpointDiffModalState {
+            request_seq: req_seq,
             checkpoint_id: ckpt_id.clone(),
             report: None,
             error: None,
@@ -996,12 +1005,14 @@ impl AppState {
         if let Err(err) = spawn_guarded_worker(
             self.ckpt_action_tx.clone(),
             move || CheckpointActionResult::Diff {
+                request_seq: req_seq,
                 checkpoint_id: panic_id,
                 result: Err("Checkpoint diff worker panicked".into()),
             },
             move || {
                 let result = diff_checkpoint(&dir, &id_for_thread).map_err(|e| e.to_string());
                 CheckpointActionResult::Diff {
+                    request_seq: req_seq,
                     checkpoint_id: id_for_thread,
                     result,
                 }

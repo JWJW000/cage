@@ -185,7 +185,7 @@ pub(super) fn draw_restore_modal(f: &mut Frame, ckpt: &CheckpointItem) {
         Line::from("An automatic pre-restore safety snapshot will be created first."),
         Line::from(""),
         Line::from(Span::styled(
-            "Press [y] to restore, [n] or [Esc] to cancel.",
+            "Press [y] or [Enter] to restore, [n] or [Esc] to cancel.",
             Style::default().fg(Color::White),
         )),
     ];
@@ -408,7 +408,7 @@ pub(super) fn draw_kill_modal(f: &mut Frame, target: &KillTarget) {
         Line::from(detail_line),
         Line::from(""),
         Line::from(Span::styled(
-            "Press [y] to terminate, [n] or [Esc] to cancel.",
+            "Press [y] or [Enter] to terminate, [n] or [Esc] to cancel.",
             Style::default().fg(Color::White),
         )),
     ];

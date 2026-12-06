@@ -278,12 +278,12 @@ pub(crate) fn extract_jsonrpc_response(body: &str, expected_id: u64) -> Option<V
         return None;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+        if super::probe_stdio::is_jsonrpc_response_for_id(&val, expected_id) {
             return Some(val);
         }
         if let Some(arr) = val.as_array() {
             for item in arr {
-                if item.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                if super::probe_stdio::is_jsonrpc_response_for_id(item, expected_id) {
                     return Some(item.clone());
                 }
             }
@@ -299,7 +299,7 @@ pub(crate) fn extract_jsonrpc_response(body: &str, expected_id: u64) -> Option<V
                 let joined = current_data.join("\n");
                 current_data.clear();
                 if let Ok(val) = serde_json::from_str::<Value>(&joined) {
-                    if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                    if super::probe_stdio::is_jsonrpc_response_for_id(&val, expected_id) {
                         return Some(val);
                     }
                 }
@@ -311,7 +311,7 @@ pub(crate) fn extract_jsonrpc_response(body: &str, expected_id: u64) -> Option<V
     if !current_data.is_empty() {
         let joined = current_data.join("\n");
         if let Ok(val) = serde_json::from_str::<Value>(&joined) {
-            if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+            if super::probe_stdio::is_jsonrpc_response_for_id(&val, expected_id) {
                 return Some(val);
             }
         }
@@ -413,6 +413,12 @@ fn probe_legacy_sse(
         }
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed spawning SSE curl: {e}"))?;
@@ -425,7 +431,7 @@ fn probe_legacy_sse(
         .ok_or_else(|| "Failed opening SSE stdout".to_string())?;
     let _guard = ChildGuard::new(child);
 
-    let (tx, rx) = mpsc::channel::<SseEventMsg>();
+    let (tx, rx) = mpsc::sync_channel::<SseEventMsg>(64);
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -445,9 +451,15 @@ fn probe_legacy_sse(
                     if cur_event == "endpoint"
                         || (!data.trim_start().starts_with('{') && cur_event.is_empty())
                     {
-                        let _ = tx.send(SseEventMsg::Endpoint(data));
+                        if tx.send(SseEventMsg::Endpoint(data)).is_err() {
+                            break;
+                        }
                     } else if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                        let _ = tx.send(SseEventMsg::Json(v));
+                        if super::probe_stdio::is_jsonrpc_response(&v)
+                            && tx.send(SseEventMsg::Json(v)).is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 cur_event.clear();
@@ -488,7 +500,7 @@ fn probe_legacy_sse(
             }
             match rx.recv_timeout(rem) {
                 Ok(SseEventMsg::Json(val)) => {
-                    if val.get("id").and_then(|v| v.as_u64()) == Some(expected_id) {
+                    if super::probe_stdio::is_jsonrpc_response_for_id(&val, expected_id) {
                         if let Some(err) = val.get("error") {
                             let msg = err
                                 .get("message")
@@ -516,6 +528,9 @@ fn probe_legacy_sse(
         }
     });
     let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("SSE probe timed out before initialize".into());
+    }
     let init_reply =
         curl_post_direct_inner(&endpoint, headers, None, &init_req, rem, allow_env_expand)?;
     if init_reply.status >= 400 {
@@ -525,10 +540,20 @@ fn probe_legacy_sse(
         Some(v) => v,
         None => wait_sse_id(1, deadline)?,
     };
+    if let Some(err) = init_resp.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("JSON-RPC error");
+        return Err(format!("JSON-RPC error: {msg}"));
+    }
     let instructions = extract_init_instructions(&init_resp);
 
     let notif = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
     let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Err("SSE probe timed out after initialize".into());
+    }
     let _ = curl_post_direct_inner(&endpoint, headers, None, &notif, rem, allow_env_expand);
 
     let mut all_tools = Vec::new();
@@ -537,6 +562,10 @@ fn probe_legacy_sse(
     let mut req_id = 2u64;
 
     for page in 0..10 {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("SSE tools/list timed out".into());
+        }
         let params = match &cursor {
             Some(c) => json!({ "cursor": c }),
             None => json!({}),
@@ -547,7 +576,6 @@ fn probe_legacy_sse(
             "method": "tools/list",
             "params": params
         });
-        let rem = deadline.saturating_duration_since(Instant::now());
         let list_reply =
             curl_post_direct_inner(&endpoint, headers, None, &list_req, rem, allow_env_expand)?;
         if list_reply.status >= 400 {

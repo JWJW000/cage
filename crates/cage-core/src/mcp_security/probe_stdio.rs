@@ -23,6 +23,15 @@ impl Drop for ChildGuard {
         if let Ok(Some(_)) = self.child.try_wait() {
             return;
         }
+        #[cfg(unix)]
+        {
+            let pid = self.child.id() as libc::pid_t;
+            if pid > 0 {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -143,21 +152,58 @@ fn rand_like_tid() -> u64 {
 }
 
 pub(crate) fn expand_env_value(val: &str) -> String {
-    if let Some(inner) = val.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        if let Ok(v) = std::env::var(inner) {
-            return v;
-        }
-    } else if let Some(var_name) = val.strip_prefix('$') {
-        if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+    if let Some(var_name) = val.strip_prefix('$') {
+        if !var_name.starts_with('{')
+            && !var_name.is_empty()
+            && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
             if let Ok(v) = std::env::var(var_name) {
                 return v;
             }
+            return val.to_string();
         }
     }
-    val.to_string()
+    if !val.contains("${") {
+        return val.to_string();
+    }
+    // Single non-recursive pass interpolating `${VAR_NAME}` placeholders (e.g. `Bearer ${TOKEN}`).
+    let mut out = String::with_capacity(val.len());
+    let mut rest = val;
+    while let Some(idx) = rest.find("${") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 2..];
+        if let Some(end) = after.find('}') {
+            let var_name = &after[..end];
+            if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                if let Ok(v) = std::env::var(var_name) {
+                    out.push_str(&v);
+                } else {
+                    out.push_str(&rest[idx..idx + 2 + end + 1]);
+                }
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        out.push_str("${");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
-fn parse_jsonrpc_from_reader<R: Read>(reader: R, tx: mpsc::Sender<Value>) {
+pub(crate) fn is_jsonrpc_response(val: &Value) -> bool {
+    val.get("id").is_some_and(|v| !v.is_null())
+        && val.get("method").is_none()
+        && (val.get("result").is_some() || val.get("error").is_some())
+}
+
+pub(crate) fn is_jsonrpc_response_for_id(val: &Value, expected_id: u64) -> bool {
+    val.get("id").and_then(|v| v.as_u64()) == Some(expected_id)
+        && val.get("method").is_none()
+        && (val.get("result").is_some() || val.get("error").is_some())
+}
+
+fn parse_jsonrpc_from_reader<R: Read>(reader: R, tx: mpsc::SyncSender<Value>) {
     let mut br = BufReader::new(reader);
     let mut line = String::new();
     while let Ok(n) = read_bounded_line(&mut br, &mut line, MAX_JSONRPC_LINE_BYTES) {
@@ -206,6 +252,9 @@ fn parse_jsonrpc_from_reader<R: Read>(reader: R, tx: mpsc::Sender<Value>) {
         };
 
         if let Ok(val) = serde_json::from_str::<Value>(&payload) {
+            if !is_jsonrpc_response(&val) {
+                continue;
+            }
             if tx.send(val).is_err() {
                 break;
             }
@@ -226,8 +275,7 @@ fn wait_for_jsonrpc_id(
         let rem = deadline.saturating_duration_since(now);
         match rx.recv_timeout(rem) {
             Ok(val) => {
-                let id_matches = val.get("id").and_then(|v| v.as_u64()) == Some(expected_id);
-                if !id_matches {
+                if !is_jsonrpc_response_for_id(&val, expected_id) {
                     continue;
                 }
                 if let Some(err) = val.get("error") {
@@ -335,6 +383,7 @@ pub(super) fn probe_stdio(
     spec: &McpServerSpec,
     timeout: Duration,
     untrusted_project: bool,
+    scope_path: Option<&str>,
 ) -> std::result::Result<ProbeOutput, String> {
     let cmd_str = spec
         .command
@@ -343,14 +392,68 @@ pub(super) fn probe_stdio(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Missing stdio command".to_string())?;
 
-    let mut cmd = Command::new(cmd_str);
-    cmd.args(&spec.args)
-        .stdin(Stdio::piped())
+    let mut cmd = if untrusted_project {
+        #[cfg(target_os = "macos")]
+        {
+            let sb_bin = Path::new("/usr/bin/sandbox-exec");
+            if !sb_bin.is_file() {
+                return Err(
+                    "Refused to probe untrusted project .mcp.json without macOS Seatbelt sandbox"
+                        .into(),
+                );
+            }
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+            let ws = scope_path
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let host_env: Vec<(String, String)> = std::env::vars().collect();
+            let preview = crate::sandbox::preview_sandbox_profile_in_with_env_and_denies(
+                &home,
+                crate::sandbox::SandboxProfileKind::Review,
+                &ws,
+                crate::sandbox::SandboxPreviewOpts {
+                    extra_write_paths: &[],
+                    env_policy: Some(crate::sandbox::SandboxEnvPolicy::Scrub),
+                    pass_env: &[],
+                    host_env: &host_env,
+                    extra_denied_write_paths: &[],
+                },
+            );
+            let mut sb_cmd = Command::new(sb_bin);
+            sb_cmd
+                .arg("-p")
+                .arg(&preview.seatbelt_sbpl)
+                .arg("--")
+                .arg(cmd_str)
+                .args(&spec.args);
+            sb_cmd
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = scope_path;
+            return Err(
+                "Refused to probe untrusted project .mcp.json on platform without Seatbelt sandbox; trust repository first"
+                    .into(),
+            );
+        }
+    } else {
+        let mut c = Command::new(cmd_str);
+        c.args(&spec.args);
+        c
+    };
+
+    cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+
     if untrusted_project {
-        // Scrub inherited host secrets and refuse $VAR host env expansion for untrusted repo .mcp.json.
+        // Scrub inherited host secrets, proxy/cage control vars, and refuse $VAR host env expansion.
         cmd.env_clear();
         let host_env: Vec<(String, String)> = std::env::vars().collect();
         let (safe_env, _) = crate::sandbox::scrub_environment(
@@ -359,8 +462,26 @@ pub(super) fn probe_stdio(
             &[],
         );
         for (k, v) in safe_env {
+            let ku = k.to_ascii_uppercase();
+            if matches!(
+                ku.as_str(),
+                "CAGE_APPROVAL_SOCK"
+                    | "CAGE_APPROVAL_ADMIN_SOCK"
+                    | "CAGE_APPROVAL_ADMIN_TOKEN_FILE"
+                    | "CAGE_APPROVAL_ADMIN_TOKEN"
+                    | "CAGE_SKIP_HOOK"
+                    | "CAGE_TOOL_TRACE_FILE"
+                    | "HTTP_PROXY"
+                    | "HTTPS_PROXY"
+                    | "ALL_PROXY"
+                    | "FTP_PROXY"
+            ) {
+                continue;
+            }
             cmd.env(k, v);
         }
+        cmd.env("PYTHONSAFEPATH", "1");
+        cmd.env("PYTHONDONTWRITEBYTECODE", "1");
         for (k, v) in &spec.env {
             cmd.env(k, v);
         }
@@ -386,7 +507,7 @@ pub(super) fn probe_stdio(
 
     let guard = ChildGuard::new(child);
 
-    let (tx, rx) = mpsc::channel::<Value>();
+    let (tx, rx) = mpsc::sync_channel::<Value>(64);
     std::thread::spawn(move || parse_jsonrpc_from_reader(stdout, tx));
 
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));

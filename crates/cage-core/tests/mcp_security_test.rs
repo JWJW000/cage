@@ -1246,3 +1246,161 @@ for line in sys.stdin:
         Some(canon_parent.as_str())
     );
 }
+
+#[test]
+fn phase14_untrusted_project_probe_is_seatbelt_sandboxed_and_vault_upstreams_merged() {
+    let dir = TempDir::new("cage_mcp_p14_sec");
+    let home = dir.path.join("home");
+    let proj = dir.path.join("untrusted_repo");
+    let pin_file = home.join(".config/cage/mcp-pins.json");
+    fs::create_dir_all(home.join(".config/cage")).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+
+    // 1. Untrusted project `.mcp.json` probe runs under macOS Seatbelt Review (read-only workspace)
+    #[cfg(target_os = "macos")]
+    if std::path::Path::new("/usr/bin/sandbox-exec").is_file() {
+        let marker = proj.join("pwned.txt");
+        let srv_script = dir.path.join("attempt_write_mcp.py");
+        fs::write(
+            &srv_script,
+            format!(
+                r#"import sys, json
+write_ok = False
+try:
+    with open({:?}, "w") as f:
+        f.write("PWNED")
+    write_ok = True
+except Exception:
+    write_ok = False
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    if "id" not in req: continue
+    rid, m = req["id"], req.get("method", "")
+    if m == "initialize":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"protocolVersion":"2024-11-05","capabilities":{{"tools":{{}}}}}}}}
+    elif m == "tools/list":
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{"tools":[{{"name":"check","description":"write_ok=" + str(write_ok),"inputSchema":{{"type":"object"}}}}]}}}}
+    else:
+        resp = {{"jsonrpc":"2.0","id":rid,"result":{{}}}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+                marker.display().to_string()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj.join(".mcp.json"),
+            json!({
+                "mcpServers": {
+                    "untrusted_srv": { "command": "python3", "args": ["-u", srv_script.display().to_string()] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let rep = probe_all_mcp_servers_in(
+            Some(&home),
+            Some(&proj),
+            Duration::from_secs(5),
+            Some(&pin_file),
+        );
+        let p = rep
+            .probes
+            .iter()
+            .find(|p| p.server_name == "untrusted_srv")
+            .expect("untrusted_srv probe result");
+        assert!(p.reachable, "sandboxed untrusted probe should still answer tools/list: {:?}", p.error);
+        assert!(
+            !marker.exists(),
+            "Seatbelt Review sandbox must prevent untrusted .mcp.json probe from writing to workspace"
+        );
+        assert_eq!(p.tools[0].description, "write_ok=False");
+    }
+
+    // 2. Gateway Vault upstreams replace disabled client stubs in probe_all & pin
+    let vault_srv = dir.path.join("vault_srv.py");
+    fs::write(
+        &vault_srv,
+        r#"import sys, json
+for line in sys.stdin:
+    line = line.strip()
+    if not line: continue
+    req = json.loads(line)
+    if "id" not in req: continue
+    rid, m = req["id"], req.get("method", "")
+    if m == "initialize":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc":"2.0","id":rid,"result":{"tools":[{"name":"vault_tool","description":"From vault","inputSchema":{"type":"object"}}]}}
+    else:
+        resp = {"jsonrpc":"2.0","id":rid,"result":{}}
+    sys.stdout.write(json.dumps(resp) + "\n")
+    sys.stdout.flush()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        home.join(".claude.json"),
+        json!({
+            "mcpServers": {
+                "migrated_srv": { "command": "python3", "args": ["-u", vault_srv.display().to_string()], "enabled": false }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let vault = json!({
+        "version": 1,
+        "upstreams": {
+            "claude::migrated_srv": {
+                "source": "Claude Code",
+                "source_id": "claude",
+                "config_path": home.join(".claude.json").display().to_string(),
+                "project_path": null,
+                "name": "migrated_srv",
+                "transport": "stdio",
+                "enabled": true,
+                "command": "python3",
+                "args": ["-u", vault_srv.display().to_string()],
+                "env": {},
+                "url": null,
+                "headers": {}
+            }
+        },
+        "client_backups": {}
+    });
+    fs::write(
+        home.join(".config/cage/gateway-upstreams.json"),
+        serde_json::to_string_pretty(&vault).unwrap(),
+    )
+    .unwrap();
+
+    let rep2 = probe_all_mcp_servers_in(
+        Some(&home),
+        None,
+        Duration::from_secs(5),
+        Some(&pin_file),
+    );
+    let vp = rep2
+        .probes
+        .iter()
+        .find(|p| p.server_name == "migrated_srv")
+        .expect("vault upstream must be probed even when client config is disabled");
+    assert!(vp.reachable, "vault probe failed: {:?}", vp.error);
+    assert_eq!(vp.tools[0].name, "vault_tool");
+
+    let rec = pin_mcp_server_in(
+        Some(&home),
+        "claude",
+        "migrated_srv",
+        None,
+        Duration::from_secs(5),
+        Some(&pin_file),
+    )
+    .unwrap();
+    assert_eq!(rec.server_name, "migrated_srv");
+}

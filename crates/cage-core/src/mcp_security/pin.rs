@@ -260,6 +260,11 @@ pub fn pin_probe_result_at(store_path: &Path, probe: &McpProbeResult) -> Result<
     let _lock = acquire_pin_store_lock(store_path)?;
     let mut store = try_load_pin_store_at(store_path)?;
     store.version = 1;
+    let norm_src = normalize_mcp_source_id(&source_id);
+    let alias_keys = matching_pin_keys(&store, &norm_src, scope_path.as_deref(), &probe.server_name);
+    for old_k in alias_keys {
+        store.pins.remove(&old_k);
+    }
     let key = scoped_pin_key(&source_id, scope_path.as_deref(), &probe.server_name);
     store.pins.insert(key, record.clone());
     save_pin_store_at(store_path, &store)?;
@@ -305,22 +310,8 @@ pub fn diff_mcp_pin_in(
         .ok_or_else(|| CageError::NotFound("Home directory unavailable for pin store".into()))?;
     let store = try_load_pin_store_at(&store_path)?;
 
-    // Gather specs from both client configs AND Gateway Vault so migrated servers can also be diffed
-    let mut specs = list_mcp_server_specs_in(home, cwd);
-    let vault_path = home
-        .map(|h| h.join(".config/cage/gateway-upstreams.json"))
-        .or_else(crate::mcp_gateway::default_gateway_vault_path);
-    if let Some(vp) = vault_path {
-        let vault = crate::mcp_gateway::load_gateway_vault_at(&vp);
-        for vspec in vault.upstreams.into_values() {
-            if !specs.iter().any(|s| {
-                s.name.eq_ignore_ascii_case(&vspec.name)
-                    && s.source_id.eq_ignore_ascii_case(&vspec.source_id)
-            }) {
-                specs.push(vspec);
-            }
-        }
-    }
+    // Gather specs from both client configs AND Gateway Vault (replacing disabled client stubs)
+    let specs = super::probe::list_effective_mcp_specs_in(home, cwd);
 
     let want_src = source_id
         .map(str::trim)
@@ -434,7 +425,7 @@ pub fn pin_mcp_server(source_id: &str, server_name: &str) -> Result<McpPinRecord
     )
 }
 
-fn normalize_mcp_source_id(raw: &str) -> String {
+pub(super) fn normalize_mcp_source_id(raw: &str) -> String {
     let lower = raw.trim().to_ascii_lowercase();
     match lower.as_str() {
         "claude" | "claude code" => "claude".to_string(),
@@ -492,7 +483,7 @@ pub fn pin_mcp_server_in(
         .or_else(default_pin_store_path)
         .ok_or_else(|| CageError::NotFound("Home directory unavailable for pin store".into()))?;
 
-    let specs = list_mcp_server_specs_in(home, cwd);
+    let specs = super::probe::list_effective_mcp_specs_in(home, cwd);
     let trimmed_src = source_id.trim();
     let lower_src = trimmed_src.to_ascii_lowercase();
     let norm_src = normalize_mcp_source_id(trimmed_src);
@@ -626,6 +617,39 @@ pub fn unpin_mcp_server_at(
     unpin_mcp_server_in(store_path, source_id, server_name, None)
 }
 
+fn matching_pin_keys(
+    store: &McpPinStore,
+    norm_src: &str,
+    canon_scope: Option<&str>,
+    server_name: &str,
+) -> Vec<String> {
+    let scoped = is_project_scoped_source(norm_src);
+    store
+        .pins
+        .iter()
+        .filter(|(k, rec)| {
+            if rec.server_name != server_name {
+                return false;
+            }
+            let rec_src = normalize_mcp_source_id(&rec.source_id);
+            let key_matches_src = k.starts_with(&format!("{norm_src}::"))
+                || k.starts_with(&format!("{}::", encode_pin_key_component(norm_src)))
+                || k.starts_with(&format!("{norm_src}@"))
+                || k.starts_with(&format!("{}@", encode_pin_key_component(norm_src)));
+            if rec_src != norm_src && !key_matches_src {
+                return false;
+            }
+            if scoped {
+                let rec_scope = canonical_scope_opt(rec.scope_path.as_deref());
+                rec_scope.as_deref() == canon_scope
+            } else {
+                true
+            }
+        })
+        .map(|(k, _)| k.clone())
+        .collect()
+}
+
 pub fn unpin_mcp_server_in(
     store_path: &Path,
     source_id: &str,
@@ -644,32 +668,24 @@ pub fn unpin_mcp_server_in(
     let norm_src = normalize_mcp_source_id(trimmed_src);
     let scoped = is_project_scoped_source(&norm_src);
 
-    let matched_key = if scoped {
+    let keys_to_remove: Vec<String> = if scoped {
         let explicit_scope = cwd.and_then(|c| canonical_scope_opt(Some(&c.display().to_string())));
         if let Some(ref sc) = explicit_scope {
-            let scoped_k = scoped_pin_key(&norm_src, Some(sc), server_name);
-            let legacy_k = legacy_scoped_pin_key(&norm_src, Some(sc), server_name);
-            if store.pins.contains_key(&scoped_k) {
-                Some(scoped_k)
-            } else if store.pins.contains_key(&legacy_k) {
-                Some(legacy_k)
-            } else {
-                store
-                    .pins
-                    .iter()
-                    .find(|(_k, rec)| {
-                        rec.server_name == server_name
-                            && normalize_mcp_source_id(&rec.source_id) == norm_src
-                            && canonical_scope_opt(rec.scope_path.as_deref()).as_deref()
-                                == Some(sc.as_str())
-                    })
-                    .map(|(k, _)| k.clone())
+            let mut ks = matching_pin_keys(&store, &norm_src, Some(sc), server_name);
+            for k in [
+                scoped_pin_key(&norm_src, Some(sc), server_name),
+                legacy_scoped_pin_key(&norm_src, Some(sc), server_name),
+            ] {
+                if store.pins.contains_key(&k) && !ks.contains(&k) {
+                    ks.push(k);
+                }
             }
+            ks
         } else {
             let cur_dir_scope = std::env::current_dir()
                 .ok()
                 .and_then(|c| canonical_scope_opt(Some(&c.display().to_string())));
-            let matching_keys: Vec<String> = store
+            let matching_entries: Vec<(String, Option<String>)> = store
                 .pins
                 .iter()
                 .filter(|(_k, rec)| {
@@ -678,68 +694,55 @@ pub fn unpin_mcp_server_in(
                             || rec.source_id.eq_ignore_ascii_case(&norm_src)
                             || normalize_mcp_source_id(&rec.source_id) == norm_src)
                 })
-                .map(|(k, _)| k.clone())
+                .map(|(k, rec)| (k.clone(), canonical_scope_opt(rec.scope_path.as_deref())))
                 .collect();
 
+            let distinct_scopes: HashSet<Option<String>> =
+                matching_entries.iter().map(|(_, sc)| sc.clone()).collect();
             if let Some(ref cur_sc) = cur_dir_scope {
-                if let Some(cur_match) = matching_keys.iter().find(|k| {
-                    store
-                        .pins
-                        .get(*k)
-                        .and_then(|rec| canonical_scope_opt(rec.scope_path.as_deref()))
-                        .as_deref()
-                        == Some(cur_sc.as_str())
-                }) {
-                    Some(cur_match.clone())
-                } else if matching_keys.len() == 1 {
-                    Some(matching_keys[0].clone())
-                } else if matching_keys.len() > 1 {
+                let cur_keys: Vec<String> = matching_entries
+                    .iter()
+                    .filter(|(_, sc)| sc.as_deref() == Some(cur_sc.as_str()))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                if !cur_keys.is_empty() {
+                    cur_keys
+                } else if distinct_scopes.len() <= 1 {
+                    matching_entries.into_iter().map(|(k, _)| k).collect()
+                } else {
                     return Err(CageError::Command(format!(
                         "Multiple project-scoped pins match '{server_name}'; pass --cwd to select the project"
                     )));
-                } else {
-                    None
                 }
-            } else if matching_keys.len() == 1 {
-                Some(matching_keys[0].clone())
-            } else if matching_keys.len() > 1 {
+            } else if distinct_scopes.len() <= 1 {
+                matching_entries.into_iter().map(|(k, _)| k).collect()
+            } else {
                 return Err(CageError::Command(format!(
                     "Multiple project-scoped pins match '{server_name}'; pass --cwd to select the project"
                 )));
-            } else {
-                None
             }
         }
     } else {
-        let key_exact = pin_key(trimmed_src, server_name);
-        let key_norm = pin_key(&norm_src, server_name);
-        let legacy_exact = legacy_pin_key(trimmed_src, server_name);
-        let legacy_norm = legacy_pin_key(&norm_src, server_name);
-        if store.pins.contains_key(&key_exact) {
-            Some(key_exact)
-        } else if store.pins.contains_key(&key_norm) {
-            Some(key_norm)
-        } else if store.pins.contains_key(&legacy_exact) {
-            Some(legacy_exact)
-        } else if store.pins.contains_key(&legacy_norm) {
-            Some(legacy_norm)
-        } else {
-            store
-                .pins
-                .iter()
-                .find(|(_k, rec)| {
-                    rec.server_name == server_name
-                        && (rec.source_id.eq_ignore_ascii_case(trimmed_src)
-                            || rec.source_id.eq_ignore_ascii_case(&norm_src)
-                            || normalize_mcp_source_id(&rec.source_id) == norm_src)
-                })
-                .map(|(k, _)| k.clone())
+        let mut ks = matching_pin_keys(&store, &norm_src, None, server_name);
+        for k in [
+            pin_key(trimmed_src, server_name),
+            pin_key(&norm_src, server_name),
+            legacy_pin_key(trimmed_src, server_name),
+            legacy_pin_key(&norm_src, server_name),
+        ] {
+            if store.pins.contains_key(&k) && !ks.contains(&k) {
+                ks.push(k);
+            }
         }
+        ks
     };
 
-    let removed = matched_key
-        .and_then(|k| store.pins.remove(&k))
-        .is_some();
+    let mut removed = false;
+    for k in keys_to_remove {
+        if store.pins.remove(&k).is_some() {
+            removed = true;
+        }
+    }
     if removed {
         save_pin_store_at(store_path, &store)?;
     }

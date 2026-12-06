@@ -310,3 +310,5 @@ pub use probe::{
 };
 pub(crate) use probe_http::{curl_post_direct, extract_jsonrpc_response};
 pub(crate) use probe_stdio::{expand_env_value, parse_tools_from_result};
+#[cfg(test)]
+use probe_stdio::is_jsonrpc_response_for_id;

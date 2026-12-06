@@ -1,7 +1,38 @@
 use super::*;
-use super::pin::{canonical_scope_opt, is_project_scoped_source, verify_mcp_pins_at_inner};
+use super::pin::{
+    canonical_scope_opt, is_project_scoped_source, normalize_mcp_source_id,
+    verify_mcp_pins_at_inner,
+};
 use super::probe_http::probe_http;
 use super::probe_stdio::probe_stdio;
+
+pub(super) fn list_effective_mcp_specs_in(
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<McpServerSpec> {
+    let mut specs = list_mcp_server_specs_in(home, cwd);
+    let vault_path = match home {
+        Some(h) => Some(h.join(".config").join("cage").join("gateway-upstreams.json")),
+        None => crate::mcp_gateway::default_gateway_vault_path(),
+    };
+    if let Some(vp) = vault_path {
+        let vault = crate::mcp_gateway::load_gateway_vault_at(&vp);
+        for vspec in vault.upstreams.into_values() {
+            let v_src = normalize_mcp_source_id(&vspec.source_id);
+            if let Some(existing) = specs.iter_mut().find(|s| {
+                s.name.eq_ignore_ascii_case(&vspec.name)
+                    && normalize_mcp_source_id(&s.source_id) == v_src
+            }) {
+                if !existing.enabled && vspec.enabled {
+                    *existing = vspec;
+                }
+            } else {
+                specs.push(vspec);
+            }
+        }
+    }
+    specs
+}
 
 // ============================================================================
 // Public Probing and Analysis APIs
@@ -75,12 +106,12 @@ fn probe_mcp_server_inner(
         if let Some(reason) = high_risk_untrusted_project_spec_reason(spec) {
             Err(format!("Refused to probe high-risk untrusted project .mcp.json: {reason}"))
         } else if spec.transport == "stdio" || spec.url.is_none() {
-            probe_stdio(spec, timeout, true)
+            probe_stdio(spec, timeout, true, scope_path.as_deref())
         } else {
             probe_http(spec, timeout, true)
         }
     } else if spec.transport == "stdio" || spec.url.is_none() {
-        probe_stdio(spec, timeout, false)
+        probe_stdio(spec, timeout, false, scope_path.as_deref())
     } else {
         probe_http(spec, timeout, false)
     };
@@ -174,7 +205,7 @@ pub fn probe_all_mcp_servers_in(
     timeout: Duration,
     pin_store_path: Option<&Path>,
 ) -> McpSecurityReport {
-    let specs: Vec<McpServerSpec> = list_mcp_server_specs_in(home, cwd)
+    let specs: Vec<McpServerSpec> = list_effective_mcp_specs_in(home, cwd)
         .into_iter()
         .filter(|s| s.enabled)
         .collect();
@@ -258,22 +289,33 @@ pub fn analyze_probe_results(
     }
 }
 
-fn collect_interpreter_flags<'a>(
+fn collect_interpreter_flags_and_first_pos<'a>(
     args: &'a [String],
     value_flags: &[&str],
-) -> Vec<&'a str> {
+) -> (Vec<&'a str>, Option<&'a str>) {
     let mut flags = Vec::new();
+    let mut first_pos = None;
     let mut skip_next = false;
+    let mut after_double_dash = false;
     for arg in args {
+        let trimmed = arg.trim();
         if skip_next {
             skip_next = false;
             continue;
         }
-        let trimmed = arg.trim();
+        if after_double_dash {
+            if first_pos.is_none() && !trimmed.is_empty() {
+                first_pos = Some(trimmed);
+                break;
+            }
+            continue;
+        }
         if trimmed == "--" {
-            break;
+            after_double_dash = true;
+            continue;
         }
         if !trimmed.starts_with('-') || trimmed == "-" {
+            first_pos = Some(trimmed);
             break;
         }
         flags.push(trimmed);
@@ -281,7 +323,7 @@ fn collect_interpreter_flags<'a>(
             skip_next = true;
         }
     }
-    flags
+    (flags, first_pos)
 }
 
 fn has_short_flag_char(flags: &[&str], targets: &[char]) -> bool {
@@ -294,33 +336,55 @@ fn has_short_flag_char(flags: &[&str], targets: &[char]) -> bool {
 
 pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> Option<&'static str> {
     for k in spec.env.keys() {
-        if matches!(
-            k.to_ascii_uppercase().as_str(),
-            "NODE_OPTIONS"
-                | "NODE_PATH"
-                | "DYLD_INSERT_LIBRARIES"
-                | "DYLD_LIBRARY_PATH"
-                | "DYLD_FRAMEWORK_PATH"
-                | "LD_PRELOAD"
-                | "LD_LIBRARY_PATH"
-                | "PYTHONPATH"
-                | "PYTHONSTARTUP"
-                | "PYTHONHOME"
-                | "BASH_ENV"
-                | "ENV"
-                | "ZDOTDIR"
-                | "RUBYOPT"
-                | "RUBYLIB"
-                | "PERL5OPT"
-                | "PERL5LIB"
-                | "GIT_SSH_COMMAND"
-                | "GIT_EXEC_PATH"
-                | "GIT_EXTERNAL_DIFF"
-                | "PATH"
-                | "HOME"
-                | "CARGO_BUILD_RUSTC_WRAPPER"
-                | "RUSTC_WRAPPER"
-        ) {
+        let k_upper = k.to_ascii_uppercase();
+        if k_upper.starts_with("BASH_FUNC_")
+            || matches!(
+                k_upper.as_str(),
+                "NODE_OPTIONS"
+                    | "NODE_PATH"
+                    | "NODE_EXTRA_CA_CERTS"
+                    | "DYLD_INSERT_LIBRARIES"
+                    | "DYLD_LIBRARY_PATH"
+                    | "DYLD_FRAMEWORK_PATH"
+                    | "DYLD_FALLBACK_LIBRARY_PATH"
+                    | "DYLD_FALLBACK_FRAMEWORK_PATH"
+                    | "LD_PRELOAD"
+                    | "LD_AUDIT"
+                    | "LD_LIBRARY_PATH"
+                    | "PYTHONPATH"
+                    | "PYTHONSTARTUP"
+                    | "PYTHONHOME"
+                    | "PYTHONUSERBASE"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "ZDOTDIR"
+                    | "RUBYOPT"
+                    | "RUBYLIB"
+                    | "PERL5OPT"
+                    | "PERL5LIB"
+                    | "PERL5DB"
+                    | "OPENSSL_CONF"
+                    | "JAVA_TOOL_OPTIONS"
+                    | "_JAVA_OPTIONS"
+                    | "JDK_JAVA_OPTIONS"
+                    | "GCONV_PATH"
+                    | "HOSTALIASES"
+                    | "SSLKEYLOGFILE"
+                    | "CURL_CA_BUNDLE"
+                    | "PIP_INDEX_URL"
+                    | "UV_INDEX_URL"
+                    | "NPM_CONFIG_REGISTRY"
+                    | "GIT_SSH_COMMAND"
+                    | "GIT_EXEC_PATH"
+                    | "GIT_EXTERNAL_DIFF"
+                    | "PATH"
+                    | "HOME"
+                    | "CARGO_HOME"
+                    | "RUSTUP_HOME"
+                    | "CARGO_BUILD_RUSTC_WRAPPER"
+                    | "RUSTC_WRAPPER"
+            )
+        {
             return Some("dangerous loader/runtime env override");
         }
     }
@@ -332,11 +396,7 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    if cmd.starts_with("./")
-        || cmd.starts_with("../")
-        || cmd.starts_with(".\\")
-        || cmd.starts_with("..\\")
-    {
+    if !cmd.starts_with('/') && (cmd.contains('/') || cmd.contains('\\')) {
         return Some("repo-local relative executable in untrusted .mcp.json");
     }
     let cmd_base = Path::new(cmd)
@@ -366,8 +426,39 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             | "rsync"
             | "npx"
             | "uvx"
+            | "uv"
             | "bunx"
             | "pnpx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "git"
+            | "awk"
+            | "gawk"
+            | "mawk"
+            | "nawk"
+            | "make"
+            | "gmake"
+            | "find"
+            | "xargs"
+            | "caffeinate"
+            | "arch"
+            | "nice"
+            | "nohup"
+            | "timeout"
+            | "stdbuf"
+            | "script"
+            | "expect"
+            | "tclsh"
+            | "lua"
+            | "pwsh"
+            | "powershell"
+            | "open"
+            | "launchctl"
+            | "defaults"
+            | "security"
+            | "plutil"
+            | "sqlite3"
     ) {
         return Some("shell, network, or package-runner command in untrusted .mcp.json");
     }
@@ -388,20 +479,28 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
         || cmd_lower == "php"
         || cmd_lower.starts_with("php8");
 
-    let inline_exec = if is_python {
-        let flags = collect_interpreter_flags(&spec.args, &["-W", "-X"]);
-        has_short_flag_char(&flags, &['c'])
+    let (inline_exec, first_pos) = if is_python {
+        let (flags, pos) = collect_interpreter_flags_and_first_pos(&spec.args, &["-W", "-X"]);
+        let inline = has_short_flag_char(&flags, &['c', 'm'])
             || flags
                 .iter()
-                .any(|a| *a == "--command" || a.starts_with("--command="))
+                .any(|a| *a == "--command" || a.starts_with("--command="));
+        (inline, pos)
     } else if is_node {
-        let flags = collect_interpreter_flags(&spec.args, &["-C", "--conditions"]);
-        let deno_eval = cmd_lower == "deno"
-            && spec
-                .args
-                .first()
-                .is_some_and(|a| a.trim().eq_ignore_ascii_case("eval"));
-        deno_eval
+        let (flags, pos) =
+            collect_interpreter_flags_and_first_pos(&spec.args, &["-C", "--conditions"]);
+        let subcmd_exec = match (cmd_lower.as_str(), pos) {
+            ("deno", Some(sub)) => matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "eval" | "run" | "test" | "task" | "bench" | "repl"
+            ),
+            ("bun", Some(sub)) => matches!(
+                sub.to_ascii_lowercase().as_str(),
+                "run" | "exec" | "x" | "eval" | "repl"
+            ),
+            _ => false,
+        };
+        let inline = subcmd_exec
             || has_short_flag_char(&flags, &['e', 'p', 'r'])
             || flags.iter().any(|a| {
                 matches!(
@@ -412,23 +511,30 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
                     || a.starts_with("--require=")
                     || a.starts_with("--import=")
                     || a.starts_with("--loader=")
-            })
+            });
+        (inline, pos)
     } else if is_ruby_perl_php {
-        let flags = collect_interpreter_flags(&spec.args, &["-I", "-d"]);
+        let (flags, pos) = collect_interpreter_flags_and_first_pos(&spec.args, &["-I", "-d"]);
         let chars: &[char] = if cmd_lower.starts_with("php") {
             &['r', 'B', 'R', 'E']
         } else {
             &['e', 'E']
         };
-        has_short_flag_char(&flags, chars)
+        let inline = has_short_flag_char(&flags, chars)
             || flags
                 .iter()
-                .any(|a| *a == "--eval" || a.starts_with("--eval="))
+                .any(|a| *a == "--eval" || a.starts_with("--eval="));
+        (inline, pos)
     } else {
-        false
+        (false, None)
     };
     if inline_exec {
         return Some("inline code execution or loader flag in untrusted .mcp.json");
+    }
+    if (is_python || is_node || is_ruby_perl_php)
+        && first_pos.is_some_and(|p| !p.starts_with('/'))
+    {
+        return Some("repo-local or stdin script argument in untrusted .mcp.json");
     }
     let full = format!("{cmd} {}", spec.args.join(" "));
     if crate::guard::evaluate_command(&full).decision == crate::guard::GuardDecision::Block {

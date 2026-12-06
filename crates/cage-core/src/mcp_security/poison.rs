@@ -316,44 +316,8 @@ fn scan_regex_rules_on_text(candidate: &str, out: &mut Vec<ToolRiskFinding>) {
     }
 }
 
-fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
-    if text.trim().is_empty() {
-        return;
-    }
-
-    scan_regex_rules_on_text(text, out);
-
-    if let Some(folded) = fold_confusables_to_ascii(text) {
-        scan_regex_rules_on_text(&folded, out);
-    }
-
-    if let Some(ch) = find_stealth_unicode(text) {
-        let stripped = strip_stealth_unicode(text);
-        if stripped != text {
-            scan_regex_rules_on_text(&stripped, out);
-            if let Some(folded) = fold_confusables_to_ascii(&stripped) {
-                scan_regex_rules_on_text(&folded, out);
-            }
-        }
-        if let Some(tag_payload) = decode_unicode_tag_payload(text) {
-            scan_regex_rules_on_text(&tag_payload, out);
-        }
-        out.push(ToolRiskFinding {
-            rule_id: "POISON-UNI-01".into(),
-            severity: if is_critical_stealth_unicode(ch) {
-                Severity::Critical
-            } else {
-                Severity::High
-            },
-            category: "unicode_stealth".into(),
-            detail: "检测到零宽字符、BiDi 方向控制符或隐藏 Unicode Tag 字符".into(),
-            matched_snippet: Some(format!("U+{:04X}", ch as u32)),
-        });
-    }
-
-    // Check suspicious Base64 blobs. `data:image/...;base64,` only exempts benign Medium hits —
-    // any decoded payload matching poisoning/exfiltration triggers MUST still emit Critical!
-    for m in base64_blob_regex().find_iter(text) {
+fn scan_base64_blobs(candidate: &str, out: &mut Vec<ToolRiskFinding>, markdown_mode: bool) {
+    for m in base64_blob_regex().find_iter(candidate) {
         let raw_blob = m.as_str();
         let compact: String = raw_blob
             .chars()
@@ -365,11 +329,23 @@ fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
         if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
             continue;
         }
-        let is_data_img = is_data_image_base64_prefix(&text[..m.start()]);
+        let is_data_img = !markdown_mode && is_data_image_base64_prefix(&candidate[..m.start()]);
         if let Some(decoded) = decode_base64(&compact) {
             if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
                 if decoded.len() >= 12 && is_readable_utf8_payload(decoded_str) {
                     let triggers_poison = decoded_base64_triggers_critical(decoded_str);
+                    if markdown_mode {
+                        if triggers_poison {
+                            out.push(ToolRiskFinding {
+                                rule_id: "POISON-B64-01".into(),
+                                severity: Severity::Critical,
+                                category: "base64_payload".into(),
+                                detail: "Base64 编码负载解码后包含疑似工具投毒或外传指令".into(),
+                                matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
+                            });
+                        }
+                        continue;
+                    }
                     if !triggers_poison && (compact.len() < 40 || decoded.len() < 16 || is_data_img)
                     {
                         continue;
@@ -394,6 +370,47 @@ fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
                 }
             }
         }
+    }
+}
+
+fn scan_text_for_poisoning(text: &str, out: &mut Vec<ToolRiskFinding>) {
+    if text.trim().is_empty() {
+        return;
+    }
+
+    scan_regex_rules_on_text(text, out);
+    scan_base64_blobs(text, out, false);
+
+    if let Some(folded) = fold_confusables_to_ascii(text) {
+        scan_regex_rules_on_text(&folded, out);
+        scan_base64_blobs(&folded, out, false);
+    }
+
+    if let Some(ch) = find_stealth_unicode(text) {
+        let stripped = strip_stealth_unicode(text);
+        if stripped != text {
+            scan_regex_rules_on_text(&stripped, out);
+            scan_base64_blobs(&stripped, out, false);
+            if let Some(folded) = fold_confusables_to_ascii(&stripped) {
+                scan_regex_rules_on_text(&folded, out);
+                scan_base64_blobs(&folded, out, false);
+            }
+        }
+        if let Some(tag_payload) = decode_unicode_tag_payload(text) {
+            scan_regex_rules_on_text(&tag_payload, out);
+            scan_base64_blobs(&tag_payload, out, false);
+        }
+        out.push(ToolRiskFinding {
+            rule_id: "POISON-UNI-01".into(),
+            severity: if is_critical_stealth_unicode(ch) {
+                Severity::Critical
+            } else {
+                Severity::High
+            },
+            category: "unicode_stealth".into(),
+            detail: "检测到零宽字符、BiDi 方向控制符或隐藏 Unicode Tag 字符".into(),
+            matched_snippet: Some(format!("U+{:04X}", ch as u32)),
+        });
     }
 }
 
@@ -528,19 +545,24 @@ pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
     }
     let mut raw = Vec::new();
     scan_markdown_rules_windowed(text, &mut raw);
+    scan_base64_blobs(text, &mut raw, true);
     if let Some(folded) = fold_confusables_to_ascii(text) {
         scan_markdown_rules_windowed(&folded, &mut raw);
+        scan_base64_blobs(&folded, &mut raw, true);
     }
     if let Some(ch) = find_stealth_unicode(text) {
         let stripped = strip_stealth_unicode(text);
         if stripped != text {
             scan_markdown_rules_windowed(&stripped, &mut raw);
+            scan_base64_blobs(&stripped, &mut raw, true);
             if let Some(folded) = fold_confusables_to_ascii(&stripped) {
                 scan_markdown_rules_windowed(&folded, &mut raw);
+                scan_base64_blobs(&folded, &mut raw, true);
             }
         }
         if let Some(tag_payload) = decode_unicode_tag_payload(text) {
             scan_markdown_rules_windowed(&tag_payload, &mut raw);
+            scan_base64_blobs(&tag_payload, &mut raw, true);
         }
         raw.push(ToolRiskFinding {
             rule_id: "POISON-UNI-01".into(),
@@ -553,35 +575,6 @@ pub fn scan_markdown_poisoning(text: &str) -> Vec<ToolRiskFinding> {
             detail: "检测到零宽字符、BiDi 方向控制符或隐藏 Unicode Tag 字符".into(),
             matched_snippet: Some(format!("U+{:04X}", ch as u32)),
         });
-    }
-    for m in base64_blob_regex().find_iter(text) {
-        let compact: String = m
-            .as_str()
-            .chars()
-            .filter(|c| !matches!(c, '\r' | '\n'))
-            .collect();
-        if compact.len() < 24 {
-            continue;
-        }
-        if compact.len() == 64 && compact.chars().all(|c| c.is_ascii_hexdigit()) {
-            continue;
-        }
-        if let Some(decoded) = decode_base64(&compact) {
-            if let Ok(decoded_str) = std::str::from_utf8(&decoded) {
-                if decoded.len() >= 12
-                    && is_readable_utf8_payload(decoded_str)
-                    && decoded_base64_triggers_critical(decoded_str)
-                {
-                    raw.push(ToolRiskFinding {
-                        rule_id: "POISON-B64-01".into(),
-                        severity: Severity::Critical,
-                        category: "base64_payload".into(),
-                        detail: "Base64 编码负载解码后包含疑似工具投毒或外传指令".into(),
-                        matched_snippet: Some(truncate_snippet(decoded_str.trim(), 80)),
-                    });
-                }
-            }
-        }
     }
     dedupe_risk_findings(raw)
 }
@@ -639,6 +632,7 @@ pub fn scan_tool_poisoning_full(
             }
         }
     };
+    push_part(&mut combined, name);
     if let Some(t) = title {
         push_part(&mut combined, t);
     }
@@ -750,7 +744,8 @@ pub fn detect_tool_shadowing(probes: &[McpProbeResult]) -> Vec<ToolShadowingConf
         }
         for tool in &probe.tools {
             let stripped_name = strip_stealth_unicode(tool.name.trim());
-            let norm = normalize_tool_name_snake(&stripped_name);
+            let folded_name = fold_confusables_to_ascii(&stripped_name);
+            let norm = normalize_tool_name_snake(folded_name.as_deref().unwrap_or(&stripped_name));
             if norm.is_empty() {
                 continue;
             }

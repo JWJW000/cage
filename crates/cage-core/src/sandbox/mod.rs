@@ -8,11 +8,9 @@ pub use env::scrub_environment;
 pub(crate) use env::is_secret_env_key_name;
 pub use exec::{run_sandboxed_command, run_sandboxed_command_with_options};
 pub use profile::{preview_sandbox_profile, preview_sandbox_profile_with_options};
+pub(crate) use profile::{preview_sandbox_profile_in_with_env_and_denies, SandboxPreviewOpts};
 #[cfg(test)]
-pub(crate) use profile::{
-    preview_sandbox_profile_in, preview_sandbox_profile_in_with_env,
-    preview_sandbox_profile_in_with_env_and_denies, SandboxPreviewOpts,
-};
+pub(crate) use profile::{preview_sandbox_profile_in, preview_sandbox_profile_in_with_env};
 
 use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};

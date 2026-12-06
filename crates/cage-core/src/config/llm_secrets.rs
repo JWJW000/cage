@@ -40,9 +40,7 @@ impl LlmProviderConfig {
         }
     }
 
-    /// Restore unchanged masked secrets (`api_key`, `custom_headers[*].value`) from a persisted
-    /// on-disk provider ONLY when endpoint origin(s) are unchanged, rejecting host-switch replay.
-    pub fn try_restore_masked_secrets_from(&mut self, disk: &Self) -> Result<()> {
+    fn restore_masked_secrets_inner(&mut self, disk: &Self, strict: bool) -> Result<()> {
         self.restore_masked_urls_from(disk);
         let same_origin = self.origins_authorized_by(disk);
 
@@ -50,43 +48,10 @@ impl LlmProviderConfig {
         {
             if same_origin {
                 self.api_key = disk.api_key.clone();
-            } else {
+            } else if strict {
                 return Err(CageError::SafetyBlocked(
                     "服务商地址已变更，为防止密钥泄露，请重新输入 API Key".into(),
                 ));
-            }
-        }
-        for h in &mut self.custom_headers {
-            if let Some(orig) = disk
-                .custom_headers
-                .iter()
-                .find(|dh| dh.key.eq_ignore_ascii_case(&h.key))
-            {
-                if !orig.value.trim().is_empty()
-                    && h.value == crate::llm::mask_api_key(&orig.value)
-                {
-                    if same_origin {
-                        h.value = orig.value.clone();
-                    } else {
-                        return Err(CageError::SafetyBlocked(
-                            "服务商地址已变更，为防止凭据泄露，请重新输入自定义请求头值".into(),
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Infallible variant: restores masked secrets only when origin matches, and clears any
-    /// replayed masked placeholders on origin change so neither secrets nor masked fragments leak.
-    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
-        self.restore_masked_urls_from(disk);
-        let same_origin = self.origins_authorized_by(disk);
-        if !disk.api_key.trim().is_empty() && self.api_key == crate::llm::mask_api_key(&disk.api_key)
-        {
-            if same_origin {
-                self.api_key = disk.api_key.clone();
             } else {
                 self.api_key.clear();
             }
@@ -102,12 +67,29 @@ impl LlmProviderConfig {
                 {
                     if same_origin {
                         h.value = orig.value.clone();
+                    } else if strict {
+                        return Err(CageError::SafetyBlocked(
+                            "服务商地址已变更，为防止凭据泄露，请重新输入自定义请求头值".into(),
+                        ));
                     } else {
                         h.value.clear();
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Restore unchanged masked secrets (`api_key`, `custom_headers[*].value`) from a persisted
+    /// on-disk provider ONLY when endpoint origin(s) are unchanged, rejecting host-switch replay.
+    pub fn try_restore_masked_secrets_from(&mut self, disk: &Self) -> Result<()> {
+        self.restore_masked_secrets_inner(disk, true)
+    }
+
+    /// Infallible variant: restores masked secrets only when origin matches, and clears any
+    /// replayed masked placeholders on origin change so neither secrets nor masked fragments leak.
+    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
+        let _ = self.restore_masked_secrets_inner(disk, false);
     }
 }
 
@@ -149,8 +131,7 @@ impl CageConfig {
         out
     }
 
-    /// Restore unchanged masked secrets from an on-disk `CageConfig`, rejecting host-switch replay.
-    pub fn try_restore_masked_secrets_from(&mut self, disk: &Self) -> Result<()> {
+    fn restore_masked_secrets_inner(&mut self, disk: &Self, strict: bool) -> Result<()> {
         if url_matches_redacted(&self.llm.base_url, &disk.llm.base_url) {
             self.llm.base_url = disk.llm.base_url.clone();
         }
@@ -162,42 +143,30 @@ impl CageConfig {
         {
             if crate::llm::same_url_origin_or_both_empty(&self.llm.base_url, &disk.llm.base_url) {
                 self.llm.api_key = disk.llm.api_key.clone();
-            } else {
+            } else if strict {
                 return Err(CageError::SafetyBlocked(
                     "服务商地址已变更，为防止密钥泄露，请重新输入 API Key".into(),
                 ));
-            }
-        }
-        for p in &mut self.llm_hub.providers {
-            if let Some(orig) = disk.llm_hub.providers.iter().find(|dp| dp.id == p.id) {
-                p.try_restore_masked_secrets_from(orig)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Restore unchanged masked secrets from an on-disk `CageConfig` prior to validation/saving.
-    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
-        if url_matches_redacted(&self.llm.base_url, &disk.llm.base_url) {
-            self.llm.base_url = disk.llm.base_url.clone();
-        }
-        if disk.llm.api_key.trim().is_empty() && self.llm.api_key.trim() == "无密钥" {
-            self.llm.api_key.clear();
-        }
-        if !disk.llm.api_key.trim().is_empty()
-            && self.llm.api_key == crate::llm::mask_api_key(&disk.llm.api_key)
-        {
-            if crate::llm::same_url_origin_or_both_empty(&self.llm.base_url, &disk.llm.base_url) {
-                self.llm.api_key = disk.llm.api_key.clone();
             } else {
                 self.llm.api_key.clear();
             }
         }
         for p in &mut self.llm_hub.providers {
             if let Some(orig) = disk.llm_hub.providers.iter().find(|dp| dp.id == p.id) {
-                p.restore_masked_secrets_from(orig);
+                p.restore_masked_secrets_inner(orig, strict)?;
             }
         }
+        Ok(())
+    }
+
+    /// Restore unchanged masked secrets from an on-disk `CageConfig`, rejecting host-switch replay.
+    pub fn try_restore_masked_secrets_from(&mut self, disk: &Self) -> Result<()> {
+        self.restore_masked_secrets_inner(disk, true)
+    }
+
+    /// Restore unchanged masked secrets from an on-disk `CageConfig` prior to validation/saving.
+    pub fn restore_masked_secrets_from(&mut self, disk: &Self) {
+        let _ = self.restore_masked_secrets_inner(disk, false);
     }
 
     /// Convert an official USD amount into display currency using relay multiplier & FX rate.
@@ -267,6 +236,12 @@ impl CageConfig {
                 }
             }
         }
+        self.normalize_llm_hub_fields();
+    }
+
+    /// Normalize `llm_hub` provider defaults and routing without resurrecting deleted providers
+    /// from legacy `self.llm` fields.
+    pub fn normalize_llm_hub_fields(&mut self) {
 
         for p in &mut self.llm_hub.providers {
             if p.timeout_secs < 5 {

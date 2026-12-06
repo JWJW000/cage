@@ -158,10 +158,9 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         "high" => Some(2u8),
                         "medium" => Some(1u8),
                         other => {
-                            eprintln!(
+                            emit_mem_err(cage_core::CageError::SafetyBlocked(format!(
                                 "Unsupported --fail-on threshold: {other} (expected: medium | high | critical)"
-                            );
-                            process::exit(1);
+                            )));
                         }
                     }
                 } else {
@@ -211,10 +210,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -247,10 +243,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -270,10 +263,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -305,10 +295,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -334,10 +321,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 }
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_mem_err(err),
                     }
                 } else {
                     match apply_canonical_rule_sync(&target, from.as_deref(), &[], false) {
@@ -351,10 +335,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 }
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_mem_err(err),
                     }
                 }
                 return;
@@ -376,10 +357,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 );
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_mem_err(err),
                     },
                     "install" => match install_memory_git_hook(&target, dry_run) {
                         Ok(res) => {
@@ -389,10 +367,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                 println!("{}", res.message);
                             }
                         }
-                        Err(err) => {
-                            eprintln!("Error: {err}");
-                            process::exit(1);
-                        }
+                        Err(err) => emit_mem_err(err),
                     },
                     "uninstall" => {
                         if dry_run {
@@ -415,10 +390,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                         println!("{msg}");
                                     }
                                 }
-                                Err(err) => {
-                                    eprintln!("Error: {err}");
-                                    process::exit(1);
-                                }
+                                Err(err) => emit_mem_err(err),
                             }
                         } else {
                             match uninstall_memory_git_hook(&target) {
@@ -429,17 +401,13 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                                         println!("{}", res.message);
                                     }
                                 }
-                                Err(err) => {
-                                    eprintln!("Error: {err}");
-                                    process::exit(1);
-                                }
+                                Err(err) => emit_mem_err(err),
                             }
                         }
                     }
-                    other => {
-                        eprintln!("Unsupported --hook action: {other} (expected: status | install | uninstall)");
-                        process::exit(1);
-                    }
+                    other => emit_mem_err(cage_core::CageError::SafetyBlocked(format!(
+                        "Unsupported --hook action: {other} (expected: status | install | uninstall)"
+                    ))),
                 }
                 return;
             }
@@ -460,10 +428,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             println!("{}", res.markdown);
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }
@@ -506,10 +471,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        eprintln!("Error: {err}");
-                        process::exit(1);
-                    }
+                    Err(err) => emit_mem_err(err),
                 }
                 return;
             }

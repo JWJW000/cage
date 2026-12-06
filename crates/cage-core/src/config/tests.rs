@@ -465,3 +465,24 @@ fn phase10b_write_private_atomic_file_preserves_existing_parent_perms_and_reject
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase19_deleting_last_provider_does_not_resurrect_from_legacy_llm() {
+    let mut cfg = CageConfig::default();
+    cfg.llm.enabled = true;
+    cfg.llm.base_url = "https://api.deepseek.com/v1".into();
+    cfg.llm.model = "deepseek-chat".into();
+    cfg.llm.api_key = format!("{}{}", "sk-legacy-zombie-", "9876543210");
+    cfg.llm_hub.providers.clear();
+    cfg.llm_hub.default_model = None;
+
+    let validated = validate_and_normalize_config(&cfg).expect("validate succeeds");
+    assert!(
+        validated.llm_hub.providers.is_empty(),
+        "validate_and_normalize_config must not resurrect deleted last provider from legacy llm"
+    );
+    assert!(!validated.llm.enabled);
+    assert!(validated.llm.api_key.is_empty());
+    assert!(validated.llm.base_url.is_empty());
+    assert!(validated.llm.model.is_empty());
+}

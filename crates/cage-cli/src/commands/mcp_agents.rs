@@ -237,7 +237,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                     Err(err) => {
-                        eprintln!("Error: {err}");
+                        if json {
+                            print_json(&err.to_error_json());
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
                         process::exit(1);
                     }
                 }
@@ -269,7 +273,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                     Err(err) => {
-                        eprintln!("Error: {err}");
+                        if json {
+                            print_json(&err.to_error_json());
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
                         process::exit(1);
                     }
                 }
@@ -314,7 +322,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                     Err(err) => {
-                        eprintln!("Error: {err}");
+                        if json {
+                            print_json(&err.to_error_json());
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
                         process::exit(1);
                     }
                 }
@@ -567,7 +579,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                     Err(err) => {
-                        eprintln!("Error: {err}");
+                        if json {
+                            print_json(&err.to_error_json());
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
                         process::exit(1);
                     }
                 }
@@ -662,10 +678,15 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         .any(|s| s.id.eq_ignore_ascii_case(filter));
                     if !matched_source {
                         let valid: Vec<&str> = sources.iter().map(|s| s.id.as_str()).collect();
-                        eprintln!(
+                        let err = cage_core::CageError::NotFound(format!(
                             "Unknown LLM import source `{filter}` (available: {})",
                             valid.join(", ")
-                        );
+                        ));
+                        if json {
+                            print_json(&err.to_error_json());
+                        } else {
+                            eprintln!("{err}");
+                        }
                         process::exit(1);
                     }
                 }
@@ -726,7 +747,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         }
                     }
                     Err(err) => {
-                        eprintln!("Error: {err}");
+                        if json {
+                            print_json(&err.to_error_json());
+                        } else {
+                            eprintln!("Error: {err}");
+                        }
                         process::exit(1);
                     }
                 }
@@ -736,14 +761,21 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 model,
                 json,
             } => {
+                let emit_llm_err = |err: cage_core::CageError| -> ! {
+                    if json {
+                        print_json(&err.to_error_json());
+                    } else {
+                        eprintln!("Error: {err}");
+                    }
+                    process::exit(1);
+                };
                 let cfg = load_config();
                 let prov = if let Some(ref explicit_id) = provider_id {
                     match cfg.llm_hub.providers.iter().find(|p| p.id == *explicit_id) {
                         Some(p) => p,
-                        None => {
-                            eprintln!("Error: LLM provider '{explicit_id}' not found.");
-                            process::exit(1);
-                        }
+                        None => emit_llm_err(cage_core::CageError::NotFound(format!(
+                            "LLM provider '{explicit_id}' not found."
+                        ))),
                     }
                 } else {
                     let default_id = cfg
@@ -756,13 +788,19 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         .or_else(|| cfg.llm_hub.providers.iter().find(|p| p.enabled))
                     {
                         Some(p) => p,
-                        None => {
-                            eprintln!("Error: no matching LLM provider found.");
-                            process::exit(1);
-                        }
+                        None => emit_llm_err(cage_core::CageError::NotFound(
+                            "no matching LLM provider found.".into(),
+                        )),
                     }
                 };
-                let res = test_provider_model(prov, model.as_deref());
+                let effective_model = model.as_deref().or_else(|| {
+                    cfg.llm_hub
+                        .default_model
+                        .as_ref()
+                        .filter(|m| m.provider_id == prov.id && !m.model_id.trim().is_empty())
+                        .map(|m| m.model_id.as_str())
+                });
+                let res = test_provider_model(prov, effective_model);
                 if json {
                     print_json(&res);
                     if !res.ok {

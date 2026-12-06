@@ -330,6 +330,8 @@ pub(super) struct AppState {
     pub(super) ckpt_action_rx: CheckpointActionRx,
     pub(super) attention_ack_tx: AttentionAckTx,
     pub(super) attention_ack_rx: AttentionAckRx,
+    pub(super) ack_in_flight: Option<String>,
+    pub(super) checkpoint_creating: bool,
     pub(super) recently_resolved_approvals: std::collections::HashMap<String, Instant>,
     pub(super) refreshing: bool,
     pub(super) refresh_is_manual: bool,
@@ -402,6 +404,8 @@ impl AppState {
             ckpt_action_rx,
             attention_ack_tx,
             attention_ack_rx,
+            ack_in_flight: None,
+            checkpoint_creating: false,
             recently_resolved_approvals: std::collections::HashMap::new(),
             refreshing: false,
             refresh_is_manual: false,
@@ -706,6 +710,7 @@ impl AppState {
         while let Ok(res) = self.ckpt_action_rx.try_recv() {
             match res {
                 CheckpointActionResult::Created { toast, checkpoints } => {
+                    self.checkpoint_creating = false;
                     self.toast = toast;
                     if let Some(list) = checkpoints {
                         self.checkpoints = list;
@@ -756,6 +761,11 @@ impl AppState {
     }
 
     pub(super) fn trigger_attention_ack(&mut self, event_id: String) {
+        if self.ack_in_flight.is_some() {
+            self.toast = "Attention acknowledgement already in progress.".into();
+            return;
+        }
+        self.ack_in_flight = Some(event_id.clone());
         let tx = self.attention_ack_tx.clone();
         self.toast = format!("Acknowledging attention event {event_id}...");
         std::thread::spawn(move || {
@@ -773,6 +783,9 @@ impl AppState {
     pub(super) fn poll_attention_ack_rx(&mut self) -> bool {
         let mut changed = false;
         while let Ok((event_id, res, refreshed)) = self.attention_ack_rx.try_recv() {
+            if self.ack_in_flight.as_deref() == Some(event_id.as_str()) {
+                self.ack_in_flight = None;
+            }
             match res {
                 Ok(true) => {
                     if let Some(events) = refreshed {
@@ -851,10 +864,15 @@ impl AppState {
     }
 
     pub(super) fn spawn_create_checkpoint(&mut self) {
+        if self.checkpoint_creating {
+            self.toast = "Checkpoint creation already in progress.".into();
+            return;
+        }
         let Some(ref cwd) = self.cwd else {
             self.toast = "No Git workspace in current directory.".into();
             return;
         };
+        self.checkpoint_creating = true;
         let dir = cwd.display().to_string();
         let tx = self.ckpt_action_tx.clone();
         self.toast = "Creating shadow checkpoint...".into();

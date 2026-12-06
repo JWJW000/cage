@@ -269,8 +269,20 @@ pub fn load_config() -> CageConfig {
     };
     match read_config_file_bounded_nofollow(&path, MAX_CONFIG_FILE_BYTES) {
         Ok(text) => {
-            let mut cfg: CageConfig = serde_json::from_str(&text).unwrap_or_default();
-            cfg.normalize_llm_hub();
+            let raw_val = serde_json::from_str::<serde_json::Value>(&text).ok();
+            let has_llm_hub = raw_val
+                .as_ref()
+                .and_then(|v| v.as_object())
+                .map(|m| m.contains_key("llm_hub"))
+                .unwrap_or(false);
+            let mut cfg: CageConfig = raw_val
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            if has_llm_hub {
+                cfg.normalize_llm_hub_fields();
+            } else {
+                cfg.normalize_llm_hub();
+            }
             cfg
         }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -340,7 +352,7 @@ pub fn load_config() -> CageConfig {
 
 pub fn save_config(cfg: &CageConfig) -> Result<()> {
     let mut out = cfg.clone();
-    out.normalize_llm_hub();
+    out.normalize_llm_hub_fields();
     out.sync_legacy_llm_from_hub();
 
     let path = match config_path() {

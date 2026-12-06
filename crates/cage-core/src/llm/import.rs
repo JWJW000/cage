@@ -196,14 +196,14 @@ pub fn import_local_sources(picks: &[LocalImportPick]) -> Result<LocalImportResu
         imported_count += 1;
     }
 
-    cfg.normalize_llm_hub();
+    cfg.normalize_llm_hub_fields();
     save_config(&cfg)?;
 
     Ok(LocalImportResult {
         imported_count,
         skipped_count,
         added_names,
-        config: cfg,
+        config: cfg.masked_for_output(),
     })
 }
 

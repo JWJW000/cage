@@ -321,7 +321,7 @@ pub fn validate_and_normalize_config(cfg: &CageConfig) -> Result<CageConfig> {
             .map_err(CageError::SafetyBlocked)?;
     }
 
-    out.normalize_llm_hub();
+    out.normalize_llm_hub_fields();
     out.sync_legacy_llm_from_hub();
     Ok(out)
 }

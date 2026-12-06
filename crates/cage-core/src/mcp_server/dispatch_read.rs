@@ -39,11 +39,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "get_god_nodes" => {
             let project_path = require_str(args, "project_path")?;
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, 30))
-                .unwrap_or(12);
+            let limit = super::optional_u64_clamped(args, "limit", 12, 1, 30)? as usize;
             let detail = inspect_project_memory(project_path)?;
             let Some(arch) = detail.architecture else {
                 return Ok(format!(
@@ -424,16 +420,8 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             let query = require_str(args, "query")?;
             let agent = super::optional_str(args, "agent")?;
             let project = super::optional_str(args, "project")?;
-            let days = args
-                .get("days")
-                .and_then(|v| v.as_u64())
-                .map(|n| n.clamp(1, 365) as u32)
-                .or(Some(30));
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, 20))
-                .unwrap_or(8);
+            let days = Some(super::optional_u64_clamped(args, "days", 30, 1, 365)? as u32);
+            let limit = super::optional_u64_clamped(args, "limit", 8, 1, 20)? as usize;
             let res = crate::transcripts::search_session_transcripts(
                 query, agent, project, days, limit,
             );

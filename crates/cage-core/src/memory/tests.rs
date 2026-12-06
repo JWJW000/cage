@@ -651,3 +651,57 @@ fn phase21_claude_suffix_fallback_fails_closed_without_verified_cwd() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase23_codex_sqlite_memory_uses_hardened_sqlite_json_and_handles_quotes() {
+    let base = std::env::temp_dir().join(format!("cage_mem_p23_sql_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let fake_home = base.join("home");
+    let codex_dir = fake_home.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    let proj_path = "/tmp/o'reilly/demo_proj";
+    let mem_db = codex_dir.join("memories_1.sqlite");
+    let state_db = codex_dir.join("state_5.sqlite");
+
+    let mk_mem = std::process::Command::new("/usr/bin/sqlite3")
+        .arg(&mem_db)
+        .arg("CREATE TABLE stage1_outputs(thread_id TEXT, rollout_slug TEXT, rollout_summary TEXT, raw_memory TEXT, generated_at INTEGER); INSERT INTO stage1_outputs VALUES('t1','demo-slug','demo_proj summary','raw memory for demo_proj',1700000000);")
+        .status();
+    let mk_state = std::process::Command::new("/usr/bin/sqlite3")
+        .arg(&state_db)
+        .arg("CREATE TABLE threads(id TEXT, title TEXT, cwd TEXT, updated_at INTEGER); INSERT INTO threads VALUES('th1','Fix quote path','/tmp/o''reilly/demo_proj',1700000000);")
+        .status();
+
+    if mk_mem.is_ok_and(|s| s.success()) && mk_state.is_ok_and(|s| s.success()) {
+        let mut docs = Vec::new();
+        let mut tl = Vec::new();
+        sources::collect_codex_memories_and_threads(
+            &fake_home,
+            "demo_proj",
+            proj_path,
+            &mut docs,
+            &mut tl,
+        );
+        assert!(
+            docs.iter().any(|d| d.content.contains("raw memory for demo_proj")),
+            "hardened sqlite reader should load memories_1.sqlite rows"
+        );
+        assert!(
+            docs.iter().any(|d| d.content.contains("Fix quote path")),
+            "hardened sqlite reader should load state_5.sqlite rows with escaped single quotes"
+        );
+    }
+
+    let mut nul_docs = Vec::new();
+    let mut nul_tl = Vec::new();
+    sources::collect_codex_memories_and_threads(
+        &fake_home,
+        "demo_proj",
+        "/tmp/bad\0path",
+        &mut nul_docs,
+        &mut nul_tl,
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

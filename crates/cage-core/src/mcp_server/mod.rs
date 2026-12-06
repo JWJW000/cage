@@ -513,6 +513,108 @@ pub(super) fn optional_bool(args: &Value, key: &str, default: bool) -> Result<bo
     }
 }
 
+pub(super) fn optional_u64_clamped(
+    args: &Value,
+    key: &str,
+    default: u64,
+    min: u64,
+    max: u64,
+) -> Result<u64> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => match n.as_u64() {
+            Some(v) => Ok(v.clamp(min, max)),
+            None => Err(CageError::Command(format!(
+                "Invalid argument '{key}': expected non-negative integer"
+            ))),
+        },
+        Some(_) => Err(CageError::Command(format!(
+            "Invalid argument '{key}': expected non-negative integer"
+        ))),
+    }
+}
+
+fn enforce_mcp_server_policy(tool_name: &str, args: &Value) -> Result<()> {
+    let policy_cwd = args
+        .get("project_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok());
+    let cfg = crate::config::load_config();
+    let repo_policy = policy_cwd
+        .as_deref()
+        .and_then(|dir| crate::policy::load_effective_policy_for_cwd_with_cfg(dir, &cfg));
+
+    if let Some((_, ref eff, _)) = repo_policy {
+        if eff.has_mcp_server_allowlist()
+            && !eff.allowed_mcp_servers.iter().any(|s| {
+                let t = s.trim();
+                t == "*" || t.eq_ignore_ascii_case("cage")
+            })
+        {
+            return Err(CageError::SafetyBlocked(
+                "仓库 .cage.toml MCP 服务器白名单未放行内置服务器 `cage`".into(),
+            ));
+        }
+    }
+
+    let default_spec = crate::policy::RepoPolicySpec::default();
+    let eff_ref = repo_policy
+        .as_ref()
+        .map(|(_, eff, _)| eff)
+        .unwrap_or(&default_spec);
+    let rule_match =
+        crate::policy::evaluate_mcp_tool_rule_for_spec("cage", tool_name, &cfg.mcp_tool_rules, eff_ref);
+    match rule_match.action {
+        crate::policy::McpToolRuleAction::Allow => Ok(()),
+        crate::policy::McpToolRuleAction::Deny => Err(CageError::SafetyBlocked(format!(
+            "MCP 工具规则拒绝调用 `cage/{tool_name}`（{}）",
+            rule_match.matched_rule.as_deref().unwrap_or("policy")
+        ))),
+        crate::policy::McpToolRuleAction::Approve => {
+            let now = chrono::Utc::now();
+            let timeout_secs = cfg.approval_timeout_secs.clamp(5, 120);
+            let cwd_str = policy_cwd.as_ref().map(|p| p.display().to_string());
+            let project_name = policy_cwd
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("cage")
+                .to_string();
+            let req = crate::approval::PendingApprovalRequest {
+                request_id: crate::approval::generate_request_id(),
+                agent: "MCP Server".into(),
+                project: project_name,
+                cwd: cwd_str,
+                tool_name: format!("cage/{tool_name}"),
+                summary: format!("请求调用内置 MCP 工具 `cage/{tool_name}`"),
+                rule_verdict: Some(format!(
+                    "命中 MCP 工具审批规则 · {}",
+                    rule_match.matched_rule.as_deref().unwrap_or("policy")
+                )),
+                created_at: now,
+                expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
+            };
+            let approved = matches!(
+                crate::approval::request_interactive_approval(
+                    &req,
+                    std::time::Duration::from_secs(timeout_secs),
+                ),
+                Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
+            );
+            if approved {
+                Ok(())
+            } else {
+                Err(CageError::SafetyBlocked(format!(
+                    "MCP 工具审批规则阻断调用 `cage/{tool_name}`：未获得桌面端审批"
+                )))
+            }
+        }
+    }
+}
+
 
 pub(super) fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
@@ -523,6 +625,41 @@ pub(super) fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
+    let is_known = matches!(
+        name,
+        "list_projects"
+            | "get_architecture_map"
+            | "get_god_nodes"
+            | "trace_impact"
+            | "query_project_memory"
+            | "verify_project_memory"
+            | "analyze_git_diff_impact"
+            | "get_worktree_collisions"
+            | "search_past_sessions"
+            | "list_checkpoints"
+            | "get_tool_trace_summary"
+            | "analyze_context_diet"
+            | "get_repo_policy"
+            | "create_checkpoint"
+            | "diff_checkpoint"
+            | "run_pre_commit_gate"
+            | "get_session_handoff"
+            | "refresh_project_memory"
+            | "edit_project_memory_line"
+            | "remove_project_memory_line"
+            | "batch_fix_project_memory"
+            | "resolve_memory_conflict"
+            | "promote_project_memory"
+            | "curate_memory_candidates"
+            | "sync_project_rules"
+            | "manage_memory_state_and_undo"
+    );
+    if !is_known {
+        return None;
+    }
+    if let Err(err) = enforce_mcp_server_policy(name, args) {
+        return Some(Err(err));
+    }
     match name {
         "list_projects"
         | "get_architecture_map"

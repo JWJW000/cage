@@ -15,11 +15,14 @@ use crate::memory_fix::{
 use crate::memory_sync::{apply_canonical_rule_sync, preview_canonical_rule_sync};
 use crate::{CageError, Result};
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-fn enforce_repo_write_policy(project_path: &str, target_paths: &[&str]) -> Result<()> {
-    let Some((policy_root, eff, _)) =
-        crate::policy::load_effective_policy_for_cwd(Path::new(project_path))
+fn check_single_policy_for_write(
+    policy_dir: &Path,
+    project_path: &str,
+    target_paths: &[&str],
+) -> Result<()> {
+    let Some((policy_root, eff, _)) = crate::policy::load_effective_policy_for_cwd(policy_dir)
     else {
         return Ok(());
     };
@@ -39,6 +42,46 @@ fn enforce_repo_write_policy(project_path: &str, target_paths: &[&str]) -> Resul
                 "仓库 .cage.toml 受保护路径策略阻断 MCP 写入 `{tp}`：{}",
                 verdict.reason
             )));
+        }
+    }
+    Ok(())
+}
+
+fn deepest_existing_parent_dir(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent()?;
+    loop {
+        if let Ok(meta) = std::fs::symlink_metadata(cur) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                return Some(cur.to_path_buf());
+            }
+        }
+        let parent = cur.parent()?;
+        if parent == cur {
+            return None;
+        }
+        cur = parent;
+    }
+}
+
+pub(super) fn enforce_repo_write_policy(project_path: &str, target_paths: &[&str]) -> Result<()> {
+    let proj_dir = Path::new(project_path);
+    check_single_policy_for_write(proj_dir, project_path, target_paths)?;
+
+    for tp in target_paths {
+        let trimmed = tp.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tp_path = Path::new(trimmed);
+        let full_target = if tp_path.is_absolute() {
+            tp_path.to_path_buf()
+        } else {
+            proj_dir.join(tp_path)
+        };
+        if let Some(deepest_dir) = deepest_existing_parent_dir(&full_target) {
+            if deepest_dir != proj_dir {
+                check_single_policy_for_write(&deepest_dir, project_path, &[tp])?;
+            }
         }
     }
     Ok(())

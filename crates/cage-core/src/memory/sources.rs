@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::BufReader;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use walkdir::WalkDir;
 
 const MAX_MEMORY_DOC_READ_BYTES: usize = 2 * 1024 * 1024;
@@ -541,132 +540,143 @@ pub(super) fn collect_codex_memories_and_threads(
             home,
             Path::new(".codex/memories_1.sqlite"),
         ) {
-            let mut cmd = Command::new("/usr/bin/sqlite3");
-            cmd.args(["-readonly", "-cmd", ".timeout 1500", "-json"])
-                .arg(&mem_db)
-                .arg("SELECT thread_id, rollout_slug, SUBSTR(rollout_summary, 1, 8192) AS rollout_summary, SUBSTR(raw_memory, 1, 65536) AS raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 200;");
-            if let Ok((stdout, false)) =
-                crate::system::run_cmd_stdout_capped(&mut cmd, 2 * 1024 * 1024, "sqlite3")
-            {
-                if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&stdout) {
-                        let nn = project_name.to_ascii_lowercase();
-                        let np = project_path.to_ascii_lowercase();
-                        let mut matched = 0usize;
-                        for row in rows {
-                            if matched >= 4 {
-                                break;
-                            }
-                            let slug = row.get("rollout_slug").and_then(|v| v.as_str()).unwrap_or("");
-                            let summary = row.get("rollout_summary").and_then(|v| v.as_str()).unwrap_or("");
-                            let raw_mem = row.get("raw_memory").and_then(|v| v.as_str()).unwrap_or("");
-                            let combined = format!("{slug}\n{summary}\n{raw_mem}").to_ascii_lowercase();
-                            if !combined.contains(&np) && !combined.contains(&nn) {
-                                continue;
-                            }
-                            matched += 1;
-                            let tid = row.get("thread_id").and_then(|v| v.as_str()).unwrap_or("codex");
-                            let ts = row
-                                .get("generated_at")
-                                .and_then(|v| v.as_i64())
-                                .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
-                            let title = if !slug.is_empty() {
-                                format!("Codex 记忆 · {slug}")
-                            } else {
-                                format!("Codex 记忆 · {}", truncate_chars(tid, 8))
-                            };
-                            let content = if !raw_mem.trim().is_empty() { raw_mem } else { summary };
-                            docs.push(RawSourceDoc {
-                                id: format!("src-codexmem-{}", stable_hash(&format!("{tid}:{project_path}"))),
-                                kind: "codex_memory".into(),
-                                agent_label: "Codex 记忆库".into(),
-                                title: title.clone(),
-                                path: mem_db.display().to_string(),
-                                content: content.to_string(),
-                                full_sha256: None,
-                                size_bytes: content.len() as u64,
-                                updated_at: ts,
-                                is_readme_like: false,
-                                is_historical_archive: false,
-                            });
-                        }
-                    }
+            let rows = crate::cost::run_sqlite_json(
+                &mem_db,
+                "SELECT thread_id, rollout_slug, SUBSTR(rollout_summary, 1, 8192) AS rollout_summary, SUBSTR(raw_memory, 1, 65536) AS raw_memory, generated_at FROM stage1_outputs ORDER BY generated_at DESC LIMIT 200;",
+            );
+            let nn = project_name.to_ascii_lowercase();
+            let np = project_path.to_ascii_lowercase();
+            let mut matched = 0usize;
+            for row in rows {
+                if matched >= 4 {
+                    break;
+                }
+                let slug = row
+                    .get("rollout_slug")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let summary = row
+                    .get("rollout_summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let raw_mem = row
+                    .get("raw_memory")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let combined = format!("{slug}\n{summary}\n{raw_mem}").to_ascii_lowercase();
+                if !combined.contains(&np) && !combined.contains(&nn) {
+                    continue;
+                }
+                matched += 1;
+                let tid = row
+                    .get("thread_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("codex");
+                let ts = row
+                    .get("generated_at")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
+                let title = if !slug.is_empty() {
+                    format!("Codex 记忆 · {slug}")
+                } else {
+                    format!("Codex 记忆 · {}", truncate_chars(tid, 8))
+                };
+                let content = if !raw_mem.trim().is_empty() {
+                    raw_mem
+                } else {
+                    summary
+                };
+                docs.push(RawSourceDoc {
+                    id: format!(
+                        "src-codexmem-{}",
+                        stable_hash(&format!("{tid}:{project_path}"))
+                    ),
+                    kind: "codex_memory".into(),
+                    agent_label: "Codex 记忆库".into(),
+                    title: title.clone(),
+                    path: mem_db.display().to_string(),
+                    content: content.to_string(),
+                    full_sha256: None,
+                    size_bytes: content.len() as u64,
+                    updated_at: ts,
+                    is_readme_like: false,
+                    is_historical_archive: false,
+                });
             }
         }
     }
 
-    if let Some(state_db) =
-        crate::system::resolve_confined_home_sqlite_db(home, Path::new(".codex/state_5.sqlite"))
-    {
-        let escaped_path = project_path.replace('\'', "''");
-        let like_path = project_path
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-            .replace('\'', "''");
-        let sql = format!(
-            "SELECT id, title, updated_at FROM threads WHERE (cwd = '{escaped_path}' OR cwd LIKE '{like_path}/%' ESCAPE '\\') AND title != '' AND title NOT LIKE '[Orca:%' AND title != 'Guardian review' ORDER BY updated_at DESC LIMIT 8;"
-        );
-        let mut cmd = Command::new("/usr/bin/sqlite3");
-        cmd.args(["-readonly", "-cmd", ".timeout 1500", "-json"])
-            .arg(&state_db)
-            .arg(&sql);
-        if let Ok((stdout, false)) =
-            crate::system::run_cmd_stdout_capped(&mut cmd, 2 * 1024 * 1024, "sqlite3")
-        {
-            if let Ok(rows) = serde_json::from_slice::<Vec<Value>>(&stdout) {
-                    if !rows.is_empty() {
-                        let mut lines_md = Vec::new();
-                        let mut latest_ts = None;
-                        for row in &rows {
-                            let raw_title = row.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
-                            if raw_title.is_empty() {
-                                continue;
-                            }
-                            let one_line = raw_title
-                                .lines()
-                                .map(|l| l.trim())
-                                .filter(|l| !l.is_empty())
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            let short = truncate_chars(&one_line, 140);
-                            let ts = row
-                                .get("updated_at")
-                                .and_then(|v| v.as_i64())
-                                .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
-                            if latest_ts.is_none() {
-                                latest_ts = ts;
-                            }
-                            lines_md.push(format!("- 决策/任务：{short}"));
-                            if let Some(dt) = ts {
-                                timeline.push(MemoryTimelineEvent {
-                                    timestamp: dt.to_rfc3339(),
-                                    kind: "codex_memory".into(),
-                                    title: truncate_chars(&one_line, 64),
-                                    actor: "Codex CLI".into(),
-                                    files: vec!["~/.codex/state_5.sqlite".into()],
-                                    commit_hash: None,
-                                });
-                            }
-                        }
-                        if !lines_md.is_empty() {
-                            let body = format!("## Codex 项目历史任务与决策\n{}", lines_md.join("\n"));
-                            docs.push(RawSourceDoc {
-                                id: format!("src-codexthr-{}", stable_hash(project_path)),
-                                kind: "codex_memory".into(),
-                                agent_label: "Codex 会话库".into(),
-                                title: format!("Codex 近期对话 ({} 条)", lines_md.len()),
-                                path: state_db.display().to_string(),
-                                size_bytes: body.len() as u64,
-                                content: body,
-                                full_sha256: None,
-                                updated_at: latest_ts,
-                                is_readme_like: false,
-                                is_historical_archive: false,
-                            });
-                        }
+    if !project_path.contains('\0') {
+        if let Some(state_db) = crate::system::resolve_confined_home_sqlite_db(
+            home,
+            Path::new(".codex/state_5.sqlite"),
+        ) {
+            let escaped_path = project_path.replace('\'', "''");
+            let like_path = project_path
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+                .replace('\'', "''");
+            let sql = format!(
+                "SELECT id, title, updated_at FROM threads WHERE (cwd = '{escaped_path}' OR cwd LIKE '{like_path}/%' ESCAPE '\\') AND title != '' AND title NOT LIKE '[Orca:%' AND title != 'Guardian review' ORDER BY updated_at DESC LIMIT 8;"
+            );
+            let rows = crate::cost::run_sqlite_json(&state_db, &sql);
+            if !rows.is_empty() {
+                let mut lines_md = Vec::new();
+                let mut latest_ts = None;
+                for row in &rows {
+                    let raw_title = row
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if raw_title.is_empty() {
+                        continue;
+                    }
+                    let one_line = raw_title
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let short = truncate_chars(&one_line, 140);
+                    let ts = row
+                        .get("updated_at")
+                        .and_then(|v| v.as_i64())
+                        .and_then(|s| DateTime::<Utc>::from_timestamp(s, 0));
+                    if latest_ts.is_none() {
+                        latest_ts = ts;
+                    }
+                    lines_md.push(format!("- 决策/任务：{short}"));
+                    if let Some(dt) = ts {
+                        timeline.push(MemoryTimelineEvent {
+                            timestamp: dt.to_rfc3339(),
+                            kind: "codex_memory".into(),
+                            title: truncate_chars(&one_line, 64),
+                            actor: "Codex CLI".into(),
+                            files: vec!["~/.codex/state_5.sqlite".into()],
+                            commit_hash: None,
+                        });
                     }
                 }
+                if !lines_md.is_empty() {
+                    let body = format!("## Codex 项目历史任务与决策\n{}", lines_md.join("\n"));
+                    docs.push(RawSourceDoc {
+                        id: format!("src-codexthr-{}", stable_hash(project_path)),
+                        kind: "codex_memory".into(),
+                        agent_label: "Codex 会话库".into(),
+                        title: format!("Codex 近期对话 ({} 条)", lines_md.len()),
+                        path: state_db.display().to_string(),
+                        size_bytes: body.len() as u64,
+                        content: body,
+                        full_sha256: None,
+                        updated_at: latest_ts,
+                        is_readme_like: false,
+                        is_historical_archive: false,
+                    });
+                }
             }
+        }
     }
 }
 

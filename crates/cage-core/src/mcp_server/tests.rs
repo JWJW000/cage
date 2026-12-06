@@ -428,3 +428,112 @@
         )
         .is_err());
     }
+
+    #[test]
+    fn phase23_mcp_server_enforces_nested_policy_checkpoint_review_server_allowlist_and_int_args() {
+        let root = std::env::temp_dir().join(format!("cage_mcp_srv_p23_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let nested_review = root.join("packages/payments");
+        fs::create_dir_all(&nested_review).unwrap();
+        fs::write(root.join("AGENTS.md"), "# Root rules\n- old line\n").unwrap();
+        fs::write(nested_review.join("CLAUDE.md"), "# Payments rules\n- keep strict\n").unwrap();
+        fs::write(
+            nested_review.join(".cage.toml"),
+            "sandbox_profile = \"review\"\nprotected_write_paths = [\"CLAUDE.md\"]\n",
+        )
+        .unwrap();
+
+        let err = execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": root.display().to_string(),
+                "source_path": nested_review.join("CLAUDE.md").display().to_string(),
+                "line_number": 2,
+                "new_line": "- tampered",
+                "dry_run": false
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CageError::SafetyBlocked(_)),
+            "nested .cage.toml review/protected write must block edit_project_memory_line, got {err:?}"
+        );
+
+        let cp_err = execute_tool(
+            "create_checkpoint",
+            &json!({ "project_path": nested_review.display().to_string() }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(cp_err, CageError::SafetyBlocked(_)),
+            "create_checkpoint must be blocked in review profile, got {cp_err:?}"
+        );
+
+        let deny_srv = root.join("deny_cage_srv");
+        fs::create_dir_all(&deny_srv).unwrap();
+        fs::write(
+            deny_srv.join(".cage.toml"),
+            "allowed_mcp_servers = [\"github\"]\n",
+        )
+        .unwrap();
+        let allowlist_err = execute_tool(
+            "get_repo_policy",
+            &json!({ "project_path": deny_srv.display().to_string() }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(allowlist_err, CageError::SafetyBlocked(_)),
+            "allowed_mcp_servers excluding cage must block built-in MCP tools, got {allowlist_err:?}"
+        );
+
+        let deny_rule = root.join("deny_cage_tool");
+        fs::create_dir_all(&deny_rule).unwrap();
+        fs::write(
+            deny_rule.join(".cage.toml"),
+            "mcp_tool_rules = [\"deny:cage::get_god_nodes\"]\n",
+        )
+        .unwrap();
+        let rule_err = execute_tool(
+            "get_god_nodes",
+            &json!({ "project_path": deny_rule.display().to_string() }),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(rule_err, CageError::SafetyBlocked(_)),
+            "mcp_tool_rules deny:cage::get_god_nodes must block tool call, got {rule_err:?}"
+        );
+
+        // Typed non-negative integer argument validation
+        assert!(execute_tool(
+            "get_god_nodes",
+            &json!({ "project_path": root.display().to_string(), "limit": "ten" })
+        )
+        .is_err());
+        assert!(execute_tool(
+            "get_god_nodes",
+            &json!({ "project_path": root.display().to_string(), "limit": -5 })
+        )
+        .is_err());
+        assert!(execute_tool(
+            "get_tool_trace_summary",
+            &json!({ "hours": -1 })
+        )
+        .is_err());
+        assert!(execute_tool(
+            "get_tool_trace_summary",
+            &json!({ "limit": 1.5 })
+        )
+        .is_err());
+        assert!(execute_tool(
+            "list_checkpoints",
+            &json!({ "project_path": root.display().to_string(), "limit": "bad" })
+        )
+        .is_err());
+        assert!(execute_tool(
+            "search_past_sessions",
+            &json!({ "query": "test", "days": -3 })
+        )
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }

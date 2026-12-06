@@ -6,11 +6,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
     match name {
         "list_checkpoints" => {
             let project_path = require_str(args, "project_path")?;
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, 50))
-                .unwrap_or(15);
+            let limit = super::optional_u64_clamped(args, "limit", 15, 1, 50)? as usize;
             let mut items = crate::checkpoint::list_checkpoints(project_path)?;
             items.truncate(limit);
             let mut out = format!("# Shadow Checkpoints · `{project_path}` ({})\n\n", items.len());
@@ -32,16 +28,8 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             Ok(out)
         }
         "get_tool_trace_summary" => {
-            let hours = args
-                .get("hours")
-                .and_then(|v| v.as_u64())
-                .map(|n| n.clamp(1, 168) as u32)
-                .unwrap_or(24);
-            let limit = args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, 50))
-                .unwrap_or(15);
+            let hours = super::optional_u64_clamped(args, "hours", 24, 1, 168)? as u32;
+            let limit = super::optional_u64_clamped(args, "limit", 15, 1, 50)? as usize;
             let rep = crate::trace::summarize_tool_traces(hours, limit);
             let mut out = format!(
                 "# Tool Trace Summary ({}h)\n\n- Calls: **{}** · Errors: {} · Blocked: {} ({}% error rate) · Avg Latency: {} ms · Response Tokens Est: {}\n",
@@ -202,6 +190,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "create_checkpoint" => {
             let project_path = require_str(args, "project_path")?;
+            super::dispatch_memory::enforce_repo_write_policy(project_path, &[])?;
             let label = super::optional_str(args, "label")?;
             let agent = super::optional_str(args, "agent")?.or(Some("mcp"));
             let res = crate::checkpoint::create_checkpoint(project_path, label, agent, true)?;

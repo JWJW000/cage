@@ -152,7 +152,14 @@ pub(super) fn ensure_valid_git_worktree(worktree_path: &str) -> Result<PathBuf> 
             canon.display()
         )));
     }
-    Ok(fs::canonicalize(PathBuf::from(toplevel))?)
+    let top_canon = fs::canonicalize(PathBuf::from(toplevel))?;
+    if git_common_dir(&top_canon).is_none() {
+        return Err(CageError::SafetyBlocked(format!(
+            "拒绝操作包含非法或伪造 `.git` 指针的工作区：{}",
+            top_canon.display()
+        )));
+    }
+    Ok(top_canon)
 }
 
 pub(super) fn current_worktree_branch(wt_canon: &Path) -> String {
@@ -323,55 +330,69 @@ pub fn inspect_worktree_diff(
     let mut total_bytes = 0usize;
     let mut truncated_total = false;
 
+    const MAX_PER_FILE_DIFF_STDOUT: usize = MAX_DIFF_FILE_BYTES * 4;
     for (status, rel_path) in tracked_entries.into_iter().take(MAX_DIFF_FILES) {
-        let mut raw_patch = String::new();
-        if validated_base.is_some() || has_head {
-            let out = git_safe_cmd(&wt_canon)
-                .args([
-                    "-c",
-                    "core.quotePath=false",
-                    "diff",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    &eff_base,
-                    "--",
-                    &rel_path,
-                ])
-                .output()?;
-            raw_patch = String::from_utf8_lossy(&out.stdout).into_owned();
-        } else {
-            let out_cached = git_safe_cmd(&wt_canon)
-                .args([
-                    "-c",
-                    "core.quotePath=false",
-                    "diff",
-                    "--cached",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    "--",
-                    &rel_path,
-                ])
-                .output()?;
-            let out_wt = git_safe_cmd(&wt_canon)
-                .args([
-                    "-c",
-                    "core.quotePath=false",
-                    "diff",
-                    "--no-color",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-M",
-                    "--",
-                    &rel_path,
-                ])
-                .output()?;
-            raw_patch.push_str(&String::from_utf8_lossy(&out_cached.stdout));
-            raw_patch.push_str(&String::from_utf8_lossy(&out_wt.stdout));
+        if total_bytes >= MAX_DIFF_TOTAL_BYTES {
+            truncated_total = true;
+            break;
         }
+        let (raw_patch, stdout_capped) = if validated_base.is_some() || has_head {
+            let mut cmd = git_safe_cmd(&wt_canon);
+            cmd.args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                &eff_base,
+                "--",
+                &rel_path,
+            ]);
+            let (bytes, capped) =
+                crate::system::run_cmd_stdout_capped(&mut cmd, MAX_PER_FILE_DIFF_STDOUT, "git diff")?;
+            (String::from_utf8_lossy(&bytes).into_owned(), capped)
+        } else {
+            let mut cmd_cached = git_safe_cmd(&wt_canon);
+            cmd_cached.args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                "--",
+                &rel_path,
+            ]);
+            let (b1, c1) = crate::system::run_cmd_stdout_capped(
+                &mut cmd_cached,
+                MAX_PER_FILE_DIFF_STDOUT,
+                "git diff --cached",
+            )?;
+            let mut cmd_wt = git_safe_cmd(&wt_canon);
+            cmd_wt.args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-M",
+                "--",
+                &rel_path,
+            ]);
+            let (b2, c2) = crate::system::run_cmd_stdout_capped(
+                &mut cmd_wt,
+                MAX_PER_FILE_DIFF_STDOUT,
+                "git diff",
+            )?;
+            let mut combined = String::from_utf8_lossy(&b1).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&b2));
+            (combined, c1 || c2)
+        };
 
         let is_binary = raw_patch.contains("\nBinary files ")
             || raw_patch.starts_with("Binary files ")
@@ -400,6 +421,9 @@ pub fn inspect_worktree_diff(
         let remaining = MAX_DIFF_TOTAL_BYTES.saturating_sub(total_bytes);
         let cap = MAX_DIFF_FILE_BYTES.min(remaining);
         let (patch, mut truncated) = truncate_utf8_bytes(&clean, cap);
+        if stdout_capped {
+            truncated = true;
+        }
         if clean.len() > remaining {
             truncated_total = true;
             truncated = true;
@@ -419,6 +443,10 @@ pub fn inspect_worktree_diff(
 
     let remaining_slots = MAX_DIFF_FILES.saturating_sub(files.len());
     for rel_path in untracked_files.iter().take(remaining_slots) {
+        if total_bytes >= MAX_DIFF_TOTAL_BYTES {
+            truncated_total = true;
+            break;
+        }
         let full = wt_canon.join(rel_path);
         let Ok(meta) = fs::symlink_metadata(&full) else {
             continue;
@@ -430,9 +458,11 @@ pub fn inspect_worktree_diff(
         const MAX_UNTRACKED_READ: u64 = 256 * 1024;
         let file_exceeded_cap = meta.len() > MAX_UNTRACKED_READ;
         let mut bytes = Vec::with_capacity(meta.len().min(MAX_UNTRACKED_READ) as usize);
-        if let Ok(f) = fs::File::open(&full) {
+        if let Some(f) = crate::system::open_regular_nofollow(&full) {
             use std::io::Read;
             let _ = f.take(MAX_UNTRACKED_READ).read_to_end(&mut bytes);
+        } else {
+            continue;
         }
         let is_binary = bytes[..bytes.len().min(8192)].contains(&0);
         if is_binary {

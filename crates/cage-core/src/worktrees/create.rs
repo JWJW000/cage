@@ -184,22 +184,116 @@ fn collect_worktreeinclude_candidates(main_repo: &Path) -> Vec<String> {
     out
 }
 
-fn allocate_free_ephemeral_port() -> Option<u16> {
-    let used: HashSet<u16> = scan_ports(false)
+fn read_env_cage_port(dir: &Path) -> Option<u16> {
+    let p = dir.join(".env.cage.local");
+    let raw = crate::system::read_file_capped_nofollow(&p, 4096)?;
+    for line in raw.lines() {
+        if let Some(rest) = line.trim().strip_prefix("PORT=") {
+            if let Ok(port) = rest.trim().parse::<u16>() {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
+fn collect_reserved_worktree_ports(
+    main_repo_canon: &Path,
+    porcelain: &[ParsedPorcelainWorktree],
+) -> HashSet<u16> {
+    let mut used: HashSet<u16> = scan_ports(false)
         .unwrap_or_default()
         .into_iter()
         .map(|p| p.port)
         .collect();
+    if let Some(p) = read_env_cage_port(main_repo_canon) {
+        used.insert(p);
+    }
+    for wt in porcelain {
+        if let Some(p) = read_env_cage_port(&wt.path) {
+            used.insert(p);
+        }
+    }
+    let wt_root = main_repo_canon.join(".worktrees");
+    if let Ok(rd) = fs::read_dir(&wt_root) {
+        for ent in rd.flatten().take(256) {
+            if let Some(p) = read_env_cage_port(&ent.path()) {
+                used.insert(p);
+            }
+        }
+    }
+    used
+}
+
+fn allocate_free_ephemeral_port_for_repo(
+    main_repo_canon: &Path,
+    porcelain: &[ParsedPorcelainWorktree],
+) -> Option<u16> {
+    let used = collect_reserved_worktree_ports(main_repo_canon, porcelain);
     for port in (3001..=3999).chain(8001..=8999) {
         if used.contains(&port) {
             continue;
         }
-        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
-            drop(listener);
-            return Some(port);
+        let Ok(v4) = TcpListener::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        let v6_busy = matches!(
+            TcpListener::bind(("::1", port)),
+            Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse
+        );
+        drop(v4);
+        if v6_busy {
+            continue;
         }
+        return Some(port);
     }
     None
+}
+
+struct PortAllocLockGuard {
+    _inproc: std::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    _file: Option<fs::File>,
+}
+
+fn acquire_port_alloc_lock(common_dir: &Path) -> PortAllocLockGuard {
+    static INPROC_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    let inproc = INPROC_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let lock_path = common_dir.join("cage-port.lock");
+        let is_safe = fs::symlink_metadata(&lock_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(true);
+        if is_safe {
+            fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&lock_path)
+                .ok()
+                .inspect(|lf| {
+                    let _ = unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX) };
+                })
+        } else {
+            None
+        }
+    };
+    #[cfg(not(unix))]
+    let _ = common_dir;
+    PortAllocLockGuard {
+        _inproc: inproc,
+        #[cfg(unix)]
+        _file: file,
+    }
 }
 
 const MAX_COPY_ENV_BYTES: u64 = 4 * 1024 * 1024;
@@ -372,115 +466,141 @@ pub fn create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCre
         )));
     }
 
-    let wt_canon = fs::canonicalize(&pre.wt_path)?;
-    if !wt_canon.starts_with(&pre.main_repo_canon) {
-        return Err(CageError::SafetyBlocked(format!(
-            "隔离工作区路径越界：{}",
-            wt_canon.display()
-        )));
-    }
-    ensure_git_info_exclude(&pre.common_dir, &[".worktrees/", ".env.cage.local"])?;
-
-    let mut copied_env_files: Vec<String> = Vec::new();
-    if opts.copy_env {
-        for (clean_rel, src_canon) in collect_copy_env_sources(&pre.main_repo_canon) {
-            let Ok(dst_clean_rel) = validate_worktree_relative_path(&wt_canon, &clean_rel) else {
-                continue;
-            };
-            let dst = wt_canon.join(&dst_clean_rel);
-            if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
-                continue;
-            }
-            crate::system::ensure_non_symlink_parent_dirs(&dst)?;
-            let Some(src_file) = crate::system::open_regular_nofollow(&src_canon) else {
-                continue;
-            };
-            if src_file
-                .metadata()
-                .map(|m| m.len() > MAX_COPY_ENV_BYTES)
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let mut dst_opts = fs::OpenOptions::new();
-            dst_opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                let fname = Path::new(&dst_clean_rel)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                let mode = if fname.starts_with(".env") { 0o600 } else { 0o644 };
-                dst_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
-            }
-            let mut dst_file = match dst_opts.open(&dst) {
-                Ok(f) => f,
-                Err(_) => continue,
-            };
-            use std::io::Read;
-            let mut limited_src = src_file.take(MAX_COPY_ENV_BYTES);
-            if std::io::copy(&mut limited_src, &mut dst_file).is_err() {
-                let _ = fs::remove_file(&dst);
-                continue;
-            }
-            copied_env_files.push(dst_clean_rel);
+    let post_create = || -> Result<WorktreeCreateResult> {
+        let wt_canon = fs::canonicalize(&pre.wt_path)?;
+        if !wt_canon.starts_with(&pre.main_repo_canon) {
+            return Err(CageError::SafetyBlocked(format!(
+                "隔离工作区路径越界：{}",
+                wt_canon.display()
+            )));
         }
-    }
+        ensure_git_info_exclude(&pre.common_dir, &[".worktrees/", ".env.cage.local"])?;
 
-    let mut allocated_port = None;
-    if opts.allocate_port {
-        if let Some(port) = allocate_free_ephemeral_port() {
-            let env_cage = wt_canon.join(".env.cage.local");
-            if !env_cage.exists() && fs::symlink_metadata(&env_cage).is_err() {
-                use std::io::Write;
-                #[cfg(unix)]
-                use std::os::unix::fs::OpenOptionsExt;
-                let mut fopts = fs::OpenOptions::new();
-                fopts.create_new(true).write(true);
-                #[cfg(unix)]
-                fopts.mode(0o600);
-                let mut f = fopts.open(&env_cage)?;
-                writeln!(f, "PORT={port}")?;
-            }
-            allocated_port = Some(port);
-        }
-    }
-
-    let mut linked_deps: Vec<String> = Vec::new();
-    if opts.link_deps {
-        for (dep, src_canon) in collect_linkable_dep_sources(&pre.main_repo_canon) {
-            let dst = wt_canon.join(dep);
-            if !dst.exists() && fs::symlink_metadata(&dst).is_err() {
+        let mut copied_env_files: Vec<String> = Vec::new();
+        if opts.copy_env {
+            for (clean_rel, src_canon) in collect_copy_env_sources(&pre.main_repo_canon) {
+                let Ok(dst_clean_rel) = validate_worktree_relative_path(&wt_canon, &clean_rel)
+                else {
+                    continue;
+                };
+                let dst = wt_canon.join(&dst_clean_rel);
+                if dst.exists() || fs::symlink_metadata(&dst).is_ok() {
+                    continue;
+                }
+                if crate::system::ensure_non_symlink_parent_dirs(&dst).is_err() {
+                    continue;
+                }
+                let Some(src_file) = crate::system::open_regular_nofollow(&src_canon) else {
+                    continue;
+                };
+                if src_file
+                    .metadata()
+                    .map(|m| m.len() > MAX_COPY_ENV_BYTES)
+                    .unwrap_or(true)
+                {
+                    continue;
+                }
+                let mut dst_opts = fs::OpenOptions::new();
+                dst_opts.write(true).create_new(true);
                 #[cfg(unix)]
                 {
-                    if std::os::unix::fs::symlink(&src_canon, &dst).is_ok() {
-                        linked_deps.push(dep.to_string());
-                    }
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let fname = Path::new(&dst_clean_rel)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("");
+                    let mode = if fname.starts_with(".env") { 0o600 } else { 0o644 };
+                    dst_opts.mode(mode).custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut dst_file = match dst_opts.open(&dst) {
+                    Ok(f) => f,
+                    Err(_) => continue,
+                };
+                use std::io::Read;
+                let mut limited_src = src_file.take(MAX_COPY_ENV_BYTES);
+                if std::io::copy(&mut limited_src, &mut dst_file).is_err() {
+                    let _ = fs::remove_file(&dst);
+                    continue;
+                }
+                copied_env_files.push(dst_clean_rel);
+            }
+        }
+
+        let mut allocated_port = None;
+        if opts.allocate_port {
+            let _port_lock = acquire_port_alloc_lock(&pre.common_dir);
+            let env_cage = wt_canon.join(".env.cage.local");
+            if !env_cage.exists() && fs::symlink_metadata(&env_cage).is_err() {
+                if let Some(port) =
+                    allocate_free_ephemeral_port_for_repo(&pre.main_repo_canon, &pre.porcelain)
+                {
+                    use std::io::Write;
+                    #[cfg(unix)]
+                    use std::os::unix::fs::OpenOptionsExt;
+                    let mut fopts = fs::OpenOptions::new();
+                    fopts.create_new(true).write(true);
+                    #[cfg(unix)]
+                    fopts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+                    let mut f = fopts.open(&env_cage)?;
+                    writeln!(f, "PORT={port}")?;
+                    allocated_port = Some(port);
                 }
             }
         }
-        if !linked_deps.is_empty() {
-            let dep_refs: Vec<&str> = linked_deps.iter().map(String::as_str).collect();
-            let _ = ensure_git_info_exclude(&pre.common_dir, &dep_refs);
+
+        let mut linked_deps: Vec<String> = Vec::new();
+        if opts.link_deps {
+            for (dep, src_canon) in collect_linkable_dep_sources(&pre.main_repo_canon) {
+                let dst = wt_canon.join(dep);
+                if !dst.exists() && fs::symlink_metadata(&dst).is_err() {
+                    #[cfg(unix)]
+                    {
+                        if std::os::unix::fs::symlink(&src_canon, &dst).is_ok() {
+                            linked_deps.push(dep.to_string());
+                        }
+                    }
+                }
+            }
+            if !linked_deps.is_empty() {
+                let dep_refs: Vec<&str> = linked_deps.iter().map(String::as_str).collect();
+                let _ = ensure_git_info_exclude(&pre.common_dir, &dep_refs);
+            }
+        }
+
+        let wt_canon_str = wt_canon.display().to_string();
+        let repo_trust = crate::skills_guard::audit_repo_trust(&wt_canon_str)?;
+
+        Ok(WorktreeCreateResult {
+            ok: true,
+            repo_path: pre.main_repo_canon.display().to_string(),
+            worktree_path: wt_canon_str.clone(),
+            branch: pre.branch.clone(),
+            copied_env_files,
+            linked_deps,
+            allocated_port,
+            repo_trust,
+            launched_terminal: None,
+            message: format!("已创建隔离工作区 `{}` ({wt_canon_str})", pre.branch),
+        })
+    };
+
+    match post_create() {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            let _ = git_safe_cmd(&pre.main_repo_canon)
+                .args(["worktree", "remove", "--force", "--", &wt_path_str])
+                .output();
+            let _ = git_safe_cmd(&pre.main_repo_canon)
+                .args(["worktree", "prune"])
+                .output();
+            if !pre.branch_exists {
+                let _ = git_safe_cmd(&pre.main_repo_canon)
+                    .args(["branch", "-D", "--", &pre.branch])
+                    .output();
+            }
+            Err(err)
         }
     }
-
-    let wt_canon_str = wt_canon.display().to_string();
-    let repo_trust = crate::skills_guard::audit_repo_trust(&wt_canon_str)?;
-
-    Ok(WorktreeCreateResult {
-        ok: true,
-        repo_path: pre.main_repo_canon.display().to_string(),
-        worktree_path: wt_canon_str.clone(),
-        branch: pre.branch.clone(),
-        copied_env_files,
-        linked_deps,
-        allocated_port,
-        repo_trust,
-        launched_terminal: None,
-        message: format!("已创建隔离工作区 `{}` ({wt_canon_str})", pre.branch),
-    })
 }
 
 pub fn preview_create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<WorktreeCreateResult> {
@@ -536,7 +656,7 @@ pub fn preview_create_agent_worktree(opts: &WorktreeCreateOptions) -> Result<Wor
     };
 
     let allocated_port = if opts.allocate_port {
-        allocate_free_ephemeral_port()
+        allocate_free_ephemeral_port_for_repo(&pre.main_repo_canon, &pre.porcelain)
     } else {
         None
     };

@@ -133,63 +133,132 @@ pub(super) fn git_safe_cmd(dir: &Path) -> Command {
 }
 
 pub(super) fn canonical_path_buf(p: &Path) -> PathBuf {
-    fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    fs::canonicalize(p)
+        .or_else(|_| {
+            crate::system::canonicalize_deepest_existing(p)
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_or_else(|_| p.to_path_buf())
 }
 
-fn resolve_commondir(git_dir: &Path) -> PathBuf {
-    let commondir_file = git_dir.join("commondir");
-    if let Some(rel) = crate::system::read_file_capped_nofollow(&commondir_file, 8192) {
-        let rel_trimmed = rel.trim();
-        if !rel_trimmed.is_empty() {
-            let p = PathBuf::from(rel_trimmed);
-            let abs = if p.is_absolute() { p } else { git_dir.join(p) };
-            if abs.is_dir() {
-                return canonical_path_buf(&abs);
+pub(super) fn common_dir_owns_linked_worktree(common_canon: &Path, top_canon: &Path) -> bool {
+    let worktrees_dir = common_canon.join("worktrees");
+    let Ok(wt_meta) = fs::symlink_metadata(&worktrees_dir) else {
+        return false;
+    };
+    if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
+        return false;
+    }
+    let expected_dot_git = top_canon.join(".git");
+    let Ok(entries) = fs::read_dir(&worktrees_dir) else {
+        return false;
+    };
+    for ent in entries.flatten().take(256) {
+        let gitdir_file = ent.path().join("gitdir");
+        let Some(raw) = crate::system::read_file_capped_nofollow(&gitdir_file, 8192) else {
+            continue;
+        };
+        let target = raw.trim();
+        if target.is_empty() {
+            continue;
+        }
+        let target_path = PathBuf::from(target);
+        let abs = if target_path.is_absolute() {
+            target_path
+        } else {
+            ent.path().join(target_path)
+        };
+        if let Ok(canon) = fs::canonicalize(&abs) {
+            if canon == expected_dot_git {
+                return true;
             }
         }
     }
-    canonical_path_buf(git_dir)
+    false
+}
+
+fn resolve_verified_commondir(git_dir: &Path) -> Option<PathBuf> {
+    let gd_meta = fs::symlink_metadata(git_dir).ok()?;
+    if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
+        return None;
+    }
+    let commondir_file = git_dir.join("commondir");
+    if let Ok(cm_meta) = fs::symlink_metadata(&commondir_file) {
+        if cm_meta.file_type().is_symlink() || !cm_meta.is_file() {
+            return None;
+        }
+        let rel = crate::system::read_file_capped_nofollow(&commondir_file, 8192)?;
+        let rel_trimmed = rel.lines().next().unwrap_or("").trim();
+        if rel_trimmed.is_empty() || rel_trimmed.contains(['\0', '\r', '\n']) {
+            return None;
+        }
+        let p = PathBuf::from(rel_trimmed);
+        let abs = if p.is_absolute() { p } else { git_dir.join(p) };
+        let abs_meta = fs::symlink_metadata(&abs).ok()?;
+        if abs_meta.file_type().is_symlink() || !abs_meta.is_dir() {
+            return None;
+        }
+        return fs::canonicalize(&abs).ok();
+    }
+    fs::canonicalize(git_dir).ok()
 }
 
 pub(super) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
-    let dot_git = dir.join(".git");
+    let dir_canon = fs::canonicalize(dir).ok()?;
+    let dot_git = dir_canon.join(".git");
     if let Ok(meta) = fs::symlink_metadata(&dot_git) {
-        if !meta.file_type().is_symlink()
-            && meta.is_dir()
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if meta.is_dir()
             && (dot_git.join("HEAD").is_file() || dot_git.join("commondir").is_file())
         {
-            return Some(resolve_commondir(&dot_git));
-        }
-        if !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= 8192 {
-            if let Some(raw) = crate::system::read_file_capped_nofollow(&dot_git, 8192) {
-                if let Some(rest) = raw.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:")) {
-                    let gd_raw = rest.trim();
-                    if !gd_raw.is_empty() {
-                        let gd_p = PathBuf::from(gd_raw);
-                        let gd_abs = if gd_p.is_absolute() { gd_p } else { dir.join(gd_p) };
-                        if gd_abs.is_dir() {
-                            return Some(resolve_commondir(&gd_abs));
-                        }
-                    }
-                }
+            let common = resolve_verified_commondir(&dot_git)?;
+            if common.starts_with(&dir_canon) {
+                return Some(common);
             }
+            return None;
         }
+        if meta.is_file() && meta.len() <= 8192 {
+            let raw = crate::system::read_file_capped_nofollow(&dot_git, 8192)?;
+            let rest = raw.lines().next().and_then(|l| l.trim().strip_prefix("gitdir:"))?;
+            let gd_raw = rest.trim();
+            if gd_raw.is_empty() || gd_raw.contains(['\0', '\r', '\n']) {
+                return None;
+            }
+            let gd_p = PathBuf::from(gd_raw);
+            let gd_abs = if gd_p.is_absolute() {
+                gd_p
+            } else {
+                dir_canon.join(gd_p)
+            };
+            let common = resolve_verified_commondir(&gd_abs)?;
+            if common.starts_with(&dir_canon) || common_dir_owns_linked_worktree(&common, &dir_canon)
+            {
+                return Some(common);
+            }
+            return None;
+        }
+        return None;
     }
 
-    let out = git_safe_cmd(dir)
-        .args(["rev-parse", "--git-common-dir"])
+    // Subdirectory inside a repo: locate toplevel first, verify its `.git` is not a symlink and ownership holds.
+    let top_out = git_safe_cmd(&dir_canon)
+        .args(["rev-parse", "--show-toplevel"])
         .output()
         .ok()?;
-    if !out.status.success() {
+    if !top_out.status.success() {
         return None;
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if raw.is_empty() {
+    let top_raw = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    if top_raw.is_empty() {
         return None;
     }
-    let p = PathBuf::from(raw);
-    let abs = if p.is_absolute() { p } else { dir.join(p) };
-    Some(canonical_path_buf(&abs))
+    let top_canon = fs::canonicalize(PathBuf::from(top_raw)).ok()?;
+    if top_canon == dir_canon {
+        return None;
+    }
+    git_common_dir(&top_canon)
 }
 
 pub(super) fn list_porcelain_worktrees(repo_dir: &Path) -> Vec<ParsedPorcelainWorktree> {

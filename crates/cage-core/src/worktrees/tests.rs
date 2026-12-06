@@ -607,3 +607,101 @@ fn worktree_git_safe_cmd_blocks_hooks_pathspec_magic_and_unborn_head_unstage() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase14_worktrees_reject_forged_gitdir_protect_gitignored_and_detached_and_dedup_ports() {
+    let base = std::env::temp_dir().join(format!("cage_wt_p14_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let victim = base.join("victim");
+    let forged = base.join("forged");
+    fs::create_dir_all(&victim).unwrap();
+    fs::create_dir_all(&forged).unwrap();
+
+    let run = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").current_dir(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run(&victim, &["init", "-b", "main"]);
+    run(&victim, &["config", "user.email", "t@t.local"]);
+    run(&victim, &["config", "user.name", "Test"]);
+    fs::write(victim.join(".gitignore"), ".env\n").unwrap();
+    fs::write(victim.join("app.rs"), "fn main() {}\n").unwrap();
+    run(&victim, &["add", "."]);
+    run(&victim, &["commit", "-m", "init"]);
+
+    // 1. Forged `.git` pointer pointing at victim's `.git` without bidirectional ownership must fail closed
+    fs::write(
+        forged.join(".git"),
+        format!("gitdir: {}\n", victim.join(".git").display()),
+    )
+    .unwrap();
+    assert!(git_common_dir(&forged).is_none(), "forged gitdir pointer must be rejected");
+    assert!(super::diff::ensure_valid_git_worktree(&forged.display().to_string()).is_err());
+
+    #[cfg(unix)]
+    {
+        let sym_repo = base.join("sym_repo");
+        fs::create_dir_all(&sym_repo).unwrap();
+        std::os::unix::fs::symlink(victim.join(".git"), sym_repo.join(".git")).unwrap();
+        assert!(git_common_dir(&sym_repo).is_none(), "symlinked .git must be rejected");
+    }
+
+    // 2. Discard refuses gitignored `.env` and file paths inside `.worktrees/*` or nested git repos
+    fs::write(victim.join(".env"), "SECRET=keep_me\n").unwrap();
+    let ign_err = discard_worktree_changes(&victim.display().to_string(), &[".env".into()], false);
+    assert!(ign_err.is_err(), "gitignored .env must never be permanently deleted by discard");
+    assert!(victim.join(".env").is_file());
+
+    // 3. Consecutive worktree creates allocate DISTINCT ports (reading existing `.env.cage.local`)
+    let wt1 = create_agent_worktree(&WorktreeCreateOptions {
+        repo_path: victim.display().to_string(),
+        branch: "feat/port-a".into(),
+        copy_env: false,
+        allocate_port: true,
+        link_deps: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let wt2 = create_agent_worktree(&WorktreeCreateOptions {
+        repo_path: victim.display().to_string(),
+        branch: "feat/port-b".into(),
+        copy_env: false,
+        allocate_port: true,
+        link_deps: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(wt1.allocated_port.is_some());
+    assert!(wt2.allocated_port.is_some());
+    assert_ne!(
+        wt1.allocated_port, wt2.allocated_port,
+        "consecutive worktrees must not receive colliding allocated ports"
+    );
+
+    // Discarding a file inside `.worktrees/...` from main repo must fail closed
+    let wt1_rel = format!(
+        ".worktrees/{}/app.rs",
+        Path::new(&wt1.worktree_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+    );
+    assert!(
+        discard_worktree_changes(&victim.display().to_string(), &[wt1_rel], false).is_err(),
+        "file path inside .worktrees must be blocked from discard"
+    );
+
+    // 4. Detached HEAD with unmerged commit must be blocked from non-forced prune_worktree
+    let wt1_path = PathBuf::from(&wt1.worktree_path);
+    run(&wt1_path, &["checkout", "--detach"]);
+    fs::write(wt1_path.join("detached_only.txt"), "unmerged\n").unwrap();
+    run(&wt1_path, &["add", "detached_only.txt"]);
+    run(&wt1_path, &["commit", "-m", "detached unmerged commit"]);
+    let prune_err = prune_worktree(&wt1.worktree_path, false, false);
+    assert!(
+        prune_err.is_err(),
+        "non-forced prune must block detached HEAD worktree with unmerged commits"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

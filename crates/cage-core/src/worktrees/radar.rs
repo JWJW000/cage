@@ -222,6 +222,8 @@ fn inspect_single_repo_worktrees(
             Some(format!("存在 {} 个监听中的开发端口", active_ports.len()))
         } else if !dirty_files.is_empty() {
             Some(format!("存在 {} 个未提交改动", dirty_files.len()))
+        } else if wt.is_detached && !is_merged && !wt.is_prunable {
+            Some("游离 HEAD 包含未合并提交".into())
         } else {
             None
         };
@@ -544,7 +546,8 @@ pub fn prune_worktree(
     dry_run: bool,
 ) -> Result<WorktreePruneResult> {
     let raw_target = PathBuf::from(worktree_path.trim());
-    let target = canonical_path_buf(&raw_target);
+    let target = crate::system::canonicalize_deepest_existing(&raw_target)
+        .unwrap_or_else(|| canonical_path_buf(&raw_target));
     let target_exists = target.exists();
     let extra_roots: Vec<PathBuf> = if target_exists {
         vec![target.clone()]

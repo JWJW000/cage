@@ -240,6 +240,18 @@ pub(super) fn validate_worktree_relative_path(wt_canon: &Path, raw: &str) -> Res
     Ok(normalized)
 }
 
+fn path_traverses_nested_git_repo(wt_canon: &Path, rel: &str) -> bool {
+    let mut cur = wt_canon.to_path_buf();
+    let comps: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in comps.iter().take(comps.len().saturating_sub(1)) {
+        cur.push(seg);
+        if fs::symlink_metadata(cur.join(".git")).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn discard_worktree_changes(
     worktree_path: &str,
     files: &[String],
@@ -257,6 +269,14 @@ pub fn discard_worktree_changes(
     let mut validated: Vec<String> = Vec::new();
     for f in &raw_targets {
         let clean = validate_worktree_relative_path(&wt_canon, f)?;
+        if clean == ".worktrees"
+            || clean.starts_with(".worktrees/")
+            || path_traverses_nested_git_repo(&wt_canon, &clean)
+        {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝丢弃 `.worktrees` 或嵌套 Git 仓库内的路径：`{clean}`"
+            )));
+        }
         if !validated.contains(&clean) {
             validated.push(clean);
         }
@@ -341,6 +361,19 @@ pub fn discard_worktree_changes(
                     let _ = git_safe_cmd(&wt_canon)
                         .args(["rm", "-f", "--cached", "--", rel])
                         .output();
+                }
+            }
+            if !in_index {
+                let is_ignored = git_safe_cmd(&wt_canon)
+                    .env_remove("GIT_LITERAL_PATHSPECS")
+                    .args(["check-ignore", "-q", "--", rel])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+                if is_ignored {
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝永久删除被 .gitignore 忽略的本地文件：`{rel}`"
+                    )));
                 }
             }
             let full = wt_canon.join(rel);

@@ -197,33 +197,18 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
     let docker_cfg = home.join(".docker").join("config.json");
     if let Some(text) = read_regular_file_capped(&docker_cfg, MAX_DOTFILE_BYTES) {
         if let Ok(val) = serde_json::from_str::<Value>(&text) {
-            let has_global_store = val
-                .get("credsStore")
-                .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false);
-            let cred_helpers = val.get("credHelpers").and_then(|v| v.as_object());
-            if !has_global_store {
-                if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
-                    for (reg, entry) in auths {
-                        let helper_covers = cred_helpers
-                            .and_then(|m| m.get(reg))
-                            .and_then(|v| v.as_str())
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false);
-                        if helper_covers {
-                            continue;
-                        }
-                        if let Some(auth_val) = entry.get("auth").and_then(|v| v.as_str()) {
-                            if is_dotfile_literal_secret(auth_val) {
-                                push_cred_finding(
-                                    &docker_cfg,
-                                    "Docker 认证配置",
-                                    mask_secret_preview(auth_val),
-                                    "配置 credsStore 使用系统钥匙串保存镜像仓库凭据。",
-                                );
-                                break;
-                            }
+            // Inspect `auths[*].auth` even when `credsStore`/`credHelpers` is set so legacy plaintext tokens are caught.
+            if let Some(auths) = val.get("auths").and_then(|v| v.as_object()) {
+                for entry in auths.values() {
+                    if let Some(auth_val) = entry.get("auth").and_then(|v| v.as_str()) {
+                        if is_dotfile_literal_secret(auth_val) {
+                            push_cred_finding(
+                                &docker_cfg,
+                                "Docker 认证配置",
+                                mask_secret_preview(auth_val),
+                                "清除 auths 中的明文 auth 字段并改用系统钥匙串 credsStore。",
+                            );
+                            break;
                         }
                     }
                 }
@@ -256,6 +241,14 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
     }
 }
 
+fn char_eq_platform(a: char, b: char) -> bool {
+    if cfg!(target_os = "macos") {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
 fn glob_match_segment(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
@@ -264,7 +257,7 @@ fn glob_match_segment(pattern: &str, text: &str) -> bool {
     let mut match_idx = 0usize;
 
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == t[ti] || p[pi] == '?') {
+        if pi < p.len() && (char_eq_platform(p[pi], t[ti]) || p[pi] == '?') {
             pi += 1;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
@@ -325,10 +318,32 @@ fn match_path_segments(p_segs: &[&str], t_segs: &[&str]) -> bool {
     dp[tn]
 }
 
+fn gitignore_rule_matches_segs(pat: &str, anchored: bool, segs: &[&str]) -> bool {
+    if segs.is_empty() {
+        return false;
+    }
+    if pat.contains('/') {
+        let p_segs = collapse_glob_segments(pat);
+        match_path_segments(&p_segs, segs)
+    } else if anchored {
+        segs.len() == 1 && glob_match_segment(pat, segs[0])
+    } else {
+        glob_match_segment(pat, segs[segs.len() - 1])
+    }
+}
+
 pub(super) fn is_path_gitignored(gitignore_content: &str, rel_path: &str, file_name: &str) -> bool {
     let rel_norm = rel_path.trim_start_matches('/');
-    let rel_segs: Vec<&str> = rel_norm.split('/').filter(|s| !s.is_empty()).collect();
-    let mut ignored = false;
+    let mut rel_segs: Vec<&str> = rel_norm.split('/').filter(|s| !s.is_empty()).collect();
+    if rel_segs.is_empty() && !file_name.is_empty() {
+        rel_segs.push(file_name);
+    }
+    if rel_segs.is_empty() {
+        return false;
+    }
+    let dir_count = rel_segs.len().saturating_sub(1);
+    let mut dir_excluded = vec![false; dir_count];
+    let mut file_ignored = false;
 
     for raw_line in gitignore_content.lines() {
         let trimmed = raw_line.trim();
@@ -347,32 +362,20 @@ pub(super) fn is_path_gitignored(gitignore_content: &str, rel_path: &str, file_n
             continue;
         }
 
-        let matched = if dir_only {
-            let p_segs = collapse_glob_segments(pat);
-            if p_segs.len() == 1 && !anchored {
-                rel_segs
-                    .iter()
-                    .take(rel_segs.len().saturating_sub(1))
-                    .any(|seg| glob_match_segment(p_segs[0], seg))
-            } else {
-                // Match directory prefix against all ancestor prefixes of rel_segs
-                (1..rel_segs.len()).any(|prefix_len| match_path_segments(&p_segs, &rel_segs[..prefix_len]))
+        for d in 0..dir_count {
+            let parent_excluded = dir_excluded[..d].iter().any(|&ex| ex);
+            if negated && parent_excluded {
+                continue;
             }
-        } else if pat.contains('/') {
-            let p_segs = collapse_glob_segments(pat);
-            match_path_segments(&p_segs, &rel_segs)
-        } else if anchored {
-            rel_segs.len() == 1 && glob_match_segment(pat, rel_segs[0])
-        } else {
-            glob_match_segment(pat, file_name)
-                || rel_segs.iter().any(|seg| glob_match_segment(pat, seg))
-        };
-
-        if matched {
-            ignored = !negated;
+            if gitignore_rule_matches_segs(pat, anchored, &rel_segs[..=d]) {
+                dir_excluded[d] = !negated;
+            }
+        }
+        if !dir_only && gitignore_rule_matches_segs(pat, anchored, &rel_segs) {
+            file_ignored = !negated;
         }
     }
-    ignored
+    dir_excluded.iter().any(|&ex| ex) || file_ignored
 }
 
 fn is_example_env_file(file_name: &str) -> bool {
@@ -395,6 +398,23 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         .or_else(|| read_regular_file_capped(&cwd.join(".gitignore"), 256 * 1024))
         .unwrap_or_default();
     let in_git_repo = repo_root.is_some();
+    let tracked_files: std::collections::HashSet<String> = repo_root
+        .as_deref()
+        .and_then(|r| {
+            crate::system::safe_git_cmd(r)
+                .args(["ls-files", "-z"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| {
+                    o.stdout
+                        .split(|b| *b == 0)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| String::from_utf8_lossy(s).into_owned())
+                        .collect()
+                })
+        })
+        .unwrap_or_default();
 
     let skip_dirs = [
         ".git",
@@ -428,13 +448,27 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
     }
 
     let mut candidates: Vec<ScannableCandidate> = Vec::new();
-    let rel_base = repo_root.as_deref().unwrap_or(cwd);
+    let abs_cwd = if cwd.is_absolute() {
+        cwd.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(cwd))
+            .unwrap_or_else(|_| cwd.to_path_buf())
+    };
+    let rel_base = repo_root.as_deref().unwrap_or(&abs_cwd);
 
     for entry in walker.flatten() {
         if !entry.file_type().is_file() {
             continue;
         }
         let path = entry.path();
+        let abs_path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        };
         let file_name = entry.file_name().to_string_lossy().into_owned();
         let lower_name = file_name.to_ascii_lowercase();
         let is_env = (lower_name == ".env" || lower_name.starts_with(".env."))
@@ -446,40 +480,55 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             .unwrap_or_default();
         let is_key_file = matches!(ext.as_str(), "pem" | "key");
 
+        let rel_path_opt = in_git_repo.then(|| {
+            abs_path
+                .strip_prefix(rel_base)
+                .unwrap_or(&abs_path)
+                .to_string_lossy()
+                .replace('\\', "/")
+        });
+        let is_tracked = rel_path_opt
+            .as_deref()
+            .is_some_and(|r| tracked_files.contains(r));
+
         let mut env_gitignored = false;
         if is_env && in_git_repo {
-            let rel_path = path
-                .strip_prefix(rel_base)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
+            let rel_path = rel_path_opt.as_deref().unwrap_or("");
+            if !is_tracked && is_path_gitignored(&gitignore_content, rel_path, &file_name) {
                 env_gitignored = true;
             } else {
                 findings.push(AuditFinding {
                     id: "AUD-ENV-01".into(),
                     category: "代码仓库".into(),
                     severity: Severity::Critical,
-                    title: format!("Git 仓库中的 {file_name} 未加入 .gitignore"),
+                    title: if is_tracked {
+                        format!("Git 仓库中的 {file_name} 已被 Git 跟踪")
+                    } else {
+                        format!("Git 仓库中的 {file_name} 未加入 .gitignore")
+                    },
                     target: path.display().to_string(),
                     detail: "AI 编程 Agent 执行 `git add .` 时极易将环境变量密钥意外提交到代码仓库。".into(),
-                    remediation: "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into(),
+                    remediation: if is_tracked {
+                        "运行 `git rm --cached` 解除跟踪并将 `.env` / `.env.*` 加入 .gitignore，随后轮换密钥。".into()
+                    } else {
+                        "立即将 `.env` 与 `.env.*` 追加至 .gitignore。".into()
+                    },
                 });
             }
         }
 
         if is_key_file && in_git_repo {
-            let rel_path = path
-                .strip_prefix(rel_base)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !is_path_gitignored(&gitignore_content, &rel_path, &file_name) {
+            let rel_path = rel_path_opt.as_deref().unwrap_or("");
+            if is_tracked || !is_path_gitignored(&gitignore_content, rel_path, &file_name) {
                 findings.push(AuditFinding {
                     id: "AUD-KEY-01".into(),
                     category: "代码仓库".into(),
                     severity: Severity::High,
-                    title: format!("Git 仓库中的密钥文件 {file_name} 未加入 .gitignore"),
+                    title: if is_tracked {
+                        format!("Git 仓库中的密钥文件 {file_name} 已被 Git 跟踪")
+                    } else {
+                        format!("Git 仓库中的密钥文件 {file_name} 未加入 .gitignore")
+                    },
                     target: path.display().to_string(),
                     detail: "私钥或证书文件未受 .gitignore 保护，存在意外提交至代码仓库的风险。".into(),
                     remediation: "将 `*.pem` 与 `*.key` 追加至 .gitignore。".into(),

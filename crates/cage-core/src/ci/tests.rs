@@ -335,5 +335,69 @@ fn adversarial_hardening_blocks_diff_header_spoof_annotation_injection_and_fail_
         .iter()
         .any(|f| f.engine == "impact" && f.rule_id == "CAGE-CI-BLOCKED"));
 
+    // Phase 15 CI hardening checks:
+    // 1) Mutually exclusive --staged + --base rejected
+    assert!(run_ci_check(&CiCheckOptions {
+        repo_path: base.display().to_string(),
+        base_ref: Some("HEAD".into()),
+        staged: true,
+        skip_checks: vec![],
+        fail_on: "high".into(),
+    })
+    .is_err());
+
+    // 2) Subdirectory repo_path resolves git toplevel and still audits repo root
+    let sub_rep = run_ci_check(&CiCheckOptions {
+        repo_path: base.join("src").display().to_string(),
+        base_ref: None,
+        staged: true,
+        skip_checks: vec!["memory".into(), "impact".into(), "secrets".into()],
+        fail_on: "high".into(),
+    })
+    .unwrap();
+    assert!(!sub_rep.passed);
+    assert!(sub_rep.findings.iter().any(|f| f.engine == "trust"));
+
+    // 3) Workflow template quotes numeric branch names, pins tag, uses env: & RUNNER_TEMP
+    let wf_num = init_ci_workflow(&base.display().to_string(), "1.0", true).unwrap();
+    assert!(wf_num.yaml.contains(r#"branches: ["1.0"]"#));
+    assert!(wf_num.yaml.contains(&format!(r#"--tag "v{}""#, env!("CARGO_PKG_VERSION"))));
+    assert!(wf_num.yaml.contains("RUNNER_TEMP"));
+    assert!(wf_num.yaml.contains("EVENT_BEFORE: ${{ github.event.before }}"));
+
+    // 4) Annotation line=0 clamped to line=1, and canonicalized prefix stripped in normalize_rel_uri
+    let zero_line_rep = CiCheckReport {
+        generated_at: Utc::now(),
+        repo_path: base.display().to_string(),
+        base_ref: None,
+        staged: false,
+        fail_on: "high".into(),
+        passed: false,
+        latency_ms: 1,
+        critical_count: 1,
+        high_count: 0,
+        medium_count: 0,
+        low_count: 0,
+        engines: vec![],
+        findings: vec![CiFinding {
+            rule_id: "ZERO-01".into(),
+            engine: "trust".into(),
+            severity: Severity::Critical,
+            file: Some("src/lib.rs".into()),
+            line: Some(0),
+            title: "t".into(),
+            detail: "d".into(),
+            remediation: "r".into(),
+        }],
+    };
+    let zero_ann = render_github_annotations(&zero_line_rep);
+    assert!(zero_ann.contains(",line=1::"), "line=0 must clamp to line=1: {zero_ann}");
+    let canon_base = fs::canonicalize(&base).unwrap();
+    let abs_file = canon_base.join("src/lib.rs");
+    assert_eq!(
+        super::normalize_rel_uri(&base, &abs_file.display().to_string()),
+        "src/lib.rs"
+    );
+
     let _ = fs::remove_dir_all(&base);
 }

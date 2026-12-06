@@ -1,8 +1,12 @@
 use super::CiInitResult;
 use crate::{CageError, Result};
+use chrono::Utc;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static WF_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Generate and optionally write `.github/workflows/cage-ci.yml` for GitHub Actions PR gating.
 pub fn init_ci_workflow(
@@ -56,14 +60,15 @@ pub fn init_ci_workflow(
         }
     }
 
+    let pkg_version = env!("CARGO_PKG_VERSION");
     let yaml = format!(
         r#"name: Cage Security & Quality Gate
 
 on:
   pull_request:
-    branches: [{clean_base}]
+    branches: ["{clean_base}"]
   push:
-    branches: [{clean_base}]
+    branches: ["{clean_base}"]
 
 permissions:
   contents: read
@@ -79,32 +84,48 @@ jobs:
 
       - name: Install Cage CLI
         run: |
-          cargo install --locked --git https://github.com/JWJW000/cage.git cage-cli
+          cargo install --locked --git https://github.com/JWJW000/cage.git --tag "v{pkg_version}" cage-cli
 
       - name: Run Cage CI Gate (SARIF)
         id: cage_sarif
         continue-on-error: true
+        env:
+          EVENT_NAME: ${{{{ github.event_name }}}}
+          EVENT_BEFORE: ${{{{ github.event.before }}}}
+          PR_BASE_REF: ${{{{ github.base_ref }}}}
         run: |
-          if [ "${{{{ github.event_name }}}}" = "pull_request" ]; then
-            BASE_REF="origin/{clean_base}"
-          elif [ -n "${{{{ github.event.before }}}}" ] && [ "${{{{ github.event.before }}}}" != "0000000000000000000000000000000000000000" ]; then
-            BASE_REF="${{{{ github.event.before }}}}"
-          else
+          BASE_REF=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_REF" ]; then
+            BASE_REF="origin/$PR_BASE_REF"
+          elif [ -n "$EVENT_BEFORE" ] && [ "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            BASE_REF="$EVENT_BEFORE"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             BASE_REF="HEAD~1"
           fi
+          SARIF_OUT="${{RUNNER_TEMP:-/tmp}}/cage-results.sarif"
           echo "BASE_REF=$BASE_REF" >> "$GITHUB_ENV"
-          cage ci check --base "$BASE_REF" --format sarif --out cage-results.sarif
+          echo "SARIF_OUT=$SARIF_OUT" >> "$GITHUB_ENV"
+          if [ -n "$BASE_REF" ]; then
+            cage ci check --base "$BASE_REF" --format sarif --out "$SARIF_OUT"
+          else
+            cage ci check --format sarif --out "$SARIF_OUT"
+          fi
 
       - name: Upload SARIF to GitHub Code Scanning
-        if: always() && hashFiles('cage-results.sarif') != ''
+        if: always() && env.SARIF_OUT != ''
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: cage-results.sarif
+          sarif_file: ${{{{ env.SARIF_OUT }}}}
 
       - name: Publish PR Gate Summary
         run: |
-          cage ci check --base "$BASE_REF" --format markdown >> "$GITHUB_STEP_SUMMARY" || true
-          cage ci check --base "$BASE_REF" --format github-annotations --fail-on high
+          if [ -n "$BASE_REF" ]; then
+            cage ci check --base "$BASE_REF" --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+            cage ci check --base "$BASE_REF" --format github-annotations --fail-on high
+          else
+            cage ci check --format markdown >> "$GITHUB_STEP_SUMMARY" || true
+            cage ci check --format github-annotations --fail-on high
+          fi
 "#
     );
 
@@ -119,8 +140,14 @@ jobs:
     }
 
     crate::system::ensure_non_symlink_parent_dirs(&wf_path)?;
-    let tmp_wf = wf_dir.join(format!(".cage-ci.yml.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_wf);
+    let seq = WF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let tmp_wf = wf_dir.join(format!(
+        ".cage-ci.yml.tmp.{}.{}.{}",
+        std::process::id(),
+        nanos,
+        seq
+    ));
     {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);

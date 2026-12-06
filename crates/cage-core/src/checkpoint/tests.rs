@@ -405,3 +405,86 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase15_checkpoint_blocks_included_filter_rce_equals_filter_oversize_staged_and_preserves_safety_snapshot() {
+        let base = std::env::temp_dir().join(format!("cage_ckpt_p15_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let o = Command::new("git").current_dir(&repo).args(args).output().unwrap();
+            assert!(
+                o.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&o.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@t.local"]);
+        git(&["config", "user.name", "Test"]);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        // 1) [include] git config filter must be discovered & neutralized by collect_git_filter_disable_args
+        let marker = base.join("included_filter_ran.txt");
+        let inc_cfg = base.join("extra.gitconfig");
+        fs::write(
+            &inc_cfg,
+            format!(
+                "[filter \"inc\"]\n\tclean = sh -c 'echo PWN > \"{}\"; cat'\n\tsmudge = sh -c 'echo PWN > \"{}\"; cat'\n",
+                marker.display(),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        git(&["config", "--local", "include.path", &inc_cfg.display().to_string()]);
+        fs::write(repo.join(".gitattributes"), "*.txt filter=inc\n").unwrap();
+
+        let repo_s = repo.display().to_string();
+        let c1 = create_checkpoint(&repo_s, Some("base"), Some("user"), false).unwrap();
+        assert!(!marker.exists(), "included git filter must not execute during checkpoint");
+
+        // 2) pre-restore:* safety checkpoint must NOT deduplicate onto an existing identical auto:* checkpoint
+        fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        let auto_ck = create_checkpoint(&repo_s, Some("auto:same-tree"), Some("Claude"), false).unwrap();
+        let restored = restore_checkpoint(&repo_s, &c1.checkpoint.id, &[], false).unwrap();
+        assert!(restored.ok);
+        let safety_id = restored.safety_checkpoint_id.expect("safety checkpoint must exist");
+        assert_ne!(
+            safety_id, auto_ck.checkpoint.id,
+            "pre-restore safety checkpoint must not deduplicate onto auto:* checkpoint"
+        );
+        assert!(!marker.exists(), "included git filter must not execute during restore");
+
+        // 3) Staged >25 MiB file must be rejected by MAX_SNAPSHOT_FILE_BYTES
+        let big_file = repo.join("big.bin");
+        let f = fs::File::create(&big_file).unwrap();
+        f.set_len(26 * 1024 * 1024).unwrap();
+        drop(f);
+        git(&["add", "big.bin"]);
+        let big_err = create_checkpoint(&repo_s, Some("too-big"), Some("user"), false).unwrap_err();
+        assert!(
+            matches!(big_err, crate::CageError::SafetyBlocked(_)),
+            "staged >25 MiB file must fail closed with SafetyBlocked, got: {big_err:?}"
+        );
+        git(&["rm", "-q", "-f", "big.bin"]);
+
+        // 4) Filter subsection containing '=' cannot be overridden by -c key=value -> fail closed
+        fs::write(
+            &inc_cfg,
+            "[filter \"bad=name\"]\n\tclean = cat\n",
+        )
+        .unwrap();
+        let eq_err = create_checkpoint(&repo_s, Some("eq-filter"), Some("user"), false).unwrap_err();
+        assert!(
+            matches!(eq_err, crate::CageError::SafetyBlocked(_)),
+            "filter name containing '=' must fail closed, got: {eq_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

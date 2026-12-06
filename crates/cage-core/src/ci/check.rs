@@ -475,16 +475,12 @@ fn run_memory_and_impact_engines(
                 None
             }
         });
-        (
-            h_det
-                .join()
-                .unwrap_or_else(|_| Err(CageError::Command("memory inspect panic".into()))),
-            h_diff.join().ok().flatten(),
-        )
+        (h_det.join().ok(), h_diff.join().ok())
     });
 
     let mem_out = match &detail_res {
-        Ok(detail) => {
+        None => panic_engine_result("memory"),
+        Some(Ok(detail)) => {
             let mut findings = Vec::new();
             for fact in detail
                 .facts
@@ -538,7 +534,29 @@ fn run_memory_and_impact_engines(
                 findings,
             )
         }
-        Err(err) => (
+        Some(Err(CageError::SafetyBlocked(msg))) => {
+            let safe_msg = crate::guard::redact_secrets_in_text(msg);
+            let f = CiFinding {
+                rule_id: "CAGE-CI-BLOCKED".into(),
+                engine: "memory".into(),
+                severity: Severity::Critical,
+                file: None,
+                line: None,
+                title: "记忆核验触发安全拦截".into(),
+                detail: safe_msg.clone(),
+                remediation: "检查目标仓库符号链接与目录边界后重试。".into(),
+            };
+            (
+                CiEngineSummary {
+                    engine: "memory".into(),
+                    status: "fail".into(),
+                    finding_count: 1,
+                    detail: format!("安全拦截 · {safe_msg}"),
+                },
+                vec![f],
+            )
+        }
+        Some(Err(err)) => (
             CiEngineSummary {
                 engine: "memory".into(),
                 status: "warn".into(),
@@ -556,7 +574,8 @@ fn run_memory_and_impact_engines(
         skipped_engine("impact")
     } else {
         match (&detail_res, diff_res) {
-            (Ok(detail), Some(Ok((label_ref, raw_changed)))) => format_impact_result(
+            (None, _) | (_, None) => panic_engine_result("impact"),
+            (Some(Ok(detail)), Some(Some(Ok((label_ref, raw_changed))))) => format_impact_result(
                 root_ref,
                 br,
                 fail_rank,
@@ -567,13 +586,20 @@ fn run_memory_and_impact_engines(
                     staged,
                 ),
             ),
-            (_, Some(Err(e))) => format_impact_result(root_ref, br, fail_rank, Err(e)),
-            (Err(_), _) | (_, None) => format_impact_result(
+            (_, Some(Some(Err(e)))) => format_impact_result(root_ref, br, fail_rank, Err(e)),
+            (Some(Err(CageError::SafetyBlocked(msg))), _) => format_impact_result(
                 root_ref,
                 br,
                 fail_rank,
-                Err(CageError::Command("no impact".into())),
+                Err(CageError::SafetyBlocked(msg.clone())),
             ),
+            (Some(Err(e)), _) => format_impact_result(
+                root_ref,
+                br,
+                fail_rank,
+                Err(CageError::Command(e.to_string())),
+            ),
+            (_, Some(None)) => panic_engine_result("impact"),
         }
     };
 
@@ -606,13 +632,23 @@ fn panic_engine_result(engine: &str) -> (CiEngineSummary, Vec<CiFinding>) {
 /// `secrets`, `trust`, `policy`, `impact`, and `memory`.
 pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
     let t0 = Instant::now();
-    let root = fs::canonicalize(&opts.repo_path).unwrap_or_else(|_| PathBuf::from(&opts.repo_path));
-    if !root.is_dir() {
+    let canon_input =
+        fs::canonicalize(&opts.repo_path).unwrap_or_else(|_| PathBuf::from(&opts.repo_path));
+    if !canon_input.is_dir() {
         return Err(CageError::NotFound(format!(
             "仓库目录不存在：{}",
-            root.display()
+            canon_input.display()
         )));
     }
+    let git_top = crate::system::resolve_git_toplevel(&canon_input);
+    let has_git_dir = git_top.is_some()
+        || canon_input.join(".git").exists()
+        || crate::system::safe_git_cmd(&canon_input)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    let root = git_top.unwrap_or(canon_input);
     let root_str = root.display().to_string();
     let skip_set: HashSet<String> = opts
         .skip_checks
@@ -622,13 +658,6 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
         .filter(|s| !s.is_empty())
         .collect();
     let (fail_on_norm, fail_rank) = parse_fail_on(&opts.fail_on)?;
-    let has_git_dir = root.join(".git").exists()
-        || std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["rev-parse", "--git-dir"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
     let base_ref = opts
         .base_ref
         .as_deref()
@@ -636,6 +665,11 @@ pub fn run_ci_check(opts: &CiCheckOptions) -> Result<CiCheckReport> {
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let staged = opts.staged;
+    if staged && base_ref.is_some() {
+        return Err(CageError::Command(
+            "参数冲突：--staged 与 --base 不能同时使用".into(),
+        ));
+    }
 
     let run_secrets = !skip_set.contains("secrets");
     let run_trust = !skip_set.contains("trust");

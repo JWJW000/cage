@@ -271,11 +271,36 @@ pub(super) fn find_all_cli_binaries_in(search_dirs: &[PathBuf], bins: &[&str]) -
 pub(super) struct RunningProc {
     pub(super) name: String,
     pub(super) argv: Vec<String>,
-    pub(super) full_cmd: String,
 }
 
 pub(super) fn is_agent_running(spec: &AgentSpec, procs: &[RunningProc]) -> bool {
     procs.iter().any(|p| proc_matches_agent(p, spec))
+}
+
+fn needle_matches_token_or_path(proc: &RunningProc, argv0: &str, argv0_base: &str, needle: &str) -> bool {
+    let nl = needle.to_ascii_lowercase();
+    if nl.contains('/') || nl.ends_with(".app") || nl.starts_with('@') {
+        return argv0.contains(&nl)
+            || proc.argv.iter().take(3).any(|a| a.contains(&nl));
+    }
+    let is_runner = matches!(
+        argv0_base,
+        "node" | "nodejs" | "bun" | "deno" | "python" | "python3" | "ruby" | "npx" | "env"
+    );
+    if argv0_base == nl
+        || proc.name == nl
+        || argv0.contains(&format!("/{nl}.app/"))
+        || argv0.contains(&format!("/{nl}/"))
+    {
+        return true;
+    }
+    if is_runner {
+        return proc.argv.iter().skip(1).take(3).any(|tok| {
+            let base = tok.rsplit('/').next().unwrap_or(tok);
+            base == nl || tok.contains(&format!("/{nl}/")) || tok.contains(&format!("/{nl}@"))
+        });
+    }
+    false
 }
 
 pub(super) fn proc_matches_agent(proc: &RunningProc, spec: &AgentSpec) -> bool {
@@ -293,7 +318,6 @@ pub(super) fn proc_matches_agent(proc: &RunningProc, spec: &AgentSpec) -> bool {
             if argv0_base == bl || (argv0.is_empty() && proc.name == bl) {
                 return true;
             }
-            // Also detect script wrappers like `node /opt/homebrew/bin/<bin>`
             if matches!(argv0_base, "node" | "bun" | "deno" | "python" | "python3" | "ruby") {
                 if let Some(arg1) = proc.argv.get(1) {
                     let arg1_base = arg1.rsplit('/').next().unwrap_or("");
@@ -305,10 +329,9 @@ pub(super) fn proc_matches_agent(proc: &RunningProc, spec: &AgentSpec) -> bool {
         }
     }
 
-    spec.proc_needles.iter().any(|needle| {
-        let nl = needle.to_ascii_lowercase();
-        proc.full_cmd.contains(&nl)
-    })
+    spec.proc_needles
+        .iter()
+        .any(|needle| needle_matches_token_or_path(proc, argv0, argv0_base, needle))
 }
 
 pub(super) fn collect_running_processes() -> Vec<RunningProc> {
@@ -328,13 +351,9 @@ pub(super) fn collect_running_processes() -> Vec<RunningProc> {
             .iter()
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .collect();
-        let full_cmd = format!("{name} {}", argv.join(" "));
-        if seen.insert(full_cmd.clone()) {
-            out.push(RunningProc {
-                name,
-                argv,
-                full_cmd,
-            });
+        let dedup_key = format!("{name}\0{}", argv.join("\0"));
+        if seen.insert(dedup_key) {
+            out.push(RunningProc { name, argv });
         }
     }
     out

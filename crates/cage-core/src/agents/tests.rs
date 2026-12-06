@@ -53,21 +53,18 @@ use std::path::{Path, PathBuf};
                 "/applications/google chrome.app/contents/frameworks/crashpad_handler".into(),
                 "--handshake-fd=9".into(),
             ],
-            full_cmd: "chrome_crashpad_handler /applications/google chrome.app/... --handshake-fd=9".into(),
         };
         assert!(!proc_matches_agent(&crashpad, dsh_spec), "crashpad --handshake-fd must not match deepseek-harness");
 
         let bare_dsh = RunningProc {
             name: "dsh".into(),
             argv: vec!["/users/dev/.local/bin/dsh".into()],
-            full_cmd: "dsh /users/dev/.local/bin/dsh".into(),
         };
         assert!(proc_matches_agent(&bare_dsh, dsh_spec));
 
         let bare_claude = RunningProc {
             name: "claude".into(),
             argv: vec!["/users/dev/.local/bin/claude".into()],
-            full_cmd: "claude /users/dev/.local/bin/claude".into(),
         };
         assert!(proc_matches_agent(&bare_claude, claude_spec), "bare claude CLI must be detected as running");
         assert!(!proc_matches_agent(&bare_claude, claude_desktop_spec));
@@ -75,7 +72,6 @@ use std::path::{Path, PathBuf};
         let desktop_claude = RunningProc {
             name: "claude".into(),
             argv: vec!["/applications/claude.app/contents/macos/claude".into()],
-            full_cmd: "claude /applications/claude.app/contents/macos/claude".into(),
         };
         assert!(proc_matches_agent(&desktop_claude, claude_desktop_spec));
         assert!(!proc_matches_agent(&desktop_claude, claude_spec), "Claude Desktop must not trigger Claude Code CLI");
@@ -266,4 +262,46 @@ use std::path::{Path, PathBuf};
         assert!(assert_safe_agent_target(Path::new("//usr/bin/claude"), &fake_home).is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn phase15_brew_formula_rejects_runtimes_and_nested_libs_and_proc_match_avoids_substrings() {
+        assert!(extract_brew_formula_from_path(Path::new(
+            "/opt/homebrew/Cellar/node/22.14.0/lib/node_modules/@openai/codex/bin/codex.js"
+        ))
+        .is_none());
+        assert!(extract_brew_formula_from_path(Path::new(
+            "/opt/homebrew/Cellar/python@3.12/3.12.9/Frameworks/Python.framework/Versions/3.12/bin/aider"
+        ))
+        .is_none());
+        assert!(extract_brew_formula_from_path(Path::new(
+            "/opt/homebrew/Cellar/node/22.14.0/bin/node"
+        ))
+        .is_none());
+        assert_eq!(
+            extract_brew_formula_from_path(Path::new("/opt/homebrew/Cellar/codex/0.1.0/bin/codex"))
+                .as_deref(),
+            Some("codex")
+        );
+
+        let codex_spec = AGENT_SPECS.iter().find(|s| s.id == "codex").unwrap();
+        let aider_spec = AGENT_SPECS.iter().find(|s| s.id == "aider").unwrap();
+
+        let vim_codex = RunningProc {
+            name: "vim".into(),
+            argv: vec!["vim".into(), "/tmp/codex".into()],
+        };
+        assert!(!proc_matches_agent(&vim_codex, codex_spec));
+
+        let py_raider = RunningProc {
+            name: "python3".into(),
+            argv: vec!["python3".into(), "/tmp/raider.py".into()],
+        };
+        assert!(!proc_matches_agent(&py_raider, aider_spec));
+
+        let real_aider = RunningProc {
+            name: "python3".into(),
+            argv: vec!["python3".into(), "/Users/dev/.local/bin/aider".into()],
+        };
+        assert!(proc_matches_agent(&real_aider, aider_spec));
     }

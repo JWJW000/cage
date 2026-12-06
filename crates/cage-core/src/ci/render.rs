@@ -41,6 +41,17 @@ fn sanitize_md_inline(s: &str) -> String {
         .replace('`', "'")
 }
 
+fn sarif_rule_short_description(rule_id: &str, engine: &str) -> String {
+    match engine {
+        "secrets" => format!("Cage Secret Gate ({rule_id})"),
+        "trust" => format!("Cage Repository Trust Audit ({rule_id})"),
+        "policy" => format!("Cage Repository Policy Check ({rule_id})"),
+        "impact" => format!("Cage Change Impact Analysis ({rule_id})"),
+        "memory" => format!("Cage Project Memory Verification ({rule_id})"),
+        _ => format!("Cage Security Check ({rule_id})"),
+    }
+}
+
 /// Render a standards-compliant SARIF 2.1.0 JSON report suitable for GitHub Code Scanning.
 pub fn render_sarif(report: &CiCheckReport) -> String {
     let mut rule_map: BTreeMap<String, Value> = BTreeMap::new();
@@ -56,8 +67,8 @@ pub fn render_sarif(report: &CiCheckReport) -> String {
             json!({
                 "id": f.rule_id,
                 "name": f.rule_id,
-                "shortDescription": { "text": f.title },
-                "help": { "text": f.remediation },
+                "shortDescription": { "text": sarif_rule_short_description(&f.rule_id, &f.engine) },
+                "help": { "text": format!("See Cage rule {} ({}) remediation in each finding message.", f.rule_id, f.engine) },
                 "defaultConfiguration": { "level": level },
                 "properties": { "tags": ["security", "cage", f.engine] }
             })
@@ -155,7 +166,7 @@ pub fn render_github_annotations(report: &CiCheckReport) -> String {
             meta.push(format!("file={}", escape_gh_property(fp)));
         }
         if let Some(ln) = f.line {
-            meta.push(format!("line={ln}"));
+            meta.push(format!("line={}", ln.max(1)));
         }
         let header = if meta.is_empty() {
             format!("::{level}::")

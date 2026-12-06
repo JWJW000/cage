@@ -1,6 +1,6 @@
 use super::git::{
-    acquire_repo_lock, build_working_tree_sha, check_oversized_dirty_files, count_dirty_files,
-    git_branch_and_head, parse_diff_tree_raw_non_gitlink_paths, parse_ls_tree_non_gitlink_paths,
+    acquire_repo_lock, build_working_tree_sha, count_dirty_files, git_branch_and_head,
+    parse_diff_tree_raw_non_gitlink_paths, parse_ls_tree_non_gitlink_paths,
     prune_empty_parent_dirs, resolve_git_root, run_git_restore_worktree, safe_git_cmd,
     validate_checkpoint_id, validate_relative_file_path,
 };
@@ -37,7 +37,6 @@ fn create_checkpoint_locked(
     dedup_if_unchanged: bool,
 ) -> Result<CheckpointCreateResult> {
     let root_str = root.display().to_string();
-    check_oversized_dirty_files(root)?;
 
     let seq = CHECKPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
     let now = Utc::now();
@@ -237,7 +236,6 @@ pub fn diff_checkpoint(repo_path: &str, checkpoint_id: &str) -> Result<Checkpoin
 }
 
 fn changed_files_against_tree(root: &Path, tree_sha: &str) -> Result<(String, Vec<String>)> {
-    check_oversized_dirty_files(root)?;
     let has_head = safe_git_cmd(root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output()
@@ -424,12 +422,12 @@ pub fn restore_checkpoint(
         });
     }
 
-    // Fail-closed: create automatic safety checkpoint BEFORE touching any file on disk (while holding repo lock)
+    // Fail-closed: create dedicated non-auto safety checkpoint BEFORE touching any file on disk
     let safety_ckpt = create_checkpoint_locked(
         &root,
         Some(&format!("pre-restore:{clean_id}")),
         Some("cage"),
-        true,
+        false,
     )
     .map_err(|e| CageError::Command(format!("创建回滚前安全快照失败，已中止回滚：{e}")))?;
     let safety_id = Some(safety_ckpt.checkpoint.id);

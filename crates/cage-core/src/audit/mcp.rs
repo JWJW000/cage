@@ -71,12 +71,17 @@ pub fn discover_and_audit_mcp_in(
                     {
                         continue;
                     }
-                    let cmd = cfg
+                    let cmd_opt = cfg
                         .get("command")
                         .and_then(|v| v.as_str())
-                        .or_else(|| cfg.get("url").and_then(|v| v.as_str()))
-                        .or_else(|| cfg.get("http_url").and_then(|v| v.as_str()))
-                        .unwrap_or("unknown");
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let url_opt = cfg
+                        .get("url")
+                        .or_else(|| cfg.get("http_url"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
                     let args: Vec<String> = cfg
                         .get("args")
                         .and_then(|v| v.as_array())
@@ -86,27 +91,29 @@ pub fn discover_and_audit_mcp_in(
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let transport = if cfg.get("url").is_some() || cfg.get("http_url").is_some() {
+                    let transport = if url_opt.is_some() {
                         "http/sse"
                     } else {
                         "stdio"
                     };
                     let mut risk_flags = Vec::new();
-                    let full_cmd = if args.is_empty() {
-                        cmd.to_string()
+                    let primary = cmd_opt.or(url_opt).unwrap_or("unknown");
+                    let full_cmd = if cmd_opt.is_some() && !args.is_empty() {
+                        format!("{primary} {}", args.join(" "))
                     } else {
-                        format!("{cmd} {}", args.join(" "))
+                        primary.to_string()
                     };
-                    let env_json: Option<serde_json::Map<String, Value>> = cfg
-                        .get("env")
-                        .and_then(|e| e.as_table())
-                        .map(|tbl| {
-                            tbl.iter()
-                                .filter_map(|(k, v)| {
-                                    v.as_str().map(|s| (k.clone(), Value::String(s.to_string())))
-                                })
-                                .collect()
-                        });
+                    let mut merged_env = serde_json::Map::new();
+                    for tbl_key in ["env", "http_headers", "headers"] {
+                        if let Some(tbl) = cfg.get(tbl_key).and_then(|e| e.as_table()) {
+                            for (k, v) in tbl {
+                                if let Some(s) = v.as_str() {
+                                    merged_env.insert(k.clone(), Value::String(s.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    let env_json = (!merged_env.is_empty()).then_some(merged_env);
                     evaluate_mcp_risks(
                         "Codex CLI",
                         name,
@@ -116,11 +123,22 @@ pub fn discover_and_audit_mcp_in(
                         &mut risk_flags,
                         findings,
                     );
+                    if let (Some(_), Some(u)) = (cmd_opt, url_opt) {
+                        evaluate_mcp_risks(
+                            "Codex CLI",
+                            name,
+                            u,
+                            &[],
+                            None,
+                            &mut risk_flags,
+                            findings,
+                        );
+                    }
                     servers.push(McpServerInfo {
                         source: "Codex CLI".into(),
                         name: name.clone(),
                         transport: transport.into(),
-                        command_or_url: redact_secrets_in_text(&full_cmd),
+                        command_or_url: redact_secrets_in_text(url_opt.unwrap_or(&full_cmd)),
                         risk_flags,
                     });
                 }
@@ -363,18 +381,33 @@ fn evaluate_mcp_risks(
         });
     }
 
-    let broad_root = args.iter().any(|a| {
-        let raw = a.trim();
-        let t = if raw == "/" {
+    let is_broad_path = |raw_arg: &str| -> bool {
+        let mut s = raw_arg.trim();
+        if s.is_empty() {
+            return false;
+        }
+        while let Some(stripped) = s.strip_suffix("/.") {
+            s = stripped;
+        }
+        let t = if s.chars().all(|c| c == '/') {
             "/"
         } else {
-            raw.trim_end_matches('/')
+            s.trim_end_matches('/')
         };
         t == "/"
             || t == "~"
             || t == "$HOME"
             || t == "${HOME}"
-            || (t.starts_with("/Users/") && t.matches('/').count() <= 2)
+            || ((t.starts_with("/Users/") || t.starts_with("/home/")) && t.matches('/').count() <= 2)
+    };
+    let broad_root = args.iter().any(|a| {
+        if is_broad_path(a) {
+            return true;
+        }
+        a.starts_with('-')
+            && a.split_once('=')
+                .map(|(_, val)| is_broad_path(val))
+                .unwrap_or(false)
     });
     if broad_root {
         risk_flags.push("全盘读写".into());
@@ -389,7 +422,9 @@ fn evaluate_mcp_risks(
         });
     }
 
-    if lower_cmd.starts_with("http://") && !crate::skills_guard::is_strict_local_mcp_url(&lower_cmd)
+    let trimmed_lower_cmd = lower_cmd.trim();
+    if trimmed_lower_cmd.starts_with("http://")
+        && !crate::skills_guard::is_strict_local_mcp_url(trimmed_lower_cmd)
     {
         risk_flags.push("明文 HTTP".into());
         findings.push(AuditFinding {

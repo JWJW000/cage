@@ -20,6 +20,7 @@ pub use hook_eval::{
     evaluate_claude_hook_payload, evaluate_hook_payload_with_event,
     evaluate_hook_payload_with_options, evaluate_permission_request_hook,
 };
+pub(crate) use install::uninstall_agent_hook_in;
 pub use install::{
     claude_hook_status, install_agent_hook, install_cage_cli_to_path, install_cage_cli_to_path_in,
     install_claude_hook, list_agent_hooks, resolve_cage_cli_bin, resolve_cage_cli_bin_in,

@@ -217,10 +217,15 @@ pub(super) fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
     {
         return None;
     }
-    let dir = if start.is_file() {
-        start.parent()?
+    let resolved = if start.is_absolute() {
+        start.to_path_buf()
     } else {
-        start
+        std::env::current_dir().ok()?.join(start)
+    };
+    let dir = if resolved.is_file() {
+        resolved.parent()?
+    } else {
+        resolved.as_path()
     };
     dir.ancestors()
         .find(|p| p.join(".git").exists())
@@ -251,27 +256,35 @@ pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
     })?;
     validate_gitignore_repo_dir(&p, &repo_dir)?;
 
+    let abs_p = if p.is_absolute() {
+        p.clone()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(&p))
+            .unwrap_or_else(|_| p.clone())
+    };
     let gitignore = repo_dir.join(".gitignore");
     let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
-    let target_rel = p
+    let target_rel = abs_p
         .strip_prefix(&repo_dir)
         .ok()
         .map(|r| r.to_string_lossy().replace('\\', "/"));
-    let target_fname = p
+    let target_fname = abs_p
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(".env");
+    let target_lower = target_fname.to_ascii_lowercase();
     let target_ignored = target_rel
         .as_deref()
-        .filter(|r| !r.is_empty() && target_fname.starts_with(".env"))
+        .filter(|r| !r.is_empty() && (target_lower == ".env" || target_lower.starts_with(".env.")))
         .map(|r| is_path_gitignored(&existing, r, target_fname))
         .unwrap_or(true);
     let has_exact_env = is_path_gitignored(&existing, ".env", ".env")
         && is_path_gitignored(&existing, "sub/.env", ".env")
-        && (target_fname != ".env" || target_ignored);
+        && (target_lower != ".env" || target_ignored || existing.lines().any(|l| l.trim() == ".env"));
     let has_env_wildcard = is_path_gitignored(&existing, ".env.local", ".env.local")
         && is_path_gitignored(&existing, "sub/.env.local", ".env.local")
-        && (target_fname == ".env" || target_ignored);
+        && (target_lower == ".env" || target_ignored || existing.lines().any(|l| l.trim() == ".env.*"));
     let has_example_negation = existing
         .lines()
         .any(|l| matches!(l.trim(), "!.env.example" | "!/.env.example"));
@@ -306,13 +319,21 @@ pub fn fix_gitignore_keys(target: &str) -> Result<String> {
     })?;
     validate_gitignore_repo_dir(&p, &repo_dir)?;
 
+    let abs_p = if p.is_absolute() {
+        p.clone()
+    } else {
+        std::env::current_dir()
+            .map(|d| d.join(&p))
+            .unwrap_or_else(|_| p.clone())
+    };
     let gitignore = repo_dir.join(".gitignore");
     let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
-    let target_rel = p
+    let target_rel = abs_p
         .strip_prefix(&repo_dir)
         .ok()
         .map(|r| r.to_string_lossy().replace('\\', "/"));
-    let target_fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let target_fname = abs_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let target_lower = target_fname.to_ascii_lowercase();
     let target_ignored = target_rel
         .as_deref()
         .filter(|r| !r.is_empty() && !target_fname.is_empty())
@@ -320,10 +341,14 @@ pub fn fix_gitignore_keys(target: &str) -> Result<String> {
         .unwrap_or(true);
     let has_pem = is_path_gitignored(&existing, "a.pem", "a.pem")
         && is_path_gitignored(&existing, "sub/a.pem", "a.pem")
-        && (!target_fname.to_ascii_lowercase().ends_with(".pem") || target_ignored);
+        && (!target_lower.ends_with(".pem")
+            || target_ignored
+            || existing.lines().any(|l| l.trim() == "*.pem"));
     let has_key = is_path_gitignored(&existing, "a.key", "a.key")
         && is_path_gitignored(&existing, "sub/a.key", "a.key")
-        && (!target_fname.to_ascii_lowercase().ends_with(".key") || target_ignored);
+        && (!target_lower.ends_with(".key")
+            || target_ignored
+            || existing.lines().any(|l| l.trim() == "*.key"));
     if has_pem && has_key {
         return Ok(format!("Key patterns already ignored in {}", gitignore.display()));
     }

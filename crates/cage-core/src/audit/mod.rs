@@ -16,7 +16,7 @@ pub use runtime::classify_ai_process;
 #[cfg(test)]
 pub(crate) use runtime::detect_telemetry_host;
 
-use runtime::{inspect_docker, inspect_live_ai_processes};
+use runtime::{audit_static_telemetry_configs, inspect_docker, inspect_live_ai_processes};
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -193,6 +193,7 @@ pub(crate) fn run_audit_fs_part(
     let mut findings = Vec::new();
     if let Some(home) = home_ref {
         audit_sensitive_dotfiles(home, &mut findings);
+        audit_static_telemetry_configs(home, &mut findings);
     }
     for dir in &unique_cwds {
         audit_workspace_files(dir, &mut findings);
@@ -305,12 +306,13 @@ pub(super) fn run_command_bounded_timeout(
     timeout: Duration,
     max_bytes: usize,
 ) -> std::io::Result<(bool, Vec<u8>, Vec<u8>)> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+        .stderr(Stdio::piped());
+    crate::system::set_new_process_group(&mut cmd);
+    let mut child = cmd.spawn()?;
 
     let out_pipe = child.stdout.take();
     let err_pipe = child.stderr.take();
@@ -341,8 +343,7 @@ pub(super) fn run_command_bounded_timeout(
             Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    crate::system::terminate_child_process_group(&mut child);
                     break;
                 }
                 let poll_ms = if now.saturating_duration_since(started) < Duration::from_millis(30) {
@@ -353,8 +354,7 @@ pub(super) fn run_command_bounded_timeout(
                 thread::sleep(Duration::from_millis(poll_ms));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                crate::system::terminate_child_process_group(&mut child);
                 break;
             }
         }

@@ -108,9 +108,29 @@ pub(super) fn parse_fail_on(raw: &str) -> Result<(String, u8)> {
 
 pub(super) fn normalize_rel_uri(root: &Path, raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
-    let root_s = root.display().to_string().replace('\\', "/");
-    let stripped = trimmed
-        .strip_prefix(&format!("{}/", root_s.trim_end_matches('/')))
-        .unwrap_or(&trimmed);
-    stripped.trim_start_matches("./").to_string()
+    let mut candidates = vec![root.display().to_string().replace('\\', "/")];
+    if let Ok(canon_root) = std::fs::canonicalize(root) {
+        let cs = canon_root.display().to_string().replace('\\', "/");
+        if !candidates.contains(&cs) {
+            candidates.push(cs);
+        }
+    }
+    let mut raw_variants = vec![trimmed.clone()];
+    if trimmed.starts_with('/') {
+        if let Ok(canon_raw) = std::fs::canonicalize(&trimmed) {
+            let cs = canon_raw.display().to_string().replace('\\', "/");
+            if !raw_variants.contains(&cs) {
+                raw_variants.push(cs);
+            }
+        }
+    }
+    for rv in &raw_variants {
+        for r in &candidates {
+            let prefix = format!("{}/", r.trim_end_matches('/'));
+            if let Some(stripped) = rv.strip_prefix(&prefix) {
+                return stripped.trim_start_matches("./").to_string();
+            }
+        }
+    }
+    trimmed.trim_start_matches("./").to_string()
 }

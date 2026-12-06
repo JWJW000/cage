@@ -61,29 +61,6 @@ pub(super) fn inspect_live_ai_processes(
 
     for m in matched {
         let endpoints = established.get(&m.pid).cloned().unwrap_or_default();
-        let mut telemetry_flags = Vec::new();
-
-        for ep in &endpoints {
-            if let Some(vendor) = detect_telemetry_host(ep) {
-                let tag = format!("{vendor} · {ep}");
-                if !telemetry_flags.contains(&tag) {
-                    telemetry_flags.push(tag);
-                }
-            }
-        }
-
-        if !telemetry_flags.is_empty() {
-            findings.push(AuditFinding {
-                id: "AUD-TEL-01".into(),
-                category: "遥测外联".into(),
-                severity: Severity::Medium,
-                title: format!("AI 进程「{}」存在第三方遥测连接", m.name),
-                target: telemetry_flags.join(", "),
-                detail: "检测到活跃的第三方分析/遥测上报连接。".into(),
-                remediation: "检查该工具隐私设置或配置环境变量 DO_NOT_TRACK=1 关闭遥测。".into(),
-            });
-        }
-
         ai_procs.push(LiveAiProcess {
             pid: m.pid,
             name: m.name,
@@ -91,20 +68,18 @@ pub(super) fn inspect_live_ai_processes(
             memory_bytes: m.memory_bytes,
             is_orphan: m.is_orphan,
             outbound_endpoints: endpoints,
-            telemetry_flags,
+            telemetry_flags: Vec::new(),
         });
     }
 
     ai_procs.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
     if let Some(h) = home {
-        audit_agent_telemetry_configs(&ai_procs, h, findings);
+        audit_active_claude_telemetry(&ai_procs, h, findings);
     }
     ai_procs
 }
 
-/// Deterministic zero-DNS telemetry exposure audit: inspects agent config files and env flags
-/// for active third-party analytics/telemetry reporting (PostHog/Sentry/Statsig/Datadog).
-fn audit_agent_telemetry_configs(
+fn audit_active_claude_telemetry(
     ai_procs: &[LiveAiProcess],
     home: &Path,
     findings: &mut Vec<AuditFinding>,
@@ -130,8 +105,13 @@ fn audit_agent_telemetry_configs(
             });
         }
     }
+}
 
-    // 2. Scan agent configs for explicit third-party telemetry endpoints (Sentry / PostHog / Datadog / Mixpanel)
+/// Deterministic zero-DNS static telemetry audit: scans agent config files for explicit
+/// third-party analytics/telemetry endpoints (PostHog/Sentry/Statsig/Datadog) regardless of
+/// whether any AI process is currently running.
+pub(super) fn audit_static_telemetry_configs(home: &Path, findings: &mut Vec<AuditFinding>) {
+    const MAX_TEL_CFG_BYTES: u64 = 256 * 1024;
     let cfg_candidates = [
         ("Claude Code", home.join(".claude").join("settings.json")),
         ("Codex CLI", home.join(".codex").join("config.toml")),

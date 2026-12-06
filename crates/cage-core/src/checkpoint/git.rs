@@ -47,31 +47,9 @@ impl Drop for TempIndexGuard {
     }
 }
 
-pub(super) use crate::system::safe_git_cmd;
-
-fn collect_local_git_filter_keys(root: &Path) -> Vec<String> {
-    let Ok(out) = safe_git_cmd(root)
-        .args([
-            "config",
-            "--local",
-            "--name-only",
-            "--get-regexp",
-            r"^filter\..*\.(clean|smudge|process)$",
-        ])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|k| !k.is_empty() && !k.contains('='))
-        .map(|k| format!("{k}="))
-        .collect()
-}
+pub(super) use crate::system::{
+    collect_git_filter_disable_args, safe_git_cmd, safe_git_worktree_cmd,
+};
 
 fn safe_git_cmd_with_filters(root: &Path, disabled_filters: &[String]) -> Command {
     let mut cmd = safe_git_cmd(root);
@@ -79,11 +57,6 @@ fn safe_git_cmd_with_filters(root: &Path, disabled_filters: &[String]) -> Comman
         cmd.args(["-c", kv]);
     }
     cmd
-}
-
-fn safe_git_worktree_cmd(root: &Path) -> Command {
-    let filters = collect_local_git_filter_keys(root);
-    safe_git_cmd_with_filters(root, &filters)
 }
 
 pub(super) fn resolve_git_root(path: &str) -> Result<PathBuf> {
@@ -264,34 +237,11 @@ pub(super) fn git_branch_and_head(root: &Path) -> (String, String) {
     (branch, head_sha)
 }
 
-pub(super) fn check_oversized_dirty_files(root: &Path) -> Result<()> {
-    let out = safe_git_worktree_cmd(root)
-        .args(["ls-files", "--others", "--modified", "--exclude-standard", "-z"])
-        .output()?;
-    if !out.status.success() {
-        return Ok(());
-    }
-    for entry in out.stdout.split(|b| *b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let rel = String::from_utf8_lossy(entry);
-        let full = root.join(rel.as_ref());
-        if let Ok(meta) = fs::symlink_metadata(&full) {
-            if meta.is_file() && meta.len() > MAX_SNAPSHOT_FILE_BYTES {
-                let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                return Err(CageError::SafetyBlocked(format!(
-                    "拒绝快照超大文件 `{rel}` · {mb:.1} MB · 请先将其加入 .gitignore 再创建快照"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) fn count_dirty_files(root: &Path) -> usize {
-    safe_git_worktree_cmd(root)
-        .args(["status", "--porcelain=v1", "-z"])
+    let Ok(mut cmd) = safe_git_worktree_cmd(root) else {
+        return 0;
+    };
+    cmd.args(["status", "--porcelain=v1", "-z"])
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -410,7 +360,7 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
         HashSet::new()
     };
 
-    let disabled_filters = collect_local_git_filter_keys(root);
+    let disabled_filters = collect_git_filter_disable_args(root)?;
 
     let cand_out = safe_git_cmd_with_filters(root, &disabled_filters)
         .env("GIT_INDEX_FILE", idx_path)
@@ -451,6 +401,12 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
                 }
             }
             Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+                if meta.file_type().is_file() && meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+                    let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                    return Err(CageError::SafetyBlocked(format!(
+                        "拒绝快照超大文件 `{path}` · {mb:.1} MB · 请先将其加入 .gitignore 再创建快照"
+                    )));
+                }
                 to_add.push(path);
             }
             Ok(_) => {
@@ -543,7 +499,7 @@ pub(super) fn run_git_restore_worktree(root: &Path, commit_sha: &str, paths: &[S
     if paths.is_empty() {
         return Ok(());
     }
-    let mut child = safe_git_worktree_cmd(root)
+    let mut child = safe_git_worktree_cmd(root)?
         .args([
             "--literal-pathspecs",
             "restore",

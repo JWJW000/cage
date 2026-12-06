@@ -162,17 +162,77 @@ pub(super) fn extract_npm_package_from_path(real_path: &Path, home: &Path) -> Op
     Some((bin_npm, pkg))
 }
 
+fn is_protected_runtime_brew_formula(formula: &str) -> bool {
+    let base = formula
+        .split('@')
+        .next()
+        .unwrap_or(formula)
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "node"
+            | "python"
+            | "ruby"
+            | "perl"
+            | "go"
+            | "rust"
+            | "bun"
+            | "deno"
+            | "uv"
+            | "pipx"
+            | "npm"
+            | "pnpm"
+            | "yarn"
+            | "openjdk"
+            | "php"
+            | "lua"
+            | "git"
+    )
+}
+
 pub(super) fn extract_brew_formula_from_path(real_path: &Path) -> Option<String> {
     let s = real_path.to_string_lossy();
     let rest = s
         .strip_prefix("/opt/homebrew/Cellar/")
         .or_else(|| s.strip_prefix("/usr/local/Cellar/"))
         .or_else(|| s.strip_prefix("/home/linuxbrew/.linuxbrew/Cellar/"))?;
-    let formula = rest.split('/').next()?;
-    if !is_valid_brew_formula(formula) {
+    let parts: Vec<&str> = rest.split('/').collect();
+    // Require direct Cellar/<formula>/<ver>/bin/<bin> layout (never Cellar/node/.../node_modules/... or Frameworks/libexec)
+    if parts.len() != 4 || parts[2] != "bin" || parts[1].is_empty() || parts[3].is_empty() {
+        return None;
+    }
+    let formula = parts[0];
+    if !is_valid_brew_formula(formula) || is_protected_runtime_brew_formula(formula) {
         return None;
     }
     Some(formula.to_string())
+}
+
+fn run_pkg_uninstall_cmd(cmd: &mut Command, timeout: std::time::Duration) -> bool {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    crate::system::clear_proxy_env(cmd);
+    crate::system::set_new_process_group(cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + timeout;
+    let mut poll_ms = 5u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(50);
+            }
+            _ => {
+                crate::system::terminate_child_process_group(&mut child);
+                return false;
+            }
+        }
+    }
 }
 
 fn paths_equal_platform(a: &Path, b: &Path) -> bool {
@@ -358,7 +418,14 @@ pub(super) fn build_agent_uninstall_plan_in(
         }
 
         for app in find_all_app_bundles_in(app_dirs, spec.app_names) {
-            let sz = mcp::path_size_bytes(&app);
+            let is_sym = fs::symlink_metadata(&app)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            let sz = if is_sym {
+                0
+            } else {
+                mcp::path_size_bytes(&app)
+            };
             program_items.push(UninstallActionItem {
                 kind: "app_bundle".into(),
                 label: app
@@ -368,7 +435,7 @@ pub(super) fn build_agent_uninstall_plan_in(
                 path: app.display().to_string(),
                 size_bytes: sz,
                 is_program: true,
-                is_symlink: false,
+                is_symlink: is_sym,
                 command_preview: None,
             });
         }
@@ -603,7 +670,7 @@ pub(super) fn execute_agent_uninstall_in(
             "guard_hook" => {
                 if let Some(spec) = AGENT_SPECS.iter().find(|s| s.id == plan.agent_id) {
                     if let Some(hid) = spec.hook_agent_id {
-                        match guard::uninstall_agent_hook(hid, false) {
+                        match guard::uninstall_agent_hook_in(home, hid, false) {
                             Ok(_) => removed.push(item.label.clone()),
                             Err(e) => failed.push(format!("{}: {e}", item.label)),
                         }
@@ -619,7 +686,6 @@ pub(super) fn execute_agent_uninstall_in(
                         .file_name()
                         .and_then(|s| s.to_str())
                         .is_some_and(|n| n.eq_ignore_ascii_case(".pnpm-global"));
-                    let use_explicit_prefix = !npm_bin.is_file();
                     let cmd_bin = if npm_bin.is_file() {
                         npm_bin
                     } else if is_pnpm_prefix && Path::new("/opt/homebrew/bin/pnpm").is_file() {
@@ -639,13 +705,12 @@ pub(super) fn execute_agent_uninstall_in(
                         .and_then(|s| s.to_str())
                         .is_some_and(|n| n.eq_ignore_ascii_case("pnpm"));
                     if is_pnpm_bin {
-                        cmd.args(["remove", "-g", "--", &pkg]);
-                    } else if use_explicit_prefix {
-                        cmd.args(["uninstall", "-g", "--prefix"])
+                        cmd.env("PNPM_HOME", &prefix)
+                            .args(["remove", "-g", "--ignore-scripts", "--", &pkg]);
+                    } else {
+                        cmd.args(["uninstall", "-g", "--ignore-scripts", "--prefix"])
                             .arg(&prefix)
                             .args(["--", &pkg]);
-                    } else {
-                        cmd.args(["uninstall", "-g", "--", &pkg]);
                     }
                     if let Some(bin_dir) = cmd_bin.parent().filter(|d| !d.as_os_str().is_empty()) {
                         let existing_path = std::env::var_os("PATH").unwrap_or_default();
@@ -655,7 +720,7 @@ pub(super) fn execute_agent_uninstall_in(
                             cmd.env("PATH", joined);
                         }
                     }
-                    let ok = cmd.status().map(|s| s.success()).unwrap_or(false);
+                    let ok = run_pkg_uninstall_cmd(&mut cmd, std::time::Duration::from_secs(60));
                     if ok {
                         removed.push(format!("npm uninstall -g {pkg}"));
                     } else {
@@ -676,11 +741,9 @@ pub(super) fn execute_agent_uninstall_in(
                     } else {
                         "brew"
                     };
-                    let ok = Command::new(brew_bin)
-                        .args(["uninstall", "--", &formula])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
+                    let mut cmd = Command::new(brew_bin);
+                    cmd.args(["uninstall", "--", &formula]);
+                    let ok = run_pkg_uninstall_cmd(&mut cmd, std::time::Duration::from_secs(90));
                     if ok {
                         removed.push(format!("brew uninstall {formula}"));
                     } else {

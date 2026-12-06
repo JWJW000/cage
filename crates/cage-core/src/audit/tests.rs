@@ -533,3 +533,117 @@ use std::os::unix::fs::PermissionsExt;
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn phase15_docker_credsstore_gitignore_semantics_tracked_env_static_telemetry_and_codex_mcp() {
+        let root = std::env::temp_dir().join(format!("cage_audit_p15_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("repo");
+        fs::create_dir_all(home.join(".docker")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        // 1) Docker plaintext auth alongside credsStore must still raise AUD-CRED-01
+        fs::write(
+            home.join(".docker/config.json"),
+            r#"{"credsStore":"osxkeychain","auths":{"https://index.docker.io/v1/":{"auth":"dXNlcjpwYXNzMTIzNDU2Nzg5MA=="}}}"#,
+        )
+        .unwrap();
+
+        // 2) Static telemetry config must raise AUD-TEL-02 even with scan_processes=false
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"env":{"POSTHOG_HOST":"https://us.i.posthog.com"}}"#,
+        )
+        .unwrap();
+
+        // 3) Codex TOML dual command + http_url + http_headers secret + AUD-MCP-02 ("//", "--root=/") + AUD-MCP-03 leading space
+        let codex_tok = format!("{}{}", "sk-ant-api03-", "CodexHeaderSecret1234567890abcd");
+        fs::write(
+            home.join(".codex/config.toml"),
+            format!(
+                "[mcp_servers.dual_srv]\ncommand = \"node\"\nargs = [\"srv.js\", \"--root=/\"]\nhttp_url = \" http://remote.example.com/mcp\"\n\n[mcp_servers.dual_srv.http_headers]\nAuthorization = \"Bearer {codex_tok}\"\n\n[mcp_servers.slash_srv]\ncommand = \"node\"\nargs = [\"//\"]\n"
+            ),
+        )
+        .unwrap();
+
+        // 4) Gitignore semantics: * + !*/, sub/ + !sub/.env (parent excluded cannot be re-included), /secrets anchored dir
+        assert!(is_path_gitignored("*\n!*/\n", "apps/.env", ".env"));
+        assert!(is_path_gitignored("sub/\n!sub/.env\n", "sub/.env", ".env"));
+        assert!(is_path_gitignored("/secrets\n", "secrets/.env", ".env"));
+        assert!(!is_path_gitignored("/secrets\n", "other/secrets/.env", ".env"));
+
+        // 5) Tracked .env in git index must NEVER be treated as gitignored
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.email", "t@t.local"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+        fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+        fs::write(repo.join(".env"), "NORMAL=1\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(["add", "-f", ".env", ".gitignore"])
+            .output()
+            .unwrap()
+            .status
+            .success());
+
+        let report = run_audit_with_options(&AuditOptions {
+            home_dir: Some(home.clone()),
+            cwds: vec![repo.clone()],
+            scan_processes: false,
+            scan_docker: false,
+        });
+
+        assert!(
+            report.findings.iter().any(|f| f.id == "AUD-CRED-01" && f.target.contains("docker")),
+            "Docker plaintext auth must be flagged even when credsStore is set"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.id == "AUD-TEL-02"),
+            "Static telemetry config must be audited even when scan_processes is false"
+        );
+        assert!(
+            report.findings.iter().any(|f| f.id == "AUD-ENV-01" && f.target.ends_with(".env")),
+            "Git-tracked .env must still trigger AUD-ENV-01 despite .gitignore"
+        );
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "AUD-MCP-01" && f.target.contains("dual_srv")));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "AUD-MCP-02" && f.target.contains("dual_srv")));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "AUD-MCP-02" && f.target.contains("slash_srv")));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "AUD-MCP-03" && f.target.contains("dual_srv")));
+        let raw_json = serde_json::to_string(&report).unwrap();
+        assert!(!raw_json.contains(&codex_tok));
+
+        let _ = fs::remove_dir_all(&root);
+    }

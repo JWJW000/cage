@@ -511,6 +511,7 @@ class TestTier5W4Adversarial(IsolatedE2ETestCase):
             text=True,
         )
         self.assertEqual(core_res.returncode, 0, core_res.stderr)
+        self.assertIn("1 passed", core_res.stdout)
 
         tauri_res = subprocess.run(
             [
@@ -526,6 +527,7 @@ class TestTier5W4Adversarial(IsolatedE2ETestCase):
             text=True,
         )
         self.assertEqual(tauri_res.returncode, 0, tauri_res.stderr)
+        self.assertIn("1 passed", tauri_res.stdout)
 
     # ------------------------------------------------------------------
     # W4-09 (BUG-04): ?demo=1 Guard Simulator blocks DB URI & PGPASSWORD

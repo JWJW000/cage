@@ -228,7 +228,7 @@ class TestTier4WorkstationScenarios(IsolatedE2ETestCase):
         self.assertFalse(is_pid_alive(pid1))
         self.assertTrue(is_pid_alive(pid2), "Targeted cleanup must not kill unselected orphan")
 
-        bulk = self.cage(["orphans", "cleanup", "--json"])
+        bulk = self.cage(["orphans", "cleanup", "--pid", str(pid2), "--json"])
         self.assertEqual(bulk.returncode, 0)
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and is_pid_alive(pid2):

@@ -24,7 +24,20 @@ def _collect_ui_copy_violations() -> list:
     """Scan frontend TSX/demoData and Rust user-facing UI strings against clean-ui-copy.md."""
     violations = []
     src_dir = REPO_ROOT / "apps" / "desktop" / "src"
-    tsx_files = sorted(src_dir.rglob("*.tsx")) + sorted((src_dir / "hooks").glob("*.ts"))
+    extra_ts = [
+        p
+        for p in (
+            src_dir / "lib" / "commandPaletteItems.ts",
+            src_dir / "utils.ts",
+            src_dir / "components" / "llm" / "llmMeta.ts",
+        )
+        if p.is_file()
+    ]
+    tsx_files = (
+        sorted(src_dir.rglob("*.tsx"))
+        + sorted((src_dir / "hooks").rglob("*.ts"))
+        + extra_ts
+    )
 
     banned_tokens = (
         "0600",

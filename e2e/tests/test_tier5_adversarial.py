@@ -288,12 +288,36 @@ for line in sys.stdin:
 
         audit_home = self.cage(["audit", "--json"])
         self.assertEqual(audit_home.returncode, 0, audit_home.stderr)
-        cred_targets = [f["target"] for f in audit_home.json()["findings"] if f["id"] == "AUD-CRED-01"]
-        self.assertFalse(any(".kube" in t for t in cred_targets), f"Symlink flagged: {cred_targets}")
+        perm_and_cred_targets = [
+            f["target"]
+            for f in audit_home.json()["findings"]
+            if f["id"] in ("AUD-CRED-01", "AUD-PERM-01")
+        ]
+        self.assertFalse(
+            any(".kube" in t for t in perm_and_cred_targets),
+            f"Symlink flagged: {perm_and_cred_targets}",
+        )
 
-        fix_res = self.cage(["audit", "--fix", str(sym_kube), "--json"])
-        self.assertNotEqual(fix_res.returncode, 0, f"Expected refusal on symlink chmod: {fix_res.stdout}")
+        fix_res = self.cage(["audit", "--fix", "--json"])
+        self.assertEqual(fix_res.returncode, 0, f"audit --fix failed: {fix_res.stderr}")
         self.assertEqual(victim.stat().st_mode & 0o777, 0o644)
+
+        chmod_unit = subprocess.run(
+            [
+                "cargo",
+                "test",
+                "-p",
+                "cage-core",
+                "--lib",
+                "fix_gitignore_and_chmod_reject_symlink_targets_and_ancestors_and_docker_rejects_flags",
+            ],
+            cwd=str(REPO_ROOT),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.assertEqual(chmod_unit.returncode, 0, chmod_unit.stderr)
+        self.assertIn("1 passed", chmod_unit.stdout)
 
     # ------------------------------------------------------------------
     # Gap 7: Export >12 sessions & optional cache pricing defaults
@@ -357,6 +381,7 @@ for line in sys.stdin:
             text=True,
         )
         self.assertEqual(res.returncode, 0, f"Gap 8 unit verification failed:\n{res.stdout}\n{res.stderr}")
+        self.assertIn("1 passed", res.stdout)
 
     # ------------------------------------------------------------------
     # Gap 9: CAGE-004 exfiltration targets & POSIX unquoted backslash escapes

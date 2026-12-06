@@ -16,7 +16,7 @@ import termios
 import time
 
 from e2e.lib.browser import PreviewBrowserSession
-from e2e.lib.env import IsolatedE2ETestCase, REPO_ROOT, resolve_cage_bin
+from e2e.lib.env import IsolatedE2ETestCase, REPO_ROOT, clean_env, resolve_cage_bin
 from e2e.lib.fixtures import commit_git_repo
 from e2e.tests.test_tier1_r4_r5_packaging_ui_copy import _collect_ui_copy_violations
 
@@ -67,8 +67,7 @@ def _run_tui_pty_sized(
     try:
         winsize = struct.pack("HHHH", rows, cols, 0, 0)
         fcntl.ioctl(slave, termios.TIOCSWINSZ, winsize)
-        env = os.environ.copy()
-        env["HOME"] = str(home)
+        env = clean_env(home)
         env["TERM"] = "xterm-256color"
         env["COLUMNS"] = str(cols)
         env["LINES"] = str(rows)
@@ -177,8 +176,7 @@ class TestTier1W7Features(IsolatedE2ETestCase):
 
     def test_t1_w7_02_mcp_serve_17_tools_and_content_length_framing(self):
         cage_bin = resolve_cage_bin()
-        env = os.environ.copy()
-        env["HOME"] = str(self.home)
+        env = clean_env(self.home)
         proc = subprocess.Popen(
             [str(cage_bin), "mcp", "serve"],
             env=env,

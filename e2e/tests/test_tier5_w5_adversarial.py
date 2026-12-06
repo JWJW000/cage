@@ -196,6 +196,7 @@ class TestTier5W5Adversarial(IsolatedE2ETestCase):
             ["guard", "check", "echo 'sandbox_profile=\"workspace\"' > .cage.toml", "--json"],
             cwd=ws,
         )
+        self.assertEqual(tamper.returncode, 2, f"Expected exit 2 for CAGE-009: {tamper.stderr}")
         tamper_data = json.loads(tamper.stdout)
         self.assertEqual(tamper_data["decision"], "block")
         self.assertEqual(tamper_data["rule_id"], "CAGE-009")
@@ -205,6 +206,7 @@ class TestTier5W5Adversarial(IsolatedE2ETestCase):
             ["guard", "check", "forbid-deep-cmd --now", "--json"],
             cwd=deep_dir,
         )
+        self.assertEqual(deep_chk.returncode, 2, f"Expected exit 2 for REPO-POLICY-BLOCK: {deep_chk.stderr}")
         deep_data = json.loads(deep_chk.stdout)
         self.assertEqual(deep_data["decision"], "block")
         self.assertEqual(deep_data["rule_id"], "REPO-POLICY-BLOCK")

@@ -254,8 +254,9 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
         self.assertFalse(marker.exists(), "Commit message must never execute shell metacharacters")
 
         for bad_ref in ("-evil", "--exec=id", "HEAD..main", "bad ref"):
-            d_res = self.cage(["worktrees", "diff", str(wt), "--base", bad_ref, "--json"])
+            d_res = self.cage(["worktrees", "diff", str(wt), f"--base={bad_ref}", "--json"])
             self.assertNotEqual(d_res.returncode, 0, f"diff must reject invalid base_ref '{bad_ref}'")
+            self.assertNotIn("unexpected argument", d_res.stderr)
 
     def test_t2_w4_f1_06_sec09_diff_strips_ansi_escapes_and_caps_oversized_binary_files(self):
         repo = self.make_git_workspace("t2_f1_caps")
@@ -285,8 +286,9 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
         repo = self.make_git_workspace("t2_f2_slug")
         commit_git_repo(repo, {"README.md": "init\n"}, "init")
         for bad_branch in ("../evil", "-flag", "bad branch", "feat;id", "foo.lock", "feat//bar", "feat@{0}"):
-            res = self.cage(["worktrees", "create", bad_branch, "--repo", str(repo), "--json"])
+            res = self.cage(["worktrees", "create", "--repo", str(repo), "--json", "--", bad_branch])
             self.assertNotEqual(res.returncode, 0, f"create must reject invalid branch '{bad_branch}'")
+            self.assertNotIn("unexpected argument", res.stderr)
 
     def test_t2_w4_f2_02_sec10_create_refuses_nonempty_target_and_never_overwrites_env(self):
         repo = self.make_git_workspace("t2_f2_nonempty")
@@ -739,18 +741,22 @@ class TestTier2W4BoundariesSecurity(IsolatedE2ETestCase):
 
     def test_t2_w4_f7_04_sec22_guard_and_attention_logs_contain_zero_raw_secrets(self):
         secret = _tok("ghp_", "GUARDLOGSECRETCHECK123456789012")
-        self.cage(
+        r1 = self.cage(
             ["guard", "hook"],
             stdin_text=json.dumps({"tool_name": "Bash", "tool_input": {"command": f"export T={secret}"}}),
         )
-        self.cage(
+        self.assertEqual(r1.returncode, 2, f"Expected DLP block exit 2, got {r1.returncode}: {r1.stderr}")
+        r2 = self.cage(
             ["guard", "hook"],
             stdin_text=json.dumps({"hook_event_name": "PermissionRequest", "cwd": str(self.home), "message": f"Allow {secret}"}),
         )
+        self.assertEqual(r2.returncode, 0, f"Expected PermissionRequest attention ingest exit 0: {r2.stderr}")
         for fname in ("guard-events.jsonl", "attention-events.jsonl"):
             p = self.home / ".config" / "cage" / fname
-            if p.is_file():
-                self.assertNotIn(secret, p.read_text(encoding="utf-8"), f"{fname} leaked raw secret")
+            self.assertTrue(p.is_file(), f"Expected {fname} to be written by guard hook")
+            content = p.read_text(encoding="utf-8")
+            self.assertTrue(content.strip(), f"Expected {fname} to be non-empty")
+            self.assertNotIn(secret, content, f"{fname} leaked raw secret")
 
     def test_t2_w4_f7_05_sec22_clean_ui_copy_zero_violations_and_demo_popover_340x460_no_overflow(self):
         self.assertEqual(_collect_ui_copy_violations(), [])

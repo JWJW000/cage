@@ -255,7 +255,7 @@ class TestTier1W5DesktopAndCli(IsolatedE2ETestCase):
             ["guard", "check", "custom-danger-deploy --prod", "--json"],
             cwd=ws,
         )
-        self.assertIn(chk.returncode, (0, 2))
+        self.assertEqual(chk.returncode, 2, f"Expected exit 2 for blocked command: {chk.stderr}")
         chk_data = json.loads(chk.stdout)
         self.assertEqual(chk_data["decision"], "block")
         self.assertEqual(chk_data["rule_id"], "REPO-POLICY-BLOCK")

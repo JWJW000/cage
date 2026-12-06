@@ -23,18 +23,26 @@ def _run_orphan_scan(case: IsolatedE2ETestCase):
     return res
 
 
-def _run_orphan_cleanup(case: IsolatedE2ETestCase, pid: int = None, dry_run: bool = False):
-    args = ["orphans", "cleanup"]
+def _run_orphan_cleanup(
+    case: IsolatedE2ETestCase,
+    pid: int = None,
+    pids: list = None,
+    dry_run: bool = False,
+):
+    target_pids = list(pids or [])
     if pid is not None:
-        args.extend(["--pid", str(pid)])
+        target_pids.append(pid)
+    args = ["orphans", "cleanup"]
+    for p in target_pids:
+        args.extend(["--pid", str(p)])
     if dry_run:
         args.append("--dry-run")
     args.append("--json")
     res = case.cage(args)
     if res.returncode != 0 and "unrecognized subcommand" in res.stderr:
         alt = ["orphans", "--cleanup"]
-        if pid is not None:
-            alt.extend(["--pid", str(pid)])
+        for p in target_pids:
+            alt.extend(["--pid", str(p)])
         if dry_run:
             alt.append("--dry-run")
         alt.append("--json")
@@ -263,7 +271,7 @@ class TestTier1R1PopoverAttentionOrphans(IsolatedE2ETestCase):
         pid2, _ = self.spawn_orphan(marker="chrome-headless-shell", sleep_secs=90.0)
         self.assertEqual(get_ppid(pid1), 1)
         self.assertEqual(get_ppid(pid2), 1)
-        res = _run_orphan_cleanup(self, pid=None, dry_run=False)
+        res = _run_orphan_cleanup(self, pids=[pid1, pid2], dry_run=False)
         self.assertEqual(res.returncode, 0, f"Bulk orphan cleanup failed: {res.stderr}")
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and (is_pid_alive(pid1) or is_pid_alive(pid2)):

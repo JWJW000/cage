@@ -226,7 +226,7 @@ pub fn apply_claudeignore_diet(
     patterns: &[String],
     dry_run: bool,
 ) -> Result<ClaudeIgnoreApplyResult> {
-    let root = fs::canonicalize(project_path).unwrap_or_else(|_| PathBuf::from(project_path));
+    let root = crate::memory_fix::validate_writable_project_root(project_path)?;
     if !root.is_dir() {
         return Err(CageError::NotFound(format!(
             "项目目录不存在：{}",
@@ -234,6 +234,14 @@ pub fn apply_claudeignore_diet(
         )));
     }
     let ignore_path = root.join(".claudeignore");
+    #[cfg(unix)]
+    let _write_lock = if !dry_run {
+        let hex = crate::trace::fingerprint_text(&ignore_path.display().to_string());
+        let lock_path = std::env::temp_dir().join(format!("cage-claudeignore-{hex}.lock"));
+        Some(crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?)
+    } else {
+        None
+    };
     let mut existing_raw = String::new();
     #[cfg(unix)]
     let mut existing_mode: Option<u32> = None;

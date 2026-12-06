@@ -47,6 +47,7 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
     let entries: Vec<PortEntry> = scanned.iter().map(|(e, _)| e.clone()).collect();
     let mut target_identities: HashMap<u32, (u64, Option<PathBuf>)> = HashMap::new();
     let mut already_gone: HashSet<u32> = HashSet::new();
+    let mut reused_pids: HashSet<u32> = HashSet::new();
 
     for (e, scanned_start) in &scanned {
         let Some(p) = sys.process(Pid::from_u32(e.pid)) else {
@@ -60,6 +61,7 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         let fresh_start = p.start_time();
         match scanned_start {
             Some(orig_start) if fresh_start != *orig_start => {
+                reused_pids.insert(e.pid);
                 already_gone.insert(e.pid);
                 continue;
             }
@@ -109,11 +111,15 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
     }
 
     if dry_run {
-        let pids: Vec<u32> = entries.iter().map(|e| e.pid).collect();
+        let live_targets: Vec<PortEntry> = entries
+            .into_iter()
+            .filter(|e| !already_gone.contains(&e.pid))
+            .collect();
+        let pids: Vec<u32> = live_targets.iter().map(|e| e.pid).collect();
         return Ok(KillResult {
             port,
             dry_run: true,
-            targets: entries,
+            targets: live_targets,
             terminated_pids: vec![],
             signal_used: "DRY-RUN".to_string(),
             message: format!(
@@ -128,7 +134,9 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
 
     for e in &entries {
         if already_gone.contains(&e.pid) {
-            terminated.push(e.pid);
+            if !reused_pids.contains(&e.pid) {
+                terminated.push(e.pid);
+            }
             continue;
         }
         let Some((expected_start, expected_exe)) = target_identities.get(&e.pid) else {

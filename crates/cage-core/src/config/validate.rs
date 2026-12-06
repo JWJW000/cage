@@ -316,9 +316,110 @@ pub fn validate_and_normalize_config(cfg: &CageConfig) -> Result<CageConfig> {
 
     crate::llm::validate_api_key_env_reference(&out.llm.api_key)
         .map_err(CageError::SafetyBlocked)?;
-    for p in &out.llm_hub.providers {
+    if !out.llm.base_url.trim().is_empty() {
+        out.llm.base_url = crate::llm::http::sanitize_http_url(&out.llm.base_url)
+            .map_err(CageError::SafetyBlocked)?;
+    }
+
+    let fp = out.llm_hub.failover_policy.trim().to_ascii_lowercase();
+    out.llm_hub.failover_policy = match fp.as_str() {
+        "" | "errors_429_5xx" => "errors_429_5xx".into(),
+        "any_error" => "any_error".into(),
+        "off" => "off".into(),
+        other => {
+            return Err(CageError::SafetyBlocked(format!(
+                "不支持的 LLM failover_policy：`{other}`"
+            )));
+        }
+    };
+    let re = out.llm_hub.reasoning_effort.trim().to_ascii_lowercase();
+    out.llm_hub.reasoning_effort = match re.as_str() {
+        "" | "off" => "off".into(),
+        "low" => "low".into(),
+        "medium" => "medium".into(),
+        "high" => "high".into(),
+        other => {
+            return Err(CageError::SafetyBlocked(format!(
+                "不支持的 LLM reasoning_effort：`{other}`"
+            )));
+        }
+    };
+    out.llm_hub.max_tokens = if out.llm_hub.max_tokens == 0 {
+        2048
+    } else {
+        out.llm_hub.max_tokens.clamp(128, 131_072)
+    };
+
+    let mut seen_provider_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &mut out.llm_hub.providers {
+        p.id = p.id.trim().to_string();
+        if p.id.is_empty() || p.id.chars().any(|c| c.is_control()) {
+            return Err(CageError::SafetyBlocked(
+                "LLM 服务商 ID 不能为空且不能包含控制字符".into(),
+            ));
+        }
+        if !seen_provider_ids.insert(p.id.to_ascii_lowercase()) {
+            return Err(CageError::SafetyBlocked(format!(
+                "LLM 服务商 ID 重复：`{}`",
+                p.id
+            )));
+        }
+        if p.name.chars().any(|c| c.is_control())
+            || p.preset.chars().any(|c| c.is_control())
+            || p.source_tag.chars().any(|c| c.is_control())
+            || p.website.chars().any(|c| c.is_control())
+        {
+            return Err(CageError::SafetyBlocked(format!(
+                "LLM 服务商 `{}` 元数据包含非法控制字符",
+                p.id
+            )));
+        }
+        let proto = p.protocol.trim().to_ascii_lowercase();
+        p.protocol = match proto.as_str() {
+            "" | "openai_chat" => "openai_chat".into(),
+            "openai_responses" => "openai_responses".into(),
+            "anthropic" => "anthropic".into(),
+            "gemini" => "gemini".into(),
+            other => {
+                return Err(CageError::SafetyBlocked(format!(
+                    "LLM 服务商 `{}` 使用了不支持的协议：`{other}`",
+                    p.id
+                )));
+            }
+        };
+        if !p.base_url.trim().is_empty() {
+            p.base_url = crate::llm::http::sanitize_http_url(&p.base_url)
+                .map_err(CageError::SafetyBlocked)?;
+        }
+        if !p.endpoint_override.trim().is_empty() {
+            p.endpoint_override = crate::llm::http::sanitize_http_url(&p.endpoint_override)
+                .map_err(CageError::SafetyBlocked)?;
+        }
         crate::llm::validate_api_key_env_reference(&p.api_key)
             .map_err(CageError::SafetyBlocked)?;
+        p.timeout_secs = if p.timeout_secs == 0 {
+            60
+        } else {
+            p.timeout_secs.clamp(5, 600)
+        };
+        for h in &p.custom_headers {
+            if h.key.chars().any(|c| c.is_control()) || h.value.chars().any(|c| c.is_control()) {
+                return Err(CageError::SafetyBlocked(format!(
+                    "LLM 服务商 `{}` 的自定义请求头包含非法控制字符",
+                    p.id
+                )));
+            }
+        }
+        for m in &p.models {
+            if m.id.chars().any(|c| c.is_control())
+                || m.display_name.chars().any(|c| c.is_control())
+            {
+                return Err(CageError::SafetyBlocked(format!(
+                    "LLM 服务商 `{}` 的模型配置包含非法控制字符",
+                    p.id
+                )));
+            }
+        }
     }
 
     out.normalize_llm_hub_fields();

@@ -177,8 +177,9 @@ pub(super) fn scan_ports_with_start_times(dev_only: bool) -> Result<Vec<(PortEnt
             (lsof_name, 0, 0.0, String::new(), None, false, false, None)
         };
 
-        let (framework, is_dev) =
+        let (framework, raw_is_dev) =
             classify_process_with_sys(&process_name, &command, port, exe_is_system);
+        let is_dev = raw_is_dev && same_uid;
 
         if dev_only && !is_dev {
             continue;

@@ -540,3 +540,57 @@ fn phase22_config_strict_parse_rejects_corrupt_and_masks_dollar_custom_headers()
     hijacked.llm_hub.providers[0].base_url = "https://evil.example.com/v1".into();
     assert!(hijacked.try_restore_masked_secrets_from(&cfg).is_err());
 }
+
+#[test]
+fn phase24_config_validates_llm_hub_urls_headers_duplicate_ids_protocols_and_clamps_bounds() {
+    let mut bad_url = CageConfig::default();
+    bad_url.llm_hub.providers.push(LlmProviderConfig {
+        id: "p1".into(),
+        base_url: "file:///etc/passwd".into(),
+        ..Default::default()
+    });
+    assert!(validate_and_normalize_config(&bad_url).is_err());
+
+    let mut bad_hdr = CageConfig::default();
+    bad_hdr.llm_hub.providers.push(LlmProviderConfig {
+        id: "p1".into(),
+        base_url: "https://api.example.com/v1".into(),
+        custom_headers: vec![LlmHeader {
+            key: "X-Test\r\nInject".into(),
+            value: "v".into(),
+        }],
+        ..Default::default()
+    });
+    assert!(validate_and_normalize_config(&bad_hdr).is_err());
+
+    let mut dup_id = CageConfig::default();
+    dup_id.llm_hub.providers.push(LlmProviderConfig {
+        id: "dup".into(),
+        ..Default::default()
+    });
+    dup_id.llm_hub.providers.push(LlmProviderConfig {
+        id: "DUP".into(),
+        ..Default::default()
+    });
+    assert!(validate_and_normalize_config(&dup_id).is_err());
+
+    let mut bad_proto = CageConfig::default();
+    bad_proto.llm_hub.providers.push(LlmProviderConfig {
+        id: "p1".into(),
+        protocol: "gopher".into(),
+        ..Default::default()
+    });
+    assert!(validate_and_normalize_config(&bad_proto).is_err());
+
+    let mut bounds = CageConfig::default();
+    bounds.llm_hub.max_tokens = u32::MAX;
+    bounds.llm_hub.providers.push(LlmProviderConfig {
+        id: "p1".into(),
+        base_url: "https://api.example.com/v1".into(),
+        timeout_secs: u32::MAX,
+        ..Default::default()
+    });
+    let ok = validate_and_normalize_config(&bounds).unwrap();
+    assert_eq!(ok.llm_hub.max_tokens, 131_072);
+    assert_eq!(ok.llm_hub.providers[0].timeout_secs, 600);
+}

@@ -198,6 +198,9 @@ fn is_forbidden_project_root(canon: &Path, home_canon: Option<&Path>) -> bool {
             return true;
         }
         for rel in [
+            ".ssh",
+            ".gnupg",
+            ".aws",
             ".claude",
             ".codex",
             ".gemini",

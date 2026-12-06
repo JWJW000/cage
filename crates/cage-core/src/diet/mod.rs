@@ -100,7 +100,7 @@ pub struct ClaudeIgnoreApplyResult {
     pub skipped_patterns: Vec<String>,
 }
 
-/// CJK-aware rough token estimator (~4 ASCII chars/token, ~1.5 CJK chars/token).
+/// CJK-aware rough token estimator (~3.8 ASCII chars/token, ~1.5 tokens/CJK char).
 pub fn estimate_text_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;
@@ -114,6 +114,6 @@ pub fn estimate_text_tokens(text: &str) -> usize {
             non_ascii_chars += 1;
         }
     }
-    let est = (ascii_chars / 4) + (non_ascii_chars * 2 / 3);
+    let est = ((ascii_chars as f64) / 3.8 + (non_ascii_chars as f64) * 1.5).ceil() as usize;
     est.max(1)
 }

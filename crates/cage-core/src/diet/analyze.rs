@@ -522,7 +522,7 @@ fn analyze_context_diet_with_mcp_and_owners(
     let mut agent_skill_tokens: HashMap<&'static str, usize> = HashMap::new();
     let (mcp_schema_tokens, mcp_raw_tokens, skills_tokens, tool_search_enabled, heavy_mcp_servers) =
         if include_global_mcp {
-            let ov = mcp::get_mcp_overview_with_turns(Some(400), None);
+            let ov = mcp::get_mcp_overview_in(home, Some(root), Some(400), None);
             let mut seen_heavy: HashSet<(String, String)> = HashSet::new();
             let mut seen_agent_mcp: HashSet<(&'static str, String)> = HashSet::new();
             let mut heavy: Vec<DietMcpItem> = Vec::new();

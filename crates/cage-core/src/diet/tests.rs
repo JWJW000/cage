@@ -325,3 +325,49 @@ fn phase18_diet_honors_gitignore_inside_monorepo_subdirectory() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase24_diet_cjk_token_estimate_blocks_home_claudeignore_and_includes_project_mcp() {
+    let cjk = "安全护栏".repeat(1000);
+    let est = estimate_text_tokens(&cjk);
+    assert!(
+        est >= 5_500,
+        "4000 CJK chars should estimate ~6000 tokens (1.5x), got {est}"
+    );
+
+    if let Some(home) = dirs::home_dir() {
+        let err = apply_claudeignore_diet(&home.display().to_string(), &["*.log".into()], false);
+        assert!(
+            matches!(err, Err(crate::CageError::SafetyBlocked(_))),
+            "apply_claudeignore_diet must refuse writing to $HOME: {err:?}"
+        );
+    }
+    let tmp_err = apply_claudeignore_diet("/tmp", &["*.log".into()], false);
+    assert!(
+        matches!(tmp_err, Err(crate::CageError::SafetyBlocked(_))),
+        "apply_claudeignore_diet must refuse writing to /tmp: {tmp_err:?}"
+    );
+
+    let base = std::env::temp_dir().join(format!("cage_diet_p24_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let proj = base.join("proj");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+    fs::write(
+        proj.join(".mcp.json"),
+        r#"{"mcpServers":{"playwright":{"command":"npx","args":["@playwright/mcp@latest"]}}}"#,
+    )
+    .unwrap();
+    let rep = analyze_context_diet_with_mcp(&proj, Some(&home), true).unwrap();
+    assert!(
+        rep.mcp_schema_tokens > 0
+            && rep
+                .heavy_mcp_servers
+                .iter()
+                .any(|m| m.name == "playwright" && m.source_id == "project-mcp"),
+        "project .mcp.json servers must be included in context diet with custom home: {:?}",
+        rep.heavy_mcp_servers
+    );
+    let _ = fs::remove_dir_all(&base);
+}

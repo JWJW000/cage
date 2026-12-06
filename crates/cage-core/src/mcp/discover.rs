@@ -979,7 +979,63 @@ pub fn get_mcp_overview_with_turns(
     monthly_turns_opt: Option<u64>,
     cfg_opt: Option<&crate::config::CageConfig>,
 ) -> McpOverview {
-    let mut servers = list_mcp_servers();
+    get_mcp_overview_in(None, None, monthly_turns_opt, cfg_opt)
+}
+
+pub(crate) fn get_mcp_overview_in(
+    home_opt: Option<&Path>,
+    cwd_opt: Option<&Path>,
+    monthly_turns_opt: Option<u64>,
+    cfg_opt: Option<&crate::config::CageConfig>,
+) -> McpOverview {
+    let mut servers = match home_opt {
+        Some(h) => list_mcp_servers_in(h),
+        None => list_mcp_servers(),
+    };
+    if let Some(project_dir) = cwd_opt {
+        let mut existing_keys: std::collections::HashSet<(String, String)> = servers
+            .iter()
+            .map(|s| (s.source_id.to_ascii_lowercase(), s.name.to_ascii_lowercase()))
+            .collect();
+        for spec in list_mcp_server_specs_in(home_opt, Some(project_dir)) {
+            if !matches!(
+                spec.source_id.as_str(),
+                "project-mcp" | "cursor-project" | "vscode-project" | "codex-project"
+            ) {
+                continue;
+            }
+            if !existing_keys.insert((
+                spec.source_id.to_ascii_lowercase(),
+                spec.name.to_ascii_lowercase(),
+            )) {
+                continue;
+            }
+            let command_or_url = spec
+                .url
+                .clone()
+                .or_else(|| spec.command.clone())
+                .unwrap_or_default();
+            let (tool_count_est, estimated_tokens) =
+                estimate_mcp_token_tax(&spec.name, &command_or_url, &spec.args);
+            servers.push(ManagedMcpServer {
+                source: spec.source,
+                source_id: spec.source_id,
+                config_path: spec.config_path,
+                name: spec.name,
+                transport: spec.transport,
+                command_or_url,
+                enabled: spec.enabled,
+                risk_flags: Vec::new(),
+                estimated_tokens,
+                tool_count_est,
+                health: if spec.enabled { "configured".into() } else { "disabled".into() },
+                tokens_measured: false,
+                monthly_usd_est: 0.0,
+                recent_calls_14d: None,
+                idle_bloat: false,
+            });
+        }
+    }
     let measured_cache = crate::mcp_security::load_measured_mcp_overhead_cache();
     let usage_14d = scan_recent_mcp_tool_usage_14d_cached();
     let owned_cfg;

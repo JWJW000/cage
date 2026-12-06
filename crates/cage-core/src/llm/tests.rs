@@ -499,3 +499,20 @@ fn phase22_masks_invalid_dollar_keys_redacts_env_err_preserves_query_urls_and_xm
     let sanitized = crate::system::sanitize_xml_tag_delimiters(padded, "untrusted_memory_evidence");
     assert!(!sanitized.contains('<'), "padded XML delimiters must be escaped: {sanitized}");
 }
+
+#[test]
+fn phase24_is_local_endpoint_recognizes_ipv6_mapped_trailing_dot_and_short_loopback() {
+    for url in [
+        "http://[::ffff:127.0.0.1]:11434/v1",
+        "http://[0:0:0:0:0:0:0:1]:11434/v1",
+        "http://localhost.:11434/v1",
+        "http://127.1:11434/v1",
+        "http://[::]:11434/v1",
+    ] {
+        assert!(
+            is_local_endpoint(url),
+            "expected `{url}` to be recognized as a local endpoint"
+        );
+    }
+    assert!(!is_local_endpoint("https://api.openai.com/v1"));
+}

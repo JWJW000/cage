@@ -1,5 +1,5 @@
 mod chat;
-mod http;
+pub(crate) mod http;
 mod import;
 mod importers;
 
@@ -593,26 +593,37 @@ pub fn mask_api_key(raw: &str) -> String {
 }
 
 fn is_ipv4_loopback(host: &str) -> bool {
-    let mut parts = host.split('.');
-    let Some(first) = parts.next() else {
-        return false;
-    };
-    if first != "127" {
+    let parts: Vec<&str> = host.split('.').collect();
+    if !(2..=4).contains(&parts.len()) || parts[0] != "127" {
         return false;
     }
-    let mut count = 1usize;
-    for part in parts {
-        if part.is_empty() || part.parse::<u8>().is_err() {
-            return false;
-        }
-        count += 1;
-    }
-    count == 4
+    parts
+        .iter()
+        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u32>().is_ok())
 }
 
 pub fn is_local_endpoint(url: &str) -> bool {
-    let h = host_of(url);
-    h == "localhost" || h == "::1" || h == "0.0.0.0" || is_ipv4_loopback(&h)
+    let raw = host_of(url);
+    let trimmed = raw
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if trimmed == "localhost" || trimmed == "0.0.0.0" || is_ipv4_loopback(trimmed) {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified())
+            }
+        };
+    }
+    false
 }
 
 fn is_sensitive_query_key(key: &str) -> bool {

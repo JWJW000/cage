@@ -10,7 +10,7 @@ pub use discover::{
     claude_tool_search_enabled, enable_claude_tool_search, get_mcp_overview,
     get_mcp_overview_with_turns, list_mcp_server_specs, list_mcp_server_specs_in, list_mcp_servers,
 };
-pub(crate) use discover::recompute_mcp_overview_monthly_cost;
+pub(crate) use discover::{get_mcp_overview_in, recompute_mcp_overview_monthly_cost};
 use discover::list_mcp_servers_in_opts;
 pub use manage::{sync_mcp_servers, toggle_mcp_server, uninstall_mcp_server};
 #[cfg(test)]

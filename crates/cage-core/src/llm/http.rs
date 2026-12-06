@@ -66,7 +66,7 @@ pub(super) fn sanitize_header_value(s: &str) -> String {
         .collect()
 }
 
-pub(super) fn sanitize_http_url(raw: &str) -> std::result::Result<String, String> {
+pub(crate) fn sanitize_http_url(raw: &str) -> std::result::Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("请求 URL 不能为空".into());
@@ -191,14 +191,15 @@ pub(super) fn curl_request(
                 .map(|p| read_stream_bounded(p, MAX_LLM_STDERR_BYTES))
                 .unwrap_or_default()
         });
-        (
-            h_out.join().unwrap_or_default(),
-            h_err.join().unwrap_or_default(),
-        )
+        let out_res = h_out.join().unwrap_or_default();
+        if out_res.1 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let err_res = h_err.join().unwrap_or_default();
+        (out_res, err_res)
     });
     if stdout_overflow {
-        let _ = child.kill();
-        let _ = child.wait();
         return Err("上游响应体积超过 16 MiB 安全上限".into());
     }
     let status = child

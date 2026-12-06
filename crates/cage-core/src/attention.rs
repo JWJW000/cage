@@ -258,14 +258,33 @@ fn read_all_chronological_checked(path: &Path) -> Result<Vec<AttentionEvent>> {
             }
         }
     }
-    let Some(text) =
-        crate::system::read_file_prefix_lossy_nofollow(path, MAX_ATTENTION_READ_BYTES)
-    else {
+    let Some(mut file) = crate::system::open_regular_nofollow(path) else {
         return Err(CageError::SafetyBlocked(format!(
             "无法安全读取事件日志：{}",
             path.display()
         )));
     };
+    let file_len = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    let truncated_head = if file_len > MAX_ATTENTION_READ_BYTES {
+        use std::io::{Read, Seek, SeekFrom};
+        file.seek(SeekFrom::End(-(MAX_ATTENTION_READ_BYTES as i64)))?;
+        file.take(MAX_ATTENTION_READ_BYTES).read_to_end(&mut bytes)?;
+        true
+    } else {
+        use std::io::Read;
+        file.take(MAX_ATTENTION_READ_BYTES).read_to_end(&mut bytes)?;
+        false
+    };
+    let slice = if truncated_head {
+        match bytes.iter().position(|&b| b == b'\n') {
+            Some(pos) => &bytes[pos + 1..],
+            None => &bytes[..],
+        }
+    } else {
+        &bytes[..]
+    };
+    let text = String::from_utf8_lossy(slice);
     Ok(text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -1043,6 +1062,39 @@ mod tests {
         let kept = read_attention_events_at(&bloat_path, 10);
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].id, "keep-me-unacked");
+
+        // Phase 15: log exceeding MAX_ATTENTION_READ_BYTES (4 MiB) must read from TAIL so newest events survive rotation!
+        let tail_path = dir.join("over4mb.jsonl");
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tail_path)
+                .unwrap();
+            let big_pad = format!("{}\n", "Z".repeat(4096));
+            for _ in 0..1100 {
+                f.write_all(big_pad.as_bytes()).unwrap();
+            }
+        }
+        assert!(fs::metadata(&tail_path).unwrap().len() > MAX_ATTENTION_READ_BYTES);
+        let newest = AttentionEvent {
+            id: "tail-newest-event".into(),
+            agent: "Claude".into(),
+            event_type: AttentionKind::ApprovalWait,
+            project: "demo".into(),
+            message: "tail must survive".into(),
+            cwd: None,
+            timestamp: Utc::now(),
+            acknowledged: false,
+        };
+        append_attention_event_at(&tail_path, &newest).unwrap();
+        let tail_kept = read_attention_events_at(&tail_path, 10);
+        assert_eq!(tail_kept.len(), 1);
+        assert_eq!(
+            tail_kept[0].id, "tail-newest-event",
+            "tail event must survive >4MiB log rotation"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -219,6 +219,7 @@ fn collect_status_with_options(cwd: Option<&Path>, force_fresh: bool) -> StatusS
         memory::invalidate_memory_cache();
         system::invalidate_apps_cache();
         system::invalidate_autostart_cache();
+        doctor::invalidate_doctor_cache();
     }
 
     // Dependency-driven single-scope DAG: overlap Stage 2 (audit, memory, MCP, agents)

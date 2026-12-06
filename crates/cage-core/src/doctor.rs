@@ -287,7 +287,7 @@ pub fn run_doctor_with_options(
             Ok(Some(dir)) => {
                 #[cfg(unix)]
                 {
-                    use std::os::unix::fs::PermissionsExt;
+                    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
                     let mut loose_items = 0usize;
                     let mut fixed_items = 0usize;
                     let mut unsafe_entries = 0usize;
@@ -300,28 +300,24 @@ pub fn run_doctor_with_options(
                             }
                         }
                     }
-                    for fname in [
-                        "config.json",
-                        "license.json",
-                        "trusted-policies.json",
-                        "trusted-policies.lock",
-                        "mcp-pins.json",
-                        "gateway-upstreams.json",
-                        "approval-admin.token",
-                        "tool-trace.jsonl",
-                        "tool-trace.lock",
-                        "attention-events.jsonl",
-                        "guard-events.jsonl",
-                    ] {
-                        let fp = dir.join(fname);
-                        if let Ok(meta) = fs::symlink_metadata(&fp) {
-                            if meta.file_type().is_symlink() || !meta.is_file() {
-                                unsafe_entries += 1;
-                            } else if meta.permissions().mode() & 0o077 != 0 {
-                                if fix && fchmod_nofollow(&fp, false, 0o600) {
-                                    fixed_items += 1;
-                                } else {
-                                    loose_items += 1;
+                    if let Ok(rd) = fs::read_dir(&dir) {
+                        for entry in rd.take(256).flatten() {
+                            let fp = entry.path();
+                            if let Ok(meta) = fs::symlink_metadata(&fp) {
+                                let ft = meta.file_type();
+                                if ft.is_socket() {
+                                    continue;
+                                }
+                                if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+                                    unsafe_entries += 1;
+                                } else if meta.permissions().mode() & 0o077 != 0 {
+                                    let is_dir = ft.is_dir();
+                                    let target_mode = if is_dir { 0o700 } else { 0o600 };
+                                    if fix && fchmod_nofollow(&fp, is_dir, target_mode) {
+                                        fixed_items += 1;
+                                    } else {
+                                        loose_items += 1;
+                                    }
                                 }
                             }
                         }
@@ -444,13 +440,7 @@ pub fn run_doctor_with_options(
                                 sock_invalid = true;
                             }
                         }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::ConnectionRefused
-                                    | std::io::ErrorKind::NotFound
-                            ) =>
-                        {
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
                             sock_stale = true;
                             sock_fixable = confined_in_cage;
                             if fix && confined_in_cage && fs::remove_file(&p).is_ok() {
@@ -459,6 +449,10 @@ pub fn run_doctor_with_options(
                                 sock_fixed = true;
                                 fixed_count += 1;
                             }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            sock_online = false;
+                            sock_stale = false;
                         }
                         Err(_) => {
                             sock_online = false;

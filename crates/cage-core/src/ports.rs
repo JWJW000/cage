@@ -2,7 +2,7 @@ use crate::{CageError, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,7 +89,6 @@ fn scan_ports_with_start_times(dev_only: bool) -> Result<Vec<(PortEntry, Option<
     if !target_pids.is_empty() {
         let mut refresh = ProcessRefreshKind::nothing()
             .with_memory()
-            .with_cpu()
             .with_cmd(UpdateKind::Always)
             .with_cwd(UpdateKind::Always)
             .with_exe(UpdateKind::Always);
@@ -136,7 +135,7 @@ fn scan_ports_with_start_times(dev_only: bool) -> Result<Vec<(PortEntry, Option<
         ) = if let Some(proc_info) = sys.process(spid) {
             let name = proc_info.name().to_string_lossy().into_owned();
             let mem = proc_info.memory();
-            let cpu = proc_info.cpu_usage();
+            let cpu = 0.0f32;
             let cmd = proc_info
                 .cmd()
                 .iter()
@@ -287,14 +286,22 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         refresh = refresh.with_user(UpdateKind::Always);
     }
     let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let ancestors = collect_ancestor_pids(&sys);
+    let target_sys_pids: Vec<Pid> = scanned.iter().map(|(e, _)| Pid::from_u32(e.pid)).collect();
+    if !target_sys_pids.is_empty() {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&target_sys_pids),
+            true,
+            refresh,
+        );
+    }
 
     #[cfg(unix)]
     let current_uid = unsafe { libc::geteuid() };
 
     let entries: Vec<PortEntry> = scanned.iter().map(|(e, _)| e.clone()).collect();
-    let mut target_start_times: HashMap<u32, u64> = HashMap::new();
+    let mut target_identities: HashMap<u32, (u64, Option<PathBuf>)> = HashMap::new();
     let mut already_gone: HashSet<u32> = HashSet::new();
 
     for (e, scanned_start) in &scanned {
@@ -343,19 +350,18 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         #[cfg(not(unix))]
         let uid_ok = true;
 
-        if !force
-            && (!uid_ok
-                || is_protected_system_process(&fresh_name)
-                || is_protected_system_process(&e.process_name)
-                || exe.as_deref().is_some_and(is_system_exe_path))
+        if !uid_ok
+            || is_protected_system_process(&fresh_name)
+            || is_protected_system_process(&e.process_name)
+            || exe.as_deref().is_some_and(is_system_exe_path)
         {
             return Err(CageError::SafetyBlocked(format!(
-                "Refusing to kill protected process '{}' (PID {}) on port {}. Pass --force if you are certain.",
+                "Refusing to kill protected process '{}' (PID {}) on port {}.",
                 fresh_name, e.pid, port
             )));
         }
 
-        target_start_times.insert(e.pid, fresh_start);
+        target_identities.insert(e.pid, (fresh_start, exe));
     }
 
     if dry_run {
@@ -381,11 +387,24 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
             terminated.push(e.pid);
             continue;
         }
-        let Some(&expected_start) = target_start_times.get(&e.pid) else {
+        let Some((expected_start, expected_exe)) = target_identities.get(&e.pid) else {
             continue;
         };
-        if !pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh) {
-            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
+        let expected_start = *expected_start;
+        if !pid_matches_identity(
+            &mut sys,
+            e.pid,
+            expected_start,
+            expected_exe.as_deref(),
+            &ancestors,
+            refresh,
+        ) {
+            if !is_pid_same_and_alive(
+                &mut sys,
+                e.pid,
+                expected_start,
+                ProcessRefreshKind::nothing(),
+            ) {
                 terminated.push(e.pid);
             }
             continue;
@@ -417,9 +436,10 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
 
         // Wait up to 800ms for graceful shutdown before escalating if --force.
         let mut exited = false;
+        let liveness_refresh = ProcessRefreshKind::nothing();
         for _ in 0..8 {
             thread::sleep(Duration::from_millis(100));
-            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
+            if !is_pid_same_and_alive(&mut sys, e.pid, expected_start, liveness_refresh) {
                 exited = true;
                 break;
             }
@@ -427,7 +447,14 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
 
         if !exited
             && force
-            && pid_matches_identity(&mut sys, e.pid, expected_start, &ancestors, force, refresh)
+            && pid_matches_identity(
+                &mut sys,
+                e.pid,
+                expected_start,
+                expected_exe.as_deref(),
+                &ancestors,
+                refresh,
+            )
         {
             match send_signal_to_pid(e.pid, SignalKind::Kill) {
                 SignalOutcome::Sent => {
@@ -447,7 +474,7 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
             }
         }
 
-        if exited || !is_pid_same_and_alive(&mut sys, e.pid, expected_start, refresh) {
+        if exited || !is_pid_same_and_alive(&mut sys, e.pid, expected_start, liveness_refresh) {
             terminated.push(e.pid);
         }
     }
@@ -598,8 +625,8 @@ fn pid_matches_identity(
     sys: &mut System,
     pid: u32,
     expected_start: u64,
+    expected_exe: Option<&Path>,
     ancestors: &HashSet<u32>,
-    force: bool,
     refresh: ProcessRefreshKind,
 ) -> bool {
     if pid <= 1 || ancestors.contains(&pid) {
@@ -616,6 +643,11 @@ fn pid_matches_identity(
     if proc_info.start_time() != expected_start {
         return false;
     }
+    if let Some(exp) = expected_exe {
+        if proc_info.exe() != Some(exp) {
+            return false;
+        }
+    }
     let name = proc_info.name().to_string_lossy();
     let cmd = proc_info
         .cmd()
@@ -626,20 +658,18 @@ fn pid_matches_identity(
     if is_self_or_cage_process(pid, &name, &cmd, proc_info.exe()) {
         return false;
     }
-    if !force {
-        if is_protected_system_process(&name) || proc_info.exe().is_some_and(is_system_exe_path) {
-            return false;
-        }
-        #[cfg(unix)]
+    if is_protected_system_process(&name) || proc_info.exe().is_some_and(is_system_exe_path) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let current_uid = unsafe { libc::geteuid() };
+        if !proc_info
+            .user_id()
+            .map(|u| **u == current_uid)
+            .unwrap_or(false)
         {
-            let current_uid = unsafe { libc::geteuid() };
-            if !proc_info
-                .user_id()
-                .map(|u| **u == current_uid)
-                .unwrap_or(false)
-            {
-                return false;
-            }
+            return false;
         }
     }
     true

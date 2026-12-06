@@ -517,6 +517,8 @@ pub fn cleanup_orphan_processes(
     let inspected: usize;
 
     let refresh = orphan_refresh_kind();
+    let mut sys = System::new();
+    let ancestors: HashSet<u32>;
 
     if let Some(pid_list) = pids {
         let mut unique_pids = Vec::new();
@@ -528,9 +530,22 @@ pub fn cleanup_orphan_processes(
         }
         inspected = unique_pids.len();
 
-        let mut sys = System::new();
-        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
-        let ancestors = crate::ports::collect_ancestor_pids(&sys);
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        ancestors = crate::ports::collect_ancestor_pids(&sys);
+
+        let candidate_sys_pids: Vec<Pid> = unique_pids
+            .iter()
+            .copied()
+            .filter(|&pid| pid > 1 && !ancestors.contains(&pid))
+            .map(Pid::from_u32)
+            .collect();
+        if !candidate_sys_pids.is_empty() {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&candidate_sys_pids),
+                true,
+                refresh,
+            );
+        }
 
         let mut selected = Vec::new();
         for pid in unique_pids {
@@ -590,6 +605,16 @@ pub fn cleanup_orphan_processes(
     } else {
         targets_with_start = scan_orphan_processes_with_start_times();
         inspected = targets_with_start.len();
+        if !dry_run && !targets_with_start.is_empty() {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            ancestors = crate::ports::collect_ancestor_pids(&sys);
+        } else {
+            ancestors = HashSet::new();
+        }
     }
 
     let targets: Vec<OrphanProcess> = targets_with_start.iter().map(|(p, _)| p.clone()).collect();
@@ -611,9 +636,7 @@ pub fn cleanup_orphan_processes(
     }
 
     let mut killed_pids = Vec::new();
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
-    let ancestors = crate::ports::collect_ancestor_pids(&sys);
+    let mut pending_term: Vec<(u32, u64)> = Vec::new();
     for (t, expected_start_time) in &targets_with_start {
         if let Err(reason) =
             verify_orphan_identity(&mut sys, t.pid, *expected_start_time, &ancestors, refresh)
@@ -626,100 +649,89 @@ pub fn cleanup_orphan_processes(
         }
 
         match send_signal_to_pid(t.pid, SignalKind::Term) {
-            SignalOutcome::Sent => {}
-            SignalOutcome::NotFound => {
-                skipped.push(OrphanSkippedEntry {
-                    pid: t.pid,
-                    reason: "vanished before signal".into(),
-                });
-                continue;
-            }
-            SignalOutcome::PermissionDenied => {
-                skipped.push(OrphanSkippedEntry {
-                    pid: t.pid,
+            SignalOutcome::Sent => pending_term.push((t.pid, *expected_start_time)),
+            SignalOutcome::NotFound => skipped.push(OrphanSkippedEntry {
+                pid: t.pid,
+                reason: "vanished before signal".into(),
+            }),
+            SignalOutcome::PermissionDenied => skipped.push(OrphanSkippedEntry {
+                pid: t.pid,
+                reason: "refused: permission denied".into(),
+            }),
+            SignalOutcome::Failed(code) => skipped.push(OrphanSkippedEntry {
+                pid: t.pid,
+                reason: format!("SIGTERM failed (errno {code})"),
+            }),
+        }
+    }
+
+    let liveness_refresh = ProcessRefreshKind::nothing();
+    for _ in 0..12 {
+        if pending_term.is_empty() {
+            break;
+        }
+        let mut still_alive = Vec::new();
+        for (pid, expected_start_time) in pending_term {
+            match check_target_liveness(&mut sys, pid, expected_start_time, liveness_refresh) {
+                TargetLiveness::Exited => killed_pids.push(pid),
+                TargetLiveness::PermissionDenied => skipped.push(OrphanSkippedEntry {
+                    pid,
                     reason: "refused: permission denied".into(),
-                });
-                continue;
-            }
-            SignalOutcome::Failed(code) => {
-                skipped.push(OrphanSkippedEntry {
-                    pid: t.pid,
-                    reason: format!("SIGTERM failed (errno {code})"),
-                });
-                continue;
+                }),
+                TargetLiveness::Alive => still_alive.push((pid, expected_start_time)),
             }
         }
-
-        let mut liveness = TargetLiveness::Alive;
-        for _ in 0..12 {
-            liveness = check_target_liveness(&mut sys, t.pid, *expected_start_time, refresh);
-            if liveness != TargetLiveness::Alive {
-                break;
-            }
+        pending_term = still_alive;
+        if !pending_term.is_empty() {
             thread::sleep(Duration::from_millis(50));
         }
+    }
 
-        if liveness == TargetLiveness::PermissionDenied {
-            skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
-                reason: "refused: permission denied".into(),
-            });
+    let mut pending_kill: Vec<(u32, u64)> = Vec::new();
+    for (pid, expected_start_time) in pending_term {
+        if let Err(reason) =
+            verify_orphan_identity(&mut sys, pid, expected_start_time, &ancestors, refresh)
+        {
+            if reason == "vanished before signal"
+                || reason == "refused: PID recycled before signal"
+            {
+                killed_pids.push(pid);
+            } else {
+                skipped.push(OrphanSkippedEntry {
+                    pid,
+                    reason: reason.into(),
+                });
+            }
             continue;
         }
-
-        if liveness == TargetLiveness::Alive {
-            // Re-verify identity & start_time right before SIGKILL to defeat PID reuse races.
-            if let Err(reason) =
-                verify_orphan_identity(&mut sys, t.pid, *expected_start_time, &ancestors, refresh)
-            {
-                if reason == "vanished before signal"
-                    || reason == "refused: PID recycled before signal"
-                {
-                    killed_pids.push(t.pid);
-                } else {
-                    skipped.push(OrphanSkippedEntry {
-                        pid: t.pid,
-                        reason: reason.into(),
-                    });
-                }
-                continue;
-            }
-            match send_signal_to_pid(t.pid, SignalKind::Kill) {
-                SignalOutcome::Sent => {
-                    thread::sleep(Duration::from_millis(100));
-                }
-                SignalOutcome::NotFound => {
-                    killed_pids.push(t.pid);
-                    continue;
-                }
-                SignalOutcome::PermissionDenied => {
-                    skipped.push(OrphanSkippedEntry {
-                        pid: t.pid,
-                        reason: "refused: permission denied".into(),
-                    });
-                    continue;
-                }
-                SignalOutcome::Failed(code) => {
-                    skipped.push(OrphanSkippedEntry {
-                        pid: t.pid,
-                        reason: format!("SIGKILL failed (errno {code})"),
-                    });
-                    continue;
-                }
-            }
-            liveness = check_target_liveness(&mut sys, t.pid, *expected_start_time, refresh);
-        }
-
-        match liveness {
-            TargetLiveness::Exited => killed_pids.push(t.pid),
-            TargetLiveness::PermissionDenied => skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
+        match send_signal_to_pid(pid, SignalKind::Kill) {
+            SignalOutcome::Sent => pending_kill.push((pid, expected_start_time)),
+            SignalOutcome::NotFound => killed_pids.push(pid),
+            SignalOutcome::PermissionDenied => skipped.push(OrphanSkippedEntry {
+                pid,
                 reason: "refused: permission denied".into(),
             }),
-            TargetLiveness::Alive => skipped.push(OrphanSkippedEntry {
-                pid: t.pid,
-                reason: "process survived SIGKILL".into(),
+            SignalOutcome::Failed(code) => skipped.push(OrphanSkippedEntry {
+                pid,
+                reason: format!("SIGKILL failed (errno {code})"),
             }),
+        }
+    }
+
+    if !pending_kill.is_empty() {
+        thread::sleep(Duration::from_millis(100));
+        for (pid, expected_start_time) in pending_kill {
+            match check_target_liveness(&mut sys, pid, expected_start_time, liveness_refresh) {
+                TargetLiveness::Exited => killed_pids.push(pid),
+                TargetLiveness::PermissionDenied => skipped.push(OrphanSkippedEntry {
+                    pid,
+                    reason: "refused: permission denied".into(),
+                }),
+                TargetLiveness::Alive => skipped.push(OrphanSkippedEntry {
+                    pid,
+                    reason: "process survived SIGKILL".into(),
+                }),
+            }
         }
     }
 

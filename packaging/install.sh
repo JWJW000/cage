@@ -5,7 +5,14 @@ unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY CURL_HOM
 
 REPO="${CAGE_REPO:-JWJW000/cage}"
 VERSION="${CAGE_VERSION:-latest}"
-INSTALL_DIR="${CAGE_INSTALL_DIR:-$HOME/.local/bin}"
+if [ -n "${CAGE_INSTALL_DIR:-}" ]; then
+  INSTALL_DIR="$CAGE_INSTALL_DIR"
+elif [ -n "${HOME:-}" ]; then
+  INSTALL_DIR="${HOME}/.local/bin"
+else
+  echo "Neither CAGE_INSTALL_DIR nor HOME is set" >&2
+  exit 1
+fi
 
 if [ "$(printf '%s\n' "$REPO" | wc -l)" -ne 1 ] || ! printf '%s\n' "$REPO" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || printf '%s\n' "$REPO" | grep -Fq '..'; then
   echo "Invalid CAGE_REPO: $REPO" >&2
@@ -49,7 +56,23 @@ esac
 
 ASSET="cage-${TARGET}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
-  URL="https://github.com/${REPO}/releases/latest/download/${ASSET}"
+  LATEST_URL="https://github.com/${REPO}/releases/latest"
+  RESOLVED_URL="$(curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --noproxy '*' -fsSL -o /dev/null -w '%{url_effective}' "$LATEST_URL")"
+  case "$RESOLVED_URL" in
+    "https://github.com/${REPO}/releases/tag/"*)
+      RESOLVED_TAG="${RESOLVED_URL#"https://github.com/${REPO}/releases/tag/"}"
+      RESOLVED_TAG="${RESOLVED_TAG%%[?#]*}"
+      if ! printf '%s\n' "$RESOLVED_TAG" | grep -Eq '^v?[0-9A-Za-z._-]+$' || printf '%s\n' "$RESOLVED_TAG" | grep -Fq '..'; then
+        echo "Invalid resolved release tag: $RESOLVED_TAG" >&2
+        exit 1
+      fi
+      URL="https://github.com/${REPO}/releases/download/${RESOLVED_TAG}/${ASSET}"
+      ;;
+    *)
+      echo "Failed to resolve latest release tag from ${LATEST_URL}" >&2
+      exit 1
+      ;;
+  esac
 else
   URL="https://github.com/${REPO}/releases/download/${VERSION}/${ASSET}"
 fi
@@ -57,9 +80,9 @@ fi
 TMP_DIR="$(mktemp -d)"
 STAGE_BIN=""
 cleanup() {
-  rm -rf "$TMP_DIR"
+  rm -rf -- "$TMP_DIR"
   if [ -n "$STAGE_BIN" ] && [ -e "$STAGE_BIN" ]; then
-    rm -f "$STAGE_BIN"
+    rm -f -- "$STAGE_BIN"
   fi
 }
 trap cleanup EXIT
@@ -103,15 +126,15 @@ if [ ! -f "${TMP_DIR}/cage" ] || [ -L "${TMP_DIR}/cage" ]; then
   exit 1
 fi
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p -- "$INSTALL_DIR"
 if [ -d "${INSTALL_DIR}/cage" ]; then
   echo "Cannot install: ${INSTALL_DIR}/cage is an existing directory" >&2
   exit 1
 fi
 STAGE_BIN="$(mktemp "${INSTALL_DIR}/.cage.XXXXXX")"
-cp "${TMP_DIR}/cage" "$STAGE_BIN"
-chmod 755 "$STAGE_BIN"
-mv -f "$STAGE_BIN" "${INSTALL_DIR}/cage"
+cp -- "${TMP_DIR}/cage" "$STAGE_BIN"
+chmod 755 -- "$STAGE_BIN"
+mv -f -- "$STAGE_BIN" "${INSTALL_DIR}/cage"
 STAGE_BIN=""
 
 echo "Installed cage to ${INSTALL_DIR}/cage"

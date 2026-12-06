@@ -39,7 +39,7 @@ jobs:
           node-version: 22
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
-      - run: pnpm install --frozen-lockfile || pnpm install
+      - run: pnpm install --frozen-lockfile
       - run: pnpm run build
 
   desktop-tauri:
@@ -71,7 +71,7 @@ jobs:
       - name: Build desktop frontend dist
         working-directory: apps/desktop
         run: |
-          pnpm install --frozen-lockfile || pnpm install
+          pnpm install --frozen-lockfile
           pnpm run build
       - name: Run Desktop Tauri Clippy & Tests
         env:

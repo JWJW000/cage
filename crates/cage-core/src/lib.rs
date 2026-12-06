@@ -11,6 +11,7 @@ pub mod cost;
 pub mod diet;
 pub mod doctor;
 pub mod git_gate;
+pub(crate) mod glob;
 pub mod guard;
 pub mod llm;
 pub mod mcp;

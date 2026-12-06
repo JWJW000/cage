@@ -5,32 +5,7 @@ use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use std::path::{Path, PathBuf};
 
 pub(super) fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(si) = star_idx {
-            pi = si + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    crate::glob::glob_match_flat(pattern, text, crate::glob::GlobOptions::EXACT_STAR_ONLY)
 }
 
 pub fn lookup_model_rates_with_config(model: &str, cfg: &CageConfig) -> ModelRates {

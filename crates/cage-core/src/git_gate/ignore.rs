@@ -233,58 +233,6 @@ pub(super) fn load_cageignore_patterns_for_mode(
     load_cageignore_patterns(root)
 }
 
-fn glob_match_path_bytes(pat: &[u8], text: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi: Option<usize> = None;
-    let mut star_ti: usize = 0;
-    let mut star_crosses_slash = false;
-
-    while ti < text.len() {
-        if pi + 1 < pat.len() && pat[pi] == b'*' && pat[pi + 1] == b'*' {
-            while pi < pat.len() && pat[pi] == b'*' {
-                pi += 1;
-            }
-            if pi < pat.len()
-                && pat[pi] == b'/'
-                && glob_match_path_bytes(&pat[pi + 1..], &text[ti..])
-            {
-                return true;
-            }
-            star_pi = Some(pi);
-            star_ti = ti;
-            star_crosses_slash = true;
-            continue;
-        }
-        if pi < pat.len() && pat[pi] == b'*' {
-            star_pi = Some(pi + 1);
-            star_ti = ti;
-            star_crosses_slash = false;
-            pi += 1;
-            continue;
-        }
-        if pi < pat.len() && pat[pi] == text[ti] {
-            pi += 1;
-            ti += 1;
-            continue;
-        }
-        if let Some(sp) = star_pi {
-            if !star_crosses_slash && text[star_ti] == b'/' {
-                return false;
-            }
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp;
-            continue;
-        }
-        return false;
-    }
-
-    while pi < pat.len() && pat[pi] == b'*' {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
 pub(super) fn matches_cageignore(path: &str, patterns: &[String]) -> bool {
     let clean = path.trim_start_matches("./");
     for pat in patterns {
@@ -293,7 +241,7 @@ pub(super) fn matches_cageignore(path: &str, patterns: &[String]) -> bool {
                 return true;
             }
         } else if pat.contains('*') {
-            if glob_match_path_bytes(pat.as_bytes(), clean.as_bytes()) {
+            if crate::glob::glob_match_path(pat, clean, crate::glob::GlobOptions::EXACT_STAR_ONLY) {
                 return true;
             }
         } else if clean == pat || clean.starts_with(&format!("{pat}/")) {

@@ -6,6 +6,7 @@ import { CommandPalette, type PaletteAction } from "./components/CommandPalette"
 import { ErrorBoundary } from "./components/ui/ErrorBoundary";
 import { loadDemoData } from "./demoLoader";
 import { useBillingSettingsActions } from "./hooks/useBillingSettingsActions";
+import { useConfigSaver } from "./hooks/useConfigSaver";
 import { useMainAppSubscriptions } from "./hooks/useMainAppSubscriptions";
 import { useMemoryActions } from "./hooks/useMemoryActions";
 import { useRuntimeActions } from "./hooks/useRuntimeActions";
@@ -30,7 +31,6 @@ import type {
   ApprovalBridgeHealth,
   AttentionEvent,
   CacheWasteReport,
-  CageConfig,
   CageMcpStatusOverview,
   CostReport,
   DashboardBundle,
@@ -242,11 +242,6 @@ export function MainApp({
   }, []);
 
   const toastTimer = useRef<number | null>(null);
-  const configSaveTimer = useRef<number | null>(null);
-  const configWriteSeqRef = useRef(0);
-  const configSaveInFlightCountRef = useRef(0);
-  const inFlightConfigSaveRef = useRef<Promise<void> | null>(null);
-  const pendingConfigDraftRef = useRef<CageConfig | null>(null);
   const approvalEventEpochRef = useRef(0);
   const memoryLoadSeqRef = useRef(0);
   const memoryLoadingSeqRef = useRef(0);
@@ -264,7 +259,6 @@ export function MainApp({
   useEffect(() => {
     return () => {
       if (toastTimer.current) window.clearTimeout(toastTimer.current);
-      if (configSaveTimer.current) window.clearTimeout(configSaveTimer.current);
     };
   }, []);
 
@@ -293,52 +287,12 @@ export function MainApp({
     []
   );
 
-  const flushPendingConfigSave = useCallback(async () => {
-    if (configSaveTimer.current) {
-      window.clearTimeout(configSaveTimer.current);
-      configSaveTimer.current = null;
-    }
-    if (inFlightConfigSaveRef.current) {
-      await inFlightConfigSaveRef.current;
-    }
-    const draft = pendingConfigDraftRef.current;
-    pendingConfigDraftRef.current = null;
-    if (draft && !IS_DEMO && IS_TAURI) {
-      const seq = ++configWriteSeqRef.current;
-      configSaveInFlightCountRef.current += 1;
-      const savePromise = (async () => {
-        try {
-          const saved = await invoke<CageConfig>("update_config", { config: draft });
-          if (configWriteSeqRef.current === seq) {
-            setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
-          }
-        } catch (e) {
-          if (configWriteSeqRef.current === seq) {
-            showToast(`保存配置失败：${String(e)}`, "err");
-            try {
-              const fresh = await invoke<CageConfig>("get_config");
-              if (configWriteSeqRef.current === seq) {
-                setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
-              }
-            } catch {
-            }
-          }
-        } finally {
-          configSaveInFlightCountRef.current = Math.max(0, configSaveInFlightCountRef.current - 1);
-        }
-      })();
-      inFlightConfigSaveRef.current = savePromise;
-      try {
-        await savePromise;
-      } finally {
-        if (inFlightConfigSaveRef.current === savePromise) {
-          inFlightConfigSaveRef.current = null;
-        }
-      }
-    } else {
-      configWriteSeqRef.current += 1;
-    }
-  }, [showToast]);
+  const {
+    handleSaveConfig,
+    flushPendingConfigSave,
+    snapshotConfigWriteSeq,
+    hasPendingConfigSave,
+  } = useConfigSaver({ setStatus, showToast });
 
   const loadProjectMemory = useCallback(
     async (projectPath: string, forceRefresh = false) => {
@@ -390,16 +344,13 @@ export function MainApp({
       }
       refreshInFlightRef.current = true;
       if (!silent) setRefreshing(true);
-      const seqBefore = configWriteSeqRef.current;
+      const seqBefore = snapshotConfigWriteSeq();
       const traceSeqBefore = traceSeqRef.current;
       const approvalEpochBefore = approvalEventEpochRef.current;
       try {
         const bundle = await invoke<DashboardBundle>("get_dashboard_bundle", { forceRefresh });
         setStatus((prev) =>
-          prev &&
-          (configSaveTimer.current !== null ||
-            configSaveInFlightCountRef.current > 0 ||
-            configWriteSeqRef.current !== seqBefore)
+          prev && hasPendingConfigSave(seqBefore)
             ? { ...bundle.status, config: prev.config }
             : bundle.status
         );
@@ -645,7 +596,6 @@ export function MainApp({
     activeCost,
     handleWindowChange,
     handleExportCost,
-    handleSaveConfig,
     handleRescanCaches,
     handleInstallCli,
     handleCleanCaches,
@@ -662,11 +612,6 @@ export function MainApp({
     status,
     costWindow,
     allCostReport,
-    configSaveTimer,
-    configWriteSeqRef,
-    configSaveInFlightCountRef,
-    inFlightConfigSaveRef,
-    pendingConfigDraftRef,
     flushPendingConfigSave,
     setStatus,
     setCostWindow,

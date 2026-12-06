@@ -490,16 +490,7 @@ pub(crate) async fn test_notification() -> Result<String, String> {
 
 #[tauri::command]
 pub(crate) async fn install_cage_cli_to_path() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let res = core_install_cage_cli_to_path();
-        if res.is_ok() {
-            cage_core::doctor::invalidate_doctor_cache();
-        }
-        res
-    })
-    .await
-    .map_err(|e| format!("安装 CLI 线程异常: {e}"))?
-    .map_err(|e| e.to_string())
+    super::spawn_blocking_invalidating_doctor("安装 CLI 线程异常", true, core_install_cage_cli_to_path).await
 }
 
 

@@ -380,6 +380,40 @@ fn compute_security_score(findings: &[AuditFinding]) -> u8 {
 }
 
 
+pub(super) const SENSITIVE_DOTFILES: &[(&str, &str, Severity)] = &[
+    (".claude.json", "Claude Code 会话与配置", Severity::Medium),
+    (".claude/.credentials.json", "Claude Code OAuth 凭据", Severity::High),
+    (".config/cage/config.json", "Cage 配置与模型密钥", Severity::High),
+    (".local/share/opencode/auth.json", "OpenCode 认证凭据", Severity::High),
+    (".aws/credentials", "AWS 凭据文件", Severity::Medium),
+    (".npmrc", "npm 认证配置", Severity::Medium),
+    (".pypirc", "PyPI 认证配置", Severity::Medium),
+    (".netrc", "netrc 凭据", Severity::Medium),
+    (".codex/auth.json", "Codex CLI 认证凭据", Severity::High),
+    (".gemini/oauth_creds.json", "Gemini OAuth 凭据", Severity::High),
+    (".config/gh/hosts.yml", "GitHub CLI 认证配置", Severity::Medium),
+    (".kube/config", "Kubernetes 集群凭据", Severity::High),
+    (".docker/config.json", "Docker 仓库认证配置", Severity::Medium),
+    (".git-credentials", "Git 明文凭据存储", Severity::High),
+];
+
+pub(super) fn resolve_abs_path_with_base(path: &Path, base_cwd: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(cwd) = base_cwd {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub(super) fn normalize_rel_posix_path(abs_path: &Path, base: &Path) -> Option<String> {
+    abs_path
+        .strip_prefix(base)
+        .ok()
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+}
+
 pub(super) fn display_home_path(path: &Path, home: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(home) {
         format!("~/{}", rel.display())

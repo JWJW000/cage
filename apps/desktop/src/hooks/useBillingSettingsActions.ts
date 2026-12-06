@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, type Dispatch, type SetStateAction, type MutableRefObject } from "react";
+import { useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../demoLoader";
 import { IS_DEMO, IS_TAURI, downloadTextFile } from "../lib/demoDlp";
@@ -29,11 +29,6 @@ export interface BillingSettingsActionsDeps {
   status: StatusSnapshot | null;
   costWindow: string;
   allCostReport: CostReport | null;
-  configSaveTimer: MutableRefObject<number | null>;
-  configWriteSeqRef: MutableRefObject<number>;
-  configSaveInFlightCountRef: MutableRefObject<number>;
-  inFlightConfigSaveRef: MutableRefObject<Promise<void> | null>;
-  pendingConfigDraftRef: MutableRefObject<CageConfig | null>;
   flushPendingConfigSave: () => Promise<void>;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCostWindow: Dispatch<SetStateAction<string>>;
@@ -55,11 +50,6 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     status,
     costWindow,
     allCostReport,
-    configSaveTimer,
-    configWriteSeqRef,
-    configSaveInFlightCountRef,
-    inFlightConfigSaveRef,
-    pendingConfigDraftRef,
     flushPendingConfigSave,
     setStatus,
     setCostWindow,
@@ -240,70 +230,6 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     },
     [costWindow, showToast]
   );
-
-  const handleSaveConfig = useCallback(
-    (next: CageConfig) => {
-      const seq = ++configWriteSeqRef.current;
-      pendingConfigDraftRef.current = next;
-      setStatus((prev) => (prev ? { ...prev, config: next } : prev));
-      if (configSaveTimer.current) window.clearTimeout(configSaveTimer.current);
-      if (IS_DEMO) {
-        configSaveTimer.current = window.setTimeout(() => {
-          configSaveTimer.current = null;
-          pendingConfigDraftRef.current = null;
-          if (configWriteSeqRef.current === seq) {
-            showToast("已更新偏好配置");
-          }
-        }, 350);
-        return;
-      }
-      configSaveTimer.current = window.setTimeout(() => {
-        configSaveTimer.current = null;
-        pendingConfigDraftRef.current = null;
-        configSaveInFlightCountRef.current += 1;
-        let savePromise: Promise<void> | null = null;
-        savePromise = (async () => {
-          try {
-            const saved = await invoke<CageConfig>("update_config", { config: next });
-            if (configWriteSeqRef.current === seq) {
-              setStatus((prev) => (prev ? { ...prev, config: saved } : prev));
-              showToast("配置已保存");
-            }
-          } catch (e) {
-            if (configWriteSeqRef.current === seq) {
-              showToast(`保存配置失败：${String(e)}`, "err");
-              try {
-                const fresh = await invoke<CageConfig>("get_config");
-                if (configWriteSeqRef.current === seq) {
-                  setStatus((prev) => (prev ? { ...prev, config: fresh } : prev));
-                }
-              } catch {
-              }
-            }
-          } finally {
-            configSaveInFlightCountRef.current = Math.max(
-              0,
-              configSaveInFlightCountRef.current - 1
-            );
-            if (savePromise && inFlightConfigSaveRef.current === savePromise) {
-              inFlightConfigSaveRef.current = null;
-            }
-          }
-        })();
-        inFlightConfigSaveRef.current = savePromise;
-      }, 350);
-    },
-    [
-      configSaveInFlightCountRef,
-      configSaveTimer,
-      configWriteSeqRef,
-      inFlightConfigSaveRef,
-      pendingConfigDraftRef,
-      setStatus,
-      showToast,
-    ]
-  );
-
 
   const handleRescanCaches = useCallback(async () => {
     if (IS_DEMO) {
@@ -674,7 +600,6 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
     activeCost,
     handleWindowChange,
     handleExportCost,
-    handleSaveConfig,
     handleRescanCaches,
     handleInstallCli,
     handleCleanCaches,

@@ -56,33 +56,7 @@ pub(super) fn read_existing_ignore_patterns(root: &Path) -> Vec<String> {
 }
 
 fn wildcard_glob_match(pat: &str, text: &str) -> bool {
-    let parts: Vec<&str> = pat.split('*').collect();
-    if parts.len() == 1 {
-        return text == pat;
-    }
-    let last_idx = parts.len() - 1;
-    let mut rest = text;
-    for (idx, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if idx == 0 {
-            let Some(r) = rest.strip_prefix(part) else {
-                return false;
-            };
-            rest = r;
-        } else if idx == last_idx {
-            if !rest.ends_with(part) {
-                return false;
-            }
-            rest = "";
-        } else if let Some(pos) = rest.find(part) {
-            rest = &rest[pos + part.len()..];
-        } else {
-            return false;
-        }
-    }
-    true
+    crate::glob::glob_match_flat(pat, text, crate::glob::GlobOptions::EXACT_STAR_ONLY)
 }
 
 pub(super) fn pattern_matches_rel_single(raw_pattern: &str, rel: &str) -> bool {

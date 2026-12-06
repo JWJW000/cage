@@ -1,5 +1,8 @@
 use super::remediate::find_git_repo_root;
-use super::{display_home_path, read_regular_file_capped, AuditFinding, Severity};
+use super::{
+    display_home_path, normalize_rel_posix_path, read_regular_file_capped,
+    resolve_abs_path_with_base, AuditFinding, Severity, SENSITIVE_DOTFILES,
+};
 use crate::guard::{
     has_potential_secret_dlp_hit, mask_secret_preview, scan_secret_dlp_hits,
 };
@@ -12,24 +15,8 @@ use std::sync::OnceLock;
 use walkdir::WalkDir;
 
 pub fn audit_sensitive_dotfiles(home: &Path, findings: &mut Vec<AuditFinding>) {
-    let sensitive_files = [
-        (home.join(".claude.json"), "Claude Code 会话与配置", Severity::Medium),
-        (home.join(".claude").join(".credentials.json"), "Claude Code OAuth 凭据", Severity::High),
-        (home.join(".config").join("cage").join("config.json"), "Cage 配置与模型密钥", Severity::High),
-        (home.join(".local").join("share").join("opencode").join("auth.json"), "OpenCode 认证凭据", Severity::High),
-        (home.join(".aws").join("credentials"), "AWS 凭据文件", Severity::Medium),
-        (home.join(".npmrc"), "npm 认证配置", Severity::Medium),
-        (home.join(".pypirc"), "PyPI 认证配置", Severity::Medium),
-        (home.join(".netrc"), "netrc 凭据", Severity::Medium),
-        (home.join(".codex").join("auth.json"), "Codex CLI 认证凭据", Severity::High),
-        (home.join(".gemini").join("oauth_creds.json"), "Gemini OAuth 凭据", Severity::High),
-        (home.join(".config").join("gh").join("hosts.yml"), "GitHub CLI 认证配置", Severity::Medium),
-        (home.join(".kube").join("config"), "Kubernetes 集群凭据", Severity::High),
-        (home.join(".docker").join("config.json"), "Docker 仓库认证配置", Severity::Medium),
-        (home.join(".git-credentials"), "Git 明文凭据存储", Severity::High),
-    ];
-
-    for (path, desc, sev) in sensitive_files {
+    for &(rel, desc, sev) in SENSITIVE_DOTFILES {
+        let path = home.join(rel);
         if let Ok(meta) = fs::symlink_metadata(&path) {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 continue;
@@ -241,94 +228,17 @@ pub(super) fn audit_dotfile_credentials(home: &Path, findings: &mut Vec<AuditFin
     }
 }
 
-fn char_eq_platform(a: char, b: char) -> bool {
-    if cfg!(target_os = "macos") {
-        a.eq_ignore_ascii_case(&b)
-    } else {
-        a == b
-    }
-}
-
-fn glob_match_segment(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && (char_eq_platform(p[pi], t[ti]) || p[pi] == '?') {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_idx = Some(pi);
-            match_idx = ti;
-            pi += 1;
-        } else if let Some(si) = star_idx {
-            pi = si + 1;
-            match_idx += 1;
-            ti = match_idx;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
-}
-
-fn collapse_glob_segments<'a>(pat: &'a str) -> Vec<&'a str> {
-    let mut out: Vec<&'a str> = Vec::new();
-    for seg in pat.split('/').filter(|s| !s.is_empty()) {
-        if seg == "**" && out.last() == Some(&"**") {
-            continue;
-        }
-        out.push(seg);
-    }
-    out
-}
-
-fn match_path_segments(p_segs: &[&str], t_segs: &[&str]) -> bool {
-    // Iterative two-pointer / DP avoids exponential recursion on repeated `**` globs.
-    let pn = p_segs.len();
-    let tn = t_segs.len();
-    let mut dp = vec![false; tn + 1];
-    dp[0] = true;
-    for &p in p_segs {
-        let mut next = vec![false; tn + 1];
-        if p == "**" {
-            let mut seen_true = false;
-            for j in 0..=tn {
-                if dp[j] {
-                    seen_true = true;
-                }
-                next[j] = seen_true;
-            }
-        } else {
-            for j in 0..tn {
-                if dp[j] && glob_match_segment(p, t_segs[j]) {
-                    next[j + 1] = true;
-                }
-            }
-        }
-        dp = next;
-        let _ = pn;
-    }
-    dp[tn]
-}
-
 fn gitignore_rule_matches_segs(pat: &str, anchored: bool, segs: &[&str]) -> bool {
     if segs.is_empty() {
         return false;
     }
+    let opts = crate::glob::GlobOptions::PLATFORM_PATH;
     if pat.contains('/') {
-        let p_segs = collapse_glob_segments(pat);
-        match_path_segments(&p_segs, segs)
+        crate::glob::glob_match_path_segments(pat, segs, opts)
     } else if anchored {
-        segs.len() == 1 && glob_match_segment(pat, segs[0])
+        segs.len() == 1 && crate::glob::glob_match_flat(pat, segs[0], opts)
     } else {
-        glob_match_segment(pat, segs[segs.len() - 1])
+        crate::glob::glob_match_flat(pat, segs[segs.len() - 1], opts)
     }
 }
 
@@ -448,13 +358,8 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
     }
 
     let mut candidates: Vec<ScannableCandidate> = Vec::new();
-    let abs_cwd = if cwd.is_absolute() {
-        cwd.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|d| d.join(cwd))
-            .unwrap_or_else(|_| cwd.to_path_buf())
-    };
+    let base_cwd = std::env::current_dir().ok();
+    let abs_cwd = resolve_abs_path_with_base(cwd, base_cwd.as_deref());
     let rel_base = repo_root.as_deref().unwrap_or(&abs_cwd);
 
     for entry in walker.flatten() {
@@ -462,13 +367,7 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
             continue;
         }
         let path = entry.path();
-        let abs_path = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()
-                .map(|d| d.join(path))
-                .unwrap_or_else(|_| path.to_path_buf())
-        };
+        let abs_path = resolve_abs_path_with_base(path, base_cwd.as_deref());
         let file_name = entry.file_name().to_string_lossy().into_owned();
         let lower_name = file_name.to_ascii_lowercase();
         let is_env = (lower_name == ".env" || lower_name.starts_with(".env."))
@@ -481,11 +380,8 @@ pub fn audit_workspace_files(cwd: &Path, findings: &mut Vec<AuditFinding>) {
         let is_key_file = matches!(ext.as_str(), "pem" | "key");
 
         let rel_path_opt = in_git_repo.then(|| {
-            abs_path
-                .strip_prefix(rel_base)
-                .unwrap_or(&abs_path)
-                .to_string_lossy()
-                .replace('\\', "/")
+            normalize_rel_posix_path(&abs_path, rel_base)
+                .unwrap_or_else(|| abs_path.to_string_lossy().replace('\\', "/"))
         });
         let is_tracked = rel_path_opt
             .as_deref()

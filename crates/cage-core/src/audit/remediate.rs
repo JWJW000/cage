@@ -1,5 +1,8 @@
 use super::dotfiles::is_path_gitignored;
-use super::{display_home_path, read_regular_file_capped, run_command_bounded_timeout};
+use super::{
+    display_home_path, normalize_rel_posix_path, read_regular_file_capped,
+    resolve_abs_path_with_base, run_command_bounded_timeout, SENSITIVE_DOTFILES,
+};
 use crate::{CageError, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -112,22 +115,9 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
         )));
     }
 
-    let allowed_exact = [
-        home.join(".claude.json"),
-        home.join(".claude").join(".credentials.json"),
-        home.join(".config").join("cage").join("config.json"),
-        home.join(".local").join("share").join("opencode").join("auth.json"),
-        home.join(".aws").join("credentials"),
-        home.join(".npmrc"),
-        home.join(".pypirc"),
-        home.join(".netrc"),
-        home.join(".codex").join("auth.json"),
-        home.join(".gemini").join("oauth_creds.json"),
-        home.join(".config").join("gh").join("hosts.yml"),
-        home.join(".kube").join("config"),
-        home.join(".docker").join("config.json"),
-        home.join(".git-credentials"),
-    ];
+    let is_allowed_exact = SENSITIVE_DOTFILES
+        .iter()
+        .any(|(rel, _, _)| home.join(rel) == expanded);
     let is_ssh_privkey = expanded.parent() == Some(&home.join(".ssh"))
         && expanded
             .file_name()
@@ -144,7 +134,7 @@ pub fn fix_file_permissions_in_home(target: &str, home: &Path) -> Result<String>
         String::from_utf8_lossy(&head).contains("PRIVATE KEY")
     };
 
-    if !allowed_exact.contains(&expanded) && !is_ssh_privkey && !is_private_key_ext {
+    if !is_allowed_exact && !is_ssh_privkey && !is_private_key_ext {
         return Err(CageError::SafetyBlocked(format!(
             "Refusing chmod on non-whitelisted path: {}",
             expanded.display()
@@ -245,9 +235,17 @@ fn validate_gitignore_repo_dir(p: &Path, repo_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Safely append `.env` and `.env.*` to `.gitignore` inside a Git repository.
-pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
-    let p = PathBuf::from(env_or_repo_path);
+struct GitignoreTargetCtx {
+    gitignore: PathBuf,
+    existing: String,
+    file: fs::File,
+    target_rel: Option<String>,
+    target_fname: String,
+    target_lower: String,
+}
+
+fn prepare_gitignore_target(raw_path: &str, default_fname: &str) -> Result<GitignoreTargetCtx> {
+    let p = PathBuf::from(raw_path);
     let repo_dir = find_git_repo_root(&p).ok_or_else(|| {
         CageError::SafetyBlocked(format!(
             "Target directory is not a Git repository: {}",
@@ -255,115 +253,110 @@ pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
         ))
     })?;
     validate_gitignore_repo_dir(&p, &repo_dir)?;
-
-    let abs_p = if p.is_absolute() {
-        p.clone()
-    } else {
-        std::env::current_dir()
-            .map(|d| d.join(&p))
-            .unwrap_or_else(|_| p.clone())
-    };
+    let cwd = std::env::current_dir().ok();
+    let abs_p = resolve_abs_path_with_base(&p, cwd.as_deref());
     let gitignore = repo_dir.join(".gitignore");
-    let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
-    let target_rel = abs_p
-        .strip_prefix(&repo_dir)
-        .ok()
-        .map(|r| r.to_string_lossy().replace('\\', "/"));
+    let (existing, file) = open_gitignore_safely_for_append(&gitignore)?;
+    let target_rel = normalize_rel_posix_path(&abs_p, &repo_dir);
     let target_fname = abs_p
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(".env");
+        .unwrap_or(default_fname)
+        .to_string();
     let target_lower = target_fname.to_ascii_lowercase();
-    let target_ignored = target_rel
+    Ok(GitignoreTargetCtx {
+        gitignore,
+        existing,
+        file,
+        target_rel,
+        target_fname,
+        target_lower,
+    })
+}
+
+/// Safely append `.env` and `.env.*` to `.gitignore` inside a Git repository.
+pub fn fix_gitignore_env(env_or_repo_path: &str) -> Result<String> {
+    let mut ctx = prepare_gitignore_target(env_or_repo_path, ".env")?;
+    let target_ignored = ctx
+        .target_rel
         .as_deref()
-        .filter(|r| !r.is_empty() && (target_lower == ".env" || target_lower.starts_with(".env.")))
-        .map(|r| is_path_gitignored(&existing, r, target_fname))
+        .filter(|r| !r.is_empty() && (ctx.target_lower == ".env" || ctx.target_lower.starts_with(".env.")))
+        .map(|r| is_path_gitignored(&ctx.existing, r, &ctx.target_fname))
         .unwrap_or(true);
-    let has_exact_env = is_path_gitignored(&existing, ".env", ".env")
-        && is_path_gitignored(&existing, "sub/.env", ".env")
-        && (target_lower != ".env" || target_ignored || existing.lines().any(|l| l.trim() == ".env"));
-    let has_env_wildcard = is_path_gitignored(&existing, ".env.local", ".env.local")
-        && is_path_gitignored(&existing, "sub/.env.local", ".env.local")
-        && (target_lower == ".env" || target_ignored || existing.lines().any(|l| l.trim() == ".env.*"));
-    let has_example_negation = existing
+    let has_exact_env = is_path_gitignored(&ctx.existing, ".env", ".env")
+        && is_path_gitignored(&ctx.existing, "sub/.env", ".env")
+        && (ctx.target_lower != ".env"
+            || target_ignored
+            || ctx.existing.lines().any(|l| l.trim() == ".env"));
+    let has_env_wildcard = is_path_gitignored(&ctx.existing, ".env.local", ".env.local")
+        && is_path_gitignored(&ctx.existing, "sub/.env.local", ".env.local")
+        && (ctx.target_lower == ".env"
+            || target_ignored
+            || ctx.existing.lines().any(|l| l.trim() == ".env.*"));
+    let has_example_negation = ctx
+        .existing
         .lines()
         .any(|l| matches!(l.trim(), "!.env.example" | "!/.env.example"));
     if has_exact_env && has_env_wildcard {
-        return Ok(format!(".env is already ignored in {}", gitignore.display()));
+        return Ok(format!(".env is already ignored in {}", ctx.gitignore.display()));
     }
 
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        writeln!(file)?;
+    if !ctx.existing.is_empty() && !ctx.existing.ends_with('\n') {
+        writeln!(ctx.file)?;
     }
-    writeln!(file, "\n# Added by cage security audit")?;
+    writeln!(ctx.file, "\n# Added by cage security audit")?;
     if !has_exact_env {
-        writeln!(file, ".env")?;
+        writeln!(ctx.file, ".env")?;
     }
     if !has_env_wildcard {
-        writeln!(file, ".env.*")?;
+        writeln!(ctx.file, ".env.*")?;
     }
     if !has_example_negation {
-        writeln!(file, "!.env.example")?;
+        writeln!(ctx.file, "!.env.example")?;
     }
-    Ok(format!("Added .env rules to {}", gitignore.display()))
+    Ok(format!("Added .env rules to {}", ctx.gitignore.display()))
 }
 
 /// Safely append `*.pem` and `*.key` to `.gitignore` inside a Git repository.
 pub fn fix_gitignore_keys(target: &str) -> Result<String> {
-    let p = PathBuf::from(target);
-    let repo_dir = find_git_repo_root(&p).ok_or_else(|| {
-        CageError::SafetyBlocked(format!(
-            "Target directory is not a Git repository: {}",
-            p.display()
-        ))
-    })?;
-    validate_gitignore_repo_dir(&p, &repo_dir)?;
-
-    let abs_p = if p.is_absolute() {
-        p.clone()
-    } else {
-        std::env::current_dir()
-            .map(|d| d.join(&p))
-            .unwrap_or_else(|_| p.clone())
-    };
-    let gitignore = repo_dir.join(".gitignore");
-    let (existing, mut file) = open_gitignore_safely_for_append(&gitignore)?;
-    let target_rel = abs_p
-        .strip_prefix(&repo_dir)
-        .ok()
-        .map(|r| r.to_string_lossy().replace('\\', "/"));
-    let target_fname = abs_p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    let target_lower = target_fname.to_ascii_lowercase();
-    let target_ignored = target_rel
+    let mut ctx = prepare_gitignore_target(target, "")?;
+    let target_ignored = ctx
+        .target_rel
         .as_deref()
-        .filter(|r| !r.is_empty() && !target_fname.is_empty())
-        .map(|r| is_path_gitignored(&existing, r, target_fname))
+        .filter(|r| !r.is_empty() && !ctx.target_fname.is_empty())
+        .map(|r| is_path_gitignored(&ctx.existing, r, &ctx.target_fname))
         .unwrap_or(true);
-    let has_pem = is_path_gitignored(&existing, "a.pem", "a.pem")
-        && is_path_gitignored(&existing, "sub/a.pem", "a.pem")
-        && (!target_lower.ends_with(".pem")
+    let has_pem = is_path_gitignored(&ctx.existing, "a.pem", "a.pem")
+        && is_path_gitignored(&ctx.existing, "sub/a.pem", "a.pem")
+        && (!ctx.target_lower.ends_with(".pem")
             || target_ignored
-            || existing.lines().any(|l| l.trim() == "*.pem"));
-    let has_key = is_path_gitignored(&existing, "a.key", "a.key")
-        && is_path_gitignored(&existing, "sub/a.key", "a.key")
-        && (!target_lower.ends_with(".key")
+            || ctx.existing.lines().any(|l| l.trim() == "*.pem"));
+    let has_key = is_path_gitignored(&ctx.existing, "a.key", "a.key")
+        && is_path_gitignored(&ctx.existing, "sub/a.key", "a.key")
+        && (!ctx.target_lower.ends_with(".key")
             || target_ignored
-            || existing.lines().any(|l| l.trim() == "*.key"));
+            || ctx.existing.lines().any(|l| l.trim() == "*.key"));
     if has_pem && has_key {
-        return Ok(format!("Key patterns already ignored in {}", gitignore.display()));
+        return Ok(format!(
+            "Key patterns already ignored in {}",
+            ctx.gitignore.display()
+        ));
     }
 
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        writeln!(file)?;
+    if !ctx.existing.is_empty() && !ctx.existing.ends_with('\n') {
+        writeln!(ctx.file)?;
     }
-    writeln!(file, "\n# Added by cage key audit")?;
+    writeln!(ctx.file, "\n# Added by cage key audit")?;
     if !has_pem {
-        writeln!(file, "*.pem")?;
+        writeln!(ctx.file, "*.pem")?;
     }
     if !has_key {
-        writeln!(file, "*.key")?;
+        writeln!(ctx.file, "*.key")?;
     }
-    Ok(format!("Added private key rules to {}", gitignore.display()))
+    Ok(format!(
+        "Added private key rules to {}",
+        ctx.gitignore.display()
+    ))
 }
 
 /// Dispatch deterministic auto-fix for a supported audit finding ID.

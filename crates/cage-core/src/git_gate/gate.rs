@@ -139,6 +139,39 @@ impl Drop for StageDirGuard {
     }
 }
 
+struct StagedIndexEntry {
+    mode: String,
+    oid: String,
+    stage: String,
+    rel: String,
+}
+
+impl StagedIndexEntry {
+    fn parse(raw: &[u8]) -> Option<Self> {
+        let tab_pos = raw.iter().position(|&b| b == b'\t')?;
+        let meta_part = String::from_utf8_lossy(&raw[..tab_pos]);
+        let mut meta_parts = meta_part.split_whitespace();
+        let mode = meta_parts.next().unwrap_or("").to_string();
+        let oid = meta_parts.next().unwrap_or("").to_string();
+        let stage = meta_parts.next().unwrap_or("0").to_string();
+        let rel = String::from_utf8_lossy(&raw[tab_pos + 1..]).into_owned();
+        Some(Self {
+            mode,
+            oid,
+            stage,
+            rel,
+        })
+    }
+
+    fn blob_spec(&self) -> String {
+        if !self.oid.is_empty() && self.oid.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.oid.clone()
+        } else {
+            format!(":0:{}", self.rel)
+        }
+    }
+}
+
 /// Audit the full staged Git index view of trust-sensitive files rather than the working tree,
 /// preventing index/worktree split bypasses and failing closed on oversize blobs, symlinks, or gitlinks.
 pub(crate) fn audit_staged_repo_trust_report(
@@ -159,23 +192,17 @@ pub(crate) fn audit_staged_repo_trust_report(
     let mut extra_findings: Vec<RepoTrustFinding> = Vec::new();
     let mut seen_lower_paths: HashMap<String, String> = HashMap::new();
 
-    for entry in ls_out.stdout.split(|b| *b == 0) {
-        if entry.is_empty() {
+    for raw_entry in ls_out.stdout.split(|b| *b == 0) {
+        if raw_entry.is_empty() {
             continue;
         }
-        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+        let Some(entry) = StagedIndexEntry::parse(raw_entry) else {
             continue;
         };
-        let meta_part = String::from_utf8_lossy(&entry[..tab_pos]);
-        let mut meta_parts = meta_part.split_whitespace();
-        let mode = meta_parts.next().unwrap_or("");
-        let oid = meta_parts.next().unwrap_or("");
-        let stage_num = meta_parts.next().unwrap_or("0");
-        let rel = String::from_utf8_lossy(&entry[tab_pos + 1..]).into_owned();
-        if !is_repo_trust_sensitive_path(&rel) {
+        if !is_repo_trust_sensitive_path(&entry.rel) {
             continue;
         }
-        let rel_path = Path::new(&rel);
+        let rel_path = Path::new(&entry.rel);
         if rel_path.is_absolute()
             || !rel_path
                 .components()
@@ -183,44 +210,46 @@ pub(crate) fn audit_staged_repo_trust_report(
         {
             continue;
         }
-        if stage_num != "0" {
+        if entry.stage != "0" {
             extra_findings.push(RepoTrustFinding {
                 id: "TRUST-CONFLICT-01".into(),
                 severity: Severity::Critical,
                 category: "索引冲突风险".into(),
-                file: rel,
+                file: entry.rel,
                 title: "暂存区信任敏感路径存在未合并冲突状态".into(),
                 detail: format!(
-                    "索引阶段 {stage_num} 表明该信任敏感文件处于未解决冲突态，已按 fail-closed 拦截。"
+                    "索引阶段 {} 表明该信任敏感文件处于未解决冲突态，已按 fail-closed 拦截。",
+                    entry.stage
                 ),
                 remediation: "解决合并冲突并重新暂存后再提交。".into(),
                 auto_fixable: false,
             });
             continue;
         }
-        let lower_rel = rel.to_ascii_lowercase();
+        let lower_rel = entry.rel.to_ascii_lowercase();
         if let Some(prev) = seen_lower_paths.get(&lower_rel) {
             extra_findings.push(RepoTrustFinding {
                 id: "TRUST-COLLISION-01".into(),
                 severity: Severity::Critical,
                 category: "大小写碰撞风险".into(),
-                file: rel.clone(),
+                file: entry.rel.clone(),
                 title: "暂存区信任敏感路径存在大小写碰撞文件".into(),
                 detail: format!(
-                    "索引同时包含 `{prev}` 与 `{rel}`，在大小写不敏感文件系统上可能互相覆盖并绕过审计。"
+                    "索引同时包含 `{prev}` 与 `{}`，在大小写不敏感文件系统上可能互相覆盖并绕过审计。",
+                    entry.rel
                 ),
                 remediation: "移除重复大小写变体，仅保留单一规范路径。".into(),
                 auto_fixable: false,
             });
             continue;
         }
-        seen_lower_paths.insert(lower_rel, rel.clone());
-        if mode == "120000" {
+        seen_lower_paths.insert(lower_rel, entry.rel.clone());
+        if entry.mode == "120000" {
             extra_findings.push(RepoTrustFinding {
                 id: "TRUST-SYMLINK-01".into(),
                 severity: Severity::Critical,
                 category: "符号链接风险".into(),
-                file: rel,
+                file: entry.rel,
                 title: "暂存区在信任敏感路径中提交了符号链接".into(),
                 detail: "仓库级 Agent/MCP/技能配置不允许通过符号链接指向外部文件或目录。".into(),
                 remediation: "移除该符号链接，改为提交常规文本文件。".into(),
@@ -228,12 +257,12 @@ pub(crate) fn audit_staged_repo_trust_report(
             });
             continue;
         }
-        if mode == "160000" {
+        if entry.mode == "160000" {
             extra_findings.push(RepoTrustFinding {
                 id: "TRUST-GITLINK-01".into(),
                 severity: Severity::Critical,
                 category: "子模块风险".into(),
-                file: rel,
+                file: entry.rel,
                 title: "暂存区在信任敏感路径中提交了 Git 子模块".into(),
                 detail: "禁止通过子模块（160000）绕过仓库级 Agent/MCP 配置审计。".into(),
                 remediation: "移除信任敏感目录下的子模块，改为提交可审计的常规文本文件。".into(),
@@ -241,11 +270,7 @@ pub(crate) fn audit_staged_repo_trust_report(
             });
             continue;
         }
-        let spec = if !oid.is_empty() && oid.chars().all(|c| c.is_ascii_hexdigit()) {
-            oid.to_string()
-        } else {
-            format!(":0:{rel}")
-        };
+        let spec = entry.blob_spec();
         let Some((bytes, truncated)) =
             read_git_blob_capped(&repo_root, &spec, MAX_STAGED_TRUST_BLOB_BYTES)
         else {
@@ -253,7 +278,7 @@ pub(crate) fn audit_staged_repo_trust_report(
                 id: "TRUST-BLOB-ERR".into(),
                 severity: Severity::Critical,
                 category: "暂存对象异常".into(),
-                file: rel,
+                file: entry.rel,
                 title: "暂存区信任敏感文件无法读取对象内容".into(),
                 detail: "无法读取暂存对象（可能处于未合并冲突态或对象损坏），已按 fail-closed 拦截。".into(),
                 remediation: "解决索引冲突并重新暂存后再提交。".into(),
@@ -266,7 +291,7 @@ pub(crate) fn audit_staged_repo_trust_report(
                 id: "TRUST-OVERSIZE-01".into(),
                 severity: Severity::Critical,
                 category: "超大配置文件".into(),
-                file: rel,
+                file: entry.rel,
                 title: "暂存区信任敏感配置文件超过 1 MB 安全上限".into(),
                 detail: "超大配置文件可能用于填充截断并绕过 JSON/TOML 投毒解析，已按 fail-closed 拦截。".into(),
                 remediation: "精简该配置文件至 1 MB 以内后再提交。".into(),
@@ -303,43 +328,33 @@ pub(crate) fn read_staged_policy_blob(root: &Path) -> Result<Option<Vec<u8>>> {
             String::from_utf8_lossy(&ls_out.stderr).trim()
         )));
     }
-    let entries: Vec<&[u8]> = ls_out
+    let raw_entries: Vec<&[u8]> = ls_out
         .stdout
         .split(|b| *b == 0)
         .filter(|e| !e.is_empty())
         .collect();
-    if entries.is_empty() {
+    if raw_entries.is_empty() {
         return Ok(None);
     }
-    if entries.len() > 1 {
+    if raw_entries.len() > 1 {
         return Err(CageError::SafetyBlocked(
             "安全拦截：暂存区 .cage.toml 存在多个冲突索引项".into(),
         ));
     }
-    let entry = entries[0];
-    let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+    let Some(entry) = StagedIndexEntry::parse(raw_entries[0]) else {
         return Ok(None);
     };
-    let meta_str = String::from_utf8_lossy(&entry[..tab_pos]);
-    let mut meta_parts = meta_str.split_whitespace();
-    let mode = meta_parts.next().unwrap_or("");
-    let oid = meta_parts.next().unwrap_or("");
-    let stage_num = meta_parts.next().unwrap_or("0");
-    if stage_num != "0" {
+    if entry.stage != "0" {
         return Err(CageError::SafetyBlocked(
             "安全拦截：暂存区 .cage.toml 处于未合并冲突状态".into(),
         ));
     }
-    if mode == "120000" || mode == "160000" {
+    if entry.mode == "120000" || entry.mode == "160000" {
         return Err(CageError::SafetyBlocked(
             "安全拦截：暂存区 .cage.toml 不允许为符号链接或子模块".into(),
         ));
     }
-    let spec = if !oid.is_empty() && oid.chars().all(|c| c.is_ascii_hexdigit()) {
-        oid.to_string()
-    } else {
-        ":0:.cage.toml".to_string()
-    };
+    let spec = entry.blob_spec();
     let Some((bytes, truncated)) = read_git_blob_capped(&repo_root, &spec, 128 * 1024) else {
         return Err(CageError::SafetyBlocked(
             "安全拦截：无法读取暂存区 .cage.toml 对象内容".into(),

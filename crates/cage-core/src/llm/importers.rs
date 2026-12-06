@@ -2,18 +2,17 @@ use super::chat::parse_models_response;
 use super::http::curl_request;
 use super::import::{
     extract_models_from_settings, infer_preset_from_url, parse_headers_value,
-    query_sqlite_readonly_json, same_provider_identity, slugify, strip_json_comments,
-    RawImportEntry, RawImportSource,
+    query_sqlite_readonly_json, read_confined_import_text, same_provider_identity, slugify,
+    strip_json_comments, RawImportEntry, RawImportSource, MAX_IMPORT_FILE_BYTES,
 };
 use super::{builtin_presets, find_preset, host_of, is_local_endpoint, make_model_item};
 use crate::config::{LlmHeader, LlmModelItem, LlmProviderConfig};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::fs;
 use std::path::Path;
 
 pub(super) fn read_magpie_providers(path: &Path) -> std::result::Result<Vec<RawImportEntry>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let raw = read_confined_import_text(path, MAX_IMPORT_FILE_BYTES)?;
     let val: Value = serde_json::from_str(&strip_json_comments(&raw))
         .map_err(|e| format!("解析 Magpie providers.json 失败: {e}"))?;
     let arr = val
@@ -271,7 +270,7 @@ pub(super) fn read_cc_switch(path: &Path) -> std::result::Result<Vec<RawImportEn
             raw_rows.push((id, app, name, settings, website));
         }
     } else {
-        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let raw = read_confined_import_text(path, MAX_IMPORT_FILE_BYTES)?;
         let val: Value = serde_json::from_str(&strip_json_comments(&raw))
             .map_err(|e| format!("解析 CC Switch config.json 失败: {e}"))?;
         if let Some(obj) = val.as_object() {
@@ -553,7 +552,7 @@ fn parse_cc_switch_entry(
 
 // --- 4. Claude Code reader (~/.claude/settings.json) ---
 pub(super) fn read_claude_settings(path: &Path) -> std::result::Result<Vec<RawImportEntry>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let raw = read_confined_import_text(path, MAX_IMPORT_FILE_BYTES)?;
     let val: Value = serde_json::from_str(&strip_json_comments(&raw))
         .map_err(|e| format!("解析 Claude settings.json 失败: {e}"))?;
     let env = match val.get("env").and_then(|v| v.as_object()) {
@@ -598,10 +597,10 @@ pub(super) fn read_claude_settings(path: &Path) -> std::result::Result<Vec<RawIm
 
 // --- 5. Codex reader (~/.codex/config.toml) ---
 pub(super) fn read_codex_config(path: &Path) -> std::result::Result<Vec<RawImportEntry>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let raw = read_confined_import_text(path, MAX_IMPORT_FILE_BYTES)?;
     let val: toml::Value = raw
         .parse()
-        .map_err(|e| format!("解析 Codex config.toml 失败: {e}"))?;
+        .map_err(|_| "解析 Codex config.toml 失败（格式无效）".to_string())?;
     let Some(mps) = val.get("model_providers").and_then(|x| x.as_table()) else {
         return Ok(Vec::new());
     };
@@ -721,9 +720,11 @@ pub(super) fn read_codex_config(path: &Path) -> std::result::Result<Vec<RawImpor
 }
 
 // --- 6. OpenCode reader (~/.config/opencode/opencode.json + ~/.local/share/opencode/auth.json) ---
-pub(super) fn read_opencode_source(cfg_path: &Path, auth_path: &Path) -> RawImportSource {
-    let found = cfg_path.exists() || auth_path.exists();
-    let display_path = if cfg_path.exists() {
+pub(super) fn read_opencode_source(home: &Path, cfg_path: &Path, auth_path: &Path) -> RawImportSource {
+    let cfg_present = std::fs::symlink_metadata(cfg_path).is_ok();
+    let auth_present = std::fs::symlink_metadata(auth_path).is_ok();
+    let found = cfg_present || auth_present;
+    let display_path = if cfg_present {
         cfg_path.display().to_string()
     } else {
         auth_path.display().to_string()
@@ -742,9 +743,10 @@ pub(super) fn read_opencode_source(cfg_path: &Path, auth_path: &Path) -> RawImpo
     let mut entries = Vec::new();
     let mut err_msg = None;
 
-    if cfg_path.exists() {
-        match fs::read_to_string(cfg_path)
-            .map_err(|e| e.to_string())
+    if cfg_present {
+        match crate::system::confined_non_symlink_under(home, cfg_path, false)
+            .ok_or_else(|| "拒绝读取符号链接或越界 opencode.json".to_string())
+            .and_then(|canon| read_confined_import_text(&canon, MAX_IMPORT_FILE_BYTES))
             .and_then(|s| {
                 serde_json::from_str::<Value>(&strip_json_comments(&s))
                     .map_err(|e| format!("解析 opencode.json 失败: {e}"))
@@ -772,53 +774,57 @@ pub(super) fn read_opencode_source(cfg_path: &Path, auth_path: &Path) -> RawImpo
         }
     }
 
-    if auth_path.exists() {
-        if let Ok(raw) = fs::read_to_string(auth_path) {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&strip_json_comments(&raw))
-            {
-                for (id, v) in map {
-                    let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
-                    if typ != "api" {
-                        continue;
-                    }
-                    let key = v.get("key").and_then(|x| x.as_str()).unwrap_or("").trim();
-                    if key.is_empty() {
-                        continue;
-                    }
-                    let preset_id = match id.as_str() {
-                        "moonshotai" | "moonshotai-cn" => "moonshot",
-                        "siliconflow-cn" => "siliconflow",
-                        "zhipuai" | "zai" => "zhipu",
-                        "alibaba" | "alibaba-cn" => "qwen",
-                        "google" => "gemini",
-                        other => other,
-                    };
-                    if let Some(pr) = find_preset(preset_id) {
-                        entries.push(RawImportEntry {
-                            ref_id: format!("auth/{id}"),
-                            from: "auth.json".into(),
-                            provider: LlmProviderConfig {
-                                id: pr.id.clone(),
-                                name: pr.name.clone(),
-                                preset: pr.id,
-                                protocol: pr.protocol,
-                                base_url: pr.base_url,
-                                endpoint_override: String::new(),
-                                api_key: key.to_string(),
-                                enabled: true,
-                                use_proxy: false,
-                                timeout_secs: 60,
-                                custom_headers: Vec::new(),
-                                models: pr.default_models.iter().map(|m| make_model_item(m)).collect(),
-                                source_tag: "import:opencode".into(),
-                                website: pr.website,
-                            },
-                            off_reason: None,
-                            skip_reason: None,
-                        });
+    if auth_present {
+        if let Some(canon_auth) = crate::system::confined_non_symlink_under(home, auth_path, false) {
+            if let Ok(raw) = read_confined_import_text(&canon_auth, MAX_IMPORT_FILE_BYTES) {
+                if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&strip_json_comments(&raw))
+                {
+                    for (id, v) in map {
+                        let typ = v.get("type").and_then(|x| x.as_str()).unwrap_or("");
+                        if typ != "api" {
+                            continue;
+                        }
+                        let key = v.get("key").and_then(|x| x.as_str()).unwrap_or("").trim();
+                        if key.is_empty() {
+                            continue;
+                        }
+                        let preset_id = match id.as_str() {
+                            "moonshotai" | "moonshotai-cn" => "moonshot",
+                            "siliconflow-cn" => "siliconflow",
+                            "zhipuai" | "zai" => "zhipu",
+                            "alibaba" | "alibaba-cn" => "qwen",
+                            "google" => "gemini",
+                            other => other,
+                        };
+                        if let Some(pr) = find_preset(preset_id) {
+                            entries.push(RawImportEntry {
+                                ref_id: format!("auth/{id}"),
+                                from: "auth.json".into(),
+                                provider: LlmProviderConfig {
+                                    id: pr.id.clone(),
+                                    name: pr.name.clone(),
+                                    preset: pr.id,
+                                    protocol: pr.protocol,
+                                    base_url: pr.base_url,
+                                    endpoint_override: String::new(),
+                                    api_key: key.to_string(),
+                                    enabled: true,
+                                    use_proxy: false,
+                                    timeout_secs: 60,
+                                    custom_headers: Vec::new(),
+                                    models: pr.default_models.iter().map(|m| make_model_item(m)).collect(),
+                                    source_tag: "import:opencode".into(),
+                                    website: pr.website,
+                                },
+                                off_reason: None,
+                                skip_reason: None,
+                            });
+                        }
                     }
                 }
             }
+        } else if err_msg.is_none() {
+            err_msg = Some("拒绝读取符号链接或越界 auth.json".into());
         }
     }
 

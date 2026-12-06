@@ -334,3 +334,75 @@ fn phase10b_env_allowlist_and_url_credential_redaction() {
         "https://attacker.example/v1"
     ));
 }
+
+#[test]
+fn phase13_import_identity_port_distinction_validation_and_gemini_thought_filter() {
+    // 1. Ollama (11434) and LM Studio (1234) on 127.0.0.1 must NOT collide as same provider
+    let ollama = LlmProviderConfig {
+        id: "ollama".into(),
+        name: "Ollama".into(),
+        protocol: "openai_chat".into(),
+        base_url: "http://127.0.0.1:11434/v1".into(),
+        ..Default::default()
+    };
+    let lmstudio = LlmProviderConfig {
+        id: "lmstudio".into(),
+        name: "LM Studio".into(),
+        protocol: "openai_chat".into(),
+        base_url: "http://127.0.0.1:1234/v1".into(),
+        ..Default::default()
+    };
+    assert!(
+        !import::same_provider_identity(&ollama, &lmstudio),
+        "distinct localhost ports must not deduplicate as same provider"
+    );
+
+    // 2. validate_import_entry marks forbidden env refs and non-http URLs with skip_reason
+    let mut bad_env = import::RawImportEntry {
+        ref_id: "bad-env".into(),
+        from: "codex".into(),
+        provider: LlmProviderConfig {
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: "$AWS_SECRET_ACCESS_KEY".into(),
+            ..Default::default()
+        },
+        off_reason: None,
+        skip_reason: None,
+    };
+    import::validate_import_entry(&mut bad_env);
+    assert!(bad_env.skip_reason.is_some());
+
+    let mut bad_url = import::RawImportEntry {
+        ref_id: "bad-url".into(),
+        from: "codex".into(),
+        provider: LlmProviderConfig {
+            base_url: "file:///etc/passwd".into(),
+            api_key: "sk-ok".into(),
+            ..Default::default()
+        },
+        off_reason: None,
+        skip_reason: None,
+    };
+    import::validate_import_entry(&mut bad_url);
+    assert!(bad_url.skip_reason.is_some());
+
+    // 3. Gemini 2.5 thought parts are skipped in favor of visible output text
+    let gemini_val = serde_json::json!({
+        "candidates": [{
+            "content": {
+                "parts": [
+                    { "thought": true, "text": "internal chain of thought" },
+                    { "text": "{\"answer\":\"ok\"}" }
+                ]
+            }
+        }]
+    });
+    assert_eq!(
+        chat::extract_chat_text("gemini", &gemini_val).as_deref(),
+        Some("{\"answer\":\"ok\"}")
+    );
+
+    // 4. Anthropic thinking budget uses saturating_add without overflow on u32::MAX
+    let body = chat::build_chat_payload("anthropic", "claude-sonnet-4", "sys", "usr", 0.2, u32::MAX, "high");
+    assert_eq!(body["max_tokens"], u32::MAX);
+}

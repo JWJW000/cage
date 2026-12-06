@@ -268,23 +268,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             Ok(out)
         }
         "get_session_handoff" => {
-            let target_agent = args
-                .get("target_agent")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("claude");
-            let explicit_sid = args
-                .get("session_id")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let proj_filter = args
-                .get("project_path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let target_agent = super::optional_str(args, "target_agent")?.unwrap_or("claude");
+            let explicit_sid = super::optional_str(args, "session_id")?.map(str::to_string);
+            let proj_filter = super::optional_str(args, "project_path")?;
 
             let resolved_sid = if let Some(sid) = explicit_sid {
                 sid

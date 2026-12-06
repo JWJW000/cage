@@ -1,15 +1,26 @@
+use super::http::sanitize_http_url;
 use super::importers::{
     probe_local_engines_source, read_alma_db, read_cc_switch, read_claude_settings,
     read_codex_config, read_env_vars_source, read_magpie_providers, read_opencode_source,
 };
-use super::{host_of, mask_api_key, redact_url_credentials};
+use super::{
+    canonical_url_origin, host_of, mask_api_key, redact_url_credentials,
+    validate_api_key_env_reference,
+};
 use crate::config::{load_config, save_config, CageConfig, LlmHeader, LlmProviderConfig};
 use crate::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub(super) const MAX_IMPORT_FILE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SQLITE_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const SQLITE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalImportCandidate {
@@ -144,6 +155,12 @@ pub fn import_local_sources(picks: &[LocalImportPick]) -> Result<LocalImportResu
             skipped_count += 1;
             continue;
         }
+        if validate_api_key_env_reference(&entry.provider.api_key).is_err()
+            || sanitize_http_url(&entry.provider.base_url).is_err()
+        {
+            skipped_count += 1;
+            continue;
+        }
         let mut p = entry.provider.clone();
         p.source_tag = format!("import:{}", pk.source_id);
 
@@ -227,13 +244,67 @@ fn to_masked_candidate(e: &RawImportEntry, have: &[LlmProviderConfig]) -> LocalI
     }
 }
 
+fn normalized_url_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('#');
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let after_scheme = without_query
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(without_query);
+    let path = after_scheme
+        .find('/')
+        .map(|idx| &after_scheme[idx..])
+        .unwrap_or("");
+    path.trim_end_matches('/').to_ascii_lowercase()
+}
+
 pub(super) fn same_provider_identity(a: &LlmProviderConfig, b: &LlmProviderConfig) -> bool {
-    let ha = host_of(&a.base_url);
-    let hb = host_of(&b.base_url);
-    if ha.is_empty() || ha != hb {
+    if a.api_key.trim() != b.api_key.trim() || a.protocol != b.protocol {
         return false;
     }
-    a.api_key.trim() == b.api_key.trim() && a.protocol == b.protocol
+    match (
+        canonical_url_origin(&a.base_url),
+        canonical_url_origin(&b.base_url),
+    ) {
+        (Some(oa), Some(ob)) => {
+            oa == ob && normalized_url_path(&a.base_url) == normalized_url_path(&b.base_url)
+        }
+        _ => {
+            let ha = host_of(&a.base_url);
+            let hb = host_of(&b.base_url);
+            !ha.is_empty()
+                && ha == hb
+                && normalized_url_path(&a.base_url) == normalized_url_path(&b.base_url)
+        }
+    }
+}
+
+pub(super) fn validate_import_entry(entry: &mut RawImportEntry) {
+    if entry.skip_reason.is_some() {
+        return;
+    }
+    if let Err(msg) = sanitize_http_url(&entry.provider.base_url) {
+        entry.skip_reason = Some(msg);
+        return;
+    }
+    if let Err(msg) = validate_api_key_env_reference(&entry.provider.api_key) {
+        entry.skip_reason = Some(msg);
+    }
+}
+
+pub(super) fn read_confined_import_text(
+    path: &Path,
+    max_bytes: usize,
+) -> std::result::Result<String, String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("拒绝读取符号链接或非常规配置文件".into());
+        }
+    } else {
+        return Err("配置文件不存在或不可访问".into());
+    }
+    crate::system::read_file_capped_nofollow(path, max_bytes)
+        .ok_or_else(|| "无法安全读取配置文件（过大、含非 UTF-8 内容或存在符号链接）".into())
 }
 
 fn unique_provider_id(base: &str, existing: &[LlmProviderConfig]) -> String {
@@ -330,37 +401,71 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
 
     // 1. Magpie (~/.config/magpie/providers.json)
     let magpie_path = home.join(".config/magpie/providers.json");
-    sources.push(read_source_wrapper("magpie", "Magpie", &magpie_path, read_magpie_providers));
+    sources.push(read_source_wrapper(
+        &home,
+        "magpie",
+        "Magpie",
+        &magpie_path,
+        false,
+        read_magpie_providers,
+    ));
 
     // 2. Alma (~/Library/Application Support/alma/chat_threads.db)
     let alma_path = dirs::config_dir()
         .unwrap_or_else(|| home.join("Library/Application Support"))
         .join("alma/chat_threads.db");
-    sources.push(read_source_wrapper("alma", "Alma", &alma_path, read_alma_db));
+    sources.push(read_source_wrapper(
+        &home,
+        "alma",
+        "Alma",
+        &alma_path,
+        true,
+        read_alma_db,
+    ));
 
     // 3. CC Switch (~/.cc-switch/cc-switch.db or config.json)
     let cc_db = home.join(".cc-switch/cc-switch.db");
     let cc_json = home.join(".cc-switch/config.json");
-    let cc_path = if cc_db.exists() { cc_db } else { cc_json };
-    sources.push(read_source_wrapper("cc-switch", "CC Switch", &cc_path, read_cc_switch));
+    let (cc_path, cc_is_sqlite) = if std::fs::symlink_metadata(&cc_db).is_ok() {
+        (cc_db, true)
+    } else {
+        (cc_json, false)
+    };
+    sources.push(read_source_wrapper(
+        &home,
+        "cc-switch",
+        "CC Switch",
+        &cc_path,
+        cc_is_sqlite,
+        read_cc_switch,
+    ));
 
     // 4. Claude Code (~/.claude/settings.json)
     let claude_path = home.join(".claude/settings.json");
     sources.push(read_source_wrapper(
+        &home,
         "claude-code",
         "Claude Code",
         &claude_path,
+        false,
         read_claude_settings,
     ));
 
     // 5. Codex (~/.codex/config.toml)
     let codex_path = home.join(".codex/config.toml");
-    sources.push(read_source_wrapper("codex", "Codex CLI", &codex_path, read_codex_config));
+    sources.push(read_source_wrapper(
+        &home,
+        "codex",
+        "Codex CLI",
+        &codex_path,
+        false,
+        read_codex_config,
+    ));
 
     // 6. OpenCode (~/.config/opencode/opencode.json + ~/.local/share/opencode/auth.json)
     let oc_json = home.join(".config/opencode/opencode.json");
     let oc_auth = home.join(".local/share/opencode/auth.json");
-    sources.push(read_opencode_source(&oc_json, &oc_auth));
+    sources.push(read_opencode_source(&home, &oc_json, &oc_auth));
 
     // 7. Local Engines (Ollama 11434 + LM Studio 1234)
     sources.push(probe_local_engines_source());
@@ -368,16 +473,24 @@ fn scan_all_local_sources_raw() -> Vec<RawImportSource> {
     // 8. Shell Environment Variables
     sources.push(read_env_vars_source());
 
+    for src in &mut sources {
+        for entry in &mut src.entries {
+            validate_import_entry(entry);
+        }
+    }
+
     sources
 }
 
 fn read_source_wrapper(
+    home: &Path,
     id: &str,
     name: &str,
     path: &Path,
+    is_sqlite: bool,
     reader: fn(&Path) -> std::result::Result<Vec<RawImportEntry>, String>,
 ) -> RawImportSource {
-    if !path.exists() {
+    if std::fs::symlink_metadata(path).is_err() {
         return RawImportSource {
             id: id.into(),
             name: name.into(),
@@ -387,7 +500,28 @@ fn read_source_wrapper(
             entries: Vec::new(),
         };
     }
-    match reader(path) {
+    let Some(canon) = crate::system::confined_non_symlink_under(home, path, false) else {
+        return RawImportSource {
+            id: id.into(),
+            name: name.into(),
+            path: path.display().to_string(),
+            found: true,
+            error: Some("拒绝读取符号链接或越界外部路径".into()),
+            entries: Vec::new(),
+        };
+    };
+    let canon_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if is_sqlite && !crate::system::sqlite_sidecars_safe(&canon, &canon_home) {
+        return RawImportSource {
+            id: id.into(),
+            name: name.into(),
+            path: path.display().to_string(),
+            found: true,
+            error: Some("拒绝读取含符号链接 WAL/SHM 旁路文件的 SQLite 数据库".into()),
+            entries: Vec::new(),
+        };
+    }
+    match reader(&canon) {
         Ok(entries) => RawImportSource {
             id: id.into(),
             name: name.into(),
@@ -408,22 +542,92 @@ fn read_source_wrapper(
 }
 
 pub(super) fn query_sqlite_readonly_json(db_path: &Path, sql: &str) -> std::result::Result<Vec<Value>, String> {
-    let out = Command::new("/usr/bin/sqlite3")
+    let meta = std::fs::symlink_metadata(db_path)
+        .map_err(|_| "SQLite 数据库不存在或不可访问".to_string())?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err("拒绝读取符号链接或非常规 SQLite 数据库".into());
+    }
+    let sidecar_root = db_path
+        .parent()
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .unwrap_or_else(|| Path::new("/").to_path_buf());
+    if !crate::system::sqlite_sidecars_safe(db_path, &sidecar_root) {
+        return Err("拒绝读取含符号链接旁路文件的 SQLite 数据库".into());
+    }
+
+    let mut child = Command::new("/usr/bin/sqlite3")
+        .arg("-cmd")
+        .arg(".timeout 2000")
         .arg("-readonly")
         .arg("-json")
         .arg(db_path)
         .arg(sql)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("无法调用 sqlite3: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_reader = thread::spawn(move || -> (Vec<u8>, bool) {
+        let mut buf = Vec::new();
+        let mut exceeded = false;
+        if let Some(pipe) = stdout_pipe {
+            let cap = (MAX_SQLITE_STDOUT_BYTES as u64).saturating_add(1);
+            let _ = pipe.take(cap).read_to_end(&mut buf);
+            if buf.len() > MAX_SQLITE_STDOUT_BYTES {
+                buf.truncate(MAX_SQLITE_STDOUT_BYTES);
+                exceeded = true;
+            }
+        }
+        (buf, exceeded)
+    });
+    let err_reader = thread::spawn(move || -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(8192).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + SQLITE_QUERY_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let (stdout_bytes, exceeded) = out_reader.join().unwrap_or_default();
+    let stderr_bytes = err_reader.join().unwrap_or_default();
+    let Some(status) = status else {
+        return Err("读取 SQLite 数据库超时".into());
+    };
+    if exceeded {
+        return Err("SQLite 查询输出超出大小限制".into());
+    }
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
         return Err(if err.is_empty() {
             "读取 SQLite 数据库失败".into()
         } else {
             err
         });
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let text = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     if text.is_empty() {
         return Ok(Vec::new());
     }

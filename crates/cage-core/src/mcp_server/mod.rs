@@ -34,7 +34,12 @@ pub(crate) fn read_bounded_line<R: BufRead>(
             format!("MCP frame line exceeds {max_bytes} byte limit"),
         ));
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    String::from_utf8(buf).map(Some).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Parse error: invalid UTF-8 in MCP frame",
+        )
+    })
 }
 
 /// Run the Cage local stdio MCP server until EOF on stdin.
@@ -61,8 +66,17 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                let resp = jsonrpc_error(Value::Null, -32600, &err.to_string());
+                let msg = err.to_string();
+                let code = if msg.starts_with("Parse error:") {
+                    -32700
+                } else {
+                    -32600
+                };
+                let resp = jsonrpc_error(Value::Null, code, &msg);
                 write_framed_json(writer, &resp, false)?;
+                if code == -32700 {
+                    continue;
+                }
                 break;
             }
             Err(err) => return Err(err.into()),
@@ -171,7 +185,18 @@ pub(crate) fn serve_jsonrpc_loop<R: BufRead, W: Write, F: FnMut(&Value) -> Optio
             if buf.len() < len {
                 break;
             }
-            String::from_utf8_lossy(&buf).into_owned()
+            match String::from_utf8(buf) {
+                Ok(s) => s,
+                Err(_) => {
+                    let resp = jsonrpc_error(
+                        Value::Null,
+                        -32700,
+                        "Parse error: invalid UTF-8 in MCP Content-Length body",
+                    );
+                    write_framed_json(writer, &resp, true)?;
+                    continue;
+                }
+            }
         } else {
             trimmed.to_string()
         };
@@ -273,11 +298,91 @@ pub fn handle_jsonrpc_message(req: &Value) -> Option<Value> {
     handle_single_jsonrpc_object(req)
 }
 
+fn is_valid_jsonrpc_id(val: &Value) -> bool {
+    matches!(val, Value::Null | Value::String(_) | Value::Number(_))
+}
+
+fn is_known_mcp_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_projects"
+            | "get_architecture_map"
+            | "get_god_nodes"
+            | "trace_impact"
+            | "query_project_memory"
+            | "verify_project_memory"
+            | "analyze_git_diff_impact"
+            | "get_worktree_collisions"
+            | "search_past_sessions"
+            | "list_checkpoints"
+            | "get_tool_trace_summary"
+            | "analyze_context_diet"
+            | "get_repo_policy"
+            | "create_checkpoint"
+            | "diff_checkpoint"
+            | "run_pre_commit_gate"
+            | "get_session_handoff"
+            | "refresh_project_memory"
+            | "edit_project_memory_line"
+            | "remove_project_memory_line"
+            | "batch_fix_project_memory"
+            | "resolve_memory_conflict"
+            | "promote_project_memory"
+            | "curate_memory_candidates"
+            | "sync_project_rules"
+            | "manage_memory_state_and_undo"
+    )
+}
+
 fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    // Notifications without `id` expect no response
-    let id = req.get("id")?.clone();
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let raw_id = req.get("id");
+    let valid_id = match raw_id {
+        None => None,
+        Some(v) if is_valid_jsonrpc_id(v) => Some(v.clone()),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must be a string, number, or null",
+            ));
+        }
+    };
+    let err_id = valid_id.clone().unwrap_or(Value::Null);
+
+    if req.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return Some(jsonrpc_error(
+            err_id,
+            -32600,
+            "Invalid Request: jsonrpc must be \"2.0\"",
+        ));
+    }
+
+    let Some(method) = req
+        .get("method")
+        .and_then(|m| m.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return Some(jsonrpc_error(
+            err_id,
+            -32600,
+            "Invalid Request: missing or non-string method",
+        ));
+    };
+
+    let params = match req.get("params") {
+        None | Some(Value::Null) => json!({}),
+        Some(v) if v.is_object() => v.clone(),
+        Some(_) => {
+            return Some(jsonrpc_error(
+                err_id,
+                -32600,
+                "Invalid Request: params must be an object",
+            ));
+        }
+    };
+
+    // Valid notifications (no `id` key) expect no response
+    let id = valid_id?;
 
     match method {
         "initialize" => {
@@ -306,11 +411,36 @@ fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
         "ping" => Some(jsonrpc_ok(id, json!({}))),
         "tools/list" => Some(jsonrpc_ok(id, json!({ "tools": mcp_tool_definitions() }))),
         "tools/call" => {
-            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let Some(name) = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Some(jsonrpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: missing or non-string tool name",
+                ));
+            };
+            if !is_known_mcp_tool(name) {
+                return Some(jsonrpc_error(
+                    id,
+                    -32602,
+                    &format!("Invalid params: unknown tool '{name}'"),
+                ));
+            }
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(_) => {
+                    return Some(jsonrpc_error(
+                        id,
+                        -32602,
+                        "Invalid params: arguments must be an object",
+                    ));
+                }
+            };
             match execute_tool(name, &args) {
                 Ok(text) => {
                     let safe_text = redact_secrets_in_text(&text);
@@ -359,6 +489,19 @@ fn handle_single_jsonrpc_object(req: &Value) -> Option<Value> {
             -32601,
             &format!("Method not found: {method}"),
         )),
+    }
+}
+
+pub(super) fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            Ok((!trimmed.is_empty()).then_some(trimmed))
+        }
+        Some(_) => Err(CageError::Command(format!(
+            "Invalid argument '{key}': expected string"
+        ))),
     }
 }
 

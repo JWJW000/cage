@@ -364,11 +364,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             Ok(out)
         }
         "get_worktree_collisions" => {
-            let extra: Vec<std::path::PathBuf> = args
-                .get("project_path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let extra: Vec<std::path::PathBuf> = super::optional_str(args, "project_path")?
                 .map(|s| vec![std::path::PathBuf::from(s)])
                 .unwrap_or_default();
             let report = crate::worktrees::scan_worktrees(&extra, false);

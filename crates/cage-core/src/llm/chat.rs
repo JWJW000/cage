@@ -144,7 +144,7 @@ fn execute_provider_chat(
     })
 }
 
-fn build_chat_payload(
+pub(super) fn build_chat_payload(
     protocol: &str,
     model: &str,
     system: &str,
@@ -169,7 +169,10 @@ fn build_chat_payload(
                 };
                 if let Some(m) = obj.as_object_mut() {
                     m.insert("thinking".into(), json!({ "type": "enabled", "budget_tokens": budget }));
-                    m.insert("max_tokens".into(), json!((max_tokens + budget).max(4096)));
+                    m.insert(
+                        "max_tokens".into(),
+                        json!(max_tokens.saturating_add(budget).max(4096)),
+                    );
                 }
             }
             obj
@@ -266,15 +269,24 @@ pub(super) fn extract_chat_text(protocol: &str, val: &Value) -> Option<String> {
                 .get("content")?
                 .get("parts")?
                 .as_array()?;
-            let joined: String = parts
+            let visible: String = parts
+                .iter()
+                .filter(|p| p.get("thought").and_then(|t| t.as_bool()) != Some(true))
+                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !visible.trim().is_empty() {
+                return Some(visible);
+            }
+            let fallback: String = parts
                 .iter()
                 .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                 .collect::<Vec<_>>()
                 .join("\n");
-            if joined.trim().is_empty() {
+            if fallback.trim().is_empty() {
                 None
             } else {
-                Some(joined)
+                Some(fallback)
             }
         }
         _ => {

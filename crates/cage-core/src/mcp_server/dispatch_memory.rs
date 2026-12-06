@@ -251,16 +251,27 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "sync_project_rules" => {
             let project_path = require_str(args, "project_path")?;
-            let canonical_rel = args.get("canonical_rel_path").and_then(|v| v.as_str());
-            let target_ids: Vec<String> = args
-                .get("target_ids")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let canonical_rel = super::optional_str(args, "canonical_rel_path")?;
+            let target_ids: Vec<String> = match args.get("target_ids") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                            return Err(CageError::Command(
+                                "Invalid argument 'target_ids': every element must be a non-empty string".into(),
+                            ));
+                        };
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                Some(_) => {
+                    return Err(CageError::Command(
+                        "Invalid argument 'target_ids': expected array of strings".into(),
+                    ));
+                }
+            };
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
             if dry_run && target_ids.is_empty() {
                 let plan = preview_canonical_rule_sync(project_path, canonical_rel)?;

@@ -52,12 +52,8 @@ pub(crate) async fn export_weekly_report(
         } else {
             "md"
         };
-        let safe_pb = resolve_default_export_path(
-            out_path,
-            "weekly-report",
-            ext,
-            &["md", "markdown", "html", "htm"],
-        )?;
+        let pb = resolve_default_export_path(out_path, "weekly-report", ext);
+        let safe_pb = validate_safe_export_path(&pb, &["md", "markdown", "html", "htm"])?;
         generate_weekly_report(days, &format, Some(&safe_pb)).map_err(|e| e.to_string())
     })
     .await

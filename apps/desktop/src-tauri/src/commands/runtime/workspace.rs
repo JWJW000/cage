@@ -140,10 +140,9 @@ pub(crate) async fn export_session_transcript_cmd(
         } else {
             "md"
         };
-        let safe_pb = crate::commands::resolve_default_export_path(
-            out_path,
-            "session-replay",
-            ext,
+        let pb = crate::commands::resolve_default_export_path(out_path, "session-replay", ext);
+        let safe_pb = crate::commands::billing::validate_safe_export_path(
+            &pb,
             &["md", "markdown", "html", "htm"],
         )?;
         core_export_session_transcript(&session_ref, &format, redact, anonymize_paths, Some(&safe_pb))
@@ -331,12 +330,9 @@ pub(crate) async fn save_session_handoff_cmd(
     out_path: Option<String>,
 ) -> Result<SessionHandoffReport, String> {
     spawn_blocking_res("保存交接摘要线程异常", move || -> Result<SessionHandoffReport, String> {
-        let safe_pb = crate::commands::resolve_default_export_path(
-            out_path,
-            "handoff",
-            "md",
-            &["md", "markdown"],
-        )?;
+        let pb = crate::commands::resolve_default_export_path(out_path, "handoff", "md");
+        let safe_pb =
+            crate::commands::billing::validate_safe_export_path(&pb, &["md", "markdown"])?;
         core_generate_session_handoff(&session_ref, &target_agent, 6000, Some(&safe_pb))
             .map_err(|e| e.to_string())
     })

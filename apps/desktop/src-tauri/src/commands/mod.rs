@@ -85,8 +85,7 @@ pub(crate) fn resolve_default_export_path(
     out_path: Option<String>,
     prefix: &str,
     ext: &str,
-    allowed_exts: &[&str],
-) -> Result<PathBuf, String> {
+) -> PathBuf {
     let default_name = format!(
         "~/Downloads/cage-{prefix}-{}.{ext}",
         chrono::Local::now().format("%Y%m%d-%H%M%S")
@@ -95,6 +94,5 @@ pub(crate) fn resolve_default_export_path(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or(default_name);
-    let pb = expand_tilde_path(&raw_target);
-    billing::validate_safe_export_path(&pb, allowed_exts)
+    expand_tilde_path(&raw_target)
 }

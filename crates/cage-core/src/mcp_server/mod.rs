@@ -493,6 +493,26 @@ pub(super) fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a 
     }
 }
 
+pub(super) fn optional_str_raw<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(CageError::Command(format!(
+            "Invalid argument '{key}': expected string"
+        ))),
+    }
+}
+
+pub(super) fn optional_bool(args: &Value, key: &str, default: bool) -> Result<bool> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(CageError::Command(format!(
+            "Invalid argument '{key}': expected boolean"
+        ))),
+    }
+}
+
 
 pub(super) fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)

@@ -1658,8 +1658,8 @@ pub fn confined_non_symlink_under(
     target: &Path,
     expect_dir: bool,
 ) -> Option<PathBuf> {
-    let canon_root = fs::canonicalize(root).ok()?;
     let rel = target.strip_prefix(root).ok()?;
+    let canon_root = fs::canonicalize(root).ok()?;
 
     let mut cur = root.to_path_buf();
     let mut saw_component = false;

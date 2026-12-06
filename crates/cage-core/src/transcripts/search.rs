@@ -83,6 +83,7 @@ fn search_single_jsonl_file(
     let mut best_line_score = 0u32;
 
     let mut line_buf = Vec::new();
+    let mut lc_buf: Vec<u8> = Vec::new();
     while let Ok(Some(within_limit)) = read_bounded_line(&mut reader, &mut line_buf, MAX_LINE_BYTES) {
         if !within_limit {
             continue;
@@ -118,7 +119,10 @@ fn search_single_jsonl_file(
         }
 
         // Fast raw-string pre-filter BEFORE JSON deserialization!
-        let lc_raw = line.to_ascii_lowercase();
+        lc_buf.clear();
+        lc_buf.extend_from_slice(line.as_bytes());
+        lc_buf.make_ascii_lowercase();
+        let lc_raw = std::str::from_utf8(&lc_buf).unwrap_or("");
         let raw_hits = terms.iter().filter(|t| lc_raw.contains(t.as_str())).count();
         if raw_hits == 0 {
             continue;
@@ -335,16 +339,24 @@ fn search_opencode_db(
         return Vec::new();
     };
 
-    let primary = terms[0]
-        .replace('\'', "''")
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
+    let like_predicates: Vec<String> = terms
+        .iter()
+        .take(6)
+        .map(|t| {
+            let esc = t
+                .replace('\'', "''")
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("lower(CAST(m.data AS TEXT)) LIKE '%{esc}%' ESCAPE '\\'")
+        })
+        .collect();
+    let like_clause = like_predicates.join(" OR ");
     let cutoff_clause = cutoff
         .map(|c| format!(" AND s.time_updated >= {}", c.timestamp_millis()))
         .unwrap_or_default();
     let sql = format!(
-        "SELECT s.id AS sid, s.directory AS dir, s.time_updated AS tu, substr(CAST(m.data AS TEXT), 1, 8001) AS data FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE lower(CAST(m.data AS TEXT)) LIKE '%{primary}%' ESCAPE '\\'{cutoff_clause} ORDER BY s.time_updated DESC LIMIT 60;"
+        "SELECT s.id AS sid, s.directory AS dir, s.time_updated AS tu, substr(CAST(m.data AS TEXT), 1, 8001) AS data FROM {sess_tbl} s JOIN {msg_tbl} m ON m.session_id = s.id WHERE ({like_clause}){cutoff_clause} ORDER BY s.time_updated DESC LIMIT 60;"
     );
 
     let Some(rows) = crate::cost::run_sqlite_json_checked(&db_path, &sql) else {
@@ -423,14 +435,22 @@ fn search_cursor_db(
     if !tables.contains("cursorDiskKV") {
         return Vec::new();
     }
-    let primary = terms[0]
-        .replace('\'', "''")
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
+    let like_predicates: Vec<String> = terms
+        .iter()
+        .take(6)
+        .map(|t| {
+            let esc = t
+                .replace('\'', "''")
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            format!("lower(substr(CAST(value AS TEXT), 1, 16000)) LIKE '%{esc}%' ESCAPE '\\'")
+        })
+        .collect();
+    let like_clause = like_predicates.join(" OR ");
     // Bounded metadata-first query so >1GB state.vscdb never OOMs stdout.
     let sql = format!(
-        "SELECT key, substr(CAST(value AS TEXT), 1, 16001) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%' AND lower(substr(CAST(value AS TEXT), 1, 16000)) LIKE '%{primary}%' ESCAPE '\\' LIMIT 25;"
+        "SELECT key, substr(CAST(value AS TEXT), 1, 16001) AS val FROM cursorDiskKV WHERE key LIKE 'composerData:%' AND ({like_clause}) LIMIT 25;"
     );
     let Some(rows) = crate::cost::run_sqlite_json_checked(&db_path, &sql) else {
         return Vec::new();

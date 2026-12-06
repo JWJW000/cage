@@ -101,6 +101,22 @@ pub(crate) fn sanitize_inline_md(raw: &str) -> String {
         .to_string()
 }
 
+pub(crate) fn sanitize_md_prose(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in sanitize_inline_md(raw).chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '[' | ']' | '\\' | '!' => {
+                out.push('\\');
+                out.push(c);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 pub(crate) fn dynamic_md_fence(body: &str) -> String {
     let mut max_run = 0usize;
     let mut cur = 0usize;
@@ -120,8 +136,8 @@ pub(crate) fn dynamic_md_fence(body: &str) -> String {
 fn render_replay_markdown(r: &SessionReplayReport) -> String {
     let mut md = format!(
         "# 会话回放 · {} ({})\n\n- 项目：`{}`\n- 模型：`{}`\n- 轮次：**{}** · 总费用：**${:.4}** · 缓存命中：**{}%** · 估算缓存浪费：**${:.4}**\n- DLP 脱敏：{}\n\n---\n\n",
-        sanitize_inline_md(&r.agent_name),
-        sanitize_inline_md(&r.session_id),
+        sanitize_md_prose(&r.agent_name),
+        sanitize_md_prose(&r.session_id),
         sanitize_inline_md(&r.project),
         sanitize_inline_md(r.model.as_deref().unwrap_or("—")),
         r.total_turns,
@@ -137,7 +153,7 @@ fn render_replay_markdown(r: &SessionReplayReport) -> String {
             "tool" => "工具输出",
             _ => "助手",
         };
-        let ts = sanitize_inline_md(t.timestamp.as_deref().unwrap_or(""));
+        let ts = sanitize_md_prose(t.timestamp.as_deref().unwrap_or(""));
         let cost_part = if t.turn_cost_usd > 0.0 {
             format!(" · ${:.4}", t.turn_cost_usd)
         } else {
@@ -156,7 +172,7 @@ fn render_replay_markdown(r: &SessionReplayReport) -> String {
             md.push_str(&format!(
                 "> 缓存浪费告警（+${:.4}）：{}\n\n",
                 t.cache_waste_usd,
-                sanitize_inline_md(hint)
+                sanitize_md_prose(hint)
             ));
         }
         if !t.text.is_empty() {

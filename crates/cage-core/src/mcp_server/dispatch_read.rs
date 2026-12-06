@@ -234,7 +234,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                     let sha = f
                         .file_sha256
                         .as_deref()
-                        .map(|s| format!(" · sha256=`{}`", &s[..s.len().min(12)]))
+                        .map(|s| format!(" · sha256=`{s}`"))
                         .unwrap_or_default();
                     out.push_str(&format!(
                         "- **[{}]** `{}` {} (`{}{}` · editable={}{})\n",
@@ -300,8 +300,8 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "analyze_git_diff_impact" => {
             let project_path = require_str(args, "project_path")?;
-            let base_ref = args.get("base_ref").and_then(|v| v.as_str());
-            let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
+            let base_ref = super::optional_str(args, "base_ref")?;
+            let staged = super::optional_bool(args, "staged", false)?;
             let report = analyze_git_diff_impact_with_options(project_path, base_ref, staged)?;
             let mut out = format!(
                 "# Git Diff Blast Radius · `{}`\n\n- Overall Risk: **{}** ({})\n- Changed Files: **{}** · God Nodes Touched: **{}** · Blast Radius: **{}** ({} direct · {} transitive)\n",
@@ -422,8 +422,8 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "search_past_sessions" => {
             let query = require_str(args, "query")?;
-            let agent = args.get("agent").and_then(|v| v.as_str());
-            let project = args.get("project").and_then(|v| v.as_str());
+            let agent = super::optional_str(args, "agent")?;
+            let project = super::optional_str(args, "project")?;
             let days = args
                 .get("days")
                 .and_then(|v| v.as_u64())

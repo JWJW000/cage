@@ -56,9 +56,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| CageError::Command("Missing required string argument: new_line".into()))?;
-            let expected_old_line = args.get("expected_old_line").and_then(|v| v.as_str());
-            let expected_file_sha256 = args.get("expected_file_sha256").and_then(|v| v.as_str());
-            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let expected_old_line = super::optional_str_raw(args, "expected_old_line")?;
+            let expected_file_sha256 = super::optional_str(args, "expected_file_sha256")?;
+            let dry_run = super::optional_bool(args, "dry_run", true)?;
             let res = replace_memory_line_checked(
                 project_path,
                 BatchFixItem {
@@ -81,9 +81,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .ok_or_else(|| CageError::Command("Missing required integer argument: line_number".into()))?;
-            let expected_old_line = args.get("expected_old_line").and_then(|v| v.as_str());
-            let expected_file_sha256 = args.get("expected_file_sha256").and_then(|v| v.as_str());
-            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let expected_old_line = super::optional_str_raw(args, "expected_old_line")?;
+            let expected_file_sha256 = super::optional_str(args, "expected_file_sha256")?;
+            let dry_run = super::optional_bool(args, "dry_run", true)?;
             let res = remove_memory_line_checked(
                 Some(project_path),
                 source_path,
@@ -103,7 +103,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "batch_fix_project_memory" => {
             let project_path = require_str(args, "project_path")?;
-            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let dry_run = super::optional_bool(args, "dry_run", true)?;
             let detail = inspect_project_memory_fresh(project_path)?;
             let items: Vec<BatchFixItem> = detail
                 .facts
@@ -136,8 +136,8 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             let project_path = require_str(args, "project_path")?;
             let winner_fact_id = require_str(args, "winner_fact_id")?;
             let loser_fact_id = require_str(args, "loser_fact_id")?;
-            let custom_replacement = args.get("custom_replacement").and_then(|v| v.as_str());
-            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let custom_replacement = super::optional_str_raw(args, "custom_replacement")?;
+            let dry_run = super::optional_bool(args, "dry_run", true)?;
             let res = resolve_memory_conflict(
                 project_path,
                 winner_fact_id,
@@ -150,13 +150,9 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         "promote_project_memory" => {
             let project_path = require_str(args, "project_path")?;
             let content_line = require_str(args, "content_line")?;
-            let target_rel_path = args
-                .get("target_rel_path")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("AGENTS.md");
-            let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
+            let target_rel_path =
+                super::optional_str(args, "target_rel_path")?.unwrap_or("AGENTS.md");
+            let dry_run = super::optional_bool(args, "dry_run", true)?;
             let res = promote_memory_to_doc(project_path, target_rel_path, content_line, None, dry_run)?;
             Ok(format_mutation_result_md("Promote Memory Rule", &res))
         }
@@ -183,23 +179,11 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
                 }
                 "approve" => {
                     let cid = require_str(args, "candidate_id")?;
-                    let target_rel = args
-                        .get("target_rel_path")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("AGENTS.md");
-                    let also_sync = args
-                        .get("also_sync_all")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(true);
-                    let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(true);
-                    let line = if let Some(custom) = args
-                        .get("content_line")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
+                    let target_rel =
+                        super::optional_str(args, "target_rel_path")?.unwrap_or("AGENTS.md");
+                    let also_sync = super::optional_bool(args, "also_sync_all", true)?;
+                    let dry_run = super::optional_bool(args, "dry_run", true)?;
+                    let line = if let Some(custom) = super::optional_str(args, "content_line")? {
                         custom.to_string()
                     } else if let Some(cached) = lookup_cached_candidate_line(cid) {
                         cached

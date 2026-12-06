@@ -258,14 +258,15 @@ pub(super) fn find_matching_transcript_candidate<'a>(
     }
     let mut first_substr_match: Option<&CandidateTranscriptFile> = None;
     for cand in files {
-        if !replay::is_confined_transcript_file(&cand.path, allowed_roots) {
-            continue;
-        }
         if let Some(head_id) = context::extract_head_session_id(&cand.path, cand.agent_id) {
             if head_id.eq_ignore_ascii_case(needle) {
-                return Some(cand);
-            }
-            if first_substr_match.is_none() && head_id.to_ascii_lowercase().contains(&needle_lc) {
+                if replay::is_confined_transcript_file(&cand.path, allowed_roots) {
+                    return Some(cand);
+                }
+            } else if first_substr_match.is_none()
+                && head_id.to_ascii_lowercase().contains(&needle_lc)
+                && replay::is_confined_transcript_file(&cand.path, allowed_roots)
+            {
                 first_substr_match = Some(cand);
             }
         }
@@ -341,16 +342,13 @@ pub(super) fn collect_transcript_files(
                             continue;
                         }
                     }
-                    let Ok(canon_p) = fs::canonicalize(&p) else {
-                        continue;
-                    };
-                    if !canon_p.starts_with(&canon_root) {
+                    if !p.starts_with(&canon_root) {
                         continue;
                     }
                     files.push(CandidateTranscriptFile {
                         agent_id,
                         agent_name,
-                        path: canon_p,
+                        path: p,
                         mtime: mt,
                     });
                 }
@@ -429,7 +427,7 @@ mod tests;
 
 pub(crate) use context::resolve_session_context_in;
 pub use export::export_session_transcript;
-pub(crate) use export::{dynamic_md_fence, sanitize_inline_md};
+pub(crate) use export::{dynamic_md_fence, sanitize_inline_md, sanitize_md_prose};
 #[cfg(test)]
 pub(crate) use export::export_session_transcript_in;
 pub use replay::replay_session_transcript;

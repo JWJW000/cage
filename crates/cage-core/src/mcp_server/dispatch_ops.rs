@@ -221,10 +221,7 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
         }
         "run_pre_commit_gate" => {
             let project_path = require_str(args, "project_path")?;
-            let fail_on_broken = args
-                .get("fail_on_broken_memory")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let fail_on_broken = super::optional_bool(args, "fail_on_broken_memory", false)?;
             let rep = crate::git_gate::run_pre_commit_gate(project_path, fail_on_broken)?;
             let mut out = format!(
                 "# Pre-Commit Security Gate · `{}`\n\n- Status: **{}** · {} ms\n- Secrets: {} · Critical Trust Findings: {} · Broken Memory Refs: {}\n",
@@ -277,9 +274,11 @@ pub(super) fn execute(name: &str, args: &Value) -> Result<String> {
             } else {
                 let live = crate::sessions::scan_live_sessions(240);
                 let live_match = live.sessions.iter().find(|s| {
-                    proj_filter.is_none_or(|p| {
-                        crate::transcripts::path_matches_project_boundary(&s.project_path, p)
-                    })
+                    !s.id.starts_with("proc:")
+                        && !s.id.starts_with("attn:")
+                        && proj_filter.is_none_or(|p| {
+                            crate::transcripts::path_matches_project_boundary(&s.project_path, p)
+                        })
                 });
                 if let Some(ls) = live_match {
                     ls.id.clone()

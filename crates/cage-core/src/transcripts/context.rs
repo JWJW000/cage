@@ -530,15 +530,24 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
             row.get("data").and_then(|v| v.as_str()).unwrap_or(""),
             16000,
         );
-        let Ok(dv) = serde_json::from_str::<Value>(raw_data) else {
-            continue;
+        let (role, txt) = match serde_json::from_str::<Value>(raw_data) {
+            Ok(dv) => {
+                let r = dv
+                    .get("role")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let t = dv
+                    .get("text")
+                    .or_else(|| dv.get("content"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (r, t)
+            }
+            Err(_) if !raw_data.trim().is_empty() => ("assistant".to_string(), raw_data.to_string()),
+            Err(_) => continue,
         };
-        let role = dv.get("role").and_then(|x| x.as_str()).unwrap_or("");
-        let txt = dv
-            .get("text")
-            .or_else(|| dv.get("content"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("");
         if !txt.trim().is_empty() {
             if role == "user" {
                 push_unique_capped(&mut user_prompts, txt.trim().to_string(), 12);
@@ -550,8 +559,8 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
                     8,
                 );
             }
-            if looks_like_error_text(txt) {
-                let redacted = redact_secrets_in_text(txt);
+            if looks_like_error_text(&txt) {
+                let redacted = redact_secrets_in_text(&txt);
                 push_unique_capped(&mut recent_errors, redacted.chars().take(300).collect(), 8);
             }
         }

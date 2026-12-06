@@ -257,7 +257,20 @@ fn replay_claude_jsonl(
                             existing.tools_called.push(t);
                         }
                     }
-                    if cost >= existing.turn_cost_usd {
+                    let has_usage = msg.get("usage").is_some();
+                    let new_tot = inp
+                        .saturating_add(out)
+                        .saturating_add(cr)
+                        .saturating_add(cw);
+                    let cur_tot = existing
+                        .input_tokens
+                        .saturating_add(existing.output_tokens)
+                        .saturating_add(existing.cache_read_tokens)
+                        .saturating_add(existing.cache_write_tokens);
+                    if has_usage
+                        && (cost > existing.turn_cost_usd
+                            || (cost == existing.turn_cost_usd && new_tot >= cur_tot))
+                    {
                         existing.input_tokens = inp;
                         existing.output_tokens = out;
                         existing.cache_read_tokens = cr;
@@ -329,7 +342,25 @@ fn replay_claude_jsonl(
         project = redact_secrets_in_text(&project);
         source_path = redact_secrets_in_text(&source_path);
         full_sid = redact_secrets_in_text(&full_sid);
+        last_model = last_model.map(|m| redact_secrets_in_text(&m));
+        for t in &mut turns {
+            t.timestamp = t.timestamp.take().map(|s| redact_secrets_in_text(&s));
+            t.model = t.model.take().map(|s| redact_secrets_in_text(&s));
+            for tool in &mut t.tools_called {
+                *tool = redact_secrets_in_text(tool);
+            }
+        }
     }
+    let started_at = if redact {
+        started_at.map(|s| redact_secrets_in_text(&s))
+    } else {
+        started_at
+    };
+    let ended_at = if redact {
+        ended_at.map(|s| redact_secrets_in_text(&s))
+    } else {
+        ended_at
+    };
 
     Ok(SessionReplayReport {
         session_id: full_sid,
@@ -559,7 +590,25 @@ fn replay_codex_jsonl(
         project = redact_secrets_in_text(&project);
         source_path = redact_secrets_in_text(&source_path);
         full_sid = redact_secrets_in_text(&full_sid);
+        cur_model = cur_model.map(|m| redact_secrets_in_text(&m));
+        for t in &mut turns {
+            t.timestamp = t.timestamp.take().map(|s| redact_secrets_in_text(&s));
+            t.model = t.model.take().map(|s| redact_secrets_in_text(&s));
+            for tool in &mut t.tools_called {
+                *tool = redact_secrets_in_text(tool);
+            }
+        }
     }
+    let started_at = if redact {
+        started_at.map(|s| redact_secrets_in_text(&s))
+    } else {
+        started_at
+    };
+    let ended_at = if redact {
+        ended_at.map(|s| redact_secrets_in_text(&s))
+    } else {
+        ended_at
+    };
 
     Ok(SessionReplayReport {
         session_id: full_sid,

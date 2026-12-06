@@ -633,3 +633,74 @@ fn phase14_transcripts_exact_lookup_codex_replay_head_meta_and_sql_truncation() 
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase17_transcript_prose_escaping_metadata_redaction_and_zero_cost_streaming() {
+    let escaped = sanitize_md_prose("<img src=x onerror=alert(1)> ![px](https://evil.example/a.png)");
+    assert!(!escaped.contains("<img"), "HTML tag must be escaped: {escaped}");
+    assert!(escaped.contains("&lt;img") && escaped.contains("\\!\\[px\\]"), "{escaped}");
+
+    let base = std::env::temp_dir().join(format!("cage_tr_p17_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let proj_dir = home.join(".claude/projects/-tmp-p17");
+    fs::create_dir_all(&proj_dir).unwrap();
+    let tok = format!("{}StreamMetaSecret1234567890", "sk-ant-api03-");
+    let jsonl = proj_dir.join("sess-p17.jsonl");
+    let lines = [
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-p17",
+            "cwd": "/tmp/p17",
+            "timestamp": format!("2026-06-01T12:00:00Z {tok}"),
+            "message": {
+                "id": "msg_zero_1",
+                "model": format!("ollama/qwen-{tok}"),
+                "content": [
+                    {"type": "text", "text": "Part 1"},
+                    {"type": "tool_use", "name": format!("Bash_{tok}"), "input": {}}
+                ],
+                "usage": {"input_tokens": 500, "output_tokens": 120}
+            }
+        }),
+        serde_json::json!({
+            "type": "assistant",
+            "sessionId": "sess-p17",
+            "cwd": "/tmp/p17",
+            "timestamp": "2026-06-01T12:00:01Z",
+            "message": {
+                "id": "msg_zero_1",
+                "model": "ollama/qwen",
+                "content": [{"type": "text", "text": "Part 2"}]
+            }
+        }),
+    ];
+    fs::write(
+        &jsonl,
+        lines.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+
+    let mut cfg = CageConfig::default();
+    cfg.custom_model_pricing.push(crate::config::ModelPricingOverride {
+        model_pattern: "ollama/*".into(),
+        input_per_m: 0.0,
+        output_per_m: 0.0,
+        cache_read_per_m: 0.0,
+        cache_write_per_m: 0.0,
+    });
+    let rep = replay_session_transcript_in(&home, &cfg, "claude:sess-p17", true, false, 50).unwrap();
+    assert_eq!(rep.turns.len(), 1);
+    assert_eq!(
+        rep.turns[0].input_tokens, 500,
+        "follow-up streaming chunk without usage must NOT wipe zero-cost turn tokens"
+    );
+    assert_eq!(rep.turns[0].output_tokens, 120);
+    let dumped = serde_json::to_string(&rep).unwrap();
+    assert!(
+        !dumped.contains("StreamMetaSecret1234567890"),
+        "metadata fields (timestamp/model/tools_called) must be redacted when redact=true: {dumped}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

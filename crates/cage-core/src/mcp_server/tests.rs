@@ -401,4 +401,30 @@
             &json!({"session_id": ["bad"]})
         )
         .is_err());
+        assert!(execute_tool(
+            "run_pre_commit_gate",
+            &json!({"project_path": "/tmp", "fail_on_broken_memory": "true"})
+        )
+        .is_err());
+        assert!(execute_tool(
+            "edit_project_memory_line",
+            &json!({
+                "project_path": "/tmp",
+                "source_path": "/tmp/AGENTS.md",
+                "line_number": 1,
+                "new_line": "x",
+                "expected_file_sha256": 12345
+            })
+        )
+        .is_err());
+        assert!(execute_tool(
+            "curate_memory_candidates",
+            &json!({
+                "project_path": "/tmp",
+                "action": "approve",
+                "candidate_id": "c1",
+                "also_sync_all": "false"
+            })
+        )
+        .is_err());
     }

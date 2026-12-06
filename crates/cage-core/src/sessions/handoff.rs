@@ -445,9 +445,9 @@ pub(crate) fn generate_session_handoff_in(
         .unwrap_or_default();
 
     let safe_session_id =
-        crate::transcripts::sanitize_inline_md(&crate::guard::redact_secrets_in_text(&ctx.session_id));
-    let safe_agent_name = crate::transcripts::sanitize_inline_md(&ctx.agent_name);
-    let safe_project_name = crate::transcripts::sanitize_inline_md(&project_name);
+        crate::transcripts::sanitize_md_prose(&crate::guard::redact_secrets_in_text(&ctx.session_id));
+    let safe_agent_name = crate::transcripts::sanitize_md_prose(&ctx.agent_name);
+    let safe_project_name = crate::transcripts::sanitize_md_prose(&project_name);
     let safe_project_path = crate::transcripts::sanitize_inline_md(&project_path);
     let mut md = String::new();
     md.push_str(&format!("# Session Handoff ({safe_session_id})\n\n"));

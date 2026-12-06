@@ -902,23 +902,25 @@ mod tests {
         let mut resolved = false;
         for _ in 0..40 {
             if !broker.list_pending().is_empty() {
-                // Self-approval on hook-facing approval.sock MUST be rejected!
-                assert!(!send_approval_resolution_at(
-                    &sock,
-                    &req1_id,
-                    ApprovalDecision::Allow,
-                    None,
-                )
-                .unwrap());
-                // Admin socket without valid token MUST be rejected!
-                assert!(!cage_core::approval::send_approval_resolution_with_token_at(
-                    &admin_sock,
-                    &req1_id,
-                    ApprovalDecision::Allow,
-                    None,
-                    Some("wrong-token"),
-                )
-                .unwrap());
+                assert!(matches!(
+                    send_approval_resolution_at(
+                        &sock,
+                        &req1_id,
+                        ApprovalDecision::Allow,
+                        None,
+                    ),
+                    Err(cage_core::CageError::SafetyBlocked(_))
+                ));
+                assert!(matches!(
+                    cage_core::approval::send_approval_resolution_with_token_at(
+                        &admin_sock,
+                        &req1_id,
+                        ApprovalDecision::Allow,
+                        None,
+                        Some("wrong-token"),
+                    ),
+                    Err(cage_core::CageError::SafetyBlocked(_))
+                ));
                 // Admin socket with valid token SUCCEEDS!
                 resolved = cage_core::approval::send_approval_resolution_with_token_at(
                     &admin_sock,

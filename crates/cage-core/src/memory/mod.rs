@@ -648,8 +648,11 @@ pub fn export_project_graph_report(
             root.display()
         )));
     }
-    let target =
-        crate::memory_fix::ensure_repo_relative_memory_path_confined(&root, "GRAPH_REPORT.md")?;
+    let canon_root = fs::canonicalize(&root)?;
+    let target = crate::memory_fix::ensure_repo_relative_memory_path_confined(
+        &canon_root,
+        "GRAPH_REPORT.md",
+    )?;
     atomic_write_text(&target, &markdown)?;
     invalidate_memory_cache();
     Ok(GraphReportExportResult {

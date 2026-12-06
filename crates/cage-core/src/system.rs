@@ -280,6 +280,32 @@ pub(crate) fn run_cmd_stdout_capped(
     Ok((buf, false))
 }
 
+pub(crate) fn read_private_json_strict<T>(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝读取符号链接或非常规{label}：{}",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(CageError::Io(e)),
+    }
+    let raw = read_file_capped_nofollow(path, max_bytes)
+        .ok_or_else(|| CageError::Command(format!("无法读取{label}或超出上限：{}", path.display())))?;
+    serde_json::from_str::<T>(&raw)
+        .map_err(|e| CageError::Command(format!("{label} JSON 损坏，已中止写入以防覆盖：{e}")))
+}
+
 pub fn detect_installed_apps_cached() -> Vec<InstalledApp> {
     (*APPS_CACHE.get_or_load(Duration::from_secs(60), false, detect_installed_apps)).clone()
 }
@@ -1977,7 +2003,6 @@ mod tests {
                 .is_ok()
         );
 
-        // Traversal, wrong ext, control chars
         assert!(validate_safe_export_path_in(
             &downloads.join("../.ssh/out.md"),
             &["md"],
@@ -2000,7 +2025,6 @@ mod tests {
         )
         .is_err());
 
-        // Sensitive directories & dotfiles
         assert!(validate_safe_export_path_in(
             &ssh_dir.join("leak.md"),
             &["md"],
@@ -2037,7 +2061,6 @@ mod tests {
         )
         .is_err());
 
-        // Symlinked parent escape to ~/.ssh and symlink file
         #[cfg(unix)]
         {
             let link_parent = downloads.join("to_ssh");
@@ -2062,7 +2085,6 @@ mod tests {
             )
             .is_err());
 
-            // SEC-01 regression: trailing `/.` on symlink-to-file must be rejected and leave target untouched
             let dot_link = PathBuf::from(format!("{}/.", link_file.display()));
             assert!(
                 validate_safe_export_path_in(&dot_link, &["md"], Some(&fake_home), &temp_dir)
@@ -2077,7 +2099,6 @@ mod tests {
             .is_err());
             assert_eq!(fs::read_to_string(&target_real).unwrap(), "ok");
 
-            // Trailing slash / backslash explicitly rejected
             assert!(validate_safe_export_path_in(
                 Path::new("/tmp/test_out.md/"),
                 &["md"],
@@ -2093,7 +2114,6 @@ mod tests {
             )
             .is_err());
 
-            // macOS /tmp & /private/tmp succeed even when temp_dir is /var/folders/...
             if Path::new("/tmp").exists() {
                 let tmp_out = validate_safe_export_path_in(
                     Path::new("/tmp/cage_test_out.md"),
@@ -2114,7 +2134,6 @@ mod tests {
                     assert!(priv_tmp_out.is_ok());
                 }
 
-                // Symlink escape inside /tmp -> ~/.ssh must still be blocked
                 let tmp_escape_dir =
                     PathBuf::from(format!("/tmp/cage_to_ssh_{}", std::process::id()));
                 let _ = fs::remove_file(&tmp_escape_dir);
@@ -2195,8 +2214,6 @@ mod tests {
         let _ = fs::remove_dir_all(&temp_dir);
         fs::create_dir_all(&temp_dir).unwrap();
 
-        // When home is None, paths outside temp_dir (e.g., /etc or /Users/someone/foo.md) are rejected,
-        // while paths inside temp_dir remain allowed.
         assert!(validate_safe_export_path_in(
             Path::new("/var/log/cage_outside.md"),
             &["md"],
@@ -2230,7 +2247,6 @@ mod tests {
         fs::create_dir_all(&handoffs_dir).unwrap();
         fs::create_dir_all(&temp_dir).unwrap();
 
-        // Workspace .cage/handoff.md and sandbox billing.json are allowed
         assert!(validate_safe_cli_export_path_in(
             &ws.join(".cage/handoff.md"),
             &["md", "markdown"],
@@ -2248,7 +2264,6 @@ mod tests {
         )
         .is_ok());
 
-        // ~/.config/cage/handoffs/*.md allowed only when allow_cage_handoffs_dir == true
         assert!(validate_safe_cli_export_path_in(
             &handoffs_dir.join("s1.md"),
             &["md", "markdown"],
@@ -2266,7 +2281,6 @@ mod tests {
         )
         .is_err());
 
-        // Sensitive dotfiles, .ssh, .git, /var/log rejected
         assert!(validate_safe_cli_export_path_in(
             &fake_home.join(".zshrc"),
             &["md"],
@@ -2343,7 +2357,6 @@ mod tests {
             fs::create_dir_all(&fake_home).unwrap();
             fs::create_dir_all(&ws).unwrap();
 
-            // Normal macOS $TMPDIR (/var/folders/...) path must continue to pass
             assert!(validate_safe_export_path_in(
                 &base.join("normal_ok.md"),
                 &["md"],
@@ -2419,7 +2432,6 @@ mod tests {
             let outside_wal = outside.join("evil.wal");
             fs::write(&outside_wal, b"evilwal").unwrap();
 
-            // Root itself may be a symlink (sym_home -> real_home) and macOS /var -> /private/var
             let resolved_dir =
                 confined_non_symlink_under(&sym_home, &sym_home.join(".codex"), true).unwrap();
             assert_eq!(resolved_dir, fs::canonicalize(&real_home).unwrap().join(".codex"));
@@ -2434,14 +2446,12 @@ mod tests {
                     .join(".codex/state_5.sqlite")
             );
 
-            // Wrong expect_dir rejected
             assert!(confined_non_symlink_under(&sym_home, &sym_home.join(".codex"), false).is_none());
             assert!(
                 confined_non_symlink_under(&sym_home, &sym_home.join(".codex/state_5.sqlite"), true)
                     .is_none()
             );
 
-            // Traversal / outside target rejected
             assert!(confined_non_symlink_under(
                 &sym_home,
                 &sym_home.join("../outside/evil.sqlite"),
@@ -2451,14 +2461,12 @@ mod tests {
             assert!(confined_non_symlink_under(&sym_home, &outside_db, false).is_none());
             assert!(resolve_confined_home_sqlite_db(&sym_home, Path::new("../outside/evil.sqlite")).is_none());
 
-            // Symlinked leaf DB rejected
             std::os::unix::fs::symlink(&outside_db, real_home.join(".codex/sym.sqlite")).unwrap();
             assert!(
                 resolve_confined_home_sqlite_db(&sym_home, Path::new(".codex/sym.sqlite"))
                     .is_none()
             );
 
-            // Symlinked intermediate dir rejected
             std::os::unix::fs::symlink(&outside, real_home.join(".sym_dir")).unwrap();
             assert!(
                 resolve_confined_home_sqlite_db(&sym_home, Path::new(".sym_dir/evil.sqlite"))
@@ -2471,7 +2479,6 @@ mod tests {
             )
             .is_none());
 
-            // Regular DB with symlinked -wal sidecar rejected
             let wal_target_db = real_home.join(".local/share/opencode/opencode.db");
             fs::write(&wal_target_db, b"SQLite format 3\0").unwrap();
             std::os::unix::fs::symlink(
@@ -2503,11 +2510,9 @@ mod tests {
         let script = base.join("evil.command");
         fs::write(&script, "#!/bin/sh\necho pwned\n").unwrap();
 
-        // open_dir_in_app must refuse files (.command scripts)
         let err = open_dir_in_app("com.apple.Terminal", &script.display().to_string()).unwrap_err();
         assert!(matches!(err, CageError::SafetyBlocked(_)));
 
-        // validate_terminal_launch_inputs must reject control chars in command AND cwd
         assert!(validate_terminal_launch_inputs(&base, "echo ok\x03id").is_err());
         #[cfg(unix)]
         {
@@ -2516,7 +2521,6 @@ mod tests {
                 assert!(validate_terminal_launch_inputs(&ctrl_dir, "echo ok").is_err());
             }
 
-            // write_private_export_file enforces 0600 on pre-existing 0644 files and refuses symlinks
             use std::os::unix::fs::PermissionsExt;
             let fpath = base.join("out.md");
             fs::write(&fpath, "old").unwrap();

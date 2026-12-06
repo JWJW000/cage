@@ -12,6 +12,7 @@ import type {
   StatusSnapshot,
   ToolTraceReport,
 } from "../types";
+import type { RunSerializedConfigMutation } from "./useConfigSaver";
 import { useGuardTraceActions } from "./security/useGuardTraceActions";
 import { useMcpGatewayActions } from "./security/useMcpGatewayActions";
 import { usePolicyGateActions } from "./security/usePolicyGateActions";
@@ -23,10 +24,7 @@ export interface SecurityActionsDeps {
   traceHoursRef: MutableRefObject<number>;
   traceSeqRef: MutableRefObject<number>;
   gatewayRefreshSeqRef: MutableRefObject<number>;
-  runSerializedConfigMutation: <T>(
-    fn: () => Promise<T>,
-    applyResult?: (res: T, isLatestConfig: boolean) => void
-  ) => Promise<T>;
+  runSerializedConfigMutation: RunSerializedConfigMutation;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCageMcpStatus: Dispatch<SetStateAction<CageMcpStatusOverview | null>>;
   setRegisteringCageMcp: Dispatch<SetStateAction<boolean>>;

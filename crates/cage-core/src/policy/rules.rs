@@ -130,7 +130,6 @@ pub(crate) fn is_hard_denied_allowed_write_path(raw: &str) -> Option<String> {
         }
     }
 
-    // Exact roots that must never be opened wholesale for write
     let exact_forbidden = [
         "/",
         "/tmp",

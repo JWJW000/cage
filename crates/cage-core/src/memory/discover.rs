@@ -529,7 +529,6 @@ pub(super) fn build_repo_truth_with_options(
                     pkg_json_paths.push(root.join(&rel_s));
                 }
             }
-            // Also register every parent directory prefix so directory checks match!
             let mut cur = rel_s.as_str();
             while let Some((parent, _)) = cur.rsplit_once('/') {
                 if !rel_paths.insert(parent.to_string()) {

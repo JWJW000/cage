@@ -166,7 +166,6 @@ fn launch_preset_crud_rejects_secrets_and_empty_names() {
     assert!(cfg.launch_presets.is_empty());
     assert!(!delete_launch_preset(&mut cfg, "nonexistent"));
 
-    // F-LOW-2 negative checks: invalid agent, sandbox_profile, env_policy, terminal_id, pass_env, allow_write, control chars
     assert!(upsert_launch_preset(
         &mut cfg,
         LaunchPreset {

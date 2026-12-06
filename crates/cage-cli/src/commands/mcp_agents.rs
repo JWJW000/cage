@@ -1,5 +1,5 @@
 use crate::cli::{AgentCommands, Commands, GatewayCommands, LlmCommands, McpCommands, SkillCommands};
-use crate::commands::print_json;
+use crate::commands::{emit_cli_err, print_json};
 use crate::format;
 use cage_core::agents::{discover_local_agents, uninstall_agent};
 use cage_core::config::load_config;
@@ -236,14 +236,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             format::print_mcp_pin_record(&rec);
                         }
                     }
-                    Err(err) => {
-                        if json {
-                            print_json(&err.to_error_json());
-                        } else {
-                            eprintln!("Error: {err}");
-                        }
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             McpCommands::Unpin {
@@ -272,14 +265,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             println!("No pin found for {source} · {name}");
                         }
                     }
-                    Err(err) => {
-                        if json {
-                            print_json(&err.to_error_json());
-                        } else {
-                            eprintln!("Error: {err}");
-                        }
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             McpCommands::Diff {
@@ -321,14 +307,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        if json {
-                            print_json(&err.to_error_json());
-                        } else {
-                            eprintln!("Error: {err}");
-                        }
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             McpCommands::Gateway {
@@ -578,14 +557,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             }
                         }
                     }
-                    Err(err) => {
-                        if json {
-                            print_json(&err.to_error_json());
-                        } else {
-                            eprintln!("Error: {err}");
-                        }
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             SkillCommands::Uninstall {
@@ -678,16 +650,13 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         .any(|s| s.id.eq_ignore_ascii_case(filter));
                     if !matched_source {
                         let valid: Vec<&str> = sources.iter().map(|s| s.id.as_str()).collect();
-                        let err = cage_core::CageError::NotFound(format!(
-                            "Unknown LLM import source `{filter}` (available: {})",
-                            valid.join(", ")
-                        ));
-                        if json {
-                            print_json(&err.to_error_json());
-                        } else {
-                            eprintln!("{err}");
-                        }
-                        process::exit(1);
+                        emit_cli_err(
+                            cage_core::CageError::NotFound(format!(
+                                "Unknown LLM import source `{filter}` (available: {})",
+                                valid.join(", ")
+                            )),
+                            json,
+                        );
                     }
                 }
                 let mut picks = Vec::new();
@@ -746,14 +715,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             );
                         }
                     }
-                    Err(err) => {
-                        if json {
-                            print_json(&err.to_error_json());
-                        } else {
-                            eprintln!("Error: {err}");
-                        }
-                        process::exit(1);
-                    }
+                    Err(err) => emit_cli_err(err, json),
                 }
             }
             LlmCommands::Test {
@@ -761,21 +723,16 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 model,
                 json,
             } => {
-                let emit_llm_err = |err: cage_core::CageError| -> ! {
-                    if json {
-                        print_json(&err.to_error_json());
-                    } else {
-                        eprintln!("Error: {err}");
-                    }
-                    process::exit(1);
-                };
                 let cfg = load_config();
                 let prov = if let Some(ref explicit_id) = provider_id {
                     match cfg.llm_hub.providers.iter().find(|p| p.id == *explicit_id) {
                         Some(p) => p,
-                        None => emit_llm_err(cage_core::CageError::NotFound(format!(
-                            "LLM provider '{explicit_id}' not found."
-                        ))),
+                        None => emit_cli_err(
+                            cage_core::CageError::NotFound(format!(
+                                "LLM provider '{explicit_id}' not found."
+                            )),
+                            json,
+                        ),
                     }
                 } else {
                     let default_id = cfg
@@ -788,9 +745,10 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                         .or_else(|| cfg.llm_hub.providers.iter().find(|p| p.enabled))
                     {
                         Some(p) => p,
-                        None => emit_llm_err(cage_core::CageError::NotFound(
-                            "no matching LLM provider found.".into(),
-                        )),
+                        None => emit_cli_err(
+                            cage_core::CageError::NotFound("no matching LLM provider found.".into()),
+                            json,
+                        ),
                     }
                 };
                 let effective_model = model.as_deref().or_else(|| {

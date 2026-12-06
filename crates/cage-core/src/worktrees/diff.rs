@@ -1,9 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Worktree Diff Review, Pre-Commit Gate & Safe Discard
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeDiffFile {
     pub path: String,
@@ -282,7 +278,6 @@ pub fn inspect_worktree_diff(
         "(unborn)".to_string()
     };
 
-    // Collect changed tracked files (status + path)
     let mut tracked_entries: Vec<(String, String)> = Vec::new();
     let mut seen_paths: HashSet<String> = HashSet::new();
 
@@ -393,8 +388,6 @@ pub fn inspect_worktree_diff(
         let mut cmd = git_safe_worktree_cmd(&wt_canon)?;
         cmd.args([
             "-c",
-            "core.quotePath=false",
-            "-c",
             "diff.mnemonicPrefix=false",
             "-c",
             "diff.noprefix=false",
@@ -418,8 +411,6 @@ pub fn inspect_worktree_diff(
         if (validated_base.is_some() || has_head) && target_tracked.len() > 1 {
             let mut cmd = git_safe_worktree_cmd(&wt_canon)?;
             cmd.args([
-                "-c",
-                "core.quotePath=false",
                 "-c",
                 "diff.mnemonicPrefix=false",
                 "-c",

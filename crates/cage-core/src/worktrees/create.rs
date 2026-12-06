@@ -2,10 +2,6 @@ use super::*;
 use super::diff::{ensure_valid_git_worktree, validate_git_ref};
 use super::ops::{path_enters_git_metadata, validate_worktree_relative_path};
 
-// ---------------------------------------------------------------------------
-// Isolated Worktree Provisioning
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorktreeCreateOptions {
@@ -148,7 +144,6 @@ fn collect_worktreeinclude_candidates(main_repo: &Path) -> Vec<String> {
             }
             continue;
         }
-        // Simple wildcard support inside root or subdirectory (e.g. `.env.*` or `config/*.local.json`)
         let pat_path = Path::new(pat);
         let (dir_rel, file_pat) = match (pat_path.parent(), pat_path.file_name()) {
             (Some(p), Some(f)) => (p, f.to_string_lossy().to_string()),

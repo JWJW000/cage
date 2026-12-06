@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, type Dispatch, type SetStateAction } from
 import { invoke } from "@tauri-apps/api/core";
 import { loadDemoData } from "../demoLoader";
 import { IS_DEMO, IS_TAURI, downloadTextFile } from "../lib/demoDlp";
+import type { RunSerializedConfigMutation } from "./useConfigSaver";
 import type { ToastMsg } from "../lib/viewRegistry";
 import { fmtBytes } from "../utils";
 import type {
@@ -29,10 +30,7 @@ export interface BillingSettingsActionsDeps {
   status: StatusSnapshot | null;
   costWindow: string;
   allCostReport: CostReport | null;
-  runSerializedConfigMutation: <T>(
-    fn: () => Promise<T>,
-    applyResult?: (res: T, isLatestConfig: boolean) => void
-  ) => Promise<T>;
+  runSerializedConfigMutation: RunSerializedConfigMutation;
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   setCostWindow: Dispatch<SetStateAction<string>>;
   setAllCostReport: Dispatch<SetStateAction<CostReport | null>>;

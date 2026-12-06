@@ -1,5 +1,5 @@
 use crate::cli::Commands;
-use crate::commands::print_json;
+use crate::commands::{emit_cli_err, print_json};
 use cage_core::memory::{
     export_project_graph_report, get_memory_overview, inspect_project_memory,
     inspect_project_memory_fresh, refresh_project_memory_cache,
@@ -54,14 +54,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
             write,
             json,
         } => {
-            let emit_mem_err = |err: cage_core::CageError| -> ! {
-                if json {
-                    print_json(&err.to_error_json());
-                } else {
-                    eprintln!("Error: {err}");
-                }
-                process::exit(1);
-            };
+            let emit_mem_err = |err: cage_core::CageError| -> ! { emit_cli_err(err, json) };
             let resolve_target = |p: &Option<String>| {
                 p.clone().unwrap_or_else(|| {
                     cwd.as_ref()

@@ -123,14 +123,12 @@ use std::process::Command;
 
     #[test]
     fn wave3_hardening_agent_classifier_and_stale_approval_filtering() {
-        // Must exclude Claude Desktop GUI & unrelated Python scripts mentioning "aider"
         assert!(classify_running_agent(
             "Claude",
             "/Applications/Claude.app/Contents/MacOS/Claude --type=renderer"
         )
         .is_none());
         assert!(classify_running_agent("python3", "python3 /tmp/raider_docs.py").is_none());
-        // Must allow real Claude CLI whose prompt mentions "cage "
         assert_eq!(
             classify_running_agent("claude", "/opt/homebrew/bin/claude fix cage bug"),
             Some(("claude", "Claude Code"))
@@ -140,7 +138,6 @@ use std::process::Command;
             Some(("aider", "Aider"))
         );
 
-        // Stale unacknowledged approval event (> max_age_mins) must NOT haunt live sessions
         let now = Utc::now();
         let home = std::env::temp_dir().join(format!("cage_sess_stale_{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
@@ -212,7 +209,6 @@ use std::process::Command;
         ];
         fs::write(claude_dir.join("sess-cl-1.jsonl"), claude_lines.join("\n") + "\n").unwrap();
 
-        // Codex rollout file where filename does NOT contain session ID
         let codex_lines = [
             serde_json::json!({
                 "type": "session_meta",
@@ -227,7 +223,6 @@ use std::process::Command;
         ];
         fs::write(codex_dir.join("rollout-2026.jsonl"), codex_lines.join("\n") + "\n").unwrap();
 
-        // Codex with invalid characters in session_meta.payload.id
         let bad_codex = [serde_json::json!({
             "type": "session_meta",
             "payload": { "id": "bad; rm -rf /", "cwd": proj.display().to_string() }
@@ -235,7 +230,6 @@ use std::process::Command;
         .to_string()];
         fs::write(codex_dir.join("rollout-bad.jsonl"), bad_codex.join("\n") + "\n").unwrap();
 
-        // Gemini JSON session
         let gemini_json = serde_json::json!({
             "sessionId": "gem-1",
             "cwd": proj.display().to_string(),
@@ -246,7 +240,6 @@ use std::process::Command;
         });
         fs::write(gemini_dir.join("gem-1.json"), gemini_json.to_string()).unwrap();
 
-        // 1. Root confinement rejects /etc/passwd and ~/.ssh/id_rsa
         assert!(generate_session_handoff_in(&home, "/etc/passwd", "codex", 6000, None).is_err());
         assert!(
             generate_session_handoff_in(
@@ -259,7 +252,6 @@ use std::process::Command;
             .is_err()
         );
 
-        // 2. Claude handoff redacts all secrets, frames <telemetry_context>, writes 0600 file
         let out_file = home.join(".config/cage/handoffs/sess-cl-1.md");
         let handoff = generate_session_handoff_in(
             &home,
@@ -287,14 +279,12 @@ use std::process::Command;
             assert_eq!(mode, 0o600);
         }
 
-        // 3. Codex lookup by payload.id inside rollout-2026.jsonl works
         let codex_handoff =
             generate_session_handoff_in(&home, "codex:codex-uuid-99", "claude", 500, None)
                 .unwrap();
         assert_eq!(codex_handoff.session_id, "codex:codex-uuid-99");
         assert!(codex_handoff.char_count <= 500);
 
-        // 4. Resume command generation & validation
         let cl_res = build_resume_command_in(&home, "claude:sess-cl-1").unwrap();
         assert!(cl_res.supported);
         assert_eq!(cl_res.argv, vec!["claude", "--resume", "sess-cl-1"]);
@@ -309,7 +299,6 @@ use std::process::Command;
 
         assert!(build_resume_command_in(&home, "codex:bad; rm -rf /").is_err());
 
-        // 5. Underscore-prefixed secret in touched_files + case/whitespace </telemetry_context> variants
         let evil_ant = format!("{}{}", "sk-ant-api03-", "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890");
         let adv_lines = [
             serde_json::json!({
@@ -346,7 +335,6 @@ use std::process::Command;
         assert!(adv_handoff.touched_files.iter().all(|f| !f.contains(&evil_ant)));
         assert!(!adv_handoff.prompt_markdown.contains(&evil_ant));
 
-        // 6. BUG-02: --write refuses symlinks and sensitive targets without clobbering
         #[cfg(unix)]
         {
             let zshrc = home.join(".zshrc");
@@ -395,7 +383,6 @@ use std::process::Command;
             .unwrap();
         assert!(st.success());
 
-        // 1. add_cage_git_exclude_if_applicable must NOT follow symlinked .git/info/exclude or clobber non-UTF-8
         #[cfg(unix)]
         {
             let victim = home.join("victim.txt");
@@ -407,7 +394,6 @@ use std::process::Command;
             assert_eq!(fs::read_to_string(&victim).unwrap(), "DO_NOT_TOUCH\n");
             let _ = fs::remove_file(&exclude);
 
-            // Non-UTF-8 exclude file must be preserved (append only, never truncated)
             fs::write(&exclude, b"# legacy \xff\xfe comment\n*.bak\n").unwrap();
             add_cage_git_exclude_if_applicable(&repo.join(".cage/handoff.md"));
             let raw = fs::read(&exclude).unwrap();
@@ -415,7 +401,6 @@ use std::process::Command;
             assert!(raw.ends_with(b".cage/\n"));
         }
 
-        // 2. Boundary secret crossing 1200-char goal & 300-char error must be redacted BEFORE truncation
         let claude_dir = home.join(".claude/projects/-repo");
         fs::create_dir_all(&claude_dir).unwrap();
         let db_secret = format!(
@@ -453,7 +438,6 @@ use std::process::Command;
         assert!(handoff.recent_errors.iter().all(|e| !e.contains("BoundaryPass998877")));
         assert!(!handoff.prompt_markdown.contains("BoundaryPass998877"));
 
-        // 3. Control chars in resume cwd must be rejected
         let bad_cwd_line = serde_json::json!({
             "type": "user",
             "sessionId": "sess-ctrl-cwd",
@@ -467,7 +451,6 @@ use std::process::Command;
         .unwrap();
         assert!(build_resume_command_in(&home, "claude:sess-ctrl-cwd").is_err());
 
-        // 4. focus_live_session refuses non-directory script files
         let script = home.join("run.command");
         fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
         assert!(focus_live_session("Claude Code", &script.display().to_string()).is_err());

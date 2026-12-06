@@ -715,8 +715,6 @@ pub(crate) fn load_events_from_scan_with_cache(
         .and_then(|h| std::fs::canonicalize(h).ok());
     let canon_home = canon_home_owned.as_deref();
 
-    // Overlap independent agent cost sources in parallel, then assemble in deterministic
-    // slot order (1..=17) before the stable timestamp sort so output is bit-for-bit deterministic.
     let (
         (claude_evs, claude_n),
         (codex_evs, codex_n),

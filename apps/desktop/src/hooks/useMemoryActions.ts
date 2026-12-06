@@ -63,6 +63,8 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
   const inFlightRef = useRef<Set<string>>(new Set());
   const distillInFlightCountRef = useRef(0);
   const gitHookInFlightCountRef = useRef(0);
+  const memoryDetailRef = useRef<ProjectMemoryDetail | null>(memoryDetail);
+  memoryDetailRef.current = memoryDetail;
 
   const recomputeDemoDetail = useCallback((d: ProjectMemoryDetail): ProjectMemoryDetail => {
     const active = d.facts.filter((f) => !f.dismissed);
@@ -98,16 +100,16 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       const opKey = `pin:${factId}`;
       if (!IS_DEMO && inFlightRef.current.has(opKey)) return;
       const targetProj = selectedProjectPath;
-      let prevPinned = !pinned;
-      setMemoryDetail((prev) => {
-        if (!prev) return prev;
-        const existing = prev.facts.find((f) => f.id === factId);
-        if (existing) prevPinned = existing.pinned;
-        return {
-          ...prev,
-          facts: prev.facts.map((f) => (f.id === factId ? { ...f, pinned } : f)),
-        };
-      });
+      const prevPinned =
+        memoryDetailRef.current?.facts.find((f) => f.id === factId)?.pinned ?? !pinned;
+      setMemoryDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              facts: prev.facts.map((f) => (f.id === factId ? { ...f, pinned } : f)),
+            }
+          : prev
+      );
       if (IS_DEMO) {
         showToast(pinned ? "已锁定为人工确认真相" : "已取消锁定");
         return;
@@ -146,16 +148,16 @@ export function useMemoryActions(deps: MemoryActionsDeps) {
       const opKey = `dismiss:${factId}`;
       if (!IS_DEMO && inFlightRef.current.has(opKey)) return;
       const targetProj = selectedProjectPath;
-      let prevDismissed = !dismissed;
-      setMemoryDetail((prev) => {
-        if (!prev) return prev;
-        const existing = prev.facts.find((f) => f.id === factId);
-        if (existing) prevDismissed = existing.dismissed;
-        return {
-          ...prev,
-          facts: prev.facts.map((f) => (f.id === factId ? { ...f, dismissed } : f)),
-        };
-      });
+      const prevDismissed =
+        memoryDetailRef.current?.facts.find((f) => f.id === factId)?.dismissed ?? !dismissed;
+      setMemoryDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              facts: prev.facts.map((f) => (f.id === factId ? { ...f, dismissed } : f)),
+            }
+          : prev
+      );
       if (IS_DEMO) {
         showToast("已忽略此条记忆告警");
         return;

@@ -492,7 +492,6 @@ pub(super) fn measure_worktree_bloat_bytes(wt_dir: &Path) -> u64 {
         if !is_real_dir {
             continue;
         }
-        // Prefer native `du -sk` for fast size accounting on large Rust `target/` or `node_modules/`.
         if let Ok(out) = Command::new("du").args(["-sk", "--"]).arg(&p).output() {
             if out.status.success() {
                 if let Some(kb) = String::from_utf8_lossy(&out.stdout)

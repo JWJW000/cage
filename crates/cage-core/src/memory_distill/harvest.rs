@@ -39,19 +39,14 @@ fn extract_key_tech_tokens(raw: &str) -> HashSet<String> {
     toks
 }
 
-/// Polarity-aware & tech-token-aware dedup (FM-8):
-/// NEVER swallows a corrective reversal (e.g. "不要再使用 npm，改为 pnpm") just because it quotes
-/// an existing rule substring!
 pub(super) fn is_duplicate_of_existing(raw_candidate: &str, norm: &str, existing: &[ExistingRuleEntry]) -> bool {
     let cand_neg = has_reversal_or_negation_polarity(raw_candidate);
     let cand_tech = extract_key_tech_tokens(raw_candidate);
     let nlen = norm.chars().count();
     existing.iter().any(|e| {
-        // Polarity mismatch => likely a correction/reversal of the existing rule, NEVER dedup!
         if cand_neg != e.negated {
             return false;
         }
-        // Divergent key tech/path tokens => likely replacing one tool/path with another, NEVER dedup!
         if !cand_tech.is_empty() && !e.tech_tokens.is_empty() && cand_tech != e.tech_tokens {
             return false;
         }
@@ -71,7 +66,6 @@ pub(super) fn normalize_for_dedup(s: &str) -> String {
 }
 
 pub(super) fn build_existing_rule_entries(canon_str: &str) -> Vec<ExistingRuleEntry> {
-    // Scan ALL raw repo memory docs (not the 48-capped `detail.facts`) so rules past line 14 aren't re-harvested (FM-1).
     let Ok(raw_docs) = collect_all_raw_docs_for_project(canon_str) else {
         return Vec::new();
     };
@@ -203,7 +197,6 @@ pub(crate) fn harvest_session_memory_candidates_in(
         });
     }
 
-    // Optional AI synthesis pass with reasoning-first schema, explicit User/Assistant role tags, and source_ids provenance.
     let mut raw_block = String::new();
     let ai_window: Vec<&MemoryCandidate> = candidates.iter().take(12).collect();
     for (i, c) in ai_window.iter().enumerate() {
@@ -238,7 +231,6 @@ pub(crate) fn harvest_session_memory_candidates_in(
     let fallback_reason: Option<String> =
         match crate::llm::chat_complete_for_role("audit", system_prompt, &user_prompt) {
             Ok(completion) => {
-                // Re-read state after the multi-second LLM call so candidates dismissed in-flight aren't resurrected (FM-5).
                 let fresh_store =
                     with_state_file_lock(state_path, || Ok(load_state_in(state_path)))
                         .unwrap_or(store);
@@ -326,7 +318,6 @@ pub(super) fn parse_ai_candidates_json(
             continue;
         }
 
-        // Resolve source provenance via integer `source_ids` and honor source tombstones (FM-4/FM-5).
         let source_refs: Vec<&MemoryCandidate> = item
             .get("source_ids")
             .and_then(|v| v.as_array())
@@ -344,8 +335,6 @@ pub(super) fn parse_ai_candidates_json(
         {
             continue;
         }
-        // Prevent ungrounded AI candidates (empty/invalid `source_ids`) from bypassing tombstones
-        // when every source snippet in the window has already been decided.
         if source_refs.is_empty()
             && !source_window.is_empty()
             && source_window

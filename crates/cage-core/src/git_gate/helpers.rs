@@ -196,40 +196,51 @@ pub(super) fn parse_hunk_header(header: &str) -> (usize, usize, usize) {
     (old_count, new_start, new_count)
 }
 
+pub(super) const REPO_TRUST_EXACT_LOWER_FILES: &[&str] = &[
+    ".mcp.json",
+    ".cursor/mcp.json",
+    ".vscode/mcp.json",
+    ".codex/config.toml",
+    ".cursorrules",
+    ".windsurfrules",
+    ".github/copilot-instructions.md",
+];
+
+pub(super) const REPO_TRUST_DIR_PREFIXES: &[&str] = &[
+    ".claude/commands/",
+    ".claude/rules/",
+    ".claude/skills/",
+    ".agents/skills/",
+    ".codex/skills/",
+    ".cursor/rules/",
+    ".git/hooks/",
+];
+
 pub(super) fn is_repo_trust_sensitive_path(path: &str) -> bool {
     let lower = path.trim_end_matches('/').to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        ".mcp.json"
-            | ".cursor/mcp.json"
-            | ".vscode/mcp.json"
-            | ".codex/config.toml"
-            | "agents.md"
-            | "claude.md"
-            | "gemini.md"
-            | ".cursorrules"
-            | ".windsurfrules"
-            | ".github"
-            | ".github/copilot-instructions.md"
-            | ".claude"
-            | ".claude/commands"
-            | ".claude/rules"
-            | ".claude/skills"
-            | ".agents"
-            | ".agents/skills"
-            | ".codex"
-            | ".codex/skills"
-            | ".cursor"
-            | ".cursor/rules"
-            | ".git/hooks"
-    ) || lower.starts_with(".claude/settings")
-        || lower.starts_with(".claude/commands/")
-        || lower.starts_with(".claude/rules/")
-        || lower.starts_with(".claude/skills/")
-        || lower.starts_with(".agents/skills/")
-        || lower.starts_with(".codex/skills/")
-        || lower.starts_with(".cursor/rules/")
-        || lower.starts_with(".git/hooks/")
+    REPO_TRUST_EXACT_LOWER_FILES.contains(&lower.as_str())
+        || matches!(
+            lower.as_str(),
+            "agents.md"
+                | "claude.md"
+                | "gemini.md"
+                | ".github"
+                | ".claude"
+                | ".claude/commands"
+                | ".claude/rules"
+                | ".claude/skills"
+                | ".agents"
+                | ".agents/skills"
+                | ".codex"
+                | ".codex/skills"
+                | ".cursor"
+                | ".cursor/rules"
+                | ".git/hooks"
+        )
+        || lower.starts_with(".claude/settings")
+        || REPO_TRUST_DIR_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
 }
 
 pub(super) fn is_media_or_archive_extension(path: &str) -> bool {

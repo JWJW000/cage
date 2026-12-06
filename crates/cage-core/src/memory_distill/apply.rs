@@ -89,7 +89,6 @@ pub(crate) fn approve_memory_candidate_in_with_bak(
         also_sync_all,
         dry_run,
     } = *req;
-    // Delete-resurrection fence (FM-5): refuse silently approving an already-dismissed candidate.
     let prior_decision = with_state_file_lock(state_path, || {
         let store = load_state_strict_in(state_path)?;
         Ok(store.decisions.get(candidate_id).cloned())
@@ -193,7 +192,7 @@ pub(crate) fn dismiss_memory_candidate_in(state_path: &Path, candidate_id: &str)
     Ok("已忽略该候选记忆".into())
 }
 
-/// Restore a previously dismissed or approved candidate back to pending state (FM-9 reversibility).
+/// Restore a previously dismissed or approved candidate back to pending state.
 pub fn restore_memory_candidate(candidate_id: &str) -> Result<String> {
     let state_path = state_store_path()
         .ok_or_else(|| CageError::NotFound("无法定位候选记忆状态文件".into()))?;

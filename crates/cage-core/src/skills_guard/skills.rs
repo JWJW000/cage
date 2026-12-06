@@ -98,7 +98,6 @@ pub(super) fn scan_single_skill_dir(skill_name: &str, source: &str, dir: &Path) 
             continue;
         }
 
-        // Flag hidden compiled binaries / bytecode / archives inside skill folders (by extension OR magic bytes regardless of extension)
         let is_binary_ext = matches!(
             ext.as_str(),
             "pyc" | "pyo" | "so" | "dylib" | "wasm" | "dll" | "exe"

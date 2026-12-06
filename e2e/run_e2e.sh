@@ -72,7 +72,6 @@ export NO_PROXY="*"
 export no_proxy="*"
 export CAGE_STRICT_LOCAL="$STRICT_LOCAL"
 
-# Temp workspace management (never use /tmp; clean up via trap)
 TMP_BASE="${E2E_TMP_ROOT:-${REPO_ROOT}/e2e/.tmp}"
 RUN_TMP_DIR="${TMP_BASE}/run_$$_$(date +%s)"
 mkdir -p "$RUN_TMP_DIR"
@@ -80,11 +79,9 @@ export E2E_TMP_ROOT="$RUN_TMP_DIR"
 
 cleanup() {
   local rc=$?
-  # Clean run temp dir
   if [[ -n "${RUN_TMP_DIR:-}" && -d "$RUN_TMP_DIR" ]]; then
     rm -rf "$RUN_TMP_DIR"
   fi
-  # Remove default .tmp parent if empty so repo working tree stays clean
   if [[ -d "${REPO_ROOT}/e2e/.tmp" ]]; then
     rmdir "${REPO_ROOT}/e2e/.tmp" 2>/dev/null || true
   fi
@@ -92,7 +89,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Record Git HEAD & tags before running
 GIT_HEAD_BEFORE="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 GIT_TAGS_BEFORE="$(git -C "$REPO_ROOT" tag -l | sort)"
 
@@ -155,7 +151,6 @@ fi
 
 export CAGE_BIN="$RESOLVED_BIN"
 
-# Validate tier argument and select test modules
 TIER_TRIMMED="$(echo "$TIER_ARG" | tr -d '[:space:]')"
 if [[ -z "$TIER_TRIMMED" ]]; then
   echo "Error: invalid tier '' (expected 1, 2, 3, 4, 5, or all)" >&2
@@ -184,7 +179,6 @@ for t in "${TIER_PARTS[@]+"${TIER_PARTS[@]}"}"; do
   esac
 done
 
-# Deduplicate preserving order
 UNIQUE_TIERS=()
 for t in "${SELECTED_TIERS[@]}"; do
   found=0
@@ -419,7 +413,6 @@ PYEOF
 PY_RC=$?
 set -e
 
-# Verify git HEAD & tags remained immutable
 GIT_HEAD_AFTER="$(git -C "$REPO_ROOT" rev-parse HEAD)"
 GIT_TAGS_AFTER="$(git -C "$REPO_ROOT" tag -l | sort)"
 

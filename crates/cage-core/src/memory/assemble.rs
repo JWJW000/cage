@@ -120,7 +120,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         facts.extend(extracted);
     }
 
-    // Batch `.gitignore` verification (single git check-ignore call) so codegen/local-ignored paths never false-flag!
     if is_git && !is_global {
         if let Some(ref root) = truth.root {
             let missing_paths: Vec<String> = facts
@@ -162,7 +161,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         }
     }
 
-    // Merge cached LLM distilled facts if present (with source fingerprint & source-existence guard — FM-6)
     let mut llm_distilled_at = None;
     let mut llm_summary = None;
     let current_fp = truth.root.as_deref().map(project_docs_fingerprint);
@@ -188,7 +186,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
                     commit_hash: None,
                 });
                 for mut f in cached.facts {
-                    // Drop cached LLM facts whose source file was deleted from disk (FM-6).
                     if !is_global
                         && !f.source_path.is_empty()
                         && f.source_path != project_path
@@ -196,7 +193,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
                     {
                         continue;
                     }
-                    // When underlying docs changed since LLM distill, stale LLM hallucination/conflict alerts are no longer authoritative.
                     if fp_stale && matches!(f.status.as_str(), "hallucinated" | "conflict") {
                         continue;
                     }
@@ -241,7 +237,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
         }
     }
 
-    // Sort: pinned -> active -> hallucinated/conflict -> LLM -> high-importance active rules -> stale archives
     facts.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
@@ -255,7 +250,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
     let mut dismissed_budget = 32usize;
     for f in facts {
         if f.dismissed {
-            // Dismissed facts never consume the active normal_budget (FM-1) while remaining inspectable/restorable!
             if dismissed_budget > 0 {
                 dismissed_budget -= 1;
                 kept.push(f);
@@ -272,7 +266,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
     }
     let facts = kept;
 
-    // Recompute per-source drift_count accurately after .gitignore exemption, conflict detection & symbol verification
     let mut drift_by_source: HashMap<&str, usize> = HashMap::new();
     for f in facts.iter().filter(|f| !f.dismissed) {
         if matches!(f.status.as_str(), "hallucinated" | "conflict" | "stale") {
@@ -293,9 +286,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
     let conflict_count = conflicts.len();
     let pinned_count = active_facts.iter().filter(|f| f.pinned).count();
 
-    // Proportional calibrated trust score:
-    // strict on small repos (<=10 facts: ~12pt/hallucination), smoothly scaled on large repos so
-    // isolated issues flag clearly without unfairly trashing a 50-fact well-documented repository.
     let denom = (active_facts.len().max(10)) as f64;
     let scale = (10.0 / denom).min(1.0);
     let hall_penalty = (hallucinated_count as f64) * (4.0 + 8.0 * scale);
@@ -430,10 +420,6 @@ pub(super) fn assemble_project_detail(input: AssembleProjectInput<'_>) -> Projec
     }
 }
 
-/// Symbol-level grounding (FM-8 / Rule 10):
-/// For active `verified` facts citing a real parsed source file (`.rs`/`.ts`/`.tsx`/`.py`/`.go`/`.js`),
-/// verify backticked code identifiers (`foo_bar()`, `MyStruct`, `do_thing`) against BOTH the code graph's
-/// `file_symbols` and the cited file's raw contents (zero false positives on private/local helpers).
 pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
     let Some(file_symbols) = crate::memory_graph::lookup_cached_file_symbols(root) else {
         return;
@@ -460,7 +446,6 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
         if describes_expected_absent_path(line_text) {
             continue;
         }
-        // Only check facts explicitly anchored to at least one existing parsed source code file.
         let code_files: Vec<String> = fact
             .referenced_paths
             .iter()
@@ -481,7 +466,6 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
                         None
                     }
                 }?;
-                // Require the file to have at least 1 parsed symbol so non-code/unparsed files are skipped.
                 file_symbols
                     .get(&matched_rel)
                     .filter(|v| !v.is_empty())
@@ -509,7 +493,6 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
             if sym.len() < 5 || is_command_negated_in_line(line_text, m0.start(), m0.end()) {
                 continue;
             }
-            // Skip well-known framework/stdlib/protocol names
             if matches!(
                 sym,
                 "HashMap" | "HashSet" | "BTreeMap" | "PathBuf" | "DateTime" | "Option" | "Result"
@@ -520,11 +503,9 @@ pub(super) fn verify_fact_code_symbols(facts: &mut [MemoryFact], root: &Path) {
             ) {
                 continue;
             }
-            // 1. Check symbol graph first (fast path)
             if all_repo_symbols.contains(sym) {
                 continue;
             }
-            // 2. Confirm against actual raw text of every cited code file (zero false positives on private fns/fields!)
             let found_in_cited_files = code_files.iter().any(|rel| {
                 let text_opt = file_text_cache.entry(rel.clone()).or_insert_with(|| {
                     crate::system::confined_non_symlink_under(root, &root.join(rel), false)

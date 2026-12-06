@@ -75,7 +75,6 @@ pub(super) fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         return docs;
     };
 
-    // 1. Instruction & agent-memory files (root & depth <= 2 subdirs)
     let inst_names = [
         ("PROJECT_MEMORY.md", "项目核心记忆"),
         ("MEMORY.md", "项目显式记忆"),
@@ -180,7 +179,6 @@ pub(super) fn collect_repo_memory_docs(root: &Path) -> Vec<RawSourceDoc> {
         }
     }
 
-    // 2. Root architecture/readme/decision docs
     for (name, is_readme) in [
         ("ARCHITECTURE.md", false),
         ("DECISIONS.md", false),
@@ -341,7 +339,6 @@ pub(super) fn collect_claude_project_memory(
     };
 
     for pdir in matched_dirs {
-        // 1. Explicit ~/.claude/projects/<encoded>/memory/*.md
         let mem_dir = pdir.join("memory");
         if fs::symlink_metadata(&mem_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
             && fs::canonicalize(&mem_dir).is_ok_and(|c| c.starts_with(&canon_projects_dir))
@@ -373,7 +370,6 @@ pub(super) fn collect_claude_project_memory(
             }
         }
 
-        // 2. Recent Claude Code session JSONLs (extract user goals & compaction summaries)
         if include_sessions {
             let mut jsonls: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
             if let Ok(srd) = fs::read_dir(&pdir) {
@@ -541,7 +537,6 @@ pub(super) fn collect_codex_memories_and_threads(
     docs: &mut Vec<RawSourceDoc>,
     timeline: &mut Vec<MemoryTimelineEvent>,
 ) {
-    // 1. Codex consolidated memories_1.sqlite (if populated)
     if project_name.len() >= 3 {
         if let Some(mem_db) = crate::system::resolve_confined_home_sqlite_db(
             home,
@@ -600,7 +595,6 @@ pub(super) fn collect_codex_memories_and_threads(
         }
     }
 
-    // 2. Codex real project threads from ~/.codex/state_5.sqlite (90+ real project threads!)
     if let Some(state_db) =
         crate::system::resolve_confined_home_sqlite_db(home, Path::new(".codex/state_5.sqlite"))
     {
@@ -754,7 +748,6 @@ pub(super) fn collect_antigravity_memories(
             }
         }
 
-        // Load real markdown artifacts produced inside ~/.gemini/antigravity/brain/<cid>/*.md
         let Some(ref canon_brain) = canon_brain_root else {
             continue;
         };

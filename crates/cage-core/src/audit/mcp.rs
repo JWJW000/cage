@@ -19,7 +19,6 @@ pub fn discover_and_audit_mcp_in(
         agy_legacy
     };
 
-    // 1. JSON-based MCP configs (all 11 JSON global sources + Claude Settings)
     let json_sources: Vec<(&str, &str, PathBuf)> = vec![
         ("claude", "Claude Code", home.join(".claude.json")),
         ("claude-settings", "Claude Settings", home.join(".claude").join("settings.json")),
@@ -46,7 +45,6 @@ pub fn discover_and_audit_mcp_in(
         collect_audit_json_mcp(source_id, source, &path, findings, &mut servers);
     }
 
-    // 2. Workspace `<cwd>/.mcp.json`
     for cwd in cwds {
         let proj_mcp = cwd.join(".mcp.json");
         if proj_mcp.is_file() {
@@ -60,7 +58,6 @@ pub fn discover_and_audit_mcp_in(
         }
     }
 
-    // 3. TOML-based Codex config (`~/.codex/config.toml`)
     let codex_cfg = home.join(".codex").join("config.toml");
     if let Some(text) = read_regular_file_capped(&codex_cfg, 512 * 1024) {
         if let Ok(val) = text.parse::<toml::Value>() {
@@ -316,7 +313,6 @@ fn evaluate_mcp_risks(
     let lower_name = name.to_ascii_lowercase();
     let lower_cmd = cmd_or_url.to_ascii_lowercase();
 
-    // 1. Plaintext inline secret check (only report env key name or masked preview, NEVER the raw secret!)
     let mut exposed_keys = Vec::new();
     let mut masked_hits = Vec::new();
     if let Some(env) = env_map {
@@ -440,7 +436,6 @@ fn evaluate_mcp_risks(
         });
     }
 
-    // 4. Shell / arbitrary execution / GUI control MCP hint
     if lower_name.contains("shell")
         || lower_name.contains("terminal")
         || lower_name.contains("bash")

@@ -10,28 +10,10 @@ fn load_all_history_in(bak_dir: &Path) -> Vec<MemoryUndoEntry> {
 
 fn load_all_history_strict_in(bak_dir: &Path) -> Result<Vec<MemoryUndoEntry>> {
     let p = history_file_in(bak_dir);
-    match fs::symlink_metadata(&p) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(CageError::SafetyBlocked(format!(
-                    "拒绝读取符号链接或非常规撤销账本：{}",
-                    p.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(CageError::Io(e)),
-    }
-    let raw = crate::system::read_file_capped_nofollow(&p, 8 * 1024 * 1024).ok_or_else(|| {
-        CageError::Command(format!("无法读取撤销账本或超出上限：{}", p.display()))
-    })?;
-    serde_json::from_str::<Vec<MemoryUndoEntry>>(&raw).map_err(|e| {
-        CageError::Command(format!("撤销账本 history.json 损坏，已中止写入以防覆盖：{e}"))
-    })
+    crate::system::read_private_json_strict(&p, 8 * 1024 * 1024, "撤销账本 history.json")
 }
 
 fn retain_bounded_history(entries: &[MemoryUndoEntry]) -> (Vec<MemoryUndoEntry>, Vec<String>) {
-    // Keep up to 25 entries per project, capped at 200 global entries (newest wins).
     const PER_PROJECT_LIMIT: usize = 25;
     const GLOBAL_LIMIT: usize = 200;
 
@@ -70,7 +52,6 @@ fn save_all_history_in(bak_dir: &Path, entries: &[MemoryUndoEntry]) -> Result<()
     let (retained, gc_baks) = retain_bounded_history(entries);
     let body = format!("{}\n", serde_json::to_string_pretty(&retained)?);
     crate::config::write_private_atomic_file(&p, body.as_bytes())?;
-    // Garbage-collect evicted .bak files inside bak_dir to avoid disk/plaintext leakage (FM-9).
     if let Ok(canon_bak_dir) = fs::canonicalize(bak_dir) {
         for bak_str in gc_baks {
             let bp = PathBuf::from(&bak_str);
@@ -466,7 +447,7 @@ pub(crate) fn remove_memory_line_checked_in(
             }
             found_git_root
                 .map(|p| fs::canonicalize(&p).unwrap_or(p).display().to_string())
-                .unwrap_or_else(|| "__cage_global_memory__".into())
+                .unwrap_or_else(|| crate::memory::GLOBAL_PROJECT_PATH.into())
         });
     ensure_writable_memory_path_confined(&proj_root, &path)?;
 

@@ -53,7 +53,6 @@ pub(super) fn extract_facts_from_doc(
             in_code_fence = !in_code_fence;
             continue;
         }
-        // Skip third-party auto-injected boilerplate blocks ONLY when properly closed by `:END` (FM-2).
         if trimmed.starts_with("<!--") && trimmed.contains(":START") {
             if !trimmed.contains(":END")
                 && all_lines[idx + 1..]
@@ -84,7 +83,6 @@ pub(super) fn extract_facts_from_doc(
             continue;
         }
 
-        // Skip TOC links (`- [Section](#section)`)
         if (trimmed.starts_with("- [") || trimmed.starts_with("* [")) && trimmed.contains("](#") {
             continue;
         }
@@ -108,7 +106,6 @@ pub(super) fn extract_facts_from_doc(
 
         let category = classify_fact_category(&current_heading, &cleaned);
         let title = make_concise_title(&cleaned, &current_heading);
-        // Key dedup by full normalized line content (NOT 56-char truncated title!) to prevent prefix collisions (FM-2).
         let content_norm = cleaned.to_ascii_lowercase();
         if !seen_contents.insert(content_norm.clone()) {
             continue;
@@ -151,8 +148,6 @@ pub(super) fn extract_facts_from_doc(
             ctx,
         );
 
-        // Content-anchored deterministic ID (immune to line shifts above! — FM-5).
-        // Also check legacy line-based ID so previously pinned/dismissed user state stays honored.
         let occ_key = format!("{}:{}:{}", doc.path, current_heading, content_norm);
         let occ_seq = {
             let c = content_occurrences.entry(occ_key.clone()).or_insert(0);
@@ -172,7 +167,6 @@ pub(super) fn extract_facts_from_doc(
         let dismissed =
             user_state.dismissed_ids.contains(&id) || user_state.dismissed_ids.contains(&legacy_id);
 
-        // Build ±2 line surrounding context snippet for instant drawer verification
         let start = idx.saturating_sub(2);
         let end = (idx + 3).min(all_lines.len());
         let context_lines: Vec<ContextLine> = (start..end)
@@ -230,7 +224,6 @@ pub(super) fn extract_facts_from_doc(
         });
     }
 
-    // Separate active vs dismissed BEFORE applying per_doc_cap so dismissed alerts NEVER starve active rules (FM-1)!
     let (mut active, mut dismissed_list): (Vec<MemoryFact>, Vec<MemoryFact>) =
         out.into_iter().partition(|f| !f.dismissed);
 
@@ -281,7 +274,6 @@ pub(super) fn compute_fact_importance(doc: &RawSourceDoc, heading: &str, categor
 }
 
 pub(crate) fn describes_expected_absent_path(text: &str) -> bool {
-    // Strip backticked code spans so filenames like `deleted_ghost.tsx` or `legacy_dispatcher.py` never trigger this!
     let mut prose = String::with_capacity(text.len());
     let mut in_tick = false;
     for ch in text.chars() {
@@ -333,7 +325,6 @@ pub(super) fn evaluate_fact_grounding(
         .collect();
     if !missing.is_empty() {
         let joined = missing.join(", ");
-        // If the sentence explicitly documents removing/deprecating/gitignoring/codegen-ing a file, absence is expected!
         if describes_expected_absent_path(text) {
             return (
                 "verified".into(),
@@ -341,7 +332,6 @@ pub(super) fn evaluate_fact_grounding(
                 None,
             );
         }
-        // If an earlier/sibling sentence in the same document declared every missing path as gitignored/local/deleted:
         let all_doc_exempt = missing.iter().all(|m| {
             let norm = m.strip_prefix("./").unwrap_or(m);
             doc_exempt_paths.contains(norm)
@@ -375,7 +365,6 @@ pub(super) fn evaluate_fact_grounding(
 
     for cap in script_re.captures_iter(text) {
         let Some(m0) = cap.get(0) else { continue };
-        // Never flag or invert negated/prohibition commands like "禁止运行 npm run build" (FM-2).
         if is_command_negated_in_line(text, m0.start(), m0.end()) {
             continue;
         }
@@ -384,7 +373,6 @@ pub(super) fn evaluate_fact_grounding(
             .map(|m| m.as_str().to_ascii_lowercase())
             .unwrap_or_default();
         let script_name = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        // Only flag package-manager drift when the repo strictly locks a single PM family (not hybrid monorepos!)
         if truth.package_managers.len() == 1 && !truth.package_managers.contains(&mentioned_pm) {
             if let Some(real_pm) = truth.package_managers.iter().next() {
                 if matches!(mentioned_pm.as_str(), "npm" | "yarn" | "pnpm" | "bun") {
@@ -490,6 +478,10 @@ pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
         return true;
     }
     let suffixes = ["", ".ts", ".tsx", ".js", ".jsx", ".py", ".go", ".rs", ".vue", "/index.ts", "/index.js"];
+    let canon_root = truth
+        .root
+        .as_ref()
+        .and_then(|root| std::fs::canonicalize(root).ok().map(|canon| (root, canon)));
     for sfx in suffixes {
         let cand_rel = format!("{norm}{sfx}");
         if !sfx.is_empty() {
@@ -500,20 +492,18 @@ pub(super) fn check_path_exists(candidate: &str, truth: &RepoTruth) -> bool {
                 return true;
             }
         }
-        if let Some(ref root) = truth.root {
-            if let Ok(canon_root) = std::fs::canonicalize(root) {
-                let check_confined = |p: std::path::PathBuf| {
-                    std::fs::canonicalize(&p)
-                        .map(|c| c.starts_with(&canon_root))
-                        .unwrap_or(false)
-                };
-                if check_confined(root.join(&cand_rel)) {
+        if let Some((root, ref canon_root)) = canon_root {
+            let check_confined = |p: std::path::PathBuf| {
+                std::fs::canonicalize(&p)
+                    .map(|c| c.starts_with(canon_root))
+                    .unwrap_or(false)
+            };
+            if check_confined(root.join(&cand_rel)) {
+                return true;
+            }
+            for sub in ["frontend", "backend", "apps/desktop", "apps/web", "apps/admin", "apps/site", "src-tauri", "core"] {
+                if check_confined(root.join(sub).join(&cand_rel)) {
                     return true;
-                }
-                for sub in ["frontend", "backend", "apps/desktop", "apps/web", "apps/admin", "apps/site", "src-tauri", "core"] {
-                    if check_confined(root.join(sub).join(&cand_rel)) {
-                        return true;
-                    }
                 }
             }
         }
@@ -552,14 +542,12 @@ pub(super) fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_lik
 
     let lower = t.to_ascii_lowercase();
 
-    // Reject pure numeric ratios (`180/180`, `51/51`, `10/0/0`)
     if t.split('/')
         .all(|seg| !seg.is_empty() && seg.chars().all(|c| c.is_ascii_digit()))
     {
         return false;
     }
 
-    // Reject build output, hashed Vite bundles, release artifacts, MIME types, API routes, GitHub/Reddit refs
     if lower.starts_with('@')
         || lower.starts_with("application/")
         || lower.starts_with("text/")
@@ -607,7 +595,6 @@ pub(super) fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_lik
             | "components" | "pages" | "routes" | "migrations" | "public" | "deploy"
             | "src-tauri" | ".github" | ".cursor"
     );
-    // Dot-folders without an explicit code/config extension (e.g. `.omp/agents`, `.github/copilot`) are usually runtime dirs
     if first_seg.starts_with('.') && !has_code_ext {
         return false;
     }
@@ -626,8 +613,6 @@ pub(super) fn is_verifiable_repo_path(s: &str, truth: &RepoTruth, _is_readme_lik
         }
     }
 
-    // Reject 2-segment slash-separated language/tech/option pairs (`python/js`, `ts/js`, `mac/linux`, `read/write`)
-    // unless they have a real code extension, trailing slash, or already exist in the repo.
     if !has_code_ext && !t.ends_with('/') {
         let segs: Vec<&str> = norm.split('/').collect();
         if segs.len() == 2 && !check_path_exists(t, truth) {
@@ -670,11 +655,8 @@ pub(super) fn contains_keyword_bounded(haystack_lc: &str, kw: &str) -> bool {
         } else {
             true
         };
-        if left_ok && right_ok {
-            // Check BOTH local prefix AND suffix for negation ("禁止 npm run", "SQLite 已废弃", "deprecated") (FM-2).
-            if !is_command_negated_in_line(haystack_lc, pos, end) {
-                return true;
-            }
+        if left_ok && right_ok && !is_command_negated_in_line(haystack_lc, pos, end) {
+            return true;
         }
         start = haystack_lc[pos..]
             .chars()
@@ -689,7 +671,6 @@ pub(super) fn is_authoritative_conflict_source(f: &MemoryFact, archive_source_id
     if f.dismissed || archive_source_ids.contains(&f.source_id) {
         return false;
     }
-    // Exclude passive/ephemeral chat session logs from overriding curated instruction/project docs (FM-2/FM-3).
     matches!(f.source_kind.as_str(), "instruction" | "doc" | "claude_memory")
         && !f.source_label.starts_with("会话 ·")
         && !f.source_label.starts_with("Claude 会话 ·")
@@ -722,7 +703,6 @@ pub(super) fn detect_cross_doc_conflicts(
             if !is_authoritative_conflict_source(f, archive_source_ids) {
                 continue;
             }
-            // Match against untruncated `raw_line` (fallback `detail`) so suffix negations past 220 chars aren't clipped.
             let lc = f
                 .raw_line
                 .as_deref()
@@ -737,7 +717,6 @@ pub(super) fn detect_cross_doc_conflicts(
             }
         }
 
-        // Report ALL distinct conflicting source pairs per topic (up to 6) rather than stopping at the first pair (FM-1).
         let mut topic_pairs_found = 0usize;
         'pairs: for &li in &left_indices {
             for &ri in &right_indices {

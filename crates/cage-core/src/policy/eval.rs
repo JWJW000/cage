@@ -27,7 +27,6 @@ fn compute_effective_policy(
     let mut relaxations = Vec::new();
     let mut high_risk = Vec::new();
 
-    // 1. Sandbox profile: untrusted repos may only tighten to strict / offline / review
     if let Some(ref prof) = raw.sandbox_profile {
         let norm = prof.trim().to_ascii_lowercase();
         let rank = profile_strictness(&norm);
@@ -133,9 +132,6 @@ fn compute_effective_policy(
         }
     }
 
-    // 6. Budgets: untrusted repos may only LOWER budgets relative to global config.
-    // Note: global_cfg has no daily budget cap (only 5h block_limit_usd & monthly_budget_usd),
-    // so any positive daily_usd <= monthly cap (or when monthly cap is unset) is a strict tightening.
     if let Some(daily) = raw.daily_budget_usd {
         if daily.is_finite() && daily > 0.0 {
             let month_cap = global_cfg.monthly_budget_usd;

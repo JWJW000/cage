@@ -154,10 +154,10 @@ pub struct MemoryFact {
     pub editable: bool,
     #[serde(default)]
     pub suggested_fix: Option<MemorySuggestedFix>,
-    /// Untruncated original line from disk for lossless inline editing and CAS checks (FM-5/FM-9).
+    /// Untruncated original line from disk for lossless inline editing and CAS checks.
     #[serde(default)]
     pub raw_line: Option<String>,
-    /// SHA-256 hex digest of `source_path` at scan time for optimistic concurrency control (FM-5).
+    /// SHA-256 hex digest of `source_path` at scan time for optimistic concurrency control.
     #[serde(default)]
     pub file_sha256: Option<String>,
 }
@@ -338,26 +338,7 @@ pub(super) fn load_user_state() -> MemoryUserState {
 }
 
 fn load_user_state_strict(p: &Path) -> Result<MemoryUserState> {
-    match fs::symlink_metadata(p) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(CageError::SafetyBlocked(format!(
-                    "拒绝读取符号链接或非常规记忆状态文件：{}",
-                    p.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MemoryUserState::default());
-        }
-        Err(e) => return Err(CageError::Io(e)),
-    }
-    let raw = crate::system::read_file_capped_nofollow(p, 2 * 1024 * 1024).ok_or_else(|| {
-        CageError::Command(format!("无法读取记忆状态文件或超出上限：{}", p.display()))
-    })?;
-    serde_json::from_str(&raw).map_err(|e| {
-        CageError::Command(format!("记忆状态文件 JSON 损坏，已中止写入以防覆盖：{e}"))
-    })
+    crate::system::read_private_json_strict(p, 2 * 1024 * 1024, "记忆状态文件")
 }
 
 fn save_user_state(st: &MemoryUserState) -> Result<()> {
@@ -382,7 +363,6 @@ pub fn toggle_pin_memory_fact(fact_id: &str, pinned: bool) -> Result<()> {
         }
         save_user_state(&st)
     })?;
-    // Invalidate caches AFTER disk persistence succeeds so concurrent readers never re-cache stale state (FM-6).
     invalidate_memory_cache();
     Ok(())
 }
@@ -456,7 +436,6 @@ pub fn invalidate_memory_cache() {
     crate::memory_graph::invalidate_code_graph_cache();
 }
 
-/// Evict cache entries for a single project across BOTH `MEMORY_DETAIL_CACHE` and `CODE_GRAPH_CACHE` (FM-6).
 pub(crate) use discover::collect_repo_rel_paths;
 pub(crate) fn invalidate_project_memory_cache(project_key: &str) {
     if let Ok(mut g) = MEMORY_DETAIL_CACHE
@@ -592,15 +571,11 @@ fn collect_repo_docs_fingerprint_parts(root: &Path, include_graph_report: bool) 
     parts
 }
 
-/// Fingerprint of repository docs and git state only (used for `CachedLlmDistill.source_fingerprint`
-/// so writing the LLM cache file itself never self-invalidates fresh LLM findings).
 pub(super) fn project_docs_fingerprint(root: &Path) -> String {
     let parts = collect_repo_docs_fingerprint_parts(root, false);
     stable_hash(&parts.join("|"))
 }
 
-/// Fast zero-subprocess fingerprint combining git HEAD/index (including linked worktrees),
-/// key memory/doc directories, and the REAL `~/.config/cage/` state/LLM/undo ledgers (FM-6).
 pub(super) fn project_cache_fingerprint(root: &Path) -> String {
     let mut parts = collect_repo_docs_fingerprint_parts(root, true);
     let canon_str = fs::canonicalize(root)
@@ -812,7 +787,6 @@ pub fn inspect_project_memory(project_path: &str) -> Result<ProjectMemoryDetail>
         }
     }
 
-    // Pass canonical path so Codex/Antigravity SQLite `cwd` and undo-ledger keys always match (FM-7).
     let detail = inspect_project_memory_internal(&canon, true);
     if let Ok(mut g) = MEMORY_DETAIL_CACHE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))

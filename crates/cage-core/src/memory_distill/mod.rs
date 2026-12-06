@@ -54,13 +54,10 @@ pub struct CandidateApproveResult {
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub(super) struct CandidateStateStore {
-    /// candidate_id -> "approved" | "dismissed"
     #[serde(default)]
     decisions: HashMap<String, String>,
-    /// Recently harvested candidate_id -> suggested_line (allows CLI `--approve <id>` on AI candidates)
     #[serde(default)]
     cached_lines: HashMap<String, String>,
-    /// AI-synthesized candidate_id -> underlying deterministic source candidate IDs (prevents resurrection)
     #[serde(default)]
     source_links: HashMap<String, Vec<String>>,
 }
@@ -74,26 +71,7 @@ pub(super) fn load_state_in(path: &Path) -> CandidateStateStore {
 }
 
 pub(super) fn load_state_strict_in(path: &Path) -> Result<CandidateStateStore> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(CageError::SafetyBlocked(format!(
-                    "拒绝读取符号链接或非常规候选状态文件：{}",
-                    path.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CandidateStateStore::default());
-        }
-        Err(e) => return Err(CageError::Io(e)),
-    }
-    let raw = crate::system::read_file_capped_nofollow(path, 4 * 1024 * 1024).ok_or_else(|| {
-        CageError::Command(format!("无法读取候选状态文件或超出上限：{}", path.display()))
-    })?;
-    serde_json::from_str::<CandidateStateStore>(&raw).map_err(|e| {
-        CageError::Command(format!("候选状态文件 JSON 损坏，已中止写入以防覆盖：{e}"))
-    })
+    crate::system::read_private_json_strict(path, 4 * 1024 * 1024, "候选状态文件")
 }
 
 pub(super) fn save_state_in(path: &Path, store: &CandidateStateStore) -> Result<()> {

@@ -17,6 +17,15 @@ pub(crate) fn print_json<T: serde::Serialize>(val: &T) {
     }
 }
 
+pub(crate) fn emit_cli_err(err: cage_core::CageError, json: bool) -> ! {
+    if json {
+        print_json(&err.to_error_json());
+    } else {
+        eprintln!("Error: {err}");
+    }
+    process::exit(1);
+}
+
 pub(crate) fn validate_terminal_id(raw: &str) -> Result<String, String> {
     let norm = raw.trim().to_ascii_lowercase();
     match norm.as_str() {

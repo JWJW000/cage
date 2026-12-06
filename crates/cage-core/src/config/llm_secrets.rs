@@ -261,7 +261,6 @@ impl CageConfig {
             self.llm_hub.reasoning_effort = "off".into();
         }
 
-        // Auto-repair default_model if missing or pointing at a deleted provider
         let default_valid = self
             .llm_hub
             .default_model

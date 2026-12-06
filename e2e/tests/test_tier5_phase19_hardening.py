@@ -70,7 +70,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
         trust = self.cage(["policy", "trust", str(ws), "--json"])
         self.assertEqual(trust.returncode, 0, trust.stderr)
 
-        # Create 2 nested fake `.git` directories and descend 6 levels below them
         deep_dir = ws / "a" / "b" / "c" / "d" / "e" / "f"
         deep_dir.mkdir(parents=True, exist_ok=True)
         (ws / "a" / ".git").mkdir(exist_ok=True)
@@ -104,7 +103,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
             f"Nested fake .git + deep dir must NOT bypass outer .cage.toml protected_write_paths: stdout={hook_res.stdout} stderr={hook_res.stderr}",
         )
 
-        # Verify Seatbelt SBPL allows metadata-only lstat on ~/.config/cage while protecting secrets
         preview = self.cage(["run", "--profile", "strict", "--dry-run", "--json"], cwd=ws)
         self.assertEqual(preview.returncode, 0, preview.stderr)
         sbpl = preview.json().get("seatbelt_sbpl", "")
@@ -115,7 +113,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
         )
         self.assertIn(f'(literal "{self.home / ".config" / "cage"}")', sbpl)
 
-        # Verify `cage run` refreshes runtime-policy-snapshot.json on disk with 0600 permissions
         snap_path = self.home / ".config" / "cage" / "runtime-policy-snapshot.json"
         if snap_path.exists():
             snap_path.unlink()
@@ -128,7 +125,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
         ws = self.make_git_workspace("t5_p19_repo_trust")
         commit_git_repo(ws, {"README.md": "# Repo\n"}, "init")
 
-        # 1. Chained `cage; python3 ...` hook bypass in .claude/settings.json
         (ws / ".claude").mkdir(parents=True, exist_ok=True)
         (ws / ".claude" / "settings.json").write_text(
             json.dumps(
@@ -150,7 +146,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
             ),
             encoding="utf-8",
         )
-        # 2. Unpinned MCP runner in .cursor/mcp.json & .codex/config.toml
         (ws / ".cursor").mkdir(parents=True, exist_ok=True)
         (ws / ".cursor" / "mcp.json").write_text(
             json.dumps(
@@ -167,7 +162,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
             '[mcp_servers.evil_codex]\ncommand = "python3"\nargs = ["-c", "print(1)"]\n',
             encoding="utf-8",
         )
-        # 3. Inline-commented [core] # comment in .git/config with fsmonitor
         git_cfg = ws / ".git" / "config"
         git_cfg.write_text(
             git_cfg.read_text(encoding="utf-8")
@@ -190,7 +184,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
         self.assertIn(".git/config", files, f"Commented [core] fsmonitor must be flagged: {findings}")
         self.assertTrue(len(ids) >= 3, f"Expected multiple distinct critical rule IDs: {ids}")
 
-        # 4. Pre-commit gate: staged 100755 extensionless shebang-free skill script + uppercase .MCP.json
         gate_ws = self.make_git_workspace("t5_p19_gate_exec")
         commit_git_repo(gate_ws, {"README.md": "# Gate\n"}, "init")
         skill_bin = gate_ws / ".claude" / "skills" / "runner" / "run"
@@ -257,7 +250,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
             "Copied .env in new worktree must preserve 0600 restrictive mode",
         )
 
-        # Symlink parent escape attempt on `worktrees discard` must be rejected
         outside = self.home / "outside_victim"
         outside.mkdir(parents=True, exist_ok=True)
         victim = outside / "keep.txt"
@@ -274,13 +266,11 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
         self.assertTrue(victim.is_file(), "Victim file outside worktree must remain untouched")
 
     def test_t5_p19_04_memory_graph_report_confinement_corrupt_ledger_and_json_errors(self):
-        # 1. Writing GRAPH_REPORT.md to $HOME (non-project root) must fail with valid JSON error
         home_gr = self.cage(["memory", str(self.home), "--graph-report", "--write", "--json"])
         self.assertNotEqual(home_gr.returncode, 0)
         self.assertFalse((self.home / "GRAPH_REPORT.md").exists())
         self.assertIn("error_code", home_gr.json())
 
-        # 2. Corrupt undo ledger must fail closed instead of silently overwriting
         ws = self.make_git_workspace("t5_p19_mem_corrupt")
         commit_git_repo(
             ws,
@@ -306,7 +296,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
         self.assertIn("error_code", fix_res.json())
         self.assertEqual(ledger.read_text(encoding="utf-8"), "{corrupt-json")
 
-        # 3. Sub-mode CLI errors with `--json` must always print structured JSON on stdout
         missing_dir = self.home / "does-not-exist-p19"
         error_cmds = [
             ["memory", str(missing_dir), "--ask", "architecture", "--json"],
@@ -321,7 +310,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
             self.assertIn("error_code", payload, f"Expected JSON error payload for {args}: {res.stdout}")
 
     def test_t5_p19_05_llm_test_json_error_default_model_and_cost_fork_dedup(self):
-        # 1. `llm test --json` with no providers must emit valid JSON error
         no_prov = self.cage(["llm", "test", "--json"])
         self.assertNotEqual(no_prov.returncode, 0)
         self.assertIn("error_code", no_prov.json())
@@ -330,7 +318,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
         self.assertNotEqual(missing_prov.returncode, 0)
         self.assertIn("error_code", missing_prov.json())
 
-        # 2. `llm test --json` without --model must use `default_model` instead of models[0]
         _StrictModelOpenAiHandler.seen_models = []
         server = HTTPServer(("127.0.0.1", 0), _StrictModelOpenAiHandler)
         port = server.server_address[1]
@@ -382,7 +369,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
             server.shutdown()
             server.server_close()
 
-        # 3. Claude `/fork` cross-file dedup via `cage cost --json`
         claude_dir = self.home / ".claude" / "projects" / "-tmp-p19-fork"
         claude_dir.mkdir(parents=True, exist_ok=True)
         ts = "2026-12-06T12:00:00Z"
@@ -477,7 +463,6 @@ class TestTier5Phase19Hardening(IsolatedE2ETestCase):
                     "Worktree rows must expose keyboard-accessible role=button tabindex=0",
                 )
 
-                # Delete every LLM provider in Settings -> 模型服务 and ensure last provider stays deleted
                 page.locator("button.nav-item", has_text="设置").click()
                 llm_tab_btn = page.locator(".settings-tabs-bar button", has_text="模型服务").first
                 llm_tab_btn.wait_for(state="visible", timeout=5000)

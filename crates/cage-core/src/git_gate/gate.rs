@@ -1,4 +1,6 @@
-use super::helpers::is_repo_trust_sensitive_path;
+use super::helpers::{
+    is_repo_trust_sensitive_path, REPO_TRUST_DIR_PREFIXES, REPO_TRUST_EXACT_LOWER_FILES,
+};
 use super::ignore::{read_confined_repo_file_bytes, read_git_blob_capped};
 use super::{
     BrokenMemoryRef, PreCommitGateReport, MAX_MEMORY_DOC_SCAN_BYTES, MAX_STAGED_TRUST_BLOB_BYTES,
@@ -21,27 +23,13 @@ fn canonicalize_trust_stage_rel(rel: &str) -> String {
         "agents.md" => return "AGENTS.md".into(),
         "claude.md" => return "CLAUDE.md".into(),
         "gemini.md" => return "GEMINI.md".into(),
-        ".mcp.json"
-        | ".cursor/mcp.json"
-        | ".vscode/mcp.json"
-        | ".codex/config.toml"
-        | ".cursorrules"
-        | ".windsurfrules"
-        | ".github/copilot-instructions.md" => return lower,
+        _ if REPO_TRUST_EXACT_LOWER_FILES.contains(&lower.as_str()) => return lower,
         _ => {}
     }
     if lower.starts_with(".claude/settings") {
         return lower;
     }
-    for prefix in [
-        ".claude/commands/",
-        ".claude/rules/",
-        ".claude/skills/",
-        ".agents/skills/",
-        ".codex/skills/",
-        ".cursor/rules/",
-        ".git/hooks/",
-    ] {
+    for prefix in REPO_TRUST_DIR_PREFIXES {
         if let Some(rest) = lower.strip_prefix(prefix) {
             let orig_rest = &rel[prefix.len()..];
             if rest.ends_with("/skill.md") {

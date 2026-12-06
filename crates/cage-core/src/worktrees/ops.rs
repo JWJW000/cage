@@ -86,7 +86,6 @@ pub fn commit_worktree(
         }
     };
 
-    // Check if there are staged changes
     let has_staged = git_safe_cmd(&wt_canon)
         .args(["diff", "--cached", "--quiet"])
         .status()
@@ -195,7 +194,6 @@ pub(super) fn validate_worktree_relative_path(wt_canon: &Path, raw: &str) -> Res
     }
     let normalized = comps.join("/");
 
-    // Check EVERY component 0..comps.len() for symlink escapes (including final target and dangling symlinks)
     let mut cur = wt_canon.to_path_buf();
     for (idx, seg) in comps.iter().enumerate() {
         cur.push(seg);
@@ -304,7 +302,6 @@ pub fn discard_worktree_changes(
         });
     }
 
-    // Best-effort safety shadow checkpoint before permanently discarding local changes
     let safety_checkpoint_id = crate::checkpoint::create_checkpoint(
         &wt_str,
         Some("pre-discard"),

@@ -72,7 +72,6 @@ pub(super) fn module_seed_label(rel_path: &str) -> String {
     if segs.len() <= 1 {
         return "root".to_string();
     }
-    // Preserve meaningful 2-segment module roots like `crates/cage-core`, `apps/desktop`, `flutter/lib`
     if segs.len() >= 3
         && matches!(
             segs[0],
@@ -248,7 +247,6 @@ fn strip_jsonc_comments(raw: &str) -> String {
     }
     let clean = String::from_utf8(out)
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    // Remove simple trailing commas before `}` or `]`
     static TRAILING_COMMA_RE: OnceLock<Regex> = OnceLock::new();
     let re = TRAILING_COMMA_RE
         .get_or_init(|| Regex::new(r",(\s*[}\]])").expect("trailing comma regex"));
@@ -413,7 +411,6 @@ pub(super) fn parse_single_file(
             continue;
         }
 
-        // Inline developer rationale mining (# WHY:, // WHY:, // NOTE:, // INVARIANT:, // IMPORTANT:)
         if rationales.len() < 48
             && trimmed.contains(':')
             && (trimmed.contains("//") || trimmed.contains('#') || trimmed.contains("/*"))

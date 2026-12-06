@@ -526,7 +526,6 @@ pub(crate) fn scan_worktrees_from_inputs(
         repo_groups.push(outcome.group);
     }
 
-    // Sort repos: colliding / multi-worktree repos first, then alphabetically
     repo_groups.sort_by(|a, b| {
         b.collisions
             .len()

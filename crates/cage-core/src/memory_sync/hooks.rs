@@ -523,6 +523,12 @@ pub fn install_memory_git_hook(
     let hook_path = hooks_dir.join("post-commit");
     let existing = read_hook_file_nofollow(&hook_path)?.unwrap_or_default();
     ensure_posix_shell_hook(&existing, &hook_path)?;
+    if has_unclosed_marker(&existing, HOOK_START_MARKER, HOOK_END_MARKER) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：现有 post-commit 钩子包含未闭合的 Cage 标记，拒绝修改以防误删用户脚本：{}",
+            hook_path.display()
+        )));
+    }
     let cli_bin = crate::guard::resolve_cage_cli_bin()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "cage".to_string());
@@ -540,12 +546,6 @@ pub fn install_memory_git_hook(
         });
     }
 
-    if has_unclosed_marker(&existing, HOOK_START_MARKER, HOOK_END_MARKER) {
-        return Err(CageError::SafetyBlocked(format!(
-            "安全护栏：现有 post-commit 钩子包含未闭合的 Cage 标记，拒绝修改以防误删用户脚本：{}",
-            hook_path.display()
-        )));
-    }
     crate::system::ensure_non_symlink_parent_dirs(&hook_path)?;
     let cleaned = strip_cage_hook_block(&existing);
 
@@ -675,6 +675,12 @@ pub fn install_pre_commit_git_hook(
     let hook_path = hooks_dir.join("pre-commit");
     let existing = read_hook_file_nofollow(&hook_path)?.unwrap_or_default();
     ensure_posix_shell_hook(&existing, &hook_path)?;
+    if has_unclosed_marker(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER) {
+        return Err(CageError::SafetyBlocked(format!(
+            "安全护栏：现有 pre-commit 钩子包含未闭合的 Cage 标记，拒绝修改以防误删用户脚本：{}",
+            hook_path.display()
+        )));
+    }
     let cli_bin = crate::guard::resolve_cage_cli_bin()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "cage".to_string());
@@ -692,12 +698,6 @@ pub fn install_pre_commit_git_hook(
         });
     }
 
-    if has_unclosed_marker(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER) {
-        return Err(CageError::SafetyBlocked(format!(
-            "安全护栏：现有 pre-commit 钩子包含未闭合的 Cage 标记，拒绝修改以防误删用户脚本：{}",
-            hook_path.display()
-        )));
-    }
     crate::system::ensure_non_symlink_parent_dirs(&hook_path)?;
     let cleaned = strip_marker_block(&existing, PRE_COMMIT_START_MARKER, PRE_COMMIT_END_MARKER);
 

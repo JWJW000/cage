@@ -4,6 +4,11 @@ import { IS_DEMO, IS_TAURI } from "../lib/demoDlp";
 import type { ToastMsg } from "../lib/viewRegistry";
 import type { CageConfig, StatusSnapshot } from "../types";
 
+export type RunSerializedConfigMutation = <T>(
+  fn: () => Promise<T>,
+  applyResult?: (res: T, isLatestConfig: boolean) => void
+) => Promise<T>;
+
 export interface UseConfigSaverDeps {
   setStatus: Dispatch<SetStateAction<StatusSnapshot | null>>;
   showToast: (text: string, tone?: ToastMsg["tone"], undoId?: string) => void;
@@ -158,7 +163,6 @@ export function useConfigSaver({ setStatus, showToast }: UseConfigSaverDeps) {
 
   return {
     handleSaveConfig,
-    flushPendingConfigSave,
     runSerializedConfigMutation,
     snapshotConfigWriteSeq,
     hasPendingConfigSave,

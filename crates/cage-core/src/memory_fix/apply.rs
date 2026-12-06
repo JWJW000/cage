@@ -1,10 +1,6 @@
 use super::*;
 use super::llm_promote::load_fact_original_line;
 
-// ---------------------------------------------------------------------------
-// 1. In-Place Line Rewrite (+ Optional Cross-File Sync + Atomic Undo)
-// ---------------------------------------------------------------------------
-
 pub fn replace_memory_line(
     project_path: &str,
     source_path: &str,
@@ -97,10 +93,6 @@ pub(super) fn replace_memory_line_checked_in(
     apply_line_replacements_in(bak_dir, project_path, "replace", &summary, &batch, dry_run)
 }
 
-// ---------------------------------------------------------------------------
-// 2. Batch Deterministic Fixes (Single Atomic Undo Transaction)
-// ---------------------------------------------------------------------------
-
 pub fn batch_apply_memory_fixes(
     project_path: &str,
     items: &[BatchFixItem],
@@ -126,7 +118,6 @@ pub(super) fn apply_line_replacements_in(
         return Err(CageError::Command("未选择需要应用的修改项".into()));
     }
 
-    // Group edits by canonical target file path, rejecting conflicting edits to the exact same line.
     let mut grouped: BTreeMap<String, Vec<&BatchFixItem>> = BTreeMap::new();
     let mut seen_line_targets: HashSet<(String, usize)> = HashSet::new();
     for it in items {
@@ -322,10 +313,6 @@ pub(super) fn apply_line_replacements_in(
     Ok(res)
 }
 
-// ---------------------------------------------------------------------------
-// 3. Cross-Document Conflict Resolution ("Keep Left / Keep Right")
-// ---------------------------------------------------------------------------
-
 pub fn resolve_memory_conflict(
     project_path: &str,
     winner_fact_id: &str,
@@ -390,7 +377,6 @@ pub(super) fn resolve_memory_conflict_in(
         }
     }
 
-    // Load full untruncated winner line from disk (never write 220-char-truncated `winner.detail` with `…`!).
     let winner_full = load_fact_original_line(winner);
     let replacement = if let Some(custom) = custom_replacement.filter(|s| !s.trim().is_empty()) {
         custom.trim_end_matches(['\r', '\n']).to_string()
@@ -425,7 +411,6 @@ pub(super) fn resolve_memory_conflict_in(
 }
 
 fn replace_pm_word_bounded(line: &str, old_pm: &str, new_pm: &str) -> String {
-    // Only replace standalone PM command invocations (never corrupt filenames like `pnpm-lock.yaml`!).
     let re = match Regex::new(&format!(r"(?i)\b{}\b(\s+(?:run|install|add|remove|exec|dlx|test|build|dev|ci)\b)", regex::escape(old_pm))) {
         Ok(r) => r,
         Err(_) => return line.to_string(),
@@ -437,7 +422,6 @@ pub(super) fn synthesize_conflict_replacement(loser_old_line: &str, winner_full_
     let w_lc = winner_full_line.to_ascii_lowercase();
     let l_lc = loser_old_line.to_ascii_lowercase();
 
-    // Package manager smart replacement preserves full sentence structure and protects lockfile names!
     if w_lc.contains("pnpm") && (l_lc.contains("npm ") || l_lc.contains("yarn ")) {
         let mut s = replace_pm_word_bounded(loser_old_line, "npm", "pnpm");
         s = replace_pm_word_bounded(&s, "yarn", "pnpm");
@@ -452,7 +436,6 @@ pub(super) fn synthesize_conflict_replacement(loser_old_line: &str, winner_full_
         }
     }
 
-    // Preserve markdown list prefix/indentation from loser line
     let prefix = extract_line_prefix(loser_old_line);
     let clean_winner = winner_full_line
         .trim()

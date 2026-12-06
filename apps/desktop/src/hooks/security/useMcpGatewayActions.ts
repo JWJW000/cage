@@ -46,6 +46,8 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
     showToast,
   } = deps;
 
+  const mcpSecurityRef = useRef<McpSecurityReport | null>(mcpSecurity);
+  mcpSecurityRef.current = mcpSecurity;
   const probeSeqRef = useRef(0);
   const inFlightPinKeysRef = useRef<Set<string>>(new Set());
   const gatewayOpInFlightRef = useRef(false);
@@ -189,13 +191,9 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
     if (IS_DEMO) {
       const mod = await loadDemoData();
       if (probeSeqRef.current !== seq) return;
-      let count = mod.DEMO_MCP_SECURITY_REPORT.probes.length;
-      setMcpSecurity((prev) => {
-        const next = prev ?? mod.DEMO_MCP_SECURITY_REPORT;
-        count = next.probes.length;
-        return next;
-      });
-      showToast(`探测完成 · ${count} 个 MCP 服务`);
+      const existing = mcpSecurityRef.current ?? mod.DEMO_MCP_SECURITY_REPORT;
+      setMcpSecurity((prev) => prev ?? mod.DEMO_MCP_SECURITY_REPORT);
+      showToast(`探测完成 · ${existing.probes.length} 个 MCP 服务`);
       return;
     }
     if (!IS_TAURI) return;

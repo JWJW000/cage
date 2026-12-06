@@ -34,15 +34,12 @@ fn detects_hallucinated_paths_and_ignores_frameworks_and_build_artifacts() {
     assert_eq!(detail.summary.total_sources, 1);
     assert!(detail.facts.iter().any(|f| f.status == "verified" && f.detail.contains("real_file.rs")));
     assert!(detail.facts.iter().any(|f| f.status == "verified" && f.detail.contains("release.yml")));
-    // Zero false positives on Next.js, 180/180, latest.json, dist/index.html, tw93/Mole!
     assert!(!detail.facts.iter().any(|f| f.status == "hallucinated" && f.detail.contains("Next.js")));
     assert!(!detail.facts.iter().any(|f| f.status == "hallucinated" && f.detail.contains("release.yml")));
-    // True hallucinations caught!
     assert!(detail.facts.iter().any(|f| f.status == "hallucinated" && f.detail.contains("deleted_ghost.tsx")));
     assert!(detail.facts.iter().any(|f| f.status == "hallucinated" && f.evidence.contains("pnpm")));
     assert_eq!(detail.summary.hallucinated_count, 2);
 
-    // Rich 4-layer graph includes groups, sources, all facts, and real + ghost code anchors
     assert!(detail.graph.nodes.iter().any(|n| n.kind == "group" && n.category == "instruction"));
     assert!(detail.graph.nodes.iter().any(|n| n.kind == "code" && n.label == "src/real_file.rs" && n.status == "verified"));
     assert!(detail.graph.nodes.iter().any(|n| n.kind == "code" && n.label == "src/deleted_ghost.tsx" && n.status == "hallucinated"));
@@ -96,7 +93,6 @@ fn removes_hallucinated_line_safely_with_dry_run_and_backup() {
     assert!(!after.contains("Delete hallucination"));
     assert!(after.contains("Keep this line"));
 
-    // Safety block on source code file
     let rs = dir.join("main.rs");
     fs::write(&rs, "fn main() {}\n").unwrap();
     assert!(remove_memory_line_in(&bak_dir, &rs.display().to_string(), 1, false).is_err());
@@ -316,7 +312,6 @@ fn codex_and_claude_ancestor_symlinks_and_wal_sidecars_blocked() {
         )
         .unwrap();
 
-        // Case 1: Direct symlinked Codex DB files & symlinked ~/.claude ancestor dir
         fs::create_dir_all(fake_home.join(".codex")).unwrap();
         std::os::unix::fs::symlink(&evil_state, fake_home.join(".codex/state_5.sqlite")).unwrap();
         std::os::unix::fs::symlink(&evil_mem, fake_home.join(".codex/memories_1.sqlite")).unwrap();
@@ -328,13 +323,11 @@ fn codex_and_claude_ancestor_symlinks_and_wal_sidecars_blocked() {
         collect_claude_project_memory(&fake_home, &repo, &mut docs, &mut tl, true);
         assert!(docs.is_empty(), "expected 0 docs for symlinked DBs/ancestor dir, got: {}", docs.len());
 
-        // Case 2: Symlinked ~/.codex ancestor directory
         fs::remove_dir_all(fake_home.join(".codex")).unwrap();
         std::os::unix::fs::symlink(&evil_codex_dir, fake_home.join(".codex")).unwrap();
         collect_codex_memories_and_threads(&fake_home, "repo_codex_test", &repo_str, &mut docs, &mut tl);
         assert!(docs.is_empty(), "expected 0 docs for symlinked ~/.codex dir");
 
-        // Case 3: Regular state_5.sqlite with symlinked -wal sidecar
         let _ = fs::remove_file(fake_home.join(".codex"));
         fs::create_dir_all(fake_home.join(".codex")).unwrap();
         exec_sql(
@@ -350,7 +343,6 @@ fn codex_and_claude_ancestor_symlinks_and_wal_sidecars_blocked() {
         collect_codex_memories_and_threads(&fake_home, "repo_codex_test", &repo_str, &mut docs, &mut tl);
         assert!(docs.is_empty(), "expected 0 docs when -wal sidecar is symlink");
 
-        // Case 4: Positive control with real non-symlink DBs inside fake_home
         let _ = fs::remove_file(fake_home.join(".codex/state_5.sqlite-wal"));
         exec_sql(
             &fake_home.join(".codex/memories_1.sqlite"),
@@ -373,7 +365,6 @@ fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_dr
     fs::create_dir_all(base.join("src")).unwrap();
     fs::create_dir_all(base.join("docs/plans")).unwrap();
 
-    // Lock repo strictly to pnpm
     fs::write(base.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n").unwrap();
     fs::write(
         base.join("package.json"),
@@ -386,11 +377,6 @@ fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_dr
     )
     .unwrap();
 
-    // AGENTS.md:
-    // 1. Negated PM command MUST NOT be flagged hallucinated (FM-2)
-    // 2. Existing file + existing symbol MUST stay verified (FM-8)
-    // 3. Existing file + DELETED symbol MUST be flagged hallucinated (FM-8)
-    // 4. Positive PostgreSQL decision (suffix-negated SQLite in sibling doc & archive plan MUST NOT conflict)
     let agents_v1 = "\
 # 项目约定
 - 禁止运行 `npm run build`，打包构建统一使用 `pnpm run build`。
@@ -399,7 +385,6 @@ fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_dr
 - 生产核心数据库统一使用 PostgreSQL 存储业务数据。
 ";
     fs::write(base.join("AGENTS.md"), agents_v1).unwrap();
-    // Sibling doc with suffix negation ("SQLite 已废弃") + archive plan mentioning SQLite:
     fs::write(
         base.join("CLAUDE.md"),
         "# Claude\n- 早期 SQLite 已废弃，所有业务迁移至 PostgreSQL。\n",
@@ -414,7 +399,6 @@ fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_dr
     let p = base.display().to_string();
     let d1 = inspect_project_memory_fresh(&p).unwrap();
 
-    // 1. Negated npm command stays non-hallucinated
     let neg_fact = d1
         .facts
         .iter()
@@ -428,7 +412,6 @@ fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_dr
     assert!(neg_fact.raw_line.as_deref().is_some_and(|l| l.contains("禁止运行")));
     assert!(neg_fact.file_sha256.is_some());
 
-    // 2. Existing symbol stays verified, deleted symbol triggers symbol-level hallucination!
     let ok_sym = d1
         .facts
         .iter()
@@ -451,14 +434,12 @@ fn fm2_fm5_fm8_negation_safe_grounding_stable_ids_scoped_conflicts_and_symbol_dr
         bad_sym.evidence
     );
 
-    // 3. Suffix-negated CLAUDE.md and archived docs/plans/* must NOT trigger false conflict!
     assert!(
         d1.conflicts.is_empty(),
         "suffix negation & archive plan must not cause false conflict, got: {:?}",
         d1.conflicts
     );
 
-    // 4. Content-anchored fact.id stability across line shifts (FM-5):
     let orig_pg_id = d1
         .facts
         .iter()

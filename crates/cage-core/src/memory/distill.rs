@@ -30,7 +30,6 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         return Err(CageError::NotFound("当前项目未发现可供提炼的记忆或文档文件。".into()));
     }
 
-    // Prioritize authoritative instruction/doc sources first, assign integer IDs, and use a 3000-char window (FM-1/FM-4).
     let mut ranked_sources: Vec<&MemorySourceItem> = detail.sources.iter().collect();
     ranked_sources.sort_by_key(|s| match s.kind.as_str() {
         "instruction" => 0u8,
@@ -41,7 +40,6 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
     let mut indexed_sources: Vec<(usize, &MemorySourceItem)> = Vec::new();
     let mut doc_snippets = String::new();
     for s in ranked_sources.into_iter().take(10) {
-        // Skip raw JSONL transcripts which waste prompt tokens on JSON framing.
         if s.path.ends_with(".jsonl") {
             continue;
         }
@@ -63,7 +61,6 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
         }
     }
     if doc_snippets.trim().is_empty() {
-        // NEVER feed prior cached `origin == "llm"` facts back into the LLM (prevents self-reinforcing echo loop — FM-3).
         for f in detail.facts.iter().filter(|f| f.origin != "llm" && !f.dismissed).take(24) {
             let line = crate::guard::redact_secrets_in_text(&format!(
                 "- [{}] {}: {}\n",
@@ -203,7 +200,6 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                 .map(|s| s.title.as_str())
                 .unwrap_or(source_label_raw);
 
-            // Content-anchored LLM fact ID (no array index coupling — FM-5).
             llm_facts.push(MemoryFact {
                 id: format!(
                     "llm-{}-{}",

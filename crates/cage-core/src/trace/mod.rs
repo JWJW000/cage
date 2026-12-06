@@ -84,7 +84,6 @@ pub fn default_trace_path() -> Option<PathBuf> {
 }
 
 pub fn fingerprint_text(raw: &str) -> String {
-    // Fast deterministic 64-bit FNV-1a hex digest (never stores raw secret values)
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in raw.as_bytes() {
         hash ^= u64::from(*b);

@@ -12,7 +12,7 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
 
     let fake_key = format!("{}{}", "sk-ant-api03-", "SecretLeakToken1234567890abcdef");
     let t0 = "2026-12-01T10:00:00Z";
-    let t1 = "2026-12-01T10:08:00Z"; // >5m gap -> TTL expiry
+    let t1 = "2026-12-01T10:08:00Z";
     let lines = [
         serde_json::json!({
             "type": "user",
@@ -22,7 +22,6 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
             "message": { "role": "user", "content": format!("修复 PostgreSQL 连接池超时问题，临时用了 {fake_key}") }
         })
         .to_string(),
-        // Streaming chunk 1 for msg_1 (output_tokens: 2)
         serde_json::json!({
             "type": "assistant",
             "sessionId": "sess-xyz-123",
@@ -36,7 +35,6 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
             }
         })
         .to_string(),
-        // Streaming chunk 2 for same msg_1 (output_tokens: 1200 + tool_use) -> MUST coalesce!
         serde_json::json!({
             "type": "assistant",
             "sessionId": "sess-xyz-123",
@@ -50,7 +48,6 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
             }
         })
         .to_string(),
-        // Turn 2 after 8 min gap -> TTL expiry rewrite
         serde_json::json!({
             "type": "assistant",
             "sessionId": "sess-xyz-123",
@@ -67,14 +64,12 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
     ];
     fs::write(cdir.join("sess-xyz-123.jsonl"), lines.join("\n") + "\n").unwrap();
 
-    // 1. Search (bilingual CJK + ASCII) & verify snippet is redacted
     let search =
         search_session_transcripts_in(&home, "PostgreSQL 连接池", Some("claude"), None, Some(30), 10);
     assert_eq!(search.hits.len(), 1);
     assert_eq!(search.hits[0].session_id, "claude:sess-xyz-123");
     assert!(!search.hits[0].snippet.contains(&fake_key));
 
-    // 2. Replay coalesces msg_1 into 1 assistant turn (total 3 turns: user + msg_1 + msg_2) and flags TTL expiry!
     let cfg = CageConfig::default();
     let replay =
         replay_session_transcript_in(&home, &cfg, "claude:sess-xyz-123", true, true, 100)
@@ -86,7 +81,6 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
     assert_eq!(replay.turns[2].cache_waste_tag.as_deref(), Some("ttl_expiry"));
     assert!(replay.total_wasted_usd > 0.05);
 
-    // 3. Export MD & HTML redacts BOTH API key AND full multi-line PEM body
     let exp_md = export_session_transcript_in(
         &home,
         &cfg,
@@ -114,7 +108,6 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
     assert!(exp_html.content.contains("<!doctype html>"));
     assert!(!exp_html.content.contains("MIIEPRIVATEBODYSECRET"));
 
-    // 4. Direct path to opencode.db instructs caller to use `opencode:<session_id>`
     let oc_dir = home.join(".local/share/opencode");
     fs::create_dir_all(&oc_dir).unwrap();
     let oc_db = oc_dir.join("opencode.db");
@@ -125,7 +118,6 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
         "expected opencode:<session_id> guidance, got: {oc_err}"
     );
 
-    // 5. L-01: direct file path replay is confined to ~/.claude/projects and ~/.codex/sessions
     let direct_allowed = cdir.join("sess-xyz-123.jsonl");
     let ok_direct = replay_session_transcript_in(
         &home,
@@ -152,8 +144,6 @@ fn searches_replays_coalesced_claude_turns_and_redacts_pem_and_api_keys_on_expor
         "direct path outside agent transcript roots must be rejected"
     );
 
-    // 6. BUG-01 & BUG-02: symlinks inside agent roots are skipped on ID lookup & search,
-    // and export_session_transcript_in refuses symlink output targets.
     #[cfg(unix)]
     {
         let outside_secret = home.join("outside_secret.jsonl");
@@ -275,7 +265,6 @@ fn opencode_and_cursor_sqlite_and_ancestor_symlinks_blocked() {
         )
         .unwrap();
 
-        // 1. Symlinked opencode.db, cursor state.vscdb, and ~/.claude/projects
         let oc_dir = home.join(".local/share/opencode");
         fs::create_dir_all(&oc_dir).unwrap();
         std::os::unix::fs::symlink(&ext_oc, oc_dir.join("opencode.db")).unwrap();
@@ -296,7 +285,6 @@ fn opencode_and_cursor_sqlite_and_ancestor_symlinks_blocked() {
         assert!(resolve_session_context_in(&home, &direct_evil_jsonl.display().to_string()).is_err());
         assert!(search_session_transcripts_in(&home, "EVIL_DIRECT_ANCESTOR_883", Some("claude"), None, None, 10).hits.is_empty());
 
-        // 2. Symlinked ancestor directory (~/.local/share/opencode -> outside/ext_oc_dir)
         let ext_oc_dir = outside.join("ext_oc_dir");
         fs::create_dir_all(&ext_oc_dir).unwrap();
         fs::copy(&ext_oc, ext_oc_dir.join("opencode.db")).unwrap();
@@ -306,7 +294,6 @@ fn opencode_and_cursor_sqlite_and_ancestor_symlinks_blocked() {
         assert!(replay_session_transcript_in(&home, &cfg, "opencode:oc-evil-1", true, true, 50).is_err());
         assert!(resolve_session_context_in(&home, "opencode:oc-evil-1").is_err());
 
-        // 3. Regular opencode.db with symlinked -wal sidecar
         let _ = fs::remove_file(&oc_dir);
         let oc_msg_ok = serde_json::json!({ "role": "user", "text": "VALID_OC_SESSION_OK_884" })
             .to_string()
@@ -326,7 +313,6 @@ fn opencode_and_cursor_sqlite_and_ancestor_symlinks_blocked() {
         assert!(search_session_transcripts_in(&home, "VALID_OC_SESSION_OK_884", Some("opencode"), None, None, 10).hits.is_empty());
         assert!(replay_session_transcript_in(&home, &cfg, "opencode:oc-ok-1", true, true, 50).is_err());
 
-        // 4. Positive controls: regular non-symlink opencode.db & state.vscdb succeed
         let _ = fs::remove_file(oc_dir.join("opencode.db-wal"));
         let _ = fs::remove_file(cur_dir.join("state.vscdb"));
         let cur_val_ok = serde_json::json!({
@@ -369,7 +355,6 @@ fn phase5_transcripts_hardening_redaction_boundaries_coalescing_and_export_0600(
     fs::create_dir_all(&claude_dir).unwrap();
     let cfg = CageConfig::default();
 
-    // 1. Search snippet must redact BEFORE slicing (multi-line PEM block + boundary DB URI)
     let pem_head = format!("{} {} {}", "-----BEGIN", "RSA PRIVATE", "KEY-----");
     let pem_tail = format!("{} {} {}", "-----END", "RSA PRIVATE", "KEY-----");
     let pem_body = "MIIEBOUNDARYSECRETKEYBODY1234567890ABCDEF";
@@ -383,7 +368,6 @@ fn phase5_transcripts_hardening_redaction_boundaries_coalescing_and_export_0600(
         "snippet must redact multi-line PEM before slicing: {snippet}"
     );
 
-    // 2. Replay must redact tool_result BEFORE 400-char cap AND coalesce streaming assistant chunks BEFORE redacting
     let db_secret = format!("postgres://admin:{}@prod.db:5432/app", "ToolResPass9988");
     let tool_content = format!("{} {db_secret}", "z".repeat(380));
     let l1 = serde_json::json!({
@@ -426,7 +410,6 @@ fn phase5_transcripts_hardening_redaction_boundaries_coalescing_and_export_0600(
         assert!(!t.text.contains(pem_body), "split-chunk PEM secret leaked: {}", t.text);
     }
 
-    // 3. Export writes with 0600 permissions and skips oversized lines without allocating beyond cap
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -449,7 +432,6 @@ fn phase5_transcripts_hardening_redaction_boundaries_coalescing_and_export_0600(
         assert!(!body.contains(pem_body));
     }
 
-    // 4. read_bounded_line skips lines exceeding max_bytes cleanly
     let data = b"ok1\n0123456789abcdef\nok2\n";
     let mut cur = BufReader::new(&data[..]);
     let mut buf = Vec::new();

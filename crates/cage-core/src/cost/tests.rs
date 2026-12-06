@@ -30,7 +30,6 @@ fn deduplicates_claude_streaming_chunks_by_message_id() {
     assert_eq!(report.total.output_tokens, 200);
     assert_eq!(report.by_project[0].project, "myapp");
     assert_eq!(report.by_source[0].source, "Claude Code");
-    // Verify Sonnet 4.5 uses $3/$15 rate, not $2/$10!
     let r = lookup_model_rates("claude-sonnet-4-5");
     assert!((r.input - 3.0).abs() < 0.01);
     let _ = std::fs::remove_dir_all(&dir);
@@ -71,28 +70,22 @@ fn parses_multi_agent_sources_and_avoids_magpie_double_counting() {
     std::fs::create_dir_all(&om_dir).unwrap();
     std::fs::create_dir_all(&gemini_dir).unwrap();
 
-    // Pi / Oh-My-Pi
     let mut f = File::create(omp_dir.join("s1.jsonl")).unwrap();
     writeln!(f, r#"{{"type":"session","id":"omp1","cwd":"/work/repoA"}}"#).unwrap();
     writeln!(f, r#"{{"type":"message","id":"m1","timestamp":"2026-11-28T02:00:00Z","message":{{"role":"assistant","model":"newapi-5wjw/gemini-3.8-flash-high","usage":{{"input":10000,"output":500,"cacheRead":2000,"cacheWrite":0,"totalTokens":12500}}}}}}"#).unwrap();
 
-    // ZCode
     let mut f = File::create(zcode_dir.join("model-io-1.jsonl")).unwrap();
     writeln!(f, r#"{{"completedAt":"2026-11-28T03:00:00Z","sessionId":"zc1","model":{{"modelId":"GLM-5.3-Flash"}},"response":{{"usage":{{"inputTokens":18000,"outputTokens":200,"totalTokens":18200,"cacheReadTokens":0,"cacheWriteTokens":0}}}}}}"#).unwrap();
 
-    // WorkBuddy AI (inputTokens includes cached_tokens)
     let mut f = File::create(wb_dir.join("wb1.jsonl")).unwrap();
     writeln!(f, r#"{{"id":"w1","timestamp":1795834800000,"role":"assistant","sessionId":"wbs1","cwd":"/work/wbproj","providerData":{{"requestModelId":"custom-local:newapi/gemini-3.8-flash-high","usage":{{"inputTokens":20000,"outputTokens":400,"totalTokens":20400,"inputTokensDetails":[{{"cached_tokens":5000}}]}}}}}}"#).unwrap();
 
-    // OpenMausBot
     let mut f = File::create(om_dir.join("2026-11.jsonl")).unwrap();
     writeln!(f, r#"{{"botName":"MausBot","threadId":"t1","model":"gemini-3.8-flash-high","input":5000,"output":300,"startedAt":"2026-11-28T04:00:00Z"}}"#).unwrap();
 
-    // Gemini CLI
     let mut f = File::create(gemini_dir.join("session-1.json")).unwrap();
     writeln!(f, r#"{{"sessionId":"g1","messages":[{{"type":"gemini","model":"gemini-2.5-pro","timestamp":"2026-11-28T05:00:00Z","tokens":{{"input":4000,"cached":1000,"output":200,"thoughts":100}}}}]}}"#).unwrap();
 
-    // Magpie proxy: contains omp (MUST be skipped as native exists) + orca_desktop (MUST be included!)
     let mp_path = root.join("magpie-usage.jsonl");
     let mut f = File::create(&mp_path).unwrap();
     writeln!(f, r#"{{"t":"2026-11-28T02:00:01+08:00","agent":"omp","model":"gemini-3.8-flash-high","in":10000,"out":500,"cache_read":0,"cache_write":0}}"#).unwrap();
@@ -111,7 +104,7 @@ fn parses_multi_agent_sources_and_avoids_magpie_double_counting() {
     let (events, files_scanned) = load_events_from_scan_with_cache(&scan, true);
     let report = aggregate_events(&events, files_scanned, None, &CageConfig::default());
 
-    assert_eq!(report.total.turns, 6); // 5 native + 1 Orca from Magpie (omp NOT double-counted!)
+    assert_eq!(report.total.turns, 6);
     let sources: HashSet<String> = report.by_source.iter().map(|s| s.source.clone()).collect();
     assert!(sources.contains("Pi / Oh-My-Pi"));
     assert!(sources.contains("ZCode"));
@@ -119,11 +112,9 @@ fn parses_multi_agent_sources_and_avoids_magpie_double_counting() {
     assert!(sources.contains("OpenMausBot"));
     assert!(sources.contains("Gemini CLI"));
     assert!(sources.contains("Orca"));
-    // Verify WorkBuddy cached_tokens were subtracted from raw inputTokens (20000 - 5000 = 15000)
     let wb = report.by_source.iter().find(|s| s.source == "WorkBuddy AI").unwrap();
     assert_eq!(wb.usage.input_tokens, 15000);
     assert_eq!(wb.usage.cache_read_tokens, 5000);
-    // Verify model name normalization stripped proxy prefixes
     assert_eq!(normalize_model_name("mwbt8qyxxhvkn95sbhs:auto/glm-5.4"), "glm-5.4");
     assert_eq!(normalize_model_name("qwen2.5:14b"), "qwen2.5:14b");
     let _ = std::fs::remove_dir_all(&root);
@@ -197,7 +188,6 @@ fn parses_five_new_native_sources_and_deduplicates_magpie() {
     let now_iso = now.to_rfc3339();
     let now_local = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
 
-    // 1. Cursor state.vscdb
     let cursor_db = home
         .0
         .join("Library/Application Support/Cursor/User/globalStorage/state.vscdb");
@@ -231,7 +221,6 @@ fn parses_five_new_native_sources_and_deduplicates_magpie() {
     );
     exec_sqlite(&cursor_db, &cur_sql);
 
-    // 2. Antigravity conversation_summaries.db + brain/*/usage.json
     let ag_db = home.0.join(".gemini/antigravity/conversation_summaries.db");
     let ag_ts_sql = now.format("%Y-%m-%d %H:%M:%S%.6f+00:00").to_string();
     let ag_sql = format!(
@@ -257,7 +246,6 @@ fn parses_five_new_native_sources_and_deduplicates_magpie() {
     )
     .unwrap();
 
-    // 3. Cline ui_messages.json (includes malformed inner JSON item alongside valid item)
     let cline_dir = home
         .0
         .join("Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev/tasks/t-cline");
@@ -284,7 +272,6 @@ fn parses_five_new_native_sources_and_deduplicates_magpie() {
     ]);
     std::fs::write(cline_dir.join("ui_messages.json"), cline_items.to_string()).unwrap();
 
-    // 4. Roo Code ui_messages.json
     let roo_dir = home
         .0
         .join("Library/Application Support/Cursor/User/globalStorage/rooveterinaryinc.roo-cline/tasks/t-roo");
@@ -305,7 +292,6 @@ fn parses_five_new_native_sources_and_deduplicates_magpie() {
     ]);
     std::fs::write(roo_dir.join("ui_messages.json"), roo_items.to_string()).unwrap();
 
-    // 5. Aider .aider.chat.history.md (includes valid block + 0-token block to ignore)
     let ws = home.0.join("aider_ws");
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(
@@ -319,7 +305,6 @@ fn parses_five_new_native_sources_and_deduplicates_magpie() {
     )
     .unwrap();
 
-    // 6. Magpie fallback with overlapping 5 sources + unique Windsurf
     let mag_dir = home.0.join(".config/magpie");
     std::fs::create_dir_all(&mag_dir).unwrap();
     let mut mag_file = File::create(mag_dir.join("usage.jsonl")).unwrap();
@@ -358,18 +343,16 @@ fn parses_five_new_native_sources_and_deduplicates_magpie() {
         );
     }
 
-    // Verify token counts & non-double-counting from Magpie
     assert_eq!(by_source["Cursor"].usage.input_tokens, 10000);
     assert_eq!(by_source["Antigravity"].usage.input_tokens, 20000);
-    assert_eq!(by_source["Antigravity"].usage.turns, 1); // ag-no-usage did NOT fabricate tokens from step_count=5000!
+    assert_eq!(by_source["Antigravity"].usage.turns, 1);
     assert_eq!(by_source["Cline"].usage.input_tokens, 20000);
     assert_eq!(by_source["Roo Code"].usage.input_tokens, 15000);
     assert_eq!(by_source["Aider"].usage.input_tokens, 12000);
     assert_eq!(by_source["Aider"].usage.output_tokens, 1500);
-    assert_eq!(by_source["Aider"].usage.turns, 1); // 0-token block ignored
+    assert_eq!(by_source["Aider"].usage.turns, 1);
     assert_eq!(by_source["Windsurf"].usage.input_tokens, 2000);
 
-    // Verify project attribution
     let projects: HashSet<&str> = report.by_project.iter().map(|p| p.project.as_str()).collect();
     assert!(projects.contains("cursor-proj"));
     assert!(projects.contains("ag-proj"));
@@ -455,13 +438,11 @@ fn custom_pricing_override_precedence_sanitization_and_block_propagation() {
         ..CageConfig::default()
     };
 
-    // Exact match wins over glob and prefix; disable_cache_discount bills 500k + 500k @ 10.0/M = $10.00
     let report = collect_cost_report_in(&home.0, &cfg, &[], Some(7));
     assert!((report.total.cost_usd - 10.0).abs() < 1e-4);
     assert!((report.total.no_cache_penalty_usd - 4.5).abs() < 1e-4);
     assert!(!report.by_model[0].estimated_pricing);
 
-    // Flows into active_block_5h and today_cost_usd
     let (today_rpt, _, _, block) = analyze_cost_windows_in(&home.0, &cfg, &[]);
     assert!((today_rpt.total.cost_usd - 10.0).abs() < 1e-4);
     assert!((block.cost_usd - 10.0).abs() < 1e-4);
@@ -469,7 +450,6 @@ fn custom_pricing_override_precedence_sanitization_and_block_propagation() {
     let (today_tray, _) = analyze_today_and_5h_block_in(&home.0, &cfg, &[]);
     assert!((today_tray - 10.0).abs() < 1e-4);
 
-    // Negative rates sanitized to 0.0
     let neg_rates = lookup_model_rates_with_config("neg-model", &cfg);
     assert_eq!(neg_rates.input, 0.0);
     assert_eq!(neg_rates.output, 0.0);
@@ -505,7 +485,6 @@ fn exports_rectangular_rfc4180_csv_with_formula_safety_and_json() {
     assert!(csv_out.contains("'=HYPERLINK("));
     assert!(csv_out.contains(r#""/tmp/proj, ""quoted"", name""#));
     for line in csv_out.lines() {
-        // Simple RFC 4180 field counter handling quoted commas
         let mut cols = 1usize;
         let mut in_quotes = false;
         for ch in line.chars() {
@@ -577,16 +556,13 @@ fn pricing_override_provider_prefix_wildcard_does_not_hijack_other_models() {
         ..CageConfig::default()
     };
 
-    // "anthropic/*" must NOT match "gpt-4o"
     let gpt4o = lookup_model_rates_with_config("gpt-4o", &cfg);
     assert!((gpt4o.input - 2.5).abs() < 1e-6, "gpt-4o was hijacked: {gpt4o:?}");
 
-    // "anthropic/*" DOES match "anthropic/claude-haiku-3"
     let ant_haiku = lookup_model_rates_with_config("anthropic/claude-haiku-3", &cfg);
     assert!((ant_haiku.input - 99.0).abs() < 1e-6);
     assert!(!ant_haiku.estimated);
 
-    // Non-provider-qualified patterns still match vendor-prefixed models via normalized name
     let ds = lookup_model_rates_with_config("newapi-relay/deepseek-r1", &cfg);
     assert!((ds.input - 0.55).abs() < 1e-6);
     assert!(!ds.estimated);
@@ -729,12 +705,10 @@ fn gap7_exports_all_sessions_beyond_12_and_resolves_default_cache_rates() {
     let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
     assert_eq!(parsed["top_sessions"].as_array().unwrap().len(), 20);
 
-    // Built-in match inherits built-in cache read/write rates
     let (cr_sonnet, cw_sonnet) = default_cache_rates_for_pattern("claude-sonnet-4-5", 3.0);
     assert!((cr_sonnet - 0.30).abs() < 1e-6);
     assert!((cw_sonnet - 3.75).abs() < 1e-6);
 
-    // Unknown custom model falls back to 0.1x input / 1.25x input
     let (cr_custom, cw_custom) = default_cache_rates_for_pattern("my-private-model", 10.0);
     assert!((cr_custom - 1.0).abs() < 1e-6);
     assert!((cw_custom - 12.5).abs() < 1e-6);
@@ -759,7 +733,6 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             output_tokens: 500,
             dedup_id: None,
         },
-        // >5m gap -> TTL expiry rewrite (cache_read dropped from 50k to 0)
         UsageEvent {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
@@ -774,7 +747,6 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             output_tokens: 500,
             dedup_id: None,
         },
-        // <=5m gap + intact cache_read (60k) + normal 25k file read -> MUST NOT false-positive as thrash!
         UsageEvent {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
@@ -789,7 +761,6 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             output_tokens: 500,
             dedup_id: None,
         },
-        // <=5m gap + prefix drop (cache_read fell from 86k to 30k) + 110k rewrite + >120k context -> thrash + uncompacted tail
         UsageEvent {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
@@ -804,7 +775,6 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
             output_tokens: 500,
             dedup_id: None,
         },
-        // Extra uncompacted turn with intact 150k cache_read -> uncompacted tail without thrash
         UsageEvent {
             session_id: "s-waste".into(),
             source: "Claude Code".into(),
@@ -835,7 +805,6 @@ fn analyzes_ttl_expiry_thrash_and_uncompacted_tail_waste() {
     );
     assert_eq!(report.top_waste_sessions.len(), 1);
 
-    // With disable_cache_discount = true, waste must still stay <= total_cost_usd and reflect smaller cw delta
     let no_disc = CageConfig {
         disable_cache_discount: true,
         ..Default::default()
@@ -858,7 +827,6 @@ fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources()
     let now_ms = now.timestamp_millis();
     let now_iso = now.to_rfc3339();
 
-    // Outside SQLite DBs + outside JSONL
     let ext_oc = outside.join("ext_opencode.db");
     exec_sqlite(
         &ext_oc,
@@ -916,7 +884,6 @@ fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources()
     let ext_wal = outside.join("evil.wal");
     std::fs::write(&ext_wal, b"evilwal").unwrap();
 
-    // Symlinked DBs & JSONL inside home
     let oc_dir = home.join(".local/share/opencode");
     std::fs::create_dir_all(&oc_dir).unwrap();
     std::os::unix::fs::symlink(&ext_oc, oc_dir.join("opencode.db")).unwrap();
@@ -933,7 +900,6 @@ fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources()
     assert_eq!(rep_evil.total.turns, 0);
     assert_eq!(rep_evil.total.input_tokens, 0);
 
-    // Regular opencode.db with symlinked -wal sidecar must also be rejected
     std::fs::remove_file(oc_dir.join("opencode.db")).unwrap();
     exec_sqlite(
         &oc_dir.join("opencode.db"),
@@ -948,7 +914,6 @@ fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources()
     let rep_wal = collect_cost_report_in(&home, &CageConfig::default(), &[], Some(30));
     assert_eq!(rep_wal.total.turns, 0);
 
-    // Positive control: remove -wal symlink and add valid Claude JSONL
     std::fs::remove_file(oc_dir.join("opencode.db-wal")).unwrap();
     std::fs::write(
         claude_proj.join("good.jsonl"),
@@ -970,11 +935,9 @@ fn cost_blocks_sqlite_and_billing_file_symlinks_while_preserving_valid_sources()
 
 #[test]
 fn phase7_hardens_csv_utf8_gemini_provider_prefix_pricing_and_5h_block() {
-    // 1. CSV formula escaping catches leading spaces and leading newlines
     assert!(pricing::csv_escape_text("  =CMD()").starts_with("'  =CMD()"));
     assert!(pricing::csv_escape_text("\n=SUM(A1)").contains("'\n=SUM(A1)"));
 
-    // 2. Gemini CLI multibyte UTF-8 projectHash does not panic
     let dir = TempDirGuard::new("cage_gemini_utf8");
     let gem_path = dir.0.join("session.json");
     std::fs::write(
@@ -1002,7 +965,6 @@ fn phase7_hardens_csv_utf8_gemini_provider_prefix_pricing_and_5h_block() {
         Some("openrouter/deepseek-r1")
     );
 
-    // 3. Provider-prefixed custom model pricing override applies to parsed events
     let mut cfg = CageConfig::default();
     cfg.custom_model_pricing
         .push(crate::config::ModelPricingOverride {
@@ -1019,9 +981,6 @@ fn phase7_hardens_csv_utf8_gemini_provider_prefix_pricing_and_5h_block() {
         rep.total.cost_usd
     );
 
-    // 4. Future-dated event does not hijack or deactivate the active 5h block,
-    // and compute_today_and_5h_block_from_events matches compute_active_5h_block
-    // across blocks chained beyond 12 hours.
     let now = DateTime::parse_from_rfc3339("2026-12-01T14:30:00Z")
         .unwrap()
         .with_timezone(&Utc);
@@ -1045,11 +1004,11 @@ fn phase7_hardens_csv_utf8_gemini_provider_prefix_pricing_and_5h_block() {
         }
     };
     let chain = vec![
-        make_ev("2026-12-01T00:10:00Z"), // 14h20m ago -> starts block 00:00..05:00
-        make_ev("2026-12-01T05:10:00Z"), // starts block 05:00..10:00
-        make_ev("2026-12-01T10:15:00Z"), // starts block 10:00..15:00 (active at 14:30)
-        make_ev("2026-12-01T14:10:00Z"), // inside active block 10:00..15:00
-        make_ev("2026-12-02T14:10:00Z"), // future skewed timestamp -> MUST be ignored!
+        make_ev("2026-12-01T00:10:00Z"),
+        make_ev("2026-12-01T05:10:00Z"),
+        make_ev("2026-12-01T10:15:00Z"),
+        make_ev("2026-12-01T14:10:00Z"),
+        make_ev("2026-12-02T14:10:00Z"),
     ];
     let direct_blk = compute_active_5h_block(&chain, now, &CageConfig::default());
     let (_, tray_blk) = compute_today_and_5h_block_from_events(&chain, now, &CageConfig::default());
@@ -1058,7 +1017,6 @@ fn phase7_hardens_csv_utf8_gemini_provider_prefix_pricing_and_5h_block() {
     assert_eq!(tray_blk.block_start, direct_blk.block_start);
     assert_eq!(tray_blk.turns, direct_blk.turns);
 
-    // 5. find_zstd_bin / find_sqlite3_bin never return bare PATH-relative binary names
     if let Some(z) = parsers_cli::find_zstd_bin() {
         assert!(z.starts_with('/'), "zstd path must be absolute: {z}");
     }
@@ -1268,7 +1226,6 @@ fn phase14_sqlite_flags_lenient_nulls_cursor_projection_and_cline_sidecar() {
     assert_eq!(evs1.len(), 1);
     assert_eq!(evs1[0].project, "old-proj");
 
-    // Mutate task_metadata.json length so sidecar invalidates cache even within same mtime tick.
     std::fs::write(
         task_dir.join("task_metadata.json"),
         r#"{"cwd":"/work/renamed-longer-proj"}"#,

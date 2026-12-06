@@ -287,6 +287,7 @@ pub fn analyze_probe_results(
 fn collect_interpreter_args<'a>(
     args: &'a [String],
     value_flags: &[&str],
+    known_bool_short: &[char],
 ) -> (Vec<&'a str>, Vec<&'a str>, bool) {
     let mut flags = Vec::new();
     let mut pos_tokens = Vec::new();
@@ -312,13 +313,23 @@ fn collect_interpreter_args<'a>(
         }
         if !trimmed.starts_with('-') || trimmed == "-" {
             pos_tokens.push(trimmed);
+            if !saw_unknown_flag_before_pos {
+                break;
+            }
             continue;
         }
         flags.push(trimmed);
         if value_flags.contains(&trimmed) {
             skip_next = true;
         } else if pos_tokens.is_empty() {
-            saw_unknown_flag_before_pos = true;
+            let is_known_bool = trimmed.contains('=')
+                || (trimmed.starts_with('-')
+                    && !trimmed.starts_with("--")
+                    && trimmed.len() > 1
+                    && trimmed[1..].chars().all(|c| known_bool_short.contains(&c)));
+            if !is_known_bool {
+                saw_unknown_flag_before_pos = true;
+            }
         }
     }
     (flags, pos_tokens, saw_unknown_flag_before_pos)
@@ -493,13 +504,17 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
     };
 
     let (inline_exec, bad_pos) = if is_python {
-        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(&spec.args, &["-W", "-X"]);
+        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(
+            &spec.args,
+            &["-W", "-X", "--check-hash-based-pycs"],
+            &['b', 'B', 'd', 'E', 'i', 'I', 'O', 'P', 'q', 's', 'S', 'u', 'v', 'x', 'h', 'V'],
+        );
         let inline =
             has_short_flag_char(&flags, &['c', 'm']) || has_long_flag(&flags, &["--command"]);
         (inline, is_unsafe_script(&pos, saw_unknown_flag))
     } else if is_node {
         let (flags, pos, saw_unknown_flag) =
-            collect_interpreter_args(&spec.args, &["-C", "--conditions"]);
+            collect_interpreter_args(&spec.args, &["-C", "--conditions"], &['v', 'h']);
         let subcmd_exec = pos.iter().any(|sub| match cmd_lower.as_str() {
             "deno" => matches!(
                 sub.to_ascii_lowercase().as_str(),
@@ -527,7 +542,11 @@ pub(super) fn high_risk_untrusted_project_spec_reason(spec: &McpServerSpec) -> O
             || has_long_flag(&flags, NODE_EXEC_FLAGS);
         (inline, is_unsafe_script(&pos, saw_unknown_flag))
     } else if is_ruby_perl_php {
-        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(&spec.args, &["-I", "-d"]);
+        let (flags, pos, saw_unknown_flag) = collect_interpreter_args(
+            &spec.args,
+            &["-I", "-d"],
+            &['w', 'v', 'n', 'p', 'l', 'a', 's', 'q', 'h'],
+        );
         let is_php = cmd_lower.starts_with("php");
         let is_ruby = cmd_lower.starts_with("ruby");
         let chars: &[char] = if is_php {
@@ -596,8 +615,11 @@ mod phase20_probe_tests {
             );
         }
         assert!(
-            high_risk_untrusted_project_spec_reason(&mk_spec("python3", &["-u", "/abs/srv.py"]))
-                .is_none()
+            high_risk_untrusted_project_spec_reason(&mk_spec(
+                "python3",
+                &["-u", "/abs/srv.py", "Project A"]
+            ))
+            .is_none()
         );
     }
 }

@@ -8,7 +8,6 @@ use cage_core::approval::{
 };
 use cage_core::config::load_config;
 use cage_core::guard::{redact_secrets_in_text, GuardEvent};
-use cage_core::system::send_macos_notification_with_sound;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -47,47 +46,17 @@ const MAX_RELAY_TELEMETRY_BYTES: usize = 4 * 1024;
 const MAX_RELAY_EVENTS_PER_WINDOW: usize = 30;
 const RELAY_WINDOW: Duration = Duration::from_secs(10);
 
-struct NotificationJob {
-    title: String,
-    subtitle: String,
-    body: String,
-    play_sound: bool,
-}
-
-static NOTIFICATION_TX: OnceLock<mpsc::SyncSender<NotificationJob>> = OnceLock::new();
 static RELAY_RATE_WINDOW: OnceLock<Mutex<HashMap<u32, VecDeque<Instant>>>> = OnceLock::new();
 const MAX_RELAY_TRACKED_PIDS: usize = 256;
 
 fn enqueue_approval_notification(title: String, subtitle: String, body: String, play_sound: bool) {
-    let tx = NOTIFICATION_TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<NotificationJob>(8);
-        thread::spawn(move || {
-            let mut last_sent: Option<Instant> = None;
-            while let Ok(job) = rx.recv() {
-                // Coalesce bursty approval alerts so a sandboxed loop cannot spawn unbounded osascript processes.
-                if let Some(prev) = last_sent {
-                    let elapsed = prev.elapsed();
-                    if elapsed < Duration::from_millis(1500) {
-                        continue;
-                    }
-                }
-                last_sent = Some(Instant::now());
-                let _ = send_macos_notification_with_sound(
-                    &job.title,
-                    &job.subtitle,
-                    &job.body,
-                    job.play_sound,
-                );
-            }
-        });
-        tx
-    });
-    let _ = tx.try_send(NotificationJob {
+    crate::tray::enqueue_macos_notification_throttled(
         title,
         subtitle,
         body,
         play_sound,
-    });
+        Duration::from_millis(1500),
+    );
 }
 
 pub(crate) fn allow_relayed_telemetry_event(peer_pid_opt: Option<u32>) -> bool {
@@ -838,7 +807,11 @@ pub(crate) fn spawn_approval_admin_listener_with_token_file_at(
 ) -> cage_core::Result<thread::JoinHandle<()>> {
     // Bind socket FIRST so a secondary/racing instance NEVER clobbers an active instance's token file.
     let listener = bind_approval_listener_at(&sock_path)?;
-    cage_core::approval::write_approval_admin_token(token_path, &admin_token)?;
+    if let Err(err) = cage_core::approval::write_approval_admin_token(token_path, &admin_token) {
+        drop(listener);
+        remove_if_unix_socket(&sock_path);
+        return Err(err);
+    }
     Ok(thread::spawn(move || {
         let role = ApprovalSocketRole::OperatorAdmin;
         for incoming in listener.incoming() {

@@ -1474,4 +1474,69 @@ mod tests {
             "unrelated peer PID must NOT be starved by another sandbox's relay flood"
         );
     }
+
+    #[test]
+    fn phase18_tauri_ipc_redaction_url_validation_symlink_fingerprint_and_admin_cleanup() {
+        // 1. validate_external_https_url rejects empty host, query/frag without host, and userinfo@host
+        for bad in [
+            "https://?x=1",
+            "https://#frag",
+            "https://user:pass@example.com/path",
+            "https://.leading.dot/",
+            "https://example.com:notaport/",
+            "http://example.com/",
+        ] {
+            assert!(
+                validate_external_https_url(bad).is_err(),
+                "invalid URL must be rejected: {bad}"
+            );
+        }
+        assert!(validate_external_https_url("https://github.com/JWJW000/cage").is_ok());
+        assert!(validate_external_https_url("https://[::1]:8443/docs").is_ok());
+
+        // 2. IPC error redaction strips embedded secrets
+        let fake_tok = format!("sk-{}-api03-{}", "ant", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456");
+        let redacted = commands::redact_ipc_err(format!("command failed: token={fake_tok}"));
+        assert!(
+            !redacted.contains(&fake_tok),
+            "IPC error must redact secret tokens: {redacted}"
+        );
+
+        // 3. file_fingerprint ignores symlinks and non-files
+        #[cfg(unix)]
+        {
+            let base = std::env::temp_dir().join(format!(
+                "cage_tauri_p18_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&base).unwrap();
+            let real = base.join("events.jsonl");
+            fs::write(&real, "{}\n").unwrap();
+            let link = base.join("link.jsonl");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(tray::file_fingerprint(&real).is_some());
+            assert!(tray::file_fingerprint(&link).is_none());
+            assert!(tray::file_fingerprint(&base).is_none());
+
+            // 4. Admin listener cleans up bound socket if token write fails (e.g. symlink token path)
+            let sock = base.join("admin.sock");
+            let tok_link = base.join("token.link");
+            std::os::unix::fs::symlink(base.join("target.tok"), &tok_link).unwrap();
+            let broker = Arc::new(approval_bridge::ApprovalBroker::new());
+            let res = approval_bridge::spawn_approval_admin_listener_with_token_file_at(
+                sock.clone(),
+                &tok_link,
+                broker,
+                None,
+                Arc::new("tok123".into()),
+            );
+            assert!(res.is_err(), "symlink token file must fail");
+            assert!(
+                !sock.exists(),
+                "bound admin socket must be cleaned up when token write fails"
+            );
+            let _ = fs::remove_dir_all(&base);
+        }
+    }
 }

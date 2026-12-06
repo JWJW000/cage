@@ -45,10 +45,13 @@ fn license_file_path() -> Option<PathBuf> {
 }
 
 pub fn load_license() -> LicenseState {
-    let Some(path) = license_file_path() else {
+    let (Some(home), Some(path)) = (dirs::home_dir(), license_file_path()) else {
         return LicenseState::default();
     };
-    load_license_from(&path)
+    let Some(safe_path) = cage_core::system::confined_non_symlink_under(&home, &path, false) else {
+        return LicenseState::default();
+    };
+    load_license_from(&safe_path)
 }
 
 fn load_license_from(path: &Path) -> LicenseState {

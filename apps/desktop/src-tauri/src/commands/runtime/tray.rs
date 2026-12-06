@@ -9,7 +9,7 @@ use cage_core::attention::{
     acknowledge_attention_event as core_acknowledge_attention_event,
     clear_attention_events as core_clear_attention_events, count_unacknowledged_attention_events,
     focus_attention_target as core_focus_attention_target, list_attention_events,
-    read_attention_events, AttentionEvent,
+    AttentionEvent,
 };
 use cage_core::config::load_config;
 use cage_core::guard::{count_guard_events, read_guard_events};
@@ -41,7 +41,7 @@ pub(crate) async fn get_dashboard_bundle(
         let (
             status,
             license_state,
-            attention_events,
+            (attention_events, unacked_attention_count),
             orphans,
             live_sessions,
             quotas,
@@ -52,7 +52,12 @@ pub(crate) async fn get_dashboard_bundle(
             let cwd_ref = cwd.as_deref();
             let h_status = s.spawn(move || collect_status(cwd_ref));
             let h_lic = s.spawn(license::load_license);
-            let h_attn = s.spawn(|| list_attention_events(Some(20)));
+            let h_attn = s.spawn(|| {
+                (
+                    list_attention_events(Some(20)),
+                    count_unacknowledged_attention_events(),
+                )
+            });
             let h_orphans = s.spawn(|| {
                 core_scan_orphan_processes_cached(if fresh {
                     Duration::ZERO
@@ -103,6 +108,7 @@ pub(crate) async fn get_dashboard_bundle(
         });
 
         LAST_STALLED_COUNT.store(live_sessions.stalled_count, Ordering::Relaxed);
+        crate::tray::LAST_UNACKED_ATTENTION.store(unacked_attention_count, Ordering::Relaxed);
         let pending_approvals = broker.list_pending();
         let approval_bridge = current_approval_bridge_health();
 
@@ -267,18 +273,16 @@ pub(crate) async fn get_tray_popover_state(app: AppHandle) -> Result<TrayPopover
 
 #[tauri::command]
 pub(crate) async fn acknowledge_attention_event(app: AppHandle, id: String) -> Result<bool, String> {
-    let (ok, unacked) = tauri::async_runtime::spawn_blocking(
+    let (ok, unacked) = crate::commands::spawn_blocking_res(
+        "确认提醒事件异常",
         move || -> Result<(bool, usize), String> {
             let ok = core_acknowledge_attention_event(&id).map_err(|e| e.to_string())?;
-            let unacked = read_attention_events(0)
-                .into_iter()
-                .filter(|e| !e.acknowledged)
-                .count();
+            let unacked = count_unacknowledged_attention_events();
+            crate::tray::LAST_UNACKED_ATTENTION.store(unacked, Ordering::Relaxed);
             Ok((ok, unacked))
         },
     )
-    .await
-    .map_err(|e| format!("确认提醒事件异常: {e}"))??;
+    .await?;
     let _ = app.emit("cage://attention-changed", unacked);
     Ok(ok)
 }
@@ -289,17 +293,16 @@ pub(crate) async fn clear_attention_events(
     acknowledged_only: Option<bool>,
 ) -> Result<usize, String> {
     let ack_only = acknowledged_only.unwrap_or(false);
-    let (removed, unacked) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(usize, usize), String> {
+    let (removed, unacked) = crate::commands::spawn_blocking_res(
+        "清理提醒事件异常",
+        move || -> Result<(usize, usize), String> {
             let removed = core_clear_attention_events(ack_only).map_err(|e| e.to_string())?;
-            let unacked = read_attention_events(0)
-                .into_iter()
-                .filter(|e| !e.acknowledged)
-                .count();
+            let unacked = count_unacknowledged_attention_events();
+            crate::tray::LAST_UNACKED_ATTENTION.store(unacked, Ordering::Relaxed);
             Ok((removed, unacked))
-        })
-        .await
-        .map_err(|e| format!("清理提醒事件异常: {e}"))??;
+        },
+    )
+    .await?;
     let _ = app.emit("cage://attention-changed", unacked);
     Ok(removed)
 }
@@ -311,26 +314,24 @@ pub(crate) async fn focus_attention_target(
     agent: Option<String>,
     event_id: Option<String>,
 ) -> Result<String, String> {
-    let (msg, acked_unacked) =
-        tauri::async_runtime::spawn_blocking(move || -> Result<(String, Option<usize>), String> {
+    let (msg, acked_unacked) = crate::commands::spawn_blocking_res(
+        "聚焦目标窗口异常",
+        move || -> Result<(String, Option<usize>), String> {
             let agent_name = agent.unwrap_or_else(|| "Claude Code".to_string());
             let msg = core_focus_attention_target(&agent_name, cwd.as_deref())
                 .map_err(|e| e.to_string())?;
             let unacked = if let Some(ref eid) = event_id {
                 let _ = core_acknowledge_attention_event(eid);
-                Some(
-                    read_attention_events(0)
-                        .into_iter()
-                        .filter(|e| !e.acknowledged)
-                        .count(),
-                )
+                let cnt = count_unacknowledged_attention_events();
+                crate::tray::LAST_UNACKED_ATTENTION.store(cnt, Ordering::Relaxed);
+                Some(cnt)
             } else {
                 None
             };
             Ok((msg, unacked))
-        })
-        .await
-        .map_err(|e| format!("聚焦目标窗口异常: {e}"))??;
+        },
+    )
+    .await?;
 
     if let Some(unacked) = acked_unacked {
         let _ = app.emit("cage://attention-changed", unacked);

@@ -4,7 +4,6 @@ use crate::tray::{expand_tilde_path, update_tray_from_summary};
 use cage_core::audit::{docker_container_action, docker_prune_stopped};
 use cage_core::cleaner::{clean_caches, scan_caches, CleanResult, CleanerReport};
 use cage_core::config::{load_config, save_config, CageConfig};
-use cage_core::cost::analyze_cost_windows;
 use cage_core::guard::{
     install_cage_cli_to_path as core_install_cage_cli_to_path, resolve_cage_cli_bin,
 };
@@ -208,7 +207,14 @@ pub(crate) async fn open_folder(path: String) -> Result<String, String> {
     spawn_blocking_res("打开路径线程异常", move || {
         let (canon, is_plain_dir) = resolve_safe_open_folder_target(&path)?;
         if is_plain_dir {
-            run_macos_open(&[canon.as_os_str()], "打开路径")?;
+            run_macos_open(
+                &[
+                    std::ffi::OsStr::new("-b"),
+                    std::ffi::OsStr::new("com.apple.finder"),
+                    canon.as_os_str(),
+                ],
+                "打开路径",
+            )?;
         } else {
             run_macos_open(&[std::ffi::OsStr::new("-R"), canon.as_os_str()], "打开路径")?;
         }
@@ -242,7 +248,8 @@ pub(crate) async fn update_config(
     app: AppHandle,
     mut config: CageConfig,
 ) -> Result<CageConfig, String> {
-    let (masked_validated, summary) = tauri::async_runtime::spawn_blocking(
+    let (masked_validated, summary) = spawn_blocking_res(
+        "保存配置失败",
         move || -> Result<(CageConfig, TraySummary), String> {
             let prev = load_config();
             if !prev.llm_hub.providers.is_empty() && config.llm_hub.providers.is_empty() {
@@ -272,18 +279,12 @@ pub(crate) async fn update_config(
                 || prev.monthly_budget_usd != validated.monthly_budget_usd
                 || pricing_changed
             {
-                let (t, _, d30, blk) = analyze_cost_windows(&validated);
-                cage_core::guard::write_budget_cache_snapshot_full(
-                    t.total.cost_usd,
-                    if blk.active { blk.cost_usd } else { 0.0 },
-                    d30.total.cost_usd,
-                );
+                crate::commands::refresh_budget_cache_snapshot(&validated);
             }
             Ok((validated.masked_for_output(), collect_tray_summary()))
         },
     )
-    .await
-    .map_err(|e| format!("保存配置失败: {e}"))??;
+    .await?;
     update_tray_from_summary(&app, &summary);
     Ok(masked_validated)
 }
@@ -368,13 +369,58 @@ pub(crate) async fn install_app_update(
 
 pub(crate) fn validate_external_https_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://")
-        || trimmed.len() <= 8
-        || trimmed[8..].starts_with('/')
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return Err("仅允许打开安全的 HTTPS 外部链接".into());
+    };
+    if rest.is_empty()
         || trimmed
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
     {
+        return Err("仅允许打开安全的 HTTPS 外部链接".into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("仅允许打开安全的 HTTPS 外部链接".into());
+    }
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((v6, after)) = after_bracket.split_once(']') else {
+            return Err("仅允许打开安全的 HTTPS 外部链接".into());
+        };
+        if v6.is_empty() || !v6.chars().all(|c| c.is_ascii_hexdigit() || c == ':') {
+            return Err("仅允许打开安全的 HTTPS 外部链接".into());
+        }
+        if let Some(port) = after.strip_prefix(':') {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return Err("仅允许打开安全的 HTTPS 外部链接".into());
+            }
+        } else if !after.is_empty() {
+            return Err("仅允许打开安全的 HTTPS 外部链接".into());
+        }
+        v6
+    } else {
+        let (h, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (authority, None),
+        };
+        if let Some(port) = port_opt {
+            if port.is_empty() || !port.chars().all(|c| c.is_ascii_digit()) {
+                return Err("仅允许打开安全的 HTTPS 外部链接".into());
+            }
+        }
+        if h.is_empty()
+            || h.starts_with('.')
+            || h.ends_with('.')
+            || h.contains("..")
+            || !h
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        {
+            return Err("仅允许打开安全的 HTTPS 外部链接".into());
+        }
+        h
+    };
+    if host.is_empty() {
         return Err("仅允许打开安全的 HTTPS 外部链接".into());
     }
     Ok(trimmed.to_string())

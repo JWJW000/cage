@@ -1,5 +1,4 @@
 use super::sandbox::build_sandbox_cli_command;
-use crate::commands::billing::validate_safe_export_path;
 use crate::commands::spawn_blocking_res;
 use crate::tray::{expand_tilde_path, LAST_STALLED_COUNT};
 use cage_core::checkpoint::{
@@ -141,16 +140,12 @@ pub(crate) async fn export_session_transcript_cmd(
         } else {
             "md"
         };
-        let default_name = format!(
-            "~/Downloads/cage-session-replay-{}.{ext}",
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
-        );
-        let raw_target = out_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_name);
-        let pb = expand_tilde_path(&raw_target);
-        let safe_pb = validate_safe_export_path(&pb, &["md", "markdown", "html", "htm"])?;
+        let safe_pb = crate::commands::resolve_default_export_path(
+            out_path,
+            "session-replay",
+            ext,
+            &["md", "markdown", "html", "htm"],
+        )?;
         core_export_session_transcript(&session_ref, &format, redact, anonymize_paths, Some(&safe_pb))
             .map_err(|e| e.to_string())
     })
@@ -336,16 +331,12 @@ pub(crate) async fn save_session_handoff_cmd(
     out_path: Option<String>,
 ) -> Result<SessionHandoffReport, String> {
     spawn_blocking_res("保存交接摘要线程异常", move || -> Result<SessionHandoffReport, String> {
-        let default_name = format!(
-            "~/Downloads/cage-handoff-{}.md",
-            chrono::Local::now().format("%Y%m%d-%H%M%S")
-        );
-        let raw_target = out_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(default_name);
-        let pb = expand_tilde_path(&raw_target);
-        let safe_pb = validate_safe_export_path(&pb, &["md", "markdown"])?;
+        let safe_pb = crate::commands::resolve_default_export_path(
+            out_path,
+            "handoff",
+            "md",
+            &["md", "markdown"],
+        )?;
         core_generate_session_handoff(&session_ref, &target_agent, 6000, Some(&safe_pb))
             .map_err(|e| e.to_string())
     })

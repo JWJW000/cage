@@ -64,6 +64,7 @@ struct NotificationJob {
     subtitle: String,
     body: String,
     play_sound: bool,
+    min_interval: Option<Duration>,
 }
 
 static NOTIFICATION_TX: OnceLock<SyncSender<NotificationJob>> = OnceLock::new();
@@ -90,12 +91,45 @@ pub(crate) fn enqueue_macos_notification(
     body: impl AsRef<str>,
     play_sound: bool,
 ) {
+    enqueue_macos_notification_with_throttle(title, subtitle, body, play_sound, None);
+}
+
+pub(crate) fn enqueue_macos_notification_throttled(
+    title: impl AsRef<str>,
+    subtitle: impl AsRef<str>,
+    body: impl AsRef<str>,
+    play_sound: bool,
+    min_interval: Duration,
+) {
+    enqueue_macos_notification_with_throttle(
+        title,
+        subtitle,
+        body,
+        play_sound,
+        Some(min_interval),
+    );
+}
+
+fn enqueue_macos_notification_with_throttle(
+    title: impl AsRef<str>,
+    subtitle: impl AsRef<str>,
+    body: impl AsRef<str>,
+    play_sound: bool,
+    min_interval: Option<Duration>,
+) {
     let (title, subtitle, body) =
         sanitize_notification_fields(title.as_ref(), subtitle.as_ref(), body.as_ref());
     let tx = NOTIFICATION_TX.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<NotificationJob>(16);
         thread::spawn(move || {
+            let mut last_throttled: Option<Instant> = None;
             while let Ok(job) = rx.recv() {
+                if let Some(gap) = job.min_interval {
+                    if last_throttled.is_some_and(|prev| prev.elapsed() < gap) {
+                        continue;
+                    }
+                    last_throttled = Some(Instant::now());
+                }
                 let _ = send_macos_notification_with_sound(
                     &job.title,
                     &job.subtitle,
@@ -111,6 +145,7 @@ pub(crate) fn enqueue_macos_notification(
         subtitle,
         body,
         play_sound,
+        min_interval,
     });
 }
 
@@ -476,7 +511,10 @@ pub(crate) fn toggle_popover_window(
 
 
 pub(crate) fn file_fingerprint(path: &Path) -> Option<(u64, Option<SystemTime>)> {
-    let meta = fs::metadata(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
     Some((meta.len(), meta.modified().ok()))
 }
 
@@ -493,24 +531,29 @@ pub(crate) fn guard_event_sig(ev: &GuardEvent) -> String {
 
 
 pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
-    let mut seen_attention_ids: HashSet<String> = read_attention_events(0)
-        .into_iter()
-        .map(|e| e.id)
-        .collect();
-    LAST_GUARD_EVENT_COUNT.store(count_guard_events(), Ordering::Relaxed);
-    let mut last_guard_sig: Option<String> =
-        read_guard_events(1).into_iter().next().map(|e| guard_event_sig(&e));
+    thread::spawn(move || {
+        let initial_events = read_attention_events(0);
+        let initial_unacked = initial_events.iter().filter(|e| !e.acknowledged).count();
+        LAST_UNACKED_ATTENTION.store(initial_unacked, Ordering::Relaxed);
+        let mut seen_attention_ids: HashSet<String> =
+            initial_events.into_iter().map(|e| e.id).collect();
+        LAST_GUARD_EVENT_COUNT.store(count_guard_events(), Ordering::Relaxed);
+        let mut last_guard_sig: Option<String> =
+            read_guard_events(1).into_iter().next().map(|e| guard_event_sig(&e));
 
-    let attn_path = attention_events_path();
-    let guard_path = guard_events_path();
-    let trace_path = default_trace_path();
-    let mut last_attn_fp = attn_path.as_deref().and_then(file_fingerprint);
-    let mut last_guard_fp = guard_path.as_deref().and_then(file_fingerprint);
-    let mut last_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
-    let mut last_loop_alert_sent: HashMap<String, Instant> = HashMap::new();
+        let attn_path = attention_events_path();
+        let guard_path = guard_events_path();
+        let trace_path = default_trace_path();
+        let mut last_attn_fp = attn_path.as_deref().and_then(file_fingerprint);
+        let mut last_guard_fp = guard_path.as_deref().and_then(file_fingerprint);
+        let mut last_trace_fp = trace_path.as_deref().and_then(file_fingerprint);
+        let mut last_loop_alert_sent: HashMap<String, Instant> = HashMap::new();
+        if initial_unacked > 0 {
+            request_tray_summary_refresh(app.clone());
+        }
 
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(120));
+        loop {
+            thread::sleep(Duration::from_millis(120));
 
         let cur_attn_fp = attn_path.as_deref().and_then(file_fingerprint);
         if cur_attn_fp != last_attn_fp {
@@ -622,6 +665,7 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                     }
                 }
             }
+        }
         }
     });
 }

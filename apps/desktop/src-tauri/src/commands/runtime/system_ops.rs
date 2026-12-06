@@ -91,7 +91,11 @@ pub(crate) async fn get_installed_apps() -> Result<Vec<InstalledApp>, String> {
 
 #[tauri::command]
 pub(crate) async fn open_in_app(bundle_id: String, path: String) -> Result<String, String> {
-    spawn_blocking_res("打开应用线程异常", move || open_dir_in_app(&bundle_id, &path)).await
+    spawn_blocking_res("打开应用线程异常", move || {
+        let expanded = expand_tilde_path(&path).to_string_lossy().into_owned();
+        open_dir_in_app(&bundle_id, &expanded)
+    })
+    .await
 }
 
 fn run_macos_open(args: &[&std::ffi::OsStr], action: &str) -> Result<(), String> {
@@ -226,7 +230,8 @@ pub(crate) async fn open_folder(path: String) -> Result<String, String> {
 #[tauri::command]
 pub(crate) async fn open_in_terminal(path: String) -> Result<String, String> {
     spawn_blocking_res("打开终端线程异常", move || {
-        open_dir_in_app("com.apple.Terminal", &path)
+        let expanded = expand_tilde_path(&path).to_string_lossy().into_owned();
+        open_dir_in_app("com.apple.Terminal", &expanded)
     })
     .await
 }

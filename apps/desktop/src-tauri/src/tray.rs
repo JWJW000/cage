@@ -719,6 +719,11 @@ pub(crate) fn build_cost_export_from_report(
 
 pub(crate) fn expand_tilde_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(h) = dirs::home_dir() {
+            return h;
+        }
+    }
     if let Some(rest) = trimmed.strip_prefix("~/") {
         if let Some(h) = dirs::home_dir() {
             return h.join(rest);

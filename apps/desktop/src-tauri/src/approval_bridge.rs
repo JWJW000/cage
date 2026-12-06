@@ -44,10 +44,17 @@ pub(crate) static ACTIVE_REQUEST_WORKERS: std::sync::atomic::AtomicUsize =
 static ACTIVE_REQUESTS_BY_PID: OnceLock<Mutex<HashMap<u32, usize>>> = OnceLock::new();
 const MAX_RELAY_TELEMETRY_BYTES: usize = 4 * 1024;
 const MAX_RELAY_EVENTS_PER_WINDOW: usize = 30;
+const MAX_GLOBAL_RELAY_EVENTS_PER_WINDOW: usize = 240;
 const RELAY_WINDOW: Duration = Duration::from_secs(10);
+const MAX_RELAY_TRACKED_BUCKETS: usize = 128;
 
-static RELAY_RATE_WINDOW: OnceLock<Mutex<HashMap<u32, VecDeque<Instant>>>> = OnceLock::new();
-const MAX_RELAY_TRACKED_PIDS: usize = 256;
+#[derive(Default)]
+pub(crate) struct RelayRateState {
+    buckets: HashMap<String, VecDeque<Instant>>,
+    global: VecDeque<Instant>,
+}
+
+static RELAY_RATE_WINDOW: OnceLock<Mutex<RelayRateState>> = OnceLock::new();
 
 fn enqueue_approval_notification(title: String, subtitle: String, body: String, play_sound: bool) {
     crate::tray::enqueue_macos_notification_throttled(
@@ -59,23 +66,47 @@ fn enqueue_approval_notification(title: String, subtitle: String, body: String, 
     );
 }
 
-pub(crate) fn allow_relayed_telemetry_event(peer_pid_opt: Option<u32>) -> bool {
-    let lock = RELAY_RATE_WINDOW.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut map) = lock.lock() else {
+pub(crate) fn allow_relayed_telemetry_event_in(
+    state: &mut RelayRateState,
+    peer_pid_opt: Option<u32>,
+    peer_cwd_opt: Option<&Path>,
+    now: Instant,
+) -> bool {
+    while let Some(&front) = state.global.front() {
+        if now.saturating_duration_since(front) >= RELAY_WINDOW {
+            state.global.pop_front();
+        } else {
+            break;
+        }
+    }
+    if state.global.len() >= MAX_GLOBAL_RELAY_EVENTS_PER_WINDOW {
         return false;
-    };
-    let now = Instant::now();
-    if map.len() >= 128 {
-        map.retain(|_, q| {
+    }
+
+    if state.buckets.len() >= 64 {
+        state.buckets.retain(|_, q| {
             q.back()
                 .is_some_and(|&t| now.saturating_duration_since(t) < RELAY_WINDOW)
         });
     }
-    let key = peer_pid_opt.unwrap_or(0);
-    if !map.contains_key(&key) && map.len() >= MAX_RELAY_TRACKED_PIDS {
-        return false;
+
+    let key = match peer_cwd_opt {
+        Some(cwd) if !cwd.as_os_str().is_empty() => format!("cwd:{}", cwd.to_string_lossy()),
+        _ => format!("pid:{}", peer_pid_opt.unwrap_or(0)),
+    };
+
+    if !state.buckets.contains_key(&key) && state.buckets.len() >= MAX_RELAY_TRACKED_BUCKETS {
+        if let Some(oldest_key) = state
+            .buckets
+            .iter()
+            .min_by_key(|(_, q)| q.back().copied())
+            .map(|(k, _)| k.clone())
+        {
+            state.buckets.remove(&oldest_key);
+        }
     }
-    let stamps = map.entry(key).or_default();
+
+    let stamps = state.buckets.entry(key).or_default();
     while let Some(&front) = stamps.front() {
         if now.saturating_duration_since(front) >= RELAY_WINDOW {
             stamps.pop_front();
@@ -87,7 +118,19 @@ pub(crate) fn allow_relayed_telemetry_event(peer_pid_opt: Option<u32>) -> bool {
         return false;
     }
     stamps.push_back(now);
+    state.global.push_back(now);
     true
+}
+
+pub(crate) fn allow_relayed_telemetry_event(
+    peer_pid_opt: Option<u32>,
+    peer_cwd_opt: Option<&Path>,
+) -> bool {
+    let lock = RELAY_RATE_WINDOW.get_or_init(|| Mutex::new(RelayRateState::default()));
+    let Ok(mut state) = lock.lock() else {
+        return false;
+    };
+    allow_relayed_telemetry_event_in(&mut state, peer_pid_opt, peer_cwd_opt, Instant::now())
 }
 
 fn clamp_chars(s: &str, max_chars: usize) -> String {
@@ -550,7 +593,12 @@ pub(crate) fn handle_approval_stream(
                                     reason: Some("调用方已取消请求".into()),
                                 };
                             }
-                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(ref e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::Interrupted
+                                ) => {}
                             Err(_) => {
                                 peer_closed = true;
                                 if broker.remove_if_present(&req_id) {
@@ -659,7 +707,7 @@ pub(crate) fn handle_approval_stream(
                 return;
             }
             let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES
-                && allow_relayed_telemetry_event(conn_peer_pid)
+                && allow_relayed_telemetry_event(conn_peer_pid, conn_peer_cwd.as_deref())
             {
                 if let Ok(mut ev) = serde_json::from_value::<GuardEvent>(event) {
                     let now = Utc::now();
@@ -684,7 +732,7 @@ pub(crate) fn handle_approval_stream(
                 return;
             }
             let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES
-                && allow_relayed_telemetry_event(conn_peer_pid)
+                && allow_relayed_telemetry_event(conn_peer_pid, conn_peer_cwd.as_deref())
             {
                 if let Ok(mut ev) =
                     serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)

@@ -1465,16 +1465,92 @@ mod tests {
         let noisy_pid = Some(9_000_001);
         let healthy_pid = Some(9_000_002);
         for _ in 0..30 {
-            assert!(approval_bridge::allow_relayed_telemetry_event(noisy_pid));
+            assert!(approval_bridge::allow_relayed_telemetry_event(
+                noisy_pid, None
+            ));
         }
         assert!(
-            !approval_bridge::allow_relayed_telemetry_event(noisy_pid),
+            !approval_bridge::allow_relayed_telemetry_event(noisy_pid, None),
             "noisy peer PID must be rate-limited after 30 events in window"
         );
         assert!(
-            approval_bridge::allow_relayed_telemetry_event(healthy_pid),
+            approval_bridge::allow_relayed_telemetry_event(healthy_pid, None),
             "unrelated peer PID must NOT be starved by another sandbox's relay flood"
         );
+    }
+
+    #[test]
+    fn phase20_relay_rate_limit_cwd_bucket_lru_global_cap_and_tilde_expand() {
+        let mut state = approval_bridge::RelayRateState::default();
+        let t0 = std::time::Instant::now();
+        let ws_noisy = std::path::Path::new("/tmp/ws-noisy");
+        let ws_healthy = std::path::Path::new("/tmp/ws-healthy");
+
+        for i in 0..30u32 {
+            assert!(
+                approval_bridge::allow_relayed_telemetry_event_in(
+                    &mut state,
+                    Some(1000 + i),
+                    Some(ws_noisy),
+                    t0,
+                ),
+                "short-lived PIDs in same workspace should share quota up to 30"
+            );
+        }
+        assert!(
+            !approval_bridge::allow_relayed_telemetry_event_in(
+                &mut state,
+                Some(2000),
+                Some(ws_noisy),
+                t0,
+            ),
+            "31st event from new PID in same noisy workspace must be rate-limited"
+        );
+        assert!(
+            approval_bridge::allow_relayed_telemetry_event_in(
+                &mut state,
+                Some(2001),
+                Some(ws_healthy),
+                t0,
+            ),
+            "healthy workspace must not be starved by noisy workspace"
+        );
+
+        let mut lru_state = approval_bridge::RelayRateState::default();
+        for i in 0..130u32 {
+            assert!(
+                approval_bridge::allow_relayed_telemetry_event_in(
+                    &mut lru_state,
+                    Some(3000 + i),
+                    None,
+                    t0 + Duration::from_millis(i as u64),
+                ),
+                "bucket table full must evict LRU instead of locking out new healthy peers (i={i})"
+            );
+        }
+        for i in 130..240u32 {
+            assert!(approval_bridge::allow_relayed_telemetry_event_in(
+                &mut lru_state,
+                Some(3000 + i),
+                None,
+                t0 + Duration::from_millis(i as u64),
+            ));
+        }
+        assert!(
+            !approval_bridge::allow_relayed_telemetry_event_in(
+                &mut lru_state,
+                Some(9999),
+                None,
+                t0 + Duration::from_millis(241),
+            ),
+            "global cap (240/10s) must bound aggregate relay volume across rotating PIDs"
+        );
+
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(tray::expand_tilde_path("~"), home);
+            assert_eq!(tray::expand_tilde_path("  ~  "), home);
+            assert_eq!(tray::expand_tilde_path("~/projects"), home.join("projects"));
+        }
     }
 
     #[test]

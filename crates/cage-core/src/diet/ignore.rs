@@ -178,7 +178,7 @@ pub(super) fn suggest_ignore_pattern_for_rel(rel: &str) -> String {
 }
 
 pub(super) fn git_ignored_set(root: &Path, rel_paths: &[String]) -> HashSet<String> {
-    if rel_paths.is_empty() || !root.join(".git").exists() {
+    if rel_paths.is_empty() || crate::system::resolve_git_toplevel(root).is_none() {
         return HashSet::new();
     }
     let Ok(mut child) = crate::system::safe_git_cmd(root)

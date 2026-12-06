@@ -282,3 +282,46 @@ fn phase9_hardening_escaped_ignore_roundtrip_globs_symlink_owners_and_global_con
     );
     let _ = fs::remove_dir_all(&p15_repo);
 }
+
+#[test]
+fn phase18_diet_honors_gitignore_inside_monorepo_subdirectory() {
+    let base = std::env::temp_dir().join(format!(
+        "cage-diet-p18-mono-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let sub = base.join("apps/web");
+    fs::create_dir_all(&sub).unwrap();
+    let st = std::process::Command::new("git")
+        .current_dir(&base)
+        .args(["init", "-q"])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    fs::write(base.join(".gitignore"), "*.bin\n").unwrap();
+    fs::write(sub.join("ignored.bin"), vec![b'x'; 600 * 1024]).unwrap();
+    fs::write(sub.join("unignored.dat"), vec![b'y'; 600 * 1024]).unwrap();
+
+    let rep = analyze_context_diet_with_mcp(&sub, None, false).unwrap();
+    assert!(
+        rep.large_unignored_files
+            .iter()
+            .any(|f| f.relative_path == "ignored.bin" && f.already_ignored),
+        "monorepo subdir must mark root .gitignore file ignored.bin as already_ignored: {:?}",
+        rep.large_unignored_files
+    );
+    assert!(
+        !rep.suggested_claudeignore_patterns
+            .contains(&"ignored.bin".to_string()),
+        "gitignored file must not be suggested for .claudeignore: {:?}",
+        rep.suggested_claudeignore_patterns
+    );
+    assert!(
+        rep.large_unignored_files
+            .iter()
+            .any(|f| f.relative_path == "unignored.dat" && !f.already_ignored),
+        "unignored.dat must still be reported"
+    );
+    let _ = fs::remove_dir_all(&base);
+}

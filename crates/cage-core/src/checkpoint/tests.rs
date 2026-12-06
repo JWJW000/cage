@@ -484,3 +484,101 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase18_checkpoint_diff_and_restore_survive_oversize_file_and_preserve_submodule() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_ckpt_p18_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let sub_src = base.join("sub_src");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&sub_src).unwrap();
+
+        let git_in = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} in {:?} failed: {}",
+                args,
+                dir,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git_in(&sub_src, &["init", "-q"]);
+        git_in(&sub_src, &["config", "user.email", "t@cage.local"]);
+        git_in(&sub_src, &["config", "user.name", "T"]);
+        fs::write(sub_src.join("s.txt"), "v1\n").unwrap();
+        git_in(&sub_src, &["add", "."]);
+        git_in(&sub_src, &["commit", "-q", "-m", "sub1"]);
+
+        git_in(&repo, &["init", "-q"]);
+        git_in(&repo, &["config", "user.email", "t@cage.local"]);
+        git_in(&repo, &["config", "user.name", "T"]);
+        fs::write(repo.join("app.rs"), "fn main() {}\n").unwrap();
+        git_in(&repo, &["add", "."]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+
+        // Add committed submodule and advance it so submodule is dirty relative to superproject HEAD
+        git_in(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                sub_src.to_str().unwrap(),
+                "vendor/sub",
+            ],
+        );
+        git_in(&repo, &["commit", "-q", "-m", "add sub"]);
+        let sub_dir = repo.join("vendor/sub");
+        fs::write(sub_dir.join("s.txt"), "v2\n").unwrap();
+        git_in(&sub_dir, &["add", "."]);
+        git_in(&sub_dir, &["commit", "-q", "-m", "sub2"]);
+
+        let repo_s = repo.display().to_string();
+        let ckpt = create_checkpoint(&repo_s, Some("with-sub"), Some("user"), false).unwrap();
+        let ls = git_in(&repo, &["ls-tree", "-r", &ckpt.checkpoint.tree_sha]);
+        assert!(
+            ls.contains("160000 commit") && ls.contains("vendor/sub"),
+            "checkpoint tree must preserve 160000 submodule gitlink: {ls}"
+        );
+
+        // Now modify app.rs AND create an untracked >25 MiB dump.bin
+        fs::write(repo.join("app.rs"), "fn main() { panic!(); }\n").unwrap();
+        let big = repo.join("dump.bin");
+        let f = fs::File::create(&big).unwrap();
+        f.set_len(26 * 1024 * 1024).unwrap();
+        drop(f);
+
+        // diff_checkpoint MUST succeed and report app.rs & dump.bin
+        let diff = diff_checkpoint(&repo_s, &ckpt.checkpoint.id).unwrap();
+        assert!(diff.changed_files.contains(&"app.rs".to_string()));
+        assert!(diff.changed_files.contains(&"dump.bin".to_string()));
+        assert!(
+            !diff.patch.contains("Subproject commit"),
+            "dirty submodule must not produce spurious Subproject commit diff: {}",
+            diff.patch
+        );
+
+        // Selective dry-run & real restore of app.rs MUST succeed despite 26 MiB dump.bin
+        let dry = restore_checkpoint(&repo_s, &ckpt.checkpoint.id, &["app.rs".into()], true).unwrap();
+        assert_eq!(dry.restored_files, vec!["app.rs".to_string()]);
+        let real = restore_checkpoint(&repo_s, &ckpt.checkpoint.id, &["app.rs".into()], false).unwrap();
+        assert!(real.ok);
+        assert_eq!(fs::read_to_string(repo.join("app.rs")).unwrap(), "fn main() {}\n");
+        assert!(big.exists(), "selective restore of app.rs must not delete unrelated dump.bin");
+
+        let _ = fs::remove_dir_all(&base);
+    }

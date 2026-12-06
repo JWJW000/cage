@@ -12,12 +12,31 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
-type CursorPlanCacheEntry = (Instant, Option<SystemTime>, Option<String>);
+type CursorPlanMtimes = (Option<SystemTime>, Option<SystemTime>);
+type CursorPlanCacheEntry = (Instant, CursorPlanMtimes, Option<String>);
 static CURSOR_PLAN_CACHE: OnceLock<Mutex<HashMap<PathBuf, CursorPlanCacheEntry>>> = OnceLock::new();
+
+pub(super) fn invalidate_cursor_plan_cache() {
+    if let Some(cache) = CURSOR_PLAN_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
+
+fn sqlite_db_and_wal_mtimes(db_path: &Path) -> CursorPlanMtimes {
+    let db_mtime = std::fs::metadata(db_path).ok().and_then(|m| m.modified().ok());
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_mtime = std::fs::metadata(Path::new(&wal_os))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    (db_mtime, wal_mtime)
+}
 
 fn cached_cursor_membership_plan(db_path: &Path) -> Option<String> {
     const TTL: std::time::Duration = std::time::Duration::from_secs(30);
-    let mtime = std::fs::metadata(db_path).ok().and_then(|m| m.modified().ok());
+    let mtime = sqlite_db_and_wal_mtimes(db_path);
     let cache = CURSOR_PLAN_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
         if let Some((loaded_at, cached_mtime, cached_plan)) = guard.get(db_path) {

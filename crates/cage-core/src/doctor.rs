@@ -108,13 +108,18 @@ fn check_cage_config_dir_confined(
             if !create_if_missing {
                 return Ok(None);
             }
-            if fs::create_dir(&cage_dir).is_err() {
-                return Err("无法创建 ~/.config/cage 目录");
-            }
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&cage_dir, fs::Permissions::from_mode(0o700));
+                use std::os::unix::fs::DirBuilderExt;
+                if fs::DirBuilder::new().mode(0o700).create(&cage_dir).is_err() {
+                    return Err("无法创建 ~/.config/cage 目录");
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if fs::create_dir(&cage_dir).is_err() {
+                    return Err("无法创建 ~/.config/cage 目录");
+                }
             }
         }
         Err(_) => return Err("无法读取 ~/.config/cage 目录状态"),

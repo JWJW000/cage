@@ -95,6 +95,7 @@ static CODEX_RATE_LIMIT_CACHE: crate::cache::SingleFlightTtlCache<Vec<Subscripti
 pub fn invalidate_quota_cache() {
     CLAUDE_OAUTH_QUOTA_CACHE.invalidate();
     CODEX_RATE_LIMIT_CACHE.invalidate();
+    local::invalidate_cursor_plan_cache();
 }
 
 pub fn collect_subscription_quotas(cfg: &CageConfig) -> Vec<SubscriptionQuota> {

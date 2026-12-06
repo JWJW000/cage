@@ -337,25 +337,45 @@ pub(super) fn prune_empty_parent_dirs(root: &Path, removed_file: &Path) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OversizePolicy {
+    Reject,
+    SkipAndTrack,
+}
+
 /// Build a Git tree SHA for the current working tree inside an isolated `0700` temp index,
 /// filtering out untracked forbidden credentials BEFORE invoking `git add` so plaintext secrets
 /// are never hashed or written into `.git/objects/`.
-pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) -> Result<String> {
+pub(super) fn build_working_tree_sha(
+    root: &Path,
+    prefix: &str,
+    has_head: bool,
+    oversize_policy: OversizePolicy,
+) -> Result<(String, Vec<String>)> {
     let idx_guard = TempIndexGuard::create(prefix)?;
     let idx_path = idx_guard.path();
 
     let head_files: HashSet<String> = if has_head {
-        let _ = safe_git_cmd(root)
+        let rt_out = safe_git_cmd(root)
             .env("GIT_INDEX_FILE", idx_path)
             .args(["read-tree", "HEAD"])
-            .output();
-        safe_git_cmd(root)
-            .args(["ls-tree", "-r", "--name-only", "-z", "HEAD"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_nul_paths(&o.stdout).into_iter().collect())
-            .unwrap_or_default()
+            .output()?;
+        if !rt_out.status.success() {
+            return Err(CageError::Command(format!(
+                "初始化影子索引 HEAD 树失败：{}",
+                String::from_utf8_lossy(&rt_out.stderr).trim()
+            )));
+        }
+        let ls_out = safe_git_cmd(root)
+            .args(["ls-tree", "-r", "-z", "HEAD"])
+            .output()?;
+        if !ls_out.status.success() {
+            return Err(CageError::Command(format!(
+                "读取 HEAD 文件清单失败：{}",
+                String::from_utf8_lossy(&ls_out.stderr).trim()
+            )));
+        }
+        parse_ls_tree_non_gitlink_paths(&ls_out.stdout)
     } else {
         HashSet::new()
     };
@@ -383,6 +403,7 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
     let mut seen = HashSet::new();
     let mut to_remove = Vec::new();
     let mut to_add = Vec::new();
+    let mut skipped_oversize = Vec::new();
     for path in parse_nul_paths(&cand_out.stdout) {
         if !seen.insert(path.clone()) {
             continue;
@@ -402,10 +423,18 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
             }
             Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
                 if meta.file_type().is_file() && meta.len() > MAX_SNAPSHOT_FILE_BYTES {
-                    let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                    return Err(CageError::SafetyBlocked(format!(
-                        "拒绝快照超大文件 `{path}` · {mb:.1} MB · 请先将其加入 .gitignore 再创建快照"
-                    )));
+                    match oversize_policy {
+                        OversizePolicy::Reject => {
+                            let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                            return Err(CageError::SafetyBlocked(format!(
+                                "拒绝快照超大文件 `{path}` · {mb:.1} MB · 请先将其加入 .gitignore 再创建快照"
+                            )));
+                        }
+                        OversizePolicy::SkipAndTrack => {
+                            skipped_oversize.push(path);
+                            continue;
+                        }
+                    }
                 }
                 to_add.push(path);
             }
@@ -491,7 +520,10 @@ pub(super) fn build_working_tree_sha(root: &Path, prefix: &str, has_head: bool) 
             String::from_utf8_lossy(&tree_out.stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&tree_out.stdout).trim().to_string())
+    Ok((
+        String::from_utf8_lossy(&tree_out.stdout).trim().to_string(),
+        skipped_oversize,
+    ))
 }
 
 

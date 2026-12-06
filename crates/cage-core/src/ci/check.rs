@@ -331,6 +331,7 @@ fn run_policy_engine(
 
 fn format_impact_result(
     root_ref: &Path,
+    staged: bool,
     br: Option<&str>,
     fail_rank: u8,
     res: Result<crate::memory_graph::GitDiffImpactReport>,
@@ -391,7 +392,7 @@ fn format_impact_result(
         Err(err) => {
             let is_safety = matches!(err, CageError::SafetyBlocked(_));
             let safe_err = crate::guard::redact_secrets_in_text(&err.to_string());
-            if is_safety || br.is_some() {
+            if is_safety || staged || br.is_some() {
                 let sev = if is_safety {
                     Severity::Critical
                 } else {
@@ -451,6 +452,7 @@ fn run_memory_and_impact_engines(
     if run_impact && !run_memory {
         let imp = format_impact_result(
             root_ref,
+            staged,
             br,
             fail_rank,
             crate::memory_graph::analyze_git_diff_impact_with_options(rs, br, staged),
@@ -577,6 +579,7 @@ fn run_memory_and_impact_engines(
             (None, _) | (_, None) => panic_engine_result("impact"),
             (Some(Ok(detail)), Some(Some(Ok((label_ref, raw_changed))))) => format_impact_result(
                 root_ref,
+                staged,
                 br,
                 fail_rank,
                 crate::memory_graph::analyze_git_diff_impact_with_detail(
@@ -586,15 +589,17 @@ fn run_memory_and_impact_engines(
                     staged,
                 ),
             ),
-            (_, Some(Some(Err(e)))) => format_impact_result(root_ref, br, fail_rank, Err(e)),
+            (_, Some(Some(Err(e)))) => format_impact_result(root_ref, staged, br, fail_rank, Err(e)),
             (Some(Err(CageError::SafetyBlocked(msg))), _) => format_impact_result(
                 root_ref,
+                staged,
                 br,
                 fail_rank,
                 Err(CageError::SafetyBlocked(msg.clone())),
             ),
             (Some(Err(e)), _) => format_impact_result(
                 root_ref,
+                staged,
                 br,
                 fail_rank,
                 Err(CageError::Command(e.to_string())),

@@ -222,24 +222,54 @@ fn resolve_github_token() -> Option<String> {
             }
         }
     }
-    for gh_bin in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "gh"] {
-        match Command::new(gh_bin)
-            .args(["auth", "token"])
+    #[cfg(target_os = "macos")]
+    const GH_CANDIDATES: &[&str] = &["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
+    #[cfg(not(target_os = "macos"))]
+    const GH_CANDIDATES: &[&str] = &["/usr/local/bin/gh", "/usr/bin/gh", "gh"];
+
+    for gh_bin in GH_CANDIDATES {
+        let mut cmd = Command::new(gh_bin);
+        cmd.args(["auth", "token"])
             .stdin(Stdio::null())
-            .output()
-        {
-            Ok(out) => {
-                if out.status.success() {
-                    let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => break,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        if let Some(st) = status {
+            if st.success() {
+                if let Some(mut stdout) = child.stdout.take() {
+                    let mut buf = Vec::new();
+                    let _ = std::io::Read::take(&mut stdout, 4096).read_to_end(&mut buf);
+                    let tok = String::from_utf8_lossy(&buf).trim().to_string();
                     if !tok.is_empty() {
                         return Some(tok);
                     }
                 }
-                break;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => break,
         }
+        break;
     }
     None
 }
@@ -690,7 +720,7 @@ pub fn check_for_updates() -> Result<AppUpdateInfo> {
 fn check_for_updates_with_token(token: Option<&str>) -> Result<AppUpdateInfo> {
     let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
 
-    let (code, body) = curl_get_direct(
+    let (mut code, mut body) = curl_get_direct(
         &url,
         "application/vnd.github+json",
         token,
@@ -698,6 +728,21 @@ fn check_for_updates_with_token(token: Option<&str>) -> Result<AppUpdateInfo> {
         15,
         MAX_CURL_JSON_BYTES as u64,
     )?;
+
+    if code == 401 && token.is_some() {
+        let (retry_code, retry_body) = curl_get_direct(
+            &url,
+            "application/vnd.github+json",
+            None,
+            None,
+            15,
+            MAX_CURL_JSON_BYTES as u64,
+        )?;
+        if (200..300).contains(&retry_code) {
+            code = retry_code;
+            body = retry_body;
+        }
+    }
 
     if code == 404 || code == 401 || code == 403 {
         return Err(CageError::Command(if token.is_none() {
@@ -1231,8 +1276,47 @@ fn check_cli_exe_replaceable(current_exe: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn fchmod_private_dir_nofollow(dir: &Path) -> Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| CageError::SafetyBlocked("私有目录路径包含空字节".into()))?;
+    let fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(CageError::SafetyBlocked(format!(
+            "无法以安全方式打开私有目录：{}",
+            dir.display()
+        )));
+    }
+    let rc = unsafe { libc::fchmod(fd, 0o700) };
+    unsafe {
+        libc::close(fd);
+    }
+    if rc != 0 {
+        return Err(CageError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<()> {
     crate::system::ensure_non_symlink_parent_dirs(dir)?;
+    #[cfg(unix)]
+    if let Some(parent) = dir.parent() {
+        if parent.file_name().is_some_and(|n| n == "cage")
+            && parent
+                .parent()
+                .and_then(|gp| gp.file_name())
+                .is_some_and(|n| n == ".config")
+        {
+            fchmod_private_dir_nofollow(parent)?;
+        }
+    }
     match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1248,31 +1332,7 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
         Err(e) => return Err(CageError::Io(e)),
     }
     #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let cpath = CString::new(dir.as_os_str().as_bytes())
-            .map_err(|_| CageError::SafetyBlocked("私有目录路径包含空字节".into()))?;
-        let fd = unsafe {
-            libc::open(
-                cpath.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(CageError::SafetyBlocked(format!(
-                "无法以安全方式打开私有目录：{}",
-                dir.display()
-            )));
-        }
-        let rc = unsafe { libc::fchmod(fd, 0o700) };
-        unsafe {
-            libc::close(fd);
-        }
-        if rc != 0 {
-            return Err(CageError::Io(std::io::Error::last_os_error()));
-        }
-    }
+    fchmod_private_dir_nofollow(dir)?;
     Ok(())
 }
 
@@ -1597,8 +1657,8 @@ pub fn install_latest_cli_update(
     };
 
     let url = format!("https://api.github.com/repos/{DEFAULT_RELEASE_REPO}/releases/latest");
-    let token = resolve_github_token();
-    let (status, body) = curl_get_direct(
+    let mut token = resolve_github_token();
+    let (mut status, mut body) = curl_get_direct(
         &url,
         "application/vnd.github+json",
         token.as_deref(),
@@ -1606,6 +1666,21 @@ pub fn install_latest_cli_update(
         15,
         MAX_CURL_JSON_BYTES as u64,
     )?;
+    if status == 401 && token.is_some() {
+        let (retry_status, retry_body) = curl_get_direct(
+            &url,
+            "application/vnd.github+json",
+            None,
+            None,
+            15,
+            MAX_CURL_JSON_BYTES as u64,
+        )?;
+        if retry_status == 200 {
+            status = retry_status;
+            body = retry_body;
+            token = None;
+        }
+    }
     if status != 200 {
         return Err(CageError::Command(format!(
             "检查 GitHub Releases 失败（HTTP {status}）"

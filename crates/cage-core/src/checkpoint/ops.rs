@@ -2,7 +2,7 @@ use super::git::{
     acquire_repo_lock, build_working_tree_sha, count_dirty_files, git_branch_and_head,
     parse_diff_tree_raw_non_gitlink_paths, parse_ls_tree_non_gitlink_paths,
     prune_empty_parent_dirs, resolve_git_root, run_git_restore_worktree, safe_git_cmd,
-    validate_checkpoint_id, validate_relative_file_path,
+    validate_checkpoint_id, validate_relative_file_path, OversizePolicy,
 };
 use super::{
     CheckpointCreateResult, CheckpointDiffResult, CheckpointItem, CheckpointMeta,
@@ -38,7 +38,7 @@ pub fn create_checkpoint(
     } else {
         DedupPolicy::AlwaysCreate
     };
-    create_checkpoint_locked(&root, label, agent, policy)
+    create_checkpoint_locked(&root, label, agent, policy, OversizePolicy::Reject)
 }
 
 fn create_checkpoint_locked(
@@ -46,6 +46,7 @@ fn create_checkpoint_locked(
     label: Option<&str>,
     agent: Option<&str>,
     dedup: DedupPolicy,
+    oversize_policy: OversizePolicy,
 ) -> Result<CheckpointCreateResult> {
     let root_str = root.display().to_string();
 
@@ -58,7 +59,7 @@ fn create_checkpoint_locked(
         .map(|o| o.status.success())
         .unwrap_or(false);
 
-    let tree_sha = build_working_tree_sha(root, "cage_ckpt_idx", has_head)?;
+    let (tree_sha, _) = build_working_tree_sha(root, "cage_ckpt_idx", has_head, oversize_policy)?;
 
     if dedup == DedupPolicy::ReuseUnchanged {
         if let Ok(existing) = list_checkpoints(&root_str) {
@@ -252,7 +253,8 @@ fn changed_files_against_tree(root: &Path, tree_sha: &str) -> Result<(String, Ve
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false);
-    let cur_tree_sha = build_working_tree_sha(root, "cage_ckpt_diff", has_head)?;
+    let (cur_tree_sha, skipped_oversize) =
+        build_working_tree_sha(root, "cage_ckpt_diff", has_head, OversizePolicy::SkipAndTrack)?;
 
     let name_out = safe_git_cmd(root)
         .args([
@@ -271,7 +273,16 @@ fn changed_files_against_tree(root: &Path, tree_sha: &str) -> Result<(String, Ve
             String::from_utf8_lossy(&name_out.stderr).trim()
         )));
     }
-    let changed_files = parse_diff_tree_raw_non_gitlink_paths(&name_out.stdout);
+    let mut changed_files = parse_diff_tree_raw_non_gitlink_paths(&name_out.stdout);
+    if !skipped_oversize.is_empty() {
+        let mut seen: HashSet<String> = changed_files.iter().cloned().collect();
+        for p in skipped_oversize {
+            if seen.insert(p.clone()) {
+                changed_files.push(p);
+            }
+        }
+        changed_files.sort();
+    }
     Ok((cur_tree_sha, changed_files))
 }
 
@@ -438,6 +449,7 @@ pub fn restore_checkpoint(
         Some(&format!("pre-restore:{clean_id}")),
         Some("cage"),
         DedupPolicy::AlwaysCreate,
+        OversizePolicy::SkipAndTrack,
     )
     .map_err(|e| CageError::Command(format!("创建回滚前安全快照失败，已中止回滚：{e}")))?;
     let safety_id = Some(safety_ckpt.checkpoint.id);

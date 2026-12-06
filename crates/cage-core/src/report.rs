@@ -72,18 +72,19 @@ pub fn generate_weekly_report(
     };
     let window_days = days.clamp(1, 365);
     let cfg = load_config();
-    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let home = dirs::home_dir();
     let cutoff = Utc::now() - chrono::Duration::days(window_days as i64);
 
     let now = Utc::now();
     let (cost, quotas, memory, guard_events, orphans, audit_rt) = std::thread::scope(|s| {
         let cfg_ref = &cfg;
-        let home_ref = &home;
+        let home_ref = home.as_deref();
         let h_cost_quotas = s.spawn(move || {
             let snap = load_usage_events_shared(cfg_ref, false);
             let cost_rep = aggregate_events(&snap.events, snap.files_scanned, Some(window_days), cfg_ref);
-            let quota_list =
-                crate::quota::collect_offline_quotas_from_events(home_ref, &snap.events, cfg_ref, now);
+            let quota_list = home_ref
+                .map(|h| crate::quota::collect_offline_quotas_from_events(h, &snap.events, cfg_ref, now))
+                .unwrap_or_default();
             (cost_rep, quota_list)
         });
         let h_mem = s.spawn(|| get_memory_overview_cached(&[], Duration::from_secs(30)));
@@ -98,7 +99,9 @@ pub fn generate_weekly_report(
         let (cost_rep, quota_list) = h_cost_quotas.join().unwrap_or_else(|_| {
             let snap = load_usage_events_shared(cfg_ref, false);
             let c = aggregate_events(&snap.events, snap.files_scanned, Some(window_days), cfg_ref);
-            let q = crate::quota::collect_offline_quotas_from_events(home_ref, &snap.events, cfg_ref, now);
+            let q = home_ref
+                .map(|h| crate::quota::collect_offline_quotas_from_events(h, &snap.events, cfg_ref, now))
+                .unwrap_or_default();
             (c, q)
         });
         (

@@ -169,14 +169,20 @@ pub(crate) fn append_tool_trace_sanitized_at(
         open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = open_opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
     // Single write_all call under O_APPEND prevents two-syscall newline interleaving.
     let payload = format!("{line}\n");
     file.write_all(payload.as_bytes())?;
     let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     drop(file);
 
-    // Bounded rotation with O_NOFOLLOW and byte budget so multibyte UTF-8 never thrashes rotation.
-    if file_len > ROTATE_CHECK_BYTES {
+    // Bounded hysteresis rotation (trigger at 2 MiB, compact down to 512 KiB) reading from the tail
+    // when oversized so the newest events are always preserved.
+    if file_len > ROTATE_TRIGGER_BYTES {
         let mut r_opts = OpenOptions::new();
         r_opts.read(true);
         #[cfg(unix)]
@@ -184,40 +190,50 @@ pub(crate) fn append_tool_trace_sanitized_at(
             use std::os::unix::fs::OpenOptionsExt;
             r_opts.custom_flags(libc::O_NOFOLLOW);
         }
-        if let Ok(rf) = r_opts.open(path) {
+        if let Ok(mut rf) = r_opts.open(path) {
+            let mut skipped_partial = false;
+            if file_len > MAX_SUMMARY_READ_BYTES
+                && rf.seek(SeekFrom::End(-(MAX_SUMMARY_READ_BYTES as i64))).is_ok()
+            {
+                skipped_partial = true;
+            }
             let mut bytes = Vec::new();
-            if rf.take(MAX_SUMMARY_READ_BYTES).read_to_end(&mut bytes).is_ok() {
-                let raw = String::from_utf8_lossy(&bytes);
+            if rf.take(MAX_SUMMARY_READ_BYTES.saturating_add(64 * 1024))
+                .read_to_end(&mut bytes)
+                .is_ok()
+            {
+                let raw_lossy = String::from_utf8_lossy(&bytes);
+                let raw = if skipped_partial {
+                    raw_lossy
+                        .find('\n')
+                        .map(|p| &raw_lossy[p + 1..])
+                        .unwrap_or("")
+                } else {
+                    raw_lossy.as_ref()
+                };
                 let valid_lines: Vec<&str> = raw
                     .lines()
                     .filter(|l| serde_json::from_str::<ToolTraceEvent>(l).is_ok())
                     .collect();
-                let raw_line_count = raw.lines().filter(|l| !l.trim().is_empty()).count();
-                if valid_lines.len() > MAX_TRACE_LINES
-                    || raw_line_count != valid_lines.len()
-                    || file_len > ROTATE_CHECK_BYTES * 2
-                {
-                    let mut kept_rev: Vec<&str> = Vec::new();
-                    let mut kept_bytes = 0usize;
-                    let byte_budget = ROTATE_CHECK_BYTES as usize;
-                    for &l in valid_lines.iter().rev() {
-                        if kept_rev.len() >= KEEP_TRACE_LINES {
-                            break;
-                        }
-                        if !kept_rev.is_empty() && kept_bytes + l.len() + 1 > byte_budget {
-                            break;
-                        }
-                        kept_bytes += l.len() + 1;
-                        kept_rev.push(l);
+                let mut kept_rev: Vec<&str> = Vec::new();
+                let mut kept_bytes = 0usize;
+                for &l in valid_lines.iter().rev() {
+                    if kept_rev.len() >= KEEP_TRACE_LINES {
+                        break;
                     }
-                    kept_rev.reverse();
-                    let rotated = if kept_rev.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{}\n", kept_rev.join("\n"))
-                    };
-                    let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
+                    if !kept_rev.is_empty() && kept_bytes + l.len() + 1 > KEEP_BYTE_BUDGET {
+                        break;
+                    }
+                    kept_bytes += l.len() + 1;
+                    kept_rev.push(l);
                 }
+                kept_rev.reverse();
+                let rotated = if kept_rev.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", kept_rev.join("\n"))
+                };
+                let _ = crate::config::write_private_atomic_file(path, rotated.as_bytes());
             }
         }
     }
@@ -339,26 +355,43 @@ pub(super) fn read_scoped_traces_for_loop_check(
         return Vec::new();
     }
     let cutoff = Utc::now() - ChronoDuration::seconds(window_secs.max(30));
-    let mut scoped: Vec<ToolTraceEvent> = all
-        .into_iter()
-        .filter(|e| {
-            if e.timestamp < cutoff {
-                return false;
+    let mut resets: Vec<(usize, ToolTraceEvent)> = Vec::new();
+    let mut trusted: Vec<(usize, ToolTraceEvent)> = Vec::new();
+    let mut relayed: Vec<(usize, ToolTraceEvent)> = Vec::new();
+
+    // Budget trusted host/gateway events, operator reset barriers, and untrusted `hook-relay` events
+    // separately so a sandboxed relay flood can never evict host streaks or reset barriers.
+    for (idx, e) in all.into_iter().enumerate() {
+        if e.timestamp < cutoff {
+            continue;
+        }
+        if e.status == "reset" && e.source == "operator" {
+            resets.push((idx, e));
+            continue;
+        }
+        if e.status == "loop_blocked"
+            || e.cwd.as_deref() != clean_cwd
+            || !e.agent.eq_ignore_ascii_case(clean_agent)
+        {
+            continue;
+        }
+        if e.source == "hook-relay" {
+            if (e.status == "error" || e.status == "blocked")
+                && !e.args_fingerprint.trim().is_empty()
+                && (per_partition_limit == 0 || relayed.len() < per_partition_limit)
+            {
+                relayed.push((idx, e));
             }
-            if e.status == "reset" && e.source == "operator" {
-                return true;
-            }
-            e.status != "loop_blocked"
-                && e.cwd.as_deref() == clean_cwd
-                && e.agent.eq_ignore_ascii_case(clean_agent)
-                && !(e.source == "hook-relay"
-                    && ((e.status != "error" && e.status != "blocked")
-                        || e.args_fingerprint.trim().is_empty()))
-        })
-        .collect();
-    if per_partition_limit > 0 && scoped.len() > per_partition_limit {
-        scoped.truncate(per_partition_limit);
+        } else if per_partition_limit == 0 || trusted.len() < per_partition_limit {
+            trusted.push((idx, e));
+        }
     }
-    scoped
+
+    let mut merged = Vec::with_capacity(resets.len() + trusted.len() + relayed.len());
+    merged.extend(resets);
+    merged.extend(trusted);
+    merged.extend(relayed);
+    merged.sort_by_key(|(idx, _)| *idx);
+    merged.into_iter().map(|(_, e)| e).collect()
 }
 

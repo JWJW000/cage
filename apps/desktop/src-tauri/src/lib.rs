@@ -1411,4 +1411,21 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase14_relay_rate_limit_is_partitioned_per_peer_pid() {
+        let noisy_pid = Some(9_000_001);
+        let healthy_pid = Some(9_000_002);
+        for _ in 0..30 {
+            assert!(approval_bridge::allow_relayed_telemetry_event(noisy_pid));
+        }
+        assert!(
+            !approval_bridge::allow_relayed_telemetry_event(noisy_pid),
+            "noisy peer PID must be rate-limited after 30 events in window"
+        );
+        assert!(
+            approval_bridge::allow_relayed_telemetry_event(healthy_pid),
+            "unrelated peer PID must NOT be starved by another sandbox's relay flood"
+        );
+    }
 }

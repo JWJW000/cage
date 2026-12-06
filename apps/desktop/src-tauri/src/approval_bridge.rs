@@ -55,7 +55,8 @@ struct NotificationJob {
 }
 
 static NOTIFICATION_TX: OnceLock<mpsc::SyncSender<NotificationJob>> = OnceLock::new();
-static RELAY_RATE_WINDOW: OnceLock<Mutex<VecDeque<Instant>>> = OnceLock::new();
+static RELAY_RATE_WINDOW: OnceLock<Mutex<HashMap<u32, VecDeque<Instant>>>> = OnceLock::new();
+const MAX_RELAY_TRACKED_PIDS: usize = 256;
 
 fn enqueue_approval_notification(title: String, subtitle: String, body: String, play_sound: bool) {
     let tx = NOTIFICATION_TX.get_or_init(|| {
@@ -89,12 +90,23 @@ fn enqueue_approval_notification(title: String, subtitle: String, body: String, 
     });
 }
 
-fn allow_relayed_telemetry_event() -> bool {
-    let lock = RELAY_RATE_WINDOW.get_or_init(|| Mutex::new(VecDeque::new()));
-    let Ok(mut stamps) = lock.lock() else {
+pub(crate) fn allow_relayed_telemetry_event(peer_pid_opt: Option<u32>) -> bool {
+    let lock = RELAY_RATE_WINDOW.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut map) = lock.lock() else {
         return false;
     };
     let now = Instant::now();
+    if map.len() >= 128 {
+        map.retain(|_, q| {
+            q.back()
+                .is_some_and(|&t| now.saturating_duration_since(t) < RELAY_WINDOW)
+        });
+    }
+    let key = peer_pid_opt.unwrap_or(0);
+    if !map.contains_key(&key) && map.len() >= MAX_RELAY_TRACKED_PIDS {
+        return false;
+    }
+    let stamps = map.entry(key).or_default();
     while let Some(&front) = stamps.front() {
         if now.saturating_duration_since(front) >= RELAY_WINDOW {
             stamps.pop_front();
@@ -677,7 +689,9 @@ pub(crate) fn handle_approval_stream(
             if role != ApprovalSocketRole::HookRequestOnly {
                 return;
             }
-            let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES && allow_relayed_telemetry_event() {
+            let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES
+                && allow_relayed_telemetry_event(conn_peer_pid)
+            {
                 if let Ok(mut ev) = serde_json::from_value::<GuardEvent>(event) {
                     let now = Utc::now();
                     if ev.timestamp > now + chrono::Duration::seconds(5)
@@ -700,7 +714,9 @@ pub(crate) fn handle_approval_stream(
             if role != ApprovalSocketRole::HookRequestOnly {
                 return;
             }
-            let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES && allow_relayed_telemetry_event() {
+            let ok = if line_len <= MAX_RELAY_TELEMETRY_BYTES
+                && allow_relayed_telemetry_event(conn_peer_pid)
+            {
                 if let Ok(mut ev) =
                     serde_json::from_value::<cage_core::trace::ToolTraceEvent>(event)
                 {

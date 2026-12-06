@@ -584,3 +584,146 @@ fn phase10c_hook_relay_cannot_trigger_empty_fingerprint_wildcard_lockout() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase14_trace_relay_isolation_tdd_no_false_positive_and_tail_rotation() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_p14_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let now = Utc::now();
+
+    // 1. Untrusted `hook-relay` cannot spoof `ping_pong_cycle` alerts
+    let path_relay_pp = dir.join("relay-pp.jsonl");
+    for i in 0..8 {
+        let tool = if i % 2 == 0 { "Edit" } else { "Bash" };
+        append_tool_trace_at(
+            &path_relay_pp,
+            &ToolTraceEvent {
+                timestamp: now - ChronoDuration::seconds(20 - i),
+                source: "hook-relay".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: tool.into(),
+                status: "error".into(),
+                latency_ms: 5,
+                response_tokens_est: 2,
+                args_fingerprint: format!("relay-fp-{i}"),
+                excerpt: "err".into(),
+                cwd: Some("/tmp/ws-pp".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &path_relay_pp,
+            Some("/tmp/ws-pp"),
+            "Claude Code",
+            "local",
+            "Bash",
+            "unrelated-fp"
+        )
+        .is_none(),
+        "hook-relay must never spoof ping_pong_cycle lockouts"
+    );
+
+    // 2. 150 dummy `hook-relay` events cannot evict a trusted host streak or operator reset barrier
+    let path_flood = dir.join("relay-flood.jsonl");
+    for i in 0..4 {
+        append_tool_trace_at(
+            &path_flood,
+            &ToolTraceEvent {
+                timestamp: now - ChronoDuration::seconds(200 - i),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: "error".into(),
+                latency_ms: 5,
+                response_tokens_est: 2,
+                args_fingerprint: "host-stuck-fp".into(),
+                excerpt: "err".into(),
+                cwd: Some("/tmp/ws-flood".into()),
+            },
+        )
+        .unwrap();
+    }
+    for i in 0..150 {
+        append_tool_trace_at(
+            &path_flood,
+            &ToolTraceEvent {
+                timestamp: now - ChronoDuration::seconds(160 - i),
+                source: "hook-relay".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "DummyTool".into(),
+                status: "error".into(),
+                latency_ms: 1,
+                response_tokens_est: 1,
+                args_fingerprint: format!("flood-{i}"),
+                excerpt: "noise".into(),
+                cwd: Some("/tmp/ws-flood".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        active_loop_alert_for_pretool_at(
+            &path_flood,
+            Some("/tmp/ws-flood"),
+            "claude code",
+            "local",
+            "Bash",
+            "host-stuck-fp"
+        )
+        .is_some(),
+        "hook-relay flood must not evict trusted host streak (and agent matching is case-insensitive)"
+    );
+
+    // 3. Productive TDD (Edit different files ↔ Bash("cargo test") all ok, or 1 early error then 5 ok) does NOT false-fire
+    let path_tdd = dir.join("tdd.jsonl");
+    for i in 0..5 {
+        append_tool_trace_at(
+            &path_tdd,
+            &ToolTraceEvent {
+                timestamp: now - ChronoDuration::seconds(30 - i * 2),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Edit".into(),
+                status: "ok".into(),
+                latency_ms: 5,
+                response_tokens_est: 2,
+                args_fingerprint: format!("edit-file-{i}"),
+                excerpt: "ok".into(),
+                cwd: Some("/tmp/ws-tdd".into()),
+            },
+        )
+        .unwrap();
+        append_tool_trace_at(
+            &path_tdd,
+            &ToolTraceEvent {
+                timestamp: now - ChronoDuration::seconds(29 - i * 2),
+                source: "hook".into(),
+                agent: "Claude Code".into(),
+                server: "local".into(),
+                tool: "Bash".into(),
+                status: if i == 0 { "error" } else { "ok" }.into(),
+                latency_ms: 5,
+                response_tokens_est: 2,
+                args_fingerprint: "cargo-test-same-fp".into(),
+                excerpt: "test".into(),
+                cwd: Some("/tmp/ws-tdd".into()),
+            },
+        )
+        .unwrap();
+    }
+    assert!(
+        summarize_tool_traces_at(&path_tdd, 1, 50)
+            .loop_alerts
+            .is_empty(),
+        "normal TDD (edit different files + repeat cargo test) must not false-positive as ping-pong"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

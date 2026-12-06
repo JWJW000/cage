@@ -67,8 +67,8 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
     let mut partitions: HashMap<(String, String), Vec<&ToolTraceEvent>> = HashMap::new();
     for ev in recent {
         let key = (
-            ev.cwd.clone().unwrap_or_default(),
-            ev.agent.clone(),
+            ev.cwd.as_deref().map(str::trim).unwrap_or("").to_string(),
+            ev.agent.trim().to_ascii_lowercase(),
         );
         partitions.entry(key).or_default().push(ev);
     }
@@ -97,10 +97,16 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                 continue;
             }
             if ev.status == "error" || ev.status == "blocked" {
-                *exact_streaks
-                    .entry((ev.server.clone(), ev.tool.clone(), ev.args_fingerprint.clone()))
-                    .or_insert(0) += 1;
-                *tool_streaks.entry(tk).or_insert(0) += 1;
+                let is_relay = ev.source == "hook-relay";
+                if !is_relay || !ev.args_fingerprint.trim().is_empty() {
+                    *exact_streaks
+                        .entry((ev.server.clone(), ev.tool.clone(), ev.args_fingerprint.clone()))
+                        .or_insert(0) += 1;
+                }
+                // Only trusted host/gateway events contribute to wildcard tool-wide failure streaks.
+                if !is_relay {
+                    *tool_streaks.entry(tk).or_insert(0) += 1;
+                }
             } else if ev.source != "hook-relay" {
                 // Only host-observed recoveries (or explicit operator reset barriers) may clear
                 // an error/blocked streak; untrusted sandbox-relayed `"ok"` events cannot defeat CAGE-LOOP-BREAK.
@@ -159,9 +165,16 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
             }
         }
 
-        // 2. Rapid A-B-A-B-A-B ping-pong oscillation (requires errors OR repeated identical args >= 8 turns
-        // so normal productive `Read ↔ Edit` across different files never false-fires!)
-        let chrono_recent: Vec<&ToolTraceEvent> = part.iter().rev().copied().collect();
+        // 2. Rapid A-B-A-B-A-B ping-pong oscillation evaluated exclusively on trusted host/gateway events.
+        // Error-driven branch requires >= 2 errors with at least one in the trailing pair (prevents false
+        // alerts after recovery); zero-error branch requires BOTH sides to repeat the same args >= 3 times
+        // so normal TDD (`Edit(different_files) ↔ Bash("cargo test")`) never false-fires.
+        let chrono_recent: Vec<&ToolTraceEvent> = part
+            .iter()
+            .rev()
+            .copied()
+            .filter(|ev| ev.source != "hook-relay")
+            .collect();
         if chrono_recent.len() >= 6 {
             let tail = &chrono_recent[chrono_recent.len().saturating_sub(14)..];
             if tail.len() >= 6 {
@@ -169,28 +182,36 @@ pub fn detect_loop_alerts(events_newest_first: &[ToolTraceEvent], window_secs: i
                 let b = (&tail[tail.len() - 1].server, &tail[tail.len() - 1].tool);
                 let mut run_len = 0usize;
                 let mut run_errors = 0usize;
-                let mut fp_counts: HashMap<(&str, &str, &str), usize> = HashMap::new();
+                let mut fp_counts_a: HashMap<&str, usize> = HashMap::new();
+                let mut fp_counts_b: HashMap<&str, usize> = HashMap::new();
                 if a != b {
                     for idx in (0..tail.len()).rev() {
                         let ev = tail[idx];
                         let cur = (&ev.server, &ev.tool);
-                        let expected = if (tail.len() - 1 - idx) & 1 == 0 { b } else { a };
+                        let is_b = (tail.len() - 1 - idx) & 1 == 0;
+                        let expected = if is_b { b } else { a };
                         if cur == expected {
                             run_len += 1;
                             if ev.status == "error" || ev.status == "blocked" {
                                 run_errors += 1;
                             }
-                            *fp_counts
-                                .entry((ev.server.as_str(), ev.tool.as_str(), ev.args_fingerprint.as_str()))
-                                .or_insert(0) += 1;
+                            if is_b {
+                                *fp_counts_b.entry(ev.args_fingerprint.as_str()).or_insert(0) += 1;
+                            } else {
+                                *fp_counts_a.entry(ev.args_fingerprint.as_str()).or_insert(0) += 1;
+                            }
                         } else {
                             break;
                         }
                     }
                 }
-                let max_same_fp = fp_counts.values().copied().max().unwrap_or(0);
-                let is_true_oscillation =
-                    (run_len >= 6 && run_errors >= 1) || (run_len >= 8 && max_same_fp >= 3);
+                let last_two_has_error = tail[tail.len() - 2..]
+                    .iter()
+                    .any(|e| e.status == "error" || e.status == "blocked");
+                let max_fp_a = fp_counts_a.values().copied().max().unwrap_or(0);
+                let max_fp_b = fp_counts_b.values().copied().max().unwrap_or(0);
+                let is_true_oscillation = (run_len >= 6 && run_errors >= 2 && last_two_has_error)
+                    || (run_len >= 8 && max_fp_a >= 3 && max_fp_b >= 3);
                 if is_true_oscillation
                     && seen_pp.insert((a.0.clone(), a.1.clone(), b.0.clone(), b.1.clone()))
                 {
@@ -269,24 +290,9 @@ pub fn active_loop_alert_for_pretool_at(
     if scoped.is_empty() {
         return None;
     }
-    // Untrusted `hook-relay` events may only trigger exact-args loop breaks, never wildcard
-    // empty-fingerprint tool-wide lockouts.
-    let only_hook_relay_for_tool = scoped
-        .iter()
-        .filter(|e| {
-            e.server.eq_ignore_ascii_case(&clean_srv)
-                && e.tool == clean_tool
-                && (e.status == "error" || e.status == "blocked")
-        })
-        .all(|e| e.source == "hook-relay");
-
     detect_loop_alerts(&scoped, 300).into_iter().find(|a| {
         if a.kind == "repeated_failure" {
-            let fp_matches = if a.args_fingerprint.is_empty() {
-                !only_hook_relay_for_tool
-            } else {
-                a.args_fingerprint == args_fp
-            };
+            let fp_matches = a.args_fingerprint.is_empty() || a.args_fingerprint == args_fp;
             a.server.eq_ignore_ascii_case(&clean_srv) && a.tool == clean_tool && fp_matches
         } else if a.kind == "ping_pong_cycle" {
             ping_pong_matches(a, &clean_srv, &clean_tool)

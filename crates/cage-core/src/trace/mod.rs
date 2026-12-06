@@ -6,9 +6,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-pub(super) const MAX_TRACE_LINES: usize = 2000;
 pub(super) const KEEP_TRACE_LINES: usize = 1000;
 pub(super) const ROTATE_CHECK_BYTES: u64 = 1024 * 1024;
+pub(super) const ROTATE_TRIGGER_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const KEEP_BYTE_BUDGET: usize = 512 * 1024;
 pub(super) const MAX_SUMMARY_READ_BYTES: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_TRACE_HOURS: u32 = 24 * 365 * 10;
 

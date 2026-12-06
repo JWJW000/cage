@@ -787,3 +787,68 @@ fn phase21_suggested_path_fix_uses_token_boundaries() {
         "must not corrupt longer path prefix `src/app/v2/index.ts`"
     );
 }
+
+#[test]
+fn phase22_memory_fix_redacts_original_line_and_blocks_symlink_lock_and_backup_dirs() {
+    let secret = ["sk-ant-", "api03-", "Phase22MemFixOrigLineSecret123456"].concat();
+    let orig = format!("- Never hardcode {secret}");
+
+    let analysis = llm_promote::parse_fact_analysis_json(
+        "f1",
+        orig.clone(),
+        "en".into(),
+        r#"{"zh_translation":"不要硬编码凭据","analysis":"含密钥","verdict":"incorrect","recommended_action":"rewrite","recommended_direction":"移除密钥"}"#,
+        "test/model".into(),
+        10,
+    )
+    .unwrap();
+    assert!(
+        !analysis.original_line.contains("Phase22MemFixOrigLineSecret123456"),
+        "analysis.original_line must be redacted: {}",
+        analysis.original_line
+    );
+
+    let draft = llm_promote::parse_rewrite_draft_json(
+        "f1",
+        orig,
+        r#"{"reason":"脱敏","replacement_line":"- Use env vars for secrets","zh_preview":"使用环境变量"}"#,
+        "test/model".into(),
+        10,
+    )
+    .unwrap();
+    assert!(
+        !draft.original_line.contains("Phase22MemFixOrigLineSecret123456"),
+        "draft.original_line must be redacted: {}",
+        draft.original_line
+    );
+
+    #[cfg(unix)]
+    {
+        let base = std::env::temp_dir().join(format!("cage_mfix_p22_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let sym_parent = base.join("sym_parent");
+        std::os::unix::fs::symlink(&outside, &sym_parent).unwrap();
+
+        let lock_err = with_state_file_lock(&sym_parent.join("history.json"), || Ok(()));
+        assert!(
+            matches!(lock_err, Err(CageError::SafetyBlocked(_))),
+            "with_state_file_lock must reject symlinked parent dir, got: {lock_err:?}"
+        );
+
+        let bak_err = undo::create_file_backup_from_content(
+            &sym_parent.join("sub"),
+            &base.join("CLAUDE.md"),
+            0,
+            Some("body"),
+        );
+        assert!(
+            matches!(bak_err, Err(CageError::SafetyBlocked(_))),
+            "create_file_backup_from_content must reject symlinked bak_dir, got: {bak_err:?}"
+        );
+        assert!(!outside.join("sub").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

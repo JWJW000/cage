@@ -17,17 +17,30 @@ struct AttentionFileLock {
     file: File,
 }
 
+fn reject_non_regular_or_symlink(path: &Path, label: &str) -> Result<()> {
+    reject_symlink_path(path, label)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(CageError::SafetyBlocked(format!(
+                "拒绝访问符号链接或非常规{label}：{}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 impl AttentionFileLock {
     fn acquire(path: &Path, exclusive: bool) -> Result<Self> {
         ensure_private_parent_dir(path)?;
-        reject_symlink_path(path, "事件日志")?;
+        reject_non_regular_or_symlink(path, "事件日志")?;
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("attention-events.jsonl");
         let lock_path = path.with_file_name(format!("{file_name}.lock"));
-        reject_symlink_path(&lock_path, "锁文件")?;
+        reject_non_regular_or_symlink(&lock_path, "锁文件")?;
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = OpenOptions::new()
             .create(true)
@@ -35,7 +48,7 @@ impl AttentionFileLock {
             .write(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&lock_path)?;
         if !file.metadata()?.is_file() {
             return Err(CageError::SafetyBlocked(format!(
@@ -96,7 +109,7 @@ pub fn append_attention_event(event: &AttentionEvent) -> Result<()> {
 pub fn append_attention_event_at(path: &Path, event: &AttentionEvent) -> Result<()> {
     ensure_private_parent_dir(path)?;
     let _lock = AttentionFileLock::acquire(path, true)?;
-    reject_symlink_path(path, "事件日志")?;
+    reject_non_regular_or_symlink(path, "事件日志")?;
 
     let mut sanitized = event.clone();
     let clean_agent = sanitize_single_line_field(&sanitized.agent, 64);
@@ -123,7 +136,8 @@ pub fn append_attention_event_at(path: &Path, event: &AttentionEvent) -> Result<
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        opts.mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = opts.open(path)?;
     if !file.metadata()?.is_file() {

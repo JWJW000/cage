@@ -229,9 +229,20 @@ pub fn kill_port(port: u16, dry_run: bool, force: bool) -> Result<KillResult> {
         "SIGTERM".to_string()
     };
 
+    let remaining: Vec<u32> = entries
+        .iter()
+        .map(|e| e.pid)
+        .filter(|pid| !terminated.contains(pid))
+        .collect();
+
     let msg = if terminated.is_empty() {
         format!(
             "Sent SIGTERM to port {port}, process is still shutting down (re-run with --force to SIGKILL)."
+        )
+    } else if !remaining.is_empty() {
+        format!(
+            "Partially freed port {port}: terminated PID(s) {:?} via {signal_used}, but PID(s) {:?} are still running (re-run with --force to SIGKILL).",
+            terminated, remaining
         )
     } else {
         format!(

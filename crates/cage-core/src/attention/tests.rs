@@ -401,3 +401,44 @@ fn phase8_attention_enforces_0600_symlink_refusal_whitespace_hint_redaction_and_
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn phase22_attention_rejects_fifo_event_and_lock_files_without_blocking() {
+    use std::ffi::CString;
+    let dir = std::env::temp_dir().join(format!("cage-attn-p22-fifo-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let ev = AttentionEvent {
+        id: next_attention_id(),
+        timestamp: Utc::now(),
+        agent: "Claude".into(),
+        event_type: AttentionKind::ApprovalWait,
+        project: "fifo".into(),
+        cwd: None,
+        message: "hello".into(),
+        acknowledged: false,
+    };
+
+    let fifo_log = dir.join("events.jsonl");
+    let c_log = CString::new(fifo_log.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_log.as_ptr(), 0o600) }, 0);
+    let err1 = append_attention_event_at(&fifo_log, &ev).unwrap_err();
+    assert!(
+        matches!(err1, crate::CageError::SafetyBlocked(_)),
+        "FIFO event log must be rejected immediately, got: {err1:?}"
+    );
+
+    let real_log = dir.join("real.jsonl");
+    let fifo_lock = dir.join("real.jsonl.lock");
+    let c_lock = CString::new(fifo_lock.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_lock.as_ptr(), 0o600) }, 0);
+    let err2 = append_attention_event_at(&real_log, &ev).unwrap_err();
+    assert!(
+        matches!(err2, crate::CageError::SafetyBlocked(_)),
+        "FIFO lock file must be rejected immediately, got: {err2:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

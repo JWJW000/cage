@@ -136,7 +136,7 @@ pub(crate) fn create_file_backup_from_content(
     seq: usize,
     pre_raw: Option<&str>,
 ) -> Result<MemoryUndoFileRecord> {
-    fs::create_dir_all(bak_dir)?;
+    crate::system::ensure_non_symlink_parent_dirs(&bak_dir.join(".dir_guard"))?;
     let Some(pre_raw) = pre_raw else {
         return Ok(MemoryUndoFileRecord {
             target_path: target.display().to_string(),
@@ -187,8 +187,9 @@ pub(crate) fn rollback_staged_writes_and_cleanup(
     for prev in written.iter().rev() {
         let pt = PathBuf::from(&prev.target_path);
         let restored = if prev.existed_before {
-            fs::read_to_string(&prev.backup_path)
+            read_confined_text_capped(Path::new(&prev.backup_path), 4 * 1024 * 1024)
                 .ok()
+                .flatten()
                 .is_some_and(|orig| atomic_write_text(&pt, &orig).is_ok())
         } else {
             !pt.exists() || fs::remove_file(&pt).is_ok()
@@ -321,11 +322,16 @@ pub(crate) fn undo_memory_edit_checked_in(
         let pre_snapshots =
             validate_undo_entry_targets(bak_dir, &bak_dir_canon, &entry, force, true)?;
 
-        let mut restored_files = Vec::new();
-        let mut rollback_log: Vec<(PathBuf, Option<String>)> = Vec::new();
+        let mut pre_reads: Vec<(PathBuf, Option<String>)> = Vec::with_capacity(entry.files.len());
         for rec in &entry.files {
             let target = PathBuf::from(&rec.target_path);
-            let prior_content = read_confined_text_capped(&target, 4 * 1024 * 1024).ok().flatten();
+            let prior_content = read_confined_text_capped(&target, 4 * 1024 * 1024)?;
+            pre_reads.push((target, prior_content));
+        }
+
+        let mut restored_files = Vec::new();
+        let mut rollback_log: Vec<(PathBuf, Option<String>)> = Vec::new();
+        for (rec, (target, prior_content)) in entry.files.iter().zip(pre_reads) {
             let step_res: Result<()> = (|| {
                 if rec.existed_before {
                     let bak = PathBuf::from(&rec.backup_path);

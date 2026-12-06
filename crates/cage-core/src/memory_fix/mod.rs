@@ -550,14 +550,6 @@ pub(crate) fn with_state_file_lock<T, F: FnOnce() -> Result<T>>(
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(parent) = target_file.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
     let lock_name = format!(
         ".{}.lock",
         target_file
@@ -569,39 +561,8 @@ pub(crate) fn with_state_file_lock<T, F: FnOnce() -> Result<T>>(
         .parent()
         .map(|p| p.join(&lock_name))
         .unwrap_or_else(|| PathBuf::from(&lock_name));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        use std::os::unix::io::AsRawFd;
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&lock_path)?;
-        loop {
-            let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(CageError::Io(err));
-        }
-        let res = f();
-        let _ = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN) };
-        res
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = lock_path;
-        f()
-    }
+    let _lock = crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?;
+    f()
 }
 
 pub(crate) fn sha256_text(text: &str) -> String {

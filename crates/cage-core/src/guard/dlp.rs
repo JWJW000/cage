@@ -285,7 +285,40 @@ pub(super) fn is_placeholder_or_benign(token: &str, require_complexity: bool) ->
     is_placeholder_or_benign_min(token, require_complexity, 8)
 }
 
-fn is_placeholder_or_benign_min(token: &str, require_complexity: bool, min_len: usize) -> bool {
+fn looks_like_unix_path(s: &str) -> bool {
+    if !s.starts_with('/') || s.contains('+') || s.contains('=') {
+        return false;
+    }
+    if s.matches('/').count() >= 2 {
+        return true;
+    }
+    matches!(
+        s.split('/').nth(1),
+        Some(
+            "tmp"
+                | "var"
+                | "etc"
+                | "usr"
+                | "opt"
+                | "bin"
+                | "dev"
+                | "home"
+                | "Users"
+                | "private"
+                | "System"
+                | "Library"
+                | "Applications"
+                | "Volumes"
+        )
+    )
+}
+
+fn is_placeholder_or_benign_min_with_opts(
+    token: &str,
+    require_complexity: bool,
+    min_len: usize,
+    treat_leading_slash_as_path: bool,
+) -> bool {
     let trimmed = token.trim();
     if trimmed.len() < min_len {
         return true;
@@ -318,7 +351,7 @@ fn is_placeholder_or_benign_min(token: &str, require_complexity: bool, min_len: 
     {
         return true;
     }
-    if trimmed.starts_with('/')
+    if (treat_leading_slash_as_path && looks_like_unix_path(trimmed))
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with("~/")
@@ -398,20 +431,24 @@ fn is_placeholder_or_benign_min(token: &str, require_complexity: bool, min_len: 
     false
 }
 
+fn is_placeholder_or_benign_min(token: &str, require_complexity: bool, min_len: usize) -> bool {
+    is_placeholder_or_benign_min_with_opts(token, require_complexity, min_len, true)
+}
+
 const DLP_PATTERNS: [&str; 17] = [
-    r"(?:^|[^A-Za-z0-9])(sk-ant-(?:api\d{2}-|admin\d{2}-|sid\d{2}-)?[A-Za-z0-9_-]{16,})\b",
-    r"(?:^|[^A-Za-z0-9])(sk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|or-v\d+-[0-9a-fA-F]{24,}))\b",
-    r"(?:^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{20,})\b",
+    r"(?:^|[^A-Za-z0-9])(sk-ant-(?:api\d{2}-|admin\d{2}-|sid\d{2}-)?[A-Za-z0-9_-]{16,})(?:$|[^A-Za-z0-9_-])",
+    r"(?:^|[^A-Za-z0-9])(sk-(?:(?:proj|svcacct)-[A-Za-z0-9_-]{20,}|or-v\d+-[0-9a-fA-F]{24,}))(?:$|[^A-Za-z0-9_-])",
+    r"(?:^|[^A-Za-z0-9])(sk-[A-Za-z0-9_-]{20,})(?:$|[^A-Za-z0-9_-])",
     r"(?:(?:ghp|gho|ghu|ghs)_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,})\b",
-    r"(?:^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_-]{20,})\b",
+    r"(?:^|[^A-Za-z0-9])(glpat-[A-Za-z0-9_-]{20,})(?:$|[^A-Za-z0-9_-])",
     r"(?:^|[^A-Za-z0-9])(npm_[A-Za-z0-9_]{30,})\b",
     r"(?:^|[^A-Za-z0-9])((?:AKIA|ASIA)[0-9A-Z]{16})(?:$|[^A-Za-z0-9])",
-    r"(?:^|[^A-Za-z0-9])(AIza[0-9A-Za-z_-]{35})\b",
-    r"(?:^|[^A-Za-z0-9])(xox[bpas]-[0-9A-Za-z-]{10,})\b",
+    r"(?:^|[^A-Za-z0-9])(AIza[0-9A-Za-z_-]{35})(?:$|[^A-Za-z0-9_-])",
+    r"(?:^|[^A-Za-z0-9])(xox[bpas]-[0-9A-Za-z-]{10,})(?:$|[^A-Za-z0-9_-])",
     r"(?:^|[^A-Za-z0-9])((?:sk|rk)_live_[0-9A-Za-z_]{16,})\b",
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----", // cage-allow-secret
     r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----(?:(?:\\r\\n|\\n|\\r|\r?\n|\s)+(?:Proc-Type:\s*[^\r\n]+|DEK-Info:\s*[^\r\n]+|[A-Za-z0-9+/=]{16,}))*", // cage-allow-secret
-    r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b",
+    r"(?:^|[^A-Za-z0-9])(eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})(?:$|[^A-Za-z0-9_-])",
     r#"(?i)\bAuthorization\b(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?\s*(?:Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{16,})(?:\\?["'])?"#,
     r#"(?i)\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps)://[^:\s/@"']*:([^@\s"']{4,})@"#,
     r#"(?i)\b(?:PGPASSWORD|MYSQL_PWD|DB_PASSWORD)\s*=\s*(?:\\?["'])?([^\s"';,}{)\]&()\[\\$]{6,})(?:\\?["'])?"#,
@@ -672,8 +709,9 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
         for caps in dlp_regex(13).captures_iter(text) {
             if let Some(m) = caps.get(1) {
                 let tok = m.as_str();
-                let flagged = !is_placeholder_or_benign(tok, true)
-                    || (!is_placeholder_or_benign(tok, false) && is_high_entropy_alpha_token(tok));
+                let flagged = !is_placeholder_or_benign_min_with_opts(tok, true, 8, false)
+                    || (!is_placeholder_or_benign_min_with_opts(tok, false, 8, false)
+                        && is_high_entropy_alpha_token(tok));
                 if flagged {
                     push_hit("CAGE-012", "Bearer Token", m.start(), m.end(), tok);
                 }
@@ -758,9 +796,22 @@ pub fn scan_secret_dlp_hits(text: &str) -> Vec<DlpMatch> {
                     let prev_start = prev.start;
                     let prev_end = prev.end;
                     out.pop();
-                    hit.start = hit.start.min(prev_start);
-                    hit.end = hit.end.max(prev_end);
+                    let new_start = hit.start.min(prev_start);
+                    let new_end = hit.end.max(prev_end);
+                    if new_start != hit.start || new_end != hit.end {
+                        hit.start = new_start;
+                        hit.end = new_end;
+                        if hit.label != "PEM Private Key" {
+                            hit.masked_preview = mask_secret_preview(&text[hit.start..hit.end]);
+                        }
+                    }
                     continue;
+                }
+                if hit.end > prev.end {
+                    prev.end = hit.end;
+                    if prev.label != "PEM Private Key" {
+                        prev.masked_preview = mask_secret_preview(&text[prev.start..prev.end]);
+                    }
                 }
                 suppressed = true;
             }

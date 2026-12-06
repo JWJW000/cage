@@ -444,15 +444,9 @@ pub(super) fn check_target_repo_protected_write(
 pub(super) const MCP_SERVER_KEYS: &[&str] =
     &["server", "server_name", "mcp_server", "mcpServer", "serverName"];
 
-pub(super) fn extract_mcp_server_and_tool(
-    tool_name: &str,
-    payload: &Value,
-    input: &Value,
-) -> (Option<String>, Option<String>) {
-    // 1. Unwrap `cage-gateway` (`call_tool` / `describe_tool`) so repo MCP allowlists & ACLs
-    // apply to the real upstream server + tool rather than blindly allowing `cage-gateway`.
+fn is_gateway_mcp_tool(tool_name: &str, payload: &Value) -> bool {
     let tool_lower = tool_name.to_ascii_lowercase();
-    let is_gateway_tool = tool_lower.starts_with("mcp__cage-gateway__")
+    tool_lower.starts_with("mcp__cage-gateway__")
         || tool_lower.starts_with("mcp__cage_gateway__")
         || tool_lower.starts_with("mcp_cage-gateway_")
         || tool_lower.starts_with("mcp_cage_gateway_")
@@ -460,7 +454,22 @@ pub(super) fn extract_mcp_server_and_tool(
             .get("server")
             .or_else(|| payload.get("server_name"))
             .and_then(|v| v.as_str())
-            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "cage-gateway" | "cage_gateway"));
+            .is_some_and(|s| {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "cage-gateway" | "cage_gateway"
+                )
+            })
+}
+
+pub(super) fn extract_mcp_server_and_tool(
+    tool_name: &str,
+    payload: &Value,
+    input: &Value,
+) -> (Option<String>, Option<String>) {
+    // 1. Unwrap `cage-gateway` (`call_tool` / `describe_tool`) so repo MCP allowlists & ACLs
+    // apply to the real upstream server + tool rather than blindly allowing `cage-gateway`.
+    let is_gateway_tool = is_gateway_mcp_tool(tool_name, payload);
     if is_gateway_tool {
         let nested_args = input.get("arguments").unwrap_or(input);
         let upstream_srv = input
@@ -543,6 +552,11 @@ pub(super) fn mcp_server_tool_candidates(
     input: &serde_json::Value,
 ) -> Vec<(String, Option<String>)> {
     let (primary_srv, primary_tool) = extract_mcp_server_and_tool(tool_name, payload, input);
+    if is_gateway_mcp_tool(tool_name, payload) {
+        if let Some(s) = primary_srv {
+            return vec![(s, primary_tool)];
+        }
+    }
     if !tool_name.starts_with("mcp__") {
         if let Some(rest) = tool_name.strip_prefix("mcp_") {
             // Explicit payload server key takes precedence; otherwise enumerate every `_` split

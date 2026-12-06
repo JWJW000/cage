@@ -74,7 +74,7 @@ pub(super) fn cached_budget_spend_snapshot_full(cfg: &CageConfig) -> (f64, f64, 
     if let Some(cache_path) = budget_cache_path() {
         if let Some(raw) = crate::system::read_file_capped_nofollow(&cache_path, 64 * 1024) {
             if let Ok(snap) = serde_json::from_str::<BudgetCacheSnapshot>(&raw) {
-                let age = (now_secs - snap.updated_at_secs).abs();
+                let age = now_secs.abs_diff(snap.updated_at_secs);
                 // Stale-while-revalidate: serve cache up to 180s old in <1ms so PreToolUse hooks
                 // stay fast while bounding budget-breaker drift (Desktop 30s ticker & config writes refresh it).
                 if age < 180 {
@@ -149,13 +149,17 @@ pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Opt
         if !line.contains("\"usage\"")
             && !line.contains("token_count")
             && !line.contains("turn_context")
+            && !line.contains("session_meta")
         {
             continue;
         }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if v.get("type").and_then(|s| s.as_str()) == Some("turn_context") {
+        if matches!(
+            v.get("type").and_then(|s| s.as_str()),
+            Some("turn_context" | "session_meta")
+        ) {
             if let Some(m) = v
                 .get("payload")
                 .and_then(|p| p.get("model"))
@@ -194,7 +198,7 @@ pub(super) fn estimate_transcript_cost_usd(path: &Path, cfg: &CageConfig) -> Opt
                         }
                     + cw as f64 * rates.cache_write)
                     / 1_000_000.0;
-                if let Some(id) = msg.get("id").and_then(|s| s.as_str()) {
+                if let Some(id) = msg.get("id").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) {
                     let entry = claude_msg_costs.entry(id.to_string()).or_insert(0.0);
                     if msg_cost > *entry {
                         *entry = msg_cost;

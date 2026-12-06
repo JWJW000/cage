@@ -181,7 +181,7 @@ pub(super) fn evaluate_file_tool_with_dlp(
         return (path_verdict, truncate_excerpt(path, 120));
     }
 
-    let is_write_tool = !matches!(tool_name, "Read" | "read_file");
+    let is_write_tool = !matches!(tool_name, "Read" | "read" | "read_file");
     if is_write_tool {
         if let Some(pv) = check_target_repo_protected_write(path, cwd, cfg, repo_policy) {
             return (pv, truncate_excerpt(path, 120));
@@ -190,7 +190,7 @@ pub(super) fn evaluate_file_tool_with_dlp(
 
     let mut texts: Vec<&str> = Vec::new();
     match tool_name {
-        "Write" | "write_file" | "create_file" | "write_to_file" => {
+        "Write" | "write" | "write_file" | "create_file" | "write_to_file" => {
             if let Some(c) = input
                 .get("content")
                 .or_else(|| input.get("CodeContent"))
@@ -209,7 +209,7 @@ pub(super) fn evaluate_file_tool_with_dlp(
                 texts.push(n);
             }
         }
-        "Edit" | "edit_file" | "replace" | "replace_file_content" => {
+        "Edit" | "edit" | "edit_file" | "replace" | "replace_file_content" => {
             if let Some(n) = input
                 .get("new_string")
                 .or_else(|| input.get("new_text"))

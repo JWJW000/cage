@@ -319,9 +319,7 @@ pub fn install_cage_cli_to_path_in(
     if let Ok(meta) = target.symlink_metadata() {
         let is_replaceable_symlink = meta.file_type().is_symlink()
             && (fs::canonicalize(&target).is_err() || looks_like_cage_binary(&target));
-        if is_replaceable_symlink || (meta.is_file() && looks_like_cage_binary(&target)) {
-            fs::remove_file(&target)?;
-        } else {
+        if !(is_replaceable_symlink || (meta.is_file() && looks_like_cage_binary(&target))) {
             return Err(CageError::SafetyBlocked(format!(
                 "目标路径已存在非 Cage 文件或外部链接 · 请先备份或移除 {}",
                 target.display()
@@ -331,7 +329,21 @@ pub fn install_cage_cli_to_path_in(
 
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(source, &target)?;
+        static SYMLINK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stamp = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let seq = SYMLINK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_link = chosen_dir.join(format!(
+            ".cage.link.tmp.{}.{}.{}",
+            std::process::id(),
+            stamp,
+            seq
+        ));
+        let _ = fs::remove_file(&tmp_link);
+        std::os::unix::fs::symlink(source, &tmp_link)?;
+        if let Err(e) = fs::rename(&tmp_link, &target) {
+            let _ = fs::remove_file(&tmp_link);
+            return Err(CageError::Io(e));
+        }
     }
     #[cfg(not(unix))]
     {
@@ -471,28 +483,67 @@ pub(super) fn hook_event_needs_upgrade(agent_id: &str, event_key: &str, existing
     false
 }
 
+fn parse_leading_shell_word(trimmed: &str) -> Option<(String, &str)> {
+    let mut chars = trimmed.char_indices().peekable();
+    let mut word = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut end_idx = trimmed.len();
+    while let Some((idx, ch)) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                word.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some((_, next_ch)) = chars.next() {
+                    word.push(next_ch);
+                } else {
+                    return None;
+                }
+            } else {
+                word.push(ch);
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            end_idx = idx;
+            break;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                if let Some((_, next_ch)) = chars.next() {
+                    word.push(next_ch);
+                } else {
+                    return None;
+                }
+            }
+            other => word.push(other),
+        }
+    }
+    if in_single || in_double || word.is_empty() {
+        return None;
+    }
+    Some((word, trimmed[end_idx..].trim_start()))
+}
+
 pub(super) fn is_cage_hook_command(cmd: &str) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let (exe_raw, rest) = if let Some(after_q) = trimmed.strip_prefix('\'') {
-        let Some((exe, tail)) = after_q.split_once('\'') else {
-            return false;
-        };
-        (exe, tail.trim_start())
-    } else if let Some(after_q) = trimmed.strip_prefix('"') {
-        let Some((exe, tail)) = after_q.split_once('"') else {
-            return false;
-        };
-        (exe, tail.trim_start())
-    } else {
-        match trimmed.split_once(char::is_whitespace) {
-            Some((exe, tail)) => (exe, tail.trim_start()),
-            None => return false,
-        }
+    let Some((exe_raw, rest)) = parse_leading_shell_word(trimmed) else {
+        return false;
     };
-    let exe_base = std::path::Path::new(exe_raw)
+    let exe_base = std::path::Path::new(&exe_raw)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
@@ -797,6 +848,15 @@ pub(crate) fn install_agent_hook_in(
     };
 
     let spec = build_agent_hook_spec(agent_id, home, &hook_command)?;
+    let _hook_lock = if !dry_run {
+        let lock_path = home
+            .join(".config")
+            .join("cage")
+            .join(format!(".hooks-{agent_id}.lock"));
+        Some(crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?)
+    } else {
+        None
+    };
     let display_path = spec.path.display().to_string();
     crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
     if let Ok(meta) = fs::symlink_metadata(&spec.path) {
@@ -953,6 +1013,15 @@ pub(crate) fn uninstall_agent_hook_in(
     dry_run: bool,
 ) -> Result<HookInstallResult> {
     let spec = build_agent_hook_spec(agent_id, home, "cage guard hook")?;
+    let _hook_lock = if !dry_run {
+        let lock_path = home
+            .join(".config")
+            .join("cage")
+            .join(format!(".hooks-{agent_id}.lock"));
+        Some(crate::system::AdvisoryFileLock::acquire_exclusive(&lock_path)?)
+    } else {
+        None
+    };
     let display_path = spec.path.display().to_string();
     crate::system::ensure_non_symlink_parent_dirs(&spec.path)?;
     match fs::symlink_metadata(&spec.path) {
@@ -1114,19 +1183,29 @@ pub(super) fn ensure_codex_hooks_feature_enabled(config_path: &PathBuf) -> Resul
     let candidate_body = if let Some(f_idx) = feat_idx {
         let mut replaced = false;
         let mut insert_at = f_idx + 1;
+        let mut ml_basic = false;
+        let mut ml_literal = false;
         for (i, line) in lines.iter_mut().enumerate().skip(f_idx + 1) {
-            let t = strip_toml_inline_comment(line);
-            if is_toml_section_header(line) {
-                insert_at = i;
-                break;
-            }
-            if let Some(rest) = t.strip_prefix("codex_hooks") {
-                let rest_trimmed = rest.trim_start();
-                if rest_trimmed.starts_with('=') {
-                    *line = "codex_hooks = true".to_string();
-                    replaced = true;
+            if !ml_basic && !ml_literal {
+                let t = strip_toml_inline_comment(line);
+                if is_toml_section_header(line) {
+                    insert_at = i;
                     break;
                 }
+                if let Some(rest) = t.strip_prefix("codex_hooks") {
+                    let rest_trimmed = rest.trim_start();
+                    if rest_trimmed.starts_with('=') {
+                        *line = "codex_hooks = true".to_string();
+                        replaced = true;
+                        break;
+                    }
+                }
+            }
+            if !ml_literal && line.matches("\"\"\"").count() % 2 == 1 {
+                ml_basic = !ml_basic;
+            }
+            if !ml_basic && line.matches("'''").count() % 2 == 1 {
+                ml_literal = !ml_literal;
             }
             insert_at = i + 1;
         }
@@ -1143,9 +1222,16 @@ pub(super) fn ensure_codex_hooks_feature_enabled(config_path: &PathBuf) -> Resul
         format!("{}\n", lines.join("\n"))
     };
 
-    // Validate the line-patched TOML; if an inline `features = { ... }` table caused a duplicate-table
-    // conflict, fall back to a structured `toml::Value` update so Codex config.toml is never corrupted.
-    let final_body = if toml::from_str::<toml::Value>(&candidate_body).is_ok() {
+    let candidate_enables_codex_hooks = toml::from_str::<toml::Value>(&candidate_body)
+        .ok()
+        .and_then(|v| {
+            v.get("features")
+                .and_then(|f| f.get("codex_hooks"))
+                .and_then(|b| b.as_bool())
+        })
+        == Some(true);
+
+    let final_body = if candidate_enables_codex_hooks {
         candidate_body
     } else if let Ok(mut doc) = toml::from_str::<toml::Value>(&existing) {
         let root_tbl = doc

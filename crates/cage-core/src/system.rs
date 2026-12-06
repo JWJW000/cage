@@ -73,7 +73,7 @@ pub(crate) fn verify_no_symlink_ancestors(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
+pub fn ensure_non_symlink_parent_dirs(path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
@@ -1696,6 +1696,61 @@ pub fn confined_non_symlink_under(
         return None;
     }
     Some(canon_target)
+}
+
+pub(crate) struct AdvisoryFileLock {
+    #[cfg(unix)]
+    _file: fs::File,
+}
+
+impl AdvisoryFileLock {
+    pub(crate) fn acquire_exclusive(lock_path: &Path) -> Result<Self> {
+        ensure_non_symlink_parent_dirs(lock_path)?;
+        if let Ok(meta) = fs::symlink_metadata(lock_path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(CageError::SafetyBlocked(format!(
+                    "拒绝使用符号链接或非常规锁文件：{}",
+                    lock_path.display()
+                )));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let mut opts = fs::OpenOptions::new();
+            opts.create(true)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW);
+            let file = opts.open(lock_path)?;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(CageError::Io(err));
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {})
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for AdvisoryFileLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
 }
 
 /// Verify SQLite WAL/SHM/journal sidecar files alongside `db_path` are non-symlink regular files

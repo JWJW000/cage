@@ -344,13 +344,14 @@ fn attach_optional_query(path: String, query: Option<&str>) -> String {
 }
 
 pub fn resolve_chat_endpoint(provider: &LlmProviderConfig, model_id: &str) -> String {
+    let model = model_id.trim();
     let ov = provider.endpoint_override.trim();
     if !ov.is_empty() {
-        return ov.replace("{model}", model_id);
+        return ov.replace("{model}", model);
     }
     let raw = provider.base_url.trim();
     if let Some(exact) = raw.strip_suffix('#') {
-        return exact.trim().replace("{model}", model_id);
+        return exact.trim().replace("{model}", model);
     }
     let (base, query_opt) = split_url_path_and_query(raw);
     if base.is_empty() {
@@ -377,7 +378,7 @@ pub fn resolve_chat_endpoint(provider: &LlmProviderConfig, model_id: &str) -> St
             }
         }
         "gemini" => {
-            let m = if model_id.is_empty() { "{model}" } else { model_id };
+            let m = if model.is_empty() { "{model}" } else { model };
             if base.ends_with(":generateContent") {
                 base.to_string()
             } else if base.ends_with("/v1beta") || base.ends_with("/v1") {
@@ -395,6 +396,11 @@ pub fn resolve_chat_endpoint(provider: &LlmProviderConfig, model_id: &str) -> St
                 format!("{base}/v1/chat/completions")
             }
         }
+    };
+    let resolved = if !model.is_empty() && resolved.contains("{model}") {
+        resolved.replace("{model}", model)
+    } else {
+        resolved
     };
     attach_optional_query(resolved, query_opt)
 }
@@ -592,14 +598,40 @@ pub fn mask_api_key(raw: &str) -> String {
     mask_secret_literal(t)
 }
 
-fn is_ipv4_loopback(host: &str) -> bool {
-    let parts: Vec<&str> = host.split('.').collect();
-    if !(2..=4).contains(&parts.len()) || parts[0] != "127" {
-        return false;
+fn parse_c_ipv4_part(part: &str) -> Option<u32> {
+    if part.is_empty() {
+        return None;
     }
-    parts
-        .iter()
-        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) && p.parse::<u32>().is_ok())
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return None;
+        }
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    if part.len() > 1 && part.starts_with('0') {
+        return u32::from_str_radix(part, 8).ok();
+    }
+    part.parse::<u32>().ok()
+}
+
+fn parse_inet_aton_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let parts: Vec<&str> = host.split('.').collect();
+    if !(1..=4).contains(&parts.len()) {
+        return None;
+    }
+    let vals: Option<Vec<u32>> = parts.iter().map(|p| parse_c_ipv4_part(p)).collect();
+    let v = vals?;
+    match v.as_slice() {
+        [a] => Some(std::net::Ipv4Addr::from(*a)),
+        [a, b] if *a <= 0xff && *b <= 0x00ff_ffff => Some(std::net::Ipv4Addr::from((*a << 24) | *b)),
+        [a, b, c] if *a <= 0xff && *b <= 0xff && *c <= 0xffff => {
+            Some(std::net::Ipv4Addr::from((*a << 24) | (*b << 16) | *c))
+        }
+        [a, b, c, d] if *a <= 0xff && *b <= 0xff && *c <= 0xff && *d <= 0xff => {
+            Some(std::net::Ipv4Addr::new(*a as u8, *b as u8, *c as u8, *d as u8))
+        }
+        _ => None,
+    }
 }
 
 pub fn is_local_endpoint(url: &str) -> bool {
@@ -608,10 +640,17 @@ pub fn is_local_endpoint(url: &str) -> bool {
         .trim_end_matches('.')
         .trim_start_matches('[')
         .trim_end_matches(']');
-    if trimmed == "localhost" || trimmed == "0.0.0.0" || is_ipv4_loopback(trimmed) {
+    if trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed == "0.0.0.0"
+    {
         return true;
     }
-    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+    if let Some(v4) = parse_inet_aton_ipv4(trimmed) {
+        return v4.is_loopback() || v4.is_unspecified();
+    }
+    let ip_part = trimmed.split('%').next().unwrap_or(trimmed);
+    if let Ok(ip) = ip_part.parse::<std::net::IpAddr>() {
         return match ip {
             std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
             std::net::IpAddr::V6(v6) => {

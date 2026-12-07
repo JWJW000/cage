@@ -21,13 +21,14 @@ const CODE_EXTS: &[&str] = &[
 ];
 
 pub(super) fn is_parsable_source_file(rel: &str) -> bool {
-    let lc = rel.to_ascii_lowercase();
-    let Some(ext) = rel.rsplit('.').next() else {
+    let fname = rel.rsplit('/').next().unwrap_or(rel);
+    let Some((stem, ext)) = fname.rsplit_once('.') else {
         return false;
     };
-    if !CODE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
+    if stem.is_empty() || !CODE_EXTS.contains(&ext.to_ascii_lowercase().as_str()) {
         return false;
     }
+    let lc = rel.to_ascii_lowercase();
     if lc.ends_with(".d.ts")
         || lc.ends_with(".min.js")
         || lc.ends_with(".pb.go")

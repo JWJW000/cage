@@ -177,6 +177,20 @@ pub fn distill_project_memory_with_llm(project_path: &str) -> Result<ProjectMemo
                 .map(|a| {
                     a.iter()
                         .filter_map(|x| x.as_str())
+                        .map(str::trim)
+                        .filter(|p| {
+                            !p.is_empty()
+                                && !p.contains(['\0', '\r', '\n'])
+                                && !Path::new(p).is_absolute()
+                                && !Path::new(p).components().any(|c| {
+                                    matches!(
+                                        c,
+                                        std::path::Component::ParentDir
+                                            | std::path::Component::RootDir
+                                            | std::path::Component::Prefix(_)
+                                    )
+                                })
+                        })
                         .map(|p| PathCheck {
                             path: crate::guard::redact_secrets_in_text(p),
                             exists: true,

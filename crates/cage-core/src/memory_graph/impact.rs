@@ -433,11 +433,16 @@ pub(crate) fn collect_git_changed_files(
         }
         let xy = &line[..2];
         let raw_path = line[3..].trim();
-        let (old_path, path) = if let Some((lhs, rhs)) = raw_path.split_once(" -> ") {
-            (
-                Some(lhs.trim_matches('"').to_string()),
-                rhs.trim_matches('"').to_string(),
-            )
+        let is_rename_or_copy = xy.contains('R') || xy.contains('C');
+        let (old_path, path) = if is_rename_or_copy {
+            if let Some((lhs, rhs)) = raw_path.split_once(" -> ") {
+                (
+                    Some(lhs.trim_matches('"').to_string()),
+                    rhs.trim_matches('"').to_string(),
+                )
+            } else {
+                (None, raw_path.trim_matches('"').to_string())
+            }
         } else {
             (None, raw_path.trim_matches('"').to_string())
         };

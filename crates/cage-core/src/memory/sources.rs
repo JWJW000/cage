@@ -898,6 +898,24 @@ pub(super) fn read_markdown_doc(
     })
 }
 
+fn is_safe_git_ignore_query_path(raw: &str) -> bool {
+    if raw.is_empty() || raw.contains(['\0', '\r', '\n']) {
+        return false;
+    }
+    let p = Path::new(raw);
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
 pub(super) fn batch_check_gitignored(root: &Path, paths: &[String]) -> HashSet<String> {
     let mut ignored = HashSet::new();
     if paths.is_empty() {
@@ -907,6 +925,9 @@ pub(super) fn batch_check_gitignored(root: &Path, paths: &[String]) -> HashSet<S
     let mut seen_q: HashSet<String> = HashSet::new();
     for p in paths {
         let norm = p.strip_prefix("./").unwrap_or(p);
+        if !is_safe_git_ignore_query_path(norm) {
+            continue;
+        }
         if seen_q.insert(norm.to_string()) {
             query_lines.push(norm.to_string());
         }
@@ -914,6 +935,9 @@ pub(super) fn batch_check_gitignored(root: &Path, paths: &[String]) -> HashSet<S
         if !no_slash.is_empty() && seen_q.insert(no_slash.to_string()) {
             query_lines.push(no_slash.to_string());
         }
+    }
+    if query_lines.is_empty() {
+        return ignored;
     }
     let mut child = match crate::system::safe_git_cmd(root)
         .args(["check-ignore", "--stdin", "--no-index"])

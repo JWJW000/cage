@@ -817,3 +817,33 @@ fn phase28_verify_redacts_secrets_and_pem_before_truncation() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase28_batch_check_gitignored_skips_out_of_repo_paths() {
+    let base = std::env::temp_dir().join(format!("cage_mem_p28_ign_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let st = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&base)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    fs::write(base.join(".gitignore"), "dist/\n*.gen.rs\n").unwrap();
+
+    let ignored = sources::batch_check_gitignored(
+        &base,
+        &[
+            "../outside.txt".into(),
+            "/etc/hosts".into(),
+            "dist/bundle.js".into(),
+            "src/out.gen.rs".into(),
+        ],
+    );
+    assert!(
+        ignored.contains("dist/bundle.js") && ignored.contains("src/out.gen.rs"),
+        "out-of-repo paths must not abort git check-ignore for remaining valid paths: {:?}",
+        ignored
+    );
+    let _ = fs::remove_dir_all(&base);
+}

@@ -584,3 +584,46 @@ fn phase26_import_case_insensitive_id_and_control_char_guard() {
         "control characters in provider name must be flagged by validate_import_entry"
     );
 }
+
+#[test]
+fn phase28_local_endpoint_loopback_forms_preset_domain_matching_and_model_interpolation() {
+    for local in [
+        "http://ollama.localhost:11434/v1",
+        "http://0:11434/v1",
+        "http://0177.0.0.1:11434/v1",
+        "http://0x7f000001:11434/v1",
+        "http://2130706433:11434/v1",
+        "http://[::1%25lo0]:11434/v1",
+    ] {
+        assert!(
+            is_local_endpoint(local),
+            "alternate loopback endpoint must be detected as local: {local}"
+        );
+    }
+    assert!(!is_local_endpoint("https://api.openai.com/v1"));
+
+    assert_eq!(import::infer_preset_from_url("https://notopenai.com/v1"), "custom");
+    assert_eq!(import::infer_preset_from_url("https://buzz.ai/v1"), "custom");
+    assert_eq!(import::infer_preset_from_url("https://relay.example.com/v1/org11434"), "custom");
+    assert_eq!(import::infer_preset_from_url("http://127.0.0.1:11434/v1"), "ollama");
+    assert_eq!(import::infer_preset_from_url("https://api.openai.com/v1"), "openai");
+
+    let azure = LlmProviderConfig {
+        protocol: "openai_chat".into(),
+        base_url: "https://myres.openai.azure.com/openai/deployments/{model}/chat/completions?api-version=2024-06-01".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_chat_endpoint(&azure, " gpt-4o "),
+        "https://myres.openai.azure.com/openai/deployments/gpt-4o/chat/completions?api-version=2024-06-01"
+    );
+    let gem = LlmProviderConfig {
+        protocol: "gemini".into(),
+        base_url: "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_chat_endpoint(&gem, "gemini-2.5-pro"),
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent"
+    );
+}

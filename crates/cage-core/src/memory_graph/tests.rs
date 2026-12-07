@@ -617,3 +617,34 @@ use std::collections::HashSet;
         assert_eq!(parsed["cmd"].as_str(), Some("bash -c 'echo {a,} [1,]'"));
         assert_eq!(parsed["list"].as_array().unwrap().len(), 2);
     }
+
+    #[test]
+    fn phase28_parsable_source_requires_dot_extension_and_status_preserves_arrow_filenames() {
+        for bad in ["go", "ts", "py", "rs", "src/go", ".rs"] {
+            assert!(
+                !extract::is_parsable_source_file(bad),
+                "extensionless path or dotfile {bad:?} must not match CODE_EXTS"
+            );
+        }
+        assert!(extract::is_parsable_source_file("src/main.rs"));
+
+        let root = std::env::temp_dir().join(format!("cage_graph_p28_arrow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("docs")).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(root.join("a -> b.md"), "# Arrow filename\n").unwrap();
+        let (_, changed) = impact::collect_git_changed_files(&root, None, false).unwrap();
+        assert!(
+            changed
+                .iter()
+                .any(|(_, path, old_path)| path == "a -> b.md" && old_path.is_none()),
+            "untracked filename containing ' -> ' must not be split as rename: {:?}",
+            changed
+        );
+        let _ = fs::remove_dir_all(&root);
+    }

@@ -384,33 +384,45 @@ pub(super) fn slugify(s: &str) -> String {
 }
 
 
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    h == domain || h.ends_with(&format!(".{domain}"))
+}
+
 pub(super) fn infer_preset_from_url(base_url: &str) -> String {
     let h = host_of(base_url);
-    if h.contains("deepseek.com") {
+    let local_port = if super::is_local_endpoint(base_url) {
+        super::canonical_url_origin(base_url).map(|(_, _, port)| port)
+    } else {
+        None
+    };
+    if host_matches_domain(&h, "deepseek.com") {
         "deepseek"
-    } else if h.contains("bigmodel.cn") || h.contains("z.ai") {
+    } else if host_matches_domain(&h, "bigmodel.cn") || host_matches_domain(&h, "z.ai") {
         "zhipu"
-    } else if h.contains("dashscope.aliyuncs.com") {
+    } else if host_matches_domain(&h, "dashscope.aliyuncs.com") {
         "qwen"
-    } else if h.contains("moonshot.cn") || h.contains("moonshot.ai") {
+    } else if host_matches_domain(&h, "moonshot.cn") || host_matches_domain(&h, "moonshot.ai") {
         "moonshot"
-    } else if h.contains("siliconflow") {
+    } else if host_matches_domain(&h, "siliconflow.cn")
+        || host_matches_domain(&h, "siliconflow.com")
+    {
         "siliconflow"
-    } else if h.contains("volces.com") {
+    } else if host_matches_domain(&h, "volces.com") {
         "volcengine"
-    } else if h.contains("anthropic.com") {
+    } else if host_matches_domain(&h, "anthropic.com") {
         "anthropic"
-    } else if h.contains("openai.com") {
+    } else if host_matches_domain(&h, "openai.com") {
         "openai"
-    } else if h.contains("generativelanguage.googleapis.com") {
+    } else if host_matches_domain(&h, "generativelanguage.googleapis.com") {
         "gemini"
-    } else if h.contains("openrouter.ai") {
+    } else if host_matches_domain(&h, "openrouter.ai") {
         "openrouter"
-    } else if h.contains("api.x.ai") {
+    } else if host_matches_domain(&h, "x.ai") {
         "xai"
-    } else if base_url.contains("11434") {
+    } else if local_port == Some(11434) {
         "ollama"
-    } else if base_url.contains("1234") {
+    } else if local_port == Some(1234) {
         "lmstudio"
     } else {
         "custom"

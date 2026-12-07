@@ -381,6 +381,7 @@ pub(super) struct AppState {
     pub(super) attention_ack_tx: AttentionAckTx,
     pub(super) attention_ack_rx: AttentionAckRx,
     pub(super) ack_in_flight: Option<String>,
+    pub(super) kill_in_flight: Option<u32>,
     pub(super) checkpoint_creating: bool,
     pub(super) checkpoint_mutating: bool,
     pub(super) recently_resolved_approvals: std::collections::HashMap<String, Instant>,
@@ -457,6 +458,7 @@ impl AppState {
             attention_ack_tx,
             attention_ack_rx,
             ack_in_flight: None,
+            kill_in_flight: None,
             checkpoint_creating: false,
             checkpoint_mutating: false,
             recently_resolved_approvals: std::collections::HashMap::new(),
@@ -665,11 +667,11 @@ impl AppState {
                     self.checkpoints = fast.checkpoints;
                     if let Some(ports) = fast.ports {
                         self.snapshot.dev_port_count = ports.iter().filter(|p| p.is_dev).count();
+                        let mut seen_pids = std::collections::HashSet::new();
                         self.snapshot.total_dev_memory_bytes = ports
                             .iter()
-                            .filter(|p| p.is_dev)
-                            .map(|p| p.memory_bytes)
-                            .sum();
+                            .filter(|p| p.is_dev && seen_pids.insert(p.pid))
+                            .fold(0u64, |acc, p| acc.saturating_add(p.memory_bytes));
                         self.snapshot.ports = ports;
                     }
                     self.fast_refresh_rx = None;
@@ -732,18 +734,34 @@ impl AppState {
         changed
     }
 
+    fn invalidate_inflight_refreshes(&mut self) {
+        self.fast_refresh_rx = None;
+        if self.refreshing {
+            self.pending_refresh_dirty = true;
+        }
+    }
+
     pub(super) fn spawn_kill_managed_pid(&mut self, pid: u32) {
+        if let Some(active) = self.kill_in_flight {
+            self.toast = format!("Stop operation already in progress for PID {active}.");
+            return;
+        }
+        self.kill_in_flight = Some(pid);
         self.toast = format!("Stopping PID {pid}...");
-        let tx = self.kill_action_tx.clone();
-        std::thread::spawn(move || {
-            let res = cage_core::system::safe_kill_managed_pid(pid).map_err(|e| e.to_string());
-            let _ = tx.send(res);
-        });
+        if let Err(err) = spawn_guarded_worker(
+            self.kill_action_tx.clone(),
+            || Err("kill worker panicked".into()),
+            move || cage_core::system::safe_kill_managed_pid(pid).map_err(|e| e.to_string()),
+        ) {
+            self.kill_in_flight = None;
+            self.toast = format!("Kill worker spawn failed: {err}");
+        }
     }
 
     pub(super) fn poll_kill_action_rx(&mut self) -> bool {
         let mut changed = false;
         while let Ok(res) = self.kill_action_rx.try_recv() {
+            self.kill_in_flight = None;
             match res {
                 Ok(msg) => {
                     self.toast = msg;
@@ -766,6 +784,7 @@ impl AppState {
                     self.checkpoint_creating = false;
                     self.toast = toast;
                     if let Some(list) = checkpoints {
+                        self.invalidate_inflight_refreshes();
                         self.checkpoints = list;
                         self.clamp_selections();
                     }
@@ -807,6 +826,7 @@ impl AppState {
                     self.checkpoint_mutating = false;
                     self.toast = toast;
                     if let Some(list) = checkpoints {
+                        self.invalidate_inflight_refreshes();
                         self.checkpoints = list;
                         self.clamp_selections();
                     }
@@ -822,6 +842,7 @@ impl AppState {
             self.toast = "Attention acknowledgement already in progress.".into();
             return;
         }
+        self.invalidate_inflight_refreshes();
         self.ack_in_flight = Some(event_id.clone());
         let tx = self.attention_ack_tx.clone();
         self.toast = format!("Acknowledging attention event {event_id}...");
@@ -853,6 +874,7 @@ impl AppState {
             }
             match res {
                 Ok(true) => {
+                    self.invalidate_inflight_refreshes();
                     if let Some(events) = refreshed {
                         self.attention_events = events;
                     }
@@ -948,8 +970,9 @@ impl AppState {
             self.toast = "No Git workspace in current directory.".into();
             return;
         };
-        self.checkpoint_creating = true;
         let dir = cwd.display().to_string();
+        self.checkpoint_creating = true;
+        self.invalidate_inflight_refreshes();
         self.toast = "Creating shadow checkpoint...".into();
         if let Err(err) = spawn_guarded_worker(
             self.ckpt_action_tx.clone(),
@@ -1035,8 +1058,9 @@ impl AppState {
             self.toast = "No repository directory available.".into();
             return;
         };
-        self.checkpoint_mutating = true;
         let dir = cwd.display().to_string();
+        self.checkpoint_mutating = true;
+        self.invalidate_inflight_refreshes();
         self.toast = format!("Restoring checkpoint {}...", ckpt.id);
         if let Err(err) = spawn_guarded_worker(
             self.ckpt_action_tx.clone(),
@@ -1077,8 +1101,9 @@ impl AppState {
             self.toast = "No repository directory available.".into();
             return;
         };
-        self.checkpoint_mutating = true;
         let dir = cwd.display().to_string();
+        self.checkpoint_mutating = true;
+        self.invalidate_inflight_refreshes();
         self.toast = format!("Pruning checkpoints keeping newest {keep}...");
         if let Err(err) = spawn_guarded_worker(
             self.ckpt_action_tx.clone(),

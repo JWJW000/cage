@@ -841,3 +841,66 @@ fn phase22_tui_checkpoint_mutating_prevents_concurrent_restore_prune_and_create(
     assert!(app.poll_ckpt_action_rx());
     assert!(!app.checkpoint_mutating);
 }
+
+#[test]
+fn phase24_tui_fast_refresh_dedups_port_ram_invalidates_races_and_guards_kill() {
+    let mut app = AppState::from_parts(Some(std::env::temp_dir()), empty_collected_state());
+
+    // 1. Multi-port PID must not double-count RAM during fast refresh.
+    let (ftx, frx) = std::sync::mpsc::channel();
+    app.fast_refresh_rx = Some(frx);
+    let make_port = |port: u16, pid: u32, mem: u64| cage_core::ports::PortEntry {
+        port,
+        address: "127.0.0.1".into(),
+        pid,
+        process_name: "node".into(),
+        command: "node dev".into(),
+        cwd: Some("/tmp/demo".into()),
+        memory_bytes: mem,
+        cpu_percent: 0.0,
+        git_repo: None,
+        is_dev: true,
+        framework: "Vite".into(),
+    };
+    ftx.send(FastCollectedState {
+        sessions: empty_collected_state().sessions,
+        attention_events: Vec::new(),
+        pending_approvals: Vec::new(),
+        orphans: Vec::new(),
+        tool_trace: empty_collected_state().tool_trace,
+        checkpoints: Vec::new(),
+        ports: Some(vec![
+            make_port(5173, 9999, 100 * 1024 * 1024),
+            make_port(5174, 9999, 100 * 1024 * 1024),
+            make_port(3000, 8888, 50 * 1024 * 1024),
+        ]),
+    })
+    .unwrap();
+    assert!(app.poll_refresh_rx());
+    assert_eq!(app.snapshot.dev_port_count, 3);
+    assert_eq!(app.snapshot.total_dev_memory_bytes, 150 * 1024 * 1024);
+
+    // 2. Checkpoint mutation completion invalidates stale fast_refresh_rx and marks pending_refresh_dirty.
+    let (_ftx2, frx2) = std::sync::mpsc::channel();
+    app.fast_refresh_rx = Some(frx2);
+    app.refreshing = true;
+    app.pending_refresh_dirty = false;
+    app.ckpt_action_tx
+        .send(CheckpointActionResult::Created {
+            toast: "created".into(),
+            checkpoints: Some(Vec::new()),
+        })
+        .unwrap();
+    assert!(app.poll_ckpt_action_rx());
+    assert!(app.fast_refresh_rx.is_none());
+    assert!(app.pending_refresh_dirty);
+
+    // 3. Concurrent kill guard prevents double spawns and clears when worker replies.
+    app.kill_in_flight = Some(4242);
+    app.spawn_kill_managed_pid(9999);
+    assert_eq!(app.kill_in_flight, Some(4242));
+    assert!(app.toast.contains("already in progress"));
+    app.kill_action_tx.send(Err("aborted".into())).unwrap();
+    assert!(app.poll_kill_action_rx());
+    assert!(app.kill_in_flight.is_none());
+}

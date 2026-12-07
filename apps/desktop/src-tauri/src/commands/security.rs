@@ -103,7 +103,7 @@ pub(crate) async fn set_mcp_enabled(
     enabled: bool,
     dry_run: bool,
 ) -> Result<McpActionResult, String> {
-    spawn_blocking_res("切换 MCP 异常", move || {
+    spawn_blocking_invalidating_doctor("切换 MCP 异常", !dry_run, move || {
         toggle_mcp_server(&source_id, &name, enabled, dry_run)
     })
     .await
@@ -115,7 +115,7 @@ pub(crate) async fn sync_mcp(
     to_id: String,
     dry_run: bool,
 ) -> Result<McpSyncResult, String> {
-    spawn_blocking_res("同步 MCP 异常", move || {
+    spawn_blocking_invalidating_doctor("同步 MCP 异常", !dry_run, move || {
         sync_mcp_servers(&from_id, &to_id, dry_run)
     })
     .await
@@ -132,7 +132,7 @@ pub(crate) async fn uninstall_mcp(
     name: String,
     dry_run: bool,
 ) -> Result<McpUninstallResult, String> {
-    spawn_blocking_res("卸载 MCP 异常", move || {
+    spawn_blocking_invalidating_doctor("卸载 MCP 异常", !dry_run, move || {
         uninstall_mcp_server(&source_id, &name, dry_run)
     })
     .await
@@ -165,7 +165,7 @@ pub(crate) async fn uninstall_agent(
     remove_config: bool,
     dry_run: bool,
 ) -> Result<AgentUninstallResult, String> {
-    spawn_blocking_res("执行卸载线程异常", move || {
+    spawn_blocking_invalidating_doctor("执行卸载线程异常", !dry_run, move || {
         core_uninstall_agent(&agent_id, remove_config, dry_run)
     })
     .await
@@ -301,7 +301,7 @@ pub(crate) async fn register_cage_mcp(
     agent_id: String,
     dry_run: bool,
 ) -> Result<Vec<McpActionResult>, String> {
-    spawn_blocking_res("注册 Cage MCP 线程异常", move || {
+    spawn_blocking_invalidating_doctor("注册 Cage MCP 线程异常", !dry_run, move || {
         register_cage_mcp_multi(&agent_id, dry_run)
     })
     .await
@@ -628,7 +628,7 @@ pub(crate) async fn run_doctor_cmd(fix: bool) -> Result<DoctorReport, String> {
         if fix {
             cage_core::doctor::run_doctor_with_options(true, approval_online)
         } else {
-            cage_core::doctor::run_doctor_cached(Duration::from_secs(15), approval_online)
+            cage_core::doctor::run_doctor_cached(Duration::ZERO, approval_online)
         }
     })
     .await
@@ -787,9 +787,20 @@ pub(crate) async fn migrate_mcp_gateway_cmd(
 pub(crate) async fn diff_mcp_pin_cmd(
     server_name: String,
     source_id: Option<String>,
+    cwd: Option<String>,
 ) -> Result<cage_core::mcp_security::McpPinDiffReport, String> {
     spawn_blocking_res("对比 MCP 指纹差异线程异常", move || {
-        cage_core::mcp_security::diff_mcp_pin(&server_name, source_id.as_deref())
+        let cwd_pb = cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| PathBuf::from(expand_trimmed_path(s)));
+        cage_core::mcp_security::diff_mcp_pin_with_options(
+            &server_name,
+            source_id.as_deref(),
+            cwd_pb.as_deref(),
+            Duration::from_secs(6),
+        )
     })
     .await
 }

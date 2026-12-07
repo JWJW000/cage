@@ -651,9 +651,19 @@ pub fn unpin_mcp_server_in(
             }
             ks
         } else {
-            let cur_dir_scope = std::env::current_dir()
-                .ok()
+            let cur_dir_pb = std::env::current_dir().ok();
+            let cur_dir_scope = cur_dir_pb
+                .as_ref()
                 .and_then(|c| canonical_scope_opt(Some(&c.display().to_string())));
+            let cur_dir_has_local_mcp = cur_dir_pb.as_ref().is_some_and(|dir| {
+                if norm_src == "project-mcp" {
+                    dir.join(".mcp.json").is_file()
+                } else {
+                    dir.join(".mcp.json").is_file()
+                        || dir.join(".claude/settings.local.json").is_file()
+                        || dir.join(".claude/settings.json").is_file()
+                }
+            });
             let matching_entries: Vec<(String, Option<String>)> = store
                 .pins
                 .iter()
@@ -680,6 +690,10 @@ pub fn unpin_mcp_server_in(
                 .unwrap_or_default();
             if !cur_keys.is_empty() {
                 cur_keys
+            } else if cur_dir_has_local_mcp {
+                // Current directory defines its own project MCP config without a pin for this
+                // server; do not reach across and delete another project's pin.
+                Vec::new()
             } else if distinct_scopes.len() <= 1 {
                 matching_entries.into_iter().map(|(k, _)| k).collect()
             } else {

@@ -12,8 +12,8 @@ use cage_core::sessions::{
     build_resume_command as core_build_resume_command,
     focus_live_session as core_focus_live_session,
     generate_session_handoff as core_generate_session_handoff, scan_live_sessions_cached,
-    terminate_live_session as core_terminate_live_session, LiveSessionsReport, ResumePlan,
-    SessionHandoffReport,
+    terminate_live_session_checked as core_terminate_live_session_checked, LiveSessionsReport,
+    ResumePlan, SessionHandoffReport,
 };
 use cage_core::system::{
     launch_command_in_terminal, resolve_preferred_terminal, TerminalLaunchResult,
@@ -65,9 +65,15 @@ pub(crate) async fn focus_live_session_cmd(
 pub(crate) async fn terminate_live_session_cmd(
     pid: u32,
     force: Option<bool>,
+    expected_start_time: Option<u64>,
 ) -> Result<String, String> {
     spawn_blocking_res("终止会话进程异常", move || {
-        core_terminate_live_session(pid, force.unwrap_or(false), false)
+        core_terminate_live_session_checked(
+            pid,
+            expected_start_time,
+            force.unwrap_or(false),
+            false,
+        )
     })
     .await
 }

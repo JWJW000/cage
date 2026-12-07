@@ -61,11 +61,13 @@ ASSET="cage-${TARGET}.tar.gz"
 if [ "$VERSION" = "latest" ]; then
   LATEST_URL="https://github.com/${REPO}/releases/latest"
   RESOLVED_URL="$(curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --max-redirs 5 --noproxy '*' -fsSL -o /dev/null -w '%{url_effective}' "$LATEST_URL")"
-  case "$RESOLVED_URL" in
-    "https://github.com/${REPO}/releases/tag/"*)
-      RESOLVED_TAG="${RESOLVED_URL#"https://github.com/${REPO}/releases/tag/"}"
+  RESOLVED_URL_LC="$(printf '%s' "$RESOLVED_URL" | tr 'A-Z' 'a-z')"
+  EXPECTED_PREFIX_LC="$(printf 'https://github.com/%s/releases/tag/' "$REPO" | tr 'A-Z' 'a-z')"
+  case "$RESOLVED_URL_LC" in
+    "${EXPECTED_PREFIX_LC}"*)
+      RESOLVED_TAG="${RESOLVED_URL#*/releases/tag/}"
       RESOLVED_TAG="${RESOLVED_TAG%%[?#]*}"
-      if ! printf '%s\n' "$RESOLVED_TAG" | grep -Eq '^v?[0-9A-Za-z._-]+$' || printf '%s\n' "$RESOLVED_TAG" | grep -Fq '..'; then
+      if [ "$RESOLVED_TAG" = "$RESOLVED_URL" ] || ! printf '%s\n' "$RESOLVED_TAG" | grep -Eq '^v?[0-9A-Za-z._-]+$' || printf '%s\n' "$RESOLVED_TAG" | grep -Fq '..'; then
         echo "Invalid resolved release tag: $RESOLVED_TAG" >&2
         exit 1
       fi

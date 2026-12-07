@@ -263,14 +263,31 @@ fn resolve_repo_git_dirs(root: &Path) -> (Vec<(String, PathBuf)>, bool) {
 fn join_git_config_continuations(raw: &str) -> Vec<String> {
     let mut logical = Vec::new();
     let mut current = String::new();
+    let mut in_quotes = false;
     for line in raw.lines() {
         let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let trailing_bs = line_no_cr.bytes().rev().take_while(|&b| b == b'\\').count();
-        if trailing_bs % 2 == 1 {
+        let mut escaped = false;
+        let mut in_comment = false;
+        for ch in line_no_cr.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = !in_quotes;
+            } else if !in_quotes && (ch == '#' || ch == ';') {
+                in_comment = true;
+                break;
+            }
+        }
+        if !in_comment && escaped {
             current.push_str(&line_no_cr[..line_no_cr.len() - 1]);
         } else {
             current.push_str(line_no_cr);
             logical.push(std::mem::take(&mut current));
+            in_quotes = false;
         }
     }
     if !current.is_empty() {
@@ -504,9 +521,13 @@ fn audit_git_config_file(
             || (sec_head == "remote" && matches!(key.as_str(), "uploadpack" | "receivepack"))
             || (matches!(sec_head, "difftool" | "mergetool") && key == "cmd")
             || (sec_head == "credential" && key == "helper")
-            || (sec_head == "diff" && matches!(key.as_str(), "external" | "textconv"))
+            || (sec_head == "diff" && matches!(key.as_str(), "external" | "textconv" | "command"))
             || (sec_head == "merge" && key == "driver")
-            || (sec_head == "gpg" && key == "program")
+            || (sec_head == "gpg" && matches!(key.as_str(), "program" | "defaultkeycommand"))
+            || (sec_head == "sequence" && key == "editor")
+            || (sec_head == "sendemail" && key == "sendmailcmd")
+            || (sec_head == "browser" && key == "cmd")
+            || (sec_head == "web" && key == "browser")
             || (sec_head == "uploadpack" && key == "packobjectshook")
             || (sec_head == "alias" && val.starts_with('!'))
         {
@@ -751,18 +772,56 @@ pub(super) fn audit_repo_git_hooks_and_config(
                         }
                     };
 
+                    let first_line = text
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .trim_start_matches('\u{FEFF}')
+                        .trim_end_matches('\r')
+                        .trim();
+                    let suspicious_shebang: Option<&str> = first_line
+                        .strip_prefix("#!")
+                        .map(str::trim)
+                        .filter(|sb| {
+                            if sb.is_empty() {
+                                return false;
+                            }
+                            let toks: Vec<&str> = sb.split_whitespace().collect();
+                            !matches!(
+                                toks.as_slice(),
+                                ["/bin/sh"]
+                                    | ["/bin/bash"]
+                                    | ["/bin/zsh"]
+                                    | ["/usr/bin/sh"]
+                                    | ["/usr/bin/bash"]
+                                    | ["/usr/bin/zsh"]
+                                    | ["/usr/bin/env", "sh"]
+                                    | ["/usr/bin/env", "bash"]
+                                    | ["/usr/bin/env", "zsh"]
+                            )
+                        });
+                    let shebang_critical = suspicious_shebang.is_some_and(|sb| {
+                        let toks: Vec<&str> = sb.split_whitespace().collect();
+                        toks.len() > 1
+                            || !sb.starts_with('/')
+                            || sb.contains("..")
+                    });
+
                     let remainder = strip_trusted_cage_hook_blocks_in(&text, Some(root));
-                    let executable_lines: Vec<&str> = remainder
+                    let mut executable_lines: Vec<&str> = remainder
                         .lines()
                         .map(str::trim)
                         .filter(|l| !l.is_empty() && !l.starts_with('#'))
                         .collect();
+                    if let Some(sb) = suspicious_shebang {
+                        executable_lines.insert(0, sb);
+                    }
                     if executable_lines.is_empty() && !oversized {
                         continue;
                     }
                     let combined = executable_lines.join("\n");
                     let v = evaluate_command(&combined);
-                    if v.decision == GuardDecision::Block || from_hooks_path {
+                    if v.decision == GuardDecision::Block || from_hooks_path || shebang_critical {
                         findings.push(RepoTrustFinding {
                             id: "TRUST-GITHOOK-01".into(),
                             severity: Severity::Critical,
@@ -771,6 +830,11 @@ pub(super) fn audit_repo_git_hooks_and_config(
                             title: format!("Git Hook `{fname}` 包含高危执行逻辑"),
                             detail: if v.decision == GuardDecision::Block {
                                 v.reason
+                            } else if let Some(sb) = suspicious_shebang.filter(|_| shebang_critical) {
+                                format!(
+                                    "检测到非标准可执行 Shebang `#!{}`，可在无需正文命令的情况下执行任意代码。",
+                                    redact_secrets_in_text(sb)
+                                )
                             } else {
                                 format!(
                                     "core.hooksPath 目录包含自定义可执行钩子（{} 行）。",

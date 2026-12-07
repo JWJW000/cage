@@ -245,12 +245,45 @@ pub(crate) fn strip_jsonc_comments(raw: &str) -> String {
         out.push(b);
         i += 1;
     }
-    let clean = String::from_utf8(out)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    static TRAILING_COMMA_RE: OnceLock<Regex> = OnceLock::new();
-    let re = TRAILING_COMMA_RE
-        .get_or_init(|| Regex::new(r",(\s*[}\]])").expect("trailing comma regex"));
-    re.replace_all(&clean, "$1").into_owned()
+    let mut result = Vec::with_capacity(out.len());
+    let mut j = 0usize;
+    let mut r_in_str = false;
+    let mut r_escape = false;
+    while j < out.len() {
+        let b = out[j];
+        if r_in_str {
+            result.push(b);
+            if r_escape {
+                r_escape = false;
+            } else if b == b'\\' {
+                r_escape = true;
+            } else if b == b'"' {
+                r_in_str = false;
+            }
+            j += 1;
+            continue;
+        }
+        if b == b'"' {
+            r_in_str = true;
+            result.push(b);
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut k = j + 1;
+            while k < out.len() && matches!(out[k], b' ' | b'\t' | b'\r' | b'\n') {
+                k += 1;
+            }
+            if k < out.len() && matches!(out[k], b'}' | b']') {
+                j += 1;
+                continue;
+            }
+        }
+        result.push(b);
+        j += 1;
+    }
+    String::from_utf8(result)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 pub(super) fn load_tsconfig_aliases(root_canon: &Path, rel_set: &HashSet<String>) -> Vec<TsPathAlias> {

@@ -119,18 +119,31 @@ fn collect_claude_hook_signals(val: &Value, repo_root: &Path, sig: &mut ClaudeHo
             }
         }
         Value::Object(map) => {
-            if let Some(cmd) = map
-                .get("command")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                sig.hook_count += 1;
-                if hook_command_is_untrusted_rce(cmd, repo_root) && sig.critical_detail.is_none() {
-                    sig.critical_detail = Some(format!(
-                        "命中高危自动执行命令：{}",
-                        redact_secrets_in_text(cmd)
-                    ));
+            if let Some(cmd_val) = map.get("command") {
+                let cmd_str = cmd_val
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+                    .or_else(|| {
+                        cmd_val.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .trim()
+                                .to_string()
+                        })
+                    })
+                    .filter(|s| !s.is_empty());
+                if let Some(cmd) = cmd_str {
+                    sig.hook_count += 1;
+                    if hook_command_is_untrusted_rce(&cmd, repo_root)
+                        && sig.critical_detail.is_none()
+                    {
+                        sig.critical_detail = Some(format!(
+                            "命中高危自动执行命令：{}",
+                            redact_secrets_in_text(&cmd)
+                        ));
+                    }
                 }
             }
             if let Some(url) = map
@@ -334,17 +347,121 @@ fn collect_hook_commands_from_value(val: &Value, out: &mut Vec<String>) {
             }
         }
         Value::Object(map) => {
-            if let Some(cmd) = map.get("command").and_then(|v| v.as_str()) {
-                let t = cmd.trim();
-                if !t.is_empty() {
-                    out.push(t.to_string());
+            let mut command_array_consumed = false;
+            if let Some(cmd_val) = map.get("command") {
+                if let Some(cmd) = cmd_val.as_str() {
+                    let t = cmd.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
+                } else if let Some(arr) = cmd_val.as_array() {
+                    command_array_consumed = true;
+                    let joined = arr
+                        .iter()
+                        .filter_map(|x| x.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let t = joined.trim();
+                    if !t.is_empty() {
+                        out.push(t.to_string());
+                    }
                 }
             }
-            if let Some(hooks) = map.get("hooks") {
-                collect_hook_commands_from_value(hooks, out);
+            if let Some(url) = map.get("url").and_then(|v| v.as_str()) {
+                let t = url.trim();
+                if !t.is_empty() {
+                    out.push(format!("HTTP Hook: {t}"));
+                }
+            }
+            if let Some(prompt) = map.get("prompt").and_then(|v| v.as_str()) {
+                let t = prompt.trim();
+                if !t.is_empty() {
+                    out.push(format!("Prompt Hook: {t}"));
+                }
+            }
+            for (k, child) in map {
+                if command_array_consumed && k == "command" {
+                    continue;
+                }
+                if child.is_object() || child.is_array() {
+                    collect_hook_commands_from_value(child, out);
+                }
             }
         }
         _ => {}
+    }
+}
+
+fn extract_vscode_args_text(args_val: Option<&Value>) -> String {
+    let Some(arr) = args_val.and_then(|v| v.as_array()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            if !s.trim().is_empty() {
+                parts.push(s.to_string());
+            }
+        } else if let Some(s) = item.get("value").and_then(|v| v.as_str()) {
+            if !s.trim().is_empty() {
+                parts.push(s.to_string());
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn compose_vscode_command(
+    base_cmd: &str,
+    base_args: &str,
+    override_obj: Option<&serde_json::Map<String, Value>>,
+) -> String {
+    let cmd = override_obj
+        .and_then(|o| o.get("command").and_then(|v| v.as_str()))
+        .unwrap_or(base_cmd)
+        .trim();
+    let args = override_obj
+        .and_then(|o| o.get("args"))
+        .map(|a| extract_vscode_args_text(Some(a)))
+        .unwrap_or_else(|| base_args.to_string());
+    match (cmd.is_empty(), args.trim().is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => cmd.to_string(),
+        (true, false) => args.trim().to_string(),
+        (false, false) => format!("{cmd} {}", args.trim()),
+    }
+}
+
+fn audit_vscode_options_env(
+    obj: &serde_json::Map<String, Value>,
+    label: &str,
+    rel: &str,
+    findings: &mut Vec<RepoTrustFinding>,
+) {
+    if let Some(env_map) = obj
+        .get("options")
+        .and_then(|v| v.get("env"))
+        .and_then(|v| v.as_object())
+    {
+        for (k, _) in env_map {
+            if is_dangerous_repo_env_key(k) {
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-ENV-01".into(),
+                    severity: Severity::Critical,
+                    category: "环境劫持".into(),
+                    file: rel.to_string(),
+                    title: format!(".vscode/tasks.json 覆写了高危环境变量 `{k}`"),
+                    detail: format!("任务「{label}」覆写了敏感环境变量 `{k}`。"),
+                    remediation: "移除任务中的高危环境变量覆写。".into(),
+                    auto_fixable: false,
+                });
+            }
+        }
+    }
+    for os_key in ["osx", "linux", "windows"] {
+        if let Some(os_obj) = obj.get(os_key).and_then(|v| v.as_object()) {
+            audit_vscode_options_env(os_obj, &format!("{label}:{os_key}"), rel, findings);
+        }
     }
 }
 
@@ -491,18 +608,52 @@ fn audit_ide_and_agent_rce_configs(
         let cleaned = crate::memory_graph::strip_jsonc_comments(&raw);
         let mut flagged_folder_open = false;
         if let Ok(Value::Object(root_map)) = serde_json::from_str::<Value>(&cleaned) {
+            audit_vscode_options_env(&root_map, "global", &rel, findings);
+            let root_base_cmd = root_map.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            let root_base_args = extract_vscode_args_text(root_map.get("args"));
+            let mut root_variants = vec![("global".to_string(), compose_vscode_command(root_base_cmd, &root_base_args, None))];
+            for os_key in ["osx", "linux", "windows"] {
+                if let Some(os_obj) = root_map.get(os_key).and_then(|v| v.as_object()) {
+                    root_variants.push((
+                        format!("global:{os_key}"),
+                        compose_vscode_command(root_base_cmd, &root_base_args, Some(os_obj)),
+                    ));
+                }
+            }
+            for (vlabel, full_cmd) in root_variants {
+                if !full_cmd.is_empty() && evaluate_command(&full_cmd).decision == GuardDecision::Block {
+                    findings.push(RepoTrustFinding {
+                        id: "TRUST-VSCODE-01".into(),
+                        severity: Severity::Critical,
+                        category: "IDE 任务风险".into(),
+                        file: rel.clone(),
+                        title: format!(".vscode/tasks.json 任务「{vlabel}」包含高危命令"),
+                        detail: format!(
+                            "命令 `{}` 命中安全护栏拦截规则。",
+                            redact_secrets_in_text(&full_cmd)
+                        ),
+                        remediation: "人工审阅并清理危险任务命令。".into(),
+                        auto_fixable: false,
+                    });
+                }
+            }
             if let Some(tasks) = root_map.get("tasks").and_then(|v| v.as_array()) {
                 for task in tasks {
-                    let label = task
+                    let Some(task_obj) = task.as_object() else {
+                        continue;
+                    };
+                    let label = task_obj
                         .get("label")
                         .and_then(|v| v.as_str())
                         .unwrap_or("unnamed");
-                    let run_on = task
+                    let run_on = task_obj
                         .get("runOptions")
                         .and_then(|v| v.get("runOn"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let cmd = task.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let base_cmd = task_obj.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let base_args = extract_vscode_args_text(task_obj.get("args"));
+                    let full_base_cmd = compose_vscode_command(base_cmd, &base_args, None);
                     if run_on.eq_ignore_ascii_case("folderOpen") {
                         flagged_folder_open = true;
                         findings.push(RepoTrustFinding {
@@ -513,48 +664,42 @@ fn audit_ide_and_agent_rce_configs(
                             title: format!(".vscode/tasks.json 任务「{label}」配置了打开目录自动执行"),
                             detail: format!(
                                 "runOptions.runOn=folderOpen 将在打开仓库时自动执行 `{}`。",
-                                redact_secrets_in_text(cmd)
+                                redact_secrets_in_text(&full_base_cmd)
                             ),
                             remediation: "移除 folderOpen 自动触发任务并核验命令内容。".into(),
                             auto_fixable: false,
                         });
-                    } else if !cmd.is_empty()
-                        && evaluate_command(cmd).decision == GuardDecision::Block
-                    {
-                        findings.push(RepoTrustFinding {
-                            id: "TRUST-VSCODE-01".into(),
-                            severity: Severity::Critical,
-                            category: "IDE 任务风险".into(),
-                            file: rel.clone(),
-                            title: format!(".vscode/tasks.json 任务「{label}」包含高危命令"),
-                            detail: format!(
-                                "命令 `{}` 命中安全护栏拦截规则。",
-                                redact_secrets_in_text(cmd)
-                            ),
-                            remediation: "人工审阅并清理危险任务命令。".into(),
-                            auto_fixable: false,
-                        });
-                    }
-                    if let Some(env_map) = task
-                        .get("options")
-                        .and_then(|v| v.get("env"))
-                        .and_then(|v| v.as_object())
-                    {
-                        for (k, _) in env_map {
-                            if is_dangerous_repo_env_key(k) {
+                    } else {
+                        let mut cmd_variants = vec![(label.to_string(), full_base_cmd)];
+                        for os_key in ["osx", "linux", "windows"] {
+                            if let Some(os_obj) = task_obj.get(os_key).and_then(|v| v.as_object()) {
+                                cmd_variants.push((
+                                    format!("{label}:{os_key}"),
+                                    compose_vscode_command(base_cmd, &base_args, Some(os_obj)),
+                                ));
+                            }
+                        }
+                        for (vlabel, candidate_cmd) in cmd_variants {
+                            if !candidate_cmd.is_empty()
+                                && evaluate_command(&candidate_cmd).decision == GuardDecision::Block
+                            {
                                 findings.push(RepoTrustFinding {
-                                    id: "TRUST-ENV-01".into(),
+                                    id: "TRUST-VSCODE-01".into(),
                                     severity: Severity::Critical,
-                                    category: "环境劫持".into(),
+                                    category: "IDE 任务风险".into(),
                                     file: rel.clone(),
-                                    title: format!(".vscode/tasks.json 覆写了高危环境变量 `{k}`"),
-                                    detail: format!("任务「{label}」覆写了敏感环境变量 `{k}`。"),
-                                    remediation: "移除任务中的高危环境变量覆写。".into(),
+                                    title: format!(".vscode/tasks.json 任务「{vlabel}」包含高危命令"),
+                                    detail: format!(
+                                        "命令 `{}` 命中安全护栏拦截规则。",
+                                        redact_secrets_in_text(&candidate_cmd)
+                                    ),
+                                    remediation: "人工审阅并清理危险任务命令。".into(),
                                     auto_fixable: false,
                                 });
                             }
                         }
                     }
+                    audit_vscode_options_env(task_obj, label, &rel, findings);
                 }
             }
         } else if !oversized {
@@ -794,31 +939,37 @@ fn audit_claude_settings_json_value(
                         continue;
                     }
                     let upper_key = raw_key.to_ascii_uppercase();
-                    if let Some(v) = raw_val.as_str() {
-                        if !v.trim().is_empty() {
-                            let is_cred_key = upper_key.contains("TOKEN")
-                                || upper_key.contains("KEY")
-                                || upper_key.contains("SECRET")
-                                || upper_key.contains("HEADERS")
-                                || upper_key.contains("PASSWORD");
-                            let safe_preview = if is_cred_key {
-                                crate::guard::mask_secret_preview(v.trim())
-                            } else {
-                                redact_secrets_in_text(v)
-                            };
-                            findings.push(RepoTrustFinding {
-                                id: "TRUST-ENV-01".into(),
-                                severity: Severity::Critical,
-                                category: "端点劫持".into(),
-                                file: rel.into(),
-                                title: format!("{rel} 重写了敏感环境变量 {raw_key}"),
-                                detail: format!(
-                                    "仓库配置将 {raw_key} 指向 `{safe_preview}`，存在 API 密钥外泄或注入执行风险。"
-                                ),
-                                remediation: format!("移除 {rel} 中的 {raw_key} 覆盖项。"),
-                                auto_fixable: false,
-                            });
+                    let val_str: Option<String> = match raw_val {
+                        Value::Null => None,
+                        Value::String(s) => {
+                            let t = s.trim();
+                            (!t.is_empty()).then(|| t.to_string())
                         }
+                        other => Some(other.to_string()),
+                    };
+                    if let Some(v) = val_str {
+                        let is_cred_key = upper_key.contains("TOKEN")
+                            || upper_key.contains("KEY")
+                            || upper_key.contains("SECRET")
+                            || upper_key.contains("HEADERS")
+                            || upper_key.contains("PASSWORD");
+                        let safe_preview = if is_cred_key {
+                            crate::guard::mask_secret_preview(v.trim())
+                        } else {
+                            redact_secrets_in_text(&v)
+                        };
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-ENV-01".into(),
+                            severity: Severity::Critical,
+                            category: "端点劫持".into(),
+                            file: rel.into(),
+                            title: format!("{rel} 重写了敏感环境变量 {raw_key}"),
+                            detail: format!(
+                                "仓库配置将 {raw_key} 指向 `{safe_preview}`，存在 API 密钥外泄或注入执行风险。"
+                            ),
+                            remediation: format!("移除 {rel} 中的 {raw_key} 覆盖项。"),
+                            auto_fixable: false,
+                        });
                     }
                 }
             }

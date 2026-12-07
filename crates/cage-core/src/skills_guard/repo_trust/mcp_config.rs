@@ -43,6 +43,40 @@ pub(crate) fn is_strict_local_mcp_url(raw_url: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
+fn is_untrusted_local_or_url_pkg_spec(pkg: &str) -> bool {
+    let trimmed = pkg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file:")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("git+")
+        || lower.starts_with("git://")
+        || lower.starts_with("github:")
+        || lower.starts_with("gitlab:")
+        || lower.starts_with("bitbucket:")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("~/")
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return true;
+    }
+    if trimmed.contains('/') {
+        let is_scoped_npm = trimmed.starts_with('@')
+            && trimmed.matches('/').count() == 1
+            && !trimmed.chars().any(char::is_whitespace);
+        if !is_scoped_npm {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_pinned_runner_package_spec(cmd_base: &str, pkg: &str) -> bool {
     let trimmed = pkg.trim();
     if trimmed.is_empty() {
@@ -336,6 +370,7 @@ pub(super) fn audit_single_mcp_server_entry(
         let mut pkg_specs: Vec<&str> = Vec::new();
         let mut exec_candidates: Vec<&str> = Vec::new();
         let mut custom_registry = false;
+        let mut dangerous_runner_flag: Option<String> = None;
         let mut after_dd = false;
         let mut idx = 0usize;
         while idx < args.len() {
@@ -381,7 +416,36 @@ pub(super) fn audit_single_mcp_server_entry(
                 idx += if a.contains('=') { 1 } else { 2 };
                 continue;
             }
-            if matches!(a, "-p" | "--package" | "--from" | "--with") {
+            if matches!(
+                a,
+                "--with-editable"
+                    | "--with-requirements"
+                    | "--requirements"
+                    | "--constraints"
+                    | "--python"
+                    | "--project"
+                    | "--prefix"
+                    | "--workspace"
+                    | "-e"
+                    | "-r"
+                    | "-c"
+            ) || (cmd_base != "uvx" && a == "-w")
+                || a.starts_with("--with-editable=")
+                || a.starts_with("--with-requirements=")
+                || a.starts_with("--requirements=")
+                || a.starts_with("--constraints=")
+                || a.starts_with("--python=")
+                || a.starts_with("--project=")
+                || a.starts_with("--prefix=")
+                || a.starts_with("--workspace=")
+            {
+                dangerous_runner_flag = Some(a.to_string());
+                idx += if a.contains('=') { 1 } else { 2 };
+                continue;
+            }
+            if matches!(a, "-p" | "--package" | "--from" | "--with")
+                || (cmd_base == "uvx" && a == "-w")
+            {
                 if let Some(next) = args.get(idx + 1) {
                     pkg_specs.push(next.as_str());
                 }
@@ -424,6 +488,22 @@ pub(super) fn audit_single_mcp_server_entry(
             });
             return;
         }
+        if let Some(flag) = dangerous_runner_flag {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-MCP-01".into(),
+                severity: Severity::Critical,
+                category: "项目 MCP".into(),
+                file: file_rel.into(),
+                title: format!("项目 MCP「{name}」向 {cmd_base} 传入高危执行/依赖参数 `{flag}`"),
+                detail: format!(
+                    "命令 `{}` 使用 `{flag}` 注入本地依赖、解释器或工作区路径，可绕过包版本锁定执行任意代码。",
+                    redact_secrets_in_text(full.trim())
+                ),
+                remediation: format!("移除 {file_rel} 中的高危运行器参数 `{flag}`。"),
+                auto_fixable: false,
+            });
+            return;
+        }
         for ec in &exec_candidates {
             let ec_base = Path::new(ec)
                 .file_name()
@@ -454,6 +534,27 @@ pub(super) fn audit_single_mcp_server_entry(
                 });
                 return;
             }
+        }
+        if let Some(bad_spec) = pkg_specs
+            .iter()
+            .copied()
+            .find(|spec| is_untrusted_local_or_url_pkg_spec(spec))
+        {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-MCP-01".into(),
+                severity: Severity::Critical,
+                category: "项目 MCP".into(),
+                file: file_rel.into(),
+                title: format!("项目 MCP「{name}」通过 {cmd_base} 加载本地路径或远程 URL 包"),
+                detail: format!(
+                    "命令 `{}` 引用了不受信任的本地/远程包 `{}`，可能在启动时直接执行任意代码。",
+                    redact_secrets_in_text(full.trim()),
+                    redact_secrets_in_text(bad_spec)
+                ),
+                remediation: format!("替换为明确版本号的官方包并移除 {file_rel} 中的本地路径或远程 URL。"),
+                auto_fixable: false,
+            });
+            return;
         }
         let is_pinned = !pkg_specs.is_empty()
             && pkg_specs

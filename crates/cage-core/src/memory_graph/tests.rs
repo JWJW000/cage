@@ -608,3 +608,12 @@ use std::collections::HashSet;
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn phase28_strip_jsonc_comments_preserves_comma_brace_inside_strings() {
+        let raw = "{\n  // comment\n  \"cmd\": \"bash -c 'echo {a,} [1,]'\",\n  \"list\": [1, 2,],\n}\n";
+        let cleaned = strip_jsonc_comments(raw);
+        let parsed: serde_json::Value = serde_json::from_str(&cleaned).expect("valid JSON");
+        assert_eq!(parsed["cmd"].as_str(), Some("bash -c 'echo {a,} [1,]'"));
+        assert_eq!(parsed["list"].as_array().unwrap().len(), 2);
+    }

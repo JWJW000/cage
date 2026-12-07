@@ -65,14 +65,34 @@ fn is_verified_cage_hook_command(trimmed: &str, repo_root: &Path) -> bool {
     ]) {
         return false;
     }
-    let mut parts = trimmed.split_whitespace();
-    let Some(first) = parts.next() else {
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    let Some(first) = parts.first() else {
         return false;
     };
     if !super::git_hooks::is_trusted_cage_install_path(first, Some(repo_root)) {
         return false;
     }
-    matches!(parts.next(), Some("guard" | "hook" | "trace" | "audit"))
+    match parts.as_slice() {
+        [_, "guard", "hook"] | [_, "hook"] => true,
+        [_, "hook", ev] if !ev.starts_with('-') => matches!(
+            ev.to_ascii_lowercase().as_str(),
+            "pretooluse"
+                | "posttooluse"
+                | "posttoolusefailure"
+                | "permissionrequest"
+                | "notification"
+                | "stop"
+                | "subagentstop"
+                | "beforetool"
+                | "aftertool"
+                | "afteragent"
+                | "beforeshellexecution"
+                | "aftershellexecution"
+                | "beforemcpexecution"
+                | "aftermcpexecution"
+        ),
+        _ => false,
+    }
 }
 
 fn hook_command_is_untrusted_rce(cmd: &str, repo_root: &Path) -> bool {
@@ -470,8 +490,8 @@ fn audit_ide_and_agent_rce_configs(
         }
         let cleaned = crate::memory_graph::strip_jsonc_comments(&raw);
         let mut flagged_folder_open = false;
-        if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
-            if let Some(tasks) = val.get("tasks").and_then(|v| v.as_array()) {
+        if let Ok(Value::Object(root_map)) = serde_json::from_str::<Value>(&cleaned) {
+            if let Some(tasks) = root_map.get("tasks").and_then(|v| v.as_array()) {
                 for task in tasks {
                     let label = task
                         .get("label")
@@ -537,6 +557,17 @@ fn audit_ide_and_agent_rce_configs(
                     }
                 }
             }
+        } else if !oversized {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-PARSE-01".into(),
+                severity: Severity::Critical,
+                category: "配置解析失败".into(),
+                file: rel.clone(),
+                title: ".vscode/tasks.json 无法解析为合法 JSON".into(),
+                detail: "任务配置存在语法异常或畸形结构，已按 fail-closed 拦截。".into(),
+                remediation: "人工检查并修复 .vscode/tasks.json。".into(),
+                auto_fixable: false,
+            });
         }
         if !flagged_folder_open && cleaned.to_ascii_lowercase().contains("folderopen") {
             findings.push(RepoTrustFinding {
@@ -553,7 +584,7 @@ fn audit_ide_and_agent_rce_configs(
     }
 
     for (rel, p) in super::resolve_repo_paths_ci(root, ".vscode/settings.json", findings) {
-        let (raw, _) = match read_text_lossy_checked_in_root(&p, root) {
+        let (raw, oversized) = match read_text_lossy_checked_in_root(&p, root) {
             SafeFileRead::NotFound | SafeFileRead::NotRegular => continue,
             SafeFileRead::SymlinkEscape => {
                 *checked_files += 1;
@@ -572,6 +603,18 @@ fn audit_ide_and_agent_rce_configs(
             SafeFileRead::Ok { text, oversized } => (text, oversized),
         };
         *checked_files += 1;
+        if oversized {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-OVERSIZE-01".into(),
+                severity: Severity::Critical,
+                category: "IDE 配置劫持".into(),
+                file: rel.clone(),
+                title: ".vscode/settings.json 体积超过 1 MB 审计上限".into(),
+                detail: "超大配置文件可能用于填充截断规避安全审计。".into(),
+                remediation: "精简并核验 .vscode/settings.json。".into(),
+                auto_fixable: false,
+            });
+        }
         let cleaned = crate::memory_graph::strip_jsonc_comments(&raw);
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&cleaned) {
             for (k, v) in &map {
@@ -601,6 +644,17 @@ fn audit_ide_and_agent_rce_configs(
                     });
                 }
             }
+        } else if !oversized {
+            findings.push(RepoTrustFinding {
+                id: "TRUST-PARSE-01".into(),
+                severity: Severity::Critical,
+                category: "配置解析失败".into(),
+                file: rel,
+                title: ".vscode/settings.json 无法解析为合法 JSON".into(),
+                detail: "配置文件存在语法异常或畸形结构，已按 fail-closed 拦截。".into(),
+                remediation: "人工检查并修复 .vscode/settings.json。".into(),
+                auto_fixable: false,
+            });
         }
     }
 }

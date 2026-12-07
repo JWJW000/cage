@@ -279,6 +279,29 @@ fn join_git_config_continuations(raw: &str) -> Vec<String> {
     logical
 }
 
+fn find_git_section_close(after_open: &str) -> Option<usize> {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in after_open.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == ']' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 fn audit_git_config_file(
     cfg_path: &Path,
     label_prefix: &str,
@@ -351,23 +374,26 @@ fn audit_git_config_file(
             auto_fixable: false,
         });
     }
-    let raw = String::from_utf8_lossy(&buf);
+    let raw_lossy = String::from_utf8_lossy(&buf);
+    let raw = raw_lossy.strip_prefix('\u{FEFF}').unwrap_or(&raw_lossy);
     let mut section = String::new();
-    for line in join_git_config_continuations(&raw) {
+    for line in join_git_config_continuations(raw) {
         let mut rest = line.trim();
         if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
             continue;
         }
-        if let Some(after_open) = rest.strip_prefix('[') {
-            if let Some(close_idx) = after_open.find(']') {
+        let mut unterminated = false;
+        while let Some(after_open) = rest.strip_prefix('[') {
+            if let Some(close_idx) = find_git_section_close(after_open) {
                 section = after_open[..close_idx].trim().to_ascii_lowercase();
                 rest = after_open[close_idx + 1..].trim();
-                if rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
-                    continue;
-                }
             } else {
-                continue;
+                unterminated = true;
+                break;
             }
+        }
+        if unterminated || rest.is_empty() || rest.starts_with('#') || rest.starts_with(';') {
+            continue;
         }
         let Some((k_raw, v_raw)) = rest.split_once('=') else {
             continue;
@@ -539,7 +565,45 @@ pub(super) fn audit_repo_git_hooks_and_config(
             if hp_trimmed.is_empty() || hp_trimmed == "/dev/null" {
                 continue;
             }
-            let hp_path = if Path::new(hp_trimmed).is_absolute() {
+            let hp_path = if hp_trimmed == "~" || hp_trimmed.starts_with("~/") {
+                match dirs::home_dir() {
+                    Some(home) => {
+                        let rest = hp_trimmed.strip_prefix("~/").unwrap_or("");
+                        if rest.is_empty() {
+                            home
+                        } else {
+                            home.join(rest)
+                        }
+                    }
+                    None => {
+                        *checked_files += 1;
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-GITCFG-01".into(),
+                            severity: Severity::Critical,
+                            category: "Git 配置".into(),
+                            file: hp_trimmed.to_string(),
+                            title: "core.hooksPath 指向无法解析的主目录路径".into(),
+                            detail: "无法解析主目录展开路径，已按 fail-closed 拦截。".into(),
+                            remediation: "移除 .git/config 中的外部 core.hooksPath 配置。".into(),
+                            auto_fixable: false,
+                        });
+                        continue;
+                    }
+                }
+            } else if hp_trimmed.starts_with('~') {
+                *checked_files += 1;
+                findings.push(RepoTrustFinding {
+                    id: "TRUST-GITCFG-01".into(),
+                    severity: Severity::Critical,
+                    category: "Git 配置".into(),
+                    file: hp_trimmed.to_string(),
+                    title: "core.hooksPath 指向仓库外部主目录".into(),
+                    detail: "重定向的 Git Hooks 目录指向其他用户主目录，已按 fail-closed 拦截。".into(),
+                    remediation: "移除 .git/config 中的外部 core.hooksPath 配置。".into(),
+                    auto_fixable: false,
+                });
+                continue;
+            } else if Path::new(hp_trimmed).is_absolute() {
                 PathBuf::from(hp_trimmed)
             } else {
                 root.join(hp_trimmed)
@@ -548,6 +612,22 @@ pub(super) fn audit_repo_git_hooks_and_config(
         }
         for (hooks_label, git_hooks_dir, from_hooks_path) in hook_dirs_to_scan {
             let Ok(hooks_dir_meta) = fs::symlink_metadata(&git_hooks_dir) else {
+                if from_hooks_path {
+                    let resolved = crate::system::canonicalize_deepest_existing(&git_hooks_dir);
+                    if !resolved.is_some_and(|p| p.starts_with(root)) {
+                        *checked_files += 1;
+                        findings.push(RepoTrustFinding {
+                            id: "TRUST-GITCFG-01".into(),
+                            severity: Severity::Critical,
+                            category: "Git 配置".into(),
+                            file: hooks_label,
+                            title: "core.hooksPath 指向仓库外部目录".into(),
+                            detail: "重定向的 Git Hooks 目录逃逸出仓库边界，已按 fail-closed 拦截。".into(),
+                            remediation: "移除 .git/config 中的外部 core.hooksPath 配置。".into(),
+                            auto_fixable: false,
+                        });
+                    }
+                }
                 continue;
             };
             if hooks_dir_meta.file_type().is_symlink() {

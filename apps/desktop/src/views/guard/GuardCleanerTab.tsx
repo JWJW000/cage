@@ -189,7 +189,7 @@ export function GuardCleanerTab({
               仅选安全项
             </button>
             <button className="btn ghost sm" onClick={selectAllVisible}>
-              全选{catFilter ? "当前分类" : ""}
+              全选{effectiveCatFilter ? "当前分类" : ""}
             </button>
             <button
               className="btn ghost sm"
@@ -205,13 +205,13 @@ export function GuardCleanerTab({
       <div className="inset-group">
         {visibleCacheItems.length === 0 ? (
           <div className="list-row muted" style={{ justifyContent: "center", padding: 26 }}>
-            {catFilter ? "当前分类下暂无可清理项" : "暂无可清理缓存"}
+            {effectiveCatFilter ? "当前分类下暂无可清理项" : "暂无可清理缓存"}
           </div>
         ) : (
           visibleCacheItems.map((item) => {
             const checked = selectedCacheIds.includes(item.id);
             const info = cacheCategoryLabel(item.category);
-            const highlighted = !catFilter && hoverCat === item.category;
+            const highlighted = !effectiveCatFilter && hoverCat === item.category;
             return (
               <div
                 key={item.id}

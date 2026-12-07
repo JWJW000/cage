@@ -96,15 +96,16 @@ export function SessionReplayDrawer({
                     交接摘要
                   </button>
                 )}
-                {onResumeSession && (
-                  <button
-                    type="button"
-                    className="btn primary sm"
-                    onClick={() => onResumeSession(activeReplay.session_id)}
-                  >
-                    继续会话
-                  </button>
-                )}
+                {onResumeSession &&
+                  ["claude", "codex", "opencode"].includes(activeReplay.agent_id) && (
+                    <button
+                      type="button"
+                      className="btn primary sm"
+                      onClick={() => onResumeSession(activeReplay.session_id)}
+                    >
+                      继续会话
+                    </button>
+                  )}
               </div>
             )}
           </div>

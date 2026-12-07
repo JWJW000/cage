@@ -50,8 +50,8 @@ export function RepoPolicyCard({
   const [showCustomPolicyForm, setShowCustomPolicyForm] = useState(false);
   const [policySandboxDraft, setPolicySandboxDraft] = useState<string>("strict");
   const [policyEnvDraft, setPolicyEnvDraft] = useState<string>("scrub");
-  const [policyProtectedDraft, setPolicyProtectedDraft] = useState<string>("infra/, migrations/");
-  const [policyBlockedCmdDraft, setPolicyBlockedCmdDraft] = useState<string>("terraform destroy, kubectl delete");
+  const [policyProtectedDraft, setPolicyProtectedDraft] = useState<string>("infra/\nmigrations/");
+  const [policyBlockedCmdDraft, setPolicyBlockedCmdDraft] = useState<string>("terraform destroy\nkubectl delete");
   const [policyDailyBudgetDraft, setPolicyDailyBudgetDraft] = useState<string>("");
   const [policyMonthlyBudgetDraft, setPolicyMonthlyBudgetDraft] = useState<string>("");
   const [policyAllowedMcpDraft, setPolicyAllowedMcpDraft] = useState<string>("");
@@ -77,8 +77,8 @@ export function RepoPolicyCard({
     setShowCustomPolicyForm(false);
     setPolicySandboxDraft("strict");
     setPolicyEnvDraft("scrub");
-    setPolicyProtectedDraft("infra/, migrations/");
-    setPolicyBlockedCmdDraft("terraform destroy, kubectl delete");
+    setPolicyProtectedDraft("infra/\nmigrations/");
+    setPolicyBlockedCmdDraft("terraform destroy\nkubectl delete");
     setPolicyDailyBudgetDraft("");
     setPolicyMonthlyBudgetDraft("");
     setPolicyAllowedMcpDraft("");

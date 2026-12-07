@@ -174,3 +174,18 @@ export function cacheCategoryLabel(cat: string): { label: string; color: string 
       return { label: "其他", color: "var(--ink-tertiary)" };
   }
 }
+
+export function canonicalAgentKey(raw: string): string {
+  const s = raw.trim().toLowerCase();
+  if (!s) return "";
+  if (s === "claude" || s === "claude code" || s.startsWith("claude-code")) return "claude";
+  if (s === "codex" || s === "codex cli" || s.startsWith("codex-cli")) return "codex";
+  if (s === "gemini" || s === "gemini cli" || s.startsWith("gemini-cli")) return "gemini";
+  if (s === "opencode" || s === "open code") return "opencode";
+  if (s === "cursor" || s === "cursor composer") return "cursor";
+  if (s === "windsurf") return "windsurf";
+  if (s === "aider") return "aider";
+  if (s === "cline") return "cline";
+  if (s === "roo" || s === "roo code") return "roo";
+  return s;
+}

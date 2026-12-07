@@ -22,7 +22,12 @@ import type {
   SubscriptionQuota,
   TrayPopoverState,
 } from "../types";
-import { fmtMoney, normalizeSandboxEnvPolicy, normalizeSandboxProfile } from "../utils";
+import {
+  canonicalAgentKey,
+  fmtMoney,
+  normalizeSandboxEnvPolicy,
+  normalizeSandboxProfile,
+} from "../utils";
 import { PopoverApprovalsCard } from "./popover/PopoverApprovalsCard";
 import { PopoverRuntimeSections } from "./popover/PopoverRuntimeSections";
 
@@ -537,28 +542,32 @@ export function MenuBarPopover({
   const pendingApprovals = (state?.pending_approvals ?? []).filter(
     (req) => new Date(req.expires_at).getTime() + 5000 > nowMs
   );
-  const activeApprovalProjects = new Set(
-    pendingApprovals.map((req) => req.project.toLowerCase())
+  const activeApprovalKeys = new Set(
+    pendingApprovals.map(
+      (req) => `${canonicalAgentKey(req.agent)}::${req.project.trim().toLowerCase()}`
+    )
   );
   const pendingEvents = (state?.attention_events ?? []).filter(
     (e) =>
       !e.acknowledged &&
       !(
         e.event_type === "approval_wait" &&
-        activeApprovalProjects.has(e.project.toLowerCase())
+        activeApprovalKeys.has(`${canonicalAgentKey(e.agent)}::${e.project.trim().toLowerCase()}`)
       )
   );
-  const pendingApprovalProjects = new Set([
-    ...activeApprovalProjects,
+  const pendingApprovalKeys = new Set([
+    ...activeApprovalKeys,
     ...pendingEvents
       .filter((e) => e.event_type === "approval_wait")
-      .map((e) => e.project.toLowerCase()),
+      .map((e) => `${canonicalAgentKey(e.agent)}::${e.project.trim().toLowerCase()}`),
   ]);
   const popoverLiveSessions = (liveSessions?.sessions ?? []).filter(
     (s) =>
       !(
         s.state === "waiting_approval" &&
-        pendingApprovalProjects.has(s.project_name.toLowerCase())
+        pendingApprovalKeys.has(
+          `${canonicalAgentKey(s.agent_id || s.agent_name)}::${s.project_name.trim().toLowerCase()}`
+        )
       )
   );
   const topQuotas = quotas.slice(0, 2);

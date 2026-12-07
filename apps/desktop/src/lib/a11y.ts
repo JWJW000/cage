@@ -38,12 +38,17 @@ export function checkboxRowProps(
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+let nextFocusTrapId = 1;
+const activeFocusTrapStack: number[] = [];
+
 export function useDialogFocusTrap(
   active: boolean,
   containerRef: RefObject<HTMLElement | null>
 ) {
   useEffect(() => {
     if (!active) return;
+    const trapId = nextFocusTrapId++;
+    activeFocusTrapStack.push(trapId);
     const prevFocus =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const container = containerRef.current;
@@ -52,6 +57,7 @@ export function useDialogFocusTrap(
       (first ?? container).focus();
     }
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (activeFocusTrapStack[activeFocusTrapStack.length - 1] !== trapId) return;
       if (e.defaultPrevented || e.key !== "Tab" || !container) return;
       const items = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
       if (items.length === 0) {
@@ -74,6 +80,10 @@ export function useDialogFocusTrap(
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
+      const idx = activeFocusTrapStack.lastIndexOf(trapId);
+      if (idx >= 0) {
+        activeFocusTrapStack.splice(idx, 1);
+      }
       if (prevFocus && document.contains(prevFocus)) {
         prevFocus.focus();
       }

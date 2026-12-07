@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { AlertTriangle, Bell, Check, ShieldAlert } from "lucide-react";
 import { ApprovalCountdown } from "../../components/ui/ApprovalCountdown";
+import { canonicalAgentKey } from "../../utils";
 import type {
   ApprovalBridgeHealth,
   AttentionEvent,
@@ -91,16 +92,14 @@ export function OverviewAlertsSection({
   const coveredApprovals = new Set(
     (liveSessions?.sessions ?? [])
       .filter((s) => s.state === "waiting_approval")
-      .map((s) => `${s.agent_id.toLowerCase()}::${s.project_name.toLowerCase()}`)
+      .map((s) => `${canonicalAgentKey(s.agent_id || s.agent_name)}::${s.project_name.trim().toLowerCase()}`)
   );
   const standaloneAttention = pendingAttention.filter((ev) => {
     if (ev.event_type !== "approval_wait") return true;
     const proj = ev.project.trim().toLowerCase();
     if (!proj) return true;
-    const key = `${ev.agent.toLowerCase()}::${proj}`;
-    return ![...coveredApprovals].some(
-      (k) => k === key || k.endsWith(`::${proj}`)
-    );
+    const key = `${canonicalAgentKey(ev.agent)}::${proj}`;
+    return !coveredApprovals.has(key);
   });
 
   return (

@@ -4,8 +4,8 @@ export const ESCAPE_PRIORITY = {
   FULLSCREEN: 100,
   DRAWER: 105,
   MODAL: 110,
-  PALETTE: 120,
   POPUP: 130,
+  PALETTE: 135,
 } as const;
 
 interface EscapeEntry {

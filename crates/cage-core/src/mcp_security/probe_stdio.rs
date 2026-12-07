@@ -128,12 +128,19 @@ fn rand_like_tid() -> u64 {
     COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+fn is_blocked_env_expansion_name(var_name: &str) -> bool {
+    var_name.to_ascii_uppercase().starts_with("CAGE_")
+}
+
 pub(crate) fn expand_env_value(val: &str) -> String {
     if let Some(var_name) = val.strip_prefix('$') {
         if !var_name.starts_with('{')
             && !var_name.is_empty()
             && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
+            if is_blocked_env_expansion_name(var_name) {
+                return val.to_string();
+            }
             if let Ok(v) = std::env::var(var_name) {
                 return v;
             }
@@ -151,8 +158,12 @@ pub(crate) fn expand_env_value(val: &str) -> String {
         if let Some(end) = after.find('}') {
             let var_name = &after[..end];
             if !var_name.is_empty() && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                if let Ok(v) = std::env::var(var_name) {
-                    out.push_str(&v);
+                if !is_blocked_env_expansion_name(var_name) {
+                    if let Ok(v) = std::env::var(var_name) {
+                        out.push_str(&v);
+                    } else {
+                        out.push_str(&rest[idx..idx + 2 + end + 1]);
+                    }
                 } else {
                     out.push_str(&rest[idx..idx + 2 + end + 1]);
                 }

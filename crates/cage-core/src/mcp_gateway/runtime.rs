@@ -17,7 +17,8 @@ use crate::mcp_security::{
     default_pin_store_path, scan_text_poisoning, verify_mcp_pins_at, McpPinStatus, McpProbeResult,
 };
 use crate::mcp_server::{
-    execute_tool as execute_builtin_cage_tool, jsonrpc_error, jsonrpc_ok, serve_jsonrpc_loop,
+    execute_tool_from_gateway as execute_builtin_cage_tool, jsonrpc_error, jsonrpc_ok,
+    serve_jsonrpc_loop,
 };
 use crate::Result;
 use chrono::Utc;
@@ -27,12 +28,12 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-struct ToolCallTraceMeta<'a> {
-    server: &'a str,
-    tool_name: &'a str,
-    latency_ms: u64,
-    args_fp: String,
-    serialized_args: String,
+pub(super) struct ToolCallTraceMeta<'a> {
+    pub(super) server: &'a str,
+    pub(super) tool_name: &'a str,
+    pub(super) latency_ms: u64,
+    pub(super) args_fp: String,
+    pub(super) serialized_args: String,
 }
 
 pub struct GatewayRuntime {
@@ -728,6 +729,7 @@ impl GatewayRuntime {
             redact_json_value_in_place(&mut tool_args);
         }
 
+        let mut gateway_approved_here = false;
         if let Some(rule_desc) = pending_approve_rule {
             let timeout_secs = self.approval_timeout_secs.clamp(5, 120);
             let now = Utc::now();
@@ -754,7 +756,7 @@ impl GatewayRuntime {
                 expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
             };
             let approved = if self.interactive_approval {
-                let timeout = Duration::from_secs(timeout_secs);
+                let timeout = Duration::from_secs(timeout_secs) + Duration::from_millis(750);
                 let resp = match self.approval_sock_override.as_deref() {
                     Some(sp) => crate::approval::request_interactive_approval_at(sp, &req, timeout),
                     None => crate::approval::request_interactive_approval(&req, timeout),
@@ -793,11 +795,17 @@ impl GatewayRuntime {
                 });
                 return Err(reason);
             }
+            gateway_approved_here = true;
         }
 
         if skey == "cage" {
             let started = Instant::now();
-            return match execute_builtin_cage_tool(tool_name, &tool_args) {
+            let approved_cwd = if gateway_approved_here {
+                self.cwd.as_deref().map(Path::new)
+            } else {
+                None
+            };
+            return match execute_builtin_cage_tool(tool_name, &tool_args, approved_cwd) {
                 Ok(raw_text) => {
                     let result_val = json!({
                         "content": [{ "type": "text", "text": raw_text }],
@@ -1024,7 +1032,7 @@ impl GatewayRuntime {
         Ok(finalized)
     }
 
-    fn finalize_tool_result(
+    pub(super) fn finalize_tool_result(
         &mut self,
         meta: ToolCallTraceMeta<'_>,
         mut result_val: Value,
@@ -1065,10 +1073,36 @@ impl GatewayRuntime {
             if let Some(arr) = val.get_mut("content").and_then(|c| c.as_array_mut()) {
                 arr.insert(0, json!({ "type": "text", "text": banner }));
             } else if let Some(obj) = val.as_object_mut() {
-                obj.insert(
-                    "content".into(),
-                    json!([{ "type": "text", "text": banner }]),
-                );
+                if let Some(prev) = obj.remove("content") {
+                    let prev_text = match prev {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    obj.insert(
+                        "content".into(),
+                        json!([
+                            { "type": "text", "text": banner },
+                            { "type": "text", "text": prev_text }
+                        ]),
+                    );
+                } else {
+                    obj.insert(
+                        "content".into(),
+                        json!([{ "type": "text", "text": banner }]),
+                    );
+                }
+            } else {
+                let orig_text = match val.take() {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                *val = json!({
+                    "content": [
+                        { "type": "text", "text": banner },
+                        { "type": "text", "text": orig_text }
+                    ],
+                    "isError": false
+                });
             }
         }
 

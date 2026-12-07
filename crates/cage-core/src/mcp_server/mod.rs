@@ -630,17 +630,30 @@ fn collect_mcp_policy_dirs(
     dirs
 }
 
-fn enforce_mcp_server_policy_with_cwd(
+fn enforce_mcp_server_policy_with_cwd_and_gateway(
     tool_name: &str,
     args: &Value,
     current_dir: Option<&std::path::Path>,
+    gateway_approved_cwd: Option<&std::path::Path>,
+) -> Result<()> {
+    let cfg = crate::config::load_config();
+    enforce_mcp_server_policy_with_cfg(tool_name, args, current_dir, gateway_approved_cwd, &cfg)
+}
+
+fn enforce_mcp_server_policy_with_cfg(
+    tool_name: &str,
+    args: &Value,
+    current_dir: Option<&std::path::Path>,
+    gateway_approved_cwd: Option<&std::path::Path>,
+    cfg: &crate::config::CageConfig,
 ) -> Result<()> {
     let policy_dirs = collect_mcp_policy_dirs(tool_name, args, current_dir);
-    let cfg = crate::config::load_config();
+    let gw_canon = gateway_approved_cwd
+        .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
 
     let mut loaded_policies = Vec::new();
     for dir in &policy_dirs {
-        if let Some((_, eff, _)) = crate::policy::load_effective_policy_for_cwd_with_cfg(dir, &cfg) {
+        if let Some((_, eff, _)) = crate::policy::load_effective_policy_for_cwd_with_cfg(dir, cfg) {
             if eff.has_mcp_server_allowlist()
                 && !eff.allowed_mcp_servers.iter().any(|s| {
                     let t = s.trim();
@@ -680,7 +693,16 @@ fn enforce_mcp_server_policy_with_cwd(
                 )));
             }
             crate::policy::McpToolRuleAction::Approve => {
-                if approve_hit.is_none() {
+                let covered_by_gateway = gw_canon.as_ref().is_some_and(|gw| {
+                    if !eff.has_mcp_tool_rules() {
+                        return true;
+                    }
+                    dir_opt.is_some_and(|d| {
+                        let dc = std::fs::canonicalize(d).unwrap_or_else(|_| d.clone());
+                        dc == *gw
+                    })
+                });
+                if !covered_by_gateway && approve_hit.is_none() {
                     approve_hit = Some((dir_opt.cloned(), rule_match.matched_rule));
                 }
             }
@@ -714,13 +736,18 @@ fn enforce_mcp_server_policy_with_cwd(
         created_at: now,
         expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
     };
-    let approved = matches!(
-        crate::approval::request_interactive_approval(
-            &req,
-            std::time::Duration::from_secs(timeout_secs),
-        ),
-        Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
-    );
+    let approved = if cfg.interactive_approval {
+        matches!(
+            crate::approval::request_interactive_approval(
+                &req,
+                std::time::Duration::from_secs(timeout_secs)
+                    + std::time::Duration::from_millis(750),
+            ),
+            Ok(Some(r)) if r.decision == crate::approval::ApprovalDecision::Allow
+        )
+    } else {
+        false
+    };
     if approved {
         Ok(())
     } else {
@@ -730,9 +757,27 @@ fn enforce_mcp_server_policy_with_cwd(
     }
 }
 
-fn enforce_mcp_server_policy(tool_name: &str, args: &Value) -> Result<()> {
+#[cfg_attr(not(test), allow(dead_code))]
+fn enforce_mcp_server_policy_with_cwd(
+    tool_name: &str,
+    args: &Value,
+    current_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    enforce_mcp_server_policy_with_cwd_and_gateway(tool_name, args, current_dir, None)
+}
+
+fn enforce_mcp_server_policy(
+    tool_name: &str,
+    args: &Value,
+    gateway_approved_cwd: Option<&std::path::Path>,
+) -> Result<()> {
     let cwd = std::env::current_dir().ok();
-    enforce_mcp_server_policy_with_cwd(tool_name, args, cwd.as_deref())
+    enforce_mcp_server_policy_with_cwd_and_gateway(
+        tool_name,
+        args,
+        cwd.as_deref(),
+        gateway_approved_cwd,
+    )
 }
 
 
@@ -744,7 +789,11 @@ pub(super) fn require_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| CageError::Command(format!("Missing required string argument: {key}")))
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
+fn dispatch_tool_with_gateway(
+    name: &str,
+    args: &Value,
+    gateway_approved_cwd: Option<&std::path::Path>,
+) -> Option<Result<String>> {
     let handler: fn(&str, &Value) -> Result<String> = match name {
         "list_projects"
         | "get_architecture_map"
@@ -774,13 +823,26 @@ fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
         | "manage_memory_state_and_undo" => dispatch_memory::execute,
         _ => return None,
     };
-    if let Err(err) = enforce_mcp_server_policy(name, args) {
+    if let Err(err) = enforce_mcp_server_policy(name, args, gateway_approved_cwd) {
         return Some(Err(err));
     }
     Some(handler(name, args))
 }
 
-pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
-    dispatch_tool(name, args)
+fn dispatch_tool(name: &str, args: &Value) -> Option<Result<String>> {
+    dispatch_tool_with_gateway(name, args, None)
+}
+
+pub(crate) fn execute_tool_from_gateway(
+    name: &str,
+    args: &Value,
+    gateway_approved_cwd: Option<&std::path::Path>,
+) -> Result<String> {
+    dispatch_tool_with_gateway(name, args, gateway_approved_cwd)
         .unwrap_or_else(|| Err(CageError::NotFound(format!("Unknown MCP tool: {name}"))))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn execute_tool(name: &str, args: &Value) -> Result<String> {
+    execute_tool_from_gateway(name, args, None)
 }

@@ -800,15 +800,18 @@ fn phase14_mcp_security_untrusted_spec_b64_zwsp_confusable_shadowing_env_and_pin
         "Cyrillic confusable tool name must trigger builtin shadowing: {conflicts:?}"
     );
 
-    std::env::set_var("CAGE_P14_TOK_A", "${CAGE_P14_TOK_B}");
-    std::env::set_var("CAGE_P14_TOK_B", "SECRET_B");
+    std::env::set_var("MCP_TEST_P14_TOK_A", "${MCP_TEST_P14_TOK_B}");
+    std::env::set_var("MCP_TEST_P14_TOK_B", "SECRET_B");
     assert_eq!(
-        expand_env_value("Bearer ${CAGE_P14_TOK_A}"),
-        "Bearer ${CAGE_P14_TOK_B}"
+        expand_env_value("Bearer ${MCP_TEST_P14_TOK_A}"),
+        "Bearer ${MCP_TEST_P14_TOK_B}"
     );
-    assert_eq!(expand_env_value("Bearer ${CAGE_P14_TOK_B}"), "Bearer SECRET_B");
-    std::env::remove_var("CAGE_P14_TOK_A");
-    std::env::remove_var("CAGE_P14_TOK_B");
+    assert_eq!(
+        expand_env_value("Bearer ${MCP_TEST_P14_TOK_B}"),
+        "Bearer SECRET_B"
+    );
+    std::env::remove_var("MCP_TEST_P14_TOK_A");
+    std::env::remove_var("MCP_TEST_P14_TOK_B");
 
     assert!(!is_jsonrpc_response_for_id(
         &json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {}}),

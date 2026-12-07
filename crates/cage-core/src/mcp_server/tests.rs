@@ -604,3 +604,67 @@
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn phase27_mcp_server_approval_respects_disabled_flag_and_gateway_dedup() {
+        let root = std::env::temp_dir().join(format!("cage_mcp_srv_p27_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let other = root.join("other");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(
+            proj.join(".cage.toml"),
+            "mcp_tool_rules = [\"approve:cage::query_project_memory\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            other.join(".cage.toml"),
+            "mcp_tool_rules = [\"approve:cage::query_project_memory\"]\n",
+        )
+        .unwrap();
+
+        let cfg = crate::config::CageConfig {
+            interactive_approval: false,
+            ..Default::default()
+        };
+
+        let started = std::time::Instant::now();
+        let err = enforce_mcp_server_policy_with_cfg(
+            "query_project_memory",
+            &json!({ "project_path": proj.display().to_string() }),
+            Some(&proj),
+            None,
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CageError::SafetyBlocked(_)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "interactive_approval=false must fail closed without socket wait"
+        );
+
+        enforce_mcp_server_policy_with_cfg(
+            "query_project_memory",
+            &json!({ "project_path": proj.display().to_string() }),
+            Some(&proj),
+            Some(&proj),
+            &cfg,
+        )
+        .expect("gateway-approved cwd must not double-prompt");
+
+        let cross_err = enforce_mcp_server_policy_with_cfg(
+            "query_project_memory",
+            &json!({ "project_path": other.display().to_string() }),
+            Some(&proj),
+            Some(&proj),
+            &cfg,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(cross_err, CageError::SafetyBlocked(_)),
+            "cross-repo approve rule must still require approval: {cross_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }

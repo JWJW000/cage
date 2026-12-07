@@ -181,12 +181,11 @@ pub(super) fn builtin_cage_catalog_server() -> GatewayCatalogServer {
 }
 
 fn synthetic_secret_context_prefix(key: &str) -> Option<String> {
-    let lower = key.trim().to_ascii_lowercase();
-    if lower.contains("password")
-        || lower.contains("passwd")
-        || lower == "pwd"
-        || lower.ends_with("_pwd")
-        || lower.ends_with("-pwd")
+    let norm = key.trim().to_ascii_lowercase().replace('-', "_");
+    if norm.contains("password")
+        || norm.contains("passwd")
+        || norm == "pwd"
+        || norm.ends_with("_pwd")
     {
         return Some("DB_PASSWORD=".to_string()); // cage-allow-secret
     }
@@ -200,11 +199,11 @@ fn synthetic_secret_context_prefix(key: &str) -> Option<String> {
         "access_key",
     ]
     .iter()
-    .any(|kw| lower.contains(kw))
+    .any(|kw| norm.contains(kw))
     {
         return Some("api_key=".to_string());
     }
-    if lower.contains("token") && !lower.ends_with("tokens") {
+    if norm.contains("token") && !norm.ends_with("tokens") {
         return Some("access_token=".to_string());
     }
     None

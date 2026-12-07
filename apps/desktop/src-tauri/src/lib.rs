@@ -1151,10 +1151,11 @@ mod tests {
         assert!(validate_external_https_url("https://example.com\0bad").is_err());
         assert!(validate_external_https_url("http://example.com").is_err());
 
-        let sock = PathBuf::from(format!("/tmp/cg_list_hook_{}.sock", std::process::id()));
-        let admin_sock = PathBuf::from(format!("/tmp/cg_list_adm_{}.sock", std::process::id()));
-        let _ = fs::remove_file(&sock);
-        let _ = fs::remove_file(&admin_sock);
+        let list_dir = PathBuf::from(format!("/tmp/cg_list_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&list_dir);
+        fs::create_dir_all(&list_dir).unwrap();
+        let sock = list_dir.join("hook.sock");
+        let admin_sock = list_dir.join("adm.sock");
         let broker_arc = Arc::new(ApprovalBroker::new());
         let (_san2, _rx2) = broker_arc
             .register(PendingApprovalRequest {

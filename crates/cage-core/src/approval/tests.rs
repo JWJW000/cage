@@ -124,6 +124,7 @@ fn roundtrips_allow_deny_timeout_and_rejects_mismatched_request_id() {
             request_id: id_ok_srv.clone(),
             decision: ApprovalDecision::Allow,
             reason: None,
+            timeout_source: None,
         })
         .unwrap();
         writeln!(s1, "{reply}").unwrap();
@@ -136,6 +137,7 @@ fn roundtrips_allow_deny_timeout_and_rejects_mismatched_request_id() {
             request_id: "wrong-id".into(),
             decision: ApprovalDecision::Allow,
             reason: None,
+            timeout_source: None,
         })
         .unwrap();
         writeln!(s2, "{bad_reply}").unwrap();
@@ -402,4 +404,42 @@ fn phase23_approval_socket_requires_abs_path_locks_live_listener_tightens_cwd_an
     ));
 
     let _ = fs::remove_dir_all(&parent);
+}
+
+#[test]
+fn phase27_approval_socket_rejects_shared_tmp_root_and_malformed_frames() {
+    let tmp_direct = PathBuf::from(format!("/tmp/cage_p27_direct_{}.sock", std::process::id()));
+    assert!(
+        matches!(
+            bind_approval_listener_at(&tmp_direct),
+            Err(crate::CageError::SafetyBlocked(_))
+        ),
+        "binding directly in /tmp root must be rejected"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::net::UnixStream;
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        a.write_all(b"{\"op\":\"list\"}\nextra").unwrap();
+        drop(a);
+        let err = read_line_bounded_with_deadline(
+            &mut b,
+            1024,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let (mut a2, mut b2) = UnixStream::pair().unwrap();
+        a2.write_all(b"{\"op\":\"list\"}").unwrap();
+        drop(a2);
+        let err2 = read_line_bounded_with_deadline(
+            &mut b2,
+            1024,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
 }

@@ -67,6 +67,11 @@ pub fn request_interactive_approval_at(
         payload: sanitized_req,
     };
     let line = format!("{}\n", serde_json::to_string(&wire)?);
+    if line.len() > MAX_APPROVAL_LINE_BYTES {
+        return Err(CageError::SafetyBlocked(
+            "审批请求体超出 IPC 帧长度上限".into(),
+        ));
+    }
     if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
         return Ok(None);
     }
@@ -107,6 +112,7 @@ pub fn request_interactive_approval_at(
                 request_id: req.request_id.clone(),
                 decision: ApprovalDecision::Timeout,
                 reason: Some("审批通道等待超时，已降级为终端确认".into()),
+                timeout_source: Some(super::ApprovalTimeoutSource::ClientReadTimeout),
             }))
         }
         Err(_) => Ok(None),
@@ -304,7 +310,7 @@ fn relay_telemetry_wire_at(sock_path: &Path, wire: &ApprovalWireMessage) -> bool
     let Ok(line) = serde_json::to_string(wire) else {
         return false;
     };
-    if line.len() > 4 * 1024 {
+    if line.len() + 1 > 4 * 1024 {
         return false;
     }
     if stream.write_all(format!("{line}\n").as_bytes()).is_err() || stream.flush().is_err() {
@@ -316,7 +322,11 @@ fn relay_telemetry_wire_at(sock_path: &Path, wire: &ApprovalWireMessage) -> bool
             4 * 1024,
             Instant::now() + Duration::from_millis(80),
         ),
-        Ok(ack) if !ack.is_empty() && ack.contains("\"ok\":true")
+        Ok(ack)
+            if serde_json::from_str::<serde_json::Value>(ack.trim())
+                .ok()
+                .and_then(|v| v.get("ok").and_then(|b| b.as_bool()))
+                == Some(true)
     )
 }
 

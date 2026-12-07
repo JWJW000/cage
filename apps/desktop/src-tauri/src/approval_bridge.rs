@@ -4,7 +4,8 @@ use cage_core::approval::{
     default_approval_admin_socket_path, default_approval_admin_token_path,
     default_approval_socket_path, peer_pid, peer_process_cwd, read_line_bounded_with_deadline,
     verify_peer_uid, ApprovalDecision, ApprovalDecisionMessage, ApprovalListResponse,
-    ApprovalWireMessage, BoundApprovalListener, PendingApprovalRequest, MAX_APPROVAL_LINE_BYTES,
+    ApprovalTimeoutSource, ApprovalWireMessage, BoundApprovalListener, PendingApprovalRequest,
+    MAX_APPROVAL_LINE_BYTES,
 };
 use cage_core::config::load_config;
 use cage_core::guard::{redact_secrets_in_text, GuardEvent};
@@ -308,6 +309,7 @@ impl ApprovalBroker {
                     request_id: id,
                     decision: ApprovalDecision::Timeout,
                     reason: Some("桌面端审批超时".into()),
+                    timeout_source: Some(ApprovalTimeoutSource::ServerExpired),
                 });
             }
         }
@@ -401,6 +403,7 @@ impl ApprovalBroker {
                 request_id: clean_id.to_string(),
                 decision,
                 reason: reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
+                timeout_source: None,
             })
             .is_ok()
     }
@@ -594,8 +597,14 @@ pub(crate) fn handle_approval_stream(
                 .num_milliseconds()
                 .clamp(250, 125_000) as u64;
             let deadline = Instant::now() + Duration::from_millis(wait_ms);
-            let Ok((sanitized_req, rx)) = broker.register(payload) else {
-                return;
+            let (sanitized_req, rx) = match broker.register(payload) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let ack = serde_json::json!({ "ok": false, "error": err });
+                    let _ = stream.write_all(format!("{ack}\n").as_bytes());
+                    let _ = stream.flush();
+                    return;
+                }
             };
             let req_id = sanitized_req.request_id.clone();
 
@@ -630,6 +639,7 @@ pub(crate) fn handle_approval_stream(
                             request_id: req_id,
                             decision: ApprovalDecision::Timeout,
                             reason: Some("桌面端审批超时".into()),
+                            timeout_source: Some(ApprovalTimeoutSource::ServerExpired),
                         };
                     }
                     match rx.recv_timeout(Duration::from_millis(200)) {
@@ -653,6 +663,7 @@ pub(crate) fn handle_approval_stream(
                                 request_id: req_id,
                                 decision: ApprovalDecision::Timeout,
                                 reason: Some("桌面端审批超时".into()),
+                                timeout_source: Some(ApprovalTimeoutSource::ServerExpired),
                             };
                         }
                     }
@@ -695,6 +706,7 @@ pub(crate) fn handle_approval_stream(
                                     request_id: req_id,
                                     decision: ApprovalDecision::Timeout,
                                     reason: Some("调用方已取消请求".into()),
+                                    timeout_source: Some(ApprovalTimeoutSource::PeerClosed),
                                 };
                             }
                             Err(ref e)
@@ -721,6 +733,7 @@ pub(crate) fn handle_approval_stream(
                                     request_id: req_id,
                                     decision: ApprovalDecision::Timeout,
                                     reason: Some("审批连接已断开".into()),
+                                    timeout_source: Some(ApprovalTimeoutSource::PeerClosed),
                                 };
                             }
                             Ok(_) => {
@@ -741,6 +754,7 @@ pub(crate) fn handle_approval_stream(
                                     request_id: req_id,
                                     decision: ApprovalDecision::Timeout,
                                     reason: Some("审批连接协议异常".into()),
+                                    timeout_source: Some(ApprovalTimeoutSource::PeerClosed),
                                 };
                             }
                         }
@@ -762,6 +776,7 @@ pub(crate) fn handle_approval_stream(
                             request_id: req_id,
                             decision: ApprovalDecision::Timeout,
                             reason: Some("桌面端审批通道已关闭".into()),
+                            timeout_source: Some(ApprovalTimeoutSource::ChannelClosed),
                         };
                     }
                 }

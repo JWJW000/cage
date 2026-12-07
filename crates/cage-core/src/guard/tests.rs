@@ -378,8 +378,9 @@ fn w4_f5_permission_request_hook_enforces_deterministic_block_and_interactive_br
     fs::create_dir_all(&dir).unwrap();
     let attn_path = dir.join("attention.jsonl");
     let guard_log_path = dir.join("guard.jsonl");
-    let sock = PathBuf::from(format!("/tmp/cg_gp_{}.sock", std::process::id()));
-    let _ = fs::remove_file(&sock);
+    let sock_dir = PathBuf::from(format!("/tmp/cg_gp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&sock_dir);
+    let sock = sock_dir.join("a.sock");
 
     let cfg = CageConfig {
         interactive_approval: true,
@@ -441,6 +442,7 @@ fn w4_f5_permission_request_hook_enforces_deterministic_block_and_interactive_br
             request_id: id1,
             decision: crate::approval::ApprovalDecision::Allow,
             reason: None,
+            timeout_source: None,
         })
         .unwrap();
         writeln!(s1, "{r1}").unwrap();
@@ -457,6 +459,7 @@ fn w4_f5_permission_request_hook_enforces_deterministic_block_and_interactive_br
             request_id: id2,
             decision: crate::approval::ApprovalDecision::Deny,
             reason: Some("denied by user".into()),
+            timeout_source: None,
         })
         .unwrap();
         writeln!(s2, "{r2}").unwrap();
@@ -490,7 +493,7 @@ fn w4_f5_permission_request_hook_enforces_deterministic_block_and_interactive_br
     assert!(d_str.contains("denied by user"));
 
     h.join().unwrap();
-    let _ = fs::remove_file(&sock);
+    let _ = fs::remove_dir_all(&sock_dir);
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -529,6 +532,7 @@ fn permission_request_hook_redacts_secrets_in_all_approval_fields() {
             request_id: id,
             decision: crate::approval::ApprovalDecision::Allow,
             reason: None,
+            timeout_source: None,
         })
         .unwrap();
         writeln!(s, "{reply}").unwrap();

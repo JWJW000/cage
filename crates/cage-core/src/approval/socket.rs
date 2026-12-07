@@ -40,9 +40,23 @@ pub fn read_line_bounded_with_deadline(
             ));
         }
         match stream.read(&mut chunk[..cap_left]) {
-            Ok(0) => break,
+            Ok(0) => {
+                if !buf.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "IPC line ended before newline",
+                    ));
+                }
+                break;
+            }
             Ok(n) => {
                 if let Some(nl_pos) = chunk[..n].iter().position(|&b| b == b'\n') {
+                    if nl_pos + 1 < n {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "IPC frame contained trailing bytes after newline",
+                        ));
+                    }
                     buf.extend_from_slice(&chunk[..=nl_pos]);
                     break;
                 }
@@ -88,7 +102,15 @@ pub(super) fn verify_socket_parent_safe(sock_path: &Path, create_and_harden: boo
     let Some(parent) = sock_path.parent() else {
         return Ok(());
     };
-    if parent.as_os_str().is_empty() || is_system_temp_root(parent) {
+    if parent.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if is_system_temp_root(parent) {
+        if create_and_harden {
+            return Err(CageError::SafetyBlocked(
+                "审批 Socket 不能直接绑定在系统共享 /tmp 根目录，请使用用户私有子目录".into(),
+            ));
+        }
         return Ok(());
     }
 
@@ -150,13 +172,26 @@ pub(super) fn verify_socket_parent_safe(sock_path: &Path, create_and_harden: boo
         }
         #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
             let my_uid = unsafe { libc::geteuid() };
-            if meta.uid() != my_uid {
+            let dir_file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(parent)?;
+            let dir_meta = dir_file.metadata()?;
+            if !dir_meta.is_dir() {
+                return Err(CageError::SafetyBlocked(
+                    "审批 Socket 父路径必须为普通目录".into(),
+                ));
+            }
+            if dir_meta.uid() != my_uid {
                 return Err(CageError::SafetyBlocked(
                     "审批 Socket 父目录不属于当前用户，拒绝绑定".into(),
                 ));
             }
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            if unsafe { libc::fchmod(dir_file.as_raw_fd(), 0o700) } != 0 {
+                return Err(CageError::Io(std::io::Error::last_os_error()));
+            }
         }
     }
     Ok(())
@@ -212,6 +247,11 @@ pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32> {
         if rc != 0 {
             return Err(CageError::Io(std::io::Error::last_os_error()));
         }
+        if (len as usize) != std::mem::size_of::<libc::xucred>() {
+            return Err(CageError::SafetyBlocked(
+                "审批 Socket 对端凭据长度异常，拒绝连接".into(),
+            ));
+        }
         let my_uid = unsafe { libc::geteuid() };
         if cred.cr_version != libc::XUCRED_VERSION || cred.cr_uid != my_uid {
             return Err(CageError::SafetyBlocked(format!(
@@ -238,6 +278,11 @@ pub fn verify_peer_uid(stream: &UnixStream) -> Result<u32> {
         };
         if rc != 0 {
             return Err(CageError::Io(std::io::Error::last_os_error()));
+        }
+        if (len as usize) != std::mem::size_of::<libc::ucred>() {
+            return Err(CageError::SafetyBlocked(
+                "审批 Socket 对端凭据长度异常，拒绝连接".into(),
+            ));
         }
         let my_uid = unsafe { libc::geteuid() };
         if cred.uid != my_uid {
@@ -322,7 +367,7 @@ pub fn peer_process_cwd(pid: u32) -> Option<PathBuf> {
                 size,
             )
         };
-        if ret <= 0 {
+        if ret < size {
             return None;
         }
         let raw_bytes = unsafe {
@@ -335,7 +380,7 @@ pub fn peer_process_cwd(pid: u32) -> Option<PathBuf> {
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(raw_bytes.len());
-        let s = std::str::from_utf8(&raw_bytes[..end]).ok()?.trim();
+        let s = std::str::from_utf8(&raw_bytes[..end]).ok()?;
         if s.is_empty() {
             None
         } else {
@@ -471,7 +516,13 @@ fn try_acquire_socket_lock(sock_path: &Path) -> Result<fs::File> {
             "审批 Socket 锁句柄不是普通文件，拒绝绑定".into(),
         ));
     }
-    let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+    let my_uid = unsafe { libc::geteuid() };
+    if meta.uid() != my_uid {
+        return Err(CageError::SafetyBlocked(
+            "审批 Socket 锁文件不属于当前用户，拒绝绑定".into(),
+        ));
+    }
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
 
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
@@ -538,6 +589,16 @@ pub fn bind_approval_listener_at(sock_path: &Path) -> Result<BoundApprovalListen
     let listener = UnixListener::bind(sock_path)?;
     #[cfg(unix)]
     {
+        let sock_meta = fs::symlink_metadata(sock_path)?;
+        let my_uid = unsafe { libc::geteuid() };
+        if sock_meta.file_type().is_symlink()
+            || !sock_meta.file_type().is_socket()
+            || sock_meta.uid() != my_uid
+        {
+            return Err(CageError::SafetyBlocked(
+                "审批 Socket 绑定后状态异常，已中止".into(),
+            ));
+        }
         fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(BoundApprovalListener {

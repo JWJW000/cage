@@ -51,11 +51,22 @@ pub struct PendingApprovalRequest {
     pub expires_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalTimeoutSource {
+    ServerExpired,
+    ClientReadTimeout,
+    PeerClosed,
+    ChannelClosed,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalDecisionMessage {
     pub request_id: String,
     pub decision: ApprovalDecision,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_source: Option<ApprovalTimeoutSource>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

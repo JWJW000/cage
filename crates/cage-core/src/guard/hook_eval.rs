@@ -1378,7 +1378,8 @@ pub(crate) fn evaluate_permission_request_hook_in(
             created_at: now,
             expires_at: now + chrono::Duration::seconds(timeout_secs as i64),
         };
-        let timeout = std::time::Duration::from_secs(timeout_secs);
+        let timeout = std::time::Duration::from_secs(timeout_secs)
+            + std::time::Duration::from_millis(750);
         let resp = match sock_path {
             Some(sp) => crate::approval::request_interactive_approval_at(sp, &req, timeout),
             None => crate::approval::request_interactive_approval(&req, timeout),
@@ -1450,7 +1451,10 @@ pub(crate) fn evaluate_permission_request_hook_in(
                     ));
                 }
                 crate::approval::ApprovalDecision::Timeout => {
-                    if msg.reason.as_deref() == Some("桌面端审批超时") {
+                    if msg.timeout_source
+                        == Some(crate::approval::ApprovalTimeoutSource::ServerExpired)
+                        || msg.reason.as_deref() == Some("桌面端审批超时")
+                    {
                         return Ok((false, None, verdict));
                     }
                 }

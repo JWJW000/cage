@@ -338,7 +338,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                 }) = action
                 {
                     let eff_json = sub_json || json;
-                    if reg_status {
+                    if reg_status || status {
                         let overview = get_mcp_gateway_clients_status();
                         if eff_json {
                             print_json(&overview);

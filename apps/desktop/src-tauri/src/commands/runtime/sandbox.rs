@@ -74,6 +74,19 @@ pub(crate) fn build_sandbox_cli_command(
     Ok(parts.join(" "))
 }
 
+pub(crate) fn should_create_sandbox_checkpoint(
+    profile: &str,
+    checkpoint: Option<bool>,
+    auto_checkpoint_mode: &str,
+) -> bool {
+    let should_ckpt = checkpoint.unwrap_or(!auto_checkpoint_mode.eq_ignore_ascii_case("off"));
+    let is_review = matches!(
+        SandboxProfileKind::parse(profile),
+        Ok(SandboxProfileKind::Review)
+    );
+    should_ckpt && !is_review
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn launch_sandbox_terminal(
@@ -101,9 +114,7 @@ pub(crate) async fn launch_sandbox_terminal(
             &pass_list,
         )?;
         let cfg = load_config();
-        let should_ckpt =
-            checkpoint.unwrap_or(!cfg.auto_checkpoint_mode.eq_ignore_ascii_case("off"));
-        if should_ckpt && !profile.trim().eq_ignore_ascii_case("review") {
+        if should_create_sandbox_checkpoint(&profile, checkpoint, &cfg.auto_checkpoint_mode) {
             let _ = cage_core::checkpoint::maybe_auto_checkpoint(
                 &ws.display().to_string(),
                 "sandbox",

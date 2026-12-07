@@ -824,6 +824,15 @@ mod tests {
         assert!(build_sandbox_cli_command("strict", "bash;rm -rf /", None, &[], &[]).is_err());
         assert!(build_sandbox_cli_command("strict", "claude", None, &[], &["BAD=VAL".into()]).is_err());
         assert!(build_sandbox_cli_command("strict", "claude", None, &["bad\npath".into()], &[]).is_err());
+
+        for alias in ["review", "read-only", "readonly", "READ-ONLY"] {
+            assert!(
+                !should_create_sandbox_checkpoint(alias, Some(true), "on"),
+                "review alias `{alias}` must skip auto-checkpoint"
+            );
+        }
+        assert!(should_create_sandbox_checkpoint("strict", None, "on"));
+        assert!(!should_create_sandbox_checkpoint("strict", None, "off"));
     }
 
     static APPROVAL_WORKER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

@@ -2118,3 +2118,60 @@ fn cli_guard_hook_blocks_post_tool_event_spoof_and_cli_dry_run_export_parity() {
     assert_eq!(dry_u_val["dry_run"], serde_json::json!(true));
     assert!(repo.join(".git/hooks/pre-commit").is_file(), "dry-run must not delete hook");
 }
+
+#[test]
+fn phase25_cli_parent_dry_run_and_status_flags_are_not_shadowed_by_subcommands() {
+    let bin = env!("CARGO_BIN_EXE_cage");
+    let home = TempHome::new();
+
+    let claude_proj = home.path.join(".claude/projects/demo");
+    fs::create_dir_all(&claude_proj).unwrap();
+    let sess_file = claude_proj.join("demo-session-p25.jsonl");
+    fs::write(
+        &sess_file,
+        serde_json::json!({
+            "type": "user",
+            "sessionId": "demo-session-p25",
+            "cwd": home.path.display().to_string(),
+            "message": { "role": "user", "content": "hello" }
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    let res = Command::new(bin)
+        .args(["sessions", "--dry-run", "resume", "demo-session-p25", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "sessions --dry-run resume failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let plan: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert!(
+        plan.get("launch").is_none() && plan.get("shell_command").is_some(),
+        "parent --dry-run must return resume plan without launching terminal: {plan}"
+    );
+
+    let gw_res = Command::new(bin)
+        .args(["mcp", "gateway", "--status", "register", "--json"])
+        .env("HOME", &home.path)
+        .output()
+        .unwrap();
+    assert!(
+        gw_res.status.success(),
+        "mcp gateway --status register failed: {}",
+        String::from_utf8_lossy(&gw_res.stderr)
+    );
+    let gw_val: serde_json::Value = serde_json::from_slice(&gw_res.stdout).unwrap();
+    let targets = gw_val["targets"]
+        .as_array()
+        .expect("parent --status must report targets array without registering");
+    assert!(
+        targets.iter().all(|t| t["registered"] == serde_json::json!(false)),
+        "parent --status must never register any gateway client: {gw_val}"
+    );
+}

@@ -500,10 +500,11 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                     SessionCommands::Resume {
                         session_ref,
                         terminal,
-                        dry_run,
+                        dry_run: sub_dry_run,
                         json: sub_json,
                     } => {
                         let eff_json = sub_json || json;
+                        let eff_dry_run = dry_run || sub_dry_run;
                         let eff_term = match terminal {
                             Some(ref t) => match validate_terminal_id(t) {
                                 Ok(valid) => Some(valid),
@@ -515,7 +516,7 @@ pub(crate) fn run(cmd: Commands, cwd: Option<&std::path::Path>) {
                             Ok(p) => p,
                             Err(err) => emit_cli_err(err, eff_json),
                         };
-                        if dry_run {
+                        if eff_dry_run {
                             if eff_json {
                                 print_json(&plan);
                             } else {

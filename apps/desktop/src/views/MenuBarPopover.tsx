@@ -72,6 +72,7 @@ export function MenuBarPopover({
   const manualRefreshSeqRef = useRef(0);
   const approvalEventEpochRef = useRef(0);
   const attentionEventEpochRef = useRef(0);
+  const loopAlertEventEpochRef = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -151,6 +152,7 @@ export function MenuBarPopover({
       const seq = ++loadSeqRef.current;
       const approvalEpochBefore = approvalEventEpochRef.current;
       const attentionEpochBefore = attentionEventEpochRef.current;
+      const loopAlertEpochBefore = loopAlertEventEpochRef.current;
       const manualSeq = quiet ? 0 : ++manualRefreshSeqRef.current;
       if (!quiet) setRefreshing(true);
       try {
@@ -160,7 +162,8 @@ export function MenuBarPopover({
           if (!prev) return pop;
           const keepApprovals = approvalEventEpochRef.current !== approvalEpochBefore;
           const keepAttention = attentionEventEpochRef.current !== attentionEpochBefore;
-          if (!keepApprovals && !keepAttention) return pop;
+          const keepLoopAlerts = loopAlertEventEpochRef.current !== loopAlertEpochBefore;
+          if (!keepApprovals && !keepAttention && !keepLoopAlerts) return pop;
           return {
             ...pop,
             pending_approvals: keepApprovals ? prev.pending_approvals : pop.pending_approvals,
@@ -168,6 +171,7 @@ export function MenuBarPopover({
             unacknowledged_attention_count: keepAttention
               ? prev.unacknowledged_attention_count
               : pop.unacknowledged_attention_count,
+            loop_alerts: keepLoopAlerts ? prev.loop_alerts : pop.loop_alerts,
           };
         });
         if (pop.quotas) {
@@ -244,6 +248,7 @@ export function MenuBarPopover({
         });
       }),
       listen<LoopAlert>("cage://loop-alert", (ev) => {
+        loopAlertEventEpochRef.current += 1;
         setState((prev) => {
           if (!prev) return prev;
           const existing = prev.loop_alerts ?? [];

@@ -467,21 +467,24 @@ export function GuardSandboxPanel({
                   if (savingPreset) return;
                   const immediateAllowWrite =
                     sandboxProfile === "review" ? [] : parseAllowWriteDraft(extraWriteDraft);
+                  const trimmedPresetName = presetNameDraft.trim();
+                  const existingPreset = (status.config.launch_presets ?? []).find(
+                    (p) => p.name.trim().toLowerCase() === trimmedPresetName.toLowerCase()
+                  );
                   setSavingPreset(true);
                   try {
                     const ok = await onUpsertLaunchPreset({
-                      name: presetNameDraft.trim(),
+                      name: trimmedPresetName,
                       agent: sandboxAgent,
                       sandbox_profile: sandboxProfile,
                       env_policy: envPolicy,
                       terminal_id: sandboxTerminal,
                       allow_write: immediateAllowWrite,
                       pass_env: activePassEnv,
-                      prompt_prefix: "",
+                      prompt_prefix: existingPreset?.prompt_prefix ?? "",
                     });
                     if (ok !== false) {
                       setPresetNameDraft("");
-                      setActivePassEnv([]);
                     }
                   } finally {
                     setSavingPreset(false);

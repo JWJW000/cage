@@ -71,6 +71,17 @@ function buildHeaderDraftRows(headers: LlmProviderConfig["custom_headers"]): Hea
   }));
 }
 
+function maskSecretHint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("••••") || /^\$[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+    return trimmed;
+  }
+  if (trimmed.length <= 12) return "••••";
+  const prefixLen = trimmed.length >= 22 ? 6 : trimmed.length >= 16 ? 4 : 3;
+  return `${trimmed.slice(0, prefixLen)}••••${trimmed.slice(-4)}`;
+}
+
 function originOfUrl(raw: string): string {
   const s = raw.trim().replace(/#$/, "");
   if (!s) return "";
@@ -394,7 +405,7 @@ export function LlmProviderDetailPane({
                 needsKeyForOriginChange
                   ? "地址已变更，请输入新 API Key"
                   : hasSavedKey
-                    ? `已保存 · ${savedKeyHint}`
+                    ? `已保存 · ${maskSecretHint(savedKeyHint)}`
                     : activeProvider.preset === "ollama" || activeProvider.preset === "lmstudio"
                       ? "本地服务可留空"
                       : "sk-... 或 $API_KEY"
@@ -670,7 +681,7 @@ export function LlmProviderDetailPane({
                       !h.dirty && h.savedHint && h.key.toLowerCase() === h.origKey.toLowerCase()
                         ? originChanged
                           ? "地址已变更，请重新输入请求头值"
-                          : `已保存 · ${h.savedHint}`
+                          : `已保存 · ${maskSecretHint(h.savedHint)}`
                         : "Value"
                     }
                     value={h.value}

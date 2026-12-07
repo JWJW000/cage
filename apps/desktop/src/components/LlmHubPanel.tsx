@@ -333,16 +333,29 @@ export function LlmHubPanel({
       if (res?.ok && res.models.length > 0) {
         mutateHub((cur) => {
           if (!cur.providers.some((p) => p.id === targetId)) return cur;
-          const firstEnabled = res.models.find((m) => m.enabled);
-          const nextDefault =
-            cur.default_model ??
-            (firstEnabled ? { provider_id: targetId, model_id: firstEnabled.id } : null);
+          const enabledIds = new Set(res.models.filter((m) => m.enabled).map((m) => m.id));
+          const firstEnabled = res.models.find((m) => m.enabled) ?? null;
+          const reconcileRef = (
+            ref: typeof cur.default_model,
+            fallbackWhenEmpty: boolean
+          ) => {
+            if (!ref) {
+              return fallbackWhenEmpty && firstEnabled
+                ? { provider_id: targetId, model_id: firstEnabled.id }
+                : null;
+            }
+            if (ref.provider_id !== targetId) return ref;
+            if (enabledIds.has(ref.model_id)) return ref;
+            return firstEnabled ? { provider_id: targetId, model_id: firstEnabled.id } : null;
+          };
           return {
             ...cur,
             providers: cur.providers.map((p) =>
               p.id === targetId ? { ...p, models: res.models } : p
             ),
-            default_model: nextDefault,
+            default_model: reconcileRef(cur.default_model, true),
+            audit_model: reconcileRef(cur.audit_model, false),
+            fallback_model: reconcileRef(cur.fallback_model, false),
           };
         });
       }

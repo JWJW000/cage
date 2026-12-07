@@ -348,7 +348,7 @@ export function RepoPolicyCard({
                 ]}
               />
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr)", gap: 6 }}>
               <input
                 className="mac-input mono"
                 placeholder="保护写入路径，逗号分隔"
@@ -411,6 +411,10 @@ export function RepoPolicyCard({
                       const n = Number(s.trim());
                       return s.trim() && Number.isFinite(n) && n > 0 ? n : null;
                     };
+                    const parsedAllowedMcp = parseList(policyAllowedMcpDraft);
+                    const preserveDenyAllMcp =
+                      Boolean(policyReport?.raw_policy?.allowed_mcp_servers_enforced) &&
+                      (policyReport?.raw_policy?.allowed_mcp_servers?.length ?? 0) === 0;
                     const res = await onWriteRepoPolicy(
                       targetPath,
                       {
@@ -421,7 +425,9 @@ export function RepoPolicyCard({
                           policyReport?.raw_policy?.allowed_write_paths ?? [],
                         pass_env: policyReport?.raw_policy?.pass_env ?? [],
                         blocked_command_patterns: parseList(policyBlockedCmdDraft),
-                        allowed_mcp_servers: parseList(policyAllowedMcpDraft),
+                        allowed_mcp_servers: parsedAllowedMcp,
+                        allowed_mcp_servers_enforced:
+                          parsedAllowedMcp.length > 0 || preserveDenyAllMcp,
                         mcp_tool_rules: parseList(policyMcpRulesDraft),
                         daily_budget_usd: parseOptNum(policyDailyBudgetDraft),
                         monthly_budget_usd: parseOptNum(policyMonthlyBudgetDraft),
@@ -477,7 +483,7 @@ export function RepoPolicyCard({
                 </span>
               )}
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr auto", gap: 6 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) auto", gap: 6 }}>
               <input
                 className="mac-input mono"
                 placeholder="命令，如 rm -rf /"

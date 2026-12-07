@@ -582,6 +582,9 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
         showToast("预览状态下无法激活授权码", "info");
         return false;
       }
+      const opKey = "license-activate";
+      if (inFlightRef.current.has(opKey)) return false;
+      inFlightRef.current.add(opKey);
       try {
         const res = await invoke<LicenseState>("activate_license_key", { key });
         setLicense(res);
@@ -590,6 +593,8 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       } catch (e) {
         showToast(`激活失败：${String(e)}`, "err");
         return false;
+      } finally {
+        inFlightRef.current.delete(opKey);
       }
     },
     [showToast]
@@ -598,12 +603,17 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
 
   const handleDeactivateLicense = useCallback(async () => {
     if (IS_DEMO) return;
+    const opKey = "license-deactivate";
+    if (inFlightRef.current.has(opKey)) return;
+    inFlightRef.current.add(opKey);
     try {
       const res = await invoke<LicenseState>("clear_license_key");
       setLicense(res);
       showToast(res.message);
     } catch (e) {
       showToast(`解绑失败：${String(e)}`, "err");
+    } finally {
+      inFlightRef.current.delete(opKey);
     }
   }, [showToast]);
 

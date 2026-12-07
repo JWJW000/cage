@@ -781,6 +781,7 @@ html, body, #root {
 
 /* Inputs */
 .mac-input {
+  min-width: 0;
   height: 30px;
   padding: 0 10px;
   border-radius: var(--radius-control);

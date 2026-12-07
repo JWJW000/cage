@@ -557,18 +557,28 @@ export function MemoryFactInspectorDrawer({
                 </div>
 
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <button
-                    className="btn primary sm"
-                    disabled={savingLine}
-                    onClick={handleAcceptAiReview}
-                  >
-                    <Check size={12} />
-                    {savingLine
-                      ? "保存中..."
-                      : canEditActiveLine
-                      ? "采纳并保存"
-                      : "写入项目文档"}
-                  </button>
+                  {(canEditActiveLine && activeFact.line_number) ||
+                  (detail && !detail.summary.is_global) ? (
+                    <button
+                      className="btn primary sm"
+                      disabled={savingLine}
+                      onClick={handleAcceptAiReview}
+                    >
+                      <Check size={12} />
+                      {savingLine
+                        ? "保存中..."
+                        : canEditActiveLine
+                        ? "采纳并保存"
+                        : "写入项目文档"}
+                    </button>
+                  ) : (
+                    <button
+                      className="btn primary sm"
+                      onClick={() => onCopy(aiReviewDraft.suggested_line, "已复制建议文本")}
+                    >
+                      <Copy size={12} /> 复制建议文本
+                    </button>
+                  )}
                   {canEditActiveLine && (
                     <button
                       className="btn sm"

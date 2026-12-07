@@ -45,7 +45,7 @@ interface Props {
   onOpenExternalUrl: (url: string) => void;
   license: LicenseState | null;
   onActivateLicense: (key: string) => Promise<boolean | void> | void;
-  onDeactivateLicense: () => void;
+  onDeactivateLicense: () => Promise<void> | void;
   cageCliPath: string | null;
   installingCli: boolean;
   onInstallCli: () => void;
@@ -83,6 +83,7 @@ export function SettingsGeneralTab({
   const [confirmDeactivate, setConfirmDeactivate] = useState(false);
   const [rootsDraft, setRootsDraft] = useState(config.memory_watch_roots.join(", "));
   const [activatingLicense, setActivatingLicense] = useState(false);
+  const [deactivatingLicense, setDeactivatingLicense] = useState(false);
 
   const syncedRootsKey = config.memory_watch_roots.join(", ");
   useEffect(() => {
@@ -372,6 +373,7 @@ export function SettingsGeneralTab({
                   <button
                     type="button"
                     className="btn ghost sm"
+                    disabled={deactivatingLicense}
                     onClick={() => setConfirmDeactivate(false)}
                   >
                     取消
@@ -379,12 +381,19 @@ export function SettingsGeneralTab({
                   <button
                     type="button"
                     className="btn danger sm"
-                    onClick={() => {
-                      setConfirmDeactivate(false);
-                      onDeactivateLicense();
+                    disabled={deactivatingLicense}
+                    onClick={async () => {
+                      if (deactivatingLicense) return;
+                      setDeactivatingLicense(true);
+                      try {
+                        await onDeactivateLicense();
+                        setConfirmDeactivate(false);
+                      } finally {
+                        setDeactivatingLicense(false);
+                      }
                     }}
                   >
-                    确认取消授权
+                    {deactivatingLicense ? "处理中..." : "确认取消授权"}
                   </button>
                 </div>
               ) : (

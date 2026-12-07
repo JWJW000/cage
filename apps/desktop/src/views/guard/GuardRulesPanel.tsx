@@ -286,7 +286,7 @@ export function GuardRulesPanel({
 
         {showAddRule && (
           <div className="card" style={{ marginBottom: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1.4fr", gap: 8 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.4fr)", gap: 8 }}>
               <input
                 className="mac-input"
                 placeholder="规则名称"

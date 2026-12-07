@@ -2025,6 +2025,7 @@ export interface RepoPolicySpec {
   pass_env: string[];
   blocked_command_patterns: string[];
   allowed_mcp_servers: string[];
+  allowed_mcp_servers_enforced?: boolean;
   mcp_tool_rules?: string[];
   daily_budget_usd: number | null;
   monthly_budget_usd: number | null;

@@ -752,6 +752,7 @@ fn phase21_alt_key_cancels_destructive_and_approval_modals() {
 
     app.confirm_kill = Some(KillTarget::Session {
         pid: 999_999,
+        start_time: None,
         agent_name: "Claude".into(),
         project_name: "demo".into(),
         memory_bytes: 0,
@@ -894,7 +895,13 @@ fn phase24_tui_fast_refresh_dedups_port_ram_invalidates_races_and_guards_kill() 
     assert!(app.pending_refresh_dirty);
 
     app.kill_in_flight = Some(4242);
-    app.spawn_kill_managed_pid(9999);
+    app.spawn_kill_target(KillTarget::Session {
+        pid: 9999,
+        start_time: Some(12345),
+        agent_name: "Claude".into(),
+        project_name: "demo".into(),
+        memory_bytes: 0,
+    });
     assert_eq!(app.kill_in_flight, Some(4242));
     assert!(app.toast.contains("already in progress"));
     app.kill_action_tx.send(Err("aborted".into())).unwrap();
@@ -945,4 +952,71 @@ fn phase27_tui_overview_applies_filter_and_hides_zero_block_limit() {
         rendered.contains("5h Block: $3.50") && !rendered.contains("5h Block: $3.50 /"),
         "zero block limit must omit denominator: {rendered}"
     );
+}
+
+#[test]
+fn phase28_tui_approval_modal_pins_footer_and_session_kill_captures_start_time() {
+    let now = Utc::now();
+    let mut state = empty_collected_state();
+    state.pending_approvals.push(PendingApprovalRequest {
+        request_id: "req-p28-long".into(),
+        agent: "Claude".into(),
+        project: "long-proj".into(),
+        cwd: Some("/tmp/long-proj".into()),
+        tool_name: "Bash".into(),
+        summary: "echo very-long-command-argument ".repeat(24),
+        rule_verdict: Some("warn".into()),
+        created_at: now,
+        expires_at: now + chrono::Duration::seconds(45),
+    });
+    state.sessions.sessions.push(cage_core::sessions::LiveAgentSession {
+        id: "claude:p28-sess".into(),
+        agent_id: "claude".into(),
+        agent_name: "Claude Code".into(),
+        pid: Some(424242),
+        start_time: Some(1_700_000_999),
+        state: "working".into(),
+        project_name: "long-proj".into(),
+        project_path: "/tmp/long-proj".into(),
+        git_branch: None,
+        model: None,
+        context_tokens: 0,
+        context_limit_tokens: 200_000,
+        context_pct: 0,
+        session_cost_usd: 0.0,
+        cache_hit_pct: 0,
+        turns: 1,
+        idle_secs: 0,
+        active_duration_secs: 0,
+        memory_bytes: 0,
+        last_activity_at: now.to_rfc3339(),
+        last_tool: None,
+        attention_message: None,
+        transcript_path: None,
+    });
+    let mut app = AppState::from_parts(None, state);
+    app.approval_inspect_modal = Some(app.pending_approvals[0].clone());
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|f| draw_ui(f, &mut app)).unwrap();
+    let rendered = buffer_to_string(&terminal);
+    assert!(
+        rendered.contains("[A/y] Allow") && rendered.contains("[D/n] Deny"),
+        "long 512+ char approval summary on 80x24 must keep action footer pinned visible:\n{rendered}"
+    );
+    app.approval_inspect_modal = None;
+
+    app.tab = Tab::Sessions;
+    app.clamp_selections();
+    assert!(handle_key_event(&mut app, KeyCode::Char('x')).is_continue());
+    match app.confirm_kill {
+        Some(KillTarget::Session {
+            pid, start_time, ..
+        }) => {
+            assert_eq!(pid, 424242);
+            assert_eq!(start_time, Some(1_700_000_999));
+        }
+        other => panic!("expected KillTarget::Session with start_time, got {other:?}"),
+    }
 }

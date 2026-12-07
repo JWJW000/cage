@@ -569,6 +569,163 @@ fn extract_opencode_session_context(home: &Path, raw_sid: &str) -> Result<Resolv
     })
 }
 
+fn push_cursor_context_item(
+    item: &Value,
+    user_prompts: &mut Vec<String>,
+    assistant_summaries: &mut Vec<String>,
+    recent_errors: &mut Vec<String>,
+) {
+    let is_user = match item.get("type").and_then(|v| v.as_i64()) {
+        Some(1) => true,
+        Some(2) => false,
+        _ => item
+            .get("role")
+            .and_then(|v| v.as_str())
+            .is_some_and(|r| r.eq_ignore_ascii_case("user")),
+    };
+    let raw_text = item
+        .get("text")
+        .or_else(|| item.get("rawText"))
+        .or_else(|| item.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw_text.is_empty() {
+        return;
+    }
+    let redacted = redact_secrets_in_text(raw_text);
+    if is_user {
+        push_unique_capped(user_prompts, redacted.chars().take(500).collect(), 12);
+    } else {
+        push_unique_capped(assistant_summaries, redacted.chars().take(500).collect(), 8);
+    }
+    if looks_like_error_text(raw_text) {
+        push_unique_capped(recent_errors, redacted.chars().take(300).collect(), 8);
+    }
+}
+
+fn extract_cursor_session_context(home: &Path, raw_sid: &str) -> Result<ResolvedSessionContext> {
+    let Some(db_path) = crate::system::resolve_confined_home_sqlite_db(
+        home,
+        Path::new("Library/Application Support/Cursor/User/globalStorage/state.vscdb"),
+    ) else {
+        return Err(CageError::NotFound("未找到 Cursor 会话数据库".into()));
+    };
+    let tables = sqlite_tables(&db_path);
+    if !tables.contains("cursorDiskKV") {
+        return Err(CageError::NotFound("Cursor 会话表不存在".into()));
+    }
+    let sid = raw_sid.trim();
+    if sid.is_empty() {
+        return Err(CageError::NotFound("会话 ID 不能为空".into()));
+    }
+    let esc_sid = sid.replace('\'', "''");
+    let sql = format!(
+        "SELECT substr(CAST(value AS TEXT), 1, 2000001) AS val FROM cursorDiskKV WHERE key = 'composerData:{esc_sid}' LIMIT 1;"
+    );
+    let rows = crate::cost::run_sqlite_json_checked(&db_path, &sql)
+        .ok_or_else(|| CageError::Command("读取 Cursor 会话失败".into()))?;
+    if rows.is_empty() {
+        return Err(CageError::NotFound(format!("未找到 Cursor 会话：{sid}")));
+    }
+    let val_str = trim_capped_sql_tail(
+        rows[0].get("val").and_then(|v| v.as_str()).unwrap_or(""),
+        2_000_000,
+    );
+    let parsed = serde_json::from_str::<Value>(val_str).ok();
+    let project_path = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.get("workspacePath")
+                .or_else(|| v.get("projectPath"))
+                .or_else(|| v.get("name"))
+                .and_then(|s| s.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Cursor Composer")
+        .to_string();
+
+    let mut user_prompts = Vec::new();
+    let mut assistant_summaries = Vec::new();
+    let mut recent_errors = Vec::new();
+
+    if let Some(conv) = parsed
+        .as_ref()
+        .and_then(|v| v.get("conversation"))
+        .and_then(|v| v.as_array())
+    {
+        for item in conv.iter().take(120) {
+            push_cursor_context_item(
+                item,
+                &mut user_prompts,
+                &mut assistant_summaries,
+                &mut recent_errors,
+            );
+        }
+    }
+
+    if user_prompts.is_empty() && assistant_summaries.is_empty() {
+        let like_sid = sid
+            .replace('\'', "''")
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let bubble_sql = format!(
+            "SELECT substr(CAST(value AS TEXT), 1, 32001) AS val FROM cursorDiskKV WHERE key LIKE 'bubbleId:{like_sid}:%' ESCAPE '\\' ORDER BY rowid ASC LIMIT 120;"
+        );
+        if let Some(b_rows) = crate::cost::run_sqlite_json_checked(&db_path, &bubble_sql) {
+            for brow in b_rows {
+                let b_str = trim_capped_sql_tail(
+                    brow.get("val").and_then(|v| v.as_str()).unwrap_or(""),
+                    32000,
+                );
+                if let Ok(b_val) = serde_json::from_str::<Value>(b_str) {
+                    push_cursor_context_item(
+                        &b_val,
+                        &mut user_prompts,
+                        &mut assistant_summaries,
+                        &mut recent_errors,
+                    );
+                }
+            }
+        }
+    }
+
+    if user_prompts.is_empty() && assistant_summaries.is_empty() {
+        let fallback_raw = parsed
+            .as_ref()
+            .and_then(|v| {
+                v.get("text")
+                    .or_else(|| v.get("prompt"))
+                    .or_else(|| v.get("name"))
+                    .and_then(|s| s.as_str())
+            })
+            .unwrap_or(val_str)
+            .trim();
+        if !fallback_raw.is_empty() {
+            let redacted = redact_secrets_in_text(fallback_raw);
+            push_unique_capped(&mut user_prompts, redacted.chars().take(500).collect(), 12);
+            if looks_like_error_text(fallback_raw) {
+                push_unique_capped(&mut recent_errors, redacted.chars().take(300).collect(), 8);
+            }
+        }
+    }
+
+    Ok(ResolvedSessionContext {
+        session_id: format!("cursor:{sid}"),
+        raw_id: sid.to_string(),
+        agent_id: "cursor".into(),
+        agent_name: "Cursor".into(),
+        project_path: redact_secrets_in_text(&project_path),
+        branch: None,
+        user_prompts,
+        assistant_summaries,
+        touched_files: vec![],
+        recent_errors,
+    })
+}
+
 pub(crate) fn resolve_session_context_in(
     home: &Path,
     session_ref: &str,
@@ -645,6 +802,13 @@ pub(crate) fn resolve_session_context_in(
         }
         return extract_opencode_session_context(home, sid);
     }
+    if let Some(raw_sid) = trimmed.strip_prefix("cursor:") {
+        let sid = raw_sid.trim();
+        if sid.is_empty() {
+            return Err(CageError::NotFound("会话 ID 不能为空".into()));
+        }
+        return extract_cursor_session_context(home, sid);
+    }
 
     let (hint_agent, needle) = if let Some(rest) = trimmed.strip_prefix("claude:") {
         (Some("claude"), rest.trim())
@@ -667,6 +831,15 @@ pub(crate) fn resolve_session_context_in(
             "gemini" => extract_gemini_session_context(&cand.path),
             _ => extract_claude_session_context(&cand.path),
         };
+    }
+
+    if hint_agent.is_none() {
+        if let Ok(ctx) = extract_opencode_session_context(home, needle) {
+            return Ok(ctx);
+        }
+        if let Ok(ctx) = extract_cursor_session_context(home, needle) {
+            return Ok(ctx);
+        }
     }
 
     Err(CageError::NotFound(format!(

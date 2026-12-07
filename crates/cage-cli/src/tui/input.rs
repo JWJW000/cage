@@ -240,12 +240,8 @@ pub(super) fn handle_key_event_with_mods(
         }
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let pid = match target {
-                    KillTarget::Port(ref p) => p.pid,
-                    KillTarget::Session { pid, .. } => pid,
-                };
                 app.confirm_kill = None;
-                app.spawn_kill_managed_pid(pid);
+                app.spawn_kill_target(target);
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc | KeyCode::Char('q') => {
                 app.confirm_kill = None;
@@ -475,6 +471,7 @@ pub(super) fn handle_key_event_with_mods(
                         if let Some(pid) = sess.pid {
                             app.confirm_kill = Some(KillTarget::Session {
                                 pid,
+                                start_time: sess.start_time,
                                 agent_name: sess.agent_name.clone(),
                                 project_name: sess.project_name.clone(),
                                 memory_bytes: sess.memory_bytes,

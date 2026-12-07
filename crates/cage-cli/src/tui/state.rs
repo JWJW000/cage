@@ -53,6 +53,7 @@ pub(super) enum KillTarget {
     Port(PortEntry),
     Session {
         pid: u32,
+        start_time: Option<u64>,
         agent_name: String,
         project_name: String,
         memory_bytes: u64,
@@ -741,17 +742,36 @@ impl AppState {
         }
     }
 
-    pub(super) fn spawn_kill_managed_pid(&mut self, pid: u32) {
+    pub(super) fn spawn_kill_target(&mut self, target: KillTarget) {
         if let Some(active) = self.kill_in_flight {
             self.toast = format!("Stop operation already in progress for PID {active}.");
             return;
         }
+        let pid = match &target {
+            KillTarget::Port(p) => p.pid,
+            KillTarget::Session { pid, .. } => *pid,
+        };
         self.kill_in_flight = Some(pid);
-        self.toast = format!("Stopping PID {pid}...");
+        self.toast = match &target {
+            KillTarget::Port(p) => format!("Releasing port :{} (PID {})...", p.port, p.pid),
+            KillTarget::Session { pid, agent_name, .. } => {
+                format!("Stopping PID {pid} ({agent_name})...")
+            }
+        };
         if let Err(err) = spawn_guarded_worker(
             self.kill_action_tx.clone(),
             || Err("kill worker panicked".into()),
-            move || cage_core::system::safe_kill_managed_pid(pid).map_err(|e| e.to_string()),
+            move || match target {
+                KillTarget::Port(p) => cage_core::ports::kill_port(p.port, false, false)
+                    .map(|r| r.message)
+                    .map_err(|e| e.to_string()),
+                KillTarget::Session {
+                    pid, start_time, ..
+                } => cage_core::sessions::terminate_live_session_checked(
+                    pid, start_time, false, false,
+                )
+                .map_err(|e| e.to_string()),
+            },
         ) {
             self.kill_in_flight = None;
             self.toast = format!("Kill worker spawn failed: {err}");

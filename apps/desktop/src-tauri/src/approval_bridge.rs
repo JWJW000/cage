@@ -64,6 +64,7 @@ static GUARD_RELAY_RATE_WINDOW: OnceLock<Mutex<RelayRateState>> = OnceLock::new(
 
 fn enqueue_approval_notification(title: String, subtitle: String, body: String, play_sound: bool) {
     crate::tray::enqueue_macos_notification_throttled(
+        "approval",
         title,
         subtitle,
         body,

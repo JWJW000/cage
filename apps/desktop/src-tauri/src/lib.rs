@@ -1719,4 +1719,42 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn phase28_tray_notification_throttle_isolates_guard_and_approval_buckets() {
+        let mut last_by_key = std::collections::HashMap::new();
+        let t0 = Instant::now();
+        let gap = Duration::from_millis(1500);
+
+        assert!(should_deliver_throttled_notification(
+            &mut last_by_key,
+            "guard",
+            gap,
+            t0
+        ));
+        assert!(
+            !should_deliver_throttled_notification(
+                &mut last_by_key,
+                "guard",
+                gap,
+                t0 + Duration::from_millis(200)
+            ),
+            "rapid duplicate guard alerts within gap must still be throttled"
+        );
+        assert!(
+            should_deliver_throttled_notification(
+                &mut last_by_key,
+                "approval",
+                gap,
+                t0 + Duration::from_millis(200)
+            ),
+            "a recent guard notification must never suppress an interactive approval notification"
+        );
+        assert!(should_deliver_throttled_notification(
+            &mut last_by_key,
+            "guard",
+            gap,
+            t0 + Duration::from_millis(1600)
+        ));
+    }
 }

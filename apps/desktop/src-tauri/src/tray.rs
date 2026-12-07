@@ -64,7 +64,24 @@ struct NotificationJob {
     subtitle: String,
     body: String,
     play_sound: bool,
+    throttle_key: Option<&'static str>,
     min_interval: Option<Duration>,
+}
+
+pub(crate) fn should_deliver_throttled_notification(
+    last_by_key: &mut HashMap<&'static str, Instant>,
+    key: &'static str,
+    gap: Duration,
+    now: Instant,
+) -> bool {
+    if last_by_key
+        .get(key)
+        .is_some_and(|prev| now.saturating_duration_since(*prev) < gap)
+    {
+        return false;
+    }
+    last_by_key.insert(key, now);
+    true
 }
 
 static NOTIFICATION_TX: OnceLock<SyncSender<NotificationJob>> = OnceLock::new();
@@ -89,10 +106,11 @@ pub(crate) fn enqueue_macos_notification(
     body: impl AsRef<str>,
     play_sound: bool,
 ) {
-    enqueue_macos_notification_with_throttle(title, subtitle, body, play_sound, None);
+    enqueue_macos_notification_with_throttle(title, subtitle, body, play_sound, None, None);
 }
 
 pub(crate) fn enqueue_macos_notification_throttled(
+    throttle_key: &'static str,
     title: impl AsRef<str>,
     subtitle: impl AsRef<str>,
     body: impl AsRef<str>,
@@ -104,6 +122,7 @@ pub(crate) fn enqueue_macos_notification_throttled(
         subtitle,
         body,
         play_sound,
+        Some(throttle_key),
         Some(min_interval),
     );
 }
@@ -113,6 +132,7 @@ fn enqueue_macos_notification_with_throttle(
     subtitle: impl AsRef<str>,
     body: impl AsRef<str>,
     play_sound: bool,
+    throttle_key: Option<&'static str>,
     min_interval: Option<Duration>,
 ) {
     let (title, subtitle, body) =
@@ -120,13 +140,17 @@ fn enqueue_macos_notification_with_throttle(
     let tx = NOTIFICATION_TX.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<NotificationJob>(16);
         thread::spawn(move || {
-            let mut last_throttled: Option<Instant> = None;
+            let mut last_throttled: HashMap<&'static str, Instant> = HashMap::new();
             while let Ok(job) = rx.recv() {
-                if let Some(gap) = job.min_interval {
-                    if last_throttled.is_some_and(|prev| prev.elapsed() < gap) {
+                if let (Some(key), Some(gap)) = (job.throttle_key, job.min_interval) {
+                    if !should_deliver_throttled_notification(
+                        &mut last_throttled,
+                        key,
+                        gap,
+                        Instant::now(),
+                    ) {
                         continue;
                     }
-                    last_throttled = Some(Instant::now());
                 }
                 let _ = send_macos_notification_with_sound(
                     &job.title,
@@ -143,6 +167,7 @@ fn enqueue_macos_notification_with_throttle(
         subtitle,
         body,
         play_sound,
+        throttle_key,
         min_interval,
     });
 }
@@ -624,6 +649,7 @@ pub(crate) fn spawn_fast_event_watcher(app: AppHandle) {
                                 let rule = ev.rule_id.clone().unwrap_or_else(|| "CAGE".into());
                                 let subtitle = format!("[{rule}] {}", ev.tool_name);
                                 enqueue_macos_notification_throttled(
+                                    "guard",
                                     "Cage 已拦截高危 Agent 操作",
                                     subtitle,
                                     ev.excerpt.clone(),

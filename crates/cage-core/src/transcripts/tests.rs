@@ -1053,3 +1053,72 @@ fn phase27_replay_supports_gemini_json_and_cursor_sqlite_sessions() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase28_cursor_handoff_context_redacts_secrets_and_supports_bubbles() {
+    if Command::new("sqlite3").arg("--version").output().is_err() {
+        return;
+    }
+    let base = std::env::temp_dir().join(format!(
+        "cage_tr_p28_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let cur_dir = home.join("Library/Application Support/Cursor/User/globalStorage");
+    fs::create_dir_all(&cur_dir).unwrap();
+    let db = cur_dir.join("state.vscdb");
+    let secret = ["sk-ant-api03-", "CursorHandoffSecret9988776655"].concat();
+    let now_ms = Utc::now().timestamp_millis();
+
+    let composer_conv = serde_json::json!({
+        "name": "Cursor Conv App",
+        "workspacePath": "/tmp/cursor-conv",
+        "createdAt": now_ms,
+        "conversation": [
+            { "type": 1, "text": format!("Migrate DB using {secret}"), "createdAt": now_ms },
+            { "type": 2, "text": "Error: migration failed on step 2", "createdAt": now_ms + 1000 }
+        ]
+    })
+    .to_string()
+    .replace('\'', "''");
+    let composer_bubble = serde_json::json!({
+        "name": "Cursor Bubble App",
+        "createdAt": now_ms
+    })
+    .to_string()
+    .replace('\'', "''");
+    let b1 = serde_json::json!({ "type": 1, "text": format!("Inspect bubble key {secret}") })
+        .to_string()
+        .replace('\'', "''");
+    let b2 = serde_json::json!({ "type": 2, "text": "Bubble assistant summary" })
+        .to_string()
+        .replace('\'', "''");
+
+    let sql = format!(
+        "CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT); \
+         INSERT INTO cursorDiskKV VALUES ('composerData:cur-conv-p28', '{composer_conv}'); \
+         INSERT INTO cursorDiskKV VALUES ('composerData:cur-bub-p28', '{composer_bubble}'); \
+         INSERT INTO cursorDiskKV VALUES ('bubbleId:cur-bub-p28:1', '{b1}'); \
+         INSERT INTO cursorDiskKV VALUES ('bubbleId:cur-bub-p28:2', '{b2}');"
+    );
+    assert!(Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap().success());
+
+    let ctx1 = resolve_session_context_in(&home, "cursor:cur-conv-p28").unwrap();
+    assert_eq!(ctx1.session_id, "cursor:cur-conv-p28");
+    assert_eq!(ctx1.agent_id, "cursor");
+    assert_eq!(ctx1.project_path, "/tmp/cursor-conv");
+    assert_eq!(ctx1.user_prompts.len(), 1);
+    assert!(!ctx1.user_prompts[0].contains("CursorHandoffSecret"));
+    assert_eq!(ctx1.assistant_summaries.len(), 1);
+    assert_eq!(ctx1.recent_errors.len(), 1);
+
+    let ctx2 = resolve_session_context_in(&home, "cur-bub-p28").unwrap();
+    assert_eq!(ctx2.session_id, "cursor:cur-bub-p28");
+    assert_eq!(ctx2.user_prompts.len(), 1);
+    assert!(!ctx2.user_prompts[0].contains("CursorHandoffSecret"));
+    assert_eq!(ctx2.assistant_summaries, vec!["Bubble assistant summary"]);
+
+    let _ = fs::remove_dir_all(&base);
+}

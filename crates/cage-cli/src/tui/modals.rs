@@ -4,7 +4,7 @@ use cage_core::approval::PendingApprovalRequest;
 use cage_core::checkpoint::CheckpointItem;
 use cage_core::guard::redact_secrets_in_text;
 use chrono::{Local, Utc};
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -120,21 +120,25 @@ pub(super) fn draw_approval_inspect_modal(f: &mut Frame, req: &PendingApprovalRe
         Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
     )));
     lines.push(Line::from(redact_secrets_in_text(&req.summary)));
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" PermissionRequest Inspector ")
+        .border_style(Style::default().fg(Color::Yellow));
+    let inner = block.inner(popup);
+    f.render_widget(block, popup);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let body = Paragraph::new(lines).wrap(Wrap { trim: true });
+    let footer = Paragraph::new(Line::from(Span::styled(
         "[A/y] Allow   [D/n] Deny   [Esc/v] Close",
         Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
     )));
-
-    let modal = Paragraph::new(lines)
-        .wrap(Wrap { trim: true })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" PermissionRequest Inspector ")
-                .border_style(Style::default().fg(Color::Yellow)),
-        );
-    f.render_widget(modal, popup);
+    f.render_widget(body, chunks[0]);
+    f.render_widget(footer, chunks[1]);
 }
 
 pub(super) fn draw_prune_modal(f: &mut Frame, keep: usize, total: usize) {
@@ -389,6 +393,7 @@ pub(super) fn draw_kill_modal(f: &mut Frame, target: &KillTarget) {
             agent_name,
             project_name,
             memory_bytes,
+            ..
         } => (
             " Confirm Session Termination ",
             format!("Send SIGTERM to PID {} · {}?", pid, agent_name),

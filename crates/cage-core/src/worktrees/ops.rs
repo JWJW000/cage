@@ -102,15 +102,12 @@ pub fn commit_worktree(
         });
     }
 
-    let commit_out = Command::new("git")
-        .current_dir(&wt_canon)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_OBJECT_DIRECTORY")
-        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
-        .args(["-c", "core.fsmonitor=false", "commit", "-m", msg])
-        .output()?;
+    let mut commit_cmd = crate::system::safe_git_cmd_preserving_hooks_path(&wt_canon);
+    commit_cmd.env_remove("GIT_INDEX_FILE");
+    if bypass_gate {
+        commit_cmd.env("CAGE_SKIP_HOOK", "1");
+    }
+    let commit_out = commit_cmd.args(["commit", "-m", msg]).output()?;
     if !commit_out.status.success() {
         return Err(CageError::Command(format!(
             "Git 提交失败：{}",

@@ -251,33 +251,36 @@ fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Result<Option
         return Ok(None);
     }
     if let Some(parent) = lock_path.parent() {
-        match fs::symlink_metadata(parent) {
-            Ok(pmeta) => {
-                if pmeta.file_type().is_symlink() || !pmeta.is_dir() {
+        if exclusive {
+            crate::system::ensure_non_symlink_parent_dirs(&lock_path)?;
+            let is_cage_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("cage"));
+            if is_cage_dir {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        } else {
+            if crate::system::verify_no_symlink_ancestors(&lock_path).is_err() {
+                return Ok(None);
+            }
+            match fs::symlink_metadata(parent) {
+                Ok(pmeta) if !pmeta.file_type().is_symlink() && pmeta.is_dir() => {}
+                Ok(_) => {
                     return Err(crate::CageError::SafetyBlocked(format!(
                         "信任库目录为符号链接或非常规目录：{}",
                         parent.display()
                     )));
                 }
-            }
-            Err(e) if !exclusive
-                && matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) =>
-            {
-                return Ok(None);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::create_dir_all(parent)?;
-            }
-            Err(e) => return Err(crate::CageError::Io(e)),
-        }
-        if exclusive {
-            if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    return Ok(None);
                 }
+                Err(e) => return Err(crate::CageError::Io(e)),
             }
         }
     }
@@ -296,17 +299,31 @@ fn acquire_trust_store_lock(store_path: &Path, exclusive: bool) -> Result<Option
             .read(true)
             .write(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&lock_path)?;
+        if !f.metadata()?.is_file() {
+            return Err(crate::CageError::SafetyBlocked(format!(
+                "信任库锁文件为非常规文件：{}",
+                lock_path.display()
+            )));
+        }
         let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
         f
     } else {
         match fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&lock_path)
         {
-            Ok(f) => f,
+            Ok(f) => {
+                if !f.metadata()?.is_file() {
+                    return Err(crate::CageError::SafetyBlocked(format!(
+                        "信任库锁文件为非常规文件：{}",
+                        lock_path.display()
+                    )));
+                }
+                f
+            }
             Err(e)
                 if matches!(
                     e.kind(),
@@ -377,9 +394,7 @@ pub(super) fn modify_trust_store_at<F>(path: &Path, mutator: F) -> Result<()>
 where
     F: FnOnce(&mut TrustedPolicyStore),
 {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    crate::system::ensure_non_symlink_parent_dirs(path)?;
     #[cfg(unix)]
     let _guard = acquire_trust_store_lock(path, true)?;
     let mut store = load_trust_store_strict_unlocked(path)?;

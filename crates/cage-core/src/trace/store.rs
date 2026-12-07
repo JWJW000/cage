@@ -16,10 +16,12 @@ fn acquire_trace_lock(trace_path: &Path, exclusive: bool) -> Result<Option<Trace
     if exclusive {
         crate::system::ensure_non_symlink_parent_dirs(&lock_path)?;
         if let Some(parent) = lock_path.parent() {
-            if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                }
+            let is_cage_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("cage"));
+            if is_cage_dir {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
     } else {
@@ -134,10 +136,12 @@ pub(crate) fn append_tool_trace_sanitized_at(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if !pmeta.file_type().is_symlink() && pmeta.is_dir() {
-                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-                }
+            let is_cage_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("cage"));
+            if is_cage_dir {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
             }
         }
     }

@@ -442,3 +442,28 @@ fn phase22_attention_rejects_fifo_event_and_lock_files_without_blocking() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase28_attention_message_strips_ansi_and_control_chars() {
+    let path = temp_jsonl_path("p28-ansi.jsonl");
+    let payload = json!({
+        "hook_event_name": "PermissionRequest",
+        "cwd": "/tmp/ansi-proj",
+        "message": "\u{001b}[31mALERT\u{001b}[0m\u{0007}\nRun \u{001b}]52;c;YWJj\u{0007}ok"
+    })
+    .to_string();
+    let ev = try_ingest_hook_payload_at(&payload, None, &path)
+        .unwrap()
+        .expect("PermissionRequest recorded");
+    assert!(!ev.message.contains('\x1b'), "ESC must be stripped: {:?}", ev.message);
+    assert!(!ev.message.contains('\x07'), "BEL must be stripped: {:?}", ev.message);
+    assert!(!ev.message.contains('\n'), "newline must be collapsed: {:?}", ev.message);
+    assert!(ev.message.contains("ALERT") && ev.message.contains("Run"));
+
+    let stored = read_attention_events_at(&path, 5);
+    assert_eq!(stored.len(), 1);
+    assert!(!stored[0].message.contains('\x1b'));
+    assert!(!stored[0].message.contains('\n'));
+
+    let _ = fs::remove_dir_all(path.parent().unwrap());
+}

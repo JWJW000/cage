@@ -2,7 +2,8 @@ use super::discover::{find_all_cli_binaries_in, proc_matches_agent, RunningProc}
 use super::registry::AGENT_SPECS;
 use super::uninstall::{
     assert_safe_agent_target, build_agent_uninstall_plan_in, execute_agent_uninstall_in,
-    extract_brew_formula_from_path, extract_npm_package_with_prefix,
+    extract_brew_formula_from_path, extract_brew_prefix_and_formula_from_path,
+    extract_npm_package_with_prefix,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -343,4 +344,35 @@ use std::path::{Path, PathBuf};
             plan.program_items
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase28_alma_proc_needle_and_brew_prefix_extraction() {
+        let alma_spec = AGENT_SPECS.iter().find(|s| s.id == "alma").unwrap();
+        let unrelated_user = RunningProc {
+            name: "python3".into(),
+            argv: vec!["python3".into(), "/users/alma/project/server.py".into()],
+        };
+        assert!(
+            !proc_matches_agent(&unrelated_user, alma_spec),
+            "/users/alma/... path must not false-match Alma app"
+        );
+        let real_alma = RunningProc {
+            name: "alma".into(),
+            argv: vec!["/applications/alma.app/contents/macos/alma".into()],
+        };
+        assert!(proc_matches_agent(&real_alma, alma_spec));
+
+        assert_eq!(
+            extract_brew_prefix_and_formula_from_path(Path::new(
+                "/usr/local/Cellar/codex/0.2.0/bin/codex"
+            )),
+            Some(("/usr/local", "codex".to_string()))
+        );
+        assert_eq!(
+            extract_brew_prefix_and_formula_from_path(Path::new(
+                "/home/linuxbrew/.linuxbrew/Cellar/aider/0.82.0/bin/aider"
+            )),
+            Some(("/home/linuxbrew/.linuxbrew", "aider".to_string()))
+        );
     }

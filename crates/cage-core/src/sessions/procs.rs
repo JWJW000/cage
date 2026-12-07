@@ -149,7 +149,10 @@ fn classify_npx_style(args: &[String]) -> Option<(&'static str, &'static str)> {
             i += 1;
             continue;
         }
-        if matches!(tok, "-c" | "--call") {
+        if matches!(tok, "-c" | "--call")
+            || tok.starts_with("--call=")
+            || (tok.starts_with("-c") && tok.len() > 2 && !tok.starts_with("--"))
+        {
             return None;
         }
         if matches!(
@@ -181,7 +184,10 @@ fn first_positional_arg<'a>(
             let next = args.get(i + 1)?.as_str();
             return Some((next, &args[i + 2..]));
         }
-        if stop_flags.contains(&tok) {
+        if stop_flags
+            .iter()
+            .any(|sf| tok == *sf || tok.strip_prefix(sf).is_some_and(|rest| rest.starts_with('=')))
+        {
             return None;
         }
         if value_flags.contains(&tok) {

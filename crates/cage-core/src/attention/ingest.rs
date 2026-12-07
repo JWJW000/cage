@@ -3,7 +3,6 @@ use super::{
     attention_events_path, next_attention_id, sanitize_single_line_field, AttentionEvent,
     AttentionKind,
 };
-use crate::guard::redact_secrets_in_text;
 use crate::Result;
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -179,7 +178,7 @@ pub(crate) fn try_ingest_hook_value_at(
         } else {
             clean_project
         },
-        message: truncate_chars(&redact_secrets_in_text(&raw_msg), 240),
+        message: sanitize_single_line_field(&raw_msg, 240),
         cwd: clean_cwd,
         timestamp: Utc::now(),
         acknowledged: false,

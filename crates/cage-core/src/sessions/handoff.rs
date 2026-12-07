@@ -253,6 +253,9 @@ pub(super) fn add_cage_git_exclude_if_applicable(target_path: &Path) {
         return;
     }
 
+    let Ok(_lock) = crate::system::AdvisoryFileLock::acquire_exclusive(&info_dir.join(".exclude.lock")) else {
+        return;
+    };
     let exclude = info_dir.join("exclude");
     if let Ok(meta) = fs::symlink_metadata(&exclude) {
         if meta.file_type().is_symlink() || !meta.is_file() {
@@ -294,9 +297,12 @@ pub(super) fn add_cage_git_exclude_if_applicable(target_path: &Path) {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            write_opts.custom_flags(libc::O_NOFOLLOW);
+            write_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         if let Ok(mut f) = write_opts.open(&exclude) {
+            if !f.metadata().is_ok_and(|m| m.is_file()) {
+                return;
+            }
             let needs_nl = !existing_bytes.is_empty() && !existing_bytes.ends_with(b"\n");
             let suffix = if needs_nl { b"\n.cage/\n".as_slice() } else { b".cage/\n".as_slice() };
             let _ = f.write_all(suffix);
@@ -437,12 +443,14 @@ pub(crate) fn generate_session_handoff_in(
         }
     }
 
+    let mut git_status_fence: Option<String> = None;
     if !git_status_short.is_empty() {
         let status_body = git_status_short.join("\n");
         let fence = crate::transcripts::dynamic_md_fence(&status_body);
         md.push_str(&format!("\n## Git Status\n{fence}text\n"));
         md.push_str(&status_body);
         md.push_str(&format!("\n{fence}\n"));
+        git_status_fence = Some(fence);
     }
 
     if !recent_errors.is_empty() {
@@ -462,7 +470,16 @@ pub(crate) fn generate_session_handoff_in(
             .chars()
             .take(budget.saturating_sub(suffix_reserve))
             .collect();
-        let opens = truncated.matches("<telemetry_context").count();
+        if let Some(ref fence) = git_status_fence {
+            let open_tag = format!("{fence}text");
+            let open_fences = truncated.lines().filter(|l| l.trim() == open_tag).count();
+            let close_fences = truncated.lines().filter(|l| l.trim() == fence).count();
+            if open_fences > close_fences {
+                truncated.push('\n');
+                truncated.push_str(fence);
+            }
+        }
+        let opens = truncated.matches("<telemetry_context ").count();
         let closes = truncated.matches("</telemetry_context>").count();
         if opens > closes {
             truncated.push_str("\n</telemetry_context>");

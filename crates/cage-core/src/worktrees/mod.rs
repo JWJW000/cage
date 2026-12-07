@@ -168,6 +168,47 @@ pub(super) fn common_dir_owns_linked_worktree(common_canon: &Path, top_canon: &P
     false
 }
 
+fn common_dir_owns_configured_worktree(common_canon: &Path, top_canon: &Path) -> bool {
+    let config_path = common_canon.join("config");
+    let Some(content) = crate::system::read_file_capped_nofollow(&config_path, 64 * 1024) else {
+        return false;
+    };
+    let mut in_core = false;
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_core = line[1..line.len() - 1].trim().eq_ignore_ascii_case("core");
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if !k.trim().eq_ignore_ascii_case("worktree") {
+            continue;
+        }
+        let val = v.trim().trim_matches('"');
+        if val.is_empty() || val.contains(['\0', '\r']) {
+            continue;
+        }
+        let p = PathBuf::from(val);
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            common_canon.join(p)
+        };
+        if fs::canonicalize(&abs).is_ok_and(|c| c == top_canon) {
+            return true;
+        }
+    }
+    false
+}
+
 fn resolve_verified_commondir(git_dir: &Path) -> Option<PathBuf> {
     let gd_meta = fs::symlink_metadata(git_dir).ok()?;
     if gd_meta.file_type().is_symlink() || !gd_meta.is_dir() {
@@ -224,7 +265,9 @@ pub(crate) fn git_common_dir(dir: &Path) -> Option<PathBuf> {
                 dir_canon.join(gd_p)
             };
             let common = resolve_verified_commondir(&gd_abs)?;
-            if common.starts_with(&dir_canon) || common_dir_owns_linked_worktree(&common, &dir_canon)
+            if common.starts_with(&dir_canon)
+                || common_dir_owns_linked_worktree(&common, &dir_canon)
+                || common_dir_owns_configured_worktree(&common, &dir_canon)
             {
                 return Some(common);
             }

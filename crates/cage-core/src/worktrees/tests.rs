@@ -930,3 +930,132 @@ fn phase26_worktrees_git_safe_cmd_scrubs_git_dir_env_overrides() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase28_worktrees_bypass_gate_submodule_main_and_missing_locked_prune() {
+    let base = std::env::temp_dir().join(format!(
+        "cage_wt_p28_{}_{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or(0)
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let run_git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "t@t"]);
+    run_git(&repo, &["config", "user.name", "t"]);
+    fs::write(repo.join("app.txt"), "v1\n").unwrap();
+    run_git(&repo, &["add", "app.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let hook_marker = base.join("hook_ran.txt");
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho \"skip=$CAGE_SKIP_HOOK\" > \"{}\"\n[ \"$CAGE_SKIP_HOOK\" = \"1\" ] && exit 0\nexit 1\n",
+                hook_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(repo.join("app.txt"), "v2\n").unwrap();
+        let committed = commit_worktree(&repo.display().to_string(), "p28 bypass", true, true).unwrap();
+        assert!(committed.ok);
+        assert_eq!(
+            fs::read_to_string(&hook_marker).unwrap().trim(),
+            "skip=1",
+            "bypass_gate commit must execute hooks with CAGE_SKIP_HOOK=1 rather than disabling all hooks"
+        );
+    }
+
+    let sub_gitdir = base.join("super/.git/modules/sub");
+    fs::create_dir_all(&sub_gitdir).unwrap();
+    run_git(&sub_gitdir, &["init", "--bare", "-q"]);
+    let sub_wt = base.join("super/sub");
+    fs::create_dir_all(&sub_wt).unwrap();
+    fs::write(
+        sub_wt.join(".git"),
+        format!("gitdir: {}\n", sub_gitdir.display()),
+    )
+    .unwrap();
+    let sub_canon = fs::canonicalize(&sub_wt).unwrap();
+    run_git(&sub_canon, &["config", "core.bare", "false"]);
+    run_git(&sub_canon, &["config", "core.worktree", sub_canon.to_str().unwrap()]);
+    fs::write(sub_canon.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+    run_git(&sub_canon, &["add", "lib.rs"]);
+    run_git(&sub_canon, &["commit", "-q", "-m", "sub init"]);
+    let sub_radar = scan_worktrees_from_inputs(
+        std::slice::from_ref(&sub_canon),
+        &[],
+        &[],
+        false,
+        Utc::now(),
+    );
+    let sub_entry = sub_radar
+        .repos
+        .iter()
+        .flat_map(|r| r.worktrees.iter())
+        .next()
+        .expect("submodule worktree discovered");
+    assert!(
+        sub_entry.is_main,
+        "git submodule (.git file without commondir) must be marked is_main=true: {sub_entry:?}"
+    );
+    assert!(
+        prune_worktree(&sub_entry.path, true, false).is_err() && sub_canon.is_dir(),
+        "submodule main worktree must never be pruned"
+    );
+
+    let wt_missing_locked = repo.join(".worktrees/wt-missing-locked");
+    fs::create_dir_all(wt_missing_locked.parent().unwrap()).unwrap();
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            wt_missing_locked.to_str().unwrap(),
+            "-b",
+            "feat/missing-locked",
+        ],
+    );
+    run_git(
+        &repo,
+        &["worktree", "lock", wt_missing_locked.to_str().unwrap()],
+    );
+    let wt_canon = fs::canonicalize(&wt_missing_locked).unwrap();
+    fs::remove_dir_all(&wt_canon).unwrap();
+    let pruned = prune_worktree(&wt_canon.display().to_string(), true, false).unwrap();
+    assert!(pruned.ok);
+    let remaining = list_porcelain_worktrees(&repo);
+    assert!(
+        !remaining.iter().any(|p| p.path == wt_canon),
+        "force-pruned missing locked worktree must be unregistered from git worktree list: {remaining:?}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

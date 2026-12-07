@@ -45,6 +45,42 @@ struct RepoScanOutcome {
     bloat_bytes: u64,
 }
 
+fn is_main_git_worktree(wt_path: &Path) -> bool {
+    let dot_git = wt_path.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&dot_git) {
+        if meta.file_type().is_symlink() {
+            return false;
+        }
+        if meta.is_dir() {
+            return true;
+        }
+        if !meta.is_file() {
+            return false;
+        }
+        let Some(content) = crate::system::read_file_capped_nofollow(&dot_git, 4096) else {
+            return false;
+        };
+        let Some(raw) = content
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let gd_p = PathBuf::from(raw);
+        let resolved = if gd_p.is_absolute() {
+            gd_p
+        } else {
+            wt_path.join(gd_p)
+        };
+        return resolved.is_dir() && !resolved.join("commondir").exists();
+    }
+    wt_path.join("HEAD").is_file()
+        && wt_path.join("objects").is_dir()
+        && !wt_path.join("commondir").exists()
+}
+
 fn inspect_single_repo_worktrees(
     common_dir: PathBuf,
     sample_dir: PathBuf,
@@ -113,11 +149,7 @@ fn inspect_single_repo_worktrees(
         .is_some_and(|b| porcelain[0].branch == b);
     let wt_is_main_flags: Vec<bool> = porcelain
         .iter()
-        .map(|wt| {
-            fs::symlink_metadata(wt.path.join(".git"))
-                .map(|m| !m.file_type().is_symlink() && m.is_dir())
-                .unwrap_or(false)
-        })
+        .map(|wt| is_main_git_worktree(&wt.path))
         .collect();
 
     let mut per_wt_data: Vec<(Vec<String>, bool, Option<i64>, u64)> = if porcelain.len() == 1 {
@@ -683,6 +715,11 @@ pub fn prune_worktree(
     };
 
     if !target_exists || wt.is_prunable {
+        if force && wt.is_locked {
+            let _ = git_safe_cmd(&git_exec_dir)
+                .args(["worktree", "unlock", "--", &wt.path])
+                .output();
+        }
         let prune_out = git_safe_cmd(&git_exec_dir)
             .args(["worktree", "prune"])
             .output()?;
@@ -690,6 +727,16 @@ pub fn prune_worktree(
             return Err(CageError::Command(format!(
                 "git worktree prune 失败：{}",
                 String::from_utf8_lossy(&prune_out.stderr).trim()
+            )));
+        }
+        let target_canon = canonical_path_buf(Path::new(&wt.path));
+        let still_registered = list_porcelain_worktrees(&git_exec_dir)
+            .into_iter()
+            .any(|p| p.path == target_canon || p.path.display().to_string() == wt.path);
+        if still_registered {
+            return Err(CageError::Command(format!(
+                "git worktree prune 未能移除失效的 linked worktree `{}`（可能仍处于锁定状态）",
+                wt.name
             )));
         }
         return Ok(WorktreePruneResult {

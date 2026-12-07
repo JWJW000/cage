@@ -660,3 +660,56 @@ monthly_usd = 9999.0
         );
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase28_policy_warn_does_not_shadow_repo_block_and_preserves_custom_dir_mode() {
+        let base = std::env::temp_dir().join(format!(
+            "cage_pol_p28_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(repo.join(".git/objects")).unwrap();
+        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            repo.join(".cage.toml"),
+            "[guard]\nblocked_command_patterns = [\"deploy-prod\"]\n",
+        )
+        .unwrap();
+
+        let chk = evaluate_policy_check(
+            repo.to_str().unwrap(),
+            Some("sudo deploy-prod --all"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            chk.overall_decision, "block",
+            "builtin Warn (sudo) must not short-circuit repo blocked_command_patterns: {chk:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let custom_dir = base.join("shared_dir");
+            fs::create_dir_all(&custom_dir).unwrap();
+            fs::set_permissions(&custom_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let store_path = custom_dir.join("trusted-policies.json");
+            trust_repo_policy_with(
+                repo.to_str().unwrap(),
+                false,
+                &store_path,
+                &CageConfig::default(),
+            )
+            .unwrap();
+            let mode = fs::metadata(&custom_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o755,
+                "saving trust store in non-cage parent dir must not chmod parent to 0700"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }

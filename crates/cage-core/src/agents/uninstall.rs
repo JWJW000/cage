@@ -184,12 +184,18 @@ fn is_protected_runtime_brew_formula(formula: &str) -> bool {
     )
 }
 
-pub(super) fn extract_brew_formula_from_path(real_path: &Path) -> Option<String> {
+pub(super) fn extract_brew_prefix_and_formula_from_path(
+    real_path: &Path,
+) -> Option<(&'static str, String)> {
     let s = real_path.to_string_lossy();
-    let rest = s
-        .strip_prefix("/opt/homebrew/Cellar/")
-        .or_else(|| s.strip_prefix("/usr/local/Cellar/"))
-        .or_else(|| s.strip_prefix("/home/linuxbrew/.linuxbrew/Cellar/"))?;
+    let (prefix, rest) = if let Some(r) = s.strip_prefix("/opt/homebrew/Cellar/") {
+        ("/opt/homebrew", r)
+    } else if let Some(r) = s.strip_prefix("/usr/local/Cellar/") {
+        ("/usr/local", r)
+    } else {
+        let r = s.strip_prefix("/home/linuxbrew/.linuxbrew/Cellar/")?;
+        ("/home/linuxbrew/.linuxbrew", r)
+    };
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 4 || parts[2] != "bin" || parts[1].is_empty() || parts[3].is_empty() {
         return None;
@@ -198,7 +204,11 @@ pub(super) fn extract_brew_formula_from_path(real_path: &Path) -> Option<String>
     if !is_valid_brew_formula(formula) || is_protected_runtime_brew_formula(formula) {
         return None;
     }
-    Some(formula.to_string())
+    Some((prefix, formula.to_string()))
+}
+
+pub(super) fn extract_brew_formula_from_path(real_path: &Path) -> Option<String> {
+    extract_brew_prefix_and_formula_from_path(real_path).map(|(_, f)| f)
 }
 
 fn run_pkg_uninstall_cmd(cmd: &mut Command, timeout: std::time::Duration) -> bool {
@@ -727,11 +737,17 @@ pub(super) fn execute_agent_uninstall_in(
             "brew_package" => {
                 let bin_path = PathBuf::from(&item.path);
                 let resolved = fs::canonicalize(&bin_path).unwrap_or_else(|_| bin_path.clone());
-                if let Some(formula) = extract_brew_formula_from_path(&resolved) {
-                    let brew_bin = if Path::new("/opt/homebrew/bin/brew").is_file() {
+                if let Some((prefix, formula)) = extract_brew_prefix_and_formula_from_path(&resolved)
+                {
+                    let preferred_brew = format!("{prefix}/bin/brew");
+                    let brew_bin = if Path::new(&preferred_brew).is_file() {
+                        preferred_brew.as_str()
+                    } else if Path::new("/opt/homebrew/bin/brew").is_file() {
                         "/opt/homebrew/bin/brew"
                     } else if Path::new("/usr/local/bin/brew").is_file() {
                         "/usr/local/bin/brew"
+                    } else if Path::new("/home/linuxbrew/.linuxbrew/bin/brew").is_file() {
+                        "/home/linuxbrew/.linuxbrew/bin/brew"
                     } else {
                         "brew"
                     };

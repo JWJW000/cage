@@ -161,7 +161,7 @@ pub(super) const AGENT_SPECS: &[AgentSpec] = &[
         skill_rel_dirs: &[],
         rule_rel_paths: &[],
         memory_rel_paths: &[".alma/activity-records", ".config/alma/tool-overflow"],
-        proc_needles: &["alma.app", "/alma"],
+        proc_needles: &["alma.app"],
         hook_agent_id: None,
         summary: "Alma 桌面 AI 助手（含活动记录与工具缓存）",
     },

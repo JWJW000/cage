@@ -1,10 +1,8 @@
-use super::ingest::truncate_chars;
 use super::{
     attention_events_path, ensure_private_parent_dir, reject_symlink_path,
     sanitize_single_line_field, AttentionEvent, KEEP_ATTENTION_EVENTS,
     MAX_ATTENTION_KEPT_BYTES, MAX_ATTENTION_READ_BYTES, MAX_ATTENTION_ROTATE_BYTES,
 };
-use crate::guard::redact_secrets_in_text;
 use crate::{CageError, Result};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -129,7 +127,7 @@ pub fn append_attention_event_at(path: &Path, event: &AttentionEvent) -> Result<
         .as_deref()
         .map(|c| sanitize_single_line_field(c, 512))
         .filter(|s| !s.is_empty());
-    sanitized.message = truncate_chars(&redact_secrets_in_text(&sanitized.message), 240);
+    sanitized.message = sanitize_single_line_field(&sanitized.message, 240);
 
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);

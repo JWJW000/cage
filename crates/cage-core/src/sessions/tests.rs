@@ -1022,3 +1022,59 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase28_procs_equals_stop_flags_and_handoff_truncation_tags() {
+        assert!(classify_running_agent("node", "node --eval=claude").is_none());
+        assert!(classify_running_agent("node", "node --print=codex").is_none());
+        assert!(classify_running_agent("npx", "npx --call=claude").is_none());
+        assert!(classify_running_agent("npx", "npx -cclaude").is_none());
+
+        let base = std::env::temp_dir().join(format!(
+            "cage_sessions_p28_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join(".claude/projects/-tmp-p28-handoff");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let now = Utc::now().to_rfc3339();
+        let long_msg = "step details ".repeat(220);
+        fs::write(
+            proj_dir.join("p28-trunc.jsonl"),
+            [
+                serde_json::json!({
+                    "type": "user",
+                    "sessionId": "p28-trunc",
+                    "cwd": "/tmp/p28-handoff",
+                    "timestamp": now,
+                    "message": { "role": "user", "content": format!("Goal: {long_msg}") }
+                }),
+                serde_json::json!({
+                    "type": "assistant",
+                    "sessionId": "p28-trunc",
+                    "cwd": "/tmp/p28-handoff",
+                    "timestamp": now,
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": long_msg }] }
+                }),
+            ]
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let rep =
+            super::handoff::generate_session_handoff_in(&base, "claude:p28-trunc", "codex", 1100, None)
+                .unwrap();
+        assert!(rep.prompt_markdown.ends_with("[Truncated]"));
+        assert_eq!(
+            rep.prompt_markdown.matches("<telemetry_context ").count(),
+            rep.prompt_markdown.matches("</telemetry_context>").count(),
+            "truncated handoff must balance <telemetry_context> tags without counting backticked prose"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

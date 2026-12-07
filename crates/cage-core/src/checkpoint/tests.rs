@@ -542,6 +542,8 @@ use std::process::Command;
         );
         git_in(&repo, &["commit", "-q", "-m", "add sub"]);
         let sub_dir = repo.join("vendor/sub");
+        git_in(&sub_dir, &["config", "user.email", "t@cage.local"]);
+        git_in(&sub_dir, &["config", "user.name", "T"]);
         fs::write(sub_dir.join("s.txt"), "v2\n").unwrap();
         git_in(&sub_dir, &["add", "."]);
         git_in(&sub_dir, &["commit", "-q", "-m", "sub2"]);

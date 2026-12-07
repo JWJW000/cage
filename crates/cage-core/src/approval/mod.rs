@@ -214,12 +214,9 @@ fn fill_csprng_bytes(bytes: &mut [u8]) -> bool {
         if filled == bytes.len() {
             return true;
         }
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            if f.read_exact(bytes).is_ok() {
-                return true;
-            }
-        }
-        false
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(bytes))
+            .is_ok()
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -231,12 +228,9 @@ fn fill_csprng_bytes(bytes: &mut [u8]) -> bool {
     )))]
     {
         use std::io::Read;
-        if let Ok(mut f) = fs::File::open("/dev/urandom") {
-            if f.read_exact(bytes).is_ok() {
-                return true;
-            }
-        }
-        false
+        fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(bytes))
+            .is_ok()
     }
 }
 

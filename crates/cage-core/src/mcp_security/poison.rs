@@ -838,36 +838,51 @@ pub(crate) fn for_each_poison_window<S: AsRef<str>, F: FnMut(&str) -> bool>(
 
     let mut window = String::new();
     let mut scanned = 0usize;
+    let mut flush_window = |win: &mut String| -> bool {
+        if !visit(win) {
+            return false;
+        }
+        let mut tail_start = win.len().saturating_sub(OVERLAP_BYTES);
+        while tail_start < win.len() && !win.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        *win = win[tail_start..].to_string();
+        true
+    };
     for part in parts {
         if scanned >= MAX_TOTAL_SCAN_BYTES {
             break;
         }
         let mut rest = part.as_ref();
         while !rest.is_empty() && scanned < MAX_TOTAL_SCAN_BYTES {
+            if !window.is_empty() && window.len() + 1 >= WINDOW_BYTES && !flush_window(&mut window)
+            {
+                return;
+            }
             if !window.is_empty() {
                 window.push('\n');
             }
             let rem = WINDOW_BYTES.saturating_sub(window.len());
-            let take = rest.len().min(rem).min(MAX_TOTAL_SCAN_BYTES - scanned);
+            let budget = MAX_TOTAL_SCAN_BYTES - scanned;
+            let take = rest.len().min(rem).min(budget);
             let mut end = take;
             while end > 0 && !rest.is_char_boundary(end) {
                 end -= 1;
             }
             if end == 0 {
+                if !window.is_empty() && rem < rest.len().min(budget) {
+                    if !flush_window(&mut window) {
+                        return;
+                    }
+                    continue;
+                }
                 break;
             }
             window.push_str(&rest[..end]);
             scanned += end;
             rest = &rest[end..];
-            if window.len() >= WINDOW_BYTES {
-                if !visit(&window) {
-                    return;
-                }
-                let mut tail_start = window.len().saturating_sub(OVERLAP_BYTES);
-                while tail_start < window.len() && !window.is_char_boundary(tail_start) {
-                    tail_start += 1;
-                }
-                window = window[tail_start..].to_string();
+            if window.len() >= WINDOW_BYTES && !flush_window(&mut window) {
+                return;
             }
         }
     }

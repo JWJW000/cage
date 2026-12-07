@@ -903,3 +903,31 @@ fn phase24_discard_preserves_force_staged_env_diff_ignores_deleted_env_and_force
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase26_worktrees_git_safe_cmd_scrubs_git_dir_env_overrides() {
+    let base = std::env::temp_dir().join(format!("cage_wt_p26_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+
+    let cmd = super::git_safe_cmd(&base);
+    let removed: Vec<String> = cmd
+        .get_envs()
+        .filter(|(_, v)| v.is_none())
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .collect();
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        assert!(
+            removed.iter().any(|k| k == key),
+            "worktrees::git_safe_cmd must scrub {key}, removed={removed:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

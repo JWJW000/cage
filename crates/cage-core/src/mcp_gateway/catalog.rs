@@ -205,7 +205,7 @@ fn synthetic_secret_context_prefix(key: &str) -> Option<String> {
         return Some("api_key=".to_string());
     }
     if lower.contains("token") && !lower.ends_with("tokens") {
-        return Some(format!("{key}="));
+        return Some("access_token=".to_string());
     }
     None
 }

@@ -410,63 +410,7 @@ pub(super) fn probe_stdio(
             let ws = scope_path
                 .map(PathBuf::from)
                 .unwrap_or_else(std::env::temp_dir);
-            let preview = crate::sandbox::preview_sandbox_profile_in_with_env_and_denies(
-                &home,
-                crate::sandbox::SandboxProfileKind::Review,
-                &ws,
-                crate::sandbox::SandboxPreviewOpts {
-                    extra_write_paths: &[],
-                    env_policy: Some(crate::sandbox::SandboxEnvPolicy::Scrub),
-                    pass_env: &[],
-                    host_env: &untrusted_host_env,
-                    extra_denied_write_paths: &[],
-                },
-            );
-            let mut probe_sbpl = preview.seatbelt_sbpl;
-            probe_sbpl.push_str("\n(deny network-outbound)\n(deny network-inbound)\n");
-            let escape_sbpl = crate::sandbox::sbpl_escape;
-            let home_canon = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
-            let ws_canon = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
-            let mut denied_probe_reads: Vec<String> = Vec::new();
-            for base in [&home, &home_canon] {
-                for rel in [
-                    "Documents",
-                    "Desktop",
-                    "Downloads",
-                    ".config",
-                    ".zsh_history",
-                    ".bash_history",
-                    ".history",
-                    ".python_history",
-                    ".node_repl_history",
-                    ".env",
-                    "Library/Keychains",
-                    "Library/Application Support",
-                    "Library/Mail",
-                    "Library/Messages",
-                ] {
-                    let p = base.join(rel);
-                    let ps = p.display().to_string();
-                    if !denied_probe_reads.contains(&ps) {
-                        denied_probe_reads.push(ps);
-                    }
-                }
-            }
-            if !denied_probe_reads.is_empty() {
-                probe_sbpl.push_str("(deny file-read-data\n");
-                for p in &denied_probe_reads {
-                    probe_sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(p)));
-                }
-                probe_sbpl.push_str(")\n");
-                probe_sbpl.push_str("(allow file-read-data\n");
-                for w in [&ws, &ws_canon] {
-                    probe_sbpl.push_str(&format!(
-                        "  (subpath \"{}\")\n",
-                        escape_sbpl(&w.display().to_string())
-                    ));
-                }
-                probe_sbpl.push_str(")\n");
-            }
+            let probe_sbpl = build_untrusted_probe_sbpl(&home, &ws, &untrusted_host_env);
             let mut sb_cmd = Command::new(sb_bin);
             sb_cmd
                 .arg("-p")
@@ -691,5 +635,140 @@ pub(super) fn probe_stdio(
         tools: all_tools,
         instructions,
     })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn build_untrusted_probe_sbpl(
+    home: &Path,
+    ws: &Path,
+    untrusted_host_env: &[(String, String)],
+) -> String {
+    let preview = crate::sandbox::preview_sandbox_profile_in_with_env_and_denies(
+        home,
+        crate::sandbox::SandboxProfileKind::Review,
+        ws,
+        crate::sandbox::SandboxPreviewOpts {
+            extra_write_paths: &[],
+            env_policy: Some(crate::sandbox::SandboxEnvPolicy::Scrub),
+            pass_env: &[],
+            host_env: untrusted_host_env,
+            extra_denied_write_paths: &[],
+        },
+    );
+    let mut probe_sbpl = preview.seatbelt_sbpl;
+    probe_sbpl.push_str("\n(deny network-outbound)\n(deny network-inbound)\n");
+    let escape_sbpl = crate::sandbox::sbpl_escape;
+    let home_canon = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    let ws_canon = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let mut denied_probe_reads: Vec<String> = Vec::new();
+    for base in [home, &home_canon] {
+        for rel in [
+            "Documents",
+            "Desktop",
+            "Downloads",
+            ".config",
+            ".zsh_history",
+            ".bash_history",
+            ".history",
+            ".python_history",
+            ".node_repl_history",
+            ".env",
+            "Library/Keychains",
+            "Library/Application Support",
+            "Library/Mail",
+            "Library/Messages",
+        ] {
+            let p = base.join(rel);
+            let ps = p.display().to_string();
+            if !denied_probe_reads.contains(&ps) {
+                denied_probe_reads.push(ps);
+            }
+        }
+    }
+    if !denied_probe_reads.is_empty() {
+        probe_sbpl.push_str("(deny file-read-data\n");
+        for p in &denied_probe_reads {
+            probe_sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(p)));
+        }
+        probe_sbpl.push_str(")\n");
+    }
+
+    let is_broad_ancestor = |w: &Path| {
+        w == Path::new("/")
+            || home.starts_with(w)
+            || home_canon.starts_with(w)
+            || denied_probe_reads.iter().any(|d| Path::new(d).starts_with(w))
+            || preview
+                .denied_read_paths
+                .iter()
+                .any(|d| Path::new(d).starts_with(w))
+    };
+    let mut safe_ws_allows: Vec<String> = Vec::new();
+    for w in [ws, &ws_canon] {
+        if !is_broad_ancestor(w) {
+            let ws_str = w.display().to_string();
+            if !safe_ws_allows.contains(&ws_str) {
+                safe_ws_allows.push(ws_str);
+            }
+        }
+    }
+    if !safe_ws_allows.is_empty() {
+        probe_sbpl.push_str("(allow file-read-data\n");
+        for w in &safe_ws_allows {
+            probe_sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(w)));
+        }
+        probe_sbpl.push_str(")\n");
+    }
+    if !preview.denied_read_paths.is_empty() {
+        probe_sbpl.push_str("(deny file-read-data\n");
+        for p in &preview.denied_read_paths {
+            probe_sbpl.push_str(&format!("  (subpath \"{}\")\n", escape_sbpl(p)));
+        }
+        probe_sbpl.push_str(")\n");
+    }
+    probe_sbpl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase26_probe_sbpl_never_overrides_cred_denies_when_ws_is_home_or_ancestor() {
+        let base = std::env::temp_dir().join(format!("cage_probe_sbpl_p26_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let sub_proj = home.join("workspace/proj");
+        fs::create_dir_all(&sub_proj).unwrap();
+
+        let sbpl_home = build_untrusted_probe_sbpl(&home, &home, &[]);
+        let home_canon = fs::canonicalize(&home).unwrap();
+        assert!(
+            !sbpl_home.contains(&format!(
+                "(allow file-read-data\n  (subpath \"{}\")",
+                crate::sandbox::sbpl_escape(&home_canon.display().to_string())
+            )),
+            "ws == $HOME must never re-allow file-read-data over $HOME"
+        );
+        assert!(
+            sbpl_home.contains("(deny file-read-data\n"),
+            "credential read denies must remain at the end of probe SBPL"
+        );
+
+        let sbpl_sub = build_untrusted_probe_sbpl(&home, &sub_proj, &[]);
+        let sub_canon = fs::canonicalize(&sub_proj).unwrap();
+        let allow_pos = sbpl_sub
+            .find(&format!(
+                "(subpath \"{}\")",
+                crate::sandbox::sbpl_escape(&sub_canon.display().to_string())
+            ))
+            .expect("normal project subdir should still allow file-read-data");
+        let last_deny_pos = sbpl_sub
+            .rfind("(deny file-read-data\n")
+            .expect("core credential denies must follow workspace allow");
+        assert!(last_deny_pos > allow_pos);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
 

@@ -1070,3 +1070,25 @@ for line in sys.stdin:
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase26_gateway_redacts_and_blocks_underscore_token_keys() {
+        let secret = ["Ab12Cd34", "Ef56Gh78Ij90"].concat();
+        let payload = json!({
+            "oauth_token": secret,
+            "bot_token": secret,
+        });
+        let ser = payload.to_string();
+        let hits = catalog::scan_json_value_dlp_hits(&payload, &ser);
+        assert!(
+            !hits.is_empty(),
+            "oauth_token / bot_token must trigger structured DLP scan"
+        );
+        let mut redacted = payload.clone();
+        catalog::redact_json_value_in_place(&mut redacted);
+        let red_str = redacted.to_string();
+        assert!(
+            !red_str.contains(&secret),
+            "oauth_token / bot_token must be redacted in gateway JSON output: {red_str}"
+        );
+    }

@@ -115,20 +115,9 @@ pub(super) struct ParsedPorcelainWorktree {
 }
 
 pub(super) fn git_safe_cmd(dir: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.current_dir(dir)
-        .env("GIT_LITERAL_PATHSPECS", "1")
-        .args([
-            "--no-optional-locks",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "diff.external=",
-            "-c",
-            "core.pager=cat",
-        ]);
+    let mut cmd = crate::system::safe_git_cmd(dir);
+    cmd.env("GIT_LITERAL_PATHSPECS", "1")
+        .args(["-c", "diff.external=", "-c", "core.pager=cat"]);
     cmd
 }
 

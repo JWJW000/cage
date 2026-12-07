@@ -2019,25 +2019,83 @@ pub(crate) fn read_stream_bounded<R: std::io::Read>(mut reader: R, cap: usize) -
 }
 
 pub(crate) fn canonicalize_deepest_existing(path: &Path) -> Option<PathBuf> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+    enum Step {
+        Root,
+        Prefix(OsString),
+        Parent,
+        Normal(OsString),
+    }
+
+    fn path_to_steps(p: &Path) -> Vec<Step> {
+        let mut out = Vec::new();
+        for comp in p.components() {
+            match comp {
+                Component::RootDir => out.push(Step::Root),
+                Component::Prefix(pr) => out.push(Step::Prefix(pr.as_os_str().to_os_string())),
+                Component::CurDir => {}
+                Component::ParentDir => out.push(Step::Parent),
+                Component::Normal(s) => out.push(Step::Normal(s.to_os_string())),
+            }
+        }
+        out
+    }
+
     if let Ok(c) = fs::canonicalize(path) {
         return Some(c);
     }
-    let mut cur = path;
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    while let Some(parent) = cur.parent() {
-        let Some(name) = cur.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        cur = parent;
-        if let Ok(mut canon) = fs::canonicalize(cur) {
-            for seg in tail.into_iter().rev() {
-                canon.push(seg);
+    let start = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut queue: VecDeque<Step> = path_to_steps(&start).into();
+    if queue.is_empty() {
+        return None;
+    }
+    let mut resolved = PathBuf::new();
+    let mut hops = 0usize;
+    while let Some(step) = queue.pop_front() {
+        match step {
+            Step::Root => {
+                resolved.clear();
+                resolved.push(Path::new("/"));
             }
-            return Some(canon);
+            Step::Prefix(p) => {
+                resolved.clear();
+                resolved.push(p);
+            }
+            Step::Parent => {
+                resolved.pop();
+            }
+            Step::Normal(seg) => {
+                resolved.push(&seg);
+                if let Ok(meta) = fs::symlink_metadata(&resolved) {
+                    if meta.file_type().is_symlink() {
+                        hops += 1;
+                        if hops > MAX_SYMLINK_HOPS {
+                            return None;
+                        }
+                        let target = fs::read_link(&resolved).ok()?;
+                        resolved.pop();
+                        let steps = path_to_steps(&target);
+                        if target.is_absolute() {
+                            resolved.clear();
+                        }
+                        for st in steps.into_iter().rev() {
+                            queue.push_front(st);
+                        }
+                    } else if let Ok(canon) = fs::canonicalize(&resolved) {
+                        resolved = canon;
+                    }
+                }
+            }
         }
     }
-    None
+    (!resolved.as_os_str().is_empty()).then_some(resolved)
 }
 
 #[cfg(unix)]
@@ -2705,6 +2763,38 @@ mod tests {
             Err(CageError::SafetyBlocked(_))
         ));
         assert!(validate_safe_export_path_in(&base.join("proj/cost-report.json"), &["json"], None, &base).is_ok());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase26_canonicalize_deepest_existing_expands_dangling_symlinks_and_stops_loops() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("cage_sys_p26_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let work = base.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        let dangling_target = base.join("missing_parent/com.evil.plist");
+        let link = work.join("out_link");
+        symlink(&dangling_target, &link).unwrap();
+        let resolved = canonicalize_deepest_existing(&link).unwrap();
+        let expected_base = fs::canonicalize(&base).unwrap();
+        assert_eq!(resolved, expected_base.join("missing_parent/com.evil.plist"));
+
+        let nested_via_dangling = link.join("child.txt");
+        let resolved_nested = canonicalize_deepest_existing(&nested_via_dangling).unwrap();
+        assert_eq!(
+            resolved_nested,
+            expected_base.join("missing_parent/com.evil.plist/child.txt")
+        );
+
+        let loop_a = work.join("loop_a");
+        let loop_b = work.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        assert!(canonicalize_deepest_existing(&loop_a).is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

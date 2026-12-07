@@ -104,6 +104,11 @@ pub fn commit_worktree(
 
     let commit_out = Command::new("git")
         .current_dir(&wt_canon)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .args(["-c", "core.fsmonitor=false", "commit", "-m", msg])
         .output()?;
     if !commit_out.status.success() {

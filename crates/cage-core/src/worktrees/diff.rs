@@ -149,6 +149,13 @@ pub(super) fn ensure_valid_git_worktree(worktree_path: &str) -> Result<PathBuf> 
         )));
     }
     let top_canon = fs::canonicalize(PathBuf::from(toplevel))?;
+    if !(canon == top_canon || canon.starts_with(&top_canon)) {
+        return Err(CageError::SafetyBlocked(format!(
+            "Git 工作区根目录越界：{} 不属于 {}",
+            canon.display(),
+            top_canon.display()
+        )));
+    }
     if git_common_dir(&top_canon).is_none() {
         return Err(CageError::SafetyBlocked(format!(
             "拒绝操作包含非法或伪造 `.git` 指针的工作区：{}",

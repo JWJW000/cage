@@ -860,7 +860,7 @@ fn is_forbidden_export_target(canon_path: &Path) -> bool {
         .and_then(|s| s.to_str())
         .map(|s| s.to_ascii_lowercase())
     {
-        if fname.starts_with('.') {
+        if matches!(fname.as_str(), ".zshrc" | ".bashrc" | ".env") || fname.starts_with('.') {
             return true;
         }
     }

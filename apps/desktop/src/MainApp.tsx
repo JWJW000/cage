@@ -774,7 +774,7 @@ export function MainApp({
         status={status}
         license={license}
         updateInfo={updateInfo}
-        currentVersion={updateInfo?.current_version ?? "0.7.0"}
+        currentVersion={updateInfo?.current_version ?? "0.8.0"}
         overviewAttentionCount={overviewAttentionCount}
         memoryDriftCount={memoryDriftCount}
         hasGuardAlert={hasGuardAlert}

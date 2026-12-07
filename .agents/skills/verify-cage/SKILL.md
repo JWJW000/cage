@@ -73,7 +73,7 @@ git -C "$REPO_ROOT" rev-parse HEAD
 ```
 
 Require:
-- `cage --version` prints `cage 0.7.0` (or the current `Cargo.toml` workspace version).
+- `cage --version` prints `cage 0.8.0` (or the current `Cargo.toml` workspace version).
 - `e2e/run_e2e.sh --dry-run --strict-local` exits `0` and resolves `CAGE_BIN` inside `target/` (never a stale global binary on `PATH`).
 
 ## Drive

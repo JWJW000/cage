@@ -176,7 +176,7 @@ class TestTier4WorkstationScenarios(IsolatedE2ETestCase):
 
         ver = self.cage(["--version"], cage_bin=str(path_cli), path_dirs=[str(local_bin)], isolated_path=True)
         self.assertEqual(ver.returncode, 0)
-        self.assertIn("0.7.0", ver.stdout)
+        self.assertIn("0.8.0", ver.stdout)
 
         inst = self.cage(["guard", "install", "--agent", "all", "--bin", str(path_cli), "--json"], cage_bin=str(path_cli))
         self.assertEqual(inst.returncode, 0)
@@ -304,7 +304,7 @@ class TestTier4WorkstationScenarios(IsolatedE2ETestCase):
 
         self.assertEqual(_collect_ui_copy_violations(), [])
         cargo_root = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-        self.assertIn('"0.7.0"', cargo_root)
+        self.assertIn('"0.8.0"', cargo_root)
         formula = REPO_ROOT / "packaging" / "homebrew" / "cage.rb"
         self.assertEqual(subprocess.run(["ruby", "-c", str(formula)], capture_output=True).returncode, 0)
         head2, tags2 = get_git_state()

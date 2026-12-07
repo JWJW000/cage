@@ -22,7 +22,7 @@ const LlmHubPanel = lazy(() =>
   import("../components/LlmHubPanel").then((m) => ({ default: m.LlmHubPanel }))
 );
 
-const DEFAULT_FALLBACK_VERSION = "0.7.0";
+const DEFAULT_FALLBACK_VERSION = "0.8.0";
 
 export type ThemeMode = "system" | "dark" | "light";
 export type SettingsTab = "general" | "billing" | "llm";

@@ -328,24 +328,24 @@ export const DEMO_LOCAL_IMPORT_SOURCES: LocalImportSource[] = [
  * for automated visual QA. Never used inside the compiled Tauri desktop runtime.
  */
 export const DEMO_UPDATE_INFO: AppUpdateInfo = {
-  current_version: "0.7.0",
-  latest_version: "0.7.0",
+  current_version: "0.8.0",
+  latest_version: "0.8.0",
   has_update: false,
-  release_name: "Cage v0.7.0",
+  release_name: "Cage v0.8.0",
   release_notes:
-    "### 本次更新\n- 新增影子快照 checkpoint、工具调用追踪 trace、自检 doctor、上下文瘦身 diet、仓库策略 .cage.toml 与 CI 安全门禁\n- 全链路安全深度加固：护栏与 DLP、审计、沙箱、审批桥、MCP 网关、更新与清理路径边界强化\n- 核心引擎与桌面视图全面模块化，状态与端口及记忆总览实测提速 34%–46%",
-  published_at: "2026-12-05T11:20:00Z",
-  html_url: "https://github.com/JWJW000/cage/releases/tag/v0.7.0",
-  asset_name: "Cage-v0.7.0-macos-arm64.app.tar.gz",
+    "### 本次更新\n- 深度安全加固：覆盖 RepoTrust、Guard/DLP、沙箱隔离、审批桥、MCP 网关、Worktree 与仓库策略边界\n- 完善 Cursor / Gemini 会话回放与交接摘要、Tauri 通知分桶节流及 TUI 终止与审批弹窗\n- 优化桌面端堆叠弹窗焦点与按键层、策略表单与多 Agent 告警去重体验",
+  published_at: "2026-12-07T06:50:00Z",
+  html_url: "https://github.com/JWJW000/cage/releases/tag/v0.8.0",
+  asset_name: "Cage-v0.8.0-macos-arm64.app.tar.gz",
   asset_api_url: "https://api.github.com/repos/JWJW000/cage/releases/assets/1",
   asset_browser_url:
-    "https://github.com/JWJW000/cage/releases/download/v0.7.0/Cage-v0.7.0-macos-arm64.app.tar.gz",
+    "https://github.com/JWJW000/cage/releases/download/v0.8.0/Cage-v0.8.0-macos-arm64.app.tar.gz",
   asset_size_bytes: 3_240_000,
   sha256_asset_api_url: "https://api.github.com/repos/JWJW000/cage/releases/assets/2",
   dmg_asset_api_url: "https://api.github.com/repos/JWJW000/cage/releases/assets/3",
   can_auto_replace: true,
   install_target_path: "/Applications/Cage.app",
-  checked_at: "2026-12-05T11:22:00Z",
+  checked_at: "2026-12-07T06:52:00Z",
 };
 export const DEMO_LICENSE: LicenseState = {
   plan: "free",

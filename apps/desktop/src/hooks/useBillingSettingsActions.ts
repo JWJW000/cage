@@ -114,7 +114,7 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
       if (IS_DEMO) {
         showToast(
           dryRun
-            ? "预览：将下载并更新至 v0.7.0"
+            ? "预览：将下载并更新至 v0.8.0"
             : "已完成应用内更新",
           dryRun ? "info" : "ok"
         );

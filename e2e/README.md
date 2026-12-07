@@ -1,4 +1,4 @@
-# `cage` v0.7.0 Opaque-Box E2E Test Suite
+# `cage` v0.8.0 Opaque-Box E2E Test Suite
 
 Requirement-driven, isolated, 4-tier E2E test suite verifying `cage` CLI, MCP supply-chain security, hook DLP & sensitive-file auditing, offline billing/quota/pricing/export, menu bar popover & orphan cleanup, packaging, `clean-ui-copy.md`, and `?demo=1` desktop UI.
 

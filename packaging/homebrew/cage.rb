@@ -1,7 +1,7 @@
 class Cage < Formula
   desc "Zero-telemetry runtime guardian & AI coding agent control plane"
   homepage "https://github.com/JWJW000/cage"
-  version "0.7.0"
+  version "0.8.0"
   license "MIT"
 
   on_macos do
@@ -40,7 +40,7 @@ class Cage < Formula
   end
 
   test do
-    assert_match "0.7.0", shell_output("#{bin}/cage --version")
+    assert_match "0.8.0", shell_output("#{bin}/cage --version")
     output = shell_output("#{bin}/cage guard check 'cargo test'")
     assert_match "ALLOW", output
     cost_json = shell_output("#{bin}/cage cost --json")

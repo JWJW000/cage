@@ -1,9 +1,9 @@
-# `cage` v0.7.0 — Runtime Guardian & Dev Control Plane for Coding Agents
+# `cage` v0.8.0 — Runtime Guardian & Dev Control Plane for Coding Agents
 
 **Zero telemetry. Zero cloud account. Zero kernel extensions. Direct-first networking.**  
 `cage` pairs an **open-source Rust CLI & interactive TUI** (MIT) with a **native macOS Tauri 2 + React control plane (`Cage.app`)** so you can monitor, govern, and audit every AI coding agent, MCP server, Git worktree, sandboxed session, and local dev process on your machine.
 
-> **v0.7.0 Highlights:** Shadow workspace **checkpoints** (`cage checkpoint`), live tool-call **trace** forensics (`cage trace`), environment self-diagnostics (`cage doctor`), context-bloat **diet** optimizer (`cage diet`), declarative `.cage.toml` repo **policy** engine (`cage policy`), **CI** security gate (`cage ci`), lightweight menu bar **popover** control center, live coding-agent session command center & cross-agent handoff/resume, isolated Git worktree provisioning & diff review gate, macOS Seatbelt kernel sandbox with env scrubbing & launch presets, interactive Desktop approval bridge & focus alerts, instant agent attention alerts, safe **orphan** process cleanup, live MCP `tools/list` supply-chain security (Tool **Poisoning**, Tool **Shadowing**, and **SHA256** schema pinning), Lazy MCP Gateway, hook-level secret **DLP**, 16 native offline agent billing parsers + Magpie fallback, live subscription **quotas**, CSV/JSON/MD/HTML **export**, 7-tab `cage tui`, bundled `cage` CLI inside `Cage.app`, and 34–46% faster `status`/`ports`/`memory` hot paths.
+> **v0.8.0 Highlights:** Full-spectrum security hardening across **RepoTrust** (Git config comment-continuation & `#!` shebang inspection, MCP runner local/URL & flag guards, `.vscode/tasks.json` & `.claude/settings.json` hook/env audits), **Guard & DLP** (UTF-16/multiline PEM/boundary secret redaction across CLI, MCP, Memory, and Handoff), **Sandbox & Approval** (`core.hooksPath` confinement, `AF_UNIX` agent-socket denials, dual-bucket relay limits, isolated tray notification throttling), **Cursor & Gemini** session replay/handoff, **Worktrees & Policy** (submodule main-worktree protection, `CAGE_SKIP_HOOK` bypass fidelity, non-shadowing repo Block rules), **Desktop & TUI** accessibility/modal polish, plus shadow workspace **checkpoints** (`cage checkpoint`), live tool-call **trace** forensics (`cage trace`), environment self-diagnostics (`cage doctor`), context-bloat **diet** optimizer (`cage diet`), declarative `.cage.toml` repo **policy** engine (`cage policy`), **CI** security gate (`cage ci`), lightweight menu bar **popover** control center, safe **orphan** process cleanup, live MCP `tools/list` supply-chain security (Tool **Poisoning**, Tool **Shadowing**, and **SHA256** schema pinning), Lazy MCP Gateway, 16 native offline agent billing parsers + Magpie fallback, live subscription **quotas**, CSV/JSON/MD/HTML **export**, 7-tab `cage tui`, and bundled `cage` CLI inside `Cage.app`.
 
 ---
 
@@ -96,7 +96,7 @@ See [packaging/homebrew/cage.rb](packaging/homebrew/cage.rb) and [packaging/home
 
 ### 2. macOS DMG (`Cage.app`) & In-App `PATH` Install
 
-1. Download `Cage-v0.7.0-macos-arm64.dmg` from GitHub Releases and drag **`Cage.app`** into `/Applications`.
+1. Download `Cage-v0.8.0-macos-arm64.dmg` from GitHub Releases and drag **`Cage.app`** into `/Applications`.
 2. Open **Cage** from the menu bar, navigate to **设置与授权**, and click **安装到 PATH** to link the bundled CLI (`Cage.app/Contents/MacOS/cage`) into `/opt/homebrew/bin/cage`, `/usr/local/bin/cage`, or `~/.local/bin/cage`.
 
 ### 3. Shell Installer & Direct Source Build
@@ -135,8 +135,8 @@ pnpm tauri build --bundles app
 ├── apps/
 │   └── desktop/                         # Tauri 2 + React macOS menubar popover & 7-view control plane (Cage.app)
 ├── packaging/
-│   ├── homebrew/cage.rb                 # Homebrew Formula (v0.7.0)
-│   ├── homebrew/Casks/cage.rb           # Homebrew Cask for Cage.app + bundled CLI (v0.7.0)
+│   ├── homebrew/cage.rb                 # Homebrew Formula (v0.8.0)
+│   ├── homebrew/Casks/cage.rb           # Homebrew Cask for Cage.app + bundled CLI (v0.8.0)
 │   └── install.sh                       # Direct-first shell installer with SHA256 verification
 ├── .github/workflows/
 │   ├── ci.yml                           # Workspace Rust tests/Clippy, Desktop UI build, Tauri Clippy & packaging lint

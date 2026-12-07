@@ -1246,3 +1246,100 @@ use std::process::Command;
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn phase27_sandbox_resolves_subdir_and_global_hooks_path_and_denies_gnupg_ssh_sockets() {
+        let base = std::env::temp_dir().join(format!("cage_sb_p27_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let fake_home = base.join("home");
+        let repo = base.join("repo");
+        let sub_ws = repo.join("apps/web");
+        let sub_husky = sub_ws.join(".husky");
+        let global_hooks = base.join("global_hooks");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&sub_husky).unwrap();
+        fs::create_dir_all(&global_hooks).unwrap();
+        fs::write(sub_husky.join("pre-commit"), "#!/bin/sh\necho ok\n").unwrap();
+
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "--local", "core.hooksPath", "apps/web/.husky"])
+            .status()
+            .unwrap()
+            .success());
+
+        let preview = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &sub_ws,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &[],
+                extra_denied_write_paths: &[],
+            },
+        );
+        let expected_husky = fs::canonicalize(&sub_husky).unwrap().display().to_string();
+        assert!(
+            preview
+                .denied_workspace_writes
+                .iter()
+                .any(|p| p == &expected_husky),
+            "subdir workspace must resolve core.hooksPath against git toplevel ({expected_husky}), got: {:?}",
+            preview.denied_workspace_writes
+        );
+        assert!(
+            preview.seatbelt_sbpl.contains(".gnupg")
+                && preview
+                    .seatbelt_sbpl
+                    .contains("(remote unix-socket (subpath")
+                && preview
+                    .seatbelt_sbpl
+                    .contains(&format!("{}/.ssh", fake_home.display())),
+            "Strict Seatbelt must deny AF_UNIX connect() to ~/.gnupg and ~/.ssh sockets"
+        );
+
+        let repo2 = base.join("repo_global");
+        fs::create_dir_all(&repo2).unwrap();
+        assert!(Command::new("git")
+            .current_dir(&repo2)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        fs::write(
+            fake_home.join(".gitconfig"),
+            format!("[core]\n\thooksPath = {}\n", global_hooks.display()),
+        )
+        .unwrap();
+        let preview2 = preview_sandbox_profile_in_with_env_and_denies(
+            &fake_home,
+            SandboxProfileKind::Strict,
+            &repo2,
+            SandboxPreviewOpts {
+                extra_write_paths: &[],
+                env_policy: Some(SandboxEnvPolicy::Scrub),
+                pass_env: &[],
+                host_env: &[],
+                extra_denied_write_paths: &[],
+            },
+        );
+        let expected_global = fs::canonicalize(&global_hooks).unwrap().display().to_string();
+        assert!(
+            preview2
+                .denied_workspace_writes
+                .iter()
+                .any(|p| p == &expected_global),
+            "global ~/.gitconfig core.hooksPath ({expected_global}) must be write-denied, got: {:?}",
+            preview2.denied_workspace_writes
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }

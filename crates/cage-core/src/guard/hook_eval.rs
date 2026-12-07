@@ -177,6 +177,54 @@ pub(super) fn collect_json_dlp_inputs(val: &Value, parent_key: Option<&str>, out
     collect_json_dlp_inputs_depth(val, parent_key, 0, out);
 }
 
+fn first_non_empty_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| val.get(*k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()))
+}
+
+fn first_non_null_value<'a>(val: &'a Value, keys: &[&str]) -> &'a Value {
+    keys.iter()
+        .find_map(|k| val.get(*k).filter(|v| !v.is_null()))
+        .unwrap_or(&Value::Null)
+}
+
+fn is_builtin_local_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Bash"
+            | "bash"
+            | "shell"
+            | "run_command"
+            | "run_shell_command"
+            | "Read"
+            | "read"
+            | "read_file"
+            | "Write"
+            | "write"
+            | "write_file"
+            | "create_file"
+            | "write_to_file"
+            | "Edit"
+            | "edit"
+            | "edit_file"
+            | "MultiEdit"
+            | "replace"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "NotebookEdit"
+            | "notebook_edit"
+            | "Grep"
+            | "grep"
+            | "grep_search"
+            | "search_file_content"
+            | "Glob"
+            | "glob"
+            | "read_many_files"
+            | "apply_patch"
+            | "ApplyPatch"
+    )
+}
+
 pub(super) fn evaluate_file_tool_with_dlp(
     tool_name: &str,
     input: &Value,
@@ -190,83 +238,87 @@ pub(super) fn evaluate_file_tool_with_dlp(
         return (path_verdict, truncate_excerpt(path, 120));
     }
 
+    let mut write_warn: Option<(GuardVerdict, String)> = None;
     let is_write_tool = !matches!(tool_name, "Read" | "read" | "read_file");
     if is_write_tool {
         if let Some(wv) = evaluate_write_persistence_access_with_cfg(path, cwd, cfg) {
             if wv.decision == GuardDecision::Block {
                 return (wv, truncate_excerpt(path, 120));
             }
+            if wv.decision == GuardDecision::Warn {
+                write_warn = Some((wv, truncate_excerpt(path, 120)));
+            }
         }
         if let Some(pv) = check_target_repo_protected_write(path, cwd, cfg, repo_policy) {
-            return (pv, truncate_excerpt(path, 120));
+            if pv.decision == GuardDecision::Block {
+                return (pv, truncate_excerpt(path, 120));
+            }
+            if pv.decision == GuardDecision::Warn && write_warn.is_none() {
+                write_warn = Some((pv, truncate_excerpt(path, 120)));
+            }
         }
     }
 
     let mut texts: Vec<&str> = Vec::new();
     match tool_name {
         "Write" | "write" | "write_file" | "create_file" | "write_to_file" => {
-            if let Some(c) = input
-                .get("content")
-                .or_else(|| input.get("CodeContent"))
-                .or_else(|| input.get("code_content"))
-                .and_then(|v| v.as_str())
-            {
+            if let Some(c) = first_non_empty_str(input, &["content", "CodeContent", "code_content"]) {
                 texts.push(c);
             }
         }
         "NotebookEdit" | "notebook_edit" => {
-            if let Some(n) = input
-                .get("new_source")
-                .or_else(|| input.get("content"))
-                .and_then(|v| v.as_str())
-            {
+            if let Some(n) = first_non_empty_str(input, &["new_source", "content"]) {
                 texts.push(n);
             }
         }
         "Edit" | "edit" | "edit_file" | "replace" | "replace_file_content" => {
-            if let Some(n) = input
-                .get("new_string")
-                .or_else(|| input.get("new_text"))
-                .or_else(|| input.get("newText"))
-                .or_else(|| input.get("replacement"))
-                .or_else(|| input.get("ReplacementContent"))
-                .or_else(|| input.get("replacement_content"))
-                .and_then(|v| v.as_str())
-            {
+            if let Some(n) = first_non_empty_str(
+                input,
+                &[
+                    "new_string",
+                    "new_text",
+                    "newText",
+                    "replacement",
+                    "ReplacementContent",
+                    "replacement_content",
+                ],
+            ) {
                 texts.push(n);
             }
         }
         "MultiEdit" => {
             if let Some(arr) = input.get("edits").and_then(|v| v.as_array()) {
                 for item in arr {
-                    if let Some(n) = item
-                        .get("new_string")
-                        .or_else(|| item.get("new_text"))
-                        .or_else(|| item.get("newText"))
-                        .or_else(|| item.get("replacement"))
-                        .or_else(|| item.get("ReplacementContent"))
-                        .or_else(|| item.get("replacement_content"))
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(n) = first_non_empty_str(
+                        item,
+                        &[
+                            "new_string",
+                            "new_text",
+                            "newText",
+                            "replacement",
+                            "ReplacementContent",
+                            "replacement_content",
+                        ],
+                    ) {
                         texts.push(n);
                     }
                 }
             }
         }
         "multi_replace_file_content" => {
-            if let Some(arr) = input
-                .get("ReplacementChunks")
-                .or_else(|| input.get("replacement_chunks"))
-                .and_then(|v| v.as_array())
+            if let Some(arr) =
+                first_non_null_value(input, &["ReplacementChunks", "replacement_chunks"]).as_array()
             {
                 for item in arr {
-                    if let Some(n) = item
-                        .get("ReplacementContent")
-                        .or_else(|| item.get("replacement_content"))
-                        .or_else(|| item.get("new_string"))
-                        .or_else(|| item.get("replacement"))
-                        .and_then(|v| v.as_str())
-                    {
+                    if let Some(n) = first_non_empty_str(
+                        item,
+                        &[
+                            "ReplacementContent",
+                            "replacement_content",
+                            "new_string",
+                            "replacement",
+                        ],
+                    ) {
                         texts.push(n);
                     }
                 }
@@ -279,7 +331,7 @@ pub(super) fn evaluate_file_tool_with_dlp(
         let mut first_warn = if path_verdict.decision == GuardDecision::Warn {
             Some((path_verdict.clone(), truncate_excerpt(path, 120)))
         } else {
-            None
+            write_warn.clone()
         };
         for txt in texts {
             if let Some(v) = evaluate_secret_dlp_with_cfg(txt, cfg) {
@@ -321,6 +373,13 @@ pub(super) fn evaluate_file_tool_with_dlp(
         if let Some(w) = first_warn {
             return w;
         }
+    }
+
+    if path_verdict.decision != GuardDecision::Allow {
+        return (path_verdict, truncate_excerpt(path, 120));
+    }
+    if let Some(w) = write_warn {
+        return w;
     }
 
     (path_verdict, truncate_excerpt(path, 120))
@@ -404,7 +463,7 @@ pub(super) fn evaluate_hook_rules_core(
     cfg: &CageConfig,
 ) -> Result<HookRuleEval> {
     let payload = parse_hook_stdin_value(raw_stdin, event_hint)?;
-    Ok(evaluate_hook_rules_value(&payload, event_hint, cfg, true))
+    Ok(evaluate_hook_rules_value(&payload, event_hint, cfg, true, false))
 }
 
 pub(super) fn evaluate_hook_rules_value(
@@ -412,14 +471,11 @@ pub(super) fn evaluate_hook_rules_value(
     event_hint: Option<&str>,
     cfg: &CageConfig,
     need_excerpt_on_allow: bool,
+    allow_interactive_mcp_approval: bool,
 ) -> HookRuleEval {
     let cwd_owned = crate::trace::extract_hook_cwd(payload);
     let cwd = cwd_owned.as_deref();
-    let tool_name = payload
-        .get("tool_name")
-        .or_else(|| payload.get("tool"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let tool_name = first_non_empty_str(payload, &["tool_name", "tool"]).unwrap_or("");
     let hook_event_name = payload
         .get("hook_event_name")
         .and_then(|v| v.as_str())
@@ -444,23 +500,25 @@ pub(super) fn evaluate_hook_rules_value(
             cmd.to_string(),
         )
     } else {
-        let raw_input = payload
-            .get("tool_input")
-            .or_else(|| payload.get("arguments"))
-            .or_else(|| payload.get("input"))
-            .unwrap_or(&Value::Null);
+        let raw_input = first_non_null_value(payload, &["tool_input", "arguments", "input"]);
         let parsed_string_input: Option<Value> = raw_input
             .as_str()
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
         let input = parsed_string_input.as_ref().unwrap_or(raw_input);
 
-        let has_fallback_mcp_args = payload.get("arguments").is_some()
-            || input.get("arguments").is_some()
-            || input.get("tool_arguments").is_some()
-            || input.get("params").is_some();
+        let has_fallback_mcp_args = payload.get("arguments").is_some_and(|v| !v.is_null())
+            || input.get("arguments").is_some_and(|v| !v.is_null())
+            || input.get("tool_arguments").is_some_and(|v| !v.is_null())
+            || input.get("params").is_some_and(|v| !v.is_null());
 
+        let has_non_empty_mcp_server = MCP_SERVER_KEYS.iter().any(|k| {
+            payload
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        });
         let is_explicit_mcp_event = effective_event_name.eq_ignore_ascii_case("beforeMCPExecution")
-            || MCP_SERVER_KEYS.iter().any(|k| payload.get(*k).is_some())
+            || has_non_empty_mcp_server
             || tool_name.starts_with("mcp__")
             || tool_name.starts_with("mcp_")
             || tool_name.eq_ignore_ascii_case("use_mcp_tool")
@@ -582,7 +640,11 @@ pub(super) fn evaluate_hook_rules_value(
                             ));
                         } else if m.action == crate::policy::McpToolRuleAction::Approve {
                             let rule_desc = m.matched_rule.as_deref().unwrap_or(&target);
-                            if effective_event_name.eq_ignore_ascii_case("PermissionRequest") {
+                            let is_pre_exec_event = matches!(
+                                effective_event_name.to_ascii_lowercase().as_str(),
+                                "pretooluse" | "beforetool" | "beforemcpexecution"
+                            );
+                            if !allow_interactive_mcp_approval || !is_pre_exec_event {
                                 mcp_verdict = Some((
                                     GuardVerdict {
                                         decision: GuardDecision::Warn,
@@ -678,16 +740,10 @@ pub(super) fn evaluate_hook_rules_value(
             }
         };
 
-        let (v, ex) = if is_explicit_mcp_event {
-            eval_mcp()
-        } else {
+        let eval_local_tool = || -> (GuardVerdict, String) {
             match tool_name {
             "Bash" | "bash" | "shell" | "run_command" | "run_shell_command" => {
-                let cmd = input
-                    .get("command")
-                    .or_else(|| input.get("cmd"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let cmd = first_non_empty_str(input, &["command", "cmd"]).unwrap_or("");
                 (
                     evaluate_command_with_ctx(cmd, cwd, cfg, repo_policy.as_ref()),
                     cmd.to_string(),
@@ -710,15 +766,18 @@ pub(super) fn evaluate_hook_rules_value(
             | "multi_replace_file_content"
             | "NotebookEdit"
             | "notebook_edit" => {
-                let path = input
-                    .get("file_path")
-                    .or_else(|| input.get("absolute_path"))
-                    .or_else(|| input.get("path"))
-                    .or_else(|| input.get("notebook_path"))
-                    .or_else(|| input.get("TargetFile"))
-                    .or_else(|| input.get("target_file"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
+                let path = first_non_empty_str(
+                    input,
+                    &[
+                        "file_path",
+                        "absolute_path",
+                        "path",
+                        "notebook_path",
+                        "TargetFile",
+                        "target_file",
+                    ],
+                )
+                .unwrap_or("");
                 evaluate_file_tool_with_dlp(tool_name, input, path, cwd, cfg, repo_policy.as_ref())
             }
             "Grep" | "grep" | "grep_search" | "search_file_content" | "Glob" | "glob" | "read_many_files" => {
@@ -838,7 +897,29 @@ pub(super) fn evaluate_hook_rules_value(
                 },
                 String::new(),
             ),
-        }
+            }
+        };
+        let (v, ex) = if is_explicit_mcp_event {
+            if is_builtin_local_tool_name(tool_name) {
+                let local_res = eval_local_tool();
+                if local_res.0.decision == GuardDecision::Block {
+                    local_res
+                } else {
+                    let mcp_res = eval_mcp();
+                    if mcp_res.0.decision == GuardDecision::Block
+                        || (mcp_res.0.decision == GuardDecision::Warn
+                            && local_res.0.decision == GuardDecision::Allow)
+                    {
+                        mcp_res
+                    } else {
+                        local_res
+                    }
+                }
+            } else {
+                eval_mcp()
+            }
+        } else {
+            eval_local_tool()
         };
         let eff_name = if tool_name.is_empty() {
             "Cursor:beforeMCPExecution".to_string()
@@ -1048,7 +1129,7 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
 
     let cfg = load_config();
     let pre_eval = if has_exec_fields {
-        Some(evaluate_hook_rules_value(&payload, event_hint, &cfg, false))
+        Some(evaluate_hook_rules_value(&payload, event_hint, &cfg, false, log_events))
     } else {
         None
     };
@@ -1081,7 +1162,7 @@ pub(crate) fn evaluate_hook_payload_with_event_in(
 
     let eval = match pre_eval {
         Some(e) => e,
-        None => evaluate_hook_rules_value(&payload, event_hint, &cfg, false),
+        None => evaluate_hook_rules_value(&payload, event_hint, &cfg, false, log_events),
     };
     let verdict = eval.verdict;
     let effective_tool = eval.effective_tool;
@@ -1205,7 +1286,7 @@ pub(crate) fn evaluate_permission_request_hook_in(
     guard_log_path: Option<&Path>,
 ) -> Result<(bool, Option<String>, GuardVerdict)> {
     let payload = parse_hook_stdin_value(raw_stdin, Some("PermissionRequest"))?;
-    let eval = evaluate_hook_rules_value(&payload, Some("PermissionRequest"), cfg, true);
+    let eval = evaluate_hook_rules_value(&payload, Some("PermissionRequest"), cfg, true, false);
     let verdict = eval.verdict;
     let effective_tool = eval.effective_tool;
     let safe_excerpt = eval.raw_excerpt;

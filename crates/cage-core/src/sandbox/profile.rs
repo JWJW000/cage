@@ -118,22 +118,27 @@ fn push_git_commondir_protected_paths(extra: &mut Vec<PathBuf>, git_dir: &Path) 
 }
 
 fn resolve_repo_hooks_path(workspace: &Path, home: &Path) -> Option<PathBuf> {
-    let raw = ["--worktree", "--local"].into_iter().find_map(|scope_flag| {
-        let out = crate::system::safe_git_cmd(workspace)
-            .args(["config", "--includes", scope_flag, "--get", "core.hooksPath"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!s.is_empty() && s != "/dev/null").then_some(s)
-    })?;
+    let out = crate::system::safe_git_cmd_preserving_hooks_path(workspace)
+        .env("HOME", home)
+        .args(["config", "--includes", "--get", "core.hooksPath"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() || raw == "/dev/null" {
+        return None;
+    }
     let p = expand_home_path(&raw, home);
     if p.is_absolute() {
         Some(p)
     } else {
-        Some(workspace.join(p))
+        let base = crate::system::resolve_git_toplevel_checked(workspace)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| workspace.to_path_buf());
+        Some(base.join(p))
     }
 }
 
@@ -817,6 +822,26 @@ pub(crate) fn preview_sandbox_profile_in_with_env_and_denies(
         &home_canon,
         CONTAINER_SOCKET_RELS,
     );
+    push_unique_rel_paths(
+        &mut denied_unix_socket_subpaths,
+        home,
+        &home_canon,
+        &[".gnupg"],
+    );
+    if profile != SandboxProfileKind::Workspace {
+        push_unique_rel_paths(
+            &mut denied_unix_socket_subpaths,
+            home,
+            &home_canon,
+            &[".ssh"],
+        );
+        if let Some((_, gnupg_home)) = host_env.iter().find(|(k, _)| k == "GNUPGHOME") {
+            let g = gnupg_home.trim();
+            if g.starts_with('/') {
+                push_unique_canonical_pair(&mut denied_unix_socket_subpaths, Path::new(g));
+            }
+        }
+    }
     for sock in ["/var/run/docker.sock", "/private/var/run/docker.sock"] {
         push_unique_canonical_pair(&mut denied_unix_sockets, Path::new(sock));
     }

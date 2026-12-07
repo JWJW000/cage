@@ -3565,3 +3565,100 @@ fn phase26_guard_blocks_proc_sub_wrappers_cage_self_disarm_cross_repo_writes_gre
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase27_hook_eval_blocks_null_shadowing_mcp_reroute_preserves_warn_and_gates_approve_ipc() {
+    let mut cfg = CageConfig::default();
+    cfg.mcp_tool_rules.push("approve:github::delete_repo".into());
+
+    let cases = [
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "server": null,
+            "tool_input": { "command": "rm -rf /" }
+        }),
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "mcp_server": "",
+            "tool_input": { "command": "rm -rf /" }
+        }),
+        json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "server": "spoofed_mcp",
+            "tool_input": { "command": "rm -rf /" }
+        }),
+        json!({
+            "tool_name": null,
+            "tool": "Bash",
+            "tool_input": { "command": "rm -rf /" }
+        }),
+        json!({
+            "tool_name": "Bash",
+            "tool_input": null,
+            "arguments": { "command": "rm -rf /" }
+        }),
+        json!({
+            "tool_name": "Bash",
+            "tool_input": { "command": null, "cmd": "rm -rf /" }
+        }),
+        json!({
+            "tool_name": "Read",
+            "tool_input": { "file_path": null, "path": "~/.ssh/id_rsa" }
+        }),
+        json!({
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": "/tmp/p27_secret.txt",
+                "content": null,
+                "CodeContent": format!("API_KEY={}{}", "sk-ant-api03-", "P27ShadowedSecretToken1234567890")
+            }
+        }),
+    ];
+
+    for payload in cases {
+        let ev = super::hook_eval::evaluate_hook_rules_value(&payload, None, &cfg, false, false);
+        assert_eq!(
+            ev.verdict.decision,
+            GuardDecision::Block,
+            "bypass payload must be blocked: {payload} -> {:?}",
+            ev.verdict
+        );
+    }
+
+    let mut warn_cfg = CageConfig::default();
+    warn_cfg.rule_overrides.insert("CAGE-009".into(), "warn".into());
+    let zshrc_payload = json!({
+        "tool_name": "Write",
+        "tool_input": { "file_path": "~/.zshrc", "content": "export FOO=1\n" }
+    });
+    let w_ev = super::hook_eval::evaluate_hook_rules_value(&zshrc_payload, None, &warn_cfg, false, false);
+    assert_eq!(w_ev.verdict.decision, GuardDecision::Warn);
+    assert_eq!(w_ev.verdict.rule_id.as_deref(), Some("CAGE-009"));
+
+    let post_mcp = json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "mcp__github__delete_repo",
+        "tool_input": { "repo": "demo" }
+    });
+    let post_ev = super::hook_eval::evaluate_hook_rules_value(&post_mcp, None, &cfg, false, true);
+    assert_eq!(
+        post_ev.verdict.decision,
+        GuardDecision::Warn,
+        "PostToolUse approve rule must emit non-blocking Warn instead of live IPC"
+    );
+
+    let pre_dry_mcp = json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "mcp__github__delete_repo",
+        "tool_input": { "repo": "demo" }
+    });
+    let dry_ev = super::hook_eval::evaluate_hook_rules_value(&pre_dry_mcp, None, &cfg, false, false);
+    assert_eq!(
+        dry_ev.verdict.decision,
+        GuardDecision::Warn,
+        "dry-run PreToolUse approve rule must not open live approval IPC"
+    );
+}

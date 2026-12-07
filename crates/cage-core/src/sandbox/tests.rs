@@ -1,8 +1,9 @@
 use super::profile::merge_repo_policy_into_sandbox;
 use super::*;
 use std::fs;
-use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 

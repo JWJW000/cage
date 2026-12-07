@@ -911,6 +911,23 @@ fn resolve_cage_cli_bin_in_checks_bundle_sidecar_resources_cargo_bin_and_path() 
         ),
         Some(ws_release_cage.clone())
     );
+    let nested_crate = root.join("crates/cage-core");
+    fs::create_dir_all(&nested_crate).unwrap();
+    let ws_unnorm = nested_crate.join("../../ws-target");
+    let resolved_unnorm = resolve_cage_cli_bin_with_standard(
+        None,
+        Some(&home),
+        None,
+        None,
+        Some(&ws_unnorm),
+        &[],
+    )
+    .expect("should resolve cage from unnormalized ../../ws-target");
+    assert!(
+        !resolved_unnorm.to_string_lossy().contains(".."),
+        "resolved workspace cage path must not contain '..': {}",
+        resolved_unnorm.display()
+    );
     fs::remove_file(&ws_release_cage).unwrap();
 
     let path_dir = root.join("custom-path-bin");

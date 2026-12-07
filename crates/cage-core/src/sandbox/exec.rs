@@ -1,8 +1,11 @@
+#[cfg(target_os = "macos")]
 use super::profile::{
     merge_repo_policy_into_sandbox, preview_sandbox_profile_in_with_env_and_denies,
     SandboxPreviewOpts,
 };
-use super::{scrub_environment, SandboxEnvPolicy, SandboxProfileKind};
+#[cfg(target_os = "macos")]
+use super::scrub_environment;
+use super::{SandboxEnvPolicy, SandboxProfileKind};
 use crate::{CageError, Result};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]

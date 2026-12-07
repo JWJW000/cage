@@ -1,6 +1,7 @@
 use crate::{CageError, Result};
 use std::collections::HashMap;
 use std::io::Read;
+#[cfg(target_os = "macos")]
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;

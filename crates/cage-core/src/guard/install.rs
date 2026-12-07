@@ -164,8 +164,18 @@ pub(super) fn resolve_cage_cli_bin_with_standard(
     }
 
     if let Some(target_dir) = workspace_target_dir {
+        let target_base = if target_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            target_dir
+                .canonicalize()
+                .unwrap_or_else(|_| target_dir.to_path_buf())
+        } else {
+            target_dir.to_path_buf()
+        };
         for sub in ["release/cage", "debug/cage"] {
-            let cand = target_dir.join(sub);
+            let cand = target_base.join(sub);
             if let Some(parent) = cand.parent() {
                 if let Some(found) = exact_executable_child(parent, "cage") {
                     return Some(found);
@@ -218,7 +228,7 @@ pub fn resolve_cage_cli_bin() -> Option<PathBuf> {
         .filter(|d| d.is_dir())
         .or_else(|| {
             let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-            p.is_dir().then_some(p)
+            p.is_dir().then(|| p.canonicalize().unwrap_or(p))
         });
     resolve_cage_cli_bin_in(
         current_exe.as_deref(),

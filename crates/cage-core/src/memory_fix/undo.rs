@@ -573,11 +573,13 @@ pub(crate) fn remove_memory_line_checked_in(
             .ok_or_else(|| CageError::NotFound(format!("文件不存在: {source_path}")))?;
         let eol = detect_line_ending(&raw);
         let current_sha = sha256_text(&raw);
+        let redacted_doc = crate::guard::redact_secrets_preserving_lines(&raw);
+        let redacted_lines: Vec<&str> = redacted_doc.lines().collect();
         if let Some(exp_sha) = expected_file_sha256.filter(|s| !s.trim().is_empty()) {
             if exp_sha != current_sha {
-                let actual_line = raw
-                    .lines()
-                    .nth(line_number.saturating_sub(1))
+                let actual_line = redacted_lines
+                    .get(line_number.saturating_sub(1))
+                    .copied()
                     .unwrap_or("")
                     .to_string();
                 return Err(CageError::Conflict {
@@ -598,25 +600,30 @@ pub(crate) fn remove_memory_line_checked_in(
             )));
         }
         let target_line = lines[line_number - 1].to_string();
+        let safe_target_line = redacted_lines
+            .get(line_number - 1)
+            .copied()
+            .unwrap_or(target_line.as_str())
+            .to_string();
         if let Some(exp_line) = expected_old_line {
-            if target_line != exp_line {
+            if target_line != exp_line && safe_target_line != exp_line {
                 return Err(CageError::Conflict {
                     path: source_path.to_string(),
                     line_number,
                     expected: exp_line.to_string(),
-                    actual: target_line,
+                    actual: safe_target_line,
                     current_sha256: current_sha,
                 });
             }
         }
 
         if dry_run {
-            let preview_snip: String = target_line.trim().chars().take(52).collect();
+            let preview_snip: String = safe_target_line.trim().chars().take(52).collect();
             return Ok(crate::memory::MemoryLineEditResult {
                 path: source_path.into(),
                 line_number,
                 dry_run: true,
-                removed_line: target_line,
+                removed_line: safe_target_line,
                 backup_path: None,
                 undo_id: None,
                 message: format!("预览：将备份原文件并删除第 {line_number} 行「{preview_snip}」"),
@@ -660,7 +667,7 @@ pub(crate) fn remove_memory_line_checked_in(
             path: source_path.into(),
             line_number,
             dry_run: false,
-            removed_line: target_line,
+            removed_line: safe_target_line,
             backup_path: Some(backup_path_str),
             undo_id: Some(undo_id),
             message: format!("已删除第 {line_number} 行"),

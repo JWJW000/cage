@@ -168,6 +168,8 @@ pub(super) fn apply_line_replacements_in(
             let eol = detect_line_ending(&raw);
             let current_sha = sha256_text(&raw);
             let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+            let redacted_doc = crate::guard::redact_secrets_preserving_lines(&raw);
+            let redacted_lines: Vec<&str> = redacted_doc.lines().collect();
             let label = short_label(project_path, path_str);
             let mut file_changed = false;
 
@@ -175,10 +177,11 @@ pub(super) fn apply_line_replacements_in(
                 let ln = it.line_number;
                 if let Some(ref exp_sha) = it.expected_file_sha256 {
                     if !exp_sha.trim().is_empty() && exp_sha != &current_sha {
-                        let actual_line = lines
+                        let actual_line = redacted_lines
                             .get(ln.saturating_sub(1))
-                            .cloned()
-                            .unwrap_or_default();
+                            .copied()
+                            .unwrap_or("")
+                            .to_string();
                         return Err(CageError::Conflict {
                             path: path_str.clone(),
                             line_number: ln,
@@ -198,13 +201,18 @@ pub(super) fn apply_line_replacements_in(
                     )));
                 }
                 let old_line = lines[ln - 1].clone();
+                let safe_old_line = redacted_lines
+                    .get(ln - 1)
+                    .copied()
+                    .unwrap_or(old_line.as_str())
+                    .to_string();
                 if let Some(ref exp_line) = it.expected_old_line {
-                    if &old_line != exp_line {
+                    if &old_line != exp_line && &safe_old_line != exp_line {
                         return Err(CageError::Conflict {
                             path: path_str.clone(),
                             line_number: ln,
                             expected: exp_line.clone(),
-                            actual: old_line,
+                            actual: safe_old_line,
                             current_sha256: current_sha,
                         });
                     }
@@ -214,8 +222,8 @@ pub(super) fn apply_line_replacements_in(
                         path: path_str.clone(),
                         label: label.clone(),
                         line_number: ln,
-                        old_line,
-                        new_line: it.new_line.clone(),
+                        old_line: safe_old_line,
+                        new_line: crate::guard::redact_secrets_in_text(&it.new_line),
                     });
                     lines[ln - 1] = it.new_line.clone();
                     file_changed = true;
@@ -363,17 +371,23 @@ pub(super) fn resolve_memory_conflict_in(
         .ok_or_else(|| CageError::NotFound(format!("文件不存在: {}", loser.source_path)))?;
     let loser_sha = sha256_text(&loser_raw);
     let loser_lines: Vec<&str> = loser_raw.lines().collect();
+    let loser_redacted = crate::guard::redact_secrets_preserving_lines(&loser_raw);
+    let loser_redacted_lines: Vec<&str> = loser_redacted.lines().collect();
     if loser_line_num == 0 || loser_line_num > loser_lines.len() {
         return Err(CageError::NotFound("待修正行号已失效，请刷新后重试".into()));
     }
     let old_line = loser_lines[loser_line_num - 1];
+    let safe_old_line = loser_redacted_lines
+        .get(loser_line_num - 1)
+        .copied()
+        .unwrap_or(old_line);
     if let Some(ref exp_line) = loser.raw_line {
-        if old_line != exp_line {
+        if old_line != exp_line && safe_old_line != exp_line {
             return Err(CageError::Conflict {
                 path: loser.source_path.clone(),
                 line_number: loser_line_num,
                 expected: exp_line.clone(),
-                actual: old_line.to_string(),
+                actual: safe_old_line.to_string(),
                 current_sha256: loser_sha,
             });
         }

@@ -190,22 +190,26 @@ pub(super) fn extract_facts_from_doc(
             })
             .collect();
 
+        let safe_raw_line = safe_lines.get(idx).copied().unwrap_or(all_lines[idx]);
+        let has_secret_on_line = safe_raw_line != all_lines[idx];
         let editable = is_writable_memory_doc(Path::new(&doc.path));
-        let suggested_fix =
-            if ctx.include_suggested_fix && editable && (status == "hallucinated" || status == "stale")
-            {
-                compute_suggested_fix(
-                    all_lines[idx],
-                    &ref_paths,
-                    &truth.rel_paths,
-                    &truth.renamed_paths,
-                    &truth.package_managers,
-                    &truth.scripts,
-                    script_re,
-                )
-            } else {
-                None
-            };
+        let suggested_fix = if ctx.include_suggested_fix
+            && editable
+            && !has_secret_on_line
+            && (status == "hallucinated" || status == "stale")
+        {
+            compute_suggested_fix(
+                all_lines[idx],
+                &ref_paths,
+                &truth.rel_paths,
+                &truth.renamed_paths,
+                &truth.package_managers,
+                &truth.scripts,
+                script_re,
+            )
+        } else {
+            None
+        };
 
         let confidence = confidence_for_fact(&status, "deterministic", &evidence);
 
@@ -232,7 +236,7 @@ pub(super) fn extract_facts_from_doc(
             importance,
             editable,
             suggested_fix,
-            raw_line: Some(all_lines[idx].to_string()),
+            raw_line: Some(safe_raw_line.to_string()),
             file_sha256: Some(doc_sha256.clone()),
         });
     }

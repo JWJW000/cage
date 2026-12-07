@@ -1575,3 +1575,31 @@ fn phase23_cost_lenient_parsers_codex_cached_reset_proportional_cache_rates_and_
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase25_expired_5h_block_returns_ok_status_and_finite_sparkline() {
+    let now = Utc::now();
+    let expired_ts = now - Duration::hours(7);
+    let ev = UsageEvent {
+        session_id: "s-expired".into(),
+        source: "Claude Code".into(),
+        model: "claude-opus-4-5".into(),
+        raw_model: None,
+        project: "/tmp/p".into(),
+        timestamp: expired_ts,
+        date: expired_ts.with_timezone(&Local).date_naive(),
+        input_tokens: 10_000_000,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 1_000_000,
+        dedup_id: None,
+    };
+    let cfg = CageConfig {
+        block_limit_usd: 5.0,
+        ..Default::default()
+    };
+    let blk = aggregate::compute_active_5h_block(&[ev], now, &cfg);
+    assert!(!blk.active, "7h-old block must not be active");
+    assert_eq!(blk.status, "ok", "expired 5h block must report status=ok, got {}", blk.status);
+    assert!(blk.sparkline.iter().all(|v| v.is_finite()));
+}

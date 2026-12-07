@@ -674,9 +674,11 @@ pub fn fetch_provider_models(provider: &LlmProviderConfig) -> LlmFetchModelsResu
         .filter(|m| m.enabled)
         .map(|m| m.id.as_str())
         .collect();
+    let has_overlap = !existing_enabled.is_empty()
+        && items.iter().any(|m| existing_enabled.contains(m.id.as_str()));
     let total = items.len();
     for (idx, m) in items.iter_mut().enumerate() {
-        if !existing_enabled.is_empty() {
+        if has_overlap {
             m.enabled = existing_enabled.contains(m.id.as_str());
         } else if total > 12 {
             m.enabled = idx < 6;

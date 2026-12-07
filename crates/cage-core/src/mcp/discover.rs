@@ -1010,13 +1010,31 @@ pub(crate) fn get_mcp_overview_in(
             )) {
                 continue;
             }
-            let command_or_url = spec
-                .url
-                .clone()
-                .or_else(|| spec.command.clone())
-                .unwrap_or_default();
+            let raw_command_or_url = if let Some(u) = spec.url.clone() {
+                u
+            } else if let Some(cmd) = spec.command.clone() {
+                if spec.args.is_empty() {
+                    cmd
+                } else {
+                    format!("{cmd} {}", spec.args.join(" "))
+                }
+            } else {
+                String::new()
+            };
+            let env_json: Map<String, Value> = spec
+                .env
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            let risk_flags = quick_risk_flags(
+                &spec.name,
+                &raw_command_or_url,
+                &spec.args,
+                if env_json.is_empty() { None } else { Some(&env_json) },
+            );
             let (tool_count_est, estimated_tokens) =
-                estimate_mcp_token_tax(&spec.name, &command_or_url, &spec.args);
+                estimate_mcp_token_tax(&spec.name, &raw_command_or_url, &spec.args);
+            let command_or_url = crate::guard::redact_secrets_in_text(&raw_command_or_url);
             servers.push(ManagedMcpServer {
                 source: spec.source,
                 source_id: spec.source_id,
@@ -1025,7 +1043,7 @@ pub(crate) fn get_mcp_overview_in(
                 transport: spec.transport,
                 command_or_url,
                 enabled: spec.enabled,
-                risk_flags: Vec::new(),
+                risk_flags,
                 estimated_tokens,
                 tool_count_est,
                 health: if spec.enabled { "configured".into() } else { "disabled".into() },

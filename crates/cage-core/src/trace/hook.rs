@@ -204,7 +204,9 @@ pub fn ingest_post_tool_hook(
         if a.kind == "ping_pong_cycle" {
             ping_pong_matches(a, &clean.server, &clean.tool)
         } else {
-            a.server.eq_ignore_ascii_case(&clean.server) && a.tool == clean.tool
+            a.server.eq_ignore_ascii_case(&clean.server)
+                && a.tool == clean.tool
+                && (a.args_fingerprint.is_empty() || a.args_fingerprint == clean.args_fingerprint)
         }
     }))
 }

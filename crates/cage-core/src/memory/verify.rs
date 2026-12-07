@@ -53,17 +53,24 @@ pub(super) fn extract_facts_from_doc(
             in_code_fence = !in_code_fence;
             continue;
         }
-        if trimmed.starts_with("<!--") && trimmed.contains(":START") {
-            if !trimmed.contains(":END")
-                && all_lines[idx + 1..]
-                    .iter()
-                    .any(|l| l.trim().starts_with("<!--") && l.contains(":END"))
-            {
-                in_injected_block = true;
+        if !in_code_fence && trimmed.starts_with("<!--") && trimmed.contains(":START") {
+            if !trimmed.contains(":END") {
+                let mut scan_fence = false;
+                let has_closing_end = all_lines[idx + 1..].iter().any(|l| {
+                    let lt = l.trim();
+                    if lt.starts_with("```") {
+                        scan_fence = !scan_fence;
+                        return false;
+                    }
+                    !scan_fence && lt.starts_with("<!--") && lt.contains(":END")
+                });
+                if has_closing_end {
+                    in_injected_block = true;
+                }
             }
             continue;
         }
-        if trimmed.starts_with("<!--") && trimmed.contains(":END") {
+        if !in_code_fence && trimmed.starts_with("<!--") && trimmed.contains(":END") {
             in_injected_block = false;
             continue;
         }

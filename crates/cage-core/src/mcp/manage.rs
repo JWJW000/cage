@@ -213,6 +213,51 @@ pub(crate) fn toggle_mcp_at_path_for_source_in(
         .map(|m| m.contains_key(name))
         .unwrap_or(false);
 
+    if enable && already_in_target && exists_in_source {
+        if dry_run {
+            return Ok(McpActionResult {
+                source: source_label.into(),
+                name: name.into(),
+                enabled: true,
+                dry_run: true,
+                config_path: path.display().to_string(),
+                backup_path: None,
+                message: format!(
+                    "Dry-run: would back up {}, remove stale duplicate '{name}' from `{from_key}` and preserve live `mcpServers.{name}`.",
+                    path.display()
+                ),
+            });
+        }
+        if let Some(disabled_map) = obj.get_mut(from_key).and_then(|v| v.as_object_mut()) {
+            disabled_map.remove(name);
+        }
+        if let Some(entry_obj) = obj
+            .get_mut("mcpServers")
+            .and_then(|v| v.as_object_mut())
+            .and_then(|m| m.get_mut(name))
+            .and_then(|v| v.as_object_mut())
+        {
+            if entry_obj.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+                entry_obj.insert("enabled".into(), json!(true));
+            }
+            entry_obj.remove("disabled");
+        }
+        let backup = create_backup_in(path, backup_home)?;
+        let pretty = serde_json::to_string_pretty(&root)?;
+        atomic_write_text(path, &format!("{pretty}\n"))?;
+        return Ok(McpActionResult {
+            source: source_label.into(),
+            name: name.into(),
+            enabled: true,
+            dry_run: false,
+            config_path: path.display().to_string(),
+            backup_path: Some(backup),
+            message: format!(
+                "Enabled MCP server '{name}' in {source_label} (preserved live config and removed stale disabled copy)."
+            ),
+        });
+    }
+
     if already_in_target && !exists_in_source {
         let inline_disabled = enable
             && obj

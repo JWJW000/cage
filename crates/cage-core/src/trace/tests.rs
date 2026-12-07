@@ -924,3 +924,42 @@ fn phase23_loop_break_broadens_after_six_identical_host_failures_and_blocks_fifo
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase25_post_tool_hook_matches_args_fingerprint_for_scoped_failure_alerts() {
+    let dir = std::env::temp_dir().join(format!("cage_trace_p25_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tool-trace.jsonl");
+    let cwd = "/tmp/p25-trace-fp";
+
+    let bad_payload = serde_json::json!({
+        "hook_event_name": "PostToolUseFailure",
+        "tool_name": "Bash",
+        "cwd": cwd,
+        "tool_input": { "command": "cargo test failing_a" },
+        "error": "exit code 1"
+    })
+    .to_string();
+    let mut alert_on_4th = None;
+    for _ in 0..4 {
+        alert_on_4th = ingest_post_tool_hook(&bad_payload, None, Some(&path)).unwrap();
+    }
+    assert!(alert_on_4th.is_some(), "4th identical failure must return LoopAlert");
+
+    let unrelated_fail = serde_json::json!({
+        "hook_event_name": "PostToolUseFailure",
+        "tool_name": "Bash",
+        "cwd": cwd,
+        "tool_input": { "command": "cargo test unrelated_b" },
+        "error": "exit code 1"
+    })
+    .to_string();
+    let unrelated_alert = ingest_post_tool_hook(&unrelated_fail, None, Some(&path)).unwrap();
+    assert!(
+        unrelated_alert.is_none(),
+        "unrelated args fingerprint must not trigger alert for 4-count scoped streak: {unrelated_alert:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

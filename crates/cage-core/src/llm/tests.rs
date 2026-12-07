@@ -516,3 +516,49 @@ fn phase24_is_local_endpoint_recognizes_ipv6_mapped_trailing_dot_and_short_loopb
     }
     assert!(!is_local_endpoint("https://api.openai.com/v1"));
 }
+
+#[test]
+fn phase25_fetch_provider_models_does_not_disable_all_when_provider_ids_disjoint() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"data":[{"id":"qwen3-32b"},{"id":"llama3.3-70b"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let provider = LlmProviderConfig {
+        id: "custom-local".into(),
+        preset: "custom".into(),
+        protocol: "openai_chat".into(),
+        base_url: format!("http://127.0.0.1:{}/v1", addr.port()),
+        models: vec![LlmModelItem {
+            id: "old-gpt-4o".into(),
+            display_name: "old-gpt-4o".into(),
+            enabled: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let res = fetch_provider_models(&provider);
+    let _ = handle.join();
+    assert!(res.ok, "fetch_provider_models failed: {}", res.message);
+    assert_eq!(res.models.len(), 2);
+    assert!(
+        res.models.iter().all(|m| m.enabled),
+        "disjoint model list must not disable every fetched model: {:?}",
+        res.models
+    );
+}

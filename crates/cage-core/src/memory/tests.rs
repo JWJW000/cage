@@ -705,3 +705,54 @@ fn phase23_codex_sqlite_memory_uses_hardened_sqlite_json_and_handles_quotes() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase25_fenced_sync_markers_do_not_drop_facts_and_project_invalidation_clears_overview_cache() {
+    let base = std::env::temp_dir().join(format!("cage_mem_p25_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("src")).unwrap();
+    fs::write(base.join("src/main.rs"), "pub fn run_engine() {}\n").unwrap();
+    let agents_md = base.join("AGENTS.md");
+    fs::write(
+        &agents_md,
+        "# Rules\n```markdown\n<!-- CAGE:SYNC:START -->\nexample synced block\n```\n- Always keep `src/main.rs` entry point `run_engine` stable.\n",
+    )
+    .unwrap();
+
+    let detail = inspect_project_memory(&base.display().to_string()).unwrap();
+    assert!(
+        detail
+            .facts
+            .iter()
+            .any(|f| f.detail.contains("run_engine") || f.title.contains("run_engine")),
+        "fenced <!-- CAGE:SYNC:START --> must not swallow facts after fence: {:?}",
+        detail.facts
+    );
+
+    let dummy_ov = MemoryOverview {
+        projects: vec![],
+        total_projects: 0,
+        total_sources: 0,
+        total_hallucinations: 0,
+        total_conflicts: 0,
+    };
+    {
+        let mut g = MEMORY_OVERVIEW_CACHE
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap();
+        *g = Some(("p25-seed-key".into(), std::time::Instant::now(), dummy_ov));
+    }
+    invalidate_project_memory_cache(&base.display().to_string());
+    assert!(
+        MEMORY_OVERVIEW_CACHE
+            .get_or_init(|| std::sync::Mutex::new(None))
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|(k, _, _)| k != "p25-seed-key"),
+        "invalidate_project_memory_cache must clear MEMORY_OVERVIEW_CACHE"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

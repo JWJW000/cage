@@ -549,3 +549,90 @@ fn phase23_mcp_toml_semantic_verification_env_coercion_and_json_sync_preserves_d
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn phase25_project_mcp_redacts_url_computes_risk_flags_and_enable_preserves_live_entry() {
+    let base = std::env::temp_dir().join(format!("cage_mcp_p25_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let home = base.join("home");
+    let proj = base.join("proj");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&proj).unwrap();
+
+    let secret = ["sk-proj-", "ZyXwVuTsRqPoNmLkJiHgFeDcBa987654"].concat();
+    fs::write(
+        proj.join(".mcp.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "proj_remote": {
+                    "url": format!("http://remote.example.com/mcp?api_key={secret}"),
+                    "env": { "API_TOKEN": secret }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let ov = discover::get_mcp_overview_in(Some(&home), Some(&proj), Some(10), None);
+    let srv = ov
+        .servers
+        .iter()
+        .find(|s| s.name == "proj_remote")
+        .expect("project MCP server discovered");
+    assert!(
+        !srv.command_or_url.contains(&secret),
+        "project MCP command_or_url leaked secret: {}",
+        srv.command_or_url
+    );
+    assert!(
+        srv.risk_flags.iter().any(|f| f.contains("明文 HTTP")),
+        "project MCP must compute risk_flags, got {:?}",
+        srv.risk_flags
+    );
+    assert!(
+        srv.risk_flags.iter().any(|f| f.contains("明文密钥")),
+        "project MCP must flag plaintext env secrets, got {:?}",
+        srv.risk_flags
+    );
+
+    let claude_cfg = home.join(".claude.json");
+    fs::write(
+        &claude_cfg,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "dup_srv": { "command": "node", "args": ["new_live.js"] }
+            },
+            "_cage_disabled_mcpServers": {
+                "dup_srv": { "command": "node", "args": ["stale_old.js"] }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let res = manage::toggle_mcp_at_path_for_source_in(
+        manage::McpTarget {
+            path: &claude_cfg,
+            source_id: "claude",
+            source_label: "Claude Code",
+            is_toml: false,
+        },
+        "dup_srv",
+        true,
+        false,
+        Some(&home),
+    )
+    .unwrap();
+    assert!(res.enabled);
+    let after: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+    assert_eq!(
+        after["mcpServers"]["dup_srv"]["args"][0], "new_live.js",
+        "enable with stale duplicate must preserve live mcpServers config"
+    );
+    assert!(
+        after["_cage_disabled_mcpServers"].get("dup_srv").is_none(),
+        "stale duplicate in _cage_disabled_mcpServers must be cleaned up"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

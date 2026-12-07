@@ -620,17 +620,17 @@ pub(crate) fn compute_active_5h_block(
 
     for ev in &cur_events {
         let (c, _, _, _) = event_cost_usd_with_config(ev, cfg);
+        let offset_ms = (ev.timestamp.timestamp_millis() - start_ms).max(0);
+        let idx = ((offset_ms / (30 * 60 * 1000)) as usize).min(9);
         if c.is_finite() {
             cost_usd += c;
+            sparkline[idx] += c;
         }
         tokens = tokens
             .saturating_add(ev.input_tokens)
             .saturating_add(ev.cache_write_tokens)
             .saturating_add(ev.cache_read_tokens)
             .saturating_add(ev.output_tokens);
-        let offset_ms = (ev.timestamp.timestamp_millis() - start_ms).max(0);
-        let idx = ((offset_ms / (30 * 60 * 1000)) as usize).min(9);
-        sparkline[idx] += c;
     }
 
     let elapsed_secs = ((now_ms.min(end_ms) - cur_actual_start_ms) / 1_000).max(0);
@@ -652,7 +652,9 @@ pub(crate) fn compute_active_5h_block(
     };
 
     let ratio = cost_usd / limit;
-    let status = if ratio >= 0.90 || (active && elapsed_secs >= 300 && projected_usd >= limit) {
+    let status = if !active {
+        "ok"
+    } else if ratio >= 0.90 || (elapsed_secs >= 300 && projected_usd >= limit) {
         "exceeds"
     } else if ratio >= 0.70 {
         "warning"

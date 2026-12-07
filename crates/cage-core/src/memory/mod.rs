@@ -443,6 +443,12 @@ pub fn invalidate_memory_cache() {
 pub(crate) use discover::collect_repo_rel_paths;
 pub(crate) fn invalidate_project_memory_cache(project_key: &str) {
     MEMORY_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut g) = MEMORY_OVERVIEW_CACHE
+        .get_or_init(|| std::sync::Mutex::new(None))
+        .lock()
+    {
+        *g = None;
+    }
     if let Ok(mut g) = MEMORY_DETAIL_CACHE
         .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
         .lock()

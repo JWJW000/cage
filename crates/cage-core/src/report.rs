@@ -203,7 +203,13 @@ pub fn generate_weekly_report(
         .iter()
         .filter(|f| matches!(f.severity, Severity::Critical | Severity::High | Severity::Medium))
         .take(10)
-        .map(|f| (format!("{:?}", f.severity), f.title.clone(), f.target.clone()))
+        .map(|f| {
+            (
+                format!("{:?}", f.severity),
+                crate::guard::redact_secrets_in_text(&f.title),
+                crate::guard::redact_secrets_in_text(&f.target),
+            )
+        })
         .collect();
 
     let render_ctx = ReportRenderCtx {
@@ -298,12 +304,15 @@ fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
         quota_count,
     );
 
+    let md_cell = |s: &str| escape_md_cell(&crate::guard::redact_secrets_in_text(s));
+    let md_code = |s: &str| escape_md_code_span(&crate::guard::redact_secrets_in_text(s));
+
     if !cost.by_source.is_empty() {
         md.push_str("## 按 Agent 消耗分布\n\n| Agent | 消耗 | 会话数 | 对话轮数 |\n| --- | ---: | ---: | ---: |\n");
         for s in &cost.by_source {
             md.push_str(&format!(
                 "| {} | {} | {} | {} |\n",
-                escape_md_cell(&s.source),
+                md_cell(&s.source),
                 fmt_money(s.usage.cost_usd, cfg),
                 s.sessions,
                 s.usage.turns
@@ -317,7 +326,7 @@ fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
         for p in cost.by_project.iter().take(10) {
             md.push_str(&format!(
                 "| {} | {} | {} | {} |\n",
-                escape_md_code_span(&p.project),
+                md_code(&p.project),
                 fmt_money(p.usage.cost_usd, cfg),
                 p.usage.turns,
                 fmt_money(p.usage.cache_savings_usd, cfg)
@@ -331,12 +340,12 @@ fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
         for s in cost.top_sessions.iter().take(10) {
             md.push_str(&format!(
                 "| {} | {} | {} | {} | {} | {} |\n",
-                escape_md_code_span(&s.project),
-                escape_md_cell(&s.source),
-                escape_md_code_span(&s.model),
+                md_code(&s.project),
+                md_cell(&s.source),
+                md_code(&s.model),
                 fmt_money(s.cost_usd, cfg),
                 s.turns,
-                escape_md_cell(&s.diagnosis_code)
+                md_cell(&s.diagnosis_code)
             ));
         }
         md.push('\n');
@@ -347,9 +356,9 @@ fn render_markdown_report(ctx: &ReportRenderCtx<'_>) -> String {
         for (sev, title, target) in top_findings {
             md.push_str(&format!(
                 "| {} | {} | {} |\n",
-                escape_md_cell(sev),
-                escape_md_cell(title),
-                escape_md_code_span(target)
+                md_cell(sev),
+                md_cell(title),
+                md_code(target)
             ));
         }
         md.push('\n');
@@ -374,11 +383,12 @@ fn render_html_report(ctx: &ReportRenderCtx<'_>) -> String {
         quota_count,
         top_findings,
     } = *ctx;
+    let html_safe = |s: &str| escape_html(&crate::guard::redact_secrets_in_text(s));
     let mut source_rows = String::new();
     for s in &cost.by_source {
         source_rows.push_str(&format!(
             "<tr><td>{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-            escape_html(&s.source),
+            html_safe(&s.source),
             escape_html(&fmt_money(s.usage.cost_usd, cfg)),
             s.sessions,
             s.usage.turns
@@ -388,7 +398,7 @@ fn render_html_report(ctx: &ReportRenderCtx<'_>) -> String {
     for p in cost.by_project.iter().take(10) {
         proj_rows.push_str(&format!(
             "<tr><td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
-            escape_html(&p.project),
+            html_safe(&p.project),
             escape_html(&fmt_money(p.usage.cost_usd, cfg)),
             p.usage.turns,
             escape_html(&fmt_money(p.usage.cache_savings_usd, cfg))
@@ -398,21 +408,21 @@ fn render_html_report(ctx: &ReportRenderCtx<'_>) -> String {
     for s in cost.top_sessions.iter().take(10) {
         session_rows.push_str(&format!(
             "<tr><td><code>{}</code></td><td>{}</td><td><code>{}</code></td><td class=\"num\">{}</td><td class=\"num\">{}</td><td>{}</td></tr>",
-            escape_html(&s.project),
-            escape_html(&s.source),
-            escape_html(&s.model),
+            html_safe(&s.project),
+            html_safe(&s.source),
+            html_safe(&s.model),
             escape_html(&fmt_money(s.cost_usd, cfg)),
             s.turns,
-            escape_html(&s.diagnosis_code)
+            html_safe(&s.diagnosis_code)
         ));
     }
     let mut finding_rows = String::new();
     for (sev, title, target) in top_findings {
         finding_rows.push_str(&format!(
             "<tr><td>{}</td><td>{}</td><td><code>{}</code></td></tr>",
-            escape_html(sev),
-            escape_html(title),
-            escape_html(target)
+            html_safe(sev),
+            html_safe(title),
+            html_safe(target)
         ));
     }
     let source_section = if source_rows.is_empty() {
@@ -626,5 +636,51 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn phase25_report_redacts_secrets_in_markdown_and_html() {
+        let secret = ["sk-proj-", "AbCdEfGhIjKlMnOpQrStUvWxYz123456"].concat();
+        let now = Utc::now();
+        let cfg = CageConfig::default();
+        let ev = crate::cost::UsageEvent {
+            session_id: "s1".into(),
+            source: "Claude Code".into(),
+            model: format!("custom-{secret}"),
+            raw_model: None,
+            project: format!("/work/proj-{secret}"),
+            timestamp: now,
+            date: now.date_naive(),
+            input_tokens: 1000,
+            cache_write_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 500,
+            dedup_id: None,
+        };
+        let cost = crate::cost::aggregate_events(&[ev], 1, Some(7), &cfg);
+        let findings = vec![(
+            "High".into(),
+            format!("Leaked {secret}"),
+            ["https://user", ":", &secret, "@example.com"].concat(),
+        )];
+        let ctx = ReportRenderCtx {
+            days: 7,
+            generated_at: "2026-12-01T00:00:00Z",
+            cfg: &cfg,
+            cost: &cost,
+            high_audit: 1,
+            med_audit: 0,
+            blocked_count: 0,
+            avg_trust: 100,
+            total_projects: 1,
+            total_memory_issues: 0,
+            orphan_count: 0,
+            quota_count: 0,
+            top_findings: &findings,
+        };
+        let md = render_markdown_report(&ctx);
+        let html = render_html_report(&ctx);
+        assert!(!md.contains(&secret), "markdown report leaked secret: {md}");
+        assert!(!html.contains(&secret), "html report leaked secret: {html}");
     }
 }

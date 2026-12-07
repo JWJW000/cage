@@ -22,7 +22,7 @@ import type {
   SubscriptionQuota,
   TrayPopoverState,
 } from "../types";
-import { fmtMoney } from "../utils";
+import { fmtMoney, normalizeSandboxEnvPolicy, normalizeSandboxProfile } from "../utils";
 import { PopoverApprovalsCard } from "./popover/PopoverApprovalsCard";
 import { PopoverRuntimeSections } from "./popover/PopoverRuntimeSections";
 
@@ -259,6 +259,14 @@ export function MenuBarPopover({
             loop_alerts: [ev.payload, ...filtered].slice(0, 5),
           };
         });
+      }),
+      listen<number>("cage://trace-updated", (ev) => {
+        if (ev.payload === 0) {
+          loopAlertEventEpochRef.current += 1;
+          setState((prev) => (prev ? { ...prev, loop_alerts: [] } : prev));
+        } else if (document.visibilityState === "visible") {
+          loadPopover(true);
+        }
       }),
     ]).then((results) => {
       const fns = results
@@ -498,7 +506,8 @@ export function MenuBarPopover({
         ?.project_path ??
       state?.dev_ports.find((p) => p.cwd && p.cwd !== "/")?.cwd ??
       "~";
-    const prof = preset.sandbox_profile || "strict";
+    const prof = normalizeSandboxProfile(preset.sandbox_profile);
+    const envPol = normalizeSandboxEnvPolicy(preset.env_policy);
     const shouldCheckpoint =
       (cfg?.auto_checkpoint_mode ?? "risky") !== "off" && prof !== "review";
     setLaunchingPreset(preset.name);
@@ -507,7 +516,7 @@ export function MenuBarPopover({
         profile: prof,
         workspace: ws,
         agent: preset.agent || "claude",
-        envPolicy: preset.env_policy || "scrub",
+        envPolicy: envPol,
         allowWrite: prof === "review" ? [] : (preset.allow_write ?? []),
         terminal: preset.terminal_id || cfg?.preferred_terminal || "auto",
         passEnv: preset.pass_env ?? [],

@@ -34,7 +34,7 @@ interface Props {
   onThemeChange: (t: ThemeMode) => void;
   config: CageConfig;
   llmPresets: LlmPresetDef[];
-  onSaveConfig: (next: CageConfig) => void;
+  onSaveConfig: (next: CageConfig, options?: { immediate?: boolean }) => Promise<boolean> | void;
   onUpsertModelPricing: (entry: ModelPricingOverrideInput) => Promise<boolean | void>;
   onDeleteModelPricing: (modelPattern: string) => Promise<void>;
   onDiscoverLocalLlm: () => Promise<LocalImportSource[]>;

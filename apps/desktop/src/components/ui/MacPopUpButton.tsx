@@ -154,6 +154,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
                 }}
                 className={`popup-item${highlighted ? " highlighted" : ""}`}
                 onMouseEnter={() => updateHighlighted(idx)}
+                onFocus={() => updateHighlighted(idx)}
                 onClick={() => {
                   onChange(opt.value);
                   setOpen(false);

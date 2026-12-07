@@ -8,7 +8,7 @@ import type {
   SandboxProfile,
   StatusSnapshot,
 } from "../types";
-import { fmtBytes } from "../utils";
+import { fmtBytes, normalizeSandboxEnvPolicy, normalizeSandboxProfile } from "../utils";
 import type { GuardTab } from "../views/GuardCleanerView";
 import type { McpSubTab } from "../views/McpSkillsView";
 import type { MemorySubTab } from "../views/MemoryView";
@@ -311,21 +311,19 @@ export function buildCommandPaletteItems(deps: CommandPaletteBuilderDeps): Palet
     }
 
     (status.config.launch_presets ?? []).slice(0, 6).forEach((preset) => {
+      const prof = normalizeSandboxProfile(preset.sandbox_profile);
+      const envPol = normalizeSandboxEnvPolicy(preset.env_policy);
       items.push({
         id: `launch-preset-${preset.name}`,
         label: `启动沙箱预设 · ${preset.name}`,
-        meta: `${preset.agent} · ${preset.sandbox_profile}`,
-        keywords: `launch preset sandbox terminal ${preset.name} ${preset.agent} ${preset.sandbox_profile}`,
+        meta: `${preset.agent} · ${prof}`,
+        keywords: `launch preset sandbox terminal ${preset.name} ${preset.agent} ${preset.sandbox_profile} ${prof}`,
         run: () => {
           const ws =
             liveSessions?.sessions.find((s) => s.project_path && s.project_path !== "unknown")
               ?.project_path ??
             status.memory_overview.projects.find((p) => !p.is_global && p.path)?.path ??
             "~";
-          const prof = (["workspace", "strict", "offline", "review"].includes(preset.sandbox_profile)
-            ? preset.sandbox_profile
-            : "strict") as SandboxProfile;
-          const envPol: SandboxEnvPolicy = preset.env_policy === "inherit" ? "inherit" : "scrub";
           const shouldCheckpoint =
             (status.config.auto_checkpoint_mode ?? "risky") !== "off" && prof !== "review";
           void handleLaunchSandboxTerminal(

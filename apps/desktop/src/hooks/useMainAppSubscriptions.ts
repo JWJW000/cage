@@ -215,7 +215,11 @@ export function useMainAppSubscriptions(deps: UseMainAppSubscriptionsDeps) {
           );
         }
       }),
-      listen("cage://trace-updated", () => {
+      listen<number>("cage://trace-updated", (ev) => {
+        if (ev.payload === 0) {
+          loopAlertEpochRef.current += 1;
+          setLoopAlerts([]);
+        }
         if (viewRef.current === "guard") {
           const seq = ++traceSeqRef.current;
           invoke<ToolTraceReport>("get_tool_trace_cmd", {

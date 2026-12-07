@@ -350,7 +350,8 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
             if (isLatest) {
               setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
             }
-          }
+          },
+          (cfg) => cfg
         );
         showToast(`已保存定价规则 · ${entry.model_pattern}`);
         await refresh(true, true);
@@ -396,7 +397,8 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
             if (isLatest) {
               setStatus((prev) => (prev ? { ...prev, config: cfg } : prev));
             }
-          }
+          },
+          (cfg) => cfg
         );
         showToast(`已删除定价规则 · ${modelPattern}`);
         await refresh(true, true);
@@ -487,7 +489,8 @@ export function useBillingSettingsActions(deps: BillingSettingsActionsDeps) {
             if (isLatest) {
               setStatus((prev) => (prev ? { ...prev, config: imported.config } : prev));
             }
-          }
+          },
+          (imported) => imported.config
         );
         showToast(
           res.imported_count > 0

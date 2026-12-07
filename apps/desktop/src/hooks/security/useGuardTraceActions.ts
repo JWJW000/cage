@@ -102,12 +102,17 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已为 ${agentId} 接入主动护栏`);
         return;
       }
+      const opKey = `install-hook:${agentId}:${dryRun ? "dry" : "live"}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<HookInstallResult>("install_hook_for_agent", { agentId, dryRun });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`接入护栏失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -129,12 +134,17 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已从 ${agentId} 移除护栏钩子`);
         return;
       }
+      const opKey = `uninstall-hook:${agentId}:${dryRun ? "dry" : "live"}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const res = await invoke<HookInstallResult>("uninstall_hook_for_agent", { agentId, dryRun });
         showToast(res.message);
         if (!dryRun) await refresh(true);
       } catch (e) {
         showToast(`卸载护栏失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -166,7 +176,8 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
                   }
                 : prev
             );
-          }
+          },
+          ({ freshCfg }) => freshCfg
         );
         showToast(successMsg);
         return true;
@@ -285,12 +296,17 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast(`已一键修复 ${id}`);
         return;
       }
+      const opKey = `auto-fix:${id}:${target}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const msg = await invoke<string>("auto_fix_audit_finding", { id, target });
         showToast(msg);
         await refresh(true);
       } catch (e) {
         showToast(`修复失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -318,6 +334,9 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
       showToast("已清洗 settings.local.json 中 1 条含密白名单并备份原文件");
       return true;
     }
+    const opKey = `scrub-local:${selectedProjectPath}`;
+    if (inFlightOpsRef.current.has(opKey)) return false;
+    inFlightOpsRef.current.add(opKey);
     try {
       const res = await invoke<ScrubLocalSettingsResult>("scrub_repo_local_settings_cmd", {
         projectPath: selectedProjectPath,
@@ -328,6 +347,8 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
     } catch (e) {
       showToast(`清洗本地权限失败：${String(e)}`, "err");
       return false;
+    } finally {
+      inFlightOpsRef.current.delete(opKey);
     }
   }, [selectedProjectPath, showToast]);
 
@@ -357,6 +378,9 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         return;
       }
       if (!IS_TAURI) return;
+      const opKey = `reset-loop:${cwd ?? "*"}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         await invoke<boolean>("reset_tool_trace_loop_cmd", { cwd: cwd ?? null });
         setLoopAlerts([]);
@@ -372,6 +396,8 @@ export function useGuardTraceActions(deps: SecurityActionsDeps) {
         showToast("已解除死循环熔断");
       } catch (e) {
         showToast(`解除熔断失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [showToast, traceHoursRef, traceSeqRef]

@@ -1,4 +1,27 @@
-import type { CageConfig, InstalledApp } from "./types";
+import type { CageConfig, InstalledApp, SandboxEnvPolicy, SandboxProfile } from "./types";
+
+export function normalizeSandboxProfile(raw: string | null | undefined): SandboxProfile {
+  switch ((raw ?? "").trim().toLowerCase()) {
+    case "workspace":
+    case "default":
+      return "workspace";
+    case "offline":
+    case "no-net":
+    case "nonet":
+      return "offline";
+    case "review":
+    case "read-only":
+    case "readonly":
+      return "review";
+    case "strict":
+    default:
+      return "strict";
+  }
+}
+
+export function normalizeSandboxEnvPolicy(raw: string | null | undefined): SandboxEnvPolicy {
+  return (raw ?? "").trim().toLowerCase() === "inherit" ? "inherit" : "scrub";
+}
 
 export function terminalDisplayLabel(app: InstalledApp): string {
   switch (app.id) {

@@ -54,7 +54,7 @@ export function RuntimeProcessesSection({
   onOpenInApp,
   onCopy,
 }: Props) {
-  const [confirmPort, setConfirmPort] = useState<number | null>(null);
+  const [confirmPortKey, setConfirmPortKey] = useState<string | null>(null);
   const [confirmDockerPrune, setConfirmDockerPrune] = useState(false);
   const [pruningDocker, setPruningDocker] = useState(false);
   const [busyContainerId, setBusyContainerId] = useState<string | null>(null);
@@ -63,6 +63,8 @@ export function RuntimeProcessesSection({
   const [confirmBatchOrphans, setConfirmBatchOrphans] = useState(false);
 
   useEffect(() => {
+    setConfirmPortKey(null);
+    setConfirmDockerPrune(false);
     setConfirmBatchOrphans(false);
     setConfirmOrphanPid(null);
     setConfirmStopContainerId(null);
@@ -195,18 +197,18 @@ export function RuntimeProcessesSection({
                         </span>
                       </div>
 
-                      {confirmPort === p.port ? (
+                      {confirmPortKey === `${p.port}-${p.pid}` ? (
                         <span
                           style={{ display: "inline-flex", gap: 4 }}
                           onClick={(e) => e.stopPropagation()}
                         >
-                          <button className="btn danger sm" onClick={() => { onKillPort(p.port, false, false); setConfirmPort(null); }}>
+                          <button className="btn danger sm" onClick={() => { onKillPort(p.port, false, false); setConfirmPortKey(null); }}>
                             终止
                           </button>
-                          <button className="btn danger sm" onClick={() => { onKillPort(p.port, false, true); setConfirmPort(null); }}>
+                          <button className="btn danger sm" onClick={() => { onKillPort(p.port, false, true); setConfirmPortKey(null); }}>
                             强杀
                           </button>
-                          <button className="btn ghost sm" onClick={() => setConfirmPort(null)}>
+                          <button className="btn ghost sm" onClick={() => setConfirmPortKey(null)}>
                             取消
                           </button>
                         </span>
@@ -237,7 +239,7 @@ export function RuntimeProcessesSection({
                               className="icon-btn"
                               style={{ color: "var(--coral)" }}
                               title="释放端口"
-                              onClick={() => setConfirmPort(p.port)}
+                              onClick={() => setConfirmPortKey(`${p.port}-${p.pid}`)}
                             >
                               <Trash2 size={13} />
                             </button>

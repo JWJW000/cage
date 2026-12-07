@@ -14,6 +14,7 @@ import type {
 } from "../../types";
 
 import { WORKTREE_AGENT_OPTIONS as SANDBOX_AGENT_OPTIONS } from "../runtime/types";
+import { normalizeSandboxEnvPolicy, normalizeSandboxProfile } from "../../utils";
 
 interface GuardSandboxPanelProps {
   status: StatusSnapshot;
@@ -354,10 +355,8 @@ export function GuardSandboxPanel({
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span className="muted" style={{ fontSize: 12 }}>快捷启动预设</span>
             {(status.config.launch_presets ?? []).map((p) => {
-              const prof = (["workspace", "strict", "offline", "review"].includes(p.sandbox_profile)
-                ? p.sandbox_profile
-                : "strict") as SandboxProfile;
-              const envPol: SandboxEnvPolicy = p.env_policy === "inherit" ? "inherit" : "scrub";
+              const prof = normalizeSandboxProfile(p.sandbox_profile);
+              const envPol = normalizeSandboxEnvPolicy(p.env_policy);
               return (
                 <span key={p.name} style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
                   <button

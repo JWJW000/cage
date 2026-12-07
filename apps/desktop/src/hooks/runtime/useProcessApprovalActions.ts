@@ -643,7 +643,8 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
             if (isLatest) {
               setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
             }
-          }
+          },
+          (nextCfg) => nextCfg
         );
         showToast(`已保存预设 · ${cleanName}`);
         return true;
@@ -686,7 +687,8 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
             if (isLatest) {
               setStatus((prev) => (prev ? { ...prev, config: nextCfg } : prev));
             }
-          }
+          },
+          (nextCfg) => nextCfg
         );
         showToast(`已删除预设 · ${name}`);
       } catch (e) {

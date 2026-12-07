@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -41,8 +41,15 @@ interface Props {
   setModelQuery: (val: string) => void;
   fetchingModels: boolean;
   testingTarget: string | null;
-  mutateHub: (updater: (cur: LlmHubConfig) => LlmHubConfig) => void;
-  updateProvider: (id: string, patch: Partial<LlmProviderConfig>) => void;
+  mutateHub: (
+    updater: (cur: LlmHubConfig) => LlmHubConfig,
+    options?: { immediate?: boolean }
+  ) => Promise<boolean> | void;
+  updateProvider: (
+    id: string,
+    patch: Partial<LlmProviderConfig>,
+    options?: { immediate?: boolean }
+  ) => Promise<boolean> | void;
   onToggleModelEnabled: (providerId: string, modelId: string, enabled: boolean) => void;
   onRemoveModel: (providerId: string, modelId: string) => void;
   onTestClick: (modelId?: string, providerOverride?: LlmProviderConfig) => void;
@@ -94,6 +101,22 @@ function originOfUrl(raw: string): string {
   }
 }
 
+function validateBaseUrlDraft(raw: string): string | null {
+  const trimmed = raw.trim().replace(/#$/, "");
+  if (!trimmed) return null;
+  if (/[\r\n\0]/.test(trimmed)) return "API 地址包含非法换行或控制字符";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "API 地址仅支持 http:// 或 https://";
+    }
+    if (!parsed.hostname) return "请输入有效的 API 地址";
+    return null;
+  } catch {
+    return "请输入有效的 http:// 或 https:// 地址";
+  }
+}
+
 export function LlmProviderDetailPane({
   hub,
   activeProvider,
@@ -130,6 +153,9 @@ export function LlmProviderDetailPane({
   const [headersDraftOverride, setHeadersDraftOverride] = useState<HeaderDraftRow[] | null>(null);
   const [tempDraftOverride, setTempDraftOverride] = useState<string | null>(null);
   const [maxTokensDraftOverride, setMaxTokensDraftOverride] = useState<string | null>(null);
+  const [savingConnection, setSavingConnection] = useState(false);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  const draftVersionRef = useRef(0);
 
   const commitTemperature = () => {
     if (tempDraftOverride === null) return;
@@ -161,6 +187,8 @@ export function LlmProviderDetailPane({
   const headersDirty = headersDraftOverride !== null;
 
   const mutateHeadersDraft = (fn: (rows: HeaderDraftRow[]) => HeaderDraftRow[]) => {
+    draftVersionRef.current += 1;
+    setConnectionError(null);
     setHeadersDraftOverride((prev) => fn(prev ?? buildHeaderDraftRows(activeProvider.custom_headers)));
   };
 
@@ -207,17 +235,35 @@ export function LlmProviderDetailPane({
     ...buildDraftPatch(),
   };
 
-  const commitConnectionDraft = () => {
-    if (!hasConnectionDraft || originChangeBlocked) return;
-    updateProvider(activeProvider.id, buildDraftPatch());
-    setBaseUrlDraftOverride(null);
-    setApiKeyDraft("");
-    setApiKeyDirty(false);
-    setClearSavedKey(false);
-    setHeadersDraftOverride(null);
+  const commitConnectionDraft = async () => {
+    if (!hasConnectionDraft || originChangeBlocked || savingConnection) return;
+    const urlErr = validateBaseUrlDraft(baseUrlDraft);
+    if (urlErr) {
+      setConnectionError(urlErr);
+      return;
+    }
+    setConnectionError(null);
+    const versionAtSubmit = draftVersionRef.current;
+    setSavingConnection(true);
+    try {
+      const ok = await Promise.resolve(
+        updateProvider(activeProvider.id, buildDraftPatch(), { immediate: true })
+      );
+      if (ok !== false && draftVersionRef.current === versionAtSubmit) {
+        setBaseUrlDraftOverride(null);
+        setApiKeyDraft("");
+        setApiKeyDirty(false);
+        setClearSavedKey(false);
+        setHeadersDraftOverride(null);
+      }
+    } finally {
+      setSavingConnection(false);
+    }
   };
 
   const resetConnectionDraft = () => {
+    draftVersionRef.current += 1;
+    setConnectionError(null);
     setBaseUrlDraftOverride(null);
     setApiKeyDraft("");
     setApiKeyDirty(false);
@@ -349,10 +395,10 @@ export function LlmProviderDetailPane({
                 </button>
                 <button
                   className="btn sm primary"
-                  disabled={originChangeBlocked}
-                  onClick={commitConnectionDraft}
+                  disabled={originChangeBlocked || savingConnection}
+                  onClick={() => void commitConnectionDraft()}
                 >
-                  保存变更
+                  {savingConnection ? "保存中…" : "保存变更"}
                 </button>
               </div>
             )}
@@ -365,13 +411,18 @@ export function LlmProviderDetailPane({
             value={baseUrlDraft}
             onChange={(e) => {
               const val = e.target.value;
+              draftVersionRef.current += 1;
+              setConnectionError(null);
               setBaseUrlDraftOverride(val === activeProvider.base_url ? null : val);
             }}
             onKeyDown={(e) => {
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter") commitConnectionDraft();
+              if (e.key === "Enter") void commitConnectionDraft();
             }}
           />
+          {connectionError && (
+            <div style={{ fontSize: 11.5, color: "var(--coral)" }}>{connectionError}</div>
+          )}
           <div className="llm-endpoint-preview">
             POST {previewChatEndpoint(effectiveProvider, previewModel)}
           </div>
@@ -387,6 +438,8 @@ export function LlmProviderDetailPane({
               <button
                 className="btn sm ghost"
                 onClick={() => {
+                  draftVersionRef.current += 1;
+                  setConnectionError(null);
                   setClearSavedKey(true);
                   setApiKeyDraft("");
                   setApiKeyDirty(false);
@@ -413,6 +466,8 @@ export function LlmProviderDetailPane({
               value={apiKeyDraft}
               onChange={(e) => {
                 const val = e.target.value;
+                draftVersionRef.current += 1;
+                setConnectionError(null);
                 setApiKeyDraft(val);
                 setApiKeyDirty(val.trim().length > 0);
                 setClearSavedKey(false);

@@ -29,7 +29,7 @@ import type {
 interface Props {
   config: CageConfig;
   presets: LlmPresetDef[];
-  onSaveConfig: (next: CageConfig) => void;
+  onSaveConfig: (next: CageConfig, options?: { immediate?: boolean }) => Promise<boolean> | void;
   onDiscoverLocal: () => Promise<LocalImportSource[]>;
   onImportLocal: (picks: LocalImportPick[]) => Promise<LocalImportResult | null>;
   onFetchModels: (provider: LlmProviderConfig) => Promise<LlmFetchModelsResult | null>;
@@ -147,7 +147,10 @@ export function LlmHubPanel({
     return list;
   }, [hub.providers]);
 
-  const mutateHub = (updater: (cur: LlmHubConfig) => LlmHubConfig) => {
+  const mutateHub = (
+    updater: (cur: LlmHubConfig) => LlmHubConfig,
+    options?: { immediate?: boolean }
+  ): Promise<boolean> => {
     const latestConfig = configRef.current;
     const latestHub: LlmHubConfig = latestConfig.llm_hub ?? hubRef.current;
     const nextHub = updater(latestHub);
@@ -168,7 +171,7 @@ export function LlmHubPanel({
     };
     configRef.current = nextConfig;
     hubRef.current = nextHub;
-    onSaveConfig(nextConfig);
+    return Promise.resolve(onSaveConfig(nextConfig, options)).then((res) => res !== false);
   };
 
   const clearRefIf = (
@@ -181,7 +184,11 @@ export function LlmHubPanel({
     return ref;
   };
 
-  const updateProvider = (id: string, patch: Partial<LlmProviderConfig>) => {
+  const updateProvider = (
+    id: string,
+    patch: Partial<LlmProviderConfig>,
+    options?: { immediate?: boolean }
+  ): Promise<boolean> =>
     mutateHub((cur) => {
       const nextProviders = cur.providers.map((p) => (p.id === id ? { ...p, ...patch } : p));
       if (patch.enabled === false) {
@@ -197,8 +204,7 @@ export function LlmHubPanel({
         ...cur,
         providers: nextProviders,
       };
-    });
-  };
+    }, options);
 
   const handleToggleModelEnabled = (providerId: string, modelId: string, enabled: boolean) => {
     mutateHub((cur) => ({

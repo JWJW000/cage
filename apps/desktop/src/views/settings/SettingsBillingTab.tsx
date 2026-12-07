@@ -179,6 +179,8 @@ export function SettingsBillingTab({
               <NumericDraftInput
                 step="1"
                 width={84}
+                min={0}
+                allowZero
                 value={config.monthly_budget_usd}
                 onCommit={(v) => onSaveConfig({ ...config, monthly_budget_usd: v })}
               />
@@ -199,6 +201,8 @@ export function SettingsBillingTab({
               <NumericDraftInput
                 step="1"
                 width={84}
+                min={0}
+                allowZero
                 value={config.block_limit_usd}
                 onCommit={(v) => onSaveConfig({ ...config, block_limit_usd: v })}
               />

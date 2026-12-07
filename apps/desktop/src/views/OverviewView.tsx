@@ -42,7 +42,7 @@ interface Props {
   onRunDoctor?: (fix: boolean) => Promise<void> | void;
   onQuickSnapshot?: () => Promise<void> | void;
   onNavigate: (view: "memory" | "runtime" | "billing" | "mcp" | "guard" | "settings", subTab?: string) => void;
-  onAutoFix: (id: string, target: string) => void;
+  onAutoFix: (id: string, target: string) => Promise<void> | void;
   onAckAttention?: (id: string) => void;
   onFocusAttention?: (ev: AttentionEvent) => void;
   onClearAttention?: (acknowledgedOnly?: boolean) => void;
@@ -86,7 +86,22 @@ export function OverviewView({
   const [activeHandoff, setActiveHandoff] = useState<SessionHandoffReport | null>(null);
   const [handoffTarget, setHandoffTarget] = useState("codex");
   const [loadingHandoff, setLoadingHandoff] = useState(false);
+  const [fixingKey, setFixingKey] = useState<string | null>(null);
   const handoffSeqRef = useRef(0);
+
+  const runAutoFix = useCallback(
+    async (id: string, target: string) => {
+      const key = `${id}:${target}`;
+      if (fixingKey === key) return;
+      setFixingKey(key);
+      try {
+        await Promise.resolve(onAutoFix(id, target));
+      } finally {
+        setFixingKey((prev) => (prev === key ? null : prev));
+      }
+    },
+    [fixingKey, onAutoFix]
+  );
 
   const recent14Days = useMemo(
     () => status.cost_30d.by_day.slice(-14),
@@ -244,7 +259,8 @@ export function OverviewView({
                   {fixableFinding ? (
                     <button
                       className="btn primary"
-                      onClick={() => onAutoFix(fixableFinding.id, fixableFinding.target)}
+                      disabled={fixingKey === `${fixableFinding.id}:${fixableFinding.target}`}
+                      onClick={() => void runAutoFix(fixableFinding.id, fixableFinding.target)}
                     >
                       <Wrench size={12} /> 一键修复首要隐患
                     </button>
@@ -418,7 +434,8 @@ export function OverviewView({
                         <button
                           className="btn success sm"
                           style={{ flexShrink: 0 }}
-                          onClick={() => onAutoFix(f.id, f.target)}
+                          disabled={fixingKey === `${f.id}:${f.target}`}
+                          onClick={() => void runAutoFix(f.id, f.target)}
                         >
                           修复
                         </button>

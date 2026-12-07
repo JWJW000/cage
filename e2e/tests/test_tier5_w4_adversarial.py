@@ -503,9 +503,12 @@ class TestTier5W4Adversarial(IsolatedE2ETestCase):
         self.assertTrue(any(m.get("id") == 3 and "result" in m for m in msgs))
 
         # Verify cage-core no-home fallback guard and src-tauri ApprovalBroker/open_folder hardening
+        core_env = os.environ.copy()
+        core_env.setdefault("CARGO_INCREMENTAL", "0")
         core_res = subprocess.run(
             ["cargo", "test", "-p", "cage-core", "--lib", "validate_safe_export_path_without_home_does_not_fallback_to_root"],
             cwd=str(REPO_ROOT),
+            env=core_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -513,6 +516,9 @@ class TestTier5W4Adversarial(IsolatedE2ETestCase):
         self.assertEqual(core_res.returncode, 0, core_res.stderr)
         self.assertIn("1 passed", core_res.stdout)
 
+        tauri_env = os.environ.copy()
+        tauri_env.setdefault("CARGO_TARGET_DIR", str(REPO_ROOT / "apps/desktop/src-tauri/target"))
+        tauri_env.setdefault("CAGE_CLI_BIN", str(resolve_cage_bin()))
         tauri_res = subprocess.run(
             [
                 "cargo",
@@ -522,6 +528,7 @@ class TestTier5W4Adversarial(IsolatedE2ETestCase):
                 "open_folder_and_approval_broker_enforce_l02_and_i01_hardening",
             ],
             cwd=str(REPO_ROOT),
+            env=tauri_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

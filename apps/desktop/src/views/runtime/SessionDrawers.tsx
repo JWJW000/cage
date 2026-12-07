@@ -1,3 +1,4 @@
+import { useEffect, useRef } from "react";
 import { Download } from "lucide-react";
 import { InspectorDrawer } from "../../components/ui/InspectorDrawer";
 import { MacToggle } from "../../components/ui/MacToggle";
@@ -8,6 +9,7 @@ import { roleLabel } from "./types";
 interface ReplayDrawerProps {
   open: boolean;
   activeReplay: SessionReplayReport | null;
+  activeReplayRef?: string | null;
   loadingReplay: boolean;
   loadingHandoff: boolean;
   config: StatusSnapshot["config"];
@@ -34,6 +36,7 @@ interface ReplayDrawerProps {
 export function SessionReplayDrawer({
   open,
   activeReplay,
+  activeReplayRef,
   loadingReplay,
   loadingHandoff,
   config,
@@ -47,7 +50,31 @@ export function SessionReplayDrawer({
   onOpenHandoff,
   onResumeSession,
 }: ReplayDrawerProps) {
+  const canonicalRefBySessionRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!activeReplay) return;
+    if (activeReplay.agent_id === "opencode") {
+      canonicalRefBySessionRef.current.set(activeReplay.session_id, activeReplay.session_id);
+      return;
+    }
+    const candidate = activeReplayRef?.trim();
+    if (candidate && !candidate.startsWith("~/")) {
+      canonicalRefBySessionRef.current.set(activeReplay.session_id, candidate);
+    } else if (activeReplay.source_path && !activeReplay.source_path.startsWith("~/")) {
+      canonicalRefBySessionRef.current.set(activeReplay.session_id, activeReplay.source_path);
+    }
+  }, [activeReplay, activeReplayRef]);
+
   if (!open || (!activeReplay && !loadingReplay)) return null;
+
+  const replayTargetRef = activeReplay
+    ? activeReplay.agent_id === "opencode"
+      ? activeReplay.session_id
+      : canonicalRefBySessionRef.current.get(activeReplay.session_id) ??
+        activeReplayRef ??
+        activeReplay.source_path ??
+        activeReplay.session_id
+    : "";
 
   return (
     <InspectorDrawer
@@ -119,11 +146,7 @@ export function SessionReplayDrawer({
                   checked={replayRedact}
                   onChange={(next) => {
                     onChangeReplayRedact(next);
-                    onReplaySession?.(
-                      activeReplay.source_path || activeReplay.session_id,
-                      next,
-                      replayAnon
-                    );
+                    onReplaySession?.(replayTargetRef, next, replayAnon);
                   }}
                 />
               </label>
@@ -133,11 +156,7 @@ export function SessionReplayDrawer({
                   checked={replayAnon}
                   onChange={(next) => {
                     onChangeReplayAnon(next);
-                    onReplaySession?.(
-                      activeReplay.source_path || activeReplay.session_id,
-                      replayRedact,
-                      next
-                    );
+                    onReplaySession?.(replayTargetRef, replayRedact, next);
                   }}
                 />
               </label>
@@ -148,12 +167,7 @@ export function SessionReplayDrawer({
                   type="button"
                   className="btn sm"
                   onClick={() =>
-                    onExportSession(
-                      activeReplay.source_path || activeReplay.session_id,
-                      "markdown",
-                      replayRedact,
-                      replayAnon
-                    )
+                    onExportSession(replayTargetRef, "markdown", replayRedact, replayAnon)
                   }
                 >
                   <Download size={11} /> 导出 MD
@@ -162,12 +176,7 @@ export function SessionReplayDrawer({
                   type="button"
                   className="btn sm primary"
                   onClick={() =>
-                    onExportSession(
-                      activeReplay.source_path || activeReplay.session_id,
-                      "html",
-                      replayRedact,
-                      replayAnon
-                    )
+                    onExportSession(replayTargetRef, "html", replayRedact, replayAnon)
                   }
                 >
                   <Download size={11} /> 导出 HTML

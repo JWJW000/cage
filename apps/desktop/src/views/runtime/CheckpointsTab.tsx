@@ -90,7 +90,11 @@ export function CheckpointsTab({
   }, [status.memory_overview.projects, worktreeRadar]);
 
   useEffect(() => {
-    if (!ckptCustomPathMode && !ckptRepo && ckptRepoOptions.length > 0) {
+    if (
+      !ckptCustomPathMode &&
+      ckptRepoOptions.length > 0 &&
+      (!ckptRepo || !ckptRepoOptions.some((o) => o.value === ckptRepo))
+    ) {
       setCkptRepo(ckptRepoOptions[0].value);
     }
   }, [ckptCustomPathMode, ckptRepo, ckptRepoOptions]);
@@ -209,7 +213,14 @@ export function CheckpointsTab({
               <button
                 type="button"
                 className="btn ghost sm"
-                onClick={() => setCkptCustomPathMode((v) => !v)}
+                onClick={() => {
+                  const nextCustom = !ckptCustomPathMode;
+                  setCkptCustomPathMode(nextCustom);
+                  if (!nextCustom && !ckptRepoOptions.some((o) => o.value === ckptRepo)) {
+                    setCkptRepo(ckptRepoOptions[0].value);
+                    resetRepoTransientState();
+                  }
+                }}
               >
                 {ckptCustomPathMode ? "已发现仓库" : "自定义路径"}
               </button>

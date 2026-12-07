@@ -106,12 +106,17 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已执行容器 ${action}`);
         return;
       }
+      const opKey = `docker:${id}:${action}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const msg = await invoke<string>("docker_action", { id, action });
         showToast(msg);
         await refresh(true);
       } catch (e) {
         showToast(`Docker 操作失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -122,12 +127,17 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
       showToast("已清理停止的容器");
       return;
     }
+    const opKey = "docker-prune";
+    if (inFlightOpsRef.current.has(opKey)) return;
+    inFlightOpsRef.current.add(opKey);
     try {
       const msg = await invoke<string>("docker_prune");
       showToast(msg);
       await refresh(true);
     } catch (e) {
       showToast(`清理容器失败：${String(e)}`, "err");
+    } finally {
+      inFlightOpsRef.current.delete(opKey);
     }
   }, [refresh, showToast]);
 
@@ -219,11 +229,16 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast("已确认提醒");
         return;
       }
+      const opKey = `ack-attn:${id}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         await invoke<boolean>("acknowledge_attention_event", { id });
         await refresh(true);
       } catch (e) {
         showToast(`确认提醒失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -238,11 +253,16 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast("已清空提醒");
         return;
       }
+      const opKey = "clear-attn";
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         await invoke<number>("clear_attention_events", { acknowledgedOnly });
         await refresh(true);
       } catch (e) {
         showToast(`清空提醒失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -257,6 +277,9 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已聚焦 ${ev.agent} · ${ev.project}`);
         return;
       }
+      const opKey = `focus-attn:${ev.id}`;
+      if (inFlightOpsRef.current.has(opKey)) return;
+      inFlightOpsRef.current.add(opKey);
       try {
         const msg = await invoke<string>("focus_attention_target", {
           cwd: ev.cwd ?? null,
@@ -267,6 +290,8 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         await refresh(true);
       } catch (e) {
         showToast(`聚焦窗口失败：${String(e)}`, "err");
+      } finally {
+        inFlightOpsRef.current.delete(opKey);
       }
     },
     [refresh, showToast]
@@ -340,7 +365,7 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
   );
 
   const handleKillSession = useCallback(
-    async (pid: number) => {
+    async (pid: number, expectedStartTime?: number | null) => {
       if (IS_DEMO) {
         setLiveSessions((prev) =>
           prev
@@ -359,7 +384,11 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
       if (inFlightOpsRef.current.has(opKey)) return;
       inFlightOpsRef.current.add(opKey);
       try {
-        const msg = await invoke<string>("terminate_live_session_cmd", { pid, force: false });
+        const msg = await invoke<string>("terminate_live_session_cmd", {
+          pid,
+          force: false,
+          expectedStartTime: expectedStartTime ?? null,
+        });
         showToast(msg);
         invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
           .then(setLiveSessions)

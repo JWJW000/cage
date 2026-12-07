@@ -694,10 +694,16 @@ export function useMcpGatewayActions(deps: SecurityActionsDeps) {
         };
       }
       if (!IS_TAURI) return null;
+      const matchedProbe = mcpSecurityRef.current?.probes.find(
+        (p) =>
+          p.server_name === serverName &&
+          (!sourceId || p.source_id === sourceId || p.source === sourceId)
+      );
       try {
         return await invoke<McpPinDiffReport>("diff_mcp_pin_cmd", {
           serverName,
           sourceId: sourceId ?? null,
+          cwd: matchedProbe?.scope_path ?? null,
         });
       } catch (e) {
         showToast(`对比指纹差异失败：${String(e)}`, "err");

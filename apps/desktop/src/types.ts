@@ -1291,6 +1291,7 @@ export interface LiveAgentSession {
   context_limit_tokens: number;
   context_pct: number;
   pid: number | null;
+  start_time?: number | null;
   memory_bytes: number;
   session_cost_usd?: number;
   cache_hit_pct?: number;

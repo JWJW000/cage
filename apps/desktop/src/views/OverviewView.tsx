@@ -49,7 +49,7 @@ interface Props {
   onResolveApproval?: (requestId: string, allow: boolean, reason?: string) => Promise<void> | void;
   onFocusApprovalTarget?: (req: PendingApprovalRequest) => void;
   onFocusSession?: (s: LiveAgentSession) => void;
-  onKillSession?: (pid: number) => void;
+  onKillSession?: (pid: number, expectedStartTime?: number | null) => void;
   onOpenProjectMemory?: (projectPath: string) => void;
   onGenerateHandoff?: (sessionRef: string, targetAgent: string) => Promise<SessionHandoffReport | null>;
   onSaveHandoff?: (sessionRef: string, targetAgent: string) => Promise<SessionHandoffReport | null>;

@@ -34,6 +34,17 @@ interface Props {
   onCopy: (text: string, label: string) => void;
 }
 
+function canonicalReplayRefForCostSession(source: string, sessionId: string): string | null {
+  const id = sessionId.trim();
+  if (!id) return null;
+  if (/^(claude|codex|opencode):/i.test(id)) return id;
+  const src = source.trim().toLowerCase();
+  if (src.includes("claude")) return `claude:${id}`;
+  if (src.includes("codex")) return `codex:${id}`;
+  if (src.includes("opencode")) return `opencode:${id}`;
+  return null;
+}
+
 function burnRateLabel(status: string): string {
   switch (status) {
     case "on_track":
@@ -404,54 +415,60 @@ export function BillingView({
             </div>
             {cacheWaste.top_waste_sessions.length > 0 && (
               <div className="inset-group" style={{ boxShadow: "none" }}>
-                {cacheWaste.top_waste_sessions.slice(0, 3).map((ws) => (
-                  <div
-                    key={`${ws.source}-${ws.session_id}`}
-                    className={`list-row ${onReplaySession ? "clickable" : ""}`}
-                    style={{ gap: 10 }}
-                    onClick={() => onReplaySession?.(ws.session_id)}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span className="tag amber">{ws.source}</span>
-                        <span className="mono truncate" style={{ fontSize: 12, fontWeight: 500 }}>
-                          {ws.project}
-                        </span>
-                        <span className="muted mono" style={{ fontSize: 11 }}>
-                          命中 {ws.cache_hit_pct}%
-                        </span>
-                      </div>
-                      <div className="secondary truncate" style={{ fontSize: 11.5, marginTop: 3 }}>
-                        {ws.recommendation}
-                      </div>
-                    </div>
+                {cacheWaste.top_waste_sessions.slice(0, 3).map((ws) => {
+                  const replayRef = onReplaySession
+                    ? canonicalReplayRefForCostSession(ws.source, ws.session_id)
+                    : null;
+                  return (
                     <div
-                      style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
-                      onClick={(e) => e.stopPropagation()}
+                      key={`${ws.source}-${ws.session_id}`}
+                      className={`list-row ${replayRef ? "clickable" : ""}`}
+                      style={{ gap: 10 }}
+                      onClick={replayRef ? () => onReplaySession?.(replayRef) : undefined}
+                      {...(replayRef ? clickableRowProps(() => onReplaySession?.(replayRef)) : {})}
                     >
-                      <button
-                        type="button"
-                        className="btn ghost sm"
-                        onClick={() => onCopy("/compact", "压缩指令")}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className="tag amber">{ws.source}</span>
+                          <span className="mono truncate" style={{ fontSize: 12, fontWeight: 500 }}>
+                            {ws.project}
+                          </span>
+                          <span className="muted mono" style={{ fontSize: 11 }}>
+                            命中 {ws.cache_hit_pct}%
+                          </span>
+                        </div>
+                        <div className="secondary truncate" style={{ fontSize: 11.5, marginTop: 3 }}>
+                          {ws.recommendation}
+                        </div>
+                      </div>
+                      <div
+                        style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}
+                        onClick={(e) => e.stopPropagation()}
                       >
-                        <Copy size={11} /> /compact
-                      </button>
-                      <span className="mono" style={{ fontWeight: 600, color: "var(--coral)" }}>
-                        -{fmtMoney(ws.wasted_usd, cfg)}
-                      </span>
-                      {onReplaySession && (
                         <button
                           type="button"
-                          className="icon-btn"
-                          title="回放该会话记录"
-                          onClick={() => onReplaySession(ws.session_id)}
+                          className="btn ghost sm"
+                          onClick={() => onCopy("/compact", "压缩指令")}
                         >
-                          <ChevronRight size={13} />
+                          <Copy size={11} /> /compact
                         </button>
-                      )}
+                        <span className="mono" style={{ fontWeight: 600, color: "var(--coral)" }}>
+                          -{fmtMoney(ws.wasted_usd, cfg)}
+                        </span>
+                        {replayRef && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title="回放该会话记录"
+                            onClick={() => onReplaySession?.(replayRef)}
+                          >
+                            <ChevronRight size={13} />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </section>
@@ -704,14 +721,22 @@ export function BillingView({
           <div className="kv-block">
             <span className="kv-label">快捷操作</span>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              {onReplaySession && (
-                <button
-                  className="btn sm primary"
-                  onClick={() => onReplaySession(selectedSession.session_id)}
-                >
-                  回放对话
-                </button>
-              )}
+              {(() => {
+                const replayRef = onReplaySession
+                  ? canonicalReplayRefForCostSession(
+                      selectedSession.source,
+                      selectedSession.session_id
+                    )
+                  : null;
+                return replayRef ? (
+                  <button
+                    className="btn sm primary"
+                    onClick={() => onReplaySession?.(replayRef)}
+                  >
+                    回放对话
+                  </button>
+                ) : null;
+              })()}
               <button className="btn sm" onClick={() => onCopy("/compact", "压缩指令")}>
                 <Copy size={12} /> 复制 /compact
               </button>

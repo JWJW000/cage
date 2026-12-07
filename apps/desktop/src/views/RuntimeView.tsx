@@ -217,8 +217,11 @@ export function RuntimeView({
     }
   };
 
+  const [activeReplayRef, setActiveReplayRef] = useState<string | null>(null);
+
   const handleOpenReplay = (sessionRef: string) => {
     clearNonCheckpointDrawers();
+    setActiveReplayRef(sessionRef);
     onReplaySession?.(sessionRef, replayRedact, replayAnon);
   };
 
@@ -348,6 +351,7 @@ export function RuntimeView({
       <SessionReplayDrawer
         open={tab === "sessions" && !selected && !activeDiff && !createWorktreeOpen && !activeHandoff}
         activeReplay={activeReplay}
+        activeReplayRef={activeReplayRef}
         loadingReplay={loadingReplay}
         loadingHandoff={loadingHandoff}
         config={status.config}

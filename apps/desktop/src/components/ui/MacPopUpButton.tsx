@@ -22,6 +22,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
   const [highlightedIdx, setHighlightedIdx] = useState<number>(-1);
   const highlightedIdxRef = useRef<number>(-1);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
@@ -63,6 +64,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
     };
     const onNav = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || options.length === 0) return;
+      if (!wrapRef.current?.contains(document.activeElement)) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
         const base = highlightedIdxRef.current >= 0 ? highlightedIdxRef.current : selectedIdx;
@@ -79,15 +81,6 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
         updateHighlighted(options.length - 1);
       } else if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
-        const activeEl = document.activeElement as HTMLElement | null;
-        if (
-          activeEl &&
-          wrapRef.current?.contains(activeEl) &&
-          activeEl.getAttribute("role") === "option"
-        ) {
-          activeEl.click();
-          return;
-        }
         const curIdx = highlightedIdxRef.current;
         const picked =
           curIdx >= 0 && curIdx < options.length
@@ -97,6 +90,7 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
           onChange(picked.value);
         }
         setOpen(false);
+        triggerRef.current?.focus();
       }
     };
     const onResize = () => setOpen(false);
@@ -113,14 +107,26 @@ export function MacPopUpButton({ value, options, onChange, minWidth = 128 }: Pro
   const current = options.find((o) => o.value === value)?.label ?? value;
 
   return (
-    <div className="popup-wrap" ref={wrapRef}>
+    <div
+      className="popup-wrap"
+      ref={wrapRef}
+      onBlur={(e) => {
+        if (open && e.relatedTarget instanceof Node && !wrapRef.current?.contains(e.relatedTarget)) {
+          setOpen(false);
+        }
+      }}
+    >
       <button
+        ref={triggerRef}
         type="button"
         className="popup-trigger"
         aria-haspopup="listbox"
         aria-expanded={open}
         style={{ minWidth, maxWidth: "min(340px, 60vw)" }}
-        onClick={() => setOpen((o) => !o)}
+        onClick={() => {
+          triggerRef.current?.focus();
+          setOpen((o) => !o);
+        }}
       >
         <span className="truncate">{current}</span>
         <ChevronsUpDown size={12} className="muted" style={{ flexShrink: 0 }} />

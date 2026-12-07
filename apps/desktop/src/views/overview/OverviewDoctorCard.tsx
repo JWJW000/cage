@@ -19,6 +19,7 @@ function doctorCheckNavTarget(checkId: string): NavTarget | null {
       return { view: "guard", subTab: "guard", label: "前往护栏" };
     case "DOC-TRACE":
       return { view: "guard", subTab: "trace", label: "查看追踪" };
+    case "DOC-GATEWAY-DUP":
     case "DOC-GATEWAY":
       return { view: "mcp", subTab: "gateway", label: "按需网关" };
     case "DOC-MCP-PINS":

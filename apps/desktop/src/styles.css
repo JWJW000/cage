@@ -23,8 +23,8 @@
   --z-sticky: 20;
   --z-fullscreen: 100;
   --z-modal: 110;
-  --z-palette: 120;
   --z-popup: 130;
+  --z-palette: 135;
   --z-toast: 140;
 }
 

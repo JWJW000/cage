@@ -132,13 +132,15 @@ export function SessionsTab({
         ) : (
           sessionSearch.hits.map((hit) => {
             const isSel = activeReplaySessionId === hit.session_id;
+            const replayRef =
+              hit.agent_id === "opencode" ? hit.session_id : hit.source_path || hit.session_id;
             return (
               <div
                 key={`${hit.agent_id}-${hit.session_id}`}
                 className={`list-row clickable ${isSel ? "selected" : ""}`}
                 style={{ flexDirection: "column", alignItems: "stretch", gap: 5, padding: "10px 14px" }}
-                onClick={() => onOpenReplay(hit.source_path || hit.session_id)}
-                {...clickableRowProps(() => onOpenReplay(hit.source_path || hit.session_id))}
+                onClick={() => onOpenReplay(replayRef)}
+                {...clickableRowProps(() => onOpenReplay(replayRef))}
               >
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1, flexWrap: "wrap" }}>

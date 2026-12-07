@@ -10,9 +10,9 @@ interface Props {
   installedApps: StatusSnapshot["installed_apps"];
   primaryIde: InstalledApp | undefined;
   onClose: () => void;
-  onKillPort: (port: number, dryRun: boolean, force: boolean) => void;
-  onDockerAction: (id: string, action: "start" | "stop" | "restart") => void;
-  onKillPid: (pid: number) => void;
+  onKillPort: (port: number, dryRun: boolean, force: boolean) => Promise<void> | void;
+  onDockerAction: (id: string, action: "start" | "stop" | "restart") => Promise<void> | void;
+  onKillPid: (pid: number) => Promise<void> | void;
   onOpenUrl: (port: number) => void;
   onOpenFolder: (path: string) => void;
   onOpenInApp: (bundleId: string, path: string) => void;
@@ -33,6 +33,7 @@ export function RuntimeInspectorDrawer({
   const [confirmDrawerAction, setConfirmDrawerAction] = useState<
     null | "port-term" | "port-kill" | "docker-stop" | "ai-kill"
   >(null);
+  const [busyAction, setBusyAction] = useState(false);
 
   const selectedStableKey = !selected
     ? null
@@ -44,7 +45,18 @@ export function RuntimeInspectorDrawer({
 
   useEffect(() => {
     setConfirmDrawerAction(null);
+    setBusyAction(false);
   }, [selectedStableKey]);
+
+  const runDrawerAction = async (fn: () => Promise<void> | void) => {
+    if (busyAction) return;
+    setBusyAction(true);
+    try {
+      await fn();
+    } finally {
+      setBusyAction(false);
+    }
+  };
 
   if (!selected) return null;
 
@@ -108,21 +120,26 @@ export function RuntimeInspectorDrawer({
             </div>
           </div>
           <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 12, display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button className="btn sm" onClick={() => onKillPort(selected.data.port, true, false)}>
+            <button
+              className="btn sm"
+              disabled={busyAction}
+              onClick={() => void runDrawerAction(() => onKillPort(selected.data.port, true, false))}
+            >
               安全演练
             </button>
             {confirmDrawerAction === "port-term" ? (
               <>
                 <button
                   className="btn danger sm"
+                  disabled={busyAction}
                   onClick={() => {
-                    onKillPort(selected.data.port, false, false);
                     setConfirmDrawerAction(null);
+                    void runDrawerAction(() => onKillPort(selected.data.port, false, false));
                   }}
                 >
                   确认终止 :{selected.data.port}
                 </button>
-                <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                <button className="btn ghost sm" disabled={busyAction} onClick={() => setConfirmDrawerAction(null)}>
                   取消
                 </button>
               </>
@@ -130,23 +147,24 @@ export function RuntimeInspectorDrawer({
               <>
                 <button
                   className="btn danger sm"
+                  disabled={busyAction}
                   onClick={() => {
-                    onKillPort(selected.data.port, false, true);
                     setConfirmDrawerAction(null);
+                    void runDrawerAction(() => onKillPort(selected.data.port, false, true));
                   }}
                 >
                   确认强杀 :{selected.data.port}
                 </button>
-                <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                <button className="btn ghost sm" disabled={busyAction} onClick={() => setConfirmDrawerAction(null)}>
                   取消
                 </button>
               </>
             ) : (
               <>
-                <button className="btn danger sm" onClick={() => setConfirmDrawerAction("port-term")}>
+                <button className="btn danger sm" disabled={busyAction} onClick={() => setConfirmDrawerAction("port-term")}>
                   优雅终止
                 </button>
-                <button className="btn danger sm" onClick={() => setConfirmDrawerAction("port-kill")}>
+                <button className="btn danger sm" disabled={busyAction} onClick={() => setConfirmDrawerAction("port-kill")}>
                   强制结束
                 </button>
               </>
@@ -176,32 +194,41 @@ export function RuntimeInspectorDrawer({
           <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
             {selected.data.state === "running" ? (
               <>
-                <button className="btn sm" onClick={() => onDockerAction(selected.data.id, "restart")}>
+                <button
+                  className="btn sm"
+                  disabled={busyAction}
+                  onClick={() => void runDrawerAction(() => onDockerAction(selected.data.id, "restart"))}
+                >
                   重启容器
                 </button>
                 {confirmDrawerAction === "docker-stop" ? (
                   <>
                     <button
                       className="btn danger sm"
+                      disabled={busyAction}
                       onClick={() => {
-                        onDockerAction(selected.data.id, "stop");
                         setConfirmDrawerAction(null);
+                        void runDrawerAction(() => onDockerAction(selected.data.id, "stop"));
                       }}
                     >
                       确认停止
                     </button>
-                    <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                    <button className="btn ghost sm" disabled={busyAction} onClick={() => setConfirmDrawerAction(null)}>
                       取消
                     </button>
                   </>
                 ) : (
-                  <button className="btn danger sm" onClick={() => setConfirmDrawerAction("docker-stop")}>
+                  <button className="btn danger sm" disabled={busyAction} onClick={() => setConfirmDrawerAction("docker-stop")}>
                     停止容器
                   </button>
                 )}
               </>
             ) : (
-              <button className="btn primary sm" onClick={() => onDockerAction(selected.data.id, "start")}>
+              <button
+                className="btn primary sm"
+                disabled={busyAction}
+                onClick={() => void runDrawerAction(() => onDockerAction(selected.data.id, "start"))}
+              >
                 启动容器
               </button>
             )}
@@ -240,20 +267,22 @@ export function RuntimeInspectorDrawer({
               <>
                 <button
                   className="btn danger sm"
+                  disabled={busyAction}
                   onClick={() => {
-                    onKillPid(selected.data.pid);
                     setConfirmDrawerAction(null);
+                    void runDrawerAction(() => onKillPid(selected.data.pid));
                   }}
                 >
                   确认结束 PID {selected.data.pid}
                 </button>
-                <button className="btn ghost sm" onClick={() => setConfirmDrawerAction(null)}>
+                <button className="btn ghost sm" disabled={busyAction} onClick={() => setConfirmDrawerAction(null)}>
                   取消
                 </button>
               </>
             ) : (
               <button
                 className="btn danger sm"
+                disabled={busyAction}
                 title={`终止进程 PID ${selected.data.pid}`}
                 onClick={() => setConfirmDrawerAction("ai-kill")}
               >

@@ -13,6 +13,7 @@ interface Props<T extends string> {
 
 export function SegmentedControl<T extends string>({ value, options, onChange }: Props<T>) {
   const btnRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const hasActiveMatch = options.some((o) => o.value === value);
   return (
     <div className="seg-control" role="tablist">
       {options.map((opt, idx) => (
@@ -23,7 +24,7 @@ export function SegmentedControl<T extends string>({ value, options, onChange }:
           }}
           type="button"
           role="tab"
-          tabIndex={opt.value === value ? 0 : -1}
+          tabIndex={opt.value === value || (!hasActiveMatch && idx === 0) ? 0 : -1}
           aria-selected={opt.value === value}
           className={`seg-option ${opt.value === value ? "active" : ""}`}
           onClick={() => onChange(opt.value)}

@@ -24,7 +24,7 @@ interface LiveSessionsCardProps {
   onOpenHandoff?: (sessionRef: string) => void;
   onResumeSession?: (sessionRef: string, terminal?: string) => Promise<void>;
   onFocusSession?: (s: LiveAgentSession) => void;
-  onKillSession?: (pid: number) => void;
+  onKillSession?: (pid: number, expectedStartTime?: number | null) => void;
   onOpenProjectMemory?: (projectPath: string) => void;
   onCopy?: (text: string, label: string) => void;
 }
@@ -180,7 +180,7 @@ export function OverviewLiveSessionsCard({
                       <button
                         className="btn danger sm"
                         onClick={() => {
-                          onKillSession(s.pid!);
+                          onKillSession(s.pid!, s.start_time ?? null);
                           setConfirmKillPid(null);
                         }}
                       >

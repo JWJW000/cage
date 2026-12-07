@@ -201,7 +201,7 @@ pub(super) fn load_rust_workspace_crates(
 }
 
 /// Lightly strip `//` and `/* */` comments from tsconfig.json so `serde_json` can parse `paths`.
-fn strip_jsonc_comments(raw: &str) -> String {
+pub(crate) fn strip_jsonc_comments(raw: &str) -> String {
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let mut out = Vec::with_capacity(raw.len());
     let bytes = raw.as_bytes();

@@ -1,4 +1,3 @@
-import { useEffect, useRef } from "react";
 import { Download } from "lucide-react";
 import { InspectorDrawer } from "../../components/ui/InspectorDrawer";
 import { MacToggle } from "../../components/ui/MacToggle";
@@ -50,30 +49,12 @@ export function SessionReplayDrawer({
   onOpenHandoff,
   onResumeSession,
 }: ReplayDrawerProps) {
-  const canonicalRefBySessionRef = useRef<Map<string, string>>(new Map());
-  useEffect(() => {
-    if (!activeReplay) return;
-    if (activeReplay.agent_id === "opencode") {
-      canonicalRefBySessionRef.current.set(activeReplay.session_id, activeReplay.session_id);
-      return;
-    }
-    const candidate = activeReplayRef?.trim();
-    if (candidate && !candidate.startsWith("~/")) {
-      canonicalRefBySessionRef.current.set(activeReplay.session_id, candidate);
-    } else if (activeReplay.source_path && !activeReplay.source_path.startsWith("~/")) {
-      canonicalRefBySessionRef.current.set(activeReplay.session_id, activeReplay.source_path);
-    }
-  }, [activeReplay, activeReplayRef]);
-
   if (!open || (!activeReplay && !loadingReplay)) return null;
 
   const replayTargetRef = activeReplay
     ? activeReplay.agent_id === "opencode"
       ? activeReplay.session_id
-      : canonicalRefBySessionRef.current.get(activeReplay.session_id) ??
-        activeReplayRef ??
-        activeReplay.source_path ??
-        activeReplay.session_id
+      : activeReplayRef ?? activeReplay.source_path ?? activeReplay.session_id
     : "";
 
   return (

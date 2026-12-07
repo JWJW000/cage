@@ -2,7 +2,7 @@ use super::{scrub_environment, SandboxEnvPolicy, SandboxProfileKind, SandboxProf
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn sbpl_escape(s: &str) -> String {
+pub(crate) fn sbpl_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

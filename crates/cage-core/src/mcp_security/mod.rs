@@ -301,7 +301,7 @@ pub use pin::{
     pin_probe_result_at, try_load_pin_store_at, unpin_mcp_server, unpin_mcp_server_at,
     unpin_mcp_server_in, unpin_mcp_server_with_options, verify_mcp_pins, verify_mcp_pins_at,
 };
-pub(crate) use poison::scan_tool_poisoning_with_extra;
+pub(crate) use poison::{for_each_poison_window, scan_tool_poisoning_with_extra};
 pub use poison::{
     detect_tool_shadowing, scan_markdown_poisoning, scan_text_poisoning, scan_tool_poisoning,
     scan_tool_poisoning_full,

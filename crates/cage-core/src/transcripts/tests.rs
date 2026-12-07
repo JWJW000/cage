@@ -837,7 +837,6 @@ fn phase24_opencode_long_json_role_centered_search_model_redact_and_tilde_replay
     )
     .unwrap();
 
-    // Search must redact secrets inside the `model` metadata field.
     let s_hit = search_session_transcripts_in(&home, "tilde replay canary", Some("claude"), None, None, 10);
     assert_eq!(s_hit.hits.len(), 1);
     let model_str = s_hit.hits[0].model.as_deref().unwrap_or("");
@@ -846,7 +845,6 @@ fn phase24_opencode_long_json_role_centered_search_model_redact_and_tilde_replay
         "model metadata must be redacted, got: {model_str}"
     );
 
-    // Anonymized `~/...` transcript path must replay cleanly while escaping paths stay blocked.
     let cfg = CageConfig::default();
     let tilde_rep = replay_session_transcript_in(
         &home,
@@ -881,7 +879,6 @@ fn phase24_opencode_long_json_role_centered_search_model_redact_and_tilde_replay
         let st = Command::new("sqlite3").arg(&db).arg(&sql).status().unwrap();
         assert!(st.success());
 
-        // Long >32KB JSON must preserve `role == "user"` and clean extracted text (not raw JSON).
         let oc_rep = replay_session_transcript_in(&home, &cfg, "ses_p24_long", true, false, 20)
             .expect("bare OpenCode session ID must fall back and replay");
         assert_eq!(oc_rep.session_id, "opencode:ses_p24_long");
@@ -889,11 +886,9 @@ fn phase24_opencode_long_json_role_centered_search_model_redact_and_tilde_replay
         assert_eq!(oc_rep.turns[0].role, "user");
         assert!(!oc_rep.turns[0].text.starts_with("{\"role\""));
 
-        // Context extraction must also preserve `user` role on >16KB messages.
         let ctx = resolve_session_context_in(&home, "opencode:ses_p24_long").unwrap();
         assert_eq!(ctx.user_prompts.len(), 1);
 
-        // Search must locate hits beyond char 8000 using centered SQLite extraction.
         let hit = search_session_transcripts_in(&home, "late_needle_p24_found", Some("opencode"), None, Some(7), 10);
         assert_eq!(hit.hits.len(), 1, "late OpenCode hit at offset 25k must be found");
         assert!(hit.hits[0].snippet.contains("late_needle_p24_found"));

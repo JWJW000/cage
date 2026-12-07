@@ -42,6 +42,7 @@ export function RuntimeView({
   searchingSessions = false,
   onSearchSessions,
   activeReplay = null,
+  activeReplayRef = null,
   loadingReplay = false,
   onReplaySession,
   onCloseReplay,
@@ -217,11 +218,8 @@ export function RuntimeView({
     }
   };
 
-  const [activeReplayRef, setActiveReplayRef] = useState<string | null>(null);
-
   const handleOpenReplay = (sessionRef: string) => {
     clearNonCheckpointDrawers();
-    setActiveReplayRef(sessionRef);
     onReplaySession?.(sessionRef, replayRedact, replayAnon);
   };
 

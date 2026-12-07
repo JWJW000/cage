@@ -24,6 +24,7 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
     setSessionSearch,
     setSearchingSessions,
     setActiveReplay,
+    setActiveReplayRef,
     setLoadingReplay,
     setView,
     setRuntimeSubTab,
@@ -397,6 +398,7 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
       if (IS_DEMO) {
         const mod = await loadDemoData();
         if (replaySeqRef.current !== seq) return;
+        setActiveReplayRef(sessionRef);
         setActiveReplay({
           ...mod.DEMO_SESSION_REPLAY,
           session_id: sessionRef.includes("/") ? mod.DEMO_SESSION_REPLAY.session_id : sessionRef,
@@ -414,6 +416,7 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
           limit: 150,
         });
         if (replaySeqRef.current !== seq) return;
+        setActiveReplayRef(rep.agent_id === "opencode" ? rep.session_id : sessionRef);
         setActiveReplay(rep);
       } catch (e) {
         if (replaySeqRef.current === seq) {
@@ -468,7 +471,8 @@ export function useWorktreeSessionActions(deps: RuntimeActionsDeps) {
     replaySeqRef.current += 1;
     setLoadingReplay(false);
     setActiveReplay(null);
-  }, [setActiveReplay, setLoadingReplay]);
+    setActiveReplayRef(null);
+  }, [setActiveReplay, setActiveReplayRef, setLoadingReplay]);
 
   const handleJumpToSessionReplay = useCallback(
     (sessionId: string) => {

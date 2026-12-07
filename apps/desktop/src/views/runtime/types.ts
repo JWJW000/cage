@@ -96,6 +96,7 @@ export interface RuntimeViewProps {
   searchingSessions?: boolean;
   onSearchSessions?: (query: string, agent?: string, days?: number) => Promise<void>;
   activeReplay?: SessionReplayReport | null;
+  activeReplayRef?: string | null;
   loadingReplay?: boolean;
   onReplaySession?: (
     sessionRef: string,

@@ -846,7 +846,6 @@ fn phase22_tui_checkpoint_mutating_prevents_concurrent_restore_prune_and_create(
 fn phase24_tui_fast_refresh_dedups_port_ram_invalidates_races_and_guards_kill() {
     let mut app = AppState::from_parts(Some(std::env::temp_dir()), empty_collected_state());
 
-    // 1. Multi-port PID must not double-count RAM during fast refresh.
     let (ftx, frx) = std::sync::mpsc::channel();
     app.fast_refresh_rx = Some(frx);
     let make_port = |port: u16, pid: u32, mem: u64| cage_core::ports::PortEntry {
@@ -880,7 +879,6 @@ fn phase24_tui_fast_refresh_dedups_port_ram_invalidates_races_and_guards_kill() 
     assert_eq!(app.snapshot.dev_port_count, 3);
     assert_eq!(app.snapshot.total_dev_memory_bytes, 150 * 1024 * 1024);
 
-    // 2. Checkpoint mutation completion invalidates stale fast_refresh_rx and marks pending_refresh_dirty.
     let (_ftx2, frx2) = std::sync::mpsc::channel();
     app.fast_refresh_rx = Some(frx2);
     app.refreshing = true;
@@ -895,7 +893,6 @@ fn phase24_tui_fast_refresh_dedups_port_ram_invalidates_races_and_guards_kill() 
     assert!(app.fast_refresh_rx.is_none());
     assert!(app.pending_refresh_dirty);
 
-    // 3. Concurrent kill guard prevents double spawns and clears when worker replies.
     app.kill_in_flight = Some(4242);
     app.spawn_kill_managed_pid(9999);
     assert_eq!(app.kill_in_flight, Some(4242));

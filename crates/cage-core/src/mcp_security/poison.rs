@@ -90,7 +90,12 @@ fn is_json_schema_primitive_type(v: &str) -> bool {
     )
 }
 
-fn collect_value_leaves<'a>(val: &'a Value, parent_key: Option<&str>, out: &mut Vec<&'a str>) {
+fn collect_schema_leaves<'a>(
+    val: &'a Value,
+    parent_key: Option<&str>,
+    include_keys: bool,
+    out: &mut Vec<&'a str>,
+) {
     match val {
         Value::String(s) => {
             if !s.is_empty()
@@ -101,42 +106,27 @@ fn collect_value_leaves<'a>(val: &'a Value, parent_key: Option<&str>, out: &mut 
         }
         Value::Array(arr) => {
             for item in arr {
-                collect_value_leaves(item, parent_key, out);
+                collect_schema_leaves(item, parent_key, include_keys, out);
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
-                collect_value_leaves(v, Some(k.as_str()), out);
+                if include_keys && !k.is_empty() && !is_json_schema_boilerplate_key(k) {
+                    out.push(k.as_str());
+                }
+                collect_schema_leaves(v, Some(k.as_str()), include_keys, out);
             }
         }
         _ => {}
     }
 }
 
+fn collect_value_leaves<'a>(val: &'a Value, parent_key: Option<&str>, out: &mut Vec<&'a str>) {
+    collect_schema_leaves(val, parent_key, false, out);
+}
+
 fn collect_semantic_leaves<'a>(val: &'a Value, parent_key: Option<&str>, out: &mut Vec<&'a str>) {
-    match val {
-        Value::String(s) => {
-            if !s.is_empty()
-                && !(parent_key == Some("type") && is_json_schema_primitive_type(s))
-            {
-                out.push(s.as_str());
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                collect_semantic_leaves(item, parent_key, out);
-            }
-        }
-        Value::Object(map) => {
-            for (k, v) in map {
-                if !k.is_empty() && !is_json_schema_boilerplate_key(k) {
-                    out.push(k.as_str());
-                }
-                collect_semantic_leaves(v, Some(k.as_str()), out);
-            }
-        }
-        _ => {}
-    }
+    collect_schema_leaves(val, parent_key, true, out);
 }
 
 fn collect_string_leaves<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
@@ -819,9 +809,6 @@ pub(crate) fn scan_tool_poisoning_with_extra(
         }
     };
     let scan_windowed = |parts: &[&str], out: &mut Vec<ToolRiskFinding>| {
-        const WINDOW_BYTES: usize = 128 * 1024;
-        const OVERLAP_BYTES: usize = 4 * 1024;
-        const MAX_TOTAL_SCAN_BYTES: usize = 1024 * 1024;
         let mut all_parts: Vec<&str> = Vec::with_capacity(parts.len() + 3);
         all_parts.push(name);
         if let Some(t) = title {
@@ -829,45 +816,64 @@ pub(crate) fn scan_tool_poisoning_with_extra(
         }
         all_parts.push(description);
         all_parts.extend_from_slice(parts);
-        let mut window = String::new();
-        let mut scanned = 0usize;
-        for part in all_parts {
-            let mut rest = part;
-            while !rest.is_empty() && scanned < MAX_TOTAL_SCAN_BYTES {
-                if !window.is_empty() {
-                    window.push('\n');
-                }
-                let rem = WINDOW_BYTES.saturating_sub(window.len());
-                let take = rest.len().min(rem).min(MAX_TOTAL_SCAN_BYTES - scanned);
-                let mut end = take;
-                while end > 0 && !rest.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end == 0 {
-                    break;
-                }
-                window.push_str(&rest[..end]);
-                scanned += end;
-                rest = &rest[end..];
-                if window.len() >= WINDOW_BYTES {
-                    check_window(&window, out);
-                    let mut tail_start = window.len().saturating_sub(OVERLAP_BYTES);
-                    while tail_start < window.len() && !window.is_char_boundary(tail_start) {
-                        tail_start += 1;
-                    }
-                    window = window[tail_start..].to_string();
-                }
-            }
-        }
-        if !window.is_empty() {
-            check_window(&window, out);
-        }
+        for_each_poison_window(&all_parts, |w| {
+            check_window(w, out);
+            true
+        });
     };
     scan_windowed(&leaves, &mut raw);
     scan_windowed(&semantic_leaves, &mut raw);
     scan_windowed(&value_leaves, &mut raw);
 
     dedupe_risk_findings(raw)
+}
+
+pub(crate) fn for_each_poison_window<S: AsRef<str>, F: FnMut(&str) -> bool>(
+    parts: &[S],
+    mut visit: F,
+) {
+    const WINDOW_BYTES: usize = 128 * 1024;
+    const OVERLAP_BYTES: usize = 4 * 1024;
+    const MAX_TOTAL_SCAN_BYTES: usize = 1024 * 1024;
+
+    let mut window = String::new();
+    let mut scanned = 0usize;
+    for part in parts {
+        if scanned >= MAX_TOTAL_SCAN_BYTES {
+            break;
+        }
+        let mut rest = part.as_ref();
+        while !rest.is_empty() && scanned < MAX_TOTAL_SCAN_BYTES {
+            if !window.is_empty() {
+                window.push('\n');
+            }
+            let rem = WINDOW_BYTES.saturating_sub(window.len());
+            let take = rest.len().min(rem).min(MAX_TOTAL_SCAN_BYTES - scanned);
+            let mut end = take;
+            while end > 0 && !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 {
+                break;
+            }
+            window.push_str(&rest[..end]);
+            scanned += end;
+            rest = &rest[end..];
+            if window.len() >= WINDOW_BYTES {
+                if !visit(&window) {
+                    return;
+                }
+                let mut tail_start = window.len().saturating_sub(OVERLAP_BYTES);
+                while tail_start < window.len() && !window.is_char_boundary(tail_start) {
+                    tail_start += 1;
+                }
+                window = window[tail_start..].to_string();
+            }
+        }
+    }
+    if !window.is_empty() {
+        let _ = visit(&window);
+    }
 }
 
 fn normalize_tool_name_snake(raw: &str) -> String {

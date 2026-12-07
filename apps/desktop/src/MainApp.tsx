@@ -101,6 +101,7 @@ export function MainApp({
   const [sessionSearch, setSessionSearch] = useState<SessionSearchReport | null>(null);
   const [searchingSessions, setSearchingSessions] = useState(false);
   const [activeReplay, setActiveReplay] = useState<SessionReplayReport | null>(null);
+  const [activeReplayRef, setActiveReplayRef] = useState<string | null>(null);
   const [loadingReplay, setLoadingReplay] = useState(false);
   const [mcpGateway, setMcpGateway] = useState<McpGatewayStatus | null>(null);
   const [gatewayError, setGatewayError] = useState<string | null>(null);
@@ -606,6 +607,7 @@ export function MainApp({
     setSessionSearch,
     setSearchingSessions,
     setActiveReplay,
+    setActiveReplayRef,
     setLoadingReplay,
     setView,
     setRuntimeSubTab,
@@ -988,6 +990,7 @@ export function MainApp({
                       searchingSessions={searchingSessions}
                       onSearchSessions={handleSearchSessions}
                       activeReplay={activeReplay}
+                      activeReplayRef={activeReplayRef}
                       loadingReplay={loadingReplay}
                       onReplaySession={handleReplaySession}
                       onCloseReplay={handleCloseReplay}

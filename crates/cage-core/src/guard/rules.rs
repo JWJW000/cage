@@ -1555,7 +1555,7 @@ fn matches_structural_cred_read(cmd: &str, initial_cwd: Option<&str>) -> bool {
     false
 }
 
-fn matches_structural_env_access(cmd: &str) -> bool {
+fn matches_structural_env_access(cmd: &str, _initial_cwd: Option<&str>) -> bool {
     const ENV_ACCESSORS: &[&str] = &[
         "cat", "less", "more", "head", "tail", "cp", "mv", "ln", "scp", "rsync", "tar", "zip",
         "base64", "dd", "sed", "awk", "grep", "egrep", "fgrep", "rg", "diff", "nl", "paste",
@@ -2115,10 +2115,6 @@ fn matches_structural_remote_exec(cmd: &str, _initial_cwd: Option<&str>) -> bool
     matches_structural_remote_exec_stmts(cmd) || matches_heredoc_remote_exec(cmd)
 }
 
-fn matches_structural_env_access_with_cwd(cmd: &str, _initial_cwd: Option<&str>) -> bool {
-    matches_structural_env_access(cmd)
-}
-
 fn evaluate_structural_command_rules(
     variants: &[&str],
     cwd: Option<&str>,
@@ -2132,7 +2128,7 @@ fn evaluate_structural_command_rules(
         ("CAGE-005", GuardDecision::Block, matches_structural_cred_read),
         ("CAGE-006", GuardDecision::Block, matches_structural_remote_exec),
         ("CAGE-009", GuardDecision::Block, matches_structural_guard_tamper),
-        ("CAGE-008", GuardDecision::Warn, matches_structural_env_access_with_cwd),
+        ("CAGE-008", GuardDecision::Warn, matches_structural_env_access),
     ];
     let mut first_warn: Option<GuardVerdict> = None;
     for (rule_id, default_dec, matcher) in checks {
@@ -2352,21 +2348,16 @@ pub(super) fn evaluate_command_with_ctx(
                         continue;
                     }
                     for raw_tok in &tokens {
-                        let mut targets: Vec<&str> = Vec::new();
                         let clean = raw_tok.trim_matches(['"', '\'', ')', '}', ';']);
-                        if let Some((_, rhs)) = clean.rsplit_once('>') {
+                        let target = if let Some((_, rhs)) = clean.rsplit_once('>') {
                             let rt = rhs.trim();
-                            if !rt.is_empty() {
-                                targets.push(rt);
-                            }
+                            (!rt.is_empty()).then_some(rt)
                         } else if let Some(rhs) = clean.strip_prefix("of=") {
-                            if !rhs.is_empty() {
-                                targets.push(rhs);
-                            }
-                        } else if !clean.is_empty() && !clean.starts_with('-') {
-                            targets.push(clean);
-                        }
-                        for t in targets {
+                            (!rhs.is_empty()).then_some(rhs)
+                        } else {
+                            (!clean.is_empty() && !clean.starts_with('-')).then_some(clean)
+                        };
+                        if let Some(t) = target {
                             if let Some(pv) = super::files::check_target_repo_protected_write(
                                 t,
                                 Some(&cur_dir),

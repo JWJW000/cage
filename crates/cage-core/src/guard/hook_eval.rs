@@ -454,53 +454,19 @@ pub(super) fn evaluate_hook_rules_value(
             .and_then(|s| serde_json::from_str::<Value>(s).ok());
         let input = parsed_string_input.as_ref().unwrap_or(raw_input);
 
-        let is_fallback_mcp_payload = !matches!(
-            tool_name,
-            "Bash"
-                | "bash"
-                | "shell"
-                | "run_command"
-                | "run_shell_command"
-                | "Read"
-                | "read"
-                | "read_file"
-                | "Write"
-                | "write"
-                | "write_file"
-                | "create_file"
-                | "write_to_file"
-                | "Edit"
-                | "edit"
-                | "edit_file"
-                | "MultiEdit"
-                | "replace"
-                | "replace_file_content"
-                | "multi_replace_file_content"
-                | "NotebookEdit"
-                | "notebook_edit"
-                | "Grep"
-                | "grep"
-                | "grep_search"
-                | "search_file_content"
-                | "Glob"
-                | "glob"
-                | "read_many_files"
-                | "apply_patch"
-                | "ApplyPatch"
-        ) && (payload.get("arguments").is_some()
+        let has_fallback_mcp_args = payload.get("arguments").is_some()
             || input.get("arguments").is_some()
             || input.get("tool_arguments").is_some()
-            || input.get("params").is_some());
+            || input.get("params").is_some();
 
         let is_explicit_mcp_event = effective_event_name.eq_ignore_ascii_case("beforeMCPExecution")
             || MCP_SERVER_KEYS.iter().any(|k| payload.get(*k).is_some())
             || tool_name.starts_with("mcp__")
             || tool_name.starts_with("mcp_")
             || tool_name.eq_ignore_ascii_case("use_mcp_tool")
-            || tool_name.eq_ignore_ascii_case("call_mcp_tool")
-            || is_fallback_mcp_payload;
+            || tool_name.eq_ignore_ascii_case("call_mcp_tool");
 
-        let (v, ex) = if is_explicit_mcp_event {
+        let eval_mcp = || -> (GuardVerdict, String) {
             let eff = if tool_name.is_empty() {
                 "Cursor:beforeMCPExecution"
             } else {
@@ -710,6 +676,10 @@ pub(super) fn evaluate_hook_rules_value(
                     dlp
                 }
             }
+        };
+
+        let (v, ex) = if is_explicit_mcp_event {
+            eval_mcp()
         } else {
             match tool_name {
             "Bash" | "bash" | "shell" | "run_command" | "run_shell_command" => {
@@ -852,6 +822,7 @@ pub(super) fn evaluate_hook_rules_value(
                     .unwrap_or("");
                 evaluate_apply_patch(patch, cwd, cfg, repo_policy.as_ref())
             }
+            _ if has_fallback_mcp_args => eval_mcp(),
             _ => (
                 GuardVerdict {
                     decision: GuardDecision::Allow,

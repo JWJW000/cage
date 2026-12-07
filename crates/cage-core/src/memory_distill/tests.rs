@@ -419,7 +419,6 @@ fn phase24_shared_source_siblings_gate_retirement_and_preserve_approved_status()
     };
     persist_harvested_candidates_in(&state, &[c1, c2]);
 
-    // Approving c1 while sibling c2 is still undecided must NOT retire src-shared-1 yet.
     approve_memory_candidate_in_with_bak(&ApproveCandidateRequest {
         state_path: &state,
         bak_dir: &bak,
@@ -438,7 +437,6 @@ fn phase24_shared_source_siblings_gate_retirement_and_preserve_approved_status()
         "shared source_id must stay active while sibling cand-sib-2 is undecided"
     );
 
-    // Dismissing c2 now decides the last sibling: src-shared-1 must retire as "approved" (not "dismissed").
     dismiss_memory_candidate_in(&state, "cand-sib-2").unwrap();
     let st_end = load_state_in(&state);
     assert_eq!(st_end.decisions.get("cand-sib-2").map(String::as_str), Some("dismissed"));

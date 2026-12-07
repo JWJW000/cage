@@ -424,16 +424,7 @@ pub(super) fn probe_stdio(
             );
             let mut probe_sbpl = preview.seatbelt_sbpl;
             probe_sbpl.push_str("\n(deny network-outbound)\n(deny network-inbound)\n");
-            let escape_sbpl = |s: &str| {
-                s.chars()
-                    .filter(|c| !matches!(c, '\0' | '\r' | '\n'))
-                    .map(|c| match c {
-                        '\\' => "\\\\".to_string(),
-                        '"' => "\\\"".to_string(),
-                        _ => c.to_string(),
-                    })
-                    .collect::<String>()
-            };
+            let escape_sbpl = crate::sandbox::sbpl_escape;
             let home_canon = fs::canonicalize(&home).unwrap_or_else(|_| home.clone());
             let ws_canon = fs::canonicalize(&ws).unwrap_or_else(|_| ws.clone());
             let mut denied_probe_reads: Vec<String> = Vec::new();

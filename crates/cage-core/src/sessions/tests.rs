@@ -886,7 +886,6 @@ use std::process::Command;
             })
             .to_string(),
         ];
-        // Exceed the legacy 224 KiB head+tail threshold with 5 distinct turns spread across >300 KiB.
         let pad = "p".repeat(65_000);
         for i in 1..=5u64 {
             let ts = (now - Duration::seconds(100 - (i as i64) * 10)).to_rfc3339();

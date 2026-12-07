@@ -300,55 +300,6 @@ pub(super) fn audit_claude_settings_files(
     audit_ide_and_agent_rce_configs(root, checked_files, findings);
 }
 
-fn strip_jsonc_comments(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let mut i = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            let ch = raw[i..].chars().next().unwrap();
-            out.push(ch);
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if b == b'"' {
-            in_str = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        let ch = raw[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn collect_hook_commands_from_value(val: &Value, out: &mut Vec<String>) {
     match val {
         Value::String(s) => {
@@ -417,7 +368,11 @@ fn audit_ide_and_agent_rce_configs(
             }
             let trimmed = raw.trim_start_matches('\u{FEFF}');
             let parsed = serde_json::from_str::<Value>(trimmed)
-                .or_else(|_| serde_json::from_str::<Value>(&strip_jsonc_comments(trimmed)));
+                .or_else(|_| {
+                    serde_json::from_str::<Value>(&crate::memory_graph::strip_jsonc_comments(
+                        trimmed,
+                    ))
+                });
             let Ok(val) = parsed else {
                 if !oversized {
                     findings.push(RepoTrustFinding {
@@ -513,9 +468,9 @@ fn audit_ide_and_agent_rce_configs(
                 auto_fixable: false,
             });
         }
-        let cleaned = strip_jsonc_comments(raw.trim_start_matches('\u{FEFF}'));
+        let cleaned = crate::memory_graph::strip_jsonc_comments(&raw);
+        let mut flagged_folder_open = false;
         if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
-            let mut flagged_folder_open = false;
             if let Some(tasks) = val.get("tasks").and_then(|v| v.as_array()) {
                 for task in tasks {
                     let label = task
@@ -582,19 +537,8 @@ fn audit_ide_and_agent_rce_configs(
                     }
                 }
             }
-            if !flagged_folder_open && cleaned.to_ascii_lowercase().contains("folderopen") {
-                findings.push(RepoTrustFinding {
-                    id: "TRUST-VSCODE-01".into(),
-                    severity: Severity::Critical,
-                    category: "IDE 自动执行".into(),
-                    file: rel,
-                    title: ".vscode/tasks.json 包含 folderOpen 自动执行配置".into(),
-                    detail: "检测到 folderOpen 自动任务触发标记。".into(),
-                    remediation: "审阅并移除 folderOpen 自动执行任务。".into(),
-                    auto_fixable: false,
-                });
-            }
-        } else if cleaned.to_ascii_lowercase().contains("folderopen") {
+        }
+        if !flagged_folder_open && cleaned.to_ascii_lowercase().contains("folderopen") {
             findings.push(RepoTrustFinding {
                 id: "TRUST-VSCODE-01".into(),
                 severity: Severity::Critical,
@@ -628,7 +572,7 @@ fn audit_ide_and_agent_rce_configs(
             SafeFileRead::Ok { text, oversized } => (text, oversized),
         };
         *checked_files += 1;
-        let cleaned = strip_jsonc_comments(raw.trim_start_matches('\u{FEFF}'));
+        let cleaned = crate::memory_graph::strip_jsonc_comments(&raw);
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&cleaned) {
             for (k, v) in &map {
                 let kl = k.to_ascii_lowercase();

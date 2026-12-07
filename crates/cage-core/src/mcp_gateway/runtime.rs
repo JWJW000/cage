@@ -1155,59 +1155,17 @@ impl GatewayRuntime {
             }
         }
         if first_crit_cat.is_none() && leaves.len() > 1 {
-            const WINDOW_BYTES: usize = 128 * 1024;
-            const OVERLAP_BYTES: usize = 4 * 1024;
-            const MAX_TOTAL_SCAN_BYTES: usize = 1024 * 1024;
-            let mut window = String::new();
-            let mut scanned_bytes = 0usize;
-            for leaf in &leaves {
-                if scanned_bytes >= MAX_TOTAL_SCAN_BYTES {
-                    break;
-                }
-                let mut rest: &str = leaf;
-                while !rest.is_empty() && scanned_bytes < MAX_TOTAL_SCAN_BYTES {
-                    if !window.is_empty() {
-                        window.push('\n');
-                    }
-                    let rem = WINDOW_BYTES.saturating_sub(window.len());
-                    let take_bytes = rest.len().min(rem).min(MAX_TOTAL_SCAN_BYTES - scanned_bytes);
-                    let mut end = take_bytes;
-                    while end > 0 && !rest.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    if end == 0 {
-                        break;
-                    }
-                    window.push_str(&rest[..end]);
-                    scanned_bytes += end;
-                    rest = &rest[end..];
-                    if window.len() >= WINDOW_BYTES {
-                        if let Some(hit) = scan_text_poisoning(&window)
-                            .into_iter()
-                            .find(|f| f.severity == Severity::Critical)
-                        {
-                            first_crit_cat = Some(hit.category);
-                            break;
-                        }
-                        let mut tail_start = window.len().saturating_sub(OVERLAP_BYTES);
-                        while tail_start < window.len() && !window.is_char_boundary(tail_start) {
-                            tail_start += 1;
-                        }
-                        window = window[tail_start..].to_string();
-                    }
-                }
-                if first_crit_cat.is_some() {
-                    break;
-                }
-            }
-            if first_crit_cat.is_none() && !window.is_empty() {
-                if let Some(hit) = scan_text_poisoning(&window)
+            crate::mcp_security::for_each_poison_window(&leaves, |window| {
+                if let Some(hit) = scan_text_poisoning(window)
                     .into_iter()
                     .find(|f| f.severity == Severity::Critical)
                 {
                     first_crit_cat = Some(hit.category);
+                    false
+                } else {
+                    true
                 }
-            }
+            });
         }
         if let Some(cat) = first_crit_cat {
             let warn_banner = format!(

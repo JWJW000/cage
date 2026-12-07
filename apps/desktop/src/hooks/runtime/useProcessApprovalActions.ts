@@ -36,6 +36,16 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
 
   const inFlightOpsRef = useRef<Set<string>>(new Set());
 
+  const runInFlight = useCallback(async (opKey: string, fn: () => Promise<void>) => {
+    if (inFlightOpsRef.current.has(opKey)) return;
+    inFlightOpsRef.current.add(opKey);
+    try {
+      await fn();
+    } finally {
+      inFlightOpsRef.current.delete(opKey);
+    }
+  }, []);
+
   const handleToggleAutostart = useCallback(
     async (enabled: boolean) => {
       if (IS_DEMO) {
@@ -84,20 +94,17 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         }
         return;
       }
-      const opKey = `kill-port:${port}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const res = await invoke<KillResult>("release_port", { port, dryRun, force });
-        showToast(res.message);
-        if (!dryRun) await refresh(true);
-      } catch (e) {
-        showToast(`释放端口失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight(`kill-port:${port}`, async () => {
+        try {
+          const res = await invoke<KillResult>("release_port", { port, dryRun, force });
+          showToast(res.message);
+          if (!dryRun) await refresh(true);
+        } catch (e) {
+          showToast(`释放端口失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runInFlight, showToast]
   );
 
   const handleDockerAction = useCallback(
@@ -106,20 +113,17 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已执行容器 ${action}`);
         return;
       }
-      const opKey = `docker:${id}:${action}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const msg = await invoke<string>("docker_action", { id, action });
-        showToast(msg);
-        await refresh(true);
-      } catch (e) {
-        showToast(`Docker 操作失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight(`docker:${id}:${action}`, async () => {
+        try {
+          const msg = await invoke<string>("docker_action", { id, action });
+          showToast(msg);
+          await refresh(true);
+        } catch (e) {
+          showToast(`Docker 操作失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runInFlight, showToast]
   );
 
   const handleDockerPrune = useCallback(async () => {
@@ -127,19 +131,16 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
       showToast("已清理停止的容器");
       return;
     }
-    const opKey = "docker-prune";
-    if (inFlightOpsRef.current.has(opKey)) return;
-    inFlightOpsRef.current.add(opKey);
-    try {
-      const msg = await invoke<string>("docker_prune");
-      showToast(msg);
-      await refresh(true);
-    } catch (e) {
-      showToast(`清理容器失败：${String(e)}`, "err");
-    } finally {
-      inFlightOpsRef.current.delete(opKey);
-    }
-  }, [refresh, showToast]);
+    await runInFlight("docker-prune", async () => {
+      try {
+        const msg = await invoke<string>("docker_prune");
+        showToast(msg);
+        await refresh(true);
+      } catch (e) {
+        showToast(`清理容器失败：${String(e)}`, "err");
+      }
+    });
+  }, [refresh, runInFlight, showToast]);
 
   const handleKillPid = useCallback(
     async (pid: number) => {
@@ -159,20 +160,17 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已向 PID ${pid} 发送终止信号`);
         return;
       }
-      const opKey = `kill-pid:${pid}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const msg = await invoke<string>("kill_process_pid", { pid });
-        showToast(msg);
-        await refresh(true);
-      } catch (e) {
-        showToast(`终止进程失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight(`kill-pid:${pid}`, async () => {
+        try {
+          const msg = await invoke<string>("kill_process_pid", { pid });
+          showToast(msg);
+          await refresh(true);
+        } catch (e) {
+          showToast(`终止进程失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runInFlight, showToast]
   );
 
   const handleCleanupOrphans = useCallback(
@@ -201,23 +199,20 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已清理 ${targets.length} 个孤儿进程`);
         return;
       }
-      const opKey = "cleanup-orphans";
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const res = await invoke<OrphanCleanupResult>("cleanup_orphan_processes", {
-          pids: pids ?? null,
-          dryRun,
-        });
-        showToast(res.message, dryRun ? "info" : "ok");
-        if (!dryRun) await refresh(true);
-      } catch (e) {
-        showToast(`清理孤儿进程失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight("cleanup-orphans", async () => {
+        try {
+          const res = await invoke<OrphanCleanupResult>("cleanup_orphan_processes", {
+            pids: pids ?? null,
+            dryRun,
+          });
+          showToast(res.message, dryRun ? "info" : "ok");
+          if (!dryRun) await refresh(true);
+        } catch (e) {
+          showToast(`清理孤儿进程失败：${String(e)}`, "err");
+        }
+      });
     },
-    [orphans, refresh, showToast]
+    [orphans, refresh, runInFlight, showToast]
   );
 
   const handleAckAttention = useCallback(
@@ -229,19 +224,16 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast("已确认提醒");
         return;
       }
-      const opKey = `ack-attn:${id}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        await invoke<boolean>("acknowledge_attention_event", { id });
-        await refresh(true);
-      } catch (e) {
-        showToast(`确认提醒失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight(`ack-attn:${id}`, async () => {
+        try {
+          await invoke<boolean>("acknowledge_attention_event", { id });
+          await refresh(true);
+        } catch (e) {
+          showToast(`确认提醒失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runInFlight, showToast]
   );
 
   const handleClearAttention = useCallback(
@@ -253,19 +245,16 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast("已清空提醒");
         return;
       }
-      const opKey = "clear-attn";
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        await invoke<number>("clear_attention_events", { acknowledgedOnly });
-        await refresh(true);
-      } catch (e) {
-        showToast(`清空提醒失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight("clear-attn", async () => {
+        try {
+          await invoke<number>("clear_attention_events", { acknowledgedOnly });
+          await refresh(true);
+        } catch (e) {
+          showToast(`清空提醒失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runInFlight, showToast]
   );
 
   const handleFocusAttention = useCallback(
@@ -277,24 +266,21 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已聚焦 ${ev.agent} · ${ev.project}`);
         return;
       }
-      const opKey = `focus-attn:${ev.id}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const msg = await invoke<string>("focus_attention_target", {
-          cwd: ev.cwd ?? null,
-          agent: ev.agent,
-          eventId: ev.id,
-        });
-        showToast(msg);
-        await refresh(true);
-      } catch (e) {
-        showToast(`聚焦窗口失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight(`focus-attn:${ev.id}`, async () => {
+        try {
+          const msg = await invoke<string>("focus_attention_target", {
+            cwd: ev.cwd ?? null,
+            agent: ev.agent,
+            eventId: ev.id,
+          });
+          showToast(msg);
+          await refresh(true);
+        } catch (e) {
+          showToast(`聚焦窗口失败：${String(e)}`, "err");
+        }
+      });
     },
-    [refresh, showToast]
+    [refresh, runInFlight, showToast]
   );
 
   const handleOpenUrl = useCallback(
@@ -380,26 +366,23 @@ export function useProcessApprovalActions(deps: RuntimeActionsDeps) {
         showToast(`已终止会话进程 PID ${pid}`);
         return;
       }
-      const opKey = `kill-session:${pid}`;
-      if (inFlightOpsRef.current.has(opKey)) return;
-      inFlightOpsRef.current.add(opKey);
-      try {
-        const msg = await invoke<string>("terminate_live_session_cmd", {
-          pid,
-          force: false,
-          expectedStartTime: expectedStartTime ?? null,
-        });
-        showToast(msg);
-        invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
-          .then(setLiveSessions)
-          .catch(() => {});
-      } catch (e) {
-        showToast(`终止会话失败：${String(e)}`, "err");
-      } finally {
-        inFlightOpsRef.current.delete(opKey);
-      }
+      await runInFlight(`kill-session:${pid}`, async () => {
+        try {
+          const msg = await invoke<string>("terminate_live_session_cmd", {
+            pid,
+            force: false,
+            expectedStartTime: expectedStartTime ?? null,
+          });
+          showToast(msg);
+          invoke<LiveSessionsReport>("get_live_sessions", { maxAgeMins: 90 })
+            .then(setLiveSessions)
+            .catch(() => {});
+        } catch (e) {
+          showToast(`终止会话失败：${String(e)}`, "err");
+        }
+      });
     },
-    [showToast]
+    [runInFlight, showToast]
   );
 
   const handlePreviewSandbox = useCallback(

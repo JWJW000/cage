@@ -7,6 +7,7 @@ mod report;
 mod tests;
 
 pub use cluster::analyze_code_architecture;
+pub(crate) use extract::strip_jsonc_comments;
 pub use impact::{
     analyze_git_diff_impact, analyze_git_diff_impact_with_options, trace_code_impact,
 };

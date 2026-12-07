@@ -35,6 +35,7 @@ export interface RuntimeActionsDeps {
   setSessionSearch: Dispatch<SetStateAction<SessionSearchReport | null>>;
   setSearchingSessions: Dispatch<SetStateAction<boolean>>;
   setActiveReplay: Dispatch<SetStateAction<SessionReplayReport | null>>;
+  setActiveReplayRef: Dispatch<SetStateAction<string | null>>;
   setLoadingReplay: Dispatch<SetStateAction<boolean>>;
   setView: Dispatch<SetStateAction<ViewId>>;
   setRuntimeSubTab: Dispatch<SetStateAction<RuntimeTab>>;

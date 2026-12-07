@@ -1,6 +1,6 @@
 cask "cage" do
   version "0.8.0"
-  sha256 "6d77b6b930cf78cc38ced2ec2afe6e575aab72200823cdbab68912cf9f9caff3"
+  sha256 "848cefc464d217fa9b7cda99cc06f27c5aeb803f5378ec8175263186a1cea1ec"
 
   url "https://github.com/JWJW000/cage/releases/download/v#{version}/Cage-v#{version}-macos-arm64.dmg"
   name "Cage"

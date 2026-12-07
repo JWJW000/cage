@@ -7,10 +7,10 @@ class Cage < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/JWJW000/cage/releases/download/v#{version}/cage-aarch64-apple-darwin.tar.gz"
-      sha256 "1cebd2a93701599a8aeafc3a0904b0c6da7eb0454e510f1058e54a39b16ba363"
+      sha256 "eb7ae11febdd3aa362cf91190e10895c7dff418c67d776b076fbdf49488aabfc"
     else
       url "https://github.com/JWJW000/cage/releases/download/v#{version}/cage-x86_64-apple-darwin.tar.gz"
-      sha256 "9e44005046f92f82e28576b5d413e1a3e6b4014f3ade9ba6c0176ef069fee1e7"
+      sha256 "7670846835f2838c87d8dbc3489c969f5840dcd8c8af8a2b3f8c149f32c58eb8"
     end
   end
 
@@ -18,7 +18,7 @@ class Cage < Formula
     depends_on arch: :x86_64
     if Hardware::CPU.intel?
       url "https://github.com/JWJW000/cage/releases/download/v#{version}/cage-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "ff6aad2f4d9f09c48ccd46e177178b40c5ca5b55ff0c03049a27fc038f9dfcf2"
+      sha256 "c76eb37da90a99223c9c640e028d6f869f8f59e5813f209ff5da62f616e6a7a6"
     end
   end
 
